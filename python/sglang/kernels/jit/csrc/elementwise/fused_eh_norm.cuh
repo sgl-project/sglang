@@ -1,7 +1,8 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/tile.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -9,6 +10,8 @@
 #include <sgl_kernel/impl/norm.cuh>
 
 #include <tvm/ffi/container/tensor.h>
+
+#include <cstdint>
 
 namespace sglang {
 
@@ -64,6 +67,7 @@ struct FusedEHNormKernel {
   static_assert(host::norm::should_use_cta<T, kHidden>(), "fused_eh_norm requires CTA norm");
   static constexpr auto kernel = fused_eh_norm_kernel<kHidden, kUsePDL, T>;
   static constexpr uint32_t kBlockSize = host::norm::get_cta_threads<T, kHidden>();
+  static constexpr auto kAlignBytes = sizeof(device::norm::StorageType<T, kHidden>);
 
   static void
   run(const tvm::ffi::TensorView embeds,
@@ -85,11 +89,34 @@ struct FusedEHNormKernel {
     H2.set_value(kHidden * 2);
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, H}).with_strides({SE, 1}).with_dtype<T>().with_device(device_).verify(embeds);
-    TensorMatcher({N, H}).with_strides({SP, 1}).with_dtype<T>().with_device(device_).verify(previous_hidden);
-    TensorMatcher({H}).with_dtype<T>().with_device(device_).verify(enorm_weight);
-    TensorMatcher({H}).with_dtype<T>().with_device(device_).verify(hnorm_weight);
-    TensorMatcher({N, H2}).with_strides({SO, 1}).with_dtype<T>().with_device(device_).verify(output);
+    TensorMatcher({N, H})  //
+        .with_strides({SE, 1})
+        .with_dtype<T>()
+        .with_device(device_)
+        .ensure_alignment(kAlignBytes)
+        .verify(embeds);
+    TensorMatcher({N, H})  //
+        .with_strides({SP, 1})
+        .with_dtype<T>()
+        .with_device(device_)
+        .ensure_alignment(kAlignBytes)
+        .verify(previous_hidden);
+    TensorMatcher({H})  //
+        .with_dtype<T>()
+        .with_device(device_)
+        .ensure_alignment(kAlignBytes)
+        .verify(enorm_weight);
+    TensorMatcher({H})  //
+        .with_dtype<T>()
+        .with_device(device_)
+        .ensure_alignment(kAlignBytes)
+        .verify(hnorm_weight);
+    TensorMatcher({N, H2})  //
+        .with_strides({SO, 1})
+        .with_dtype<T>()
+        .with_device(device_)
+        .ensure_alignment(kAlignBytes)
+        .verify(output);
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     const auto params = FusedEHNormParams{

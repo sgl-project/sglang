@@ -769,11 +769,13 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
         self.eps = eps
         self.group_size = group_size
         self.weight = nn.Parameter(torch.zeros(hidden_size))
-        # The JIT kernel requires group_size to be a multiple of 512; this is
-        # init-static, so resolve it once here (device/dtype stay per-call).
+        # The JIT kernel requires group_size to be a multiple of 512 in
+        # [512, 16384]; this is init-static, so resolve it once here.
         effective_group_size = group_size if group_size is not None else hidden_size
         self._jit_group_size = (
-            effective_group_size if effective_group_size % 512 == 0 else None
+            effective_group_size
+            if 0 < effective_group_size <= 16384 and effective_group_size % 512 == 0
+            else None
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

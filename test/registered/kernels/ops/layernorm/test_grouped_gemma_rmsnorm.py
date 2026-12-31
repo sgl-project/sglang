@@ -82,6 +82,19 @@ def test_grouped_gemma_rmsnorm_out_param():
     torch.testing.assert_close(result, expected, **_TOLERANCES[x.dtype])
 
 
+def test_grouped_gemma_rmsnorm_3d_out():
+    torch.manual_seed(2)
+    x = torch.randn(3, 4, 512, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(512, dtype=torch.bfloat16, device="cuda") * 0.2
+    out = torch.empty_like(x)
+    result = grouped_gemma_rmsnorm(x, weight, 512, 1e-6, out=out)
+    expected = _reference_grouped_gemma_rmsnorm(
+        x, weight, 512, 1e-6, compute_dtype=torch.float64
+    ).to(x.dtype)
+    assert result is out
+    torch.testing.assert_close(result, expected, **_TOLERANCES[x.dtype])
+
+
 if __name__ == "__main__":
     import sys
 
