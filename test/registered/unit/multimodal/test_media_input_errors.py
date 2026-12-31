@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pybase64
 from PIL import ExifTags, Image
+from PIL.PngImagePlugin import PngImageFile
 
 from sglang.srt.arg_groups.fields.mm import Mm
 from sglang.srt.multimodal.cache.identity import snapshot_media
@@ -36,6 +37,39 @@ def _image_bytes(fmt: str, size=(8, 8)) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", size, (200, 10, 10)).save(buf, format=fmt)
     return buf.getvalue()
+
+
+def _png_with_wide_header(width: int) -> bytes:
+    png = bytearray(_image_bytes("PNG"))
+    png[16:24] = struct.pack(">II", width, 1)
+    png[29:33] = struct.pack(">I", zlib.crc32(png[12:29]))
+    return bytes(png)
+
+
+def _ico(png: bytes) -> bytes:
+    entry = struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, len(png), 22)
+    return struct.pack("<HHH", 0, 1, 1) + entry + png
+
+
+def _icns(png: bytes) -> bytes:
+    block = b"ic09" + struct.pack(">I", 8 + len(png)) + png
+    return b"icns" + struct.pack(">I", 8 + len(block)) + block
+
+
+def _iptc(png: bytes) -> bytes:
+    size = struct.pack(">H", 16)
+    fields = [
+        (3, 60, b"\x01\x00"),  # one layer, one component
+        (3, 20, size),
+        (3, 30, size),
+        (3, 120, b"\x05"),  # compressed: the content is an image file
+        (8, 10, png),
+        (9, 10, b""),
+    ]
+    return b"".join(
+        struct.pack(">BBBH", 0x1C, record, dataset, len(value)) + value
+        for record, dataset, value in fields
+    )
 
 
 class _KimiStub(KimiGridMMDataMixin, BaseMultimodalProcessor):
@@ -227,11 +261,23 @@ class TestImageDecodeErrors(CustomTestCase):
 
     def test_image_row_too_long_for_pillow(self):
         # Only the header is wide: the width must be refused before the decode.
-        png = bytearray(_image_bytes("PNG"))
-        png[16:24] = struct.pack(">II", 90_000_000, 1)
-        png[29:33] = struct.pack(">I", zlib.crc32(png[12:29]))
+        png = _png_with_wide_header(90_000_000)
         with self.assertRaisesRegex(ValueError, "90000000 pixels wide"):
-            _KimiStub._load_single_item(bytes(png), Modality.IMAGE)
+            _KimiStub._load_single_item(png, Modality.IMAGE)
+
+    def test_wide_image_inside_a_wrapper_format(self):
+        # The outer header gives a small size, so only the decode finds the width.
+        for wrap in (_ico, _icns, _iptc):
+            with self.subTest(wrap=wrap.__name__):
+                _KimiStub._load_single_item(wrap(_image_bytes("PNG")), Modality.IMAGE)
+                wide = wrap(_png_with_wide_header(90_000_000))
+                with self.assertRaisesRegex(ValueError, "Could not decode image"):
+                    _KimiStub._load_single_item(wide, Modality.IMAGE)
+
+    def test_out_of_memory_stays_a_server_error(self):
+        with patch.object(PngImageFile, "load", side_effect=MemoryError):
+            with self.assertRaisesRegex(RuntimeError, "MemoryError"):
+                _KimiStub._load_single_item(_image_bytes("PNG"), Modality.IMAGE)
 
     def test_width_limit_applies_after_exif_rotation(self):
         exif = Image.Exif()

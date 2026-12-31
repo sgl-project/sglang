@@ -1073,6 +1073,11 @@ def _load_image(
         image = Image.open(BytesIO(image_bytes))
     except (OSError, SyntaxError) as e:
         raise ImageDecodeError(f"Could not decode image: {e}") from e
+    except MemoryError as e:
+        # Pillow decodes an ICO frame already in open().
+        if not image_bytes.startswith(_ICO_MAGIC):
+            raise
+        raise ImageDecodeError("Could not decode image: ICO frame too large") from e
     return _decode_pil_image(image, apply_exif_orientation)
 
 
@@ -1087,6 +1092,10 @@ class ImageTooWideError(ImageDecodeError):
 # Pillow's C codecs raise an empty MemoryError when a row has more than
 # INT_MAX // bits_per_pixel - 7 pixels. 64 bits is its widest pixel (16-bit RGBA PNG).
 _MAX_IMAGE_WIDTH = (2**31 - 1) // 64 - 7
+
+_ICO_MAGIC = b"\x00\x00\x01\x00"
+# Formats that wrap another image, whose size Pillow knows only once it decodes.
+_WRAPPER_FORMATS = ("ICNS", "IPTC")
 
 
 def _check_image_width(image: Image.Image) -> None:
@@ -1112,6 +1121,12 @@ def _fully_load_pil_image(image: Image.Image) -> Image.Image:
         image.load()
     except (OSError, SyntaxError) as e:
         raise ImageDecodeError(f"Could not decode image: {e}") from e
+    except MemoryError as e:
+        if image.format not in _WRAPPER_FORMATS:
+            raise
+        raise ImageDecodeError(
+            f"Could not decode image: {image.format} content too large"
+        ) from e
     return image
 
 
