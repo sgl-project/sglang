@@ -29,9 +29,8 @@ from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.kv.alloc import band as band_module
 from sglang.srt.mem_cache.kv.alloc.band import settle_pending_for_recovery
 from sglang.srt.mem_cache.kv.alloc.pricing import NO_MOVE, plan
-from sglang.srt.mem_cache.kv.decl import WindowLifetime
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLifetime
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -491,9 +490,9 @@ def _two_windows(*, state=True):
     setup_allocator_context()
     placement = FusedDraftPlacement.from_counts(
         counts={"draft_swa": [1]},
-        regions={
-            "draft_swa": DenseDraftRegion(
-                lane_num=1, head_num=1, head_dim=24, store_dtype=torch.bfloat16
+        geometries={
+            "draft_swa": MHAGeometry(
+                head_num=1, head_dim=24, v_head_dim=24, kv_cache_dtype=torch.bfloat16
             )
         },
         lifetimes={"draft_swa": WindowLifetime(window=12)},

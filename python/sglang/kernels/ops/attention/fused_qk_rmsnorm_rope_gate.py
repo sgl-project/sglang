@@ -14,9 +14,33 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 from sglang.kernels.arch import current_arch
+
+try:
+    from triton.language.extra.cuda import libdevice
+except Exception:  # noqa: BLE001
+    # ROCm / non-CUDA Triton may not ship the CUDA libdevice shim. libdevice is
+    # only dereferenced under EXPLICIT_ROPE_FMA (constexpr, default False), which
+    # Triton prunes, so a None placeholder keeps the kernel importable on gfx950.
+    libdevice = None
+
+
+def _pdl_supported() -> bool:
+    """Check if Programmatic Dependent Launch is supported (NVIDIA SM >= 90)."""
+    if not torch.cuda.is_available():
+        return False
+    if getattr(torch.version, "hip", None) is not None:
+        # PDL (gdc_launch_dependents) is NVIDIA Hopper+ only; ROCm has no equivalent.
+        return False
+    try:
+        major, _ = torch.cuda.get_device_capability()
+        return major >= 9
+    except Exception:
+        return False
+
+
+_ENABLE_PDL = _pdl_supported()
 
 
 @triton.jit
@@ -275,7 +299,7 @@ def fused_qk_gemma_rmsnorm_rope_gate(
     use_pdl = current_arch().supports_pdl
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     fold_kwargs = (
-        _kv_fold_kwargs(v, kv_cache, positions, T, num_kv_heads, head_dim)
+        _kv_fold_kwargs(q_gate, k, v, kv_cache, positions, T, num_kv_heads, head_dim)
         if kv_cache is not None
         else {}
     )
@@ -317,7 +341,9 @@ def fused_qk_gemma_rmsnorm_rope_gate(
     return q_out, k_out, gate_out if has_gate else None
 
 
-def _kv_fold_kwargs(v, kv_cache, positions, num_tokens, num_kv_heads, head_dim):
+def _kv_fold_kwargs(
+    q_gate, k, v, kv_cache, positions, num_tokens, num_kv_heads, head_dim
+):
     # Raised, not asserted: a short loc would make the kernel write at garbage slots.
     if torch.version.hip is None:
         raise RuntimeError("the KV fold epilogue is HIP-only")
@@ -339,8 +365,8 @@ def _kv_fold_kwargs(v, kv_cache, positions, num_tokens, num_kv_heads, head_dim):
     ):
         raise ValueError("KV fold needs v as [T, num_kv_heads * head_dim], unit stride")
     # q/k match the build without the fold bit for bit only for bf16 (fp16 differs).
-    if v.dtype != torch.bfloat16:
-        raise ValueError(f"KV fold needs bf16 activations, got {v.dtype}")
+    if v.dtype != torch.bfloat16 or q_gate.dtype != v.dtype or k.dtype != v.dtype:
+        raise ValueError("KV fold needs bf16 q, k and v")
     if loc.shape != (num_tokens,) or not loc.is_contiguous():
         raise ValueError(f"KV fold needs one slot per token, got {tuple(loc.shape)}")
     if loc.dtype not in (torch.int32, torch.int64):

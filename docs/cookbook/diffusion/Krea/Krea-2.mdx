@@ -5,11 +5,11 @@ metatags:
     description: "Deploy Krea-2 with SGLang - fast, high-quality text-to-image generation."
 modalities: [image]
 use_cases: [image-generation]
+capabilities: [t2i]
+highlights: ["8-step Turbo", "high-fidelity Raw", "Qwen3-VL"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "8-step Turbo", "high-fidelity Raw", "Qwen3-VL"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>8-step Turbo</span><span>high-fidelity Raw</span><span>Qwen3-VL</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Krea/krea2.jsx';

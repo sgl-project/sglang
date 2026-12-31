@@ -1,0 +1,10 @@
+{
+  "schema": "npu-bringup-e0/v1",
+  "target": {"alias": "<ssh-alias>", "machine_type": "<platform>", "npu_mode": "static-only"},
+  "container": {
+    "image": "<user-supplied-image>",
+    "privileged": true,
+    "weights_path": "<absolute-model-directory>",
+    "work_root": "<absolute-container-work-directory>"
+  }
+}

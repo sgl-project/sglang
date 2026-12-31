@@ -22,7 +22,7 @@ from typing import (
 import torch
 import triton
 
-from sglang.kernels.ops.attention.dsv4 import topk_transform_paged
+from sglang.kernels.ops.attention.dsv4 import topk_transform_paged_aot
 from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (
     CandidateBlocks,
     cat_candidate_blocks,
@@ -81,14 +81,13 @@ logger = logging.getLogger(__name__)
 
 @functools.lru_cache(maxsize=1)
 def _fp4_rowgroup_enabled() -> bool:
-    """SGLANG_HIP_FP4_INDEXER_ROWGROUP, off on gfx942 and when the installed AITER has no
-    row-group kernel (ROCm/aiter#6145). The row-group kernel has no gfx942 version."""
-    if not envs.SGLANG_HIP_FP4_INDEXER_ROWGROUP.get() or is_gfx942_supported():
+    """Use AITER's schedule-free FP4 MQA kernel where the build and GPU support it."""
+    if torch.version.hip is None or is_gfx942_supported():
         return False
     if not aiter_has_fp4_rowgroup():
         logger.warning(
-            "SGLANG_HIP_FP4_INDEXER_ROWGROUP is set but the installed AITER has no "
-            "row-group FP4 MQA logits kernel (#6145); keeping the schedule kernels."
+            "AITER has no row-group FP4 MQA logits kernel (#6145). "
+            "Keeping the schedule kernels."
         )
         return False
     return True
@@ -446,7 +445,7 @@ def low_ratio_index_topk_hip_decode(
         scores = torch.empty(
             (page_indices.shape[0], 1), dtype=torch.float32, device=pos.device
         )
-        topk_transform_paged(
+        topk_transform_paged_aot(
             scores,
             indexer_metadata.compressed_seq_lens,
             indexer_metadata.page_table,

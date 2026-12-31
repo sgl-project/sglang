@@ -90,13 +90,14 @@ class TestChunkedRun(CustomTestCase):
         proc, calls = self._make()
         with patch.object(qwen_vl, "_PREPROCESS_GPU_BUDGET_BYTES", 1):
             # budget 1 => every image oversized => each runs on CPU individually
-            f, g = proc._run_image_processor_chunked(
+            f, g, statuses = proc._run_image_processor_chunked(
                 self._processor(), self._entries(3), {}, "cuda:0"
             )
         self.assertEqual(len(calls), 3)
         self.assertTrue(all(d == "cpu" for _, d in calls))
         self.assertEqual(g.shape, (3, 3))
         self.assertEqual([feature.shape[0] for feature in f], [4, 4, 4])
+        self.assertEqual(statuses, [("cpu", False)] * 3)
 
     def test_multi_chunk_on_gpu_returns_a_cpu_feature_per_image(self):
         proc, calls = self._make()
@@ -107,13 +108,14 @@ class TestChunkedRun(CustomTestCase):
             max_pixels=qwen_vl.MAX_PIXELS,
         )
         with patch.object(qwen_vl, "_PREPROCESS_GPU_BUDGET_BYTES", per * 2):
-            f, g = proc._run_image_processor_chunked(
+            f, g, statuses = proc._run_image_processor_chunked(
                 self._processor(), self._entries(5), {}, "cuda:0"
             )
         self.assertEqual([n for n, _ in calls], [2, 2, 1])
         self.assertEqual(g.shape, (5, 3))
         self.assertEqual([feature.device.type for feature in f], ["cpu"] * 5)
         self.assertEqual([feature[0, 0].item() for feature in f], [0, 1, 0, 1, 0])
+        self.assertEqual(statuses, [("gpu", False)] * 5)
 
     def _run_five_images_in_three_chunks(self, gpu_pool_bytes):
         proc, calls = self._make(gpu_pool_bytes=gpu_pool_bytes)
@@ -124,10 +126,11 @@ class TestChunkedRun(CustomTestCase):
             max_pixels=qwen_vl.MAX_PIXELS,
         )
         with patch.object(qwen_vl, "_PREPROCESS_GPU_BUDGET_BYTES", per * 2):
-            f, _ = proc._run_image_processor_chunked(
+            f, _, statuses = proc._run_image_processor_chunked(
                 self._processor(), self._entries(5), {}, "cuda:0"
             )
         self.assertEqual(calls, [(2, "cuda:0"), (2, "cuda:0"), (1, "cuda:0")])
+        self.assertEqual(statuses, [("gpu", False)] * 5)
         return [isinstance(feature, _GpuFeature) for feature in f]
 
     def test_multi_chunk_outputs_stay_on_gpu_for_a_gpu_feature_transport(self):
@@ -145,11 +148,52 @@ class TestChunkedRun(CustomTestCase):
 
     def test_oom_falls_back_to_cpu(self):
         proc, calls = self._make(fail_on_gpu=True)
-        f, g = proc._run_image_processor_chunked(
+        f, g, statuses = proc._run_image_processor_chunked(
             self._processor(), self._entries(2), {}, "cuda:0"
         )
         self.assertEqual([d for _, d in calls], ["cuda:0", "cpu"])
         self.assertEqual(g.shape, (2, 3))
+        self.assertEqual(statuses, [("cpu", True)] * 2)
+
+    def test_mixed_chunk_gpu_success_and_oom_retry_records_per_item_statuses(self):
+        proc, _ = self._make()
+        gpu_calls = 0
+        orig_run = proc._run_image_processor
+
+        def fail_second_gpu_chunk(processor, entries, kwargs, device):
+            nonlocal gpu_calls
+            if device != "cpu":
+                gpu_calls += 1
+                if gpu_calls == 2:
+                    raise torch.cuda.OutOfMemoryError("oom")
+            return orig_run(processor, entries, kwargs, device)
+
+        proc._run_image_processor = fail_second_gpu_chunk
+        per = qwen_vl._estimate_preprocess_bytes(
+            Image.new("RGB", (64, 64)),
+            factor=28,
+            min_pixels=4 * 28 * 28,
+            max_pixels=qwen_vl.MAX_PIXELS,
+        )
+        with (
+            patch.object(qwen_vl, "_PREPROCESS_GPU_BUDGET_BYTES", per * 2),
+            patch.object(torch.cuda, "empty_cache"),
+        ):
+            f, g, statuses = proc._run_image_processor_chunked(
+                self._processor(), self._entries(5), {}, "cuda:0"
+            )
+        self.assertEqual(len(f), 5)
+        self.assertEqual(g.shape, (5, 3))
+        self.assertEqual(
+            statuses,
+            [
+                ("gpu", False),
+                ("gpu", False),
+                ("cpu", True),
+                ("cpu", True),
+                ("gpu", False),
+            ],
+        )
 
     def test_cuda_call_oom_falls_back_to_cpu_per_chunk(self):
         """An OOM from a CUDA call, not the allocator, is a RuntimeError; both
@@ -172,11 +216,12 @@ class TestChunkedRun(CustomTestCase):
                     "_PREPROCESS_GPU_BUDGET_BYTES",
                     budget or qwen_vl._PREPROCESS_GPU_BUDGET_BYTES,
                 ):
-                    f, g = proc._run_image_processor_chunked(
+                    f, g, statuses = proc._run_image_processor_chunked(
                         self._processor(), self._entries(4), {}, "cuda:0"
                     )
                 self.assertEqual([d for _, d in calls], expected)
                 self.assertEqual(g.shape, (4, 3))
+                self.assertEqual(statuses, [("cpu", True)] * 4)
 
     def test_non_oom_cuda_error_is_raised(self):
         proc, calls = self._make(
@@ -479,6 +524,110 @@ class TestImagePromptTokenization(CustomTestCase):
         self.assertIsNot(encode_threads[0], loop_threads[0])
         self.assertEqual(encoded_during_image_work, [True])
         self.assertEqual(composed_prompts, [[7, 8, 9]])
+
+
+class TestQwenVLCudaIpcMixedTransport(CustomTestCase):
+    def test_mixed_hit_and_miss_uses_cpu_for_hit_and_cuda_ipc_for_miss(self):
+        """With cuda_ipc and the preprocess cache on, a cached hit stays on CPU
+        (via cache_value) while a fresh GPU miss is wrapped into a deferred
+        CUDA IPC proxy."""
+        from sglang.srt.multimodal.processors.qwen_vl import (
+            QwenVLImagePreprocessArtifact,
+        )
+        from sglang.srt.multimodal.transport.cuda_ipc import (
+            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+            CudaIpcTensorTransportProxy,
+        )
+        from sglang.srt.multimodal.transport.feature_transport import (
+            MultimodalFeatureTransport,
+        )
+
+        class _FakeCudaFeature(torch.Tensor):
+            @property
+            def is_cuda(self):
+                return True
+
+        class _FakeProxy(CudaIpcTensorTransportProxy):
+            def __init__(self, source):
+                self.source = source
+
+        processor = TestImagePromptTokenization._make(lambda text: [1, 2])
+        processor.model_type = "qwen3_vl"
+        processor.vision_start_token_id = 10
+        processor.vision_end_token_id = 11
+        processor.mm_tokens = SimpleNamespace(
+            image_token_id=99, video_token_id=98, audio_token_id=97
+        )
+        processor._build_image_prompt_template = lambda prompt_ids, grid_key: (
+            [99, 99, 99, 99],
+            [(0, 1), (2, 3)],
+            None,
+            None,
+        )
+        transport = MultimodalFeatureTransport(
+            "cuda_ipc", base_gpu_id=0, skip_mm_pool=True
+        )
+        wrapped_sources = []
+
+        def fake_wrap(tensor, *, use_pool_handle_cache):
+            wrapped_sources.append(tensor)
+            return _FakeProxy(tensor)
+
+        transport.cudaipc_mmfeature_pool = SimpleNamespace(wrap_tensor=fake_wrap)
+        processor._feature_transport = transport
+
+        hit_cpu_feature = torch.ones((4, 8), dtype=torch.bfloat16)
+        hit_artifact = QwenVLImagePreprocessArtifact(
+            content_digest="sha256:" + "1" * 64,
+            artifact_key="k-hit",
+            feature_hash=101,
+            feature=hit_cpu_feature,
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+        ).cache_value()
+        miss_gpu_feature = torch.zeros((4, 8), dtype=torch.bfloat16).as_subclass(
+            _FakeCudaFeature
+        )
+        miss_artifact = QwenVLImagePreprocessArtifact(
+            content_digest="sha256:" + "2" * 64,
+            artifact_key="k-miss",
+            feature_hash=202,
+            feature=miss_gpu_feature,
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+            cache_feature=torch.zeros((4, 8), dtype=torch.bfloat16),
+        )
+        try:
+            with (
+                patch(
+                    "sglang.srt.multimodal.processors.qwen_vl.get_mm",
+                    return_value=SimpleNamespace(mm_enable_dp_encoder=False),
+                ),
+                patch(
+                    "sglang.srt.multimodal.processors.qwen_vl.get_parallel",
+                    return_value=SimpleNamespace(tp_size=1),
+                ),
+            ):
+                output = processor.compose_image_artifacts(
+                    [99, 99], [hit_artifact, miss_artifact]
+                )
+
+            self.assertEqual(len(wrapped_sources), 1)
+            self.assertIs(wrapped_sources[0], miss_gpu_feature)
+            # Hit remains a plain CPU tensor; fresh miss becomes a deferred IPC proxy.
+            self.assertIs(output.mm_items[0].feature, hit_cpu_feature)
+            self.assertIsInstance(output.mm_items[1].feature, _FakeProxy)
+            self.assertTrue(
+                output.mm_items[1].model_specific_data[
+                    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY
+                ]
+            )
+            self.assertTrue(
+                output.mm_items[1].can_defer_cuda_ipc_feature_reconstruction()
+            )
+            self.assertFalse(
+                output.mm_items[0].can_defer_cuda_ipc_feature_reconstruction()
+            )
+        finally:
+            processor.io_executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":

@@ -328,8 +328,8 @@ class TestKVFoldBitwise(CustomTestCase):
 
 
 class TestKVFoldGating(CustomTestCase):
-    """Which forward modes and batches take the fold (desk rule: excluded modes
-    never reach the fused writer, intended ones still do)."""
+    """Which forward modes and batches take the fold: excluded modes never reach the
+    fused writer, intended ones still do."""
 
     def _backend_buffers(self, mode, plain=False):
         from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsab
@@ -347,7 +347,6 @@ class TestKVFoldGating(CustomTestCase):
             qsab,
             _is_hip=True,
             is_cp_active=lambda forward_batch: False,
-            _resolve_trtllm_sparse_decode=lambda: None,
             is_in_prefill_graph_scope=lambda: False,
             maybe_detect_oob=lambda *args: None,
         ):
@@ -383,8 +382,8 @@ class TestKVFoldGating(CustomTestCase):
         self.assertIsNone(got)
 
     def test_layer_keeps_the_store_for_padded_rows(self):
-        """MLP-sync padding leaves fewer slots in out_cache_loc than prepared rows;
-        such a batch must keep the attention's store instead of folding."""
+        """A batch whose out_cache_loc does not hold one slot per prepared row must
+        keep the attention's store instead of folding."""
         from sglang.srt.models import qwen4_exp
 
         loc = torch.arange(6)
@@ -406,19 +405,119 @@ class TestKVFoldGating(CustomTestCase):
         self.assertEqual(exact, ("k_buf", "v_buf", loc))
         self.assertIsNone(off)
 
-    def test_prepare_routes_only_folded_calls_to_the_fold(self):
+    def test_prepare_hands_the_cache_only_to_the_fused_prepare(self):
+        """The cache buffers reach the fused prepare exactly when the layer folds;
+        without them every prepare path runs with no cache."""
         from sglang.srt.models import qwen3_5
 
+        def path(name):
+            def prepare(positions, hidden_states, kv_cache=None, **kwargs):
+                return name, kv_cache
+
+            return prepare
+
+        layer = SimpleNamespace(
+            attn_output_gate=True,
+            rotary_emb=SimpleNamespace(_force_native=False),
+            forward_prepare_cuda_fused=path("fused"),
+            forward_prepare_fused_gate=path("two-kernel"),
+            forward_prepare_native=path("native"),
+            forward_prepare_npu=path("npu"),
+            forward_prepare_npu_prefill=path("npu"),
+        )
         prepare = qwen3_5.Qwen3_5AttentionDecoderLayer._prepare_qkv_gate
         batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
-        layer = mock.MagicMock(attn_output_gate=True)
-        prepare(layer, "positions", "hidden", batch, kv_cache="kv")
-        layer.forward_prepare_kv_fold.assert_called_once_with(
-            positions="positions", hidden_states="hidden", kv_cache="kv"
+        self.assertEqual(
+            prepare(layer, "positions", "hidden", batch, kv_cache="kv"), ("fused", "kv")
         )
-        layer = mock.MagicMock(attn_output_gate=True)
-        prepare(layer, "positions", "hidden", batch)
-        layer.forward_prepare_kv_fold.assert_not_called()
+        self.assertIsNone(prepare(layer, "positions", "hidden", batch)[1])
+
+    def _self_attention(self, buffers, mode=ForwardMode.DECODE):
+        """Runs Qwen4ExpAttentionDecoderLayer.self_attention with stub parts; returns
+        what prepare received and the attention's keyword arguments (None: no call)."""
+        from sglang.srt.models import qwen4_exp
+
+        seen = {"prepare": "not called", "attn": None}
+        x = torch.zeros(2, 8)
+
+        def prepare(positions, hidden_states, forward_batch, kv_cache):
+            seen["prepare"] = kv_cache
+            return x, x, x, None
+
+        def attn(q, k, v, forward_batch, **kwargs):
+            seen["attn"] = kwargs
+            return q
+
+        layer = SimpleNamespace(
+            is_qsa=True,
+            alt_stream=None,
+            kv_fp4_quant=False,
+            q_size=8,
+            attn=attn,
+            o_proj=lambda t: (t, None),
+            _qsa_kv_fold_buffers=lambda positions, forward_batch: buffers,
+            _prepare_qkv_gate=prepare,
+            _compute_qsa_topk_indices=lambda *args: torch.zeros(2, 4),
+        )
+        batch = SimpleNamespace(forward_mode=mode, _original_forward_mode=None)
+        with (
+            mock.patch.object(qwen4_exp, "get_is_capture_mode", return_value=False),
+            mock.patch.object(qwen4_exp, "_shards_rows_over_cp", return_value=False),
+        ):
+            qwen4_exp.Qwen4ExpAttentionDecoderLayer.self_attention(
+                layer, torch.zeros(2, dtype=torch.int64), x, batch
+            )
+        return seen
+
+    def test_store_is_off_only_when_prepare_received_the_cache(self):
+        buffers = ("k_buf", "v_buf", torch.arange(2))
+        folded = self._self_attention(buffers)
+        self.assertIs(folded["prepare"], buffers)
+        self.assertIs(folded["attn"]["save_kv_cache"], False)
+        stored = self._self_attention(None)
+        self.assertIsNone(stored["prepare"])
+        self.assertNotIn("save_kv_cache", stored["attn"])
+
+    def test_idle_rank_never_folds(self):
+        """An idle (padded) rank returns before the attention's store, so it must not
+        write K/V through the fold either."""
+        idle = self._self_attention(
+            ("k_buf", "v_buf", torch.arange(2)), mode=ForwardMode.IDLE
+        )
+        self.assertIsNone(idle["prepare"])
+        self.assertIsNone(idle["attn"])
+
+    def test_layer_gate(self):
+        from sglang.srt.models import qwen4_exp
+
+        def layer(**overrides):
+            fields = dict(
+                is_qsa=True,
+                attn_output_gate=True,
+                rotary_emb=SimpleNamespace(_force_native=False),
+                kv_fp4_quant=False,
+            )
+            fields.update(overrides)
+            return SimpleNamespace(**fields)
+
+        with (
+            mock.patch.object(qwen4_exp, "_use_aiter", True),
+            mock.patch.object(qwen4_exp, "fused_qk_gemma_rmsnorm_rope_gate", object()),
+            mock.patch.object(qwen4_exp, "is_gfx95_supported", return_value=True),
+            mock.patch.object(torch, "get_default_dtype", return_value=torch.bfloat16),
+        ):
+            self.assertTrue(qwen4_exp._qsa_kv_fold_enabled(layer()))
+            self.assertFalse(qwen4_exp._qsa_kv_fold_enabled(layer(kv_fp4_quant=True)))
+            self.assertFalse(
+                qwen4_exp._qsa_kv_fold_enabled(
+                    layer(rotary_emb=SimpleNamespace(_force_native=True))
+                )
+            )
+        with mock.patch.object(qwen4_exp, "_use_aiter", False):
+            self.assertFalse(qwen4_exp._qsa_kv_fold_enabled(layer()))
+        # A gfx95 Triton that cannot import the kernel keeps main's 2-kernel prepare.
+        with mock.patch.object(qwen4_exp, "fused_qk_gemma_rmsnorm_rope_gate", None):
+            self.assertFalse(qwen4_exp._qsa_kv_fold_enabled(layer()))
 
 
 if __name__ == "__main__":

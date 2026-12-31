@@ -1,8 +1,8 @@
 """Verify and commit for Mamba2, LFM2 and Lightning on unified-memory state.
 
 The unified pool keeps verify scratch in request entries: verify writes each
-request's per-step scratch at its request unit (a padded entry at the sink unit
-0), and the commit reads it back there. Request units differ from request rows
+request's per-step scratch at its request unit (a padded entry at the request
+sub-pool's padding unit), and the commit reads it back there. Request units differ from request rows
 and from batch positions, and a captured graph replays with whatever units its
 requests hold by then, as after the request band moved them. The committed
 states must match what the same verify and commit produce on the static pools.
@@ -17,6 +17,7 @@ import torch
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
+from sglang.srt.layers.attention.linear.utils import request_scratch_rows
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -70,7 +71,8 @@ def _unified_state(pool):
     allocator.state.bind_routes(bundle.token_to_kv_pool.layer_router)
     state = allocator.state.pool
     assert state.verify_scratch_by_request_unit
-    return state.mamba_cache
+    (request_ids,) = allocator.request_id_spaces().values()
+    return state.mamba_cache, request_ids
 
 
 def _unified(harness_cls):
@@ -84,7 +86,9 @@ def _unified(harness_cls):
                 self._unify(self.pool)
                 md = self.backend.forward_metadata
                 md.request_units = self._units.clone()
-                md.verify_scratch_rows = self._units.clamp(min=0)
+                md.verify_scratch_rows = request_scratch_rows(
+                    self._units, self.request_ids
+                )
 
         def _bind_rows(self, fixture):
             self.pool = fixture.runner.req_to_token_pool.mamba_pool
@@ -94,11 +98,16 @@ def _unified(harness_cls):
             # tensor; give the forward its own.
             md = self.backend.forward_metadata
             md.request_units = self._units.clone()
-            md.verify_scratch_rows = self._units.clamp(min=0)
+            md.verify_scratch_rows = request_scratch_rows(self._units, self.request_ids)
 
         def _unify(self, pool):
             static = [pool.mamba_cache.temporal, *pool.mamba_cache.conv]
-            pool.mamba_cache = _unified_state(pool)
+            pool.mamba_cache, self.request_ids = _unified_state(pool)
+            self.padding_unit = int(
+                self.request_ids.ids(torch.zeros(1, dtype=torch.int64, device="cuda"))[
+                    0
+                ]
+            )
             committed = [pool.mamba_cache.temporal, *pool.mamba_cache.conv]
             for dst, src in zip(committed, static):
                 dst[:, : src.shape[1]].copy_(src)
@@ -126,11 +135,12 @@ def _unified(harness_cls):
             md = self.backend.forward_metadata
             units = torch.tensor(units, dtype=torch.int32, device="cuda")
             md.request_units.copy_(units)
-            md.verify_scratch_rows.copy_(units.clamp(min=0))
+            md.verify_scratch_rows.copy_(request_scratch_rows(units, self.request_ids))
 
         def commit(self):
             hybrid = object.__new__(HybridLinearAttnBackend)
             hybrid.linear_attn_backend = self.backend
+            self.backend._request_ids = self.request_ids
             slots = torch.tensor(_SLOTS[:_LIVE], dtype=torch.int64, device="cuda")
             hybrid.update_mamba_state_after_mtp_verify(
                 last_correct_step_indices=torch.tensor(
@@ -166,7 +176,8 @@ class TestUnifiedVerifyScratchUnits(CustomTestCase):
     def _assert_units(self, h, reference):
         for scratch in h.scratch():
             for unit in range(h.first_unit, scratch.shape[1]):
-                if unit not in h.held:
+                # The padded entry writes the padding unit, which no request holds.
+                if unit not in h.held and unit != h.padding_unit:
                     self.assertTrue(
                         torch.isnan(scratch[:, unit]).all(),
                         f"verify wrote unit {unit}, which no live request holds",

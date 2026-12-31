@@ -21,19 +21,38 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.managers.io_struct import CloseSessionReqInput
+from sglang.srt.managers import mm_schedule
+from sglang.srt.managers.io_struct import (
+    CloseSessionReqInput,
+    OpenSessionReqInput,
+    TokenizedGenerateReqInput,
+)
+from sglang.srt.managers.mm_utils import (
+    _active_mm_items,
+    _embed_mm_inputs_with_split,
+    embed_mm_inputs,
+    strip_mm_features_for_pp_relay,
+)
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
     MultimodalDataItem,
     MultimodalInputs,
+    MultimodalProcessorOutput,
 )
+from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.model_executor.forward_batch_info import _build_forward_token_modalities
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    CUDA_IPC_FEATURE_COPY_EVENT_KEY,
+    CudaIpcTensorTransportProxy,
+)
+from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+from sglang.srt.observability.trace import TraceReqContext
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session, SessionController
@@ -56,6 +75,9 @@ def _recv(
             replace=False,
             drop_previous_output=False,
             share_history=share_history,
+            evict_attention_to=None,
+            evict_attention_keep_first_token_ids=None,
+            mrope_positions=None,
         ),
         sampling_params=SamplingParams(max_new_tokens=max_new_tokens),
         lora_id=None,
@@ -67,6 +89,7 @@ def _recv(
         return_sampling_mask=False,
         sampling_logprobs_mode="selected",
         require_reasoning=False,
+        initial_reasoning_state=None,
         return_hidden_states=False,
         return_routed_experts=False,
         routed_experts_start_len=0,
@@ -109,6 +132,21 @@ class TestSessionTokenShare(CustomTestCase):
         req.refresh_fill_ids()
         req.output_ids.extend(output[baked:])
         self.session.finish_req(req)
+
+    def test_session_turns_keep_their_own_trace_context(self):
+        first_trace = MagicMock(spec=TraceReqContext, tracing_enable=True)
+        first_input = _recv("first", [1, 2])
+        first_input.time_stats = APIServerReqTimeStats(trace_ctx=first_trace)
+        first = self.session.create_req(first_input, tokenizer=None, vocab_size=VOCAB)
+        self._decode_and_finish(first, [3])
+
+        second_trace = MagicMock(spec=TraceReqContext, tracing_enable=True)
+        second_input = _recv("second", [4])
+        second_input.time_stats = APIServerReqTimeStats(trace_ctx=second_trace)
+        second = self.session.create_req(second_input, tokenizer=None, vocab_size=VOCAB)
+
+        self.assertIs(first.time_stats.trace_ctx, first_trace)
+        self.assertIs(second.time_stats.trace_ctx, second_trace)
 
     def test_offset_branch_keeps_only_whole_media_before_the_cut(self):
         session = Session(capacity_of_str_len=0, session_id="s", streaming=False)
@@ -360,7 +398,11 @@ class TestSessionTeardown(CustomTestCase):
         self.controller = SessionController(MagicMock())
         self.controller.open(
             SimpleNamespace(
-                session_id="s", capacity_of_str_len=0, streaming=False, timeout=None
+                session_id="s",
+                capacity_of_str_len=0,
+                streaming=False,
+                timeout=None,
+                attention_eviction=False,
             )
         )
         self.session = self.controller.get("s")
@@ -644,6 +686,332 @@ class TestSessionFork(CustomTestCase):
         with get_parallel().override(tp_rank=0):
             self.assertIsNone(self._fork([99], at="r1", offset=-2).to_finish)
             self.assertIsNotNone(self._fork([99], at="r1", offset=-3).to_finish)
+
+
+class TestStreamingSessionMmFeatureRelease(CustomTestCase):
+    def _append_image_turn(
+        self,
+        session: Session,
+        rid: str,
+        *,
+        num_tokens: int = 8,
+        has_causal: bool = True,
+        image_offsets=None,
+        with_extras: bool = False,
+    ):
+        req = session.create_req(
+            _recv(rid, list(range(num_tokens))), tokenizer=None, vocab_size=VOCAB
+        )
+        start = len(req.origin_input_ids) - num_tokens
+        extra = (
+            {
+                "patch_pixel_values": torch.ones((4, 256), dtype=torch.uint8),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.int64),
+            }
+            if with_extras
+            else {}
+        )
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(start + 1, start + 3)],
+            feature=torch.ones(1024, dtype=torch.uint8),
+            precomputed_embeddings=torch.ones(2, 4),
+            model_specific_data=extra,
+        )
+        item.set_pad_value()
+        evt = None
+        if with_extras:
+            evt = MagicMock()
+            evt.query.return_value = False
+            item.model_specific_data[CUDA_IPC_FEATURE_COPY_EVENT_KEY] = evt
+        mm = MultimodalInputs(
+            mm_items=[item],
+            has_causal_image_positions=has_causal,
+            image_offsets=image_offsets,
+            image_pad_len=[3] if image_offsets is not None else None,
+        )
+        req.extend_image_inputs(mm)
+        req.output_ids.extend([99, 100])
+        req.finished_reason = FINISH_LENGTH(length=2)
+        session.finish_req(req)
+        return req, item, evt
+
+    def test_evicts_committed_media_beyond_window_preserving_identity_and_extras(self):
+        session = Session(
+            capacity_of_str_len=0,
+            session_id="s",
+            streaming=True,
+            max_retained_mm_items=2,
+        )
+        items, events, identities = [], [], []
+        for step in range(5):
+            req, item, evt = self._append_image_turn(
+                session, f"r{step}", with_extras=True
+            )
+            self.assertEqual(req._session_mm_items, [])
+            items.append(item)
+            events.append(evt)
+            identities.append((item.identity, item.hash, item.pad_value))
+            session.release_committed_mm_features(len(req.origin_input_ids) + 2)
+
+        # turns 0..2 evicted (window keeps newest 2: turns 3..4)
+        for item, evt, (ident, h, pv) in zip(items[:3], events[:3], identities[:3]):
+            self.assertTrue(item.session_mm_released)
+            self.assertIsNone(item.feature)
+            self.assertIsNone(item.precomputed_embeddings)
+            self.assertNotIn("patch_pixel_values", item.model_specific_data)
+            self.assertIn("image_grid_thw", item.model_specific_data)
+            self.assertEqual((item.identity, item.hash, item.pad_value), (ident, h, pv))
+            evt.synchronize.assert_called_once()
+        for item in items[3:]:
+            self.assertFalse(item.session_mm_released)
+            self.assertIsNotNone(item.feature)
+
+        # proxy + pool lease on evicted committed item are released cleanly
+        s0 = Session(
+            capacity_of_str_len=0,
+            session_id="s0",
+            streaming=True,
+            max_retained_mm_items=0,
+        )
+        req0 = s0.create_req(
+            _recv("r0", list(range(10))), tokenizer=None, vocab_size=VOCAB
+        )
+        proxy = MagicMock(spec=CudaIpcTensorTransportProxy, consumer_count=1)
+        p_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 3)],
+            feature=proxy,
+            hash=11,
+            pad_value=22,
+        )
+        p_item.set_identity(b"\x01" * 32)
+        p_item.set_embedding_pool_lease(object())
+        req0.extend_image_inputs(MultimodalInputs(mm_items=[p_item]))
+        req0.output_ids.extend([99])
+        req0.finished_reason = FINISH_LENGTH(length=1)
+        s0.finish_req(req0)
+        # item_end=3 >= committed_prefix_len=3 stays retained; >=4 releases
+        self.assertEqual(s0.release_committed_mm_features(3), 0)
+        self.assertEqual(s0.release_committed_mm_features(4), 1)
+        proxy.release_without_reconstruction.assert_called_once_with(1)
+        self.assertIsNone(p_item.get_embedding_pool_lease())
+
+        last_req = session.turns["r4"]
+        last_req.bind_multimodal_cache_namespace()
+        self.assertIsNotNone(last_req.cache_salt)
+
+    def test_skips_eviction_for_non_streaming_non_causal_llava_and_unsupported(self):
+        cases = (
+            ("non_streaming", dict(streaming=False), dict()),
+            ("non_causal", dict(streaming=True), dict(has_causal=False)),
+            ("llava_offsets", dict(streaming=True), dict(image_offsets=[1])),
+            (
+                "unsupported_impl",
+                dict(streaming=True, mm_eviction_supported=False),
+                dict(),
+            ),
+        )
+        for label, skw, tkw in cases:
+            with self.subTest(label):
+                s = Session(
+                    capacity_of_str_len=0,
+                    session_id=label,
+                    max_retained_mm_items=0,
+                    **skw,
+                )
+                _, item, _ = self._append_image_turn(s, "r0", **tkw)
+                self.assertEqual(s.release_committed_mm_features(100), 0)
+                self.assertIsNotNone(item.feature)
+
+    def test_retract_keeps_session_mm_items_for_queued_abort_cleanup(self):
+        session = Session(
+            capacity_of_str_len=0,
+            session_id="s",
+            streaming=True,
+            max_retained_mm_items=0,
+        )
+        req = session.create_req(
+            _recv("r0", list(range(8))), tokenizer=None, vocab_size=VOCAB
+        )
+        proxy = MagicMock(spec=CudaIpcTensorTransportProxy, consumer_count=1)
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 2)],
+            feature=proxy,
+            hash=1,
+            pad_value=2,
+        )
+        item.set_identity(b"\x02" * 32)
+        req.extend_image_inputs(MultimodalInputs(mm_items=[item]))
+        session.finish_req(req)  # retraction leaves finished_reason=None
+        self.assertEqual(req._session_mm_items, [item])
+        req.release_mm_inputs_on_abort()
+        proxy.release_without_reconstruction.assert_called_once_with(1)
+        self.assertEqual(req._session_mm_items, [])
+
+    def test_fail_closed_on_prefix_loss_and_fork_boundary_guards(self):
+        class _StubCache:
+            def __init__(self, reusable: int):
+                self.reusable = reusable
+
+            def streaming_session_reusable_prefix_len(self, session_id: str) -> int:
+                return self.reusable
+
+        cache = _StubCache(reusable=100)
+        ctrl = SessionController(cache)
+        ctrl.open(
+            OpenSessionReqInput(session_id="s", capacity_of_str_len=0, streaming=True)
+        )
+        s = ctrl.get("s")
+        s.max_retained_mm_items = 0
+        req0, _, _ = self._append_image_turn(s, "r0")
+        s.release_committed_mm_features(len(req0.origin_input_ids) + 2)
+
+        with get_parallel().override(tp_rank=0):
+            # fork across released media aborts; clean fork before released item resets boundary
+            fork_bad = s.create_req(
+                _recv("fb", [7], parent="r0", offset=-1),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+            self.assertIsInstance(fork_bad.to_finish, FINISH_ABORT)
+            self.assertIn("features were released", fork_bad.to_finish.message)
+
+            live = MultimodalDataItem(
+                modality=Modality.IMAGE, offsets=[(1, 2)], feature=torch.ones(16)
+            )
+            live.set_pad_value()
+            released = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                offsets=[(12, 14)],
+                feature=None,
+                session_mm_released=True,
+            )
+            released.set_identity(b"\x09" * 32)
+            view = Session._fork_media(
+                MultimodalInputs(mm_items=[live, released], released_mm_before_pos=15),
+                end=6,
+                fork_len=8,
+            )
+            self.assertEqual(view.released_mm_before_pos, 0)
+            self.assertEqual(len(view.mm_items), 1)
+
+            # append succeeds while reusable prefix covers released boundary, rejects after shrink/flush
+            ok = s.create_req(_recv("r1", [1, 2]), tokenizer=None, vocab_size=VOCAB)
+            self.assertIsNone(ok.to_finish)
+            s.abort_req()
+            cache.reusable = 0
+            rej = s.create_req(_recv("r2", [1, 2]), tokenizer=None, vocab_size=VOCAB)
+            self.assertIsInstance(rej.to_finish, FINISH_ABORT)
+            self.assertIn("reusable KV prefix no longer covers", rej.to_finish.message)
+            cache.reusable = 100
+            ctrl.on_cache_reset()
+            rej2 = s.create_req(_recv("r3", [1, 2]), tokenizer=None, vocab_size=VOCAB)
+            self.assertIsInstance(rej2.to_finish, FINISH_ABORT)
+
+    def test_embed_mm_inputs_skips_released_items_and_keeps_live_dp_non_owner(self):
+        released_v = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            offsets=[(1, 2), (4, 5)],
+            feature=None,
+            session_mm_released=True,
+        )
+        released_v.set_identity(b"\x10" * 32)
+        dp_non_owner = MultimodalDataItem(
+            modality=Modality.VIDEO, offsets=[(7, 8)], feature=None
+        )
+        dp_non_owner.set_identity(b"\x15" * 32)
+        expected = torch.arange(2 * 8, dtype=torch.float32).reshape(2, 8)
+        precomp = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(12, 13)],
+            feature=None,
+            precomputed_embeddings=expected,
+        )
+        precomp.set_identity(b"\x20" * 32)
+
+        mm_dp = MultimodalInputs(
+            mm_items=[released_v, dp_non_owner], released_mm_before_pos=6
+        )
+        # prefix >= released_mm_before_pos skips offset scans on released items
+        self.assertEqual(_active_mm_items(mm_dp, extend_prefix_len=6), [dp_non_owner])
+        # prefix < released_mm_before_pos falls back to per-item offset check
+        self.assertEqual(
+            _active_mm_items(mm_dp, extend_prefix_len=3), [released_v, dp_non_owner]
+        )
+
+        mm_pre = MultimodalInputs(
+            mm_items=[released_v, precomp], im_token_id=9, released_mm_before_pos=6
+        )
+        input_ids = torch.tensor(
+            [1, 2, *precomp.padding_sequence(2), 3, 4], dtype=torch.long
+        )
+        emb = torch.nn.Embedding(16, 8)
+
+        def fail_vit(_items):
+            raise AssertionError("raw ViT path must not run for precomputed items")
+
+        out, _ = embed_mm_inputs(
+            mm_inputs_list=[mm_pre],
+            extend_prefix_lens=[10],
+            extend_seq_lens=[6],
+            input_ids=input_ids.clone(),
+            input_embedding=emb,
+            data_embedding_func_mapping={Modality.IMAGE: fail_vit},
+        )
+        torch.testing.assert_close(out[2:4], expected)
+
+        with patch.object(
+            mm_schedule, "embedding_cache", MultiModalStaticCache(max_size=0)
+        ):
+            out_split, _ = _embed_mm_inputs_with_split(
+                mm_inputs_list=[mm_pre],
+                extend_prefix_lens=[10],
+                extend_seq_lens=[6],
+                input_ids=input_ids.clone(),
+                forward_batch=SimpleNamespace(
+                    extend_seq_lens_cpu=[6], mm_inputs=[mm_pre]
+                ),
+                input_embedding=emb,
+                data_embedding_func_mapping={Modality.IMAGE: fail_vit},
+            )
+        torch.testing.assert_close(out_split[2:4], expected)
+
+    def test_adjust_mm_offsets_copy_items_preserves_turn_local_offsets_for_pp_relay(
+        self,
+    ):
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 4)],
+            feature=torch.ones(64, dtype=torch.uint8),
+            hash=777,
+        )
+        item.set_pad_value()
+        wire_req = TokenizedGenerateReqInput(
+            rid="r1",
+            input_text="",
+            input_ids=list(range(8)),
+            mm_inputs=MultimodalProcessorOutput(
+                input_ids=list(range(8)), mm_items=[item]
+            ),
+            sampling_params=SamplingParams(max_new_tokens=2),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            input_embeds=None,
+            token_type_ids=None,
+        )
+        mm_stage0 = MultimodalInputs.from_processor_output(wire_req.mm_inputs)
+        SessionController.adjust_mm_offsets(
+            10, mm_stage0, array("q", range(18)), copy_items=True
+        )
+        self.assertEqual(mm_stage0.mm_items[0].offsets, [(11, 14)])
+        [stage1_wire_req] = strip_mm_features_for_pp_relay([wire_req])
+        self.assertEqual(stage1_wire_req.mm_inputs.mm_items[0].offsets, [(1, 4)])
+        self.assertIsNone(stage1_wire_req.mm_inputs.mm_items[0].feature)
 
 
 if __name__ == "__main__":

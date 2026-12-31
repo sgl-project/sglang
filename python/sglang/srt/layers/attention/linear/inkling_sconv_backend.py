@@ -68,6 +68,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
 )
 from sglang.srt.layers.attention.linear.short_conv_backend import ShortConvAttnBackend
 from sglang.srt.layers.attention.linear.utils import (
+    request_scratch_rows,
     select_verify_intermediate_state_indices,
     verify_scratch_source_rows,
 )
@@ -334,13 +335,15 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
             units = buf[:n]
         self._request_units = units
         if need_scratch:
+            # Padded requests write the request sub-pool's padding unit.
             rows = self._graph_verify_scratch_rows
             if n <= rows.shape[0]:
-                torch.clamp(units, min=0, out=rows[:n])
+                request_scratch_rows(units, self._request_ids, out=rows[:n])
                 self._verify_scratch_rows = rows[:n]
             else:
-                # Padded requests write the sink unit 0.
-                self._verify_scratch_rows = units.clamp(min=0)
+                self._verify_scratch_rows = request_scratch_rows(
+                    units, self._request_ids
+                )
 
     def _prepare_track_indices(self, forward_batch: ForwardBatch):
         # Every metadata view must explicitly provide virtual IDs or None.
@@ -415,6 +418,10 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
             his_kwargs = dict(his_mode=HIS_ONES, draft_token_num=draft_token_num)
         else:
             T = forward_batch.extend_num_tokens
+            if not on_graph_path and forward_batch.forward_mode.is_draft_extend_v2():
+                # DP padding grows the fused kernel's token grid while
+                # extend_num_tokens still counts only the live draft tokens.
+                T = forward_batch.input_ids.shape[0]
             spec_info = forward_batch.spec_info
             if (
                 isinstance(spec_info, EagleDraftExtendInput)
@@ -664,6 +671,7 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
         if mamba_track_indices is not None:
             assert state_slots.track is not None
             mamba_track_indices = state_slots.track[:bs]
+        by_request_unit = self.state_pool.verify_scratch_by_request_unit
         scatter_mamba_states_after_mtp_verify(
             self.state_pool.get_speculative_mamba2_params_all_layers(),
             state_slots.working[:bs],
@@ -671,10 +679,11 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
             mamba_track_indices,
             mamba_steps_to_track,
             verify_scratch_source_rows(
-                by_request_unit=self.state_pool.verify_scratch_by_request_unit,
+                by_request_unit=by_request_unit,
                 state_slots=state_slots,
                 request_rows=req_pool_indices,
                 num_requests=bs,
+                request_ids=self._request_ids if by_request_unit else None,
             ),
         )
 
@@ -726,6 +735,9 @@ class InklingShortConvHybridAttnBackend(ShortConvHybridAttnBackend):
     capability surface stays visible through the wrapper; and the MTP-verify commit
     is Inkling's own, not the generic mamba scatter.
     """
+
+    # The convolution sequence map covers padded tokens even on full-attention layers.
+    replan_draft_extend_after_padding = True
 
     @property
     def supports_draft_extend_metadata_staging(self) -> bool:

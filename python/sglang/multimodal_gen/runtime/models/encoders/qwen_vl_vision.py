@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from sglang.multimodal_gen.configs.attention_roles import AttentionRole
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     get_attn_backend,
+    get_component_attn_backend_context,
     get_component_forced_attn_backend,
     get_component_forced_attn_backend_for_role,
     get_global_forced_attn_backend,
@@ -20,34 +21,74 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.distributed.utils import divide
-from sglang.srt.layers.attention.vision import VisionAttention, VisionAttentionBackend
+from sglang.srt.layers.attention.vision import (
+    VisionAttention,
+    VisionAttentionBackend,
+    VisionAttentionMetadata,
+)
 from sglang.srt.runtime_context import get_parallel
 
 logger = init_logger(__name__)
 
 
-@dataclass(frozen=True)
-class PackedSequenceMetadata:
-    """The `forward_metadata` the backends below read, shared by every layer."""
+@dataclass
+class PackedSequenceMetadata(VisionAttentionMetadata):
+    """The `forward_metadata` the backends below read, and SRT's vision kernels
+    too; bounds go to the host once."""
 
-    cu_seqlens: torch.Tensor
-    cu_seqlens_host: tuple[int, ...]
-    max_seqlen: int
+    cu_seqlens_host: tuple[int, ...] = ()
 
     @classmethod
     def from_bounds(
         cls, bounds: list[int], device: torch.device
     ) -> PackedSequenceMetadata:
-        """From the host segment bounds (cu_seqlens)."""
+        cu_seqlens = torch.tensor(bounds, dtype=torch.int32).to(
+            device, non_blocking=True
+        )
+        return cls._from_bounds(cu_seqlens, tuple(bounds))
+
+    @classmethod
+    def for_layout(
+        cls,
+        cu_seqlens: torch.Tensor,
+        *,
+        max_seqlen: int,
+        host_ends: Optional[list[int]],
+    ) -> PackedSequenceMetadata:
+        bounds = tuple(cu_seqlens.tolist()) if host_ends is None else (0, *host_ends)
+        return cls._from_bounds(cu_seqlens, bounds)
+
+    @classmethod
+    def _from_bounds(
+        cls, cu_seqlens: torch.Tensor, bounds: tuple[int, ...]
+    ) -> PackedSequenceMetadata:
         return cls(
-            cu_seqlens=torch.tensor(bounds, dtype=torch.int32).to(
-                device, non_blocking=True
-            ),
-            cu_seqlens_host=tuple(bounds),
+            cu_seqlens=cu_seqlens,
+            seq_lens=cu_seqlens[1:] - cu_seqlens[:-1],
             max_seqlen=max(
                 stop - start for start, stop in zip(bounds[:-1], bounds[1:])
             ),
+            actual_seq_lengths_cpu=list(bounds[1:]),
+            cu_seqlens_host=bounds,
         )
+
+
+def _measures_vision_backends() -> bool:
+    """`--enable-attention-backend-autotune` times the vision tower's kernels as
+    well, unless a backend was named."""
+    context = get_component_attn_backend_context()
+    if context is not None and context.require_backend_selection:
+        return False
+    if get_global_forced_attn_backend() is not None:
+        return False
+    try:
+        server_args = get_global_server_args()
+    except ValueError:  # no ServerArgs (unit tests, tooling)
+        return False
+    return (
+        server_args.enable_attention_backend_autotune
+        and not server_args.is_arg_explicitly_set("attention_backend")
+    )
 
 
 class _PackedVarlenAttention(VisionAttentionBackend):
@@ -170,6 +211,7 @@ def qwen_vl_vision_attention(
     prefix: str,
     model_name: str,
     allow_fa3: bool = False,
+    allow_autotune: bool = True,
     quant_config: Any = None,
     replicated: bool = False,
 ) -> VisionAttention:
@@ -199,4 +241,5 @@ def qwen_vl_vision_attention(
         use_data_parallel=replicated,
         eager_rotary=True,
         packed_input=True,
+        measure_backends=allow_autotune and _measures_vision_backends(),
     )

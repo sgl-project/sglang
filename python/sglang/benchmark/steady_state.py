@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 import numpy as np
 
 from sglang.benchmark.result_table import print_end, print_rows, print_title
+from sglang.benchmark.traffic_metrics import retokenize_output_len
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -103,6 +104,9 @@ def find_steady_state_window(
 
 
 def _token_timestamps(output: RequestFuncOutput) -> List[float]:
+    # The fallback length may be a request cap, not a reported token count.
+    if output.ttft == 0.0 and not output.itl and output.output_len_reported:
+        return [output.start_time + output.latency]
     timestamps = [output.start_time + output.ttft]
     for inter_token_latency in output.itl:
         timestamps.append(timestamps[-1] + inter_token_latency)
@@ -175,12 +179,7 @@ def calculate_steady_state_metrics(
 
     output_lens = [output.output_len if output.success else 0 for output in outputs]
     retokenized_output_lens = [
-        (
-            len(tokenizer.encode(output.generated_text, add_special_tokens=False))
-            if output.success
-            else 0
-        )
-        for output in outputs
+        retokenize_output_len(output, tokenizer) for output in outputs
     ]
     total_output, total_output_retokenized, token_events = _output_tokens_in_window(
         outputs,

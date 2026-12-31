@@ -306,45 +306,37 @@ def set_default_server_args(args: "ServerArgs"):
             )
 
 
-def _patch_npu_seed_trace_rules():
-    """Keep aliased CUDA/NPU seed functions consistent with Dynamo's RNG rules."""
-    try:
-        from torch._dynamo import trace_rules
-        from torch._dynamo.variables import (
-            SkipFunctionVariable,
-            TorchInGraphFunctionVariable,
-        )
-        from torch_npu.dynamo.trace_rule import (
-            torch_non_c_binding_in_graph_functions_npu as npu_rules,
-        )
-    except ImportError:
-        # Older torch_npu releases do not register aliases through this rule map.
-        return
+def _with_npu_models(init_runtime):
+    init_once = _call_once(init_runtime)
 
-    changed = False
-    for name in ("manual_seed", "manual_seed_all"):
-        npu_name = f"torch.npu.random.{name}"
-        if npu_rules.get(npu_name) is TorchInGraphFunctionVariable and any(
-            trace_rules.manual_torch_name_rule_map.get(f"{prefix}.{name}")
-            is SkipFunctionVariable
-            and getattr(module, name) is getattr(torch.npu.random, name)
-            for prefix, module in (
-                ("torch.cuda", torch.cuda),
-                ("torch.cuda.random", torch.cuda.random),
-            )
+    @functools.wraps(init_runtime)
+    def initialize():
+        init_once()
+        # ModelRunner imports this module before the worker publishes its
+        # config. Parallel bootstrap calls us again with the target selected.
+        from sglang.srt.runtime_context import (
+            get_context,
+            get_exec,
+            process_model_config,
+        )
+
+        if (
+            get_context().is_config_namespace_published("exec")
+            and get_exec().kernel.attention_backend == "dsv4"
         ):
-            # CUDA's top-level and random entries may alias different functions.
-            # Patch the source dict to also cover lazy NPU rule registration.
-            npu_rules[npu_name] = SkipFunctionVariable
-            changed = True
-    if changed:
-        trace_rules.clear_lru_cache()
+            from sglang.srt.hardware_backend.npu.dsv4.bf16_weights import (
+                maybe_configure_bf16,
+            )
+
+            maybe_configure_bf16(process_model_config())
+
+    return initialize
 
 
-@_call_once
+@_with_npu_models
 def init_npu_backend():
     """
-    Initialize NPU backend. This function should be called only once.
+    Initialize the process runtime once and register worker models when configured.
     """
 
     assert _is_npu, "NPU backend initialization called on non-NPU device."
@@ -373,8 +365,6 @@ def init_npu_backend():
     if "sglang.multimodal_gen" not in sys.modules:
         from torch_npu.contrib import transfer_to_npu  # noqa: F401
 
-        _patch_npu_seed_trace_rules()
-
         # Re-mock torch.cuda.is_available cuz transfer_to_npu mocks it True
         torch.cuda.is_available = lambda: False
         torch.cuda.get_device_capability = lambda device=None: (0, 0)
@@ -386,6 +376,9 @@ def init_npu_backend():
         # The SoC query initializes NPU state; defer it until device selection.
         torch_npu.npu._lazy_call(configure_internal_format)
     torch_npu.npu.set_compile_mode(jit_compile=False)
+
+    # Register the expert format and runner contract before MoE layer construction.
+    from sglang.srt.hardware_backend.npu.moe import paged_experts  # noqa: F401
 
 
 def _is_nz_aligned(tensor: torch.Tensor) -> bool:
@@ -487,6 +480,106 @@ def npu_format_cast(
     from sgl_kernel_npu.operators.data_move import format_cast
 
     return format_cast(tensor, acl_format.value)
+
+
+_NZ_CLONE_LIMIT_BYTES = 64 * 1024 * 1024
+
+
+def _nz_expert_window(dst: torch.Tensor) -> torch.Tensor:
+    """Restrict NZ conversion to this window of complete expert blocks."""
+    import torch_npu
+
+    storage = dst.untyped_storage()
+    full = torch_npu._C._tensor_construct_from_storage(storage)
+    # Keep the original view unless the physical expert boundaries are known.
+    if (
+        full.ndim != 3
+        or len(full) == len(dst)
+        or full.dtype != dst.dtype
+        or not full.is_contiguous()
+        or full.stride() != dst.stride()
+        or full.size(2) != dst.size(2)
+        or not full.numel()
+        or full.stride(0) != full.size(1) * full.size(2)
+    ):
+        return dst
+
+    # Offsets count logical elements, while NZ storage may include padding.
+    first, offset = divmod(dst.storage_offset(), full.stride(0))
+    row, col = divmod(offset, full.size(2))
+    end = first + len(dst)
+    physical = torch.ops.npu.get_storage_size(full)
+    if (
+        col
+        or end > len(full)
+        or row + dst.size(1) > full.size(1)
+        or physical < full.numel()
+        or physical % len(full)
+        or physical * full.element_size() > storage.nbytes()
+    ):
+        return dst
+
+    expert_bytes = physical // len(full) * full.element_size()
+    window = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
+        dict(
+            dtype=full.dtype,
+            size=(len(dst), *full.shape[1:]),
+            stride=full.stride(),
+            storage_offset=0,
+            npu_format=NPUACLFormat.ACL_FORMAT_FRACTAL_NZ.value,
+        ),
+        storage[first * expert_bytes : end * expert_bytes],
+    )
+    window = window.narrow(1, row, dst.size(1))
+    logger.info_once("Using expert-windowed NZ conversion for MoE w13 weight updates.")
+    return window
+
+
+def load_moe_w13(
+    expert_data: torch.Tensor,
+    loaded_weight: torch.Tensor,
+    shard_dim: int,
+) -> None:
+    """Zero logical padding before handling the physical NZ layout."""
+    if (
+        loaded_weight.dim() == expert_data.dim()
+        and shard_dim < expert_data.dim()
+        and loaded_weight.shape[shard_dim] < expert_data.shape[shard_dim]
+    ):
+        loaded_size = loaded_weight.shape[shard_dim]
+        expert_data.narrow(
+            shard_dim, loaded_size, expert_data.shape[shard_dim] - loaded_size
+        ).zero_()
+        expert_data = expert_data.narrow(shard_dim, 0, loaded_size)
+
+    copy_moe_w13(dst=expert_data, src=loaded_weight)
+
+
+def copy_moe_w13(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Materialize flat views before copying into a fused NZ gate/up weight."""
+    if (
+        src.device.type != "npu"
+        or dst.device.type != "npu"
+        or torch.ops.npu.get_npu_format(dst) != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
+    ):
+        dst.copy_(src)
+        return
+
+    import torch_npu
+
+    # Even a contiguous BF16 view can retain a 1D storage descriptor.
+    base = torch_npu._C._tensor_construct_from_storage(src.untyped_storage())
+    if base.ndim != 1 and base.dtype == src.dtype:
+        dst.copy_(src)
+    elif src.ndim == 3 and src.shape == dst.shape and src.numel():
+        # TP leaves the expert axis intact. Bound both the clone and NZ conversion.
+        count = max(1, _NZ_CLONE_LIMIT_BYTES // src[0].nbytes)
+        for out, weight in zip(dst.split(count), src.split(count), strict=True):
+            _nz_expert_window(out).copy_(
+                weight.clone(memory_format=torch.contiguous_format)
+            )
+    else:
+        dst.copy_(src.clone(memory_format=torch.contiguous_format))
 
 
 def get_indexer_weight_stream():

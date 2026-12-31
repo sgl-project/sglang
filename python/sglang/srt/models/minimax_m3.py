@@ -114,10 +114,11 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.model_loader.auto_loader import WeightsMapper
+from sglang.srt.model_loader.auto_loader import LLAMA_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
+    resolve_expert_param_name,
 )
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
     mxfp8_linear_scale_alias,
@@ -405,11 +406,20 @@ class MiniMaxM3MLP(nn.Module):
         return x
 
 
-_SHARED_OVERLAP_RESERVED_SMS = 16
+def _get_minimax_m3_moe_cls():
+    if _is_gfx95_supported:
+        return _hip.moe_cls()
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.minimax_m3 import SailMiniMaxM3MoE
+
+        return SailMiniMaxM3MoE
+    return MiniMaxM3MoE
 
 
 class MiniMaxM3MoE(nn.Module):
     """MiniMax MoE implementation using DeepEP for Expert Parallel support."""
+
+    _shared_overlap_reserved_sms = 16
 
     def __init__(
         self,
@@ -579,6 +589,7 @@ class MiniMaxM3MoE(nn.Module):
         residual: Optional[torch.Tensor] = None,
         next_norm: Optional[nn.Module] = None,
         next_attn_mxfp8_layout: Optional[str] = None,
+        mask_routes=None,
     ):
         from sglang.srt.layers.moe.mega_moe import (
             _mega_moe_mma_type,
@@ -636,6 +647,8 @@ class MiniMaxM3MoE(nn.Module):
                 ),
             )
             topk_ids, topk_weights = output.topk_ids, output.topk_weights
+            if mask_routes is not None:
+                topk_ids, topk_weights = mask_routes(topk_ids, topk_weights)
         if trtllm_decode:
             if not num_tokens:
                 return hidden_states, None
@@ -673,7 +686,7 @@ class MiniMaxM3MoE(nn.Module):
             activation=self.experts._minimax_activation,
             activation_clamp=self.config.swiglu_limit,
             min_reserved_num_sms=(
-                _SHARED_OVERLAP_RESERVED_SMS if reserve_shared_sms else 0
+                self._shared_overlap_reserved_sms if reserve_shared_sms else 0
             ),
             combine_epilogue=combine_epilogue,
             buf=staged_buf,
@@ -1302,7 +1315,6 @@ class MiniMaxM3Attention(nn.Module):
             self.is_sparse_attention_layer
             and self.disable_index_value
             and _has_aiter_fused_qknorm
-            and envs.SGLANG_M3_USE_AITER_FUSED_QKNORM.get()
             and self.qk_norm_type == "per_head"
             and self.use_gemma_norm
             and self.head_dim == 128
@@ -2044,7 +2056,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.is_layer_sparse = self._is_layer_sparse(config, layer_id)
 
         if self.is_layer_sparse:
-            self.mlp = (_hip.moe_cls() if _is_gfx95_supported else MiniMaxM3MoE)(
+            self.mlp = _get_minimax_m3_moe_cls()(
                 config=config,
                 layer_id=layer_id,
                 quant_config=quant_config,
@@ -2418,6 +2430,38 @@ class MiniMaxM3Model(nn.Module):
         return hidden_states, aux_hidden_states
 
 
+def minimax_m3_stacked_params_mapping(text_config) -> list:
+    # Leading dots keep projection names distinct from sparse index projections.
+    mapping = list(LLAMA_STACKED_MAPPING.mappings)
+    if getattr(text_config, "sparse_attention_config", None) is not None:
+        mapping += [
+            (".index_qkv_proj", ".index_q_proj", "q"),
+            (".index_qkv_proj", ".index_k_proj", "k"),
+            (".index_qkv_proj", ".index_v_proj", "v"),
+        ]
+    return mapping
+
+
+def minimax_m3_expert_quantization_disable_reason(text_config, quant_config):
+    if not getattr(text_config, "n_shared_experts", None):
+        return "No shared experts are defined in the config."
+    if quant_config is not None and quant_config.get_name() in (
+        "modelopt_mixed",
+        "minimax_m3_nvfp4",
+    ):
+        return (
+            "Shared and routed experts may use different quantization formats "
+            "in mixed-precision checkpoints."
+        )
+    if quant_config is not None and not quant_config.can_fuse_shared_expert():
+        return (
+            "Quantization keeps shared experts at a higher precision than the "
+            "routed experts, so they cannot be fused into the quantized "
+            "routed-expert path."
+        )
+    return None
+
+
 class MiniMaxM3SparseForCausalLM(nn.Module):
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={".block_sparse_moe.": ".mlp."}
@@ -2471,22 +2515,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """Why this checkpoint cannot fuse its shared expert, or None. Asked by
         the loader before any layer is built."""
-        if not getattr(hf_config, "n_shared_experts", None):
-            return "No shared experts are defined in the config."
-        if quant_config is not None and quant_config.get_name() in (
-            "modelopt_mixed",
-            "minimax_m3_nvfp4",
-        ):
-            return (
-                "Shared and routed experts may use different quantization formats "
-                "in mixed-precision checkpoints."
-            )
-        if quant_config is not None and not quant_config.can_fuse_shared_expert():
-            return (
-                "Quantization keeps shared experts at a higher precision than the "
-                "routed experts, so they cannot be fused into the quantized "
-                "routed-expert path."
-            )
+        reason = minimax_m3_expert_quantization_disable_reason(hf_config, quant_config)
+        if reason is not None:
+            return reason
         if not (_is_cuda or _is_hip):
             return "Shared experts fusion currently requires CUDA or ROCm devices."
         if _is_cuda and (_device_sm is not None) and (_device_sm < 80):
@@ -2575,23 +2606,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         """Load model weights with proper mapping for MiniMax architecture."""
 
-        stacked_params_mapping = [
-            # Leading "." on ".qkv_proj" prevents it from falsely matching the sparse
-            # index_q/k/v_proj weights (remapped separately below).
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            (".gate_up_proj", ".gate_proj", 0),
-            (".gate_up_proj", ".up_proj", 1),
-        ]
-
-        # Value-disabled layers have no ".index_v_proj" weight, so that entry never matches.
-        if getattr(self.config, "sparse_attention_config", None) is not None:
-            stacked_params_mapping += [
-                (".index_qkv_proj", ".index_q_proj", "q"),
-                (".index_qkv_proj", ".index_k_proj", "k"),
-                (".index_qkv_proj", ".index_v_proj", "v"),
-            ]
+        stacked_params_mapping = minimax_m3_stacked_params_mapping(self.config)
 
         expert_params_mapping = FusedMoE.make_expert_params_mapping(
             ckpt_gate_proj_name="w1",
@@ -2669,6 +2684,8 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
                     is_expert_weight = True
 
                     name = name.replace(weight_name, param_name)
+                    if get_platform().is_sail and get_moe_a2a_backend().is_megamoe():
+                        name = resolve_expert_param_name(name, params_dict) or name
                     if name not in params_dict:
                         continue
 

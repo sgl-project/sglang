@@ -4,7 +4,7 @@ import re
 from typing import Any, Dict, List, Tuple
 
 from sglang.srt.entrypoints.openai.protocol import Tool
-from sglang.srt.function_call.base_format_detector import BaseFormatDetector
+from sglang.srt.function_call.base_format_detector import InvokeFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     ToolCallItem,
@@ -18,7 +18,7 @@ from sglang.srt.function_call.utils import (
 logger = logging.getLogger(__name__)
 
 
-class MinimaxM2Detector(BaseFormatDetector):
+class MinimaxM2Detector(InvokeFormatDetector):
     """
     Detector for MiniMax M2 models.
     Assumes function call format:
@@ -35,12 +35,6 @@ class MinimaxM2Detector(BaseFormatDetector):
         self.tool_call_start_token: str = "<minimax:tool_call>"
         self.tool_call_end_token: str = "</minimax:tool_call>"
         self.tool_call_function_end_token: str = "</invoke>"
-        self.tool_call_function_regex = re.compile(
-            r"<invoke name=\"(.*?)</invoke>|<invoke name=\"(.*)$", re.DOTALL
-        )
-        self.tool_call_parameter_regex = re.compile(
-            r"<parameter name=\"(.*?)</parameter>|<parameter name=\"(.*?)$", re.DOTALL
-        )
         self._buf: str = ""
 
         # Streaming state variables
@@ -393,33 +387,6 @@ class MinimaxM2Detector(BaseFormatDetector):
             cursor = e + len(self.tool_call_end_token)
             calls.extend(self._parse_block(block, tools))
         return "".join(normal_parts), calls
-
-    def _parse_block(self, block: str, tools: List[Tool]) -> List[ToolCallItem]:
-        res: List[ToolCallItem] = []
-        for m in self.tool_call_function_regex.findall(block):
-            txt = m[0] if m[0] else m[1]
-            if '">' not in txt:
-                continue
-            idx = txt.index('">')
-            fname = txt[:idx].strip()
-            body = txt[idx + 2 :]
-            params: Dict[str, Any] = {}
-            for pm in self.tool_call_parameter_regex.findall(body):
-                ptxt = pm[0] if pm[0] else pm[1]
-                if '">' not in ptxt:
-                    continue
-                pidx = ptxt.index('">')
-                pname = ptxt[:pidx].strip()
-                pval = ptxt[pidx + 2 :].lstrip("\n").rstrip("\n")
-                params[pname] = self._parse_parameter(fname, pname, pval, tools)
-            raw = {"name": fname, "arguments": params}
-            try:
-                # TODO: fix idx in function call, the index for a function
-                # call will always be -1 in parse_base_json
-                res.extend(self.parse_base_json(raw, tools))
-            except Exception:
-                logger.warning("invalid tool call for %s dropped", fname)
-        return res
 
     def _parse_parameter(
         self, fname: str, pname: str, pval: str, tools: List[Tool]
