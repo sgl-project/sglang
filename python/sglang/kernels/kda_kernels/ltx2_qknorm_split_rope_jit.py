@@ -99,9 +99,6 @@ def _supported_side(
 ) -> bool:
     return (
         x.is_cuda
-        and cos.is_cuda
-        and sin.is_cuda
-        and weight.is_cuda
         and x.device == cos.device == sin.device == weight.device
         and x.dtype == torch.bfloat16
         and cos.dtype == torch.bfloat16
@@ -127,7 +124,7 @@ def _supported_side(
 
 
 def _is_sm100_or_newer(x: torch.Tensor) -> bool:
-    if not x.is_cuda or current_arch().cuda is None:
+    if not x.is_cuda or torch.version.cuda is None or current_arch().cuda is None:
         return False
     try:
         return torch.cuda.get_device_capability(x.device)[0] >= 10
@@ -136,7 +133,7 @@ def _is_sm100_or_newer(x: torch.Tensor) -> bool:
 
 
 def _is_sm90(x: torch.Tensor) -> bool:
-    return x.is_cuda and current_arch().is_sm(9, 0)
+    return x.is_cuda and torch.version.cuda is not None and current_arch().is_sm(9, 0)
 
 
 def can_use_ltx2_qknorm_split_rope_cuda(
@@ -192,20 +189,6 @@ def ltx2_qknorm_split_rope_cuda(
     head_dim: int,
     allow_sm90: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if not can_use_ltx2_qknorm_split_rope_cuda(
-        q,
-        q_cos,
-        q_sin,
-        q_weight,
-        k,
-        k_cos,
-        k_sin,
-        k_weight,
-        num_heads=num_heads,
-        head_dim=head_dim,
-        allow_sm90=allow_sm90,
-    ):
-        raise RuntimeError("unsupported input for LTX2 QKNorm split-RoPE CUDA")
     return _ltx2_qknorm_split_rope_custom_op(
         q,
         q_cos,

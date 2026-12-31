@@ -126,12 +126,13 @@ _SP_PAD_MASK_DISABLED = envs.SGLANG_DIFFUSION_DISABLE_SP_PAD_MASK
 # Backends the head-group pipeline runs against: each computes a head
 # independently, so a head group comes out as those heads do in the full call.
 # Supported backends: FlashAttention (Hopper), cuDNN SDPA (Blackwell),
-# and SubBlock sparse attention.
+# SubBlock sparse attention, and AITER (ROCm, with SGLANG_DIFFUSION_SDMA_A2A=1).
 PIPELINED_ATTENTION_BACKENDS = (
     AttentionBackendEnum.FA,
     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
     AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
     AttentionBackendEnum.FLASHINFER_CUTE_DSL,
+    AttentionBackendEnum.AITER,
 )
 
 
@@ -520,6 +521,9 @@ def apply_attention_backend_override(
     """Flip to a prepared impl (None = construction default); cannot fail."""
     if layer._required_attention_backend is not None:
         return
+    # Record the rank-uniform override target before resolving defaults or
+    # early-returning so ring agreement scopes stay identical across ranks.
+    layer._ring_backend_override = target
     target = target or layer._default_attn_backend
     if target is layer.backend:
         return
@@ -999,6 +1003,7 @@ class USPAttention(nn.Module):
     """
 
     _usp_a2a_stream = None
+    _ring_backend_override: AttentionBackendEnum | None = None
 
     def __init__(
         self,
@@ -1100,11 +1105,20 @@ class USPAttention(nn.Module):
         self.skip_sequence_parallel = skip_sequence_parallel
         self.enable_packed_qkv_input_a2a = bool(enable_packed_qkv_input_a2a)
         self._pipeline_declined: set = set()
+        self._ring_backend_override = None
+        self._ring_fused_cache: dict[tuple, bool] = {}
         self.sp_attention_mode, self.sp_attention_mode_is_auto = (
             _resolve_sp_attention_mode(
                 causal=causal, sparse_backend=self.backend.is_sparse
             )
         )
+
+    def _ring_agreement_cache(self) -> dict[tuple, bool]:
+        cache = self.__dict__.get("_ring_fused_cache")
+        if cache is None:
+            cache = {}
+            self._ring_fused_cache = cache
+        return cache
 
     def _get_usp_a2a_stream(self):
         if USPAttention._usp_a2a_stream is None:
@@ -1269,13 +1283,40 @@ class USPAttention(nn.Module):
                 raise NotImplementedError(
                     "Varlen USPAttention does not support ring parallelism yet."
                 )
-            qkv = torch.cat([q, k, v], dim=0)
-            qkv = _usp_input_all_to_all_varlen(qkv, seq_lens, head_dim=2)
-            qkv = self.attn_impl.preprocess_qkv(qkv, ctx_attn_metadata)
-            q, k, v = qkv.chunk(3, dim=0)
-            out = self.attn_impl.forward(q, k, v, ctx_attn_metadata)
-            out = self.attn_impl.postprocess_output(out, ctx_attn_metadata)
-            return _usp_output_all_to_all_varlen(out, seq_lens, head_dim=2)
+
+            def sequential():
+                qkv = torch.cat([q, k, v], dim=0)
+                qkv = _usp_input_all_to_all_varlen(qkv, seq_lens, head_dim=2)
+                qkv = self.attn_impl.preprocess_qkv(qkv, ctx_attn_metadata)
+                q_, k_, v_ = qkv.chunk(3, dim=0)
+                out_ = self.attn_impl.forward(q_, k_, v_, ctx_attn_metadata)
+                out_ = self.attn_impl.postprocess_output(out_, ctx_attn_metadata)
+                return _usp_output_all_to_all_varlen(out_, seq_lens, head_dim=2)
+
+            if (
+                not self.enable_packed_qkv_input_a2a
+                and type(self.attn_impl).preprocess_qkv is AttentionImpl.preprocess_qkv
+                and type(self.attn_impl).postprocess_output
+                is AttentionImpl.postprocess_output
+            ):
+                out = self._pipelined_ulysses(
+                    q,
+                    k,
+                    v,
+                    lambda q_g, k_g, v_g: self.attn_impl.forward(
+                        q_g, k_g, v_g, ctx_attn_metadata
+                    ),
+                    sequential,
+                    layout="varlen-dense",
+                    uses_dense_impl=True,
+                    attend_into=lambda q_g, k_g, v_g, dst: self.attn_impl.forward_into(
+                        q_g, k_g, v_g, dst, ctx_attn_metadata
+                    ),
+                    seq_lens=seq_lens,
+                )
+                if out is not None:
+                    return out
+            return sequential()
 
         # Under BCG each attention break point snapshots its own kwargs, so
         # per-segment mask buffers differ while this meta object is shared by
@@ -1914,6 +1955,8 @@ class USPAttention(nn.Module):
                 attn_impl=self.attn_impl,
                 is_causal=self.causal,
                 dropout_p=self.dropout_p,
+                agreement_cache=self._ring_agreement_cache(),
+                agreement_key=self._ring_backend_override,
             )
         else:
             # -> [B, S, H_local, D]
@@ -2004,6 +2047,7 @@ class USPAttention(nn.Module):
         attend_into=None,
         fill_all=None,
         uses_dense_impl: bool = False,
+        seq_lens: list[int] | None = None,
     ) -> torch.Tensor | None:
         """Ulysses attention with the exchange pipelined over head groups.
 
@@ -2037,11 +2081,15 @@ class USPAttention(nn.Module):
                 h_kv_local = k.shape[2] // world
                 rep_q = 0 if replicated[0] is None else replicated[0].shape[1]
                 rep_k = 0 if replicated[1] is None else replicated[1].shape[1]
+                total_seq = (
+                    sum(seq_lens) if seq_lens is not None else world * q.shape[1]
+                )
                 route = get_pipeline_routing_decision(
                     self.attn_impl,
                     batch=q.shape[0],
-                    sq=world * q.shape[1] + rep_q,
-                    skv=world * k.shape[1] + rep_k,
+                    sq=total_seq + rep_q,
+                    skv=(total_seq if seq_lens is not None else world * k.shape[1])
+                    + rep_k,
                     num_heads=h_local,
                     num_kv_heads=h_kv_local,
                     head_dim=q.shape[3],
@@ -2064,6 +2112,7 @@ class USPAttention(nn.Module):
             v.stride(),
             tuple(None if t is None else (t.shape, t.stride()) for t in replicated),
             replicated_first,
+            None if seq_lens is None else tuple(int(s) for s in seq_lens),
         )
         if route is not None:
             key = (*key, route)
@@ -2130,6 +2179,7 @@ class USPAttention(nn.Module):
                 replicated_first=replicated_first,
                 attend_into=attend_into,
                 fill_all=fill_all,
+                seq_lens=seq_lens,
             )
         if ipc_state is not None and prev_mismatched is not None:
             newly_mismatched = ipc_state.mismatched - prev_mismatched
@@ -2646,7 +2696,13 @@ class USPAttention(nn.Module):
         if get_ring_parallel_world_size() > 1:
             assert attn_mask is None, "masked replicated KV does not support ring"
             out_ring, lse_ring = ring_attn(
-                q, k_shard, v_shard, self.attn_impl, return_softmax_lse=True
+                q,
+                k_shard,
+                v_shard,
+                self.attn_impl,
+                return_softmax_lse=True,
+                agreement_cache=self._ring_agreement_cache(),
+                agreement_key=self._ring_backend_override,
             )
             out_rep, lse_rep, *_ = self.attn_impl.forward(
                 q, k_rep, v_rep, attn_metadata=None, return_softmax_lse=True
@@ -3102,10 +3158,19 @@ def _safe_sequence_parallel_world_size() -> int:
 
 
 def _captures_cudnn_attention(
-    layer, q, k, v, attn_mask=None, num_replicated_prefix=0, *other_args, **options
+    layer,
+    q,
+    k,
+    v,
+    attn_mask=None,
+    num_replicated_prefix=0,
+    *other_args,
+    num_replicated_suffix=0,
+    skip_sequence_parallel_override=False,
+    **options,
 ):
-    # FLUX.2 passes the text prefix length even on one rank. Additional USP
-    # layouts (including positional mask metadata) retain their eager break.
+    # FLUX.2 passes its text prefix and Z-Image its caption suffix even on
+    # one rank. Neither replication nor the SP override affects local SDPA.
     if (
         attn_mask is not None
         or other_args

@@ -21,7 +21,7 @@ from sglang.srt.layers.logprob_processor import (
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, cuda_sync_error
 
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
@@ -125,20 +125,6 @@ def _flatten(nested):
 def _shape_of(nested):
     if isinstance(nested, list):
         return [_shape_of(item) for item in nested]
-    return None
-
-
-def _sync_error(fn):
-    """The RuntimeError torch raises if `fn` synchronizes, or None."""
-    torch.cuda.synchronize()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
-        fn()
-    except RuntimeError as exc:
-        return exc
-    finally:
-        torch.cuda.set_sync_debug_mode("default")
-        torch.cuda.synchronize()
     return None
 
 
@@ -522,7 +508,7 @@ class TestFastInputLogprobs(CustomTestCase):
         if not is_pin_memory_available("cuda"):
             self.skipTest("without pinned memory the copy stays pageable")
         if (
-            _sync_error(lambda: torch.tensor([1], dtype=torch.int64, device="cuda"))
+            cuda_sync_error(lambda: torch.tensor([1], dtype=torch.int64, device="cuda"))
             is None
         ):
             self.skipTest("sync debug mode does not flag a pageable H2D copy here")
@@ -552,7 +538,7 @@ class TestFastInputLogprobs(CustomTestCase):
 
                 # Warm up: the first pinned-pool allocation can synchronize.
                 read()
-                self.assertIsNone(_sync_error(read))
+                self.assertIsNone(cuda_sync_error(read))
                 (first,), none, (last,) = vals
                 torch.testing.assert_close(
                     first, truth[0:2, [0, 3]].cpu(), rtol=1e-5, atol=1e-5

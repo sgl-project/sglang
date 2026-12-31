@@ -102,6 +102,43 @@ def _indexer(metadata):
 
 
 class TestGetTopkNpu(CustomTestCase):
+    def test_fp8_query_descale_keeps_token_and_head_axes(self):
+        from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_FP8
+
+        pool = _FakePool()
+        pool.indexer_quant_mode = QUANT_MODE_TOKEN_FP8
+        pool.indexer_hadamard_128 = torch.eye(128, dtype=torch.bfloat16)
+        pool.index_k_store_dtype = torch.float8_e4m3fn
+        pool.index_k_scale_dtype = torch.float32
+        pool.index_k = torch.zeros(2, 4, 1, 128, dtype=pool.index_k_store_dtype)
+        k_scale = torch.ones(2, 4, 1)
+        pool.get_index_k_scale_buffer = MagicMock(return_value=k_scale)
+        # A single head must survive removal of the trailing scale dimension.
+        query = torch.zeros(2, 1, 128, dtype=torch.bfloat16)
+        weights = torch.ones(2, 1)
+        scales = torch.tensor([0.5, 0.25])
+        metadata = _indexer(_make_metadata(pool_query_ends=torch.tensor([1, 2])))
+        indexer = MagicMock()
+        indexer.prepare_pool_key_indexer_inputs.side_effect = lambda *args: args
+        indexer.pool_key_indexer.return_value = (torch.zeros(2, 2), None)
+        indexer.pack_pool_key_indexer_indices.return_value = torch.zeros(2, 11)
+        with (
+            patch.dict(sys.modules, {"sgl_kernel_npu.operators.indexer": indexer}),
+            patch.object(dsa_mod, "get_token_to_kv_pool", return_value=pool),
+            patch.object(
+                torch.ops.npu,
+                "npu_dynamic_quant",
+                create=True,
+                return_value=(query.to(torch.float8_e4m3fn), scales),
+            ),
+        ):
+            _get_topk_npu(0, query, weights, torch.tensor([3, 4]), metadata, 8, 4)
+
+        kwargs = indexer.pool_key_indexer.call_args.kwargs
+        self.assertEqual(kwargs["quant_mode"], 0)
+        torch.testing.assert_close(kwargs["q_descale"], scales.view(2, 1))
+        self.assertIs(kwargs["k_descale"], k_scale)
+
     def test_packs_pooled_indices(self):
         metadata = _indexer(_make_metadata())
         pool = _FakePool()
