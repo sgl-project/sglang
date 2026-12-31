@@ -2,7 +2,13 @@ import itertools
 
 import torch
 import triton
-from sgl_kernel import topk_softmax
+
+from sglang.srt.utils import is_cuda
+
+if is_cuda():
+    from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+else:
+    from sgl_kernel import topk_softmax
 
 from sglang.srt.environ import envs
 
@@ -58,6 +64,10 @@ def vllm_topk_softmax(gating_output, topk):
 
 
 def sglang_topk_softmax(gating_output, topk):
+    if is_cuda():
+        return moe_fused_gate(
+            gating_output, None, topk=topk, scoring_func="softmax", renormalize=False
+        )
     num_tokens, num_experts = gating_output.shape
 
     topk_weights = torch.empty(

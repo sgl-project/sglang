@@ -16,6 +16,7 @@ import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.models.bailing_moe_v3 import BailingMoeV3ForCausalLM
 from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
@@ -345,6 +346,7 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
             ),
             (Eagle3DeepseekV2ForCausalLM, "layers.0", "model.midlayer"),
             (LingV3ForCausalLMDSparkMLA, "layers.0", "layers.0"),
+            (BailingMoeV3ForCausalLM, "model.layers.0", "model.layers.0"),
         ):
             with self.subTest(loader=loader.__name__):
                 fused = torch.empty(2, 2)
@@ -355,13 +357,15 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                         num_hidden_layers=2,
                         num_experts=0,
                         q_lora_rank=1,
+                        tie_word_embeddings=False,
                     ),
                     fuse_qkv_a_proj=True,
                     model=SimpleNamespace(decoder=SimpleNamespace()),
                     num_fused_shared_experts=0,
                     quant_config=None,
                     is_bundled=False,
-                    post_load_weights=lambda: None,
+                    modules=lambda: [],
+                    post_load_weights=lambda **kwargs: None,
                     _post_load_weights=lambda: None,
                     named_parameters=lambda: [
                         (f"{prefix}.self_attn.fused_qkv_a_proj_with_mqa.weight", fused)

@@ -21,9 +21,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
-# srt group globals the diffusion runtime mirrors from its own TP group. srt's
-# initialize_model_parallel refuses to run while any of them is set.
-_MIRRORED_SRT_GROUPS = ("_TP", "_ATTN_TP", "_MOE_TP", "_MOE_EP")
+# srt group globals the diffusion runtime mirrors from its own TP/PP groups.
+# srt's initialize_model_parallel refuses to run while any of them is set.
+_MIRRORED_SRT_GROUPS = ("_TP", "_ATTN_TP", "_MOE_TP", "_MOE_EP", "_PP")
 
 
 def _resolve_llada_image_component_path(
@@ -273,6 +273,9 @@ class LLaDAImageTextEncoderRunner:
         from sglang.srt.managers.overlap_utils import resolve_forward_inputs
         from sglang.srt.managers.req import Req as SRTReq
         from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+            DecodeTokenEstimator,
+        )
         from sglang.srt.managers.scheduler_components.prefill_admission import (
             AddReqResult,
             PrefillAdder,
@@ -324,7 +327,7 @@ class LLaDAImageTextEncoderRunner:
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             None,
-            0.5,
+            DecodeTokenEstimator.fixed(0.5),
             self.server_args.max_prefill_tokens,
             chunked_prefill_size,
             prefill_max_requests=len(reqs),

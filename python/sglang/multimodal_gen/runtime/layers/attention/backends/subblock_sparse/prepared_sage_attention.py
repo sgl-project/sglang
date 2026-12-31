@@ -9,12 +9,12 @@ approximate path, including when layout/pooling fusion is disabled.
 
 from __future__ import annotations
 
-import os
 from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
     SubBlockRouter,
 )
@@ -81,10 +81,7 @@ class PreparedSubBlockSageAttention:
         global_sequence = operands.logical_sequence
         output_dtype = operands.input_dtype
         out = torch.empty_like(q_int8, dtype=output_dtype)
-        fused = (
-            q_int8.is_cuda
-            and os.environ.get("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
-        )
+        fused = q_int8.is_cuda and envs.SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST
         if fused:
             from .cake_prepost_kernels import (
                 mixed_row_indices,

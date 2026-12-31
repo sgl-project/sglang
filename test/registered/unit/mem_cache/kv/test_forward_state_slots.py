@@ -283,6 +283,7 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                 runner.__dict__.update(
                     _verify_checkpoint_ids=torch.full((3,), 9, dtype=torch.int64),
                     _metadata_glue=None,
+                    verify_metadata_runner=None,
                     enable_two_batch_overlap=False,
                     require_mlp_tp_gather=False,
                     require_attn_tp_gather=False,
