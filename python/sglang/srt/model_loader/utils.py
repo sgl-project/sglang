@@ -10,7 +10,7 @@ import contextvars
 import itertools
 import logging
 import weakref
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type, Union
 
 import torch
 import transformers
@@ -336,12 +336,30 @@ _RUNAI_HOST_SLOT_LOAD_FORMATS = (
     LoadFormat.RUNAI_STREAMER.value,
     LoadFormat.REMOTE.value,
 )
+_ACTIVE_LOAD_FORMAT: contextvars.ContextVar[Optional[Union[str, LoadFormat]]] = (
+    contextvars.ContextVar("_active_load_format", default=None)
+)
+
+
+@contextlib.contextmanager
+def active_load_format_scope(load_format: Optional[Union[str, LoadFormat]]):
+    """Bind the active loader's load_format in a ContextVar for this load."""
+    if load_format is None:
+        yield
+        return
+    token = _ACTIVE_LOAD_FORMAT.set(load_format)
+    try:
+        yield
+    finally:
+        _ACTIVE_LOAD_FORMAT.reset(token)
 
 
 def _uses_runai_host_slots() -> bool:
-    if not get_context().is_config_namespace_published("model"):
-        return False
-    load_format = get_model().load_format
+    load_format = _ACTIVE_LOAD_FORMAT.get()
+    if load_format is None:
+        if not get_context().is_config_namespace_published("model"):
+            return False
+        load_format = get_model().load_format
     value = (
         load_format.value if isinstance(load_format, LoadFormat) else str(load_format)
     )

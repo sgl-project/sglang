@@ -30,7 +30,10 @@ from sglang.srt.model_loader.loader import (
     get_model_loader,
     post_load_weights,
 )
-from sglang.srt.model_loader.utils import set_default_torch_dtype
+from sglang.srt.model_loader.utils import (
+    active_load_format_scope,
+    set_default_torch_dtype,
+)
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     get_pp_stage_load_group,
@@ -278,7 +281,10 @@ class WeightUpdater:
             _discard_pending_weight_halves(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            with _model_source_scope(self.model_config, original_model_path):
+            with (
+                _model_source_scope(self.model_config, original_model_path),
+                active_load_format_scope(active_loader.load_config.load_format),
+            ):
                 if (
                     weight_name_filter is not None
                     and type(active_loader) is DefaultModelLoader

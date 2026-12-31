@@ -361,8 +361,9 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                 )
 
     def test_stage_retained_weight_preserves_mmap_and_clones_runai_slots(self):
-        """Retaining a CPU tensor must stay zero-copy for mmap loaders while
-        cloning away from RunAI host ring slots (including inside worker threads)."""
+        """Retaining a CPU tensor must follow the active loader's format: stay
+        zero-copy for mmap (even during a reload after RunAI startup) while
+        cloning away from RunAI host ring slots inside async worker threads."""
 
         class TrackableSlot(np.ndarray):
             pass
@@ -377,8 +378,31 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         self.addCleanup(override.restore)
         self.assertIs(model_loader_utils.stage_retained_weight(mapped), mapped)
 
-        # RunAI host streaming clones retained views so backing ring slots can die,
-        # and maybe_executor_submit propagates the per-model load_format scope.
+        # Active load format overrides published config (e.g. safetensors reload
+        # after RunAI startup keeps mapped CPU weights as zero-copy views).
+        with (
+            get_model().override(load_format=LoadFormat.RUNAI_STREAMER),
+            model_loader_utils.active_load_format_scope(LoadFormat.SAFETENSORS),
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            reloaded: list[torch.Tensor] = []
+            futures: list[concurrent.futures.Future] = []
+            model_loader_utils.maybe_executor_submit(
+                executor=executor,
+                futures=futures,
+                use_async=True,
+                func=lambda t: reloaded.append(
+                    model_loader_utils.stage_retained_weight(t)
+                ),
+                func_args=(mapped,),
+            )
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+            self.assertEqual(len(reloaded), 1)
+            self.assertIs(reloaded[0], mapped)
+
+        # Active RunAI scope propagates via ContextVar into worker threads and
+        # clones retained views so backing ring slots can be reclaimed.
         big_slot = np.zeros(2 * 1024 * 1024, dtype=np.uint8).view(TrackableSlot)
         slot_ref = weakref.ref(big_slot)
         view = torch.from_numpy(big_slot[:32]).view(torch.float32)
@@ -386,9 +410,9 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         del big_slot
 
         staged_box: list[torch.Tensor] = []
-        futures: list[concurrent.futures.Future] = []
+        futures = []
         with (
-            get_model().override(load_format=LoadFormat.RUNAI_STREAMER),
+            model_loader_utils.active_load_format_scope(LoadFormat.RUNAI_STREAMER),
             concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
         ):
             model_loader_utils.maybe_executor_submit(
