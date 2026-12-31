@@ -217,6 +217,9 @@ class TestUnifiedCacheWriteUsage(CustomTestCase):
                 cold = self._req(cache, allocator, pool, prompt, [80, 81], mamba=mamba)
                 if mamba:
                     # Publish a prompt-only recurrent state before decode.
+                    # Current main takes the unfinished mamba checkpoint from
+                    # extend_end, so the prompt boundary has to be named here.
+                    cold.extend_end = 8
                     cache.checkpoint(cold, up_to=8)
                 finish_req(cache, cold, cold.owned_kv_len())
                 self.assertEqual(cold.cache_write_tokens, 8)

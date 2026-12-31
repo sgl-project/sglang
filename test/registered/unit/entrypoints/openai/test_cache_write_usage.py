@@ -215,7 +215,7 @@ class TestCacheWriteUsage(CustomTestCase):
         class _StubParser:
             """Stands in for FunctionCallParser on the calls-only path."""
 
-            def parse_stream_segments(self, delta):
+            def parse_stream_segments(self, delta, **kwargs):
                 return [
                     (
                         "",

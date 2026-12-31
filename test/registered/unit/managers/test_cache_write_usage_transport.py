@@ -367,7 +367,7 @@ class TestCacheWriteReportingWindowTransport(CacheWriteTransportTestCase):
             tokenized = manager._create_tokenized_object(obj, None, obj.input_ids)
         self.assertEqual(tokenized.cache_write_reporting_suffix_tokens, 3)
         with patch("sglang.srt.managers.io_struct._USE_PICKLE_IPC", False):
-            tokenized.wrap_pickle_fields()
+            tokenized.encode_ipc_fields()
             encoded = msgpack_encode(tokenized)
         self.assertEqual(msgpack_decode(encoded).cache_write_reporting_suffix_tokens, 3)
         self.assertEqual(
@@ -402,10 +402,13 @@ class TestCacheWriteReportingWindowTransport(CacheWriteTransportTestCase):
                 uncounted_prompt_tokens=3 if encoding == "kimi_k3" else 0,
                 native_encoder=None,
             )
+            server.default_chat_template_kwargs = {}
+            server._tool_adapter_cls = None
             server.tokenizer_manager = SimpleNamespace(
                 tokenizer=SimpleNamespace(decode=lambda *a, **k: "rendered prefix"),
                 max_req_len=4096,
                 num_reserved_tokens=1,
+                preferred_sampling_params=None,
             )
             server.enable_response_store = False
             server._translates_tools = False
@@ -413,11 +416,13 @@ class TestCacheWriteReportingWindowTransport(CacheWriteTransportTestCase):
             server.tool_server = None
             server.tool_call_parser = None
             server.default_sampling_params = {}
+            server._answer_frame_off = False
             server._validate_model = lambda model: None
             server.extract_routed_dp_rank_from_header = lambda raw, rank: rank
             processed = SimpleNamespace(
                 stop=None,
                 tool_call_constraint=None,
+                tool_call_constraint_covers_answer=False,
                 reasoning_end_token_ids=None,
                 skip_special_tokens=True,
                 image_data=None,
@@ -490,6 +495,8 @@ class TestCacheWriteReportingWindowTransport(CacheWriteTransportTestCase):
                 uncounted_prompt_tokens=3 if encoding == "kimi_k3" else 0,
                 native_encoder=None,
             )
+            server.default_chat_template_kwargs = {}
+            server._tool_adapter_cls = None
             server.is_disaggregated = False
             captured = []
 
@@ -505,13 +512,28 @@ class TestCacheWriteReportingWindowTransport(CacheWriteTransportTestCase):
                 model_config=SimpleNamespace(context_len=4096),
                 max_req_len=4096,
                 num_reserved_tokens=1,
+                preferred_sampling_params=None,
             )
-            context = SimpleNamespace(
-                append_output=lambda output: None,
-                need_builtin_tool_call=lambda: len(captured) == 1,
-                call_tool=call_tool,
-                render_for_completion=lambda: list(range(512)),
-            )
+            from sglang.srt.entrypoints.context import HarmonyContext
+
+            class _RetryContext(HarmonyContext):
+                def __init__(self):
+                    self.max_output_tokens = None
+                    self.num_output_tokens = 0
+
+                def append_output(self, output):
+                    return None
+
+                def need_builtin_tool_call(self):
+                    return len(captured) == 1
+
+                async def call_tool(self):
+                    return await call_tool()
+
+                def render_for_completion(self):
+                    return list(range(512))
+
+            context = _RetryContext()
             initial = GenerateReqInput(input_ids=list(range(512)))
             server._set_cache_reporting_window(initial)
             async for _ in server._generate_with_builtin_tools(
