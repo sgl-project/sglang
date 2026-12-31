@@ -134,6 +134,8 @@ class TestPPUCISuite(unittest.TestCase):
         runner.validate_all_suites([r for r in registrations if r.backend == ppu])
         self.assertIn(SUITE, runner.PER_COMMIT_SUITES[ppu])
         enabled, _ = runner.filter_tests(registrations, ppu, [SUITE])
+        for test in enabled:
+            self.assertGreater(test.est_time, 0, test.filename)
         paths = {
             Path(r.filename).relative_to(REPO / "test/registered").as_posix()
             for r in enabled
@@ -143,7 +145,15 @@ class TestPPUCISuite(unittest.TestCase):
                 "core/test_basic_sanity.py",
                 "core/test_basic_sanity_eagle3.py",
                 "core/test_basic_sanity_dflash.py",
+                "kernels/ops/moe/test_fp8_mega_moe_ppu.py",
+                "kernels/ops/moe/test_int8_mega_moe_ppu.py",
+                "ppu/test_kimi_k3_mxfp4_moe.py",
                 "ppu/test_sail_attention_backends.py",
+                "ppu/test_sail_mega_moe_api.py",
+                "ppu/test_sail_mega_moe_quantization.py",
+                "ppu/test_sail_mega_moe_server_args.py",
+                "ppu/test_sail_qwen_megamoe.py",
+                "ppu/test_step5_mxfp4_moe.py",
             },
             paths,
         )
@@ -403,6 +413,13 @@ class TestPPUShellScripts(unittest.TestCase):
             self.assertRegex(pin, pattern)
         self.assertNotRegex("sgl-eval==0.1.2", pattern)
 
+    def test_warmup_initializes_sglang_before_flashinfer(self):
+        script = Path(__file__).with_name("build_and_test.sh").read_text()
+        init = script.index("from sglang.srt.platforms import current_platform")
+        self.assertLess(init, script.index("import flashinfer."))
+        self.assertIn("sampling.get_sampling_module()", script)
+        self.assertIn("topk.get_topk_module()", script)
+
     def test_offline_wheel_and_proxy_isolation(self):
         build_script = Path(__file__).with_name("build_and_test.sh").read_text()
         for snippet in (
@@ -410,10 +427,13 @@ class TestPPUShellScripts(unittest.TestCase):
             ': "${PPU_CI_HF_HUB_DIR:?}" "${PPU_CI_EVAL_CACHE:?}"',
             'export HF_HUB_CACHE="$PPU_CI_HF_HUB_DIR"',
             "--no-deps --no-build-isolation",
+            "'meteorjson>=3.13.0,<4'",
             '--wheel-dir "$wheel_dir" pytest',
             'python3 -m pip install --no-index --no-deps --force-reinstall "${wheels[@]}"',
             '"$artifacts/pip-freeze-after.txt"',
             'cat "$artifacts/platform-pins-after.txt"',
+            "import meteorjson",
+            "from sglang.srt.utils import is_sail",
             "import pytest",
         ):
             self.assertIn(snippet, build_script)

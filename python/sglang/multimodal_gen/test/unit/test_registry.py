@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Model routing in the registry, without Hub access."""
 
+import importlib
 import json
 import logging
 import os
+import py_compile
+import sys
+import zipfile
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +16,12 @@ from unittest.mock import patch
 import pytest
 
 from sglang.multimodal_gen import registry
-from sglang.multimodal_gen.configs.pipeline_configs.flux import FluxPipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.flux import (
+    Flux2KleinBasePipelineConfig,
+    Flux2KleinPipelineConfig,
+    Flux2PipelineConfig,
+    FluxPipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     TurboWanT2V1_3B480PConfig,
     Wan2_2_I2V_A14B_Config,
@@ -21,15 +30,21 @@ from sglang.multimodal_gen.configs.pipeline_configs.wan import (
 )
 from sglang.multimodal_gen.configs.sample.qwenimage import QwenImageSamplingParams
 from sglang.multimodal_gen.runtime.models import registry as model_registry
+from sglang.multimodal_gen.runtime.pipelines.flux_2_nvfp4 import (
+    Flux2NvfpPipeline,
+    _resolve_flux2_base_model_name,
+)
 
 
 @pytest.fixture(autouse=True)
 def clear_registry_cache():
     registry.get_model_info.cache_clear()
     registry._get_config_info.cache_clear()
+    registry._discover_unindexed_pipelines.cache_clear()
     yield
     registry.get_model_info.cache_clear()
     registry._get_config_info.cache_clear()
+    registry._discover_unindexed_pipelines.cache_clear()
 
 
 def _checkpoint_dir(
@@ -67,6 +82,136 @@ def test_metadata_lookups_do_not_discover_native_pipelines(monkeypatch):
     info = registry.get_model_info(model, backend="diffusers")
     assert info.pipeline_cls.__name__ == "DiffusersPipeline"
     assert info.sampling_param_cls is QwenImageSamplingParams
+
+
+@pytest.fixture
+def undiscovered_pipelines(monkeypatch):
+    monkeypatch.setattr(registry, "_PIPELINE_REGISTRY", {})
+    monkeypatch.setattr(
+        registry, "_PIPELINE_CONFIG_REGISTRY", dict(registry._PIPELINE_CONFIG_REGISTRY)
+    )
+    monkeypatch.setattr(registry, "_BUILTIN_PIPELINES_DISCOVERED", False)
+
+
+def test_native_model_info_imports_only_its_own_pipeline(
+    tmp_path, monkeypatch, undiscovered_pipelines
+):
+    def unexpected_discovery():
+        pytest.fail("Serving one model must not import every native pipeline")
+
+    imported = []
+    register_pipeline_module = registry._register_pipeline_module
+
+    def record(module_name):
+        imported.append(module_name)
+        register_pipeline_module(module_name)
+
+    monkeypatch.setattr(
+        registry, "_discover_and_register_pipelines", unexpected_discovery
+    )
+    monkeypatch.setattr(registry, "_register_pipeline_module", record)
+    path = _checkpoint_dir(
+        tmp_path / "models--Qwen--Qwen-Image" / "snapshots",
+        index_class="QwenImagePipeline",
+    )
+    info = registry.get_model_info(path)
+    assert info.sampling_param_cls is QwenImageSamplingParams
+    assert info.pipeline_cls.pipeline_name == "QwenImagePipeline"
+    assert imported == [info.pipeline_cls.__module__]
+
+
+def test_auto_backend_falls_back_when_the_pipeline_fails_to_import(
+    tmp_path, monkeypatch, undiscovered_pipelines
+):
+    module_name = registry._BUILTIN_MODULES["QwenImagePipeline"]
+    # None in sys.modules makes importing the module raise ImportError.
+    monkeypatch.setitem(sys.modules, module_name, None)
+    path = _checkpoint_dir(
+        tmp_path / "models--Qwen--Qwen-Image" / "snapshots",
+        index_class="QwenImagePipeline",
+    )
+    info = registry.get_model_info(path)
+    assert info.pipeline_cls.__name__ == "DiffusersPipeline"
+    assert not registry._PIPELINE_REGISTRY
+
+
+def test_every_importable_builtin_pipeline_matches_the_index(undiscovered_pipelines):
+    registry.get_registered_pipeline_names()
+    builtins = {
+        name: cls
+        for name, cls in registry._PIPELINE_REGISTRY.items()
+        if cls.__module__.startswith(registry.pipelines.__name__ + ".")
+    }
+    assert builtins
+    for name, cls in builtins.items():
+        assert registry._BUILTIN_MODULES[name] == cls.__module__, name
+
+
+def test_unknown_pipeline_does_not_import_builtins(undiscovered_pipelines):
+    assert registry.get_pipeline_class("MissingPipeline") is None
+    assert "QwenImagePipeline" in registry.get_declared_pipeline_names()
+    assert not registry._PIPELINE_REGISTRY
+
+
+def test_external_override_survives_lazy_sibling_import(
+    monkeypatch, undiscovered_pipelines
+):
+    class Override(registry.ComposedPipelineBase):
+        pipeline_name = "QwenImagePipeline"
+
+    monkeypatch.setattr(registry, "_CONFIG_REGISTRY", dict(registry._CONFIG_REGISTRY))
+    args = dict(
+        sampling_param_cls=QwenImageSamplingParams,
+        pipeline_config_cls=FluxPipelineConfig,
+    )
+    with pytest.raises(ValueError, match="already registered"):
+        registry.register_pipeline(Override, **args)
+    registry.register_pipeline(Override, overwrite=True, **args)
+    assert list(registry._PIPELINE_REGISTRY) == ["QwenImagePipeline"]
+    assert registry.get_pipeline_class("QwenImageEditPipeline") is not None
+    assert registry.get_pipeline_class("QwenImagePipeline") is Override
+    assert registry.get_pipeline_config_classes("QwenImagePipeline") == (
+        FluxPipelineConfig,
+        QwenImageSamplingParams,
+    )
+
+
+_PACKAGED_PIPELINE = (
+    "from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (\n"
+    "    ComposedPipelineBase,\n"
+    ")\n"
+    "class PackagedPipeline(ComposedPipelineBase):\n"
+    "    pipeline_name = 'PackagedPipeline'\n"
+    "EntryClass = PackagedPipeline\n"
+)
+
+
+@pytest.mark.parametrize("packaging", ["bytecode", "zip"])
+def test_pipeline_packaged_without_a_source_file_is_found(
+    tmp_path, monkeypatch, request, undiscovered_pipelines, packaging
+):
+    """An unindexed extension does not require local source or bulk imports."""
+    module_name = registry.pipelines.__name__ + "._packaged_pipeline"
+    if packaging == "bytecode":
+        entry = tmp_path / "bytecode"
+        entry.mkdir()
+        source = entry / "_packaged_pipeline.py"
+        source.write_text(_PACKAGED_PIPELINE)
+        py_compile.compile(
+            str(source), cfile=str(entry / "_packaged_pipeline.pyc"), doraise=True
+        )
+        source.unlink()
+    else:
+        entry = tmp_path / "pipelines.zip"
+        with zipfile.ZipFile(entry, "w") as archive:
+            archive.writestr("_packaged_pipeline.py", _PACKAGED_PIPELINE)
+    package = registry.pipelines
+    monkeypatch.setattr(package, "__path__", [*package.__path__, str(entry)])
+    request.addfinalizer(lambda: sys.modules.pop(module_name, None))
+    importlib.invalidate_caches()
+
+    assert registry.get_pipeline_class("PackagedPipeline").__module__ == module_name
+    assert list(registry._PIPELINE_REGISTRY) == ["PackagedPipeline"]
 
 
 @pytest.mark.parametrize("modular_class", [None, "SomeModularPipeline"])
@@ -201,6 +346,58 @@ def test_model_id_with_a_shared_short_name(
         assert "--model-id" not in caplog.text
 
 
+@pytest.mark.parametrize("as_hf_cache_path", [False, True])
+@pytest.mark.parametrize(
+    ("repo_id", "config_cls", "base_repo_id"),
+    [
+        (
+            "black-forest-labs/FLUX.2-dev-NVFP4",
+            Flux2PipelineConfig,
+            "black-forest-labs/FLUX.2-dev",
+        ),
+        (
+            "black-forest-labs/FLUX.2-klein-4b-nvfp4",
+            Flux2KleinPipelineConfig,
+            "black-forest-labs/FLUX.2-klein-4B",
+        ),
+        (
+            "black-forest-labs/FLUX.2-klein-9b-nvfp4",
+            Flux2KleinPipelineConfig,
+            "black-forest-labs/FLUX.2-klein-9B",
+        ),
+        (
+            "black-forest-labs/FLUX.2-klein-base-4b-nvfp4",
+            Flux2KleinBasePipelineConfig,
+            "black-forest-labs/FLUX.2-klein-base-4B",
+        ),
+        (
+            "black-forest-labs/FLUX.2-klein-base-9b-nvfp4",
+            Flux2KleinBasePipelineConfig,
+            "black-forest-labs/FLUX.2-klein-base-9B",
+        ),
+    ],
+)
+def test_flux2_nvfp4_repo_routes_to_its_own_variant(
+    repo_id, config_cls, base_repo_id, as_hf_cache_path
+):
+    """A transformer-only FLUX.2 NVFP4 repo runs on the native NVFP4 pipeline
+    with the config and base repo of its own variant, not FLUX.2-dev's."""
+    path = (
+        f"/hub/models--{repo_id.replace('/', '--')}/snapshots/0123abcd"
+        if as_hf_cache_path
+        else repo_id
+    )
+    info = registry.get_model_info(path)
+    assert info.pipeline_cls is Flux2NvfpPipeline
+    assert info.pipeline_config_cls is config_cls
+    assert _resolve_flux2_base_model_name(path) == base_repo_id
+
+
+def test_flux2_nvfp4_base_model_is_not_guessed_for_an_unknown_checkpoint():
+    with pytest.raises(ValueError, match="--transformer-weights-path"):
+        _resolve_flux2_base_model_name("/models/my-flux2-nvfp4-finetune")
+
+
 @pytest.mark.parametrize("entry", ["Model", '[Model, "Model"]', '(Model, "Model")'])
 def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, entry):
     """Skipping expression subtrees must retain declarations under statements."""
@@ -285,7 +482,7 @@ def flux_resolution(monkeypatch):
 
     def _model_index(model_path: str, revision: str | None = None) -> dict:
         if os.path.isdir(model_path):
-            from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+            from sglang.multimodal_gen.runtime.loader.weights.hub import (
                 verify_model_config_and_directory,
             )
 
@@ -443,8 +640,8 @@ def test_the_default_launch_resolves_the_schnell_recipe(tmp_path, monkeypatch) -
     from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
         resolve_sampling_params_cls,
     )
+    from sglang.multimodal_gen.runtime.loader.weights import hub as hf_diffusers_utils
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
-    from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
 
     snapshot = _flux_checkpoint(
         tmp_path,

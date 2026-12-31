@@ -11,13 +11,19 @@ import json
 import os
 from dataclasses import dataclass
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+import torch
+import torch.distributed as dist
+
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     component_base_name,
     is_dit_component_name,
     is_image_encoder_component_name,
     is_text_encoder_component_name,
     is_vae_component_name,
 )
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -166,3 +172,107 @@ def order_component_load_specs(
             spec.index,
         ),
     )
+
+
+def _resolve_world_sync_group() -> tuple[dist.ProcessGroup | None, int] | None:
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    if dist.get_world_size() <= 1:
+        return None
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        get_world_group,
+        world_group_is_initialized,
+    )
+
+    if world_group_is_initialized():
+        world_group = get_world_group()
+        return world_group.cpu_group, world_group.ranks[0]
+    return None, 0
+
+
+def _validate_specs_against_order(
+    component_specs: list[ComponentLoadSpec],
+    canonical_names: list[str],
+    *,
+    rank: int,
+    src: int,
+) -> tuple[dict[str, ComponentLoadSpec] | None, str | None]:
+    if len(set(canonical_names)) != len(canonical_names):
+        return (
+            None,
+            f"Rank {src} broadcast duplicate component names in load order: {canonical_names}",
+        )
+
+    specs_by_name: dict[str, ComponentLoadSpec] = {}
+    for spec in component_specs:
+        if spec.module_name in specs_by_name:
+            return (
+                None,
+                f"Duplicate component load spec for module {spec.module_name!r} on rank {rank}",
+            )
+        specs_by_name[spec.module_name] = spec
+
+    canonical_set = set(canonical_names)
+    local_set = set(specs_by_name)
+    if local_set != canonical_set:
+        missing = sorted(canonical_set - local_set)
+        extra = sorted(local_set - canonical_set)
+        return (
+            None,
+            "Component load specs mismatch across distributed ranks "
+            f"(rank={rank}, src_rank={src}, canonical_order={canonical_names}, "
+            f"missing_on_rank={missing}, extra_on_rank={extra})",
+        )
+    return specs_by_name, None
+
+
+def sync_component_load_order(
+    component_specs: list[ComponentLoadSpec],
+) -> list[ComponentLoadSpec]:
+    """Align every rank's component load order to rank 0 across distributed ranks."""
+    sync_target = _resolve_world_sync_group()
+    if sync_target is None:
+        return list(component_specs)
+
+    from sglang.multimodal_gen.runtime.distributed.rank_wire import broadcast_values
+
+    group, src = sync_target
+    local_names = [spec.module_name for spec in component_specs]
+    canonical_names = list(local_names)
+    broadcast_values(canonical_names, src=src, group=group)
+
+    rank = dist.get_rank()
+    specs_by_name, local_error = _validate_specs_against_order(
+        component_specs, canonical_names, rank=rank, src=src
+    )
+    device = (
+        torch.device("cpu")
+        if dist.get_backend(group) == "gloo"
+        else torch.accelerator.current_accelerator()
+    )
+    error_flag = torch.tensor(
+        [1 if local_error is not None else 0], dtype=torch.int64, device=device
+    )
+    dist.all_reduce(error_flag, op=dist.ReduceOp.MAX, group=group)
+    if local_error is not None:
+        raise ValueError(local_error)
+    if int(error_flag.item()) != 0:
+        raise ValueError(
+            "Component load specs mismatch detected on another distributed rank "
+            f"(src_rank={src}, canonical_order={canonical_names})"
+        )
+
+    assert specs_by_name is not None
+    if local_names != canonical_names:
+        logger.warning(
+            "Local component load order %s on rank %d differed from rank %d "
+            "order %s; using rank %d order",
+            local_names,
+            rank,
+            src,
+            canonical_names,
+            src,
+            main_process_only=False,
+            local_main_process_only=False,
+        )
+    return [specs_by_name[name] for name in canonical_names]

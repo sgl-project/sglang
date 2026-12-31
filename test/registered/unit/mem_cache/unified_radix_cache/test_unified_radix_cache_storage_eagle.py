@@ -173,7 +173,7 @@ class TestUnifiedRadixCacheEagleHiCacheStorageKey(
             sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
         )
         acquire_rows(pool, pool.state, [req])
-        first = match_kv_cache(req, cache, req.origin_input_ids, cow_mamba=False)
+        first = match_kv_cache(req, cache, req.origin_input_ids)
         self.assertEqual((first.device_prefix_len, first.host_hit_length), (0, 16))
         req.lock = cache.lock(first.last_device_node)
         decode_req = SimpleNamespace(
