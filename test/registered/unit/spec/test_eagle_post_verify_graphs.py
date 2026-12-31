@@ -108,7 +108,7 @@ def _verify_kwargs(worker):
     with patch.object(eagle_worker_common, "run_eagle_verify") as run_eagle_verify:
         eagle_worker_common.run_eagle_worker_verify(
             worker,
-            batch=None,
+            batch=SimpleNamespace(forward_mode=ForwardMode.IDLE),
             post_verify_graphs=worker._post_verify_graphs,
             simulated_acc_len_rng=worker._simulated_acc_len_rng,
         )
@@ -1291,6 +1291,47 @@ class TestFusedAcceptMatchesUnfused(CustomTestCase):
                         )
                 for stock, optimized in zip(*outputs):
                     self.assertTrue(torch.equal(stock, optimized))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestCompactVerifyKeepsAcceptThresholds(CustomTestCase):
+    def test_drafts_above_the_threshold_are_accepted(self):
+        """A top-k batch on the compact support must still accept every draft whose
+        target probability passes the server's accept threshold."""
+        self.addCleanup(reset_context)
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(world_size=1),
+            attn_tp_group=SimpleNamespace(world_size=1),
+        )
+        generator = torch.Generator(device="cuda").manual_seed(0)
+        batch, verify_input, logits = _round(64, generator, vocab=SAMPLED_VOCAB)
+        batch = _sampled(batch, generator=generator)
+        # two equally likely tokens, one of them the draft: target probability 0.5
+        logits.fill_(-30.0)
+        logits[:, 7:9] = 0.0
+        verify_input.draft_token.fill_(7)
+        for thresholds in (
+            {"speculative_accept_threshold_single": 0.3},
+            {"speculative_accept_threshold_acc": 0.5},
+        ):
+            publish(ServerArgs(model_path="dummy", **thresholds), role="test")
+            with (
+                self.subTest(**thresholds),
+                patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+            ):
+                _, accept_lens, _ = eagle_sample(
+                    verify_input,
+                    batch,
+                    SimpleNamespace(
+                        next_token_logits=logits, next_token_logits_layout=None
+                    ),
+                    logits,
+                    batch.sampling_info,
+                    watermark=False,
+                    uno_target_max_top_k=TOP_K,
+                )
+                self.assertEqual(accept_lens.tolist(), [TOKENS] * 64)
+            reset_context()
 
 
 if __name__ == "__main__":
