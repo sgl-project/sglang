@@ -439,23 +439,19 @@ class FutureMap:
         need_dsa = payload.has_dsa_topk is not None and (
             payload.has_dsa_topk or self._num_dsa_topk_slots > 0
         )
-        if not need_cg and not need_dsa:
-            return
-        if req_pool_indices.shape[0] == 0:
+        if (not need_cg and not need_dsa) or req_pool_indices.shape[0] == 0:
             return
         idx_cpu = indices_cpu if indices_cpu is not None else req_pool_indices.cpu()
         if need_cg:
             val = payload.cuda_graph_compatible
-            cur = self._slot_cuda_graph_compatible_cpu[idx_cpu]
-            if bool(cur.any()) if not val else not bool(cur.all()):
+            if bool((self._slot_cuda_graph_compatible_cpu[idx_cpu] != val).any()):
                 self._slot_cuda_graph_compatible_cpu[idx_cpu] = val
                 self._num_incompatible_slots = int(
                     (~self._slot_cuda_graph_compatible_cpu).sum()
                 )
         if need_dsa:
             val = payload.has_dsa_topk
-            cur = self._slot_has_dsa_topk_cpu[idx_cpu]
-            if (not bool(cur.all())) if val else bool(cur.any()):
+            if bool((self._slot_has_dsa_topk_cpu[idx_cpu] != val).any()):
                 self._slot_has_dsa_topk_cpu[idx_cpu] = val
                 self._num_dsa_topk_slots = int(self._slot_has_dsa_topk_cpu.sum())
 
@@ -594,43 +590,6 @@ class FutureMap:
             device=self.device,
         )
 
-    def _make_decode_draft_input(self, batch: ScheduleBatch) -> SpecInput:
-        from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
-        from sglang.srt.speculative.spec_utils import make_decode_prep_spec_input
-
-        if self.spec_algo.is_ngram():
-            from sglang.srt.speculative.ngram_info import NgramVerifyInput
-
-            return NgramVerifyInput(
-                draft_token_num=get_spec().speculative_num_draft_tokens,
-                new_seq_lens=batch.seq_lens,
-            )
-        prep_input = make_decode_prep_spec_input(self.spec_algo, self.device)
-        if prep_input is not None:
-            return prep_input
-        capture_hidden_mode = (
-            CaptureHiddenMode.NULL
-            if self.spec_algo.is_standalone()
-            else CaptureHiddenMode.LAST
-        )
-        if self.spec_algo.is_frozen_kv_mtp():
-            from sglang.srt.speculative.frozen_kv_mtp_info import (
-                FrozenKVMTPDraftInput,
-            )
-
-            return FrozenKVMTPDraftInput(
-                capture_hidden_mode=capture_hidden_mode,
-                num_tokens_per_req=1,
-                num_tokens_for_logprob_per_req=1,
-            )
-        from sglang.srt.speculative.eagle_info import EagleDraftInput
-
-        return EagleDraftInput(
-            capture_hidden_mode=capture_hidden_mode,
-            num_tokens_per_req=1,
-            num_tokens_for_logprob_per_req=1,
-        )
-
     def resolve_confidence_cpu(
         self, batch: ScheduleBatch
     ) -> Optional[ResolvedConfidence]:
@@ -648,18 +607,6 @@ class FutureMap:
         indices = batch.req_pool_indices
         if indices.shape[0] == 0:
             return
-        if self.spec_algo.is_ngram():
-            if self.takes_deferred_relay(batch):
-                _, _, draft_input = self._deferred_relay
-                self._deferred_relay = None
-                batch.spec_info = draft_input
-                return
-            self.flush_deferred_relay()
-            draft_input = self._make_decode_draft_input(batch)
-            draft_input.accept_tokens = self.accept_tokens_buf[indices].flatten()
-            draft_input.accept_lens = self.accept_lens_buf[indices]
-            batch.spec_info = draft_input
-            return
         if batch.spec_info is not None and batch.spec_info.is_verify_input():
             # PP+spec decode already rebuilt EagleVerifyInput from the PP relay table.
             return
@@ -667,11 +614,11 @@ class FutureMap:
             _, payload, relay_draft_input = self._deferred_relay
             self._deferred_relay = None
             if batch.spec_info is None:
-                draft_input = relay_draft_input
-                draft_input.bonus_tokens = draft_input.bonus_tokens.to(
-                    self.output_tokens_buf.dtype
-                )
-                batch.spec_info = draft_input
+                if not self.spec_algo.is_ngram():
+                    relay_draft_input.bonus_tokens = relay_draft_input.bonus_tokens.to(
+                        self.output_tokens_buf.dtype
+                    )
+                batch.spec_info = relay_draft_input
             else:
                 # Preserve intra-step decode-prep fields built by prepare_for_decode.
                 batch.spec_info.bonus_tokens = payload.bonus_tokens.to(
@@ -681,8 +628,16 @@ class FutureMap:
         self.flush_deferred_relay()
         draft_input = batch.spec_info
         if draft_input is None:
-            draft_input = self._make_decode_draft_input(batch)
+            from sglang.srt.speculative.spec_utils import make_decode_spec_input
+
+            draft_input = make_decode_spec_input(
+                self.spec_algo, self.device, batch.seq_lens
+            )
             batch.spec_info = draft_input
+        if self.spec_algo.is_ngram():
+            draft_input.accept_tokens = self.accept_tokens_buf[indices].flatten()
+            draft_input.accept_lens = self.accept_lens_buf[indices]
+            return
         if indices.device.type != "cpu":
             indices.record_stream(torch.get_device_module(self.device).current_stream())
         if self.need_topk:

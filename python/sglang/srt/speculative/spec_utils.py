@@ -1508,6 +1508,43 @@ def make_decode_prep_spec_input(
     return None
 
 
+def make_decode_spec_input(
+    spec_algo: SpeculativeAlgorithm,
+    device: torch.device | str,
+    seq_lens: torch.Tensor,
+) -> SpecInput:
+    from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+
+    if spec_algo.is_ngram():
+        from sglang.srt.speculative.ngram_info import NgramVerifyInput
+
+        return NgramVerifyInput(
+            draft_token_num=get_spec().speculative_num_draft_tokens,
+            new_seq_lens=seq_lens,
+        )
+    prep_input = make_decode_prep_spec_input(spec_algo, device)
+    if prep_input is not None:
+        return prep_input
+    capture_hidden_mode = (
+        CaptureHiddenMode.NULL if spec_algo.is_standalone() else CaptureHiddenMode.LAST
+    )
+    if spec_algo.is_frozen_kv_mtp():
+        from sglang.srt.speculative.frozen_kv_mtp_info import FrozenKVMTPDraftInput
+
+        return FrozenKVMTPDraftInput(
+            capture_hidden_mode=capture_hidden_mode,
+            num_tokens_per_req=1,
+            num_tokens_for_logprob_per_req=1,
+        )
+    from sglang.srt.speculative.eagle_info import EagleDraftInput
+
+    return EagleDraftInput(
+        capture_hidden_mode=capture_hidden_mode,
+        num_tokens_per_req=1,
+        num_tokens_for_logprob_per_req=1,
+    )
+
+
 def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
     prep_input = make_decode_prep_spec_input(batch.spec_algorithm, batch.device)
     if prep_input is not None:
