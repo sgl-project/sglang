@@ -23,8 +23,13 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
+)
+from sglang.srt.layers.attention.graph_variants import (
+    VERIFY_UNSPLIT,
+    VerifyKVGraphVariants,
 )
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -57,6 +62,9 @@ from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_attention_variant,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
@@ -70,6 +78,7 @@ from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     build_ragged_target_verify_geometry,
+    ragged_verify_compact_enabled,
 )
 from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.utils import get_compiler_backend
@@ -137,6 +146,9 @@ def _forward_splitkv_policy(
 ) -> tuple[int, Optional[int]]:
     """Select the runtime-owned split policy and its planning KV length."""
     if forward_mode.is_target_verify() and target_verify_uses_decode_policy:
+        # Keep the full page-table bound so even a stale length hint cannot truncate KV.
+        if decode_num_splits == 0 and get_capture_attention_variant() == VERIFY_UNSPLIT:
+            return 1, max_seqlen_k
         return decode_num_splits, max_seqlen_k
     return prefill_num_splits, None
 
@@ -467,6 +479,56 @@ class FlashAttentionBackend(AttentionBackend):
         # scheduler_metadata unset uses the existing per-layer metadata path.
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
+        )
+
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ) -> VerifyKVGraphVariants | None:
+        if (
+            capture_forward_mode != ForwardMode.TARGET_VERIFY
+            or self.is_draft_runner
+            or self.fa_impl_ver != 4
+            or not self._decode_uses_static_max_seqlen_k
+            or get_platform().device_sm != 120
+            or self.decode_num_splits != 0
+            # Compact graphs use token tiers and can replay with a different slot count.
+            or ragged_verify_compact_enabled()
+            or self.topk > 1
+            or self.use_mla
+            or self.kv_cache_dtype != torch.bfloat16
+            or self.attn_cp_size > 1
+            or self.is_encoder_decoder
+            or megakernel_enabled()
+        ):
+            return None
+
+        from sglang.kernels.arch import current_arch
+        from sglang.kernels.ops.attention.fa4_sm120.policy import (
+            LOW_HD_DECODE_MIN_VISIBLE_K,
+            LOW_HD_DECODE_SHAPES,
+            LOW_HD_DECODE_TILE_N,
+            LOW_HD_VERIFY_MAX_SEQLEN_Q,
+            low_hd_verify_split_batch_limit,
+        )
+
+        if (
+            (self.head_dim, self.head_dim) not in LOW_HD_DECODE_SHAPES
+            or not 1 < captured_req_width <= LOW_HD_VERIFY_MAX_SEQLEN_Q
+            or self.max_kv_len <= LOW_HD_DECODE_MIN_VISIBLE_K
+        ):
+            return None
+        limit = low_hd_verify_split_batch_limit(
+            num_sms=current_arch().num_sms,
+            num_q_heads=self.num_attention_heads,
+            num_kv_heads=self.num_kv_heads,
+            query_len=captured_req_width,
+        )
+        if not limit:
+            return None
+        # On SM120 the combine costs more than the second KV tile.
+        return VerifyKVGraphVariants(
+            max_unsplit_kv=2 * LOW_HD_DECODE_TILE_N,
+            capture_sizes=frozenset(range(1, limit + 1)),
         )
 
     def _init_flash_attention_functions(self, device_capability):
