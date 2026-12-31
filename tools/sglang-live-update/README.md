@@ -70,13 +70,13 @@ the graph. Check output correctness and restoration separately.
 
 ## Scope and checks
 
-Source parsing and record loading are available here. The definitions of
-`diff_source`, `default_stage`, `unobserved_stage` and `plan` specify the API
-for follow-up implementations. The checker, reporter and workload are supplied
-by the host and trial driver.
+Use `diff_source(old, new)` to classify changes without executing a candidate.
+For runtime evidence, arm the monitor before constructing the scheduler,
+bind the process role, then finish warmup and read a snapshot. A missing
+stage or monitoring gap makes that snapshot incomplete. Recording requires
+Python 3.12+ and the decorator registry from [#63452](https://github.com/sgl-project/sglang/pull/63452).
 
-The `checker`, `reporter`, `monitor` and `scheduler` modules use only the
-standard library.
+Importing `checker`, `reporter`, `monitor` and `scheduler` needs only the standard library.
 The typed records use `msgspec` and the [engine contracts](../../python/sglang/srt/live_update/)
 from [#63419](https://github.com/sgl-project/sglang/pull/63419) or its
 [decorator alternative](https://github.com/sgl-project/sglang/pull/63452).

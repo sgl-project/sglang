@@ -9,6 +9,19 @@ import msgspec
 
 from sglang.srt.live_update.lifecycle import ProcessRole, Stage
 
+REQUIRED_BY_ROLE = {
+    ProcessRole.RANK: (
+        Stage.SCHED_INIT,
+        Stage.POST_CAPTURE,
+        Stage.LOAD_OTHER,
+        Stage.POOLS,
+        Stage.WEIGHTS,
+        Stage.BACKENDS,
+        Stage.GRAPHS,
+    ),
+    ProcessRole.WEIGHT_DAEMON: (Stage.WEIGHTS,),
+}
+
 
 class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
     """Observed functions, stages, and loaded files for one process."""
@@ -58,3 +71,12 @@ def load_records(paths: Sequence[str | Path]) -> list[StageRecord]:
     return [
         msgspec.json.decode(p.read_bytes(), type=StageRecord) for p in sorted(files)
     ]
+
+
+def write_record(record: StageRecord, out_dir: str) -> None:
+    """Publish a complete snapshot atomically for readers in other processes."""
+    path = Path(out_dir, f"record-{record.pid}.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(msgspec.json.encode(record))
+    tmp.replace(path)

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import ast
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -52,3 +53,58 @@ class SourceTree(Protocol):
     def forward_digest(self) -> str:
         """Identify the source inputs that can invalidate archived graphs."""
         ...
+
+
+_IGNORED = {
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "build",
+    "dist",
+}
+_BYTECODE = (".pyc", ".pyo")
+
+
+class InvalidSourcePathError(ValueError):
+    """Not a canonical package file."""
+
+
+def _ignored(name: str) -> bool:
+    return (
+        name in _IGNORED or name.startswith(".live_update_") or name.endswith(_BYTECODE)
+    )
+
+
+def validate_rel_path(path: str) -> str:
+    if (
+        not isinstance(path, str)
+        or any(c in path for c in ("\0", "\\", ":"))
+        or any(p in ("", ".", "..") or _ignored(p) for p in path.split("/"))
+    ):
+        raise InvalidSourcePathError(f"Invalid source path {path!r}")
+    return path
+
+
+def import_bindings(
+    node: ast.ImportFrom | ast.Import,
+) -> Iterator[tuple[str, str, str | None]]:
+    if isinstance(node, ast.ImportFrom):
+        module = "." * node.level + (node.module or "")
+        for a in node.names:
+            yield a.asname or a.name, module, a.name
+    elif isinstance(node, ast.Import):
+        for a in node.names:
+            yield a.asname or a.name.partition(".")[0], a.name, None
+
+
+def strip_docstrings(tree: ast.AST) -> None:
+    for node in ast.walk(tree):
+        if (
+            isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            and ast.get_docstring(node, clean=False) is not None
+        ):
+            del node.body[0]
