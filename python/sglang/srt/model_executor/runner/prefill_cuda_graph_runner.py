@@ -661,11 +661,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             embed_dtype=input_embeds_dtype,
             deepstack_replay_width=deepstack_replay_width,
             enable_mamba_track=self.mamba_track_enabled,
-            # FullCG always pads to a capture bucket. Models that mask padded
-            # hidden rows need the live boundary even without expert parallelism.
+            # FullCG always pads to a capture bucket. Breakable prefill graphs
+            # also pad to buckets; expose the live boundary so FlashInfer
+            # TRT-LLM FP8 block-scale MoE skips dummy padding rows.
             enable_num_token_non_padded=(
                 enable_num_token_non_padded()
                 or self.prefill_backend_name == Backend.FULL
+                or self._should_enable_bcg_moe_pad_prune()
             ),
             require_gathered_buffer=require_gathered_buffer(),
             enable_prefill_cp=(is_dsa_enable_prefill_cp() or is_mla_cp_enabled()),
@@ -1003,6 +1005,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 forward_batch.extend_logprob_start_lens_cpu,
                 forward_batch.extend_seq_lens_cpu,
             )
+        )
+
+    def _should_enable_bcg_moe_pad_prune(self) -> bool:
+        if not self._is_breakable_backend or not is_cuda():
+            return False
+        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+        from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+        return (
+            get_moe_runner_backend().is_flashinfer_trtllm()
+            and not is_dp_attention_enabled()
         )
 
     def _capture_num_token_non_padded(self, num_tokens: int) -> Optional[torch.Tensor]:

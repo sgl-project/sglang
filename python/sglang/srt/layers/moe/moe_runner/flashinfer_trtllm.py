@@ -28,10 +28,12 @@ from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
 )
 from sglang.srt.layers.moe.flashinfer_trtllm_moe import (
+    has_trtllm_gen_routing,
     trtllm_fp8_block_scale_moe_out_wrapper,
     trtllm_fp8_block_scale_routed_moe_out_wrapper,
     trtllm_fp8_per_tensor_scale_moe_wrapper,
     trtllm_fp8_per_tensor_scale_routed_moe_out_wrapper,
+    trtllm_gen_routing_and_mask_packed_padded,
 )
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
@@ -40,6 +42,9 @@ from sglang.srt.layers.moe.moe_runner.base import (
 )
 from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import run_cuda_mxfp4_moe
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -1198,8 +1203,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
         else hidden_states.dtype
     )
     topk_output = dispatch_output.topk_output
-    # A padding bound alone keeps the in-kernel router: padded rows stay on this rank
-    # and the caller drops their outputs.
+    # A padding bound alone keeps the in-kernel router.
     if (
         TopKOutputChecker.format_is_bypassed(topk_output)
         and topk_output.needs_select_experts
@@ -1285,6 +1289,36 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     device=hidden_states.device,
                 )
 
+        def _build_routed_block_scale_kwargs(
+            *,
+            top_k: int,
+            routed_scaling_factor: float,
+            routed_method_type: int,
+        ) -> dict[str, Any]:
+            return dict(
+                routing_bias=None,
+                hidden_states=a_q,
+                hidden_states_scale=a_sf_t,
+                gemm1_weights=quant_info.w13_weight,
+                gemm1_weights_scale=quant_info.w13_weight_scale_inv,
+                gemm1_alpha=quant_info.gemm1_alpha,
+                gemm1_beta=quant_info.gemm1_beta,
+                gemm1_clamp_limit=quant_info.gemm1_clamp_limit,
+                gemm2_weights=quant_info.w2_weight,
+                gemm2_weights_scale=quant_info.w2_weight_scale_inv,
+                num_experts=quant_info.global_num_experts,
+                top_k=top_k,
+                n_group=None,
+                topk_group=None,
+                intermediate_size=quant_info.intermediate_size,
+                local_expert_offset=quant_info.local_expert_offset,
+                local_num_experts=quant_info.local_num_experts,
+                routed_scaling_factor=routed_scaling_factor,
+                routing_method_type=routed_method_type,
+                use_shuffled_weight=use_shuffled_weight,
+                tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
+            )
+
         # Move kernel call outside context manager to avoid graph breaks
         # during torch.compile for piecewise cuda graph.
         # Use custom op wrapper for torch.compile compatibility.
@@ -1297,36 +1331,18 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                 routing if isinstance(routing, tuple) else (routing, None)
             )
 
-            routed_kwargs = dict(
-                routing_bias=None,
-                hidden_states=a_q,
-                hidden_states_scale=a_sf_t,
-                gemm1_weights=quant_info.w13_weight,
-                gemm1_weights_scale=quant_info.w13_weight_scale_inv,
-                gemm1_alpha=quant_info.gemm1_alpha,
-                gemm1_beta=quant_info.gemm1_beta,
-                gemm1_clamp_limit=quant_info.gemm1_clamp_limit,
-                gemm2_weights=quant_info.w2_weight,
-                gemm2_weights_scale=quant_info.w2_weight_scale_inv,
-                num_experts=quant_info.global_num_experts,
+            routed_kwargs = _build_routed_block_scale_kwargs(
                 top_k=routed_top_k,
-                n_group=None,
-                topk_group=None,
-                intermediate_size=quant_info.intermediate_size,
-                local_expert_offset=quant_info.local_expert_offset,
-                local_num_experts=quant_info.local_num_experts,
                 routed_scaling_factor=(
                     runner_config.routed_scaling_factor
                     if runner_config.routed_scaling_factor is not None
                     else 1.0
                 ),
-                routing_method_type=(
+                routed_method_type=(
                     RoutingMethodType.TopK
                     if routing_method_type == RoutingMethodType.DeepSeekV3
                     else routing_method_type
                 ),
-                use_shuffled_weight=use_shuffled_weight,
-                tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
             )
             if defer_finalize:
                 from flashinfer.fused_moe import trtllm_fp8_block_scale_routed_moe
@@ -1409,13 +1425,93 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     top_k=topk_config.top_k,
                 )
             else:
-                trtllm_fp8_block_scale_moe_out_wrapper(
-                    **common_kwargs,
-                    output=cast(torch.Tensor, symm_output),
-                    fp8_quantization_type=int(fp8_quantization_type),
-                    activation_type=quant_info.activation_type,
-                    workspace_buffer=get_trtllm_moe_workspace(hidden_states.device),
+
+                def _run_pruned_routed(num_non_padded: torch.Tensor) -> None:
+                    topk_packed = trtllm_gen_routing_and_mask_packed_padded(
+                        routing_logits=router_logits,
+                        routing_bias=correction_bias,
+                        num_token_non_padded=num_non_padded,
+                        top_k=topk_config.top_k,
+                        n_group=topk_config.num_expert_group,
+                        topk_group=topk_config.topk_group,
+                        local_expert_offset=quant_info.local_expert_offset,
+                        local_num_experts=quant_info.local_num_experts,
+                        routed_scaling_factor=common_kwargs["routed_scaling_factor"],
+                        routing_method_type=int(routing_method_type),
+                        enable_pdl=trtllm_moe_enable_pdl(a_q.shape[0]),
+                    )
+                    trtllm_fp8_block_scale_routed_moe_out_wrapper(
+                        topk_ids=topk_packed,
+                        topk_weights=None,
+                        **_build_routed_block_scale_kwargs(
+                            top_k=topk_config.top_k,
+                            routed_scaling_factor=1.0,
+                            routed_method_type=RoutingMethodType.TopK,
+                        ),
+                        output=cast(torch.Tensor, symm_output),
+                        fp8_quantization_type=int(fp8_quantization_type),
+                        activation_type=quant_info.activation_type,
+                        workspace_buffer=get_trtllm_moe_workspace(hidden_states.device),
+                    )
+
+                # FlashInfer routingCustom does not populate mPtrTopKPacked for
+                # single-group (n_group == 1) small-batch from-logits routing.
+                can_prune_bcg = (
+                    not quant_info.use_mxfp8
+                    and routing_method_type == RoutingMethodType.DeepSeekV3
+                    and topk_config.num_expert_group is not None
+                    and topk_config.num_expert_group > 1
+                    and router_logits.dtype in (torch.float32, torch.bfloat16)
+                    and not get_parallel().attn_dp_enabled
+                    and has_trtllm_gen_routing()
                 )
+                if (
+                    can_prune_bcg
+                    and topk_output.num_token_non_padded is not None
+                    and is_in_breakable_cuda_graph()
+                ):
+                    # Mask breakable-prefill bucket padding rows to -1 using
+                    # FlashInfer's native router so GEMMs skip dummy tokens with
+                    # exact parity and zero host sync.
+                    _run_pruned_routed(topk_output.num_token_non_padded)
+                else:
+                    if can_prune_bcg:
+                        from sglang.srt.layers.dp_attention import (
+                            is_dp_attention_enabled,
+                        )
+                        from sglang.srt.layers.logits_processor import (
+                            get_in_autotune_dummy_run,
+                        )
+                        from sglang.srt.model_executor.cuda_graph_config import (
+                            Backend,
+                            Phase,
+                            check_cuda_graph_backend,
+                        )
+
+                        # Breakable prefill graphs replay the routed kernel,
+                        # whose AutoTuner key differs from the from-logits one.
+                        if (
+                            get_in_autotune_dummy_run()
+                            and check_cuda_graph_backend(
+                                Phase.PREFILL, Backend.BREAKABLE
+                            )
+                            and not is_dp_attention_enabled()
+                        ):
+                            _run_pruned_routed(
+                                torch.full(
+                                    (1,),
+                                    a_q.shape[0],
+                                    dtype=torch.int32,
+                                    device=a_q.device,
+                                )
+                            )
+                    trtllm_fp8_block_scale_moe_out_wrapper(
+                        **common_kwargs,
+                        output=cast(torch.Tensor, symm_output),
+                        fp8_quantization_type=int(fp8_quantization_type),
+                        activation_type=quant_info.activation_type,
+                        workspace_buffer=get_trtllm_moe_workspace(hidden_states.device),
+                    )
                 output = cast(torch.Tensor, symm_output)
     else:
         output = _run_fp8_per_tensor_scale_moe(

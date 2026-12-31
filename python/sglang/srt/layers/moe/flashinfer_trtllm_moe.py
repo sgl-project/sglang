@@ -1,6 +1,9 @@
+from functools import lru_cache
 from typing import Optional
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -397,3 +400,119 @@ def trtllm_fp8_per_tensor_scale_routed_moe_out_wrapper(
 
         kwargs["activation_type"] = ActivationType(activation_type)
     trtllm_fp8_per_tensor_scale_routed_moe(**kwargs)
+
+
+@lru_cache(maxsize=1)
+def has_trtllm_gen_routing() -> bool:
+    try:
+        from flashinfer.fused_moe.trtllm_gen_routing import (
+            _max_num_ctas_in_batch_dim,
+            get_trtllm_gen_routing_module,
+        )
+    except ImportError:
+        return False
+    return callable(_max_num_ctas_in_batch_dim) and callable(
+        get_trtllm_gen_routing_module
+    )
+
+
+@triton.jit
+def _mask_packed_topk_padded_kernel(
+    packed_ptr,
+    num_non_padded_ptr,
+    num_tokens,
+    top_k: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    limit = tl.load(num_non_padded_ptr)
+    if pid * BLOCK_M + BLOCK_M <= limit:
+        return
+    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask_m = (offs_m >= limit) & (offs_m < num_tokens)
+    for k in tl.static_range(top_k):
+        tl.store(packed_ptr + offs_m * top_k + k, -1, mask=mask_m)
+
+
+def trtllm_gen_routing_and_mask_packed_padded(
+    routing_logits: torch.Tensor,
+    routing_bias: Optional[torch.Tensor],
+    num_token_non_padded: torch.Tensor,
+    *,
+    top_k: int,
+    n_group: Optional[int],
+    topk_group: Optional[int],
+    local_expert_offset: int,
+    local_num_experts: int,
+    routed_scaling_factor: float,
+    routing_method_type: int,
+    tile_tokens_dim: int = 8,
+    norm_topk_prob: bool = True,
+    enable_pdl: Optional[bool] = None,
+) -> torch.Tensor:
+    """Run FlashInfer's native TRT-LLM routing kernel and mask padded rows to -1.
+
+    Returns packed ``[num_tokens, top_k]`` int32 ``(expert_id << 16) | weight_bf16``
+    matching ``trtllm_fp8_block_scale_routed_moe`` with zero host sync.
+    """
+    if n_group is None or n_group <= 1:
+        raise ValueError(
+            "trtllm_gen_routing_and_mask_packed_padded requires grouped routing "
+            f"with n_group > 1, got n_group={n_group!r}"
+        )
+    from flashinfer.fused_moe.trtllm_gen_routing import (
+        _max_num_ctas_in_batch_dim,
+        get_trtllm_gen_routing_module,
+    )
+    from flashinfer.utils import device_support_pdl
+
+    device = routing_logits.device
+    num_tokens, num_experts = routing_logits.shape
+    max_ctas = _max_num_ctas_in_batch_dim(
+        num_tokens, top_k, num_experts, tile_tokens_dim
+    )
+    max_padded = max_ctas * tile_tokens_dim
+    histogram_size = max(2 * num_experts, 2 * 256)
+
+    def _empty_i32(*shape: int) -> torch.Tensor:
+        return torch.empty(shape, dtype=torch.int32, device=device)
+
+    topk_packed = _empty_i32(num_tokens, top_k)
+    topk_weights = torch.empty((num_tokens, top_k), dtype=torch.bfloat16, device=device)
+    if enable_pdl is None:
+        enable_pdl = device_support_pdl(device)
+
+    get_trtllm_gen_routing_module().trtllm_gen_routing(
+        routing_logits,
+        routing_bias,
+        topk_packed,
+        topk_weights,
+        _empty_i32(histogram_size),
+        _empty_i32(1),
+        _empty_i32(num_tokens, top_k),
+        _empty_i32(max_padded),
+        _empty_i32(max_ctas),
+        _empty_i32(max_ctas),
+        _empty_i32(1),
+        top_k,
+        0,
+        0 if n_group is None else n_group,
+        0 if topk_group is None else topk_group,
+        local_expert_offset,
+        local_num_experts,
+        float(routed_scaling_factor),
+        tile_tokens_dim,
+        int(routing_method_type),
+        norm_topk_prob,
+        enable_pdl,
+    )
+
+    _mask_packed_topk_padded_kernel[(triton.cdiv(num_tokens, 64),)](
+        topk_packed,
+        num_token_non_padded,
+        num_tokens,
+        top_k=top_k,
+        BLOCK_M=64,
+        num_warps=2,
+    )
+    return topk_packed
