@@ -5013,10 +5013,15 @@ class DeepseekV4AscendAttnBackend(
             topk_dst.zero_()
             return
 
-        # Inside a MetadataGlueGraph (keyed by padded bs, not raw_bs), cover
-        # the full padded bucket so capture-time raw_bs is not baked in; padded
-        # slots already carry seq_lens == 0.
-        active_rows = ctx.bs if getattr(ctx, "is_capturing_glue", False) else ctx.raw_bs
+        # Cover the full padded bucket whenever draft glue is active (capture,
+        # warmup, or strict eager parity) so padded rows stay identical and
+        # capture-time raw_bs is not baked in; padded slots carry seq_lens == 0.
+        active_rows = (
+            ctx.bs
+            if getattr(ctx, "is_capturing_glue", False)
+            or not self.glue_draft_metadata()
+            else ctx.raw_bs
+        )
         src, src_len = self._build_dspark_sparse_metadata(
             seq_lens=ctx.live_seq_lens[:active_rows],
             block_size=ctx.tokens_per_bs,
@@ -5245,7 +5250,6 @@ class DeepseekV4AscendAttnBackend(
         """One fused launch for the draft replay metadata."""
         fm = ctx.fm
         fb = ctx.forward_batch
-        num_reqs = ctx.bs if ctx.is_capturing_glue else ctx.raw_bs
         final_lens = ctx.final_seq_lens_cpu.to(device=ctx.device, dtype=torch.int32)
         try:
             from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
@@ -5258,7 +5262,7 @@ class DeepseekV4AscendAttnBackend(
                 seq_lens=ctx.live_seq_lens,
                 final_lens=final_lens,
                 req_pool=fb.req_pool_indices.reshape(-1),
-                num_reqs=num_reqs,
+                num_reqs=ctx.bs,
                 valid_from=getattr(self.token_to_kv_pool, "swa_valid_from", None),
             )
         except Exception:
