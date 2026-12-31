@@ -300,6 +300,7 @@ class TestDsaIndexerTpSplitGfx942(CustomTestCase):
         # gfx942 with aiter unless a test says otherwise
         platform = dict(
             _is_cuda=False,
+            _is_hip=not flags.get("_is_cuda", False),
             _is_gfx95_supported=False,
             _use_aiter_gfx95=False,
             _use_aiter_gfx942=True,
@@ -308,6 +309,7 @@ class TestDsaIndexerTpSplitGfx942(CustomTestCase):
             indexer = _indexer(min_rows)  # built before the platform is faked
             with (
                 mock.patch.multiple(dsa_indexer, **{**platform, **flags}),
+                mock.patch.object(torch.cuda, "is_available", lambda: True),
                 mock.patch.object(
                     torch.cuda,
                     "is_current_stream_capturing",
@@ -319,6 +321,7 @@ class TestDsaIndexerTpSplitGfx942(CustomTestCase):
                 return indexer._indexer_tp_split(forward_batch=batch, q_offset=new)
 
     def test_gfx942_breakable_graph_replay_still_splits(self):
+        self.setUp()
         self.graph_replay = True
         self.assertIsNotNone(self._split())
         # a stream that is being captured never splits, on any platform
@@ -339,6 +342,7 @@ class TestDsaIndexerTpSplitGfx942(CustomTestCase):
         self.assertIsNone(self._split())
 
     def test_cuda_and_gfx950_keep_their_rules(self):
+        self.setUp()
         cuda = dict(_is_cuda=True, _use_aiter_gfx942=False)
         gfx950 = dict(_is_gfx95_supported=True, _use_aiter_gfx942=False)
         # CUDA and gfx950 without aiter gather with PyNCCL's all_gatherv
@@ -348,10 +352,12 @@ class TestDsaIndexerTpSplitGfx942(CustomTestCase):
         self.pynccl_comm = SimpleNamespace(available=True)
         self.assertIsNotNone(self._split(**cuda))
         self.assertIsNotNone(self._split(**gfx950))
-        # inside a breakable graph only ROCm splits
         self.graph_replay = True
-        self.assertIsNone(self._split(**cuda))
+        self.assertIsNotNone(self._split(**cuda))
         self.assertIsNotNone(self._split(**gfx950))
+        self.stream_capturing = True
+        self.assertIsNone(self._split(**cuda))
+        self.assertIsNone(self._split(**gfx950))
 
     def test_a_gather_buffer_above_the_byte_bound_is_gathered_in_rounds(self):
         """Rows are split by the keys they score, so one rank can hold most of a batch;
