@@ -53,7 +53,7 @@ class RankScheduler(Protocol):
         """Identify the model state that must survive a worker-local update."""
 
     def verify_model_signature(self, baseline: bytes) -> None:
-        """Raise WeightCorruptedError on drift."""
+        """Raise an exception if the current model signature differs from the baseline."""
 
     def request_event_loop_reentry(self) -> None:
         """Leave the event loop after this step and enter it again."""
