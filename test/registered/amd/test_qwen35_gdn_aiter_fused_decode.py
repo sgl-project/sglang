@@ -26,11 +26,15 @@ from sglang.kernels.ops.attention.linear import gdn_fused_decode_aiter_hip as ad
 from sglang.kernels.ops.mamba.causal_conv1d_triton import PAD_SLOT_ID
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
     GDNKernelDispatcher,
 )
-from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+from sglang.srt.layers.attention.linear.utils import (
+    LinearAttnBackends,
+    LinearAttnKernelBackend,
+)
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -184,15 +188,39 @@ def _slot_metadata(indices, *, replayssm_write_pos=None):
     )
 
 
+def _constructed_backend(device):
+    """GDNAttnBackend with the Triton kernels, on a stand-in model runner."""
+    runner = mock.Mock(device=device, is_draft_worker=False)
+    runner.server_args.enable_mis = False
+    runner.spec_algorithm.supports_ragged_verify.return_value = False
+    runner.req_to_token_pool.size = 16
+    runner.model_config.hf_config.gdn_round_beta_to_input_dtype = False
+    runner.token_to_kv_pool.layer_router.part_view.return_value = types.SimpleNamespace(
+        size=4,
+        enable_linear_replayssm=False,
+        replayssm_request_ring=False,
+        mamba_cache=types.SimpleNamespace(
+            temporal=torch.zeros(4, 1, 4, 4), conv=[torch.zeros(4, 12, 3)]
+        ),
+    )
+    triton = LinearAttnKernelBackend.TRITON
+    with (
+        published_topology(),
+        mock.patch.object(
+            gdn_backend,
+            "bound_linear_attn_backends",
+            return_value=LinearAttnBackends(triton, triton, triton),
+        ),
+    ):
+        return GDNAttnBackend(runner)
+
+
 def _eager_metadata(
     req_pool_indices, slot_of_request, *, enabled=True, forward_mode=ForwardMode.DECODE
 ):
     """What GDNAttnBackend prepares for an eager step of these request-table
     rows, whose state slots are ``slot_of_request[row]``."""
-    backend = object.__new__(GDNAttnBackend)
-    backend.device = req_pool_indices.device
-    backend.pad_slot_id = PAD_SLOT_ID
-    backend.kernel_dispatcher = types.SimpleNamespace(extend_kernel=None)
+    backend = _constructed_backend(req_pool_indices.device)
     batch = types.SimpleNamespace(
         forward_mode=forward_mode,
         logical_forward_mode=forward_mode,
