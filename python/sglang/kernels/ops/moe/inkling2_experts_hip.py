@@ -462,6 +462,9 @@ def expert_gemm(
         # Inkling-2-Mini's w2 is 1152 wide (9 x 128): halve BK until it divides K
         while width % cfg.bk and cfg.bk > 64:
             cfg = cfg._replace(bk=cfg.bk // 2)
+        # likewise BN for the 256-wide prefill tiles (an expert width of 4480)
+        while out_size % cfg.bn and cfg.bn > 128:
+            cfg = cfg._replace(bn=cfg.bn // 2)
     assert width % cfg.bk == 0 and out_size % cfg.bn == 0
     # The largest split of at most cfg.split_k that divides the K tiles evenly.
     tiles = width // cfg.bk
