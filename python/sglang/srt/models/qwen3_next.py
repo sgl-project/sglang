@@ -54,7 +54,18 @@ from sglang.srt.layers.quantization.utils import validate_quant_param_compatibil
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
-from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.layers.utils.common import (
+    add_prefix,
+)
+from sglang.srt.layers.utils.common import (
+    linear_accepts_fp8_tuple as _linear_accepts_fp8_tuple,
+)
+from sglang.srt.layers.utils.common import (
+    select_fused_ar_input_for_linear as _select_fused_ar_input_for_linear,
+)
+from sglang.srt.layers.utils.common import (
+    set_weight_attrs,
+)
 from sglang.srt.layers.utils.layer_list import make_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -152,30 +163,6 @@ if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkvgate_gemma_rmsnorm_rope
 
     fused_qkvzba_split_reshape_cat = fused_qkvzba_split_reshape_cat_npu
-
-
-def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
-    quant_method = getattr(linear, "quant_method", None)
-    return quant_method.__class__.__name__ == "Fp8LinearMethod" and (
-        getattr(quant_method, "block_quant", False)
-        or getattr(quant_method, "use_mxfp8", False)
-    )
-
-
-def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
-    """Pick the member of a fused-AR output tuple that ``linear`` can consume."""
-    if not isinstance(hidden_states, tuple):
-        return hidden_states
-    if len(hidden_states) == 3:
-        hs_bf16, hs_fp8, hs_scale = hidden_states
-        if _linear_accepts_fp8_tuple(linear):
-            return (hs_fp8, hs_scale)
-        return hs_bf16
-    if len(hidden_states) == 2 and _linear_accepts_fp8_tuple(linear):
-        return hidden_states
-    raise TypeError(
-        f"{linear.__class__.__name__} cannot consume fused AR quant tuple input"
-    )
 
 
 class Qwen3GatedDeltaNet(nn.Module):

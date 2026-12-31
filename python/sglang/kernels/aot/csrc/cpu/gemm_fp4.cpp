@@ -580,75 +580,95 @@ cvt_mxfp4_e2m1_int8_vnni4(__m512i packed, __m512i vshift0, __m512i vshift1, __m5
 #endif
 }
 
-template <typename out_t, bool first_kb, bool last_kb, bool has_bias, int BLOCK_N>
-inline void accum_mxfp4_w4a8_C_tile(
-    out_t* __restrict__ C,
+inline void unpack_mxfp4_to_int8(
+    int8_t* __restrict__ Btmp,
+    const uint8_t* __restrict__ packed_B,
+    const uint8_t* __restrict__ group_shifts,
+    int64_t K) {
+  constexpr int BLOCK_N = block_size_n();
+  static_assert(BLOCK_N == 32);
+
+  const __m512i lut64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(kMxfp4ToInt8Lut64));
+  const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+
+  const int64_t num_groups = K >> 5;
+  for (int64_t g = 0; g < num_groups; ++g) {
+    auto [vshift0, vshift1] = load_group_shifts_vnni4(group_shifts + g * BLOCK_N);
+
+    const uint8_t* b_group = packed_B + g * 8 * 64;
+    int8_t* dst_group = Btmp + g * 8 * 128;
+    const bool prefetch_next = (g + 1 < num_groups);
+#pragma GCC unroll 8
+    for (int sub = 0; sub < 8; ++sub) {
+      __m512i packed = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(b_group + sub * 64));
+      if (prefetch_next) {
+        _mm_prefetch(reinterpret_cast<const char*>(b_group + (sub + 8) * 64), _MM_HINT_T0);
+      }
+      auto [vb0, vb1] = cvt_mxfp4_e2m1_int8_vnni4(packed, vshift0, vshift1, mask_0f, lut64);
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_group + sub * 128 + 0), vb0);
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_group + sub * 128 + 64), vb1);
+    }
+  }
+}
+
+template <int BLOCK_N, bool first_kb>
+inline void accum_mxfp4_w4a8_C_row(
     float* __restrict__ Cacc,
     const int32_t* __restrict__ Ctmp,
     const int32_t* __restrict__ Bcomp,
-    const float* __restrict__ Bs,
-    const float* __restrict__ bias,
-    const float* __restrict__ As,
-    const int32_t* __restrict__ Azp,
-    int64_t M,
-    int64_t KB,
-    int64_t kb,
-    int64_t ldc) {
+    float As,
+    int32_t Azp) {
   constexpr int COLS = BLOCK_N / 16;
   static_assert(COLS % 2 == 0);
 
-  __m512i vbcomp[COLS];
-  __m512 vbs[COLS];
-  __m512 vbias[COLS];
+  __m512 vd0 = _mm512_set1_ps(As);
+  __m512i vzp = _mm512_set1_epi32(Azp);
+
   Unroll<COLS>{}([&](auto col) {
-    vbcomp[col] = _mm512_loadu_si512(Bcomp + col * 16);
-    if constexpr (last_kb) {
-      vbs[col] = _mm512_loadu_ps(Bs + col * 16);
-      if constexpr (has_bias) {
-        vbias[col] = _mm512_loadu_ps(bias + col * 16);
-      }
+    __m512i vcomp = _mm512_mullo_epi32(_mm512_loadu_si512(Bcomp + col * 16), vzp);
+    __m512i vc32 = _mm512_loadu_si512(Ctmp + col * 16);
+    __m512 c = _mm512_cvtepi32_ps(_mm512_sub_epi32(vc32, vcomp));
+    if constexpr (first_kb) {
+      _mm512_storeu_ps(Cacc + col * 16, _mm512_mul_ps(c, vd0));
+    } else {
+      __m512 prev = _mm512_loadu_ps(Cacc + col * 16);
+      _mm512_storeu_ps(Cacc + col * 16, _mm512_fmadd_ps(c, vd0, prev));
+    }
+  });
+}
+
+template <typename out_t, bool has_bias, int BLOCK_N>
+inline void finalize_mxfp4_w4a8_C_row(
+    out_t* __restrict__ C,
+    const float* __restrict__ Cacc,
+    const float* __restrict__ bias,
+    const float* __restrict__ Bs) {
+  constexpr int COLS = BLOCK_N / 16;
+  static_assert(COLS % 2 == 0);
+
+  __m512 vc[COLS];
+  Unroll<COLS>{}([&](auto col) {
+    __m512 acc = _mm512_loadu_ps(Cacc + col * 16);
+    __m512 vd1 = _mm512_loadu_ps(Bs + col * 16);
+    if constexpr (has_bias) {
+      __m512 vbias = _mm512_loadu_ps(bias + col * 16);
+      vc[col] = _mm512_fmadd_ps(acc, vd1, vbias);
+    } else {
+      vc[col] = _mm512_mul_ps(acc, vd1);
     }
   });
 
-  for (int64_t m = 0; m < M; ++m) {
-    __m512 vd0 = _mm512_set1_ps(As[m * KB + kb]);
-    __m512i vzp = _mm512_set1_epi32(Azp[m * KB + kb]);
-    __m512 vc[COLS];
+  if constexpr (std::is_same_v<out_t, float>) {
+    Unroll<COLS>{}([&](auto col) { _mm512_storeu_ps(C + col * 16, vc[col]); });
+  } else {
+    using bVec = at::vec::Vectorized<out_t>;
+    using fVec = at::vec::Vectorized<float>;
     Unroll<COLS>{}([&](auto col) {
-      __m512i vcomp = _mm512_mullo_epi32(vbcomp[col], vzp);
-      __m512i vc32 = _mm512_loadu_si512(Ctmp + m * BLOCK_N + col * 16);
-      __m512 c = _mm512_cvtepi32_ps(_mm512_sub_epi32(vc32, vcomp));
-      if constexpr (first_kb) {
-        vc[col] = _mm512_mul_ps(c, vd0);
-      } else {
-        __m512 prev = _mm512_loadu_ps(Cacc + m * BLOCK_N + col * 16);
-        vc[col] = _mm512_fmadd_ps(c, vd0, prev);
-      }
-      if constexpr (last_kb) {
-        if constexpr (has_bias) {
-          vc[col] = _mm512_fmadd_ps(vc[col], vbs[col], vbias[col]);
-        } else {
-          vc[col] = _mm512_mul_ps(vc[col], vbs[col]);
-        }
+      if constexpr (col % 2 == 0) {
+        bVec out_vec = convert_from_float_ext<out_t>(fVec(vc[col + 0]), fVec(vc[col + 1]));
+        out_vec.store(C + col * 16);
       }
     });
-
-    if constexpr (last_kb) {
-      if constexpr (std::is_same_v<out_t, float>) {
-        Unroll<COLS>{}([&](auto col) { _mm512_storeu_ps(C + m * ldc + col * 16, vc[col]); });
-      } else {
-        using bVec = at::vec::Vectorized<out_t>;
-        using fVec = at::vec::Vectorized<float>;
-        Unroll<COLS>{}([&](auto col) {
-          if constexpr (col % 2 == 0) {
-            bVec out_vec = convert_from_float_ext<out_t>(fVec(vc[col + 0]), fVec(vc[col + 1]));
-            out_vec.store(C + m * ldc + col * 16);
-          }
-        });
-      }
-    } else {
-      Unroll<COLS>{}([&](auto col) { _mm512_storeu_ps(Cacc + m * BLOCK_N + col * 16, vc[col]); });
-    }
   }
 }
 
@@ -776,41 +796,6 @@ inline void tinygemm_kernel_mxfp4_w4a8_small_m(
 
 }  // anonymous namespace
 
-void unpack_mxfp4_to_int8(
-    int8_t* __restrict__ Btmp,
-    const uint8_t* __restrict__ packed_B,
-    const uint8_t* __restrict__ group_shifts,
-    int64_t K) {
-#if defined(CPU_CAPABILITY_AVX512)
-  constexpr int BLOCK_N = block_size_n();
-  static_assert(BLOCK_N == 32);
-
-  const __m512i lut64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(kMxfp4ToInt8Lut64));
-  const __m512i mask_0f = _mm512_set1_epi8(0x0F);
-
-  const int64_t num_groups = K >> 5;
-  for (int64_t g = 0; g < num_groups; ++g) {
-    auto [vshift0, vshift1] = load_group_shifts_vnni4(group_shifts + g * BLOCK_N);
-
-    const uint8_t* b_group = packed_B + g * 8 * 64;
-    int8_t* dst_group = Btmp + g * 8 * 128;
-    const bool prefetch_next = (g + 1 < num_groups);
-#pragma GCC unroll 8
-    for (int sub = 0; sub < 8; ++sub) {
-      __m512i packed = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(b_group + sub * 64));
-      if (prefetch_next) {
-        _mm_prefetch(reinterpret_cast<const char*>(b_group + (sub + 8) * 64), _MM_HINT_T0);
-      }
-      auto [vb0, vb1] = cvt_mxfp4_e2m1_int8_vnni4(packed, vshift0, vshift1, mask_0f, lut64);
-      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_group + sub * 128 + 0), vb0);
-      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_group + sub * 128 + 64), vb1);
-    }
-  }
-#else
-  TORCH_CHECK(false, "unpack_mxfp4_to_int8: scalar path not implemented!");
-#endif
-}
-
 template <typename out_t, bool has_bias>
 void tinygemm_kernel_mxfp4_w4a8(
     const uint8_t* __restrict__ A,
@@ -843,24 +828,27 @@ void tinygemm_kernel_mxfp4_w4a8(
     if (do_unpack) {
       unpack_mxfp4_to_int8(Btmp, B, group_shifts, K);
     }
-    alignas(64) float Cacc_buf[block_size_m() * BLOCK_N];
-    float* Cacc = Cacc_buf;
-    if constexpr (std::is_same_v<out_t, float>) {
-      if (ldc == BLOCK_N) {
-        Cacc = C;
-      }
-    }
+    alignas(64) float Cacc[block_size_m() * BLOCK_N];
     for (int64_t kb = 0; kb < KB; ++kb) {
       const int64_t k0 = kb * kMxfp4W4A8ActGroupSize;
       const int64_t kb_size = std::min(kMxfp4W4A8ActGroupSize, K - k0);
       at::native::cpublas::brgemm(
           M, N, kb_size, lda, BLOCK_N, BLOCK_N, /* add_C */ false, A + k0, Btmp + k0 * BLOCK_N, Ctmp);
-      AT_DISPATCH_BOOL(kb == 0, first_kb, [&] {
-        AT_DISPATCH_BOOL(kb == KB - 1, last_kb, [&] {
-          accum_mxfp4_w4a8_C_tile<out_t, first_kb, last_kb, has_bias, BLOCK_N>(
-              C, Cacc, Ctmp, Bcomp + kb * BLOCK_N, Bs, Bbias, As, Azp, M, KB, kb, ldc);
-        });
-      });
+      const int32_t* Bcomp_kb = Bcomp + kb * BLOCK_N;
+      if (kb == 0) {
+        for (int64_t m = 0; m < M; ++m) {
+          accum_mxfp4_w4a8_C_row<BLOCK_N, true>(
+              Cacc + m * BLOCK_N, Ctmp + m * BLOCK_N, Bcomp_kb, As[m * KB], Azp[m * KB]);
+        }
+      } else {
+        for (int64_t m = 0; m < M; ++m) {
+          accum_mxfp4_w4a8_C_row<BLOCK_N, false>(
+              Cacc + m * BLOCK_N, Ctmp + m * BLOCK_N, Bcomp_kb, As[m * KB + kb], Azp[m * KB + kb]);
+        }
+      }
+    }
+    for (int64_t m = 0; m < M; ++m) {
+      finalize_mxfp4_w4a8_C_row<out_t, has_bias, BLOCK_N>(C + m * ldc, Cacc + m * BLOCK_N, Bbias, Bs);
     }
     return;
   }

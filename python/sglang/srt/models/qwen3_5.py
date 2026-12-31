@@ -119,7 +119,18 @@ from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
-from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.layers.utils.common import (
+    add_prefix,
+)
+from sglang.srt.layers.utils.common import (
+    linear_accepts_fp8_tuple as _linear_accepts_fp8_tuple,
+)
+from sglang.srt.layers.utils.common import (
+    select_fused_ar_input_for_linear as _select_fused_ar_input_for_linear,
+)
+from sglang.srt.layers.utils.common import (
+    set_weight_attrs,
+)
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -362,14 +373,6 @@ if _is_npu:
     )
 
 
-def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
-    quant_method = getattr(linear, "quant_method", None)
-    return quant_method.__class__.__name__ == "Fp8LinearMethod" and (
-        getattr(quant_method, "block_quant", False)
-        or getattr(quant_method, "use_mxfp8", False)
-    )
-
-
 def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
     """Whether the producer hands ``linear`` a per-token FP8 (q, scale) pair for the gfx950 small-M FP8 GEMM."""
     scheme = getattr(linear, "scheme", None)
@@ -383,21 +386,6 @@ def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
         and not torch.compiler.is_compiling()
         and not get_forward().sp_active
         and smallm_fp8_gemm_enabled()
-    )
-
-
-def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
-    if not isinstance(hidden_states, tuple):
-        return hidden_states
-    if len(hidden_states) == 3:
-        hs_bf16, hs_fp8, hs_scale = hidden_states
-        if _linear_accepts_fp8_tuple(linear):
-            return (hs_fp8, hs_scale)
-        return hs_bf16
-    if len(hidden_states) == 2 and _linear_accepts_fp8_tuple(linear):
-        return hidden_states
-    raise TypeError(
-        f"{linear.__class__.__name__} cannot consume fused AR quant tuple input"
     )
 
 
