@@ -346,6 +346,16 @@ class PDRoutingFields(BaseModel):
     # For PD disagg -- hint telling decode which prefill DP worker has the KV cache
     disagg_prefill_dp_rank: Optional[int] = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_legacy_dp_rank_key(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "data_parallel_rank" in data:
+            logger.warning_once(
+                "The request body key `data_parallel_rank` is deprecated and will be "
+                "removed; send `routed_dp_rank` or the `X-Data-Parallel-Rank` header."
+            )
+        return data
+
     def pd_routing_kwargs(self) -> Dict[str, Any]:
         return {name: getattr(self, name) for name in PDRoutingFields.model_fields}
 

@@ -14,6 +14,7 @@
 """Tests for OpenAI API protocol models"""
 
 import json
+import logging
 import unittest
 from typing import List, Optional
 
@@ -926,6 +927,9 @@ class TestThinkingObject(unittest.TestCase):
         self.assertIs(request.chat_template_kwargs["thinking"], False)
 
 
+_PROTOCOL_LOGGER = "sglang.srt.entrypoints.openai.protocol"
+
+
 class TestRoutedDpRankLegacyKey(CustomTestCase):
     """sglang-router <= 0.3 --dp-aware sends the rank as `data_parallel_rank`.
 
@@ -950,6 +954,20 @@ class TestRoutedDpRankLegacyKey(CustomTestCase):
     def test_routed_dp_rank_wins_over_legacy_key(self):
         for request in self._requests({"routed_dp_rank": 0, "data_parallel_rank": 1}):
             self.assertEqual(request.routed_dp_rank, 0, type(request).__name__)
+
+    def test_legacy_key_warns_once(self):
+        logging.Logger.warning_once.cache_clear()
+        with self.assertLogs(_PROTOCOL_LOGGER, "WARNING") as logs:
+            self._requests({"data_parallel_rank": 1})
+            self._requests({"data_parallel_rank": 0})
+        self.assertEqual(
+            sum("data_parallel_rank" in line for line in logs.output), 1, logs.output
+        )
+
+    def test_field_name_does_not_warn(self):
+        logging.Logger.warning_once.cache_clear()
+        with self.assertNoLogs(_PROTOCOL_LOGGER, "WARNING"):
+            self._requests({"routed_dp_rank": 1})
 
     def test_field_name_still_accepted(self):
         request = ChatCompletionRequest(
