@@ -4,7 +4,7 @@ import importlib.util
 import json
 import logging
 import os
-from typing import Any, Optional
+from typing import Any
 
 import torch
 
@@ -47,11 +47,9 @@ def _uses_page_tree_spec(cfg: Any) -> bool:
     return spec_algo != "DFLASH" and cfg.speculative_eagle_topk is None
 
 
-def _quant_dict_has_kv_cache_quant(quant: Any) -> bool:
-    if not isinstance(quant, dict):
-        return False
+def _quant_dict_has_kv_cache_quant(quant: dict) -> bool:
     for scope in (quant, quant.get("quantization")):
-        if not isinstance(scope, dict):
+        if scope is None:
             continue
         algo = scope.get("kv_cache_quant_algo")
         if algo and str(algo).lower() != "auto":
@@ -61,58 +59,60 @@ def _quant_dict_has_kv_cache_quant(quant: Any) -> bool:
     return False
 
 
-def _checkpoint_may_have_kv_cache_quant(
-    hf_config: Any,
-    model_path: Optional[str],
+def _checkpoint_has_kv_cache_quant(
+    hf_config: Any, model_path: str, revision: str | None
 ) -> bool:
-    if hf_config is not None:
-        from sglang.srt.model_loader.checkpoint_quantization import (
-            resolve_checkpoint_quant_spec,
-        )
+    from sglang.srt.hf_transformers import download_from_hf
+    from sglang.srt.model_loader.checkpoint_quantization import (
+        resolve_checkpoint_quant_spec,
+    )
 
-        spec = resolve_checkpoint_quant_spec(hf_config)
-        if spec is not None and _quant_dict_has_kv_cache_quant(spec.config):
-            return True
-    if not model_path or not os.path.isdir(model_path):
+    spec = resolve_checkpoint_quant_spec(hf_config)
+    if spec is not None and _quant_dict_has_kv_cache_quant(spec.config):
         return True
-    try:
+
+    folder = download_from_hf(
+        model_path, allow_patterns=["*hf_quant_config.json"], revision=revision
+    )
+    with os.scandir(folder) as entries:
         sidecars = [
-            os.path.join(model_path, name)
-            for name in sorted(os.listdir(model_path))
-            if name.endswith("hf_quant_config.json")
-            and os.path.isfile(os.path.join(model_path, name))
+            entry.path
+            for entry in entries
+            if entry.name.endswith("hf_quant_config.json") and entry.is_file()
         ]
-    except OSError:
-        return True
     if not sidecars:
         return False
     if len(sidecars) > 1:
-        return True
-    try:
-        with open(sidecars[0], encoding="utf-8") as f:
-            return _quant_dict_has_kv_cache_quant(json.load(f))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return True
+        raise ValueError(f"Found multiple ModelOpt quantization configs: {sidecars}")
+    with open(sidecars[0], encoding="utf-8") as f:
+        return _quant_dict_has_kv_cache_quant(json.load(f))
 
 
 def _kv_dtype_matches_compute(
-    kv_dtype: Optional[str],
+    kv_dtype: str | None,
     compute_dtype: torch.dtype,
     *,
-    may_have_checkpoint_kv_quant: bool,
+    hf_config: Any,
+    model_path: str,
+    revision: str | None,
 ) -> bool:
     if compute_dtype not in (torch.bfloat16, torch.float16):
         return False
     if kv_dtype in (None, "auto"):
-        return not may_have_checkpoint_kv_quant
+        return not _checkpoint_has_kv_cache_quant(hf_config, model_path, revision)
     return _UNQUANTIZED_KV_DTYPES.get(kv_dtype) == compute_dtype
 
 
 @_register_for("MuseGlimmerForConditionalGeneration", "MuseGlimmerForCausalLM")
 def _muse_glimmer_sm120_overrides(server_args: Any, hf_config: Any) -> dict:
-    if not get_platform().is_sm120:
+    platform = get_platform()
+    if not platform.is_sm120:
         return {}
     cfg = resolving_view(server_args)
+    if platform.device_sm != 120:
+        if cfg.fp4_gemm_runner_backend == "auto":
+            return {"fp4_gemm_runner_backend": "marlin"}
+        return {}
     if cfg.enable_deterministic_inference or cfg.rl_on_policy_target is not None:
         return {}
 
@@ -121,68 +121,54 @@ def _muse_glimmer_sm120_overrides(server_args: Any, hf_config: Any) -> dict:
         overrides["enable_fused_qk_norm_rope"] = True
 
     if (
-        is_attention_backend_not_set(cfg)
-        and not cfg.enable_mis
-        and (cfg.speculative_algorithm or "").upper() != "DSPARK"
-        and not _uses_page_tree_spec(cfg)
-        and _has_fa4_runtime_deps()
+        not is_attention_backend_not_set(cfg)
+        or cfg.enable_mis
+        or (cfg.speculative_algorithm or "").upper() == "DSPARK"
+        or _uses_page_tree_spec(cfg)
+        or not _has_fa4_runtime_deps()
     ):
-        compute_dtype = model_config_of(server_args).dtype
-        target_kv_ok = _kv_dtype_matches_compute(
-            cfg.kv_cache_dtype,
-            compute_dtype,
-            may_have_checkpoint_kv_quant=(
-                cfg.kv_cache_dtype == "auto"
-                and _checkpoint_may_have_kv_cache_quant(hf_config, cfg.model_path)
-            ),
-        )
-        draft_kv_ok = True
-        if (
-            target_kv_ok
-            and cfg.speculative_draft_attention_backend in (None, "fa4")
-            and (
-                cfg.speculative_draft_kv_cache_dtype is not None
-                or cfg.speculative_draft_model_path is not None
-            )
-        ):
-            effective_draft_kv = (
-                cfg.speculative_draft_kv_cache_dtype or cfg.kv_cache_dtype
-            )
-            if cfg.speculative_draft_model_path is not None:
-                from sglang.srt.arg_groups.speculative_hook import (
-                    _load_draft_hf_config,
-                )
-                from sglang.srt.configs.model_config import _get_and_verify_dtype
+        return overrides
 
-                draft_hf_config = _load_draft_hf_config(cfg)
-                if draft_hf_config is None:
-                    draft_kv_ok = False
-                else:
-                    draft_text_config = (
-                        getattr(draft_hf_config, "text_config", None) or draft_hf_config
-                    )
-                    draft_compute_dtype = _get_and_verify_dtype(
-                        draft_text_config, cfg.dtype
-                    )
-                    draft_may_have_kv_quant = (
-                        effective_draft_kv == "auto"
-                        and _checkpoint_may_have_kv_cache_quant(
-                            draft_hf_config,
-                            cfg.speculative_draft_model_path,
-                        )
-                    )
-                    draft_kv_ok = _kv_dtype_matches_compute(
-                        effective_draft_kv,
-                        draft_compute_dtype,
-                        may_have_checkpoint_kv_quant=draft_may_have_kv_quant,
-                    )
-            else:
-                draft_kv_ok = _kv_dtype_matches_compute(
-                    effective_draft_kv,
-                    compute_dtype,
-                    may_have_checkpoint_kv_quant=False,
-                )
-        if target_kv_ok and draft_kv_ok:
-            logger.info("Use fa4 as the attention backend on SM12x for Muse Glimmer")
-            overrides["attention_backend"] = "fa4"
+    compute_dtype = model_config_of(server_args).dtype
+    if not _kv_dtype_matches_compute(
+        cfg.kv_cache_dtype,
+        compute_dtype,
+        hf_config=hf_config,
+        model_path=cfg.model_path,
+        revision=cfg.revision,
+    ):
+        return overrides
+
+    if cfg.speculative_draft_attention_backend in (None, "fa4"):
+        if cfg.speculative_draft_model_path is not None:
+            from sglang.srt.arg_groups.speculative_hook import _load_draft_hf_config
+            from sglang.srt.configs.model_config import _get_and_verify_dtype
+            from sglang.srt.hf_transformers import get_hf_text_config
+
+            draft_hf_config = _load_draft_hf_config(cfg)
+            if draft_hf_config is None:
+                return overrides
+            draft_dtype = _get_and_verify_dtype(
+                get_hf_text_config(draft_hf_config), cfg.dtype
+            )
+            if not _kv_dtype_matches_compute(
+                cfg.speculative_draft_kv_cache_dtype or cfg.kv_cache_dtype,
+                draft_dtype,
+                hf_config=draft_hf_config,
+                model_path=cfg.speculative_draft_model_path,
+                revision=cfg.speculative_draft_model_revision,
+            ):
+                return overrides
+        elif cfg.speculative_draft_kv_cache_dtype is not None:
+            if not _kv_dtype_matches_compute(
+                cfg.speculative_draft_kv_cache_dtype,
+                compute_dtype,
+                hf_config=hf_config,
+                model_path=cfg.model_path,
+                revision=cfg.revision,
+            ):
+                return overrides
+
+    logger.info("Use fa4 as the attention backend on SM120 for Muse Glimmer")
+    overrides["attention_backend"] = "fa4"
     return overrides

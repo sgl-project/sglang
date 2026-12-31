@@ -1612,6 +1612,9 @@ class Envs:
     # adapter-free batches next to the adapter graph (two graphs per batch
     # size); off by default.
     SGLANG_ENABLE_LORA_DUAL_GRAPH = EnvBool(False)
+    # Only the literal "0" selects the default quantization path.
+    FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH = EnvStr("0")
+    TRTLLM_DISABLE_FP4_QUANT_FAST_MATH = EnvStr("0")
     # SGLang needs to know FlashInfer NVFP4 4over6 config to compute the global scale factor.
     FLASHINFER_NVFP4_4OVER6 = EnvBool(False)
     FLASHINFER_NVFP4_4OVER6_E4M3_USE_256 = EnvBool(False)

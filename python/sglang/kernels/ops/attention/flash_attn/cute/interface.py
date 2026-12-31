@@ -419,7 +419,7 @@ def _flash_attn_fwd(
     v_sf_vec_size: Optional[int] = None,
     rel_bias_prep_cache: Optional[dict] = None,
     rel_bias_presheared: bool = False,
-    output_gate: Optional[torch.Tensor] = None,
+    output_gate: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Forward pass for FlashAttention.
 
@@ -438,6 +438,10 @@ def _flash_attn_fwd(
     fake_mode = is_fake_mode()
     arch = _get_device_arch() if _arch is None else _arch
     arch_forward_host = get_forward_host(arch)
+    if output_gate is not None and arch_forward_host is None:
+        raise NotImplementedError(
+            "output_gate is currently only supported on SM120 FA4."
+        )
     requested_num_splits = num_splits
     if (
         not fake_mode
@@ -753,10 +757,6 @@ def _flash_attn_fwd(
         )
 
     if output_gate is not None:
-        if arch_forward_host is None:
-            raise NotImplementedError(
-                "output_gate is currently only supported on SM120 FA4."
-            )
         arch_forward_host.validate_output_gate(
             output_gate,
             expected_shape=(*q_batch_seqlen_shape, num_head, head_dim_v),
@@ -2162,7 +2162,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         return_lse: bool = False,
         out: Optional[torch.Tensor] = None,
         rel_bias_presheared: bool = False,
-        output_gate: Optional[torch.Tensor] = None,
+        output_gate: torch.Tensor | None = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
         shared_kv = k is v
@@ -2332,7 +2332,7 @@ def flash_attn_varlen_func(
     return_lse: bool = False,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
-    output_gate: Optional[torch.Tensor] = None,
+    output_gate: torch.Tensor | None = None,
 ):
     """
     Tensor arguments:
@@ -2644,7 +2644,7 @@ def _fwd_combine_compile_key(
     cu_seqlens: Optional[torch.Tensor],
     seqused: Optional[torch.Tensor],
     varlen_batch_idx: Optional[torch.Tensor],
-    output_gate: Optional[torch.Tensor] = None,
+    output_gate: torch.Tensor | None = None,
 ) -> tuple:
     head_dim = out_partial.shape[-1]
     num_splits = out_partial.shape[0]
@@ -2678,7 +2678,7 @@ def _flash_attn_fwd_combine(
     num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
     varlen_batch_idx: Optional[torch.Tensor] = None,
     semaphore_to_reset: Optional[torch.Tensor] = None,
-    output_gate: Optional[torch.Tensor] = None,
+    output_gate: torch.Tensor | None = None,
 ) -> None:
     """Forward combine kernel for split attention computation.
 

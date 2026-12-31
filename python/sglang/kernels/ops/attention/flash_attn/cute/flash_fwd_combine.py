@@ -236,13 +236,13 @@ class FlashAttentionForwardCombine:
         mO_partial: cute.Tensor,
         mLSE_partial: cute.Tensor,
         mO: cute.Tensor,
-        mLSE: Optional[cute.Tensor] = None,
-        cu_seqlens: Optional[cute.Tensor] = None,
-        seqused: Optional[cute.Tensor] = None,
-        num_splits_dynamic_ptr: Optional[cute.Tensor] = None,
-        varlen_batch_idx: Optional[cute.Tensor] = None,
-        semaphore_to_reset: Optional[cute.Tensor] = None,
-        mGate: Optional[cute.Tensor] = None,
+        mLSE: cute.Tensor | None = None,
+        cu_seqlens: cute.Tensor | None = None,
+        seqused: cute.Tensor | None = None,
+        num_splits_dynamic_ptr: cute.Tensor | None = None,
+        varlen_batch_idx: cute.Tensor | None = None,
+        semaphore_to_reset: cute.Tensor | None = None,
+        mGate: cute.Tensor | None = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -402,7 +402,7 @@ class FlashAttentionForwardCombine:
         num_splits_dynamic_ptr: Optional[cute.Tensor],
         varlen_batch_idx: Optional[cute.Tensor],
         semaphore_to_reset: Optional[cute.Tensor],
-        mGate: Optional[cute.Tensor],
+        mGate: cute.Tensor | None,
         SharedStorage: cutlass.Constexpr,
         smem_layout_lse: cute.Layout | cute.ComposedLayout,
         smem_layout_o: cute.Layout,
@@ -741,6 +741,7 @@ class FlashAttentionForwardCombine:
             # ===============================
 
             rO = cute.make_rmem_tensor_like(tOrO, self.dtype)
+            # The standalone sigmoid gate reads the rounded attention output.
             rO.store(tOrO.load().to(self.dtype))
             mO_cur = seqlen_info.offset_batch(mO, batch_idx, dim=3)
             if const_expr(cu_seqlens is None):

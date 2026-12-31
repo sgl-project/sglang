@@ -230,7 +230,7 @@ def flash_attn_varlen_func(
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
-    output_gate: Optional[torch.Tensor] = None,
+    output_gate: torch.Tensor | None = None,
     **_: object,
 ):
     if _flash_attn_varlen_func is None:  # pragma: no cover
@@ -239,9 +239,7 @@ def flash_attn_varlen_func(
             "that nvidia-cutlass-dsl and its CUDA dependencies are installed."
         ) from _flash_attn_import_error
 
-    q, k, v, qv, output_gate = [
-        _maybe_contiguous(t) for t in (q, k, v, qv, output_gate)
-    ]
+    q, k, v, qv = [_maybe_contiguous(t) for t in (q, k, v, qv)]
     if (
         qv is None
         and q.shape[-1] == 256
@@ -383,7 +381,7 @@ def flash_attn_with_kvcache(
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
-    output_gate: Optional[torch.Tensor] = None,
+    output_gate: torch.Tensor | None = None,
     **_: object,
 ):
     if k is not None or v is not None:

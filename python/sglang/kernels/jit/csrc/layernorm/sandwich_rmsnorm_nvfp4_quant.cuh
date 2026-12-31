@@ -3,11 +3,12 @@
 
 #include <sgl_kernel/cta.cuh>
 #include <sgl_kernel/math.cuh>
-#include <sgl_kernel/nvfp4_quant.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
+
+#include <sgl_kernel/quantization/nvfp4.cuh>
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
@@ -37,7 +38,6 @@ struct SandwichRMSNormNvfp4Params {
 namespace device::sandwich_rmsnorm_nvfp4_quant {
 
 inline constexpr int64_t kNvfp4GroupSize = 16;
-inline constexpr int64_t kTilesPerTailCTA = 8;
 
 using nvfp4::BF16Block;
 using nvfp4::quantize_block_bf16;
@@ -94,39 +94,15 @@ __global__ void __launch_bounds__(kNumThreads)
   static_assert(kPacks >= 0);
 
   constexpr int kNumWarps = kNumThreads / kWarpThreads;
-  constexpr int kTilesPerStep = kNumThreads / 128;
 
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   const int64_t num_rows = params.num_rows;
   const int64_t hidden_size = params.hidden_size;
   const int64_t num_blocks = hidden_size / kNvfp4GroupSize;
-  const int64_t num_k_tiles = num_blocks >> 2;
 
   if (row >= num_rows) {
-    // Each 128x4 swizzle tile holds 128 aligned uint32 words; word w = (r_in32 << 2) | r_sub
-    // covers the 4 contiguous k-blocks of logical row r_rem = (r_sub << 5) | r_in32.
-    const int64_t tail_cta = row - num_rows;
-    const int64_t tile_base = tail_cta * kTilesPerTailCTA;
-    const int64_t last_tile = num_rows >> 7;
-    const int64_t valid_rem = num_rows & 127;
-    const uint32_t w = threadIdx.x & 127u;
-    const uint32_t sub_tile = threadIdx.x >> 7;
-    const int64_t r_in32 = static_cast<int64_t>(w >> 2);
-    const int64_t r_sub = static_cast<int64_t>(w & 3u);
-    const int64_t r_rem = (r_sub << 5) | r_in32;
-
     PDLWaitPrimary<kUsePDL>();
-
-    if (r_rem >= valid_rem) {
-      auto* sf_u32 = assume_global(static_cast<uint32_t*>(params.sf_out));
-      for (int64_t t = static_cast<int64_t>(sub_tile); t < kTilesPerTailCTA; t += kTilesPerStep) {
-        const int64_t c_tile = tile_base + t;
-        if (c_tile < num_k_tiles) {
-          sf_u32[((last_tile * num_k_tiles + c_tile) << 7) + w] = 0u;
-        }
-      }
-    }
-
+    nvfp4::zero_scale_tail<kNumThreads>(params.sf_out, num_rows, num_blocks, row - num_rows);
     PDLTriggerSecondary<kUsePDL>();
     return;
   }
@@ -339,9 +315,7 @@ struct SandwichRMSNormNvfp4Kernel {
         .pre_eps = static_cast<float>(pre_eps),
     };
 
-    const int64_t num_k_tiles = num_blocks / 4;
-    const int64_t tail_ctas =
-        (num_rows & 127) != 0 ? div_ceil(num_k_tiles, device::sandwich_rmsnorm_nvfp4_quant::kTilesPerTailCTA) : 0;
+    const int64_t tail_ctas = device::nvfp4::scale_tail_ctas(num_rows, num_blocks);
     const uint32_t grid = static_cast<uint32_t>(num_rows + tail_ctas);
 
     const auto is_aligned_32 = [](const void* ptr) { return (reinterpret_cast<std::uintptr_t>(ptr) & 31u) == 0u; };
