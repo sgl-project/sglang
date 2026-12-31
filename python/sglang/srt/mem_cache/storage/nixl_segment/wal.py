@@ -27,16 +27,16 @@ _WAL_OP_WRAP = 2
 
 # WAL header: <8sQ (magic, compaction_epoch)
 _WAL_HDR = struct.Struct("<8sQ")
-# PUT header: <BIIIH  (op=1, seg_id, offset, generation, n_parts) + n_parts*<I + <H key_len + key_bytes [+ <I crc32 in v2]
-_WAL_PUT_HDR = struct.Struct("<BIIIH")
+# PUT header: <BIQIH  (op=1, seg_id, offset, generation, n_parts) + n_parts*<I + <H key_len + key_bytes [+ <I crc32 in v2]
+_WAL_PUT_HDR = struct.Struct("<BIQIH")
 # WRAP record: <BII   (op=2, seg_id, new_generation) [+ <I crc32 in v2]
 _WAL_WRAP_REC = struct.Struct("<BII")
 # Snapshot header: <8sQIII  (magic, compaction_epoch, cur_seg_idx_plus_1, num_segments, num_entries)
 _SNAP_HDR = struct.Struct("<8sQIII")
-# Snapshot segment metadata: <III (seg_id, generation, write_offset)
-_SNAP_SEG = struct.Struct("<III")
-# Snapshot entry header: <IIIH (seg_id, offset, generation, n_parts) + n_parts*<I + <H key_len + key_bytes
-_SNAP_ENT_HDR = struct.Struct("<IIIH")
+# Snapshot segment metadata: <IIQ (seg_id, generation, write_offset)
+_SNAP_SEG = struct.Struct("<IIQ")
+# Snapshot entry header: <IQIH (seg_id, offset, generation, n_parts) + n_parts*<I + <H key_len + key_bytes
+_SNAP_ENT_HDR = struct.Struct("<IQIH")
 _CRC_STRUCT = struct.Struct("<I")
 
 

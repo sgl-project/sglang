@@ -17,8 +17,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import msgspec
 
-_O_DIRECT = os.O_DIRECT if sys.platform.startswith("linux") else 0
-
 from .config import DEFAULT_ALIGN_BYTES, _align_up, _sanitize_ring_name
 from .wal import (
     _WAL_MAGIC_V1,
@@ -33,6 +31,8 @@ from .wal import (
 )
 
 logger = logging.getLogger(__name__)
+
+_O_DIRECT = os.O_DIRECT if sys.platform.startswith("linux") else 0
 
 
 class _RingCapacityShrunkError(RuntimeError):
@@ -60,7 +60,7 @@ class _SegmentRing:
     def __init__(
         self,
         ring_name: str,
-        rank_dirs: List[str],
+        rank_dirs: List[str] | Tuple[str, ...],
         segment_bytes: int,
         max_bytes: int,
         page_bytes: int,
@@ -119,13 +119,17 @@ class _SegmentRing:
             for d in self.rank_dirs:
                 os.makedirs(d, exist_ok=True)
 
+        # Lock order: _reserve_lock -> _lock (never inverted). Serializing slot
+        # reservations prevents AB-BA deadlocks across concurrent multi-segment
+        # writers while NVMe I/O and read pinning run fully concurrently.
+        self._reserve_lock = threading.Lock()
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
+        self._closed: bool = False
         self._segments: List[_Segment] = []
         self._cur_seg_idx: int = -1
         # key -> (seg_id, byte_offset, generation, part_sizes_tuple)
         self._index: Dict[str, Tuple[int, int, int, Tuple[int, ...]]] = {}
-        # Keys with an active un-committed NVMe write in flight
         self._inflight_keys: set[str] = set()
 
         self._meta_path = os.path.join(self.meta_dir, f"{self.ring_name}_meta.json")
@@ -137,11 +141,13 @@ class _SegmentRing:
         self._compaction_epoch: int = 0
         self.wal_compactions: int = 0
         self._enospc_capped: bool = False
-        # Read-only follower WAL tail state (used for rank-replicated MLA)
+        # Read-only follower WAL state: holding _wal_fd open prevents kernel
+        # inode reuse across unlink/recreate and avoids stat-then-open TOCTOU.
+        self._wal_fd: Optional[int] = None
+        self._wal_dev: Optional[int] = None
         self._wal_ino: Optional[int] = None
         self._wal_read_pos: int = 0
         self._wal_has_crc: bool = True
-        self._follower_resets: int = 0
         self._retired_segments: List[_Segment] = []
 
         if self.read_only:
@@ -162,9 +168,10 @@ class _SegmentRing:
             try:
                 return os.open(path, flags | _O_DIRECT, 0o644)
             except OSError as e:
-                if (
-                    self.allow_direct_io_fallback
-                    and e.errno in (errno.EINVAL, errno.EOPNOTSUPP, errno.EPERM)
+                if self.allow_direct_io_fallback and e.errno in (
+                    errno.EINVAL,
+                    errno.EOPNOTSUPP,
+                    errno.EPERM,
                 ):
                     logger.warning(
                         "HiCacheNixlSegment[%s]: O_DIRECT unsupported on %s (%s); "
@@ -186,6 +193,8 @@ class _SegmentRing:
         w_reg = None
         try:
             if allocate and not self.read_only:
+                if os.fstat(fd).st_size > self.segment_bytes:
+                    os.ftruncate(fd, self.segment_bytes)
                 try:
                     os.posix_fallocate(fd, 0, self.segment_bytes)
                 except AttributeError:
@@ -270,20 +279,33 @@ class _SegmentRing:
     def _fsync_file(self, fh: Any, *, force: bool = False) -> None:
         if not force and not self.wal_fsync:
             return
+        os.fsync(fh.fileno())
+
+    def _fsync_dir(self, dir_path: str) -> None:
         try:
-            os.fsync(fh.fileno())
+            dfd = os.open(dir_path, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(dfd)
         except OSError as e:
             logger.warning(
-                "HiCacheNixlSegment[%s]: fsync failed: %s", self.ring_name, e
+                "HiCacheNixlSegment[%s]: dir fsync failed: %s", self.ring_name, e
             )
+        finally:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
 
     def _write_meta(self) -> None:
         tmp = self._meta_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self._expected_meta(), f, indent=2, sort_keys=True)
             f.flush()
-            self._fsync_file(f)
+            self._fsync_file(f, force=True)
         os.replace(tmp, self._meta_path)
+        self._fsync_dir(self.meta_dir)
 
     def _open_wal_append(self, truncate: bool = False) -> None:
         if self._wal_fh is not None:
@@ -301,14 +323,15 @@ class _SegmentRing:
             with open(tmp, "wb") as tf:
                 tf.write(hdr)
                 tf.flush()
-                self._fsync_file(tf)
+                self._fsync_file(tf, force=True)
             os.replace(tmp, self._wal_path)
-            fh = open(self._wal_path, "ab", buffering=self.wal_buffer_bytes)
+            self._fsync_dir(self.meta_dir)
+            fh = open(self._wal_path, "ab", buffering=0)
             self._wal_fh = fh
             self._wal_bytes = len(hdr)
             self._wraps_since_compact = 0
         else:
-            fh = open(self._wal_path, "ab", buffering=self.wal_buffer_bytes)
+            fh = open(self._wal_path, "ab", buffering=0)
             self._wal_fh = fh
             try:
                 self._wal_bytes = os.path.getsize(self._wal_path)
@@ -322,7 +345,15 @@ class _SegmentRing:
         if not self._write_snapshot_locked(next_epoch):
             return False
         self._compaction_epoch = next_epoch
-        self._open_wal_append(truncate=True)
+        try:
+            self._open_wal_append(truncate=True)
+        except OSError as e:
+            logger.warning(
+                "HiCacheNixlSegment[%s]: WAL rotate after snapshot failed: %s",
+                self.ring_name,
+                e,
+            )
+            return False
         if count_compaction:
             self.wal_compactions += 1
         return True
@@ -371,6 +402,48 @@ class _SegmentRing:
                 return False
         return True
 
+    def _discover_existing_segments(self) -> None:
+        seg_id = 0
+        while True:
+            path = self._seg_path(seg_id)
+            if not os.path.exists(path):
+                break
+            try:
+                st = os.stat(path)
+            except OSError:
+                break
+            if st.st_size != self.segment_bytes:
+                logger.warning(
+                    "HiCacheNixlSegment[%s]: segment %s size mismatch (%d != %d); truncating recovery.",
+                    self.ring_name,
+                    path,
+                    st.st_size,
+                    self.segment_bytes,
+                )
+                break
+            seg = self._open_and_register_segment(seg_id, path, allocate=False)
+            self._segments.append(seg)
+            seg_id += 1
+
+    def _prune_stale_recovered_entries(self) -> None:
+        for seg in self._segments:
+            seg.keys.clear()
+        stale_keys: List[str] = []
+        for k, (sid, off, gen, psizes) in self._index.items():
+            if sid >= len(self._segments):
+                stale_keys.append(k)
+                continue
+            seg = self._segments[sid]
+            slot_end = off + _align_up(sum(psizes), self.align_bytes)
+            if seg.generation != gen or slot_end > seg.size:
+                stale_keys.append(k)
+                continue
+            seg.keys.append(k)
+            if slot_end > seg.write_offset:
+                seg.write_offset = slot_end
+        for k in stale_keys:
+            del self._index[k]
+
     def _recover_or_init(self) -> None:
         t0 = time.perf_counter()
         if not os.path.exists(self._meta_path):
@@ -399,29 +472,7 @@ class _SegmentRing:
             self._reset_persisted_state()
             return
 
-        # Discover contiguous existing segment files 0..K-1 across rank_dirs
-        seg_id = 0
-        while True:
-            path = self._seg_path(seg_id)
-            if not os.path.exists(path):
-                break
-            try:
-                st = os.stat(path)
-            except OSError:
-                break
-            if st.st_size != self.segment_bytes:
-                logger.warning(
-                    "HiCacheNixlSegment[%s]: segment %s size mismatch (%d != %d); truncating recovery.",
-                    self.ring_name,
-                    path,
-                    st.st_size,
-                    self.segment_bytes,
-                )
-                break
-            seg = self._open_and_register_segment(seg_id, path, allocate=False)
-            self._segments.append(seg)
-            seg_id += 1
-
+        self._discover_existing_segments()
         if not self._segments:
             try:
                 if os.path.exists(self._snap_path):
@@ -438,32 +489,18 @@ class _SegmentRing:
         loaded_snap, snap_epoch = self._load_snapshot_locked()
         replayed_wal, wal_epoch = self._replay_wal_locked(expected_epoch=snap_epoch)
         self._compaction_epoch = max(snap_epoch or 0, wal_epoch or 0)
-
-        for seg in self._segments:
-            seg.keys.clear()
-        stale_keys: List[str] = []
-        for k, (sid, off, gen, psizes) in self._index.items():
-            if sid >= len(self._segments):
-                stale_keys.append(k)
-                continue
-            seg = self._segments[sid]
-            slot_end = off + _align_up(sum(psizes), self.align_bytes)
-            if seg.generation != gen or slot_end > seg.size:
-                stale_keys.append(k)
-                continue
-            seg.keys.append(k)
-            if slot_end > seg.write_offset:
-                seg.write_offset = slot_end
-        for k in stale_keys:
-            del self._index[k]
+        self._prune_stale_recovered_entries()
 
         if self._cur_seg_idx < 0 or self._cur_seg_idx >= len(self._segments):
             self._cur_seg_idx = len(self._segments) - 1
 
-        # Compact into a fresh snapshot + empty WAL if WAL had a truncated/corrupt tail,
-        # an epoch mismatch with the snapshot, or a different checksum magic version.
-        need_compact = replayed_wal < 0 or (
-            snap_epoch is not None and wal_epoch != snap_epoch
+        need_compact = (
+            replayed_wal < 0
+            or (snap_epoch is not None and wal_epoch != snap_epoch)
+            or (
+                snap_epoch is None
+                and (os.path.exists(self._snap_path) or (wal_epoch or 0) > 0)
+            )
         )
         if not need_compact and os.path.exists(self._wal_path):
             expected_magic = _WAL_MAGIC_V2 if self.wal_checksum else _WAL_MAGIC_V1
@@ -510,11 +547,6 @@ class _SegmentRing:
     def _replay_wal_locked(
         self, expected_epoch: Optional[int] = None
     ) -> Tuple[int, Optional[int]]:
-        """Replay binary WAL records (v1 or v2 with per-record CRC32).
-
-        Returns `(replayed_count, wal_epoch)`. `replayed_count` is -1 if a
-        truncated/corrupt tail or stale epoch was hit.
-        """
         if not os.path.exists(self._wal_path):
             return 0, None
         try:
@@ -526,9 +558,23 @@ class _SegmentRing:
         if hdr is None:
             return -1, None
         hdr_len, has_crc, wal_epoch = hdr
-        if expected_epoch is not None and wal_epoch < expected_epoch:
-            # Snapshot is from a newer compaction than this WAL (crash between
-            # atomic snapshot replace and atomic WAL replace).
+        if expected_epoch is not None and wal_epoch != expected_epoch:
+            if wal_epoch > expected_epoch:
+                # WAL is from a newer compaction than the snapshot on disk; do
+                # not merge WAL N+1 onto stale snapshot N (drops WAL N wraps).
+                logger.warning(
+                    "HiCacheNixlSegment[%s]: WAL epoch %d > snapshot epoch %d; "
+                    "discarding stale snapshot.",
+                    self.ring_name,
+                    wal_epoch,
+                    expected_epoch,
+                )
+                self._index.clear()
+                self._cur_seg_idx = -1
+                for seg in self._segments:
+                    seg.keys.clear()
+                    seg.generation = 1
+                    seg.write_offset = 0
             return -1, wal_epoch
 
         def _on_put(
@@ -564,23 +610,26 @@ class _SegmentRing:
         )
         return (-1 if truncated else n_rec), wal_epoch
 
-    def _wal_append_wrap_locked(self, seg_id: int, new_gen: int) -> None:
+    def _wal_write_wrap_locked(self, seg_id: int, new_gen: int) -> int:
         if not self._wal_enabled or self._wal_fh is None:
-            return
+            return 0
         rec = encode_wal_wrap(seg_id, new_gen, checksum=self.wal_checksum)
+        # Flush prior buffered PUTs first so rollback only truncates this WRAP.
+        self._wal_fh.flush()
+        pre_size = os.fstat(self._wal_fh.fileno()).st_size
         try:
             self._wal_fh.write(rec)
             self._wal_fh.flush()
             # Always fsync WRAP records so O_DIRECT writes to the reused segment
             # cannot overtake the generation bump on power loss.
             self._fsync_file(self._wal_fh, force=True)
-            self._wal_bytes += len(rec)
-            self._wraps_since_compact += 1
-            self._maybe_compact_wal_locked()
-        except OSError as e:
-            logger.warning(
-                "HiCacheNixlSegment[%s]: WAL wrap append failed: %s", self.ring_name, e
-            )
+        except OSError:
+            try:
+                os.ftruncate(self._wal_fh.fileno(), pre_size)
+            except OSError:
+                pass
+            raise
+        return len(rec)
 
     def _wal_append_puts_locked(
         self, entries: List[Tuple[str, int, int, int, Tuple[int, ...]]]
@@ -617,6 +666,7 @@ class _SegmentRing:
                 f.flush()
                 self._fsync_file(f, force=True)
             os.replace(tmp, self._snap_path)
+            self._fsync_dir(self.meta_dir)
             self._write_meta()
             return True
         except OSError as e:
@@ -633,8 +683,18 @@ class _SegmentRing:
     # ------------------------------------------------------------------
     # Read-only follower synchronization (rank-replicated MLA)
     # ------------------------------------------------------------------
+    def _close_follower_wal_fd_locked(self) -> None:
+        if self._wal_fd is not None:
+            try:
+                os.close(self._wal_fd)
+            except OSError:
+                pass
+            self._wal_fd = None
+        self._wal_dev = None
+        self._wal_ino = None
+        self._wal_read_pos = 0
+
     def _ensure_follower_segments_locked(self, max_seg_id: int) -> bool:
-        """Lazily open and register read-only segment files up through `max_seg_id`."""
         while len(self._segments) <= max_seg_id:
             sid = len(self._segments)
             path = self._seg_path(sid)
@@ -646,14 +706,12 @@ class _SegmentRing:
                 return False
             try:
                 seg = self._open_and_register_segment(sid, path, allocate=False)
-            except OSError:
+            except Exception:
                 return False
             self._segments.append(seg)
         return True
 
     def _apply_wal_chunk_locked(self, data: bytes, has_crc: bool) -> int:
-        """Apply complete binary WAL records from `data`. Returns bytes consumed."""
-
         def _on_put(
             key: str, sid: int, off: int, gen: int, psizes: Tuple[int, ...]
         ) -> bool:
@@ -711,16 +769,20 @@ class _SegmentRing:
                     self.read_agent.deregister_memory(seg.read_reg)
         except Exception:
             pass
+        seg.read_reg = None
         try:
             if seg.write_reg is not None:
                 with self._write_reg_lock:
                     self.write_agent.deregister_memory(seg.write_reg)
         except Exception:
             pass
-        try:
-            os.close(seg.fd)
-        except OSError:
-            pass
+        seg.write_reg = None
+        if seg.fd >= 0:
+            try:
+                os.close(seg.fd)
+            except OSError:
+                pass
+            seg.fd = -1
         if unlink:
             try:
                 os.unlink(seg.path)
@@ -744,131 +806,101 @@ class _SegmentRing:
                 still_busy.append(seg)
         self._retired_segments = still_busy
 
-    def _reload_follower_from_snap_and_wal_locked(self) -> None:
-        """Reload full index from snapshot + WAL on initial sync or WAL rotation.
+    @staticmethod
+    def _read_all_fd(fd: int, start_offset: int = 0) -> bytes:
+        chunks: List[bytes] = []
+        off = start_offset
+        while True:
+            chunk = os.pread(fd, 1024 * 1024, off)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            off += len(chunk)
+        return b"".join(chunks)
 
-        Retries until snapshot and WAL report the same compaction epoch so a
-        concurrent compaction cannot pair snapshot N with WAL N+1 (dropping
-        WAL N's WRAP records).
-        """
-        self._drain_retired_segments_locked(force=False)
-
-        matched = False
-        parsed_snap: Optional[
-            Tuple[
-                int,
-                int,
-                List[Tuple[int, int, int]],
-                Dict[str, Tuple[int, int, int, Tuple[int, ...]]],
-            ]
-        ] = None
-        wal_st: Optional[os.stat_result] = None
-        wal_data: bytes = b""
-        hdr_len = 0
-        has_crc = True
-
+    def _match_snap_and_wal_epoch_locked(
+        self,
+    ) -> Optional[Tuple[Optional[tuple], int, os.stat_result, bytes, int, bool]]:
+        # Retry until snapshot and WAL report the same compaction epoch so a
+        # concurrent compaction cannot pair snapshot N with WAL N+1.
         max_attempts = 16
         for attempt in range(max_attempts):
             snap_exists = os.path.exists(self._snap_path)
-            if snap_exists:
-                parsed_snap = parse_snapshot_file(
-                    self._snap_path, ring_name=self.ring_name
-                )
-            else:
-                parsed_snap = None
+            parsed_snap = (
+                parse_snapshot_file(self._snap_path, ring_name=self.ring_name)
+                if snap_exists
+                else None
+            )
 
             try:
-                with open(self._wal_path, "rb") as f:
-                    wal_st = os.fstat(f.fileno())
-                    wal_data = f.read()
+                wal_fd = os.open(self._wal_path, os.O_RDONLY)
             except OSError:
-                if self._wal_ino is not None:
-                    self._follower_resets += 1
-                self._index.clear()
-                self._cur_seg_idx = -1
-                self._wal_ino = None
-                self._wal_read_pos = 0
-                return
+                return None
+            try:
+                wal_st = os.fstat(wal_fd)
+                wal_data = self._read_all_fd(wal_fd, 0)
+            except OSError:
+                os.close(wal_fd)
+                return None
 
             hdr = parse_wal_header(wal_data)
             if hdr is None:
-                if self._wal_ino is not None:
-                    self._follower_resets += 1
-                self._index.clear()
-                self._cur_seg_idx = -1
-                self._wal_ino = None
-                self._wal_read_pos = 0
-                return
+                os.close(wal_fd)
+                return None
             hdr_len, has_crc, wal_epoch = hdr
 
-            if parsed_snap is not None:
-                if parsed_snap[0] == wal_epoch:
-                    matched = True
-                    break
-            elif not snap_exists and wal_epoch == 0:
-                matched = True
-                break
+            if parsed_snap is not None and parsed_snap[0] == wal_epoch:
+                return parsed_snap, wal_fd, wal_st, wal_data, hdr_len, has_crc
+            if parsed_snap is None and not snap_exists and wal_epoch == 0:
+                return None, wal_fd, wal_st, wal_data, hdr_len, has_crc
 
+            os.close(wal_fd)
             if attempt > 0:
                 time.sleep(0.001)
 
-        if not matched or wal_st is None:
-            logger.warning(
-                "HiCacheNixlSegment[%s]: follower could not match snapshot and WAL "
-                "compaction epoch after %d attempts; deferring reload.",
-                self.ring_name,
-                max_attempts,
-            )
-            self._index.clear()
-            self._cur_seg_idx = -1
-            self._wal_ino = None
-            self._wal_read_pos = 0
-            self._follower_resets += 1
-            return
+        logger.warning(
+            "HiCacheNixlSegment[%s]: follower could not match snapshot and WAL "
+            "compaction epoch after %d attempts; deferring reload.",
+            self.ring_name,
+            max_attempts,
+        )
+        return None
 
-        self._index.clear()
-        self._cur_seg_idx = -1
-
-        # Verify each already-open segment FD still matches the on-disk inode.
-        # If the writer reset/unlinked/recreated segment files after the follower
-        # opened them, reopen and re-register changed segments so reads never hit
-        # stale unlinked files.
-        replaced_any = False
+    def _reconcile_follower_segment_fds_locked(self) -> None:
+        # Compare on-disk inodes against held FDs so writer resets/recreations
+        # never leave followers reading unlinked files; defer retiring replaced
+        # segments until self._segments swaps atomically.
         kept_segments: List[_Segment] = []
+        to_retire: List[_Segment] = []
         for idx, seg in enumerate(self._segments):
             try:
-                fd_ino = os.fstat(seg.fd).st_ino
+                fd_st = os.fstat(seg.fd)
                 st = os.stat(seg.path)
             except OSError:
-                replaced_any = True
-                for drop in self._segments[idx:]:
-                    self._retire_or_close_segment_locked(drop)
+                to_retire.extend(self._segments[idx:])
                 break
             if st.st_size < self.segment_bytes:
-                replaced_any = True
-                for drop in self._segments[idx:]:
-                    self._retire_or_close_segment_locked(drop)
+                to_retire.extend(self._segments[idx:])
                 break
-            if st.st_ino != fd_ino:
-                replaced_any = True
+            if st.st_ino != fd_st.st_ino or st.st_dev != fd_st.st_dev:
                 try:
                     new_seg = self._open_and_register_segment(
                         idx, seg.path, allocate=False
                     )
-                except OSError:
-                    for drop in self._segments[idx:]:
-                        self._retire_or_close_segment_locked(drop)
+                except Exception:
+                    to_retire.extend(self._segments[idx:])
                     break
-                self._retire_or_close_segment_locked(seg)
+                to_retire.append(seg)
                 kept_segments.append(new_seg)
             else:
                 seg.keys.clear()
                 seg.generation = 1
                 seg.write_offset = 0
                 kept_segments.append(seg)
+
         self._segments = kept_segments
-        if replaced_any:
-            self._follower_resets += 1
+        for old_seg in to_retire:
+            self._retire_or_close_segment_locked(old_seg)
 
         sid = len(self._segments)
         while True:
@@ -881,10 +913,25 @@ class _SegmentRing:
                 break
             try:
                 seg = self._open_and_register_segment(sid, path, allocate=False)
-            except OSError:
+            except Exception:
                 break
             self._segments.append(seg)
             sid += 1
+
+    def _reload_follower_from_snap_and_wal_locked(self) -> bool:
+        self._drain_retired_segments_locked(force=False)
+        matched = self._match_snap_and_wal_epoch_locked()
+        if matched is None:
+            self._close_follower_wal_fd_locked()
+            self._index.clear()
+            self._cur_seg_idx = -1
+            return False
+
+        parsed_snap, wal_fd, wal_st, wal_data, hdr_len, has_crc = matched
+        self._close_follower_wal_fd_locked()
+        self._index.clear()
+        self._cur_seg_idx = -1
+        self._reconcile_follower_segment_fds_locked()
 
         if parsed_snap is not None:
             _, cur_seg_idx, seg_meta, entries = parsed_snap
@@ -904,55 +951,69 @@ class _SegmentRing:
                     self._segments[s_id].keys.append(k)
 
         consumed = self._apply_wal_chunk_locked(wal_data[hdr_len:], has_crc)
+        self._wal_fd = wal_fd
+        self._wal_dev = wal_st.st_dev
         self._wal_ino = wal_st.st_ino
         self._wal_has_crc = has_crc
         self._wal_read_pos = hdr_len + consumed
+        return True
 
-    def _sync_from_wal_locked(self) -> None:
+    def _sync_from_wal_locked(self) -> bool:
         if not self.read_only:
-            return
+            return True
         try:
             st = os.stat(self._wal_path)
         except OSError:
-            return
-        if self._wal_ino == st.st_ino and st.st_size == self._wal_read_pos:
-            return
+            self._close_follower_wal_fd_locked()
+            self._index.clear()
+            self._cur_seg_idx = -1
+            return False
         if (
-            self._wal_ino is None
-            or st.st_ino != self._wal_ino
+            self._wal_fd is not None
+            and self._wal_dev == st.st_dev
+            and self._wal_ino == st.st_ino
+            and st.st_size == self._wal_read_pos
+        ):
+            return True
+        if (
+            self._wal_fd is None
+            or self._wal_dev != st.st_dev
+            or self._wal_ino != st.st_ino
             or st.st_size < self._wal_read_pos
         ):
-            self._reload_follower_from_snap_and_wal_locked()
-            return
+            return self._reload_follower_from_snap_and_wal_locked()
         try:
-            with open(self._wal_path, "rb") as f:
-                f.seek(self._wal_read_pos)
-                chunk = f.read()
+            chunk = self._read_all_fd(self._wal_fd, self._wal_read_pos)
         except OSError:
-            return
+            self._close_follower_wal_fd_locked()
+            self._index.clear()
+            self._cur_seg_idx = -1
+            return False
         if chunk:
             consumed = self._apply_wal_chunk_locked(chunk, self._wal_has_crc)
             self._wal_read_pos += consumed
+        return True
 
-    def verify_generations(self, expected: List[Tuple[int, int]]) -> bool:
-        """Re-sync follower WAL and verify none of the read segments wrapped mid-read."""
+    def verify_generations(self, expected: List[Tuple[_Segment, int]]) -> bool:
         if not expected:
             return True
         with self._lock:
-            prev_resets = self._follower_resets
-            if self.read_only:
-                self._sync_from_wal_locked()
-            if self._follower_resets != prev_resets:
+            if self._closed:
                 return False
-            for sid, gen in expected:
-                if sid >= len(self._segments) or self._segments[sid].generation != gen:
+            if self.read_only and not self._sync_from_wal_locked():
+                return False
+            for seg, gen in expected:
+                if (
+                    seg.seg_id >= len(self._segments)
+                    or self._segments[seg.seg_id] is not seg
+                    or seg.generation != gen
+                ):
                     return False
             return True
 
     def checkpoint(self) -> None:
-        """Persist an atomic index snapshot and truncate the WAL."""
         with self._lock:
-            if self.read_only or not self._wal_enabled:
+            if self.read_only or not self._wal_enabled or self._closed:
                 return
             self._compact_wal_locked()
 
@@ -963,6 +1024,8 @@ class _SegmentRing:
         if self.read_only:
             return
         with self._lock:
+            if self._closed:
+                return
             target = min(count, self.max_segments)
             while len(self._segments) < target:
                 try:
@@ -987,6 +1050,8 @@ class _SegmentRing:
     def _advance_segment_locked(
         self, pinned_by_self: Optional[set[int]] = None
     ) -> _Segment:
+        if self._closed:
+            raise RuntimeError(f"SegmentRing {self.ring_name} is closed")
         if self._cur_seg_idx < 0:
             if not self._segments:
                 self._create_segment_locked()
@@ -1019,7 +1084,6 @@ class _SegmentRing:
                 else:
                     raise
 
-        # FIFO wraparound to oldest segment
         wrap_idx = next_idx % len(self._segments)
         seg = self._segments[wrap_idx]
         if pinned_by_self and seg.seg_id in pinned_by_self:
@@ -1027,24 +1091,32 @@ class _SegmentRing:
                 f"Ring {self.ring_name} capped at {self.max_segments} segment(s); "
                 "retrying batch with reduced chunk size."
             )
-        # Wait for BOTH active readers AND active writers on this segment to finish
         while seg.readers > 0 or seg.writers > 0:
             self._cv.wait(timeout=self.wait_timeout_s)
-        # Invalidate old entries from this segment in O(keys_in_seg)
+            if self._closed:
+                raise RuntimeError(f"SegmentRing {self.ring_name} is closed")
+
         old_gen = seg.generation
+        new_gen = old_gen + 1
+        wrap_bytes = self._wal_write_wrap_locked(seg.seg_id, new_gen)
         for k in seg.keys:
             cur = self._index.get(k)
             if cur is not None and cur[0] == seg.seg_id and cur[2] == old_gen:
                 del self._index[k]
         seg.keys.clear()
-        seg.generation += 1
+        seg.generation = new_gen
         seg.write_offset = 0
         self._cur_seg_idx = wrap_idx
-        self._wal_append_wrap_locked(seg.seg_id, seg.generation)
+        if wrap_bytes > 0:
+            self._wal_bytes += wrap_bytes
+            self._wraps_since_compact += 1
+            self._maybe_compact_wal_locked()
         return seg
 
     def exists_prefix(self, keys: List[str]) -> int:
         with self._lock:
+            if self._closed:
+                return 0
             if self.read_only:
                 self._sync_from_wal_locked()
             n = 0
@@ -1063,6 +1135,8 @@ class _SegmentRing:
 
     def exists_flags(self, keys: List[str]) -> List[bool]:
         with self._lock:
+            if self._closed:
+                return [False] * len(keys)
             if self.read_only:
                 self._sync_from_wal_locked()
             out: List[bool] = []
@@ -1079,8 +1153,6 @@ class _SegmentRing:
             return out
 
     def max_batch_pages(self, page_bytes: int) -> int:
-        """Maximum pages safe to reserve in one uncommitted batch without
-        pinning every segment in the NVMe ring simultaneously."""
         if self.max_segments <= 1:
             return 1
         slots_per_seg = max(
@@ -1092,53 +1164,51 @@ class _SegmentRing:
     def reserve_write_slots(
         self, keys: List[str], page_part_sizes: List[Tuple[int, ...]]
     ) -> Tuple[List[int], List[Tuple[int, str, int, int, int, int, Tuple[int, ...]]]]:
-        """Reserve contiguous aligned slots for keys not already present or in-flight.
-
-        Each returned reservation pins `seg.writers += 1` and adds `k` to
-        `_inflight_keys`. Callers MUST call either `commit_writes` or `abort_writes`.
-        """
         already_present: List[int] = []
         reservations: List[Tuple[int, str, int, int, int, int, Tuple[int, ...]]] = []
         pinned_by_self: set[int] = set()
-        with self._lock:
-            if self._cur_seg_idx < 0:
-                self._advance_segment_locked(pinned_by_self)
-            seg = self._segments[self._cur_seg_idx]
+        with self._reserve_lock:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError(f"SegmentRing {self.ring_name} is closed")
+                if self._cur_seg_idx < 0:
+                    self._advance_segment_locked(pinned_by_self)
+                seg = self._segments[self._cur_seg_idx]
 
-            try:
-                for idx, (k, psizes) in enumerate(zip(keys, page_part_sizes)):
-                    cur = self._index.get(k)
-                    if (
-                        (
-                            cur is not None
-                            and self._segments[cur[0]].generation == cur[2]
+                try:
+                    for idx, (k, psizes) in enumerate(zip(keys, page_part_sizes)):
+                        cur = self._index.get(k)
+                        if (
+                            (
+                                cur is not None
+                                and self._segments[cur[0]].generation == cur[2]
+                            )
+                            or k in self._inflight_keys
+                        ):
+                            already_present.append(idx)
+                            continue
+                        slot_bytes = _align_up(sum(psizes), self.align_bytes)
+                        if slot_bytes > self.segment_bytes:
+                            raise ValueError(
+                                f"Page slot {slot_bytes} exceeds segment size {self.segment_bytes}"
+                            )
+                        if seg.write_offset + slot_bytes > seg.size:
+                            seg = self._advance_segment_locked(pinned_by_self)
+                        off = seg.write_offset
+                        seg.write_offset += slot_bytes
+                        seg.writers += 1
+                        pinned_by_self.add(seg.seg_id)
+                        self._inflight_keys.add(k)
+                        reservations.append(
+                            (idx, k, seg.seg_id, seg.fd, off, seg.generation, psizes)
                         )
-                        or k in self._inflight_keys
-                    ):
-                        already_present.append(idx)
-                        continue
-                    slot_bytes = _align_up(sum(psizes), self.align_bytes)
-                    if slot_bytes > self.segment_bytes:
-                        raise ValueError(
-                            f"Page slot {slot_bytes} exceeds segment size {self.segment_bytes}"
-                        )
-                    if seg.write_offset + slot_bytes > seg.size:
-                        seg = self._advance_segment_locked(pinned_by_self)
-                    off = seg.write_offset
-                    seg.write_offset += slot_bytes
-                    seg.writers += 1
-                    pinned_by_self.add(seg.seg_id)
-                    self._inflight_keys.add(k)
-                    reservations.append(
-                        (idx, k, seg.seg_id, seg.fd, off, seg.generation, psizes)
-                    )
-            except Exception:
-                # Roll back any partial pins taken before the exception
-                for _, k, seg_id, _, _, _, _ in reservations:
-                    self._segments[seg_id].writers -= 1
-                    self._inflight_keys.discard(k)
-                self._cv.notify_all()
-                raise
+                except Exception:
+                    for _, k, seg_id, _, _, _, _ in reservations:
+                        if seg_id < len(self._segments):
+                            self._segments[seg_id].writers -= 1
+                        self._inflight_keys.discard(k)
+                    self._cv.notify_all()
+                    raise
         return already_present, reservations
 
     def commit_writes(
@@ -1148,17 +1218,24 @@ class _SegmentRing:
             return
         wal_batch: List[Tuple[str, int, int, int, Tuple[int, ...]]] = []
         with self._lock:
-            for _, k, seg_id, _, off, gen, psizes in reservations:
-                seg = self._segments[seg_id]
-                seg.writers -= 1
-                self._inflight_keys.discard(k)
-                if seg.generation == gen:
-                    self._index[k] = (seg_id, off, gen, psizes)
-                    seg.keys.append(k)
-                    wal_batch.append((k, seg_id, off, gen, psizes))
-            if wal_batch:
-                self._wal_append_puts_locked(wal_batch)
-            self._cv.notify_all()
+            try:
+                if self._closed:
+                    return
+                for _, k, seg_id, _, off, gen, psizes in reservations:
+                    if seg_id >= len(self._segments):
+                        self._inflight_keys.discard(k)
+                        continue
+                    seg = self._segments[seg_id]
+                    seg.writers -= 1
+                    self._inflight_keys.discard(k)
+                    if seg.generation == gen:
+                        self._index[k] = (seg_id, off, gen, psizes)
+                        seg.keys.append(k)
+                        wal_batch.append((k, seg_id, off, gen, psizes))
+                if wal_batch:
+                    self._wal_append_puts_locked(wal_batch)
+            finally:
+                self._cv.notify_all()
 
     def abort_writes(
         self, reservations: List[Tuple[int, str, int, int, int, int, Tuple[int, ...]]]
@@ -1166,23 +1243,26 @@ class _SegmentRing:
         if not reservations:
             return
         with self._lock:
-            for _, k, seg_id, _, _, _, _ in reservations:
-                self._segments[seg_id].writers -= 1
-                self._inflight_keys.discard(k)
+            if not self._closed:
+                for _, k, seg_id, _, _, _, _ in reservations:
+                    if seg_id < len(self._segments):
+                        self._segments[seg_id].writers -= 1
+                    self._inflight_keys.discard(k)
             self._cv.notify_all()
 
     def pin_reads_with_gens(
         self, keys: List[str]
     ) -> Tuple[
         List[Optional[Tuple[int, int, int, Tuple[int, ...]]]],
-        List[Tuple[int, int]],
-        List[Tuple[int, int]],
+        List[Tuple[_Segment, int]],
+        List[Tuple[_Segment, int]],
     ]:
-        """Look up keys, pin segments, and return observed (seg_id, generation) pairs."""
         locations: List[Optional[Tuple[int, int, int, Tuple[int, ...]]]] = []
-        pinned: Dict[int, int] = {}
-        gens: Dict[int, int] = {}
+        pinned: Dict[int, Tuple[_Segment, int]] = {}
+        gens: Dict[int, Tuple[_Segment, int]] = {}
         with self._lock:
+            if self._closed:
+                return [None] * len(keys), [], []
             if self.read_only:
                 self._sync_from_wal_locked()
             for k in keys:
@@ -1199,50 +1279,39 @@ class _SegmentRing:
                     locations.append(None)
                     continue
                 seg.readers += 1
-                pinned[seg_id] = pinned.get(seg_id, 0) + 1
-                gens[seg_id] = gen
+                prev = pinned.get(seg_id)
+                pinned[seg_id] = (seg, 1 if prev is None else prev[1] + 1)
+                gens[seg_id] = (seg, gen)
                 locations.append((seg_id, seg.fd, off, psizes))
-        return locations, list(pinned.items()), list(gens.items())
+        return locations, list(pinned.values()), list(gens.values())
 
-    def unpin_reads(self, pinned_counts: List[Tuple[int, int]]) -> None:
+    def unpin_reads(self, pinned_counts: List[Tuple[_Segment, int]]) -> None:
         if not pinned_counts:
             return
         with self._lock:
-            for seg_id, cnt in pinned_counts:
-                if seg_id < len(self._segments) and self._segments[seg_id].readers >= cnt:
-                    self._segments[seg_id].readers -= cnt
-                else:
-                    for rseg in self._retired_segments:
-                        if rseg.seg_id == seg_id and rseg.readers >= cnt:
-                            rseg.readers -= cnt
-                            break
+            for seg, cnt in pinned_counts:
+                seg.readers = max(0, seg.readers - cnt)
             self._drain_retired_segments_locked(force=False)
             self._cv.notify_all()
 
     def has_key(self, key: str) -> bool:
-        with self._lock:
-            if self.read_only:
-                self._sync_from_wal_locked()
-            entry = self._index.get(key)
-            return (
-                entry is not None
-                and entry[0] < len(self._segments)
-                and self._segments[entry[0]].generation == entry[2]
-            )
+        return self.exists_prefix([key]) == 1
 
     def clear(self) -> None:
-        """Drop all cached entries in this ring after active I/O drains."""
         if self.read_only:
             with self._lock:
                 self._index.clear()
                 for seg in self._segments:
                     seg.keys.clear()
-                self._wal_ino = None
-                self._wal_read_pos = 0
+                self._close_follower_wal_fd_locked()
             return
         with self._lock:
+            if self._closed:
+                return
             while any(s.readers > 0 or s.writers > 0 for s in self._segments):
                 self._cv.wait(timeout=self.wait_timeout_s)
+                if self._closed:
+                    return
             self._index.clear()
             self._inflight_keys.clear()
             for seg in self._segments:
@@ -1256,6 +1325,10 @@ class _SegmentRing:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._cv.notify_all()
             if not self.read_only:
                 if self.persist_index and not self.clear_on_close:
                     self._compact_wal_locked()
@@ -1265,6 +1338,7 @@ class _SegmentRing:
                 except OSError:
                     pass
                 self._wal_fh = None
+            self._close_follower_wal_fd_locked()
 
             self._drain_retired_segments_locked(force=True)
             for seg in self._segments:

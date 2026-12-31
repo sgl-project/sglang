@@ -23,6 +23,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    l3_page_span,
 )
 from sglang.srt.mem_cache.storage.mmap import alloc_mmap
 from sglang.srt.observability.metrics_collector import StorageMetrics
@@ -37,11 +38,12 @@ from .config import (
     _align_up,
     _coalesce_parts,
     _coalesce_xfer_descs,
+    _flatten_int_list,
     _probe_bounce_spec,
     _probe_pool_page_bytes,
     _storage_tp_rank,
 )
-from .segment_ring import _RingCapacityShrunkError, _SegmentRing
+from .segment_ring import _RingCapacityShrunkError, _Segment, _SegmentRing
 
 try:
     from nixl._api import nixl_agent, nixl_agent_config
@@ -64,6 +66,8 @@ class HiCacheNixlSegment(HiCacheStorage):
     """Pre-allocated segment-ring HiCache storage backend via NIXL POSIX
     io_uring/libaio + O_DIRECT."""
 
+    rank_keyed_mha_drafts = True
+
     def __init__(
         self,
         storage_config: HiCacheStorageConfig,
@@ -81,8 +85,7 @@ class HiCacheNixlSegment(HiCacheStorage):
         self.is_storage_writer = storage_config.is_storage_writer
         self._storage_tp_rank = _storage_tp_rank(storage_config)
         # For rank-replicated MLA models (with TP>1), SGLang writes only on the
-        # writer rank and reads from all TP ranks. All ranks in the replicated
-        # group share the writer's segment ring via lock-free WAL tailing.
+        # writer rank and reads from all TP ranks; followers tail the writer's WAL.
         self._shared_replicated = self.is_rank_replicated and (
             self.tp_size > 1 or not self.is_storage_writer
         )
@@ -90,8 +93,7 @@ class HiCacheNixlSegment(HiCacheStorage):
         self.is_zero_copy = False
         self.registered_pools: Dict[Any, HostKVCache] = {}
 
-        # Expose flat config attributes for compatibility & introspection
-        self.rank_dirs = self.cfg.rank_dirs
+        self.rank_dirs = list(self.cfg.rank_dirs)
         self.rank_dir = self.rank_dirs[0]
         self.align_bytes = self.cfg.align_bytes
         self.segment_bytes = self.cfg.segment_bytes
@@ -107,7 +109,6 @@ class HiCacheNixlSegment(HiCacheStorage):
             "nixl_agent_factory"
         )
 
-        # StorageMetrics telemetry (aligned with upstream HiCacheNixl.get_stats)
         self._enable_storage_metrics = bool(storage_config.enable_storage_metrics)
         self._stats_lock = threading.Lock()
         self._prefetch_pgs: List[int] = []
@@ -115,7 +116,6 @@ class HiCacheNixlSegment(HiCacheStorage):
         self._prefetch_bandwidth: List[float] = []
         self._backup_bandwidth: List[float] = []
 
-        # Check RLIMIT_NOFILE early against expected total segment FDs
         self._check_fd_budget(
             max(
                 self.cfg.min_nvme_segments,
@@ -123,8 +123,8 @@ class HiCacheNixlSegment(HiCacheStorage):
             )
         )
 
-        # Separate NIXL agents for read vs write -> zero mutex contention between
-        # prefetch_io and backup threads.
+        # Separate read/write NIXL agents eliminate lock contention between
+        # prefetch and backup threads.
         self._read_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._kv_bounce_set_lock = threading.Lock()
@@ -165,6 +165,12 @@ class HiCacheNixlSegment(HiCacheStorage):
             self.use_direct_io,
         )
 
+    @staticmethod
+    def _span_bytes(buf: torch.Tensor) -> int:
+        if buf.ndim > 0 and not buf.is_contiguous():
+            return buf.shape[0] * buf.stride(0) * buf.element_size()
+        return buf.numel() * buf.element_size()
+
     def _record_prefetch_stats(
         self, num_pages: int, total_bytes: int, elapsed_s: float
     ) -> None:
@@ -186,7 +192,6 @@ class HiCacheNixlSegment(HiCacheStorage):
             self._backup_bandwidth.append(bw_gb_s)
 
     def get_stats(self) -> StorageMetrics:
-        """Drain and return accumulated prefetch/backup page and bandwidth metrics."""
         with self._stats_lock:
             prefetch_pgs, self._prefetch_pgs = self._prefetch_pgs, []
             backup_pgs, self._backup_pgs = self._backup_pgs, []
@@ -199,8 +204,13 @@ class HiCacheNixlSegment(HiCacheStorage):
         storage_metrics.backup_bandwidth.extend(backup_bandwidth)
         return storage_metrics
 
-    def _ring_extra_meta(self) -> Dict[str, Any]:
-        return {
+    def _ring_extra_meta(
+        self,
+        *,
+        host_pool: Optional[HostKVCache] = None,
+        is_zero_copy: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        meta: Dict[str, Any] = {
             "model_name": self.storage_config.model_name,
             "tp_rank": self._storage_tp_rank,
             "tp_size": self.storage_config.tp_size,
@@ -208,10 +218,18 @@ class HiCacheNixlSegment(HiCacheStorage):
             "pp_size": self.storage_config.pp_size,
             "dp_rank": self.storage_config.dp_rank,
             "attn_cp_rank": self.storage_config.attn_cp_rank,
+            "attn_cp_size": self.storage_config.attn_cp_size,
+            "dcp_size": self.storage_config.dcp_size,
             "is_mla_model": bool(self.storage_config.is_mla_model),
             "kv_cache_dtype": self.cfg.kv_cache_dtype,
             "metadata_fingerprint": self.cfg.metadata_fingerprint,
         }
+        if host_pool is not None:
+            meta["layout"] = host_pool.layout
+            meta["page_span"] = l3_page_span(host_pool)
+        if is_zero_copy is not None:
+            meta["is_zero_copy"] = bool(is_zero_copy)
+        return meta
 
     def _check_fd_budget(self, expected_segments: int) -> None:
         try:
@@ -316,8 +334,6 @@ class HiCacheNixlSegment(HiCacheStorage):
         logger.debug("HiCacheNixlSegment: registered DRAM %s (%d bytes)", label, size)
 
     def _rebalance_ring_capacities_locked(self) -> None:
-        """Proportionally size every registered ring's NVMe capacity by its
-        exact page byte weight so multi-pool rings wrap in lockstep."""
         if not self._rings:
             return
         total_weight = sum(
@@ -347,12 +363,24 @@ class HiCacheNixlSegment(HiCacheStorage):
             nvme_summary,
         )
 
-    def _is_tp_sharded_pool(self, pool_name) -> bool:
-        """Return True for sidecar pools that are TP-sharded even on MLA models."""
-        return pool_name == PoolName.MAMBA
+    def _is_tp_sharded_pool(
+        self, pool_name, host_pool: Optional[HostKVCache] = None
+    ) -> bool:
+        if pool_name == PoolName.MAMBA:
+            return True
+        if host_pool is not None and pool_name in (
+            PoolName.DRAFT,
+            PoolName.DRAFT_SWA,
+        ):
+            try:
+                from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+            except ImportError:
+                return False
+            return isinstance(host_pool, MHATokenToKVPoolHost)
+        return False
 
-    def _pool_ring_name(self, pool_name) -> str:
-        if self._shared_replicated and self._is_tp_sharded_pool(pool_name):
+    def _pool_ring_name(self, pool_name, *, rank_private: bool = False) -> str:
+        if self._shared_replicated and rank_private:
             return f"pool_{str(pool_name)}_tp{self.tp_rank}"
         return f"pool_{str(pool_name)}"
 
@@ -363,6 +391,7 @@ class HiCacheNixlSegment(HiCacheStorage):
         prealloc_override: Optional[int] = None,
         *,
         rank_private: bool = False,
+        extra_meta: Optional[Dict[str, Any]] = None,
     ) -> _SegmentRing:
         ring = self._rings.get(ring_name)
         if ring is not None:
@@ -394,7 +423,11 @@ class HiCacheNixlSegment(HiCacheStorage):
                     wal_checksum=self.cfg.wal_checksum,
                     wal_fsync=self.cfg.wal_fsync,
                     wait_timeout_s=self.cfg.wait_timeout_s,
-                    extra_meta=self._ring_extra_meta(),
+                    extra_meta=(
+                        extra_meta
+                        if extra_meta is not None
+                        else self._ring_extra_meta()
+                    ),
                     publish_wal=(
                         False
                         if rank_private
@@ -412,62 +445,76 @@ class HiCacheNixlSegment(HiCacheStorage):
                 ring.prealloc(n_prealloc)
         return ring
 
+    def _probe_zero_copy_slices_aligned(self, host_pool: HostKVCache) -> bool:
+        try:
+            page_span = l3_page_span(host_pool)
+            ptrs, sizes = host_pool.get_page_buffer_meta(
+                torch.arange(page_span, dtype=torch.int64)
+            )
+            flat_ptrs = _flatten_int_list(ptrs)
+            flat_sizes = _flatten_int_list(sizes)
+            if not flat_ptrs or len(flat_ptrs) != len(flat_sizes):
+                return False
+            if self.needs_page_alignment:
+                for p, s in zip(flat_ptrs, flat_sizes):
+                    if p % self.align_bytes != 0 or s % self.align_bytes != 0:
+                        return False
+            return True
+        except (AttributeError, NotImplementedError, ValueError):
+            return False
+
+    def _collect_primary_buffers(self, mem_pool_host: HostKVCache) -> List[torch.Tensor]:
+        try:
+            bufs = mem_pool_host.get_hybrid_pool_buffer()
+            if bufs:
+                return [b for b in bufs if b.numel() > 0]
+        except (AttributeError, NotImplementedError):
+            pass
+        kv = mem_pool_host.kv_buffer
+        if isinstance(kv, (tuple, list)):
+            return [b for b in kv if b is not None and b.numel() > 0]
+        if kv is not None and kv.numel() > 0:
+            return [kv]
+        return []
+
     def register_mem_pool_host(self, mem_pool_host: HostKVCache) -> None:
         super().register_mem_pool_host(mem_pool_host)
         self._logical_anchor = False
-        self.is_zero_copy = mem_pool_host.layout in ["page_first", "page_first_direct"]
         kv = mem_pool_host.kv_buffer
         if kv is None:
-            # Hybrid multi-pool models may register a LogicalHostPool as the
-            # PoolName.KV anchor: it owns no KV tensor, while component pools
-            # carry the physical bytes through v2 APIs. Store small aligned
-            # marker records in the "kv" ring so batch_exists_v2 and restart
-            # WAL/snapshots work identically to physical KV pools.
+            # LogicalHostPool owns no physical KV bytes; sidecar pools carry all
+            # bytes via v2 APIs (matching MooncakeStore semantics).
             self.is_zero_copy = False
             self._logical_anchor = True
-            marker_bytes = self.align_bytes
-            bsz = self.cfg.bounce_batch_size
-            self._bounce_page_bytes = marker_bytes
-            self._bounce_raw_bytes = marker_bytes
-            self._bounce_dtype = torch.uint8
-            self._bounce_set = alloc_mmap((bsz, marker_bytes), torch.uint8)
-            self._bounce_set.fill_(1)
-            self._bounce_get = alloc_mmap((bsz, marker_bytes), torch.uint8)
-            self._register_host_region(
-                self._bounce_set.data_ptr(),
-                self._bounce_set.numel(),
-                "logical_anchor_set",
-            )
-            self._register_host_region(
-                self._bounce_get.data_ptr(),
-                self._bounce_get.numel(),
-                "logical_anchor_get",
-            )
-            self._get_ring(
-                "kv",
-                page_bytes=marker_bytes,
-                prealloc_override=min(2, self.prealloc_segments),
-            )
             logger.info(
-                "HiCacheNixlSegment: registered logical anchor pool layout=%s marker_bytes=%d",
+                "HiCacheNixlSegment: registered logical anchor pool layout=%s",
                 mem_pool_host.layout,
-                marker_bytes,
             )
             return
 
-        if self.needs_page_alignment and self.is_zero_copy:
-            if not mem_pool_host.is_stride_page_aligned(self.align_bytes):
-                logger.warning(
-                    "HiCacheNixlSegment: kv_buffer not %dB page-aligned; falling back to bounce.",
-                    self.align_bytes,
-                )
-                self.is_zero_copy = False
+        req_align = self.align_bytes if self.needs_page_alignment else 1
+        self.is_zero_copy = mem_pool_host.layout in ["page_first", "page_first_direct"]
+        if self.is_zero_copy and not mem_pool_host.is_stride_page_aligned(req_align):
+            logger.warning(
+                "HiCacheNixlSegment: kv_buffer not %dB page-aligned; falling back to bounce.",
+                req_align,
+            )
+            self.is_zero_copy = False
+        if self.is_zero_copy and not self._probe_zero_copy_slices_aligned(
+            mem_pool_host
+        ):
+            logger.warning(
+                "HiCacheNixlSegment: kv_buffer slices not %dB aligned; falling back to bounce.",
+                self.align_bytes,
+            )
+            self.is_zero_copy = False
 
         if self.is_zero_copy:
             page_bytes = _probe_pool_page_bytes(mem_pool_host, self.align_bytes)
-            self._register_host_region(
-                kv.data_ptr(), kv.numel() * kv.element_size(), "kv_buffer"
-            )
+            for i, buf in enumerate(self._collect_primary_buffers(mem_pool_host)):
+                self._register_host_region(
+                    buf.data_ptr(), self._span_bytes(buf), f"kv_buffer_{i}"
+                )
         else:
             page_bytes, raw_bytes, sample_dtype = _probe_bounce_spec(
                 mem_pool_host, self.align_bytes
@@ -485,7 +532,13 @@ class HiCacheNixlSegment(HiCacheStorage):
                 self._bounce_get.data_ptr(), self._bounce_get.numel(), "kv_bounce_get"
             )
 
-        self._get_ring("kv", page_bytes=page_bytes)
+        self._get_ring(
+            "kv",
+            page_bytes=page_bytes,
+            extra_meta=self._ring_extra_meta(
+                host_pool=mem_pool_host, is_zero_copy=self.is_zero_copy
+            ),
+        )
         logger.info(
             "HiCacheNixlSegment: registered KV pool layout=%s zero_copy=%s page_bytes=%d",
             mem_pool_host.layout,
@@ -498,30 +551,34 @@ class HiCacheNixlSegment(HiCacheStorage):
             return
         super().register_mem_host_pool_v2(host_pool, host_pool_name)
 
+        req_align = self.align_bytes if self.needs_page_alignment else 1
         hybrid_bufs = None
-        if not self.needs_page_alignment or host_pool.is_stride_page_aligned(
-            self.align_bytes
-        ):
+        if host_pool.is_stride_page_aligned(req_align):
             try:
                 bufs = host_pool.get_hybrid_pool_buffer()
-                if bufs:
-                    host_pool.get_page_buffer_meta(
-                        torch.arange(int(host_pool.page_size), dtype=torch.int64)
-                    )
+                if bufs and self._probe_zero_copy_slices_aligned(host_pool):
                     hybrid_bufs = bufs
-            except (AttributeError, NotImplementedError):
+            except (AttributeError, NotImplementedError, ValueError):
                 hybrid_bufs = None
+
         is_zero_copy = hybrid_bufs is not None
+        rank_private = self._is_tp_sharded_pool(host_pool_name, host_pool)
         if is_zero_copy:
+            assert hybrid_bufs is not None
             page_bytes = _probe_pool_page_bytes(host_pool, self.align_bytes)
             for i, buf in enumerate(hybrid_bufs):
+                if buf.numel() == 0:
+                    continue
                 self._register_host_region(
                     buf.data_ptr(),
-                    buf.numel() * buf.element_size(),
+                    self._span_bytes(buf),
                     f"{host_pool_name}_buf_{i}",
                 )
             self._hybrid_pool_ctx[host_pool_name] = _HybridPoolCtx(
-                host_pool=host_pool, is_zero_copy=True, page_bytes=page_bytes
+                host_pool=host_pool,
+                is_zero_copy=True,
+                page_bytes=page_bytes,
+                rank_private=rank_private,
             )
         else:
             page_bytes, raw_bytes, sample_dtype = _probe_bounce_spec(
@@ -540,6 +597,7 @@ class HiCacheNixlSegment(HiCacheStorage):
                 host_pool=host_pool,
                 is_zero_copy=False,
                 page_bytes=page_bytes,
+                rank_private=rank_private,
                 bounce_set=bset,
                 bounce_get=bget,
                 bounce_page_bytes=page_bytes,
@@ -548,14 +606,18 @@ class HiCacheNixlSegment(HiCacheStorage):
             )
 
         self._get_ring(
-            self._pool_ring_name(host_pool_name),
+            self._pool_ring_name(host_pool_name, rank_private=rank_private),
             page_bytes=page_bytes,
-            rank_private=self._is_tp_sharded_pool(host_pool_name),
+            rank_private=rank_private,
+            extra_meta=self._ring_extra_meta(
+                host_pool=host_pool, is_zero_copy=is_zero_copy
+            ),
         )
         logger.info(
-            "HiCacheNixlSegment: registered sidecar pool %s zero_copy=%s page_bytes=%d",
+            "HiCacheNixlSegment: registered sidecar pool %s zero_copy=%s rank_private=%s page_bytes=%d",
             host_pool_name,
             is_zero_copy,
+            rank_private,
             page_bytes,
         )
 
@@ -581,18 +643,19 @@ class HiCacheNixlSegment(HiCacheStorage):
         sleep_s = self.cfg.poll_sleep_us / 1_000_000.0
 
         with lock:
-            h = ag.initialize_xfer(
-                direction,
-                ag.get_xfer_descs(mem_descs, "DRAM"),
-                ag.get_xfer_descs(file_descs, "FILE"),
-                ag.name,
-            )
-            if not h:
-                logger.error(
-                    "HiCacheNixlSegment: initialize_xfer(%s) failed", direction
-                )
-                return False
+            h = None
             try:
+                h = ag.initialize_xfer(
+                    direction,
+                    ag.get_xfer_descs(mem_descs, "DRAM"),
+                    ag.get_xfer_descs(file_descs, "FILE"),
+                    ag.name,
+                )
+                if not h:
+                    logger.error(
+                        "HiCacheNixlSegment: initialize_xfer(%s) failed", direction
+                    )
+                    return False
                 st = ag.transfer(h)
                 polls = 0
                 while st == "PROC":
@@ -606,11 +669,23 @@ class HiCacheNixlSegment(HiCacheStorage):
                     )
                     return False
                 return True
+            except Exception as e:
+                logger.error(
+                    "HiCacheNixlSegment: transfer(%s) failed with exception: %s",
+                    direction,
+                    e,
+                )
+                return False
             finally:
-                ag.release_xfer_handle(h)
+                if h:
+                    try:
+                        ag.release_xfer_handle(h)
+                    except Exception:
+                        pass
 
     # ------------------------------------------------------------------
-    # Existence queries: O(1) per page in-memory hash lookups (0 syscalls)
+    # Existence queries: O(1) per page in-memory hash lookups (0 syscalls
+    # on writer; stat/tail WAL on read-only followers)
     # ------------------------------------------------------------------
     def _exists_prefix_ring(self, ring_name: str, keys: List[str]) -> int:
         return self._get_ring(ring_name).exists_prefix(keys)
@@ -619,7 +694,7 @@ class HiCacheNixlSegment(HiCacheStorage):
         return self._get_ring(ring_name).exists_flags(keys)
 
     def exists(self, key: str) -> bool:
-        return self._exists_prefix_ring("kv", [key]) == 1
+        return self.batch_exists([key]) == 1
 
     def batch_exists(
         self,
@@ -628,6 +703,16 @@ class HiCacheNixlSegment(HiCacheStorage):
     ) -> int:
         if not keys:
             return 0
+        if self._logical_anchor:
+            if not self._hybrid_pool_ctx:
+                return 0
+            return min(
+                self._get_ring(
+                    self._pool_ring_name(name, rank_private=ctx.rank_private),
+                    rank_private=ctx.rank_private,
+                ).exists_prefix(keys)
+                for name, ctx in self._hybrid_pool_ctx.items()
+            )
         return self._exists_prefix_ring("kv", keys)
 
     def batch_exists_v2(
@@ -656,13 +741,14 @@ class HiCacheNixlSegment(HiCacheStorage):
         for transfer in pool_transfers or []:
             if not restorable:
                 break
-            if transfer.name not in self._hybrid_pool_ctx:
+            ctx = self._hybrid_pool_ctx.get(transfer.name)
+            if ctx is None:
                 restorable = []
                 break
-            rname = self._pool_ring_name(transfer.name)
-            self._get_ring(
-                rname, rank_private=self._is_tp_sharded_pool(transfer.name)
+            rname = self._pool_ring_name(
+                transfer.name, rank_private=ctx.rank_private
             )
+            self._get_ring(rname, rank_private=ctx.rank_private)
             flags = ring_flags_cache.get(rname)
             if flags is None:
                 flags = self._exists_flags_ring(rname, keys[:kv_pages])
@@ -710,14 +796,25 @@ class HiCacheNixlSegment(HiCacheStorage):
     # ------------------------------------------------------------------
     # Primary KV v1 path (zero-copy + thread-safe chunked bounce fallback)
     # ------------------------------------------------------------------
-    def _extract_kv_page_parts(
-        self, page_num: int, host_indices: torch.Tensor
+    def _extract_page_parts(
+        self,
+        host_pool: HostKVCache,
+        page_num: int,
+        host_indices: torch.Tensor,
+        pool_label: str,
     ) -> List[List[Tuple[int, int]]]:
-        """Return per-page list of (ptr, size) slices for primary KV."""
-        ptr_list, size_list = self.mem_pool_host.get_page_buffer_meta(host_indices)
-        if page_num <= 0 or len(ptr_list) == 0 or len(ptr_list) % page_num != 0:
+        raw_ptrs, raw_sizes = host_pool.get_page_buffer_meta(host_indices)
+        ptr_list = _flatten_int_list(raw_ptrs)
+        size_list = _flatten_int_list(raw_sizes)
+        if (
+            page_num <= 0
+            or len(ptr_list) == 0
+            or len(ptr_list) != len(size_list)
+            or len(ptr_list) % page_num != 0
+        ):
             raise ValueError(
-                f"HiCacheNixlSegment: KV metadata mismatch pages={page_num} ptrs={len(ptr_list)}"
+                f"HiCacheNixlSegment: {pool_label} metadata mismatch "
+                f"pages={page_num} ptrs={len(ptr_list)}"
             )
         mult = len(ptr_list) // page_num
         pages: List[List[Tuple[int, int]]] = []
@@ -741,20 +838,18 @@ class HiCacheNixlSegment(HiCacheStorage):
         ring: _SegmentRing,
     ) -> List[bool]:
         t0 = time.perf_counter()
-        page_size = self.mem_pool_host.page_size
+        page_span = l3_page_span(self.mem_pool_host)
         page_num = len(keys)
         if self.is_zero_copy:
-            page_parts = self._extract_kv_page_parts(page_num, host_indices)
-        elif self._logical_anchor:
-            page_parts = [
-                [(self._bounce_set[i].data_ptr(), self._bounce_page_bytes)]
-                for i in range(page_num)
-            ]
+            page_parts = self._extract_page_parts(
+                self.mem_pool_host, page_num, host_indices, "KV"
+            )
         else:
+            assert self._bounce_set is not None
             page_parts = []
             for i in range(page_num):
                 src = self.mem_pool_host.get_data_page(
-                    host_indices[i * page_size], flat=True
+                    host_indices[i * page_span], flat=True
                 )
                 raw = src.contiguous().view(torch.uint8)
                 self._bounce_set[i, : raw.numel()].copy_(raw)
@@ -802,10 +897,12 @@ class HiCacheNixlSegment(HiCacheStorage):
             return []
         if not self.is_storage_writer:
             return [True] * len(keys)
-        page_size = self.mem_pool_host.page_size
-        page_num = len(host_indices) // page_size
+        page_span = l3_page_span(self.mem_pool_host)
+        page_num = len(host_indices) // page_span
         if page_num != len(keys):
             return [False] * len(keys)
+        if self._logical_anchor:
+            return [True] * len(keys)
 
         ring = self._get_ring("kv")
 
@@ -819,7 +916,7 @@ class HiCacheNixlSegment(HiCacheStorage):
                     out_zc.extend(
                         self._batch_set_v1_chunk(
                             keys[start:end],
-                            host_indices[start * page_size : end * page_size],
+                            host_indices[start * page_span : end * page_span],
                             ring,
                         )
                     )
@@ -828,7 +925,6 @@ class HiCacheNixlSegment(HiCacheStorage):
                 start = end
             return out_zc
 
-        # Bounce-buffer path: chunk to min(bounce_batch_size, safe_step) under lock
         out: List[bool] = []
         with self._kv_bounce_set_lock:
             start = 0
@@ -842,7 +938,7 @@ class HiCacheNixlSegment(HiCacheStorage):
                     out.extend(
                         self._batch_set_v1_chunk(
                             keys[start:end],
-                            host_indices[start * page_size : end * page_size],
+                            host_indices[start * page_span : end * page_span],
                             ring,
                         )
                     )
@@ -858,11 +954,14 @@ class HiCacheNixlSegment(HiCacheStorage):
         ring: _SegmentRing,
     ) -> List[bool]:
         t0 = time.perf_counter()
-        page_size = self.mem_pool_host.page_size
+        page_span = l3_page_span(self.mem_pool_host)
         page_num = len(keys)
         if self.is_zero_copy:
-            page_parts = self._extract_kv_page_parts(page_num, host_indices)
+            page_parts = self._extract_page_parts(
+                self.mem_pool_host, page_num, host_indices, "KV"
+            )
         else:
+            assert self._bounce_get is not None
             page_parts = [
                 [(self._bounce_get[i].data_ptr(), self._bounce_page_bytes)]
                 for i in range(page_num)
@@ -879,7 +978,9 @@ class HiCacheNixlSegment(HiCacheStorage):
                     continue
                 _, fd, off, stored_sizes = loc
                 parts = page_parts[i]
-                if len(parts) != len(stored_sizes):
+                if len(parts) != len(stored_sizes) or any(
+                    dst_sz != ssz for (_, dst_sz), ssz in zip(parts, stored_sizes)
+                ):
                     continue
                 cur_off = off
                 for (ptr, _), ssz in zip(parts, stored_sizes):
@@ -900,11 +1001,12 @@ class HiCacheNixlSegment(HiCacheStorage):
             hits = sum(1 for h in hit_mask if h)
             self._record_prefetch_stats(hits, total_bytes, time.perf_counter() - t0)
 
-            if not self.is_zero_copy and not self._logical_anchor:
+            if not self.is_zero_copy:
+                assert self._bounce_get is not None
                 for i, hit in enumerate(hit_mask):
                     if hit:
                         self.mem_pool_host.set_from_flat_data_page(
-                            host_indices[i * page_size],
+                            host_indices[i * page_span],
                             self._bounce_get[i, : self._bounce_raw_bytes].view(
                                 self._bounce_dtype
                             ),
@@ -921,15 +1023,12 @@ class HiCacheNixlSegment(HiCacheStorage):
     ) -> List[bool]:
         if not keys:
             return []
-        page_size = self.mem_pool_host.page_size
-        page_num = len(host_indices) // page_size
+        page_span = l3_page_span(self.mem_pool_host)
+        page_num = len(host_indices) // page_span
         if page_num != len(keys):
             return [False] * len(keys)
-
         if self._logical_anchor:
-            # Pure-logical anchor has no physical KV bytes to copy back;
-            # returning O(1) ring membership avoids wasted NVMe reads.
-            return self._exists_flags_ring("kv", keys)
+            return [True] * len(keys)
 
         ring = self._get_ring("kv")
 
@@ -944,7 +1043,7 @@ class HiCacheNixlSegment(HiCacheStorage):
                 out.extend(
                     self._batch_get_v1_chunk(
                         keys[start:end],
-                        host_indices[start * page_size : end * page_size],
+                        host_indices[start * page_span : end * page_span],
                         ring,
                     )
                 )
@@ -953,32 +1052,9 @@ class HiCacheNixlSegment(HiCacheStorage):
     # ------------------------------------------------------------------
     # Sidecar v2 fused path (zero-copy + thread-safe bounce fallback)
     # ------------------------------------------------------------------
-    def _extract_sidecar_parts(
-        self, transfer: PoolTransfer, ctx: _HybridPoolCtx
-    ) -> List[List[Tuple[int, int]]]:
-        keys = transfer.keys or []
-        page_num = len(keys)
-        ptr_list, size_list = ctx.host_pool.get_page_buffer_meta(transfer.host_indices)
-        if page_num <= 0 or len(ptr_list) == 0 or len(ptr_list) % page_num != 0:
-            raise ValueError(
-                f"HiCacheNixlSegment: sidecar pool {transfer.name} metadata mismatch "
-                f"pages={page_num} ptrs={len(ptr_list)}"
-            )
-        mult = len(ptr_list) // page_num
-        pages: List[List[Tuple[int, int]]] = []
-        for i in range(page_num):
-            base = i * mult
-            pages.append(
-                _coalesce_parts(
-                    [(ptr_list[base + m], size_list[base + m]) for m in range(mult)]
-                )
-            )
-        return pages
-
     def _acquire_bounce_locks(
         self, ctxs: List[_HybridPoolCtx], *, for_write: bool
     ) -> List[threading.Lock]:
-        """Acquire directional bounce locks in deterministic order to avoid deadlock."""
         seen = set()
         locks: List[threading.Lock] = []
         for ctx in sorted(ctxs, key=id):
@@ -988,6 +1064,70 @@ class HiCacheNixlSegment(HiCacheStorage):
                 lk.acquire()
                 locks.append(lk)
         return locks
+
+    def _prepare_v2_write_chunk(
+        self,
+        prepared: List[
+            Tuple[
+                PoolTransfer,
+                _HybridPoolCtx,
+                _SegmentRing,
+                Optional[List[List[Tuple[int, int]]]],
+            ]
+        ],
+        start: int,
+        step: int,
+    ) -> Tuple[
+        List[Tuple[int, int, int]],
+        List[Tuple[int, int, int]],
+        List[Tuple[_SegmentRing, list, PoolTransfer, int, int]],
+    ]:
+        mem_descs: List[Tuple[int, int, int]] = []
+        file_descs: List[Tuple[int, int, int]] = []
+        pending_nvme_commits: List[
+            Tuple[_SegmentRing, list, PoolTransfer, int, int]
+        ] = []
+        try:
+            for transfer, ctx, ring, page_parts in prepared:
+                keys = transfer.keys or []
+                if start >= len(keys):
+                    continue
+                end = min(start + step, len(keys))
+                sub_keys = keys[start:end]
+                if ctx.is_zero_copy:
+                    assert page_parts is not None
+                    sub_parts = page_parts[start:end]
+                else:
+                    assert ctx.bounce_set is not None
+                    assert transfer.host_indices is not None
+                    ps = l3_page_span(ctx.host_pool)
+                    sub_parts = []
+                    for rel_i in range(end - start):
+                        src = ctx.host_pool.get_data_page(
+                            transfer.host_indices[(start + rel_i) * ps],
+                            flat=True,
+                        )
+                        raw = src.contiguous().view(torch.uint8)
+                        ctx.bounce_set[rel_i, : raw.numel()].copy_(raw)
+                        sub_parts.append(
+                            [(ctx.bounce_set[rel_i].data_ptr(), ctx.bounce_page_bytes)]
+                        )
+                part_sizes = [tuple(sz for _, sz in parts) for parts in sub_parts]
+                _, reservations = ring.reserve_write_slots(sub_keys, part_sizes)
+                if not reservations:
+                    continue
+                for rel_idx, _, _, fd, off, _, _ in reservations:
+                    cur_off = off
+                    for ptr, sz in sub_parts[rel_idx]:
+                        mem_descs.append((ptr, sz, 0))
+                        file_descs.append((cur_off, sz, fd))
+                        cur_off += sz
+                pending_nvme_commits.append((ring, reservations, transfer, start, end))
+        except Exception:
+            for ring, reservations, _, _, _ in pending_nvme_commits:
+                ring.abort_writes(reservations)
+            raise
+        return mem_descs, file_descs, pending_nvme_commits
 
     def batch_set_v2(
         self,
@@ -1005,15 +1145,19 @@ class HiCacheNixlSegment(HiCacheStorage):
         ] = []
         for transfer in transfers:
             keys = transfer.keys or []
-            rank_private = self._is_tp_sharded_pool(transfer.name)
+            ctx = self._hybrid_pool_ctx.get(transfer.name)
+            rank_private = (
+                ctx.rank_private
+                if ctx is not None
+                else self._is_tp_sharded_pool(transfer.name)
+            )
             if not self.is_storage_writer and not rank_private:
                 results[transfer.name] = [True] * len(keys)
                 continue
-            ctx = self._hybrid_pool_ctx.get(transfer.name)
             if ctx is None or not keys or transfer.host_indices is None:
                 results[transfer.name] = [False] * len(keys)
                 continue
-            ps = int(ctx.host_pool.page_size)
+            ps = l3_page_span(ctx.host_pool)
             expected_indices = len(keys) * ps
             if transfer.host_indices.numel() != expected_indices:
                 logger.error(
@@ -1024,10 +1168,14 @@ class HiCacheNixlSegment(HiCacheStorage):
                 )
                 results[transfer.name] = [False] * len(keys)
                 continue
-            rname = self._pool_ring_name(transfer.name)
+            rname = self._pool_ring_name(transfer.name, rank_private=rank_private)
             ring = self._get_ring(rname, rank_private=rank_private)
             page_parts = (
-                self._extract_sidecar_parts(transfer, ctx) if ctx.is_zero_copy else None
+                self._extract_page_parts(
+                    ctx.host_pool, len(keys), transfer.host_indices, str(transfer.name)
+                )
+                if ctx.is_zero_copy
+                else None
             )
             prepared.append((transfer, ctx, ring, page_parts))
             results[transfer.name] = [True] * len(keys)
@@ -1035,6 +1183,7 @@ class HiCacheNixlSegment(HiCacheStorage):
         if not prepared:
             return results
 
+        any_bounce = any(not ctx.is_zero_copy for _, ctx, _, _ in prepared)
         max_len = max(len(t.keys or []) for t, _, _, _ in prepared)
         held_locks = self._acquire_bounce_locks(
             [ctx for _, ctx, _, _ in prepared], for_write=True
@@ -1045,65 +1194,19 @@ class HiCacheNixlSegment(HiCacheStorage):
         try:
             start = 0
             while start < max_len:
-                step = self.cfg.bounce_batch_size
+                step = (
+                    self.cfg.bounce_batch_size
+                    if any_bounce
+                    else max(1, max_len - start)
+                )
                 for _, ctx, ring, _ in prepared:
                     step = min(step, ring.max_batch_pages(ctx.page_bytes))
-                mem_descs: List[Tuple[int, int, int]] = []
-                file_descs: List[Tuple[int, int, int]] = []
-                pending_nvme_commits: List[
-                    Tuple[_SegmentRing, list, PoolTransfer, int, int]
-                ] = []
-
                 try:
-                    for transfer, ctx, ring, page_parts in prepared:
-                        keys = transfer.keys or []
-                        if start >= len(keys):
-                            continue
-                        end = min(start + step, len(keys))
-                        sub_keys = keys[start:end]
-                        if ctx.is_zero_copy:
-                            sub_parts = page_parts[start:end]
-                        else:
-                            ps = int(ctx.host_pool.page_size)
-                            sub_parts = []
-                            for rel_i in range(end - start):
-                                src = ctx.host_pool.get_data_page(
-                                    transfer.host_indices[(start + rel_i) * ps],
-                                    flat=True,
-                                )
-                                raw = src.contiguous().view(torch.uint8)
-                                ctx.bounce_set[rel_i, : raw.numel()].copy_(raw)
-                                sub_parts.append(
-                                    [
-                                        (
-                                            ctx.bounce_set[rel_i].data_ptr(),
-                                            ctx.bounce_page_bytes,
-                                        )
-                                    ]
-                                )
-                        part_sizes = [
-                            tuple(sz for _, sz in parts) for parts in sub_parts
-                        ]
-                        _, reservations = ring.reserve_write_slots(sub_keys, part_sizes)
-                        if not reservations:
-                            continue
-                        for rel_idx, _, _, fd, off, _, _ in reservations:
-                            cur_off = off
-                            for ptr, sz in sub_parts[rel_idx]:
-                                mem_descs.append((ptr, sz, 0))
-                                file_descs.append((cur_off, sz, fd))
-                                cur_off += sz
-                        pending_nvme_commits.append(
-                            (ring, reservations, transfer, start, end)
-                        )
+                    mem_descs, file_descs, pending_nvme_commits = (
+                        self._prepare_v2_write_chunk(prepared, start, step)
+                    )
                 except _RingCapacityShrunkError:
-                    for ring, reservations, _, _, _ in pending_nvme_commits:
-                        ring.abort_writes(reservations)
                     continue
-                except Exception:
-                    for ring, reservations, _, _, _ in pending_nvme_commits:
-                        ring.abort_writes(reservations)
-                    raise
 
                 if mem_descs:
                     try:
@@ -1133,6 +1236,130 @@ class HiCacheNixlSegment(HiCacheStorage):
             )
         return results
 
+    def _run_v2_read_chunk(
+        self,
+        prepared: List[Tuple[PoolTransfer, _HybridPoolCtx, _SegmentRing]],
+        start: int,
+        step: int,
+        results: Dict[str, List[bool]],
+    ) -> Tuple[int, int]:
+        mem_descs: List[Tuple[int, int, int]] = []
+        file_descs: List[Tuple[int, int, int]] = []
+        pinned_nvme_all: List[Tuple[_SegmentRing, List[Tuple[_Segment, int]]]] = []
+        chunk_masks: List[
+            Tuple[
+                PoolTransfer,
+                _HybridPoolCtx,
+                _SegmentRing,
+                int,
+                List[bool],
+                List[int],
+                List[Tuple[_Segment, int]],
+            ]
+        ] = []
+        read_pages = 0
+        read_bytes = 0
+
+        try:
+            for transfer, ctx, ring in prepared:
+                keys = transfer.keys or []
+                if start >= len(keys):
+                    continue
+                assert transfer.host_indices is not None
+                end = min(start + step, len(keys))
+                sub_keys = keys[start:end]
+                if ctx.is_zero_copy:
+                    ps = l3_page_span(ctx.host_pool)
+                    sub_idx = transfer.host_indices[start * ps : end * ps]
+                    page_parts = self._extract_page_parts(
+                        ctx.host_pool, len(sub_keys), sub_idx, str(transfer.name)
+                    )
+                else:
+                    assert ctx.bounce_get is not None
+                    page_parts = [
+                        [(ctx.bounce_get[i].data_ptr(), ctx.bounce_page_bytes)]
+                        for i in range(end - start)
+                    ]
+
+                hmask = [False] * (end - start)
+                nvme_hit_rel_indices: List[int] = []
+                locations, pinned, nvme_gens = ring.pin_reads_with_gens(sub_keys)
+                pinned_nvme_all.append((ring, pinned))
+                for i, loc in enumerate(locations):
+                    if loc is None:
+                        continue
+                    _, fd, off, stored_sizes = loc
+                    parts = page_parts[i]
+                    if len(parts) != len(stored_sizes) or any(
+                        dst_sz != ssz for (_, dst_sz), ssz in zip(parts, stored_sizes)
+                    ):
+                        continue
+                    cur_off = off
+                    for (dst_ptr, _), ssz in zip(parts, stored_sizes):
+                        mem_descs.append((dst_ptr, ssz, 0))
+                        file_descs.append((cur_off, ssz, fd))
+                        cur_off += ssz
+                    hmask[i] = True
+                    nvme_hit_rel_indices.append(i)
+
+                chunk_masks.append(
+                    (
+                        transfer,
+                        ctx,
+                        ring,
+                        start,
+                        hmask,
+                        nvme_hit_rel_indices,
+                        nvme_gens,
+                    )
+                )
+
+            nvme_ok = True
+            if mem_descs:
+                nvme_ok = self._run_nixl_xfer("READ", mem_descs, file_descs)
+
+            for (
+                transfer,
+                ctx,
+                ring,
+                s,
+                hmask,
+                nvme_rel,
+                nvme_gens,
+            ) in chunk_masks:
+                ring_nvme_ok = nvme_ok
+                if (
+                    ring_nvme_ok
+                    and ring.read_only
+                    and nvme_gens
+                    and not ring.verify_generations(nvme_gens)
+                ):
+                    ring_nvme_ok = False
+                if not ring_nvme_ok:
+                    for rel_i in nvme_rel:
+                        hmask[rel_i] = False
+                hits_here = 0
+                for rel_i, hit in enumerate(hmask):
+                    if hit:
+                        hits_here += 1
+                        if not ctx.is_zero_copy:
+                            assert ctx.bounce_get is not None
+                            assert transfer.host_indices is not None
+                            ps = l3_page_span(ctx.host_pool)
+                            ctx.host_pool.set_from_flat_data_page(
+                                transfer.host_indices[(s + rel_i) * ps],
+                                ctx.bounce_get[rel_i, : ctx.bounce_raw_bytes].view(
+                                    ctx.bounce_dtype
+                                ),
+                            )
+                        results[transfer.name][s + rel_i] = True
+                read_pages += hits_here
+                read_bytes += hits_here * ctx.page_bytes
+        finally:
+            for ring, pinned in pinned_nvme_all:
+                ring.unpin_reads(pinned)
+        return read_pages, read_bytes
+
     def batch_get_v2(
         self,
         transfers: List[PoolTransfer],
@@ -1146,7 +1373,7 @@ class HiCacheNixlSegment(HiCacheStorage):
             if ctx is None or not keys or transfer.host_indices is None:
                 results[transfer.name] = [False] * len(keys)
                 continue
-            ps = int(ctx.host_pool.page_size)
+            ps = l3_page_span(ctx.host_pool)
             expected_indices = len(keys) * ps
             if transfer.host_indices.numel() != expected_indices:
                 logger.error(
@@ -1157,10 +1384,10 @@ class HiCacheNixlSegment(HiCacheStorage):
                 )
                 results[transfer.name] = [False] * len(keys)
                 continue
-            rname = self._pool_ring_name(transfer.name)
-            ring = self._get_ring(
-                rname, rank_private=self._is_tp_sharded_pool(transfer.name)
+            rname = self._pool_ring_name(
+                transfer.name, rank_private=ctx.rank_private
             )
+            ring = self._get_ring(rname, rank_private=ctx.rank_private)
             prepared.append((transfer, ctx, ring))
             results[transfer.name] = [False] * len(keys)
 
@@ -1179,118 +1406,9 @@ class HiCacheNixlSegment(HiCacheStorage):
         read_bytes = 0
         try:
             for start in range(0, max_len, step):
-                mem_descs: List[Tuple[int, int, int]] = []
-                file_descs: List[Tuple[int, int, int]] = []
-                pinned_nvme_all: List[Tuple[_SegmentRing, List[Tuple[int, int]]]] = []
-                chunk_masks: List[
-                    Tuple[
-                        PoolTransfer,
-                        _HybridPoolCtx,
-                        _SegmentRing,
-                        int,
-                        List[bool],
-                        List[int],
-                        List[Tuple[int, int]],
-                    ]
-                ] = []
-
-                try:
-                    for transfer, ctx, ring in prepared:
-                        keys = transfer.keys or []
-                        if start >= len(keys):
-                            continue
-                        end = min(start + step, len(keys))
-                        sub_keys = keys[start:end]
-                        if ctx.is_zero_copy:
-                            ps = ctx.host_pool.page_size
-                            sub_idx = transfer.host_indices[start * ps : end * ps]
-                            sub_transfer = PoolTransfer(
-                                name=transfer.name,
-                                keys=sub_keys,
-                                host_indices=sub_idx,
-                            )
-                            page_parts = self._extract_sidecar_parts(sub_transfer, ctx)
-                        else:
-                            page_parts = [
-                                [(ctx.bounce_get[i].data_ptr(), ctx.bounce_page_bytes)]
-                                for i in range(end - start)
-                            ]
-
-                        hmask = [False] * (end - start)
-                        nvme_hit_rel_indices: List[int] = []
-                        locations, pinned, nvme_gens = ring.pin_reads_with_gens(
-                            sub_keys
-                        )
-                        pinned_nvme_all.append((ring, pinned))
-                        for i, loc in enumerate(locations):
-                            if loc is None:
-                                continue
-                            _, fd, off, stored_sizes = loc
-                            parts = page_parts[i]
-                            if len(parts) != len(stored_sizes):
-                                continue
-                            cur_off = off
-                            for (dst_ptr, _), ssz in zip(parts, stored_sizes):
-                                mem_descs.append((dst_ptr, ssz, 0))
-                                file_descs.append((cur_off, ssz, fd))
-                                cur_off += ssz
-                            hmask[i] = True
-                            nvme_hit_rel_indices.append(i)
-
-                        chunk_masks.append(
-                            (
-                                transfer,
-                                ctx,
-                                ring,
-                                start,
-                                hmask,
-                                nvme_hit_rel_indices,
-                                nvme_gens,
-                            )
-                        )
-
-                    nvme_ok = True
-                    if mem_descs:
-                        nvme_ok = self._run_nixl_xfer("READ", mem_descs, file_descs)
-
-                    for (
-                        transfer,
-                        ctx,
-                        ring,
-                        s,
-                        hmask,
-                        nvme_rel,
-                        nvme_gens,
-                    ) in chunk_masks:
-                        ring_nvme_ok = nvme_ok
-                        if (
-                            ring_nvme_ok
-                            and ring.read_only
-                            and nvme_gens
-                            and not ring.verify_generations(nvme_gens)
-                        ):
-                            ring_nvme_ok = False
-                        if not ring_nvme_ok:
-                            for rel_i in nvme_rel:
-                                hmask[rel_i] = False
-                        hits_here = 0
-                        for rel_i, hit in enumerate(hmask):
-                            if hit:
-                                hits_here += 1
-                                if not ctx.is_zero_copy:
-                                    ps = int(ctx.host_pool.page_size)
-                                    ctx.host_pool.set_from_flat_data_page(
-                                        transfer.host_indices[(s + rel_i) * ps],
-                                        ctx.bounce_get[
-                                            rel_i, : ctx.bounce_raw_bytes
-                                        ].view(ctx.bounce_dtype),
-                                    )
-                                results[transfer.name][s + rel_i] = True
-                        read_pages += hits_here
-                        read_bytes += hits_here * ctx.page_bytes
-                finally:
-                    for ring, pinned in pinned_nvme_all:
-                        ring.unpin_reads(pinned)
+                rp, rb = self._run_v2_read_chunk(prepared, start, step, results)
+                read_pages += rp
+                read_bytes += rb
         finally:
             for lk in held_locks:
                 lk.release()
@@ -1302,7 +1420,6 @@ class HiCacheNixlSegment(HiCacheStorage):
         return results
 
     def checkpoint(self) -> None:
-        """Persist atomic snapshots for all rings."""
         with self._rings_lock:
             for ring in self._rings.values():
                 ring.checkpoint()
@@ -1325,7 +1442,6 @@ class HiCacheNixlSegment(HiCacheStorage):
         raise NotImplementedError("Use batch_set_v1")
 
     def clear(self) -> None:
-        """Clear all ring entries and truncate persisted WAL/snapshots."""
         with self._rings_lock:
             for ring in self._rings.values():
                 ring.clear()
@@ -1335,6 +1451,7 @@ class HiCacheNixlSegment(HiCacheStorage):
             for ring in self._rings.values():
                 ring.close()
             self._rings.clear()
+            self._ring_page_bytes.clear()
         with self._read_lock:
             for reg in self._host_read_regs:
                 try:
@@ -1349,3 +1466,12 @@ class HiCacheNixlSegment(HiCacheStorage):
                 except Exception:
                     pass
             self._host_write_regs.clear()
+        self._bounce_set = None
+        self._bounce_get = None
+        self._hybrid_pool_ctx.clear()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

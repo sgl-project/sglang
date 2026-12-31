@@ -19,13 +19,13 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
     STORAGE_BATCH_SIZE,
     HiCacheStorageConfig,
+    l3_page_span,
 )
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
 DEFAULT_ALIGN_BYTES = 4096
-ALIGN_BYTES = DEFAULT_ALIGN_BYTES
 
 _RING_NAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -47,8 +47,17 @@ def _crc32(data: bytes | bytearray | memoryview) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
+def _flatten_int_list(items: Any) -> List[int]:
+    out: List[int] = []
+    for item in items:
+        if isinstance(item, (list, tuple)):
+            out.extend(_flatten_int_list(item))
+        else:
+            out.append(int(item))
+    return out
+
+
 def _coalesce_parts(parts: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
-    """Merge physically contiguous (ptr, size) DRAM slices within a page into 1 I/O."""
     if len(parts) <= 1:
         return parts
     out = [parts[0]]
@@ -66,7 +75,6 @@ def _coalesce_xfer_descs(
     file_descs: List[Tuple[int, int, int]],
     max_io_bytes: int = 4 * 1024 * 1024,
 ) -> Tuple[List[Tuple[int, int, int]], List[Tuple[int, int, int]]]:
-    """Coalesce adjacent descriptors that are contiguous in BOTH DRAM and segment FD."""
     if len(mem_descs) <= 1:
         return mem_descs, file_descs
     out_m = [mem_descs[0]]
@@ -94,14 +102,14 @@ def _coalesce_xfer_descs(
 def _probe_pool_page_bytes(
     host_pool: HostKVCache, align_bytes: int = DEFAULT_ALIGN_BYTES
 ) -> int:
-    """Measure the exact aligned byte footprint of one page for any HostKVCache pool."""
     try:
-        page_size = int(host_pool.page_size)
-        idx = torch.arange(page_size, dtype=torch.int64)
+        page_span = l3_page_span(host_pool)
+        idx = torch.arange(page_span, dtype=torch.int64)
         _, size_list = host_pool.get_page_buffer_meta(idx)
-        if size_list:
-            return _align_up(int(sum(size_list)), align_bytes)
-    except Exception:
+        flat_sizes = _flatten_int_list(size_list)
+        if flat_sizes:
+            return _align_up(sum(flat_sizes), align_bytes)
+    except (AttributeError, NotImplementedError, ValueError):
         pass
     try:
         sample = host_pool.get_dummy_flat_data_page()
@@ -109,7 +117,7 @@ def _probe_pool_page_bytes(
         del sample
         if nbytes > 0:
             return _align_up(nbytes, align_bytes)
-    except Exception:
+    except (AttributeError, NotImplementedError, ValueError):
         pass
     return _align_up(1024 * 1024, align_bytes)
 
@@ -117,12 +125,8 @@ def _probe_pool_page_bytes(
 def _probe_bounce_spec(
     host_pool: HostKVCache, align_bytes: int = DEFAULT_ALIGN_BYTES
 ) -> Tuple[int, int, torch.dtype]:
-    """Return (aligned_page_bytes, raw_page_bytes, flat_page_dtype) for bounce mode.
-
-    Preserving raw_page_bytes and flat_page_dtype ensures set_from_flat_data_page()
-    receives the exact unpadded shape and native dtype even when O_DIRECT pads the
-    on-disk slot up to align_bytes.
-    """
+    # Preserve raw_bytes and flat dtype so set_from_flat_data_page receives the
+    # exact unpadded shape/dtype even when O_DIRECT pads the slot to align_bytes.
     try:
         sample = host_pool.get_dummy_flat_data_page()
         raw_bytes = int(sample.numel() * sample.element_size())
@@ -130,7 +134,7 @@ def _probe_bounce_spec(
         del sample
         if raw_bytes > 0:
             return _align_up(raw_bytes, align_bytes), raw_bytes, dtype
-    except Exception:
+    except (AttributeError, NotImplementedError, ValueError):
         pass
     aligned = _probe_pool_page_bytes(host_pool, align_bytes)
     return aligned, aligned, torch.uint8
@@ -143,13 +147,6 @@ def _storage_tp_rank(storage_config: HiCacheStorageConfig) -> int:
 
 
 def _rank_subdir_name(storage_config: HiCacheStorageConfig) -> str:
-    """Generate a per-shard subdirectory name on the local node.
-
-    Preserves `rank_{tp_rank}` for standard single-PP/DP/CP GQA/MHA deployments.
-    For rank-replicated MLA models (where SGLang skips backup on follower TP
-    ranks and only the DCP writer rank writes), all ranks in the replicated
-    group share `rank_{dcp_rank}` (e.g. `rank_0` when `dcp_size == 1`).
-    """
     dp = storage_config.dp_rank
     pp = storage_config.pp_rank
     cp = storage_config.attn_cp_rank
@@ -161,15 +158,16 @@ def _rank_subdir_name(storage_config: HiCacheStorageConfig) -> str:
 
 def _normalize_storage_dirs(
     extra: dict, storage_config: HiCacheStorageConfig
-) -> List[str]:
-    """Resolve one or more mount paths (`storage_dirs` list/CSV or `storage_dir`)."""
+) -> Tuple[str, ...]:
     raw = extra.get("storage_dirs")
     if raw is None:
         env_dirs = envs.SGLANG_HICACHE_NIXL_SEGMENT_STORAGE_DIRS.get()
         if env_dirs:
-            raw = [d.strip() for d in env_dirs if d.strip()]
+            raw = list(env_dirs)
     if isinstance(raw, str):
         raw = [d.strip() for d in raw.split(",") if d.strip()]
+    elif isinstance(raw, (list, tuple)):
+        raw = [str(d).strip() for d in raw if str(d).strip()]
     if not raw:
         single = extra.get("storage_dir")
         if not single:
@@ -179,17 +177,17 @@ def _normalize_storage_dirs(
     if not raw:
         raw = ["/tmp/hicache_nixl_segment"]
     subdir = _rank_subdir_name(storage_config)
-    rank_dirs = [os.path.join(d, subdir) for d in raw]
+    rank_dirs = tuple(os.path.join(d, subdir) for d in raw)
     for d in rank_dirs:
         os.makedirs(d, exist_ok=True)
     return rank_dirs
 
 
-class HiCacheNixlSegmentConfig(msgspec.Struct):
+class HiCacheNixlSegmentConfig(msgspec.Struct, frozen=True):
     """Configurable parameters for `HiCacheNixlSegment` (parsed from `extra_config`)."""
 
     # Storage paths & sizing
-    rank_dirs: List[str]
+    rank_dirs: Tuple[str, ...]
     align_bytes: int = DEFAULT_ALIGN_BYTES
     segment_bytes: int = 64 * 1024 * 1024
     max_capacity_bytes: int = 350 * (1024**3)
@@ -236,7 +234,10 @@ class HiCacheNixlSegmentConfig(msgspec.Struct):
             )
 
         if "segment_bytes" in ex and ex["segment_bytes"] is not None:
-            segment_bytes = _align_up(int(ex["segment_bytes"]), align_bytes)
+            raw_seg_bytes = int(ex["segment_bytes"])
+            if raw_seg_bytes <= 0:
+                raise ValueError(f"segment_bytes must be > 0 (got {raw_seg_bytes})")
+            segment_bytes = _align_up(raw_seg_bytes, align_bytes)
         else:
             seg_mb = float(ex.get("segment_size_mb", 64))
             if seg_mb <= 0:
@@ -316,10 +317,11 @@ class HiCacheNixlSegmentConfig(msgspec.Struct):
         )
 
 
-class _HybridPoolCtx(msgspec.Struct):
+class _HybridPoolCtx(msgspec.Struct, frozen=True):
     host_pool: Any
     is_zero_copy: bool
     page_bytes: int
+    rank_private: bool = False
     bounce_set: Optional[Any] = None
     bounce_get: Optional[Any] = None
     bounce_page_bytes: int = 0

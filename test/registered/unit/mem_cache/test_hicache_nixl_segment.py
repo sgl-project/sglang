@@ -22,6 +22,7 @@ import shutil
 import tempfile
 import threading
 import time
+import typing
 import unittest
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -29,6 +30,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     PoolHitPolicy,
@@ -56,6 +58,13 @@ except Exception:
 # ======================================================================
 # Mock HostKVCache pools & faithful file-backed Fake NIXL Agent
 # ======================================================================
+class _MockLogicalAnchor:
+    def __init__(self, page_size: int = 128):
+        self.page_size = page_size
+        self.layout = "page_first_direct"
+        self.kv_buffer = None
+
+
 class _MockZeroCopyPool:
     """Mimics SGLang's page_first_direct HostKVCache."""
 
@@ -332,6 +341,8 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
             {"align_bytes": 3000},
             {"align_bytes": 256},
             {"segment_size_mb": 0},
+            {"segment_bytes": 0},
+            {"segment_bytes": -4096},
             {"max_capacity_gb": -1},
             {"nixl_sync_mode": "invalid"},
             {"max_open_fds_safety_ratio": 1.5},
@@ -347,31 +358,23 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
         d_b = str(self.tmp_path / "env_b")
         empty_sc = _make_cfg([base])
         empty_sc.extra_config = {}
-        with mock.patch.dict(
-            os.environ,
-            {
-                "SGLANG_HICACHE_NIXL_SEGMENT_STORAGE_DIRS": f"{d_a},{d_b}",
-                "SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR": "",
-            },
-            clear=False,
+        with (
+            envs.SGLANG_HICACHE_NIXL_SEGMENT_STORAGE_DIRS.override(f"{d_a},{d_b}"),
+            envs.SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR.override(""),
         ):
             cfg_env = HiCacheNixlSegmentConfig.from_extra_config({}, empty_sc)
             self.assertEqual(
                 cfg_env.rank_dirs,
-                [os.path.join(d_a, "rank_0"), os.path.join(d_b, "rank_0")],
+                (os.path.join(d_a, "rank_0"), os.path.join(d_b, "rank_0")),
             )
-        with mock.patch.dict(
-            os.environ,
-            {
-                "SGLANG_HICACHE_NIXL_SEGMENT_STORAGE_DIRS": "",
-                "SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR": f"{d_a},{d_b}",
-            },
-            clear=False,
+        with (
+            envs.SGLANG_HICACHE_NIXL_SEGMENT_STORAGE_DIRS.override(""),
+            envs.SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR.override(f"{d_a},{d_b}"),
         ):
             cfg_fb = HiCacheNixlSegmentConfig.from_extra_config({}, empty_sc)
             self.assertEqual(
                 cfg_fb.rank_dirs,
-                [os.path.join(d_a, "rank_0"), os.path.join(d_b, "rank_0")],
+                (os.path.join(d_a, "rank_0"), os.path.join(d_b, "rank_0")),
             )
 
     def test_02_mla_multi_rank_reads_and_writes(self):
@@ -695,28 +698,36 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
             ring.commit_writes(res1)
 
             wrap_finished = threading.Event()
-            wrap_started = threading.Event()
+            wait_entered = threading.Event()
+            real_cv_wait = ring._cv.wait
+
+            def _tracked_wait(timeout=None):
+                wait_entered.set()
+                return real_cv_wait(timeout=timeout)
 
             def _trigger_wrap():
-                wrap_started.set()
                 _, res_w = ring.reserve_write_slots(["wrap_k4"], [(32 * 1024,)])
                 ring.commit_writes(res_w)
                 wrap_finished.set()
 
-            th = threading.Thread(target=_trigger_wrap)
-            th.start()
-            wrap_started.wait(timeout=2.0)
-            time.sleep(0.04)
-            self.assertFalse(
-                wrap_finished.is_set(),
-                "Wraparound overwrote segment with active NVMe writer!",
-            )
+            with mock.patch.object(ring._cv, "wait", side_effect=_tracked_wait):
+                th = threading.Thread(target=_trigger_wrap)
+                th.start()
+                self.assertTrue(
+                    wait_entered.wait(timeout=2.0),
+                    "Wraparound thread did not block on condition variable!",
+                )
+                self.assertFalse(
+                    wrap_finished.is_set(),
+                    "Wraparound overwrote segment with active NVMe writer!",
+                )
 
-            ring.commit_writes(res0)
-            self.assertTrue(
-                wrap_finished.wait(timeout=2.0),
-                "Wraparound did not unblock after writer committed!",
-            )
+                ring.commit_writes(res0)
+                self.assertTrue(
+                    wrap_finished.wait(timeout=2.0),
+                    "Wraparound did not unblock after writer committed!",
+                )
+                th.join(timeout=2.0)
             self.assertEqual(ring._segments[0].generation, 2)
             self.assertTrue(ring.has_key("wrap_k4"))
             self.assertFalse(ring.has_key("pin_k0"))
@@ -813,7 +824,8 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
 
         raw_snap = bytearray(Path(snap_path).read_bytes())
         self.assertTrue(raw_snap.startswith(b"HNXS0002"))
-        raw_snap[20] ^= 0x55
+        # Flip a payload byte (not header num_segments) so CRC32 detects corruption
+        raw_snap[-6] ^= 0x55
         Path(snap_path).write_bytes(bytes(raw_snap))
 
         b3 = _make_mock_backend(cfg)
@@ -990,8 +1002,9 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
 
             agents1["write"].fail_writes = False
             agents1["write"].raise_writes = True
-            with self.assertRaises(RuntimeError):
-                b1.batch_set_v1(["f0"], torch.arange(128, dtype=torch.int64))
+            self.assertEqual(
+                b1.batch_set_v1(["f0"], torch.arange(128, dtype=torch.int64)), [False]
+            )
             self.assertEqual(len(ring._inflight_keys), 0)
             self.assertTrue(all(s.writers == 0 for s in ring._segments))
 
@@ -1066,14 +1079,12 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
             finally:
                 b.close()
 
-        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
-        if soft > 0 and soft != resource.RLIM_INFINITY:
-            huge_gb = ((soft + 100) * 1.0) / 1024.0
+        with mock.patch("resource.getrlimit", return_value=(1024, 1024)):
             cfg_fd = _make_cfg(
                 [str(self.tmp_path / "fd_fail")],
                 extra_overrides={
                     "segment_size_mb": 1,
-                    "max_capacity_gb": huge_gb,
+                    "max_capacity_gb": 2.0,
                     "strict_fd_check": True,
                     "persist_index": False,
                 },
@@ -1114,35 +1125,40 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
             self.assertEqual(ring._segments[0].generation, 1)
 
             # Start a write that must wrap segment 0; assert it blocks while pinned
-            write_started = threading.Event()
+            wait_entered = threading.Event()
             write_done = threading.Event()
             write_result: List[bool] = []
             write_err: List[Exception] = []
+            real_cv_wait = ring._cv.wait
+
+            def _tracked_wait(timeout=None):
+                wait_entered.set()
+                return real_cv_wait(timeout=timeout)
 
             def _wrapping_writer():
                 try:
                     pool.kv_buffer[4].fill_(0xAB)
                     idx_w = torch.arange(4 * 128, 5 * 128, dtype=torch.int64)
-                    write_started.set()
                     write_result.extend(b.batch_set_v1(["rp_wrap"], idx_w))
                     write_done.set()
                 except Exception as e:
                     write_err.append(e)
                     write_done.set()
 
-            tw = threading.Thread(target=_wrapping_writer)
-            tw.start()
-            self.assertTrue(write_started.wait(timeout=2.0))
-            time.sleep(0.05)
-            self.assertFalse(
-                write_done.is_set(), "Wraparound write must block while segment 0 is reader-pinned"
-            )
-            self.assertEqual(ring._segments[0].generation, 1)
+            with mock.patch.object(ring._cv, "wait", side_effect=_tracked_wait):
+                tw = threading.Thread(target=_wrapping_writer)
+                tw.start()
+                self.assertTrue(wait_entered.wait(timeout=2.0))
+                self.assertFalse(
+                    write_done.is_set(),
+                    "Wraparound write must block while segment 0 is reader-pinned",
+                )
+                self.assertEqual(ring._segments[0].generation, 1)
 
-            # Unpin reader -> wrapping write must unblock and finish cleanly
-            ring.unpin_reads(pinned)
-            self.assertTrue(write_done.wait(timeout=5.0))
-            tw.join(timeout=5.0)
+                # Unpin reader -> wrapping write must unblock and finish cleanly
+                ring.unpin_reads(pinned)
+                self.assertTrue(write_done.wait(timeout=5.0))
+                tw.join(timeout=5.0)
             self.assertEqual(write_err, [])
             self.assertEqual(write_result, [True])
             self.assertEqual(ring._segments[0].generation, 2)
@@ -1168,12 +1184,6 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
     def test_13_logical_anchor_and_multipool_v2(self):
         """LogicalHostPool (kv_buffer=None) + mixed zero-copy & unaligned bounce
         sidecars + TRAILING_PAGES + restart recovery."""
-
-        class _MockLogicalAnchor:
-            def __init__(self, page_size: int = 128):
-                self.page_size = page_size
-                self.layout = "page_first_direct"
-                self.kv_buffer = None
 
         class _MockUnalignedStateBouncePool:
             def __init__(self, num_pages: int, raw_bytes: int, page_size: int = 64):
@@ -1233,6 +1243,8 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
 
             b.register_mem_pool_host(anchor)
             self.assertTrue(b._logical_anchor)
+            self.assertNotIn("kv", b._rings)
+            self.assertIsNone(b._bounce_set)
             b.register_mem_host_pool_v2(idx_pool, PoolName.INDEXER)
             b.register_mem_host_pool_v2(state_pool, PoolName.MAMBA)
             b.register_mem_host_pool_v2(swa_pool, PoolName.SWA)
@@ -1450,12 +1462,6 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
             b.close()
 
     def test_16_batch_exists_v2_restorable_and_block_groups(self):
-        class _MockLogicalAnchor:
-            def __init__(self, page_size: int = 128):
-                self.page_size = page_size
-                self.layout = "page_first_direct"
-                self.kv_buffer = None
-
         base = [str(self.tmp_path / "exists_v2")]
         b_w = _make_mock_backend(
             _make_cfg(
@@ -1574,8 +1580,8 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
             self.assertEqual(m1.prefetch_pgs, [6])
             self.assertEqual(len(m1.backup_bandwidth), 1)
             self.assertEqual(len(m1.prefetch_bandwidth), 1)
-            self.assertGreaterEqual(m1.backup_bandwidth[0], 0.0)
-            self.assertGreaterEqual(m1.prefetch_bandwidth[0], 0.0)
+            self.assertGreater(m1.backup_bandwidth[0], 0.0)
+            self.assertGreater(m1.prefetch_bandwidth[0], 0.0)
 
             m2 = b.get_stats()
             self.assertEqual(m2.backup_pgs, [])
@@ -1597,8 +1603,9 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
         # Verify CLI choices include nixl_segment
         from sglang.srt.arg_groups.fields.memory import Memory
 
-        ann = Memory.__annotations__["hicache_storage_backend"]
-        self.assertIn("nixl_segment", str(ann))
+        hints = typing.get_type_hints(Memory, include_extras=True)
+        arg_meta = typing.get_args(hints["hicache_storage_backend"])[1]
+        self.assertIn("nixl_segment", arg_meta.choices)
 
         base = [str(self.tmp_path / "factory_create")]
         cfg = _make_cfg(base, extra_overrides={"persist_index": False})
@@ -1846,6 +1853,380 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
             finally:
                 b_pre.close()
 
+    def test_21_wal_64bit_offsets_and_epoch_recovery(self):
+        """64-bit WAL/snapshot offsets (>= 4 GiB) round-trip cleanly; recovery
+        discards a stale snapshot when wal_epoch > snap_epoch and compacts a
+        corrupt snapshot at wal_epoch > 0."""
+        from sglang.srt.mem_cache.storage.nixl_segment import wal
+
+        big_off = (1 << 32) + 8192  # > 4 GiB
+        big_woff = big_off + 65536
+        # WAL round-trip
+        raw = wal.encode_wal_header(7, checksum=True) + wal.encode_wal_puts(
+            [("big_k", 0, big_off, 3, (32768, 32768))], checksum=True
+        )
+        hdr = wal.parse_wal_header(raw)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        hdr_len, csum, epoch = hdr
+        self.assertEqual(epoch, 7)
+        self.assertTrue(csum)
+        recs: List[Tuple[str, str, int, int, int, Tuple[int, ...]]] = []
+
+        def _on_put(k, sid, off, gen, psizes):
+            recs.append(("PUT", k, sid, off, gen, psizes))
+            return True
+
+        consumed, n_rec, trunc = wal.parse_wal_records(
+            raw[hdr_len:], csum, on_put=_on_put, on_wrap=lambda s, g: True
+        )
+        self.assertFalse(trunc)
+        self.assertEqual(n_rec, 1)
+        self.assertEqual(consumed, len(raw) - hdr_len)
+        self.assertEqual(recs, [("PUT", "big_k", 0, big_off, 3, (32768, 32768))])
+
+        # Snapshot round-trip
+        snap_path = str(self.tmp_path / "big64.snap")
+        snap_bytes = wal.build_snapshot_bytes(
+            cur_seg_idx=0,
+            seg_meta=[(0, 3, big_woff)],
+            index_items=[("big_k", (0, big_off, 3, (32768, 32768)))],
+            num_entries=1,
+            epoch=7,
+            checksum=True,
+        )
+        Path(snap_path).write_bytes(bytes(snap_bytes))
+        parsed = wal.parse_snapshot_file(snap_path)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        p_epoch, p_cur, p_segs, p_entries = parsed
+        self.assertEqual(p_epoch, 7)
+        self.assertEqual(p_cur, 0)
+        self.assertEqual(p_segs, [(0, 3, big_woff)])
+        self.assertEqual(p_entries, {"big_k": (0, big_off, 3, (32768, 32768))})
+
+        # Recovery when wal_epoch > snap_epoch must discard stale snapshot
+        base = [str(self.tmp_path / "epoch_skew")]
+        cfg = _make_cfg(
+            base,
+            extra_overrides={
+                "segment_bytes": 64 * 1024,
+                "max_capacity_gb": 0.0002,
+                "prealloc_segments": 2,
+                "persist_index": True,
+                "wal_checksum": True,
+            },
+        )
+        b1 = _make_mock_backend(cfg)
+        try:
+            p1 = _MockZeroCopyPool(num_pages=4, page_bytes=32 * 1024)
+            b1.register_mem_pool_host(p1)
+            idx1 = torch.arange(128, dtype=torch.int64)
+            self.assertEqual(b1.batch_set_v1(["stale_k"], idx1), [True])
+            b1.checkpoint()
+            ring1 = b1._rings["kv"]
+            snap_bytes_epoch1 = Path(ring1._snap_path).read_bytes()
+            snap_file = ring1._snap_path
+            wal_file = ring1._wal_path
+            self.assertEqual(b1.batch_set_v1(["fresh_k"], idx1), [True])
+            b1.checkpoint()
+            # Replace snapshot with older epoch-1 snapshot while WAL is at epoch 2
+            ring1.persist_index = False
+            ring1.clear_on_close = False
+        finally:
+            b1.close()
+        Path(snap_file).write_bytes(snap_bytes_epoch1)
+        # Append a new PUT to epoch-2 WAL so fresh recovery sees only epoch-2 WAL
+        with open(wal_file, "ab") as wf:
+            wf.write(
+                wal.encode_wal_puts(
+                    [("wal_e2_k", 0, 0, 1, (32 * 1024,))], checksum=True
+                )
+            )
+
+        b2 = _make_mock_backend(cfg)
+        try:
+            p2 = _MockZeroCopyPool(num_pages=4, page_bytes=32 * 1024)
+            b2.register_mem_pool_host(p2)
+            # Stale epoch-1 snapshot must be discarded (fail-closed) and resynced
+            self.assertFalse(b2.exists("stale_k"))
+            self.assertEqual(len(b2._rings["kv"]._index), 0)
+            # Recovery must have compacted to resync snapshot epoch with WAL epoch
+            parsed2 = wal.parse_snapshot_file(snap_file)
+            self.assertIsNotNone(parsed2)
+            assert parsed2 is not None
+            self.assertEqual(parsed2[0], b2._rings["kv"]._compaction_epoch)
+        finally:
+            b2.close()
+
+    def test_22_follower_pin_isolation_and_wal_fd_stability(self):
+        """Follower unpin_reads targets exact _Segment instances across reloads
+        (no pin stealing or FD leak) and verify_generations detects writer
+        replacement/clear."""
+        base = [str(self.tmp_path / "follower_pin_iso")]
+        overrides = {
+            "segment_bytes": 64 * 1024,
+            "max_capacity_gb": 0.00013,
+            "prealloc_segments": 2,
+            "persist_index": False,
+        }
+        w = _make_mock_backend(
+            _make_cfg(
+                base,
+                tp_rank=0,
+                tp_size=2,
+                is_mla_model=True,
+                extra_overrides={**overrides, "clear_on_close": True},
+            )
+        )
+        f = _make_mock_backend(
+            _make_cfg(base, tp_rank=1, tp_size=2, is_mla_model=True, extra_overrides=overrides)
+        )
+        w2 = None
+        try:
+            pw = _MockZeroCopyPool(num_pages=4, page_bytes=32 * 1024, parts_per_page=1)
+            pf = _MockZeroCopyPool(num_pages=4, page_bytes=32 * 1024, parts_per_page=1)
+            w.register_mem_pool_host(pw)
+            f.register_mem_pool_host(pf)
+
+            idx1 = torch.arange(128, dtype=torch.int64)
+            pw.kv_buffer[0].fill_(0x5A)
+            self.assertEqual(w.batch_set_v1(["k0"], idx1), [True])
+
+            f_ring = f._rings["kv"]
+            locs, pinned, gens = f_ring.pin_reads_with_gens(["k0"])
+            self.assertIsNotNone(locs[0])
+            old_seg, _ = pinned[0]
+            self.assertEqual(old_seg.readers, 1)
+
+            # Writer clears & recreates segment files (new inodes, fresh gen=1)
+            w.close()
+            w2 = _make_mock_backend(
+                _make_cfg(
+                    base,
+                    tp_rank=0,
+                    tp_size=2,
+                    is_mla_model=True,
+                    extra_overrides=overrides,
+                )
+            )
+            pw2 = _MockZeroCopyPool(num_pages=4, page_bytes=32 * 1024, parts_per_page=1)
+            w2.register_mem_pool_host(pw2)
+            pw2.kv_buffer[0].fill_(0x6B)
+            self.assertEqual(w2.batch_set_v1(["k1"], idx1), [True])
+
+            # Concurrent follower sync replaces _segments[0]; old_seg stays alive while pinned
+            self.assertEqual(f.batch_exists(["k1"]), 1)
+            new_seg = f_ring._segments[0]
+            self.assertIsNot(new_seg, old_seg)
+            self.assertEqual(new_seg.generation, 1)
+            self.assertEqual(new_seg.readers, 0)
+            self.assertEqual(old_seg.readers, 1)
+            self.assertGreaterEqual(old_seg.fd, 0)
+            # verify_generations must reject the stale read even though generation==1 on both
+            self.assertFalse(f_ring.verify_generations(gens))
+
+            # Unpinning releases and closes old_seg without touching new_seg.readers
+            f_ring.unpin_reads(pinned)
+            self.assertEqual(old_seg.readers, 0)
+            self.assertEqual(old_seg.fd, -1)
+            self.assertEqual(new_seg.readers, 0)
+        finally:
+            f.close()
+            if w2 is not None:
+                w2.close()
+            w.close()
+
+    def test_23_layout_switch_metadata_guard_and_layer_first_no_direct_io(self):
+        """Switching pool layout / zero-copy mode resets persisted ring;
+        layer_first sidecar with use_direct_io=False falls back to bounce."""
+
+        class _MockLayerFirstPool:
+            def __init__(self, num_pages: int, page_bytes: int, page_size: int = 128):
+                self.page_size = page_size
+                self.layout = "layer_first"
+                self.dtype = torch.uint8
+                self.page_bytes = page_bytes
+                self.kv_buffer = torch.zeros((num_pages, page_bytes), dtype=torch.uint8)
+
+            def is_stride_page_aligned(self, align: int = 1) -> bool:
+                return align <= 1
+
+            def get_hybrid_pool_buffer(self):
+                return [self.kv_buffer]
+
+            def get_page_buffer_meta(self, host_indices):
+                raise ValueError("layer_first does not support get_page_buffer_meta")
+
+            def get_dummy_flat_data_page(self):
+                return torch.zeros(self.page_bytes, dtype=self.dtype)
+
+            def get_data_page(self, index, flat=True):
+                return self.kv_buffer[int(index) // self.page_size].flatten()
+
+            def set_from_flat_data_page(self, index, data_page):
+                self.kv_buffer[int(index) // self.page_size].copy_(data_page)
+
+        base = [str(self.tmp_path / "layout_guard")]
+        b1 = _make_mock_backend(
+            _make_cfg(
+                base,
+                extra_overrides={
+                    "persist_index": True,
+                    "use_direct_io": False,
+                },
+            )
+        )
+        try:
+            p_zc = _MockZeroCopyPool(num_pages=4, page_bytes=32 * 1024)
+            p_lf = _MockLayerFirstPool(num_pages=4, page_bytes=16 * 1024)
+            b1.register_mem_pool_host(p_zc)
+            b1.register_mem_host_pool_v2(p_lf, PoolName.INDEXER)
+            self.assertFalse(b1._hybrid_pool_ctx[PoolName.INDEXER].is_zero_copy)
+            idx = torch.arange(128, dtype=torch.int64)
+            p_zc.kv_buffer[0].fill_(0x33)
+            p_lf.kv_buffer[0].fill_(0x44)
+            self.assertEqual(b1.batch_set_v1(["ly_k0"], idx), [True])
+            self.assertEqual(
+                b1.batch_set_v2(
+                    [PoolTransfer(name=PoolName.INDEXER, keys=["ly_k0"], host_indices=idx)]
+                )[PoolName.INDEXER],
+                [True],
+            )
+        finally:
+            b1.close()
+
+        # Reopen with different layout (layer_first instead of page_first_direct)
+        b2 = _make_mock_backend(
+            _make_cfg(
+                base,
+                extra_overrides={
+                    "persist_index": True,
+                    "use_direct_io": False,
+                },
+            )
+        )
+        try:
+            p_lf_primary = _MockLayerFirstPool(num_pages=4, page_bytes=32 * 1024)
+            b2.register_mem_pool_host(p_lf_primary)
+            self.assertFalse(b2.exists("ly_k0"))
+        finally:
+            b2.close()
+
+    def test_24_mha_draft_rank_private_sharding(self):
+        """MHA draft sidecar on MLA TP>1 is rank-private so every TP rank
+        persists and reads its own draft shard independently."""
+        self.assertTrue(HiCacheNixlSegment.rank_keyed_mha_drafts)
+        base = [str(self.tmp_path / "mha_draft_tp")]
+        overrides = {"persist_index": False, "segment_bytes": 64 * 1024}
+
+        b0 = _make_mock_backend(
+            _make_cfg(base, tp_rank=0, tp_size=2, is_mla_model=True, extra_overrides=overrides)
+        )
+        b1 = _make_mock_backend(
+            _make_cfg(base, tp_rank=1, tp_size=2, is_mla_model=True, extra_overrides=overrides)
+        )
+        try:
+            d0 = _MockZeroCopyPool(num_pages=4, page_bytes=16 * 1024, parts_per_page=1)
+            d1 = _MockZeroCopyPool(num_pages=4, page_bytes=16 * 1024, parts_per_page=1)
+            with mock.patch.object(
+                HiCacheNixlSegment, "_is_tp_sharded_pool", return_value=True
+            ):
+                b0.register_mem_pool_host(_MockLogicalAnchor(page_size=128))
+                b1.register_mem_pool_host(_MockLogicalAnchor(page_size=128))
+                b0.register_mem_host_pool_v2(d0, PoolName.DRAFT)
+                b1.register_mem_host_pool_v2(d1, PoolName.DRAFT)
+
+            self.assertTrue(b0._hybrid_pool_ctx[PoolName.DRAFT].rank_private)
+            self.assertTrue(b1._hybrid_pool_ctx[PoolName.DRAFT].rank_private)
+            self.assertIn(f"pool_{PoolName.DRAFT}_tp0", b0._rings)
+            self.assertIn(f"pool_{PoolName.DRAFT}_tp1", b1._rings)
+
+            idx = torch.arange(128, dtype=torch.int64)
+            d0.kv_buffer[0].fill_(0x11)
+            d1.kv_buffer[0].fill_(0x22)
+            self.assertEqual(
+                b0.batch_set_v2([PoolTransfer(name=PoolName.DRAFT, keys=["dk0"], host_indices=idx)])[
+                    PoolName.DRAFT
+                ],
+                [True],
+            )
+            self.assertEqual(
+                b1.batch_set_v2([PoolTransfer(name=PoolName.DRAFT, keys=["dk0"], host_indices=idx)])[
+                    PoolName.DRAFT
+                ],
+                [True],
+            )
+
+            d0.kv_buffer[0].zero_()
+            d1.kv_buffer[0].zero_()
+            self.assertEqual(
+                b0.batch_get_v2([PoolTransfer(name=PoolName.DRAFT, keys=["dk0"], host_indices=idx)])[
+                    PoolName.DRAFT
+                ],
+                [True],
+            )
+            self.assertEqual(
+                b1.batch_get_v2([PoolTransfer(name=PoolName.DRAFT, keys=["dk0"], host_indices=idx)])[
+                    PoolName.DRAFT
+                ],
+                [True],
+            )
+            self.assertTrue(torch.equal(d0.kv_buffer[0], torch.full_like(d0.kv_buffer[0], 0x11)))
+            self.assertTrue(torch.equal(d1.kv_buffer[0], torch.full_like(d1.kv_buffer[0], 0x22)))
+        finally:
+            b1.close()
+            b0.close()
+
+    def test_25_close_wakes_blocked_writer(self):
+        """ring.close() wakes a writer blocked on a reader-pinned segment so
+        shutdown does not hang."""
+        base = [str(self.tmp_path / "close_wake")]
+        b = _make_mock_backend(
+            _make_cfg(
+                base,
+                extra_overrides={
+                    "segment_bytes": 64 * 1024,
+                    "max_capacity_gb": 0.00013,
+                    "prealloc_segments": 2,
+                    "persist_index": False,
+                },
+            )
+        )
+        p = _MockZeroCopyPool(num_pages=6, page_bytes=32 * 1024)
+        b.register_mem_pool_host(p)
+        ring = b._rings["kv"]
+        for i in range(4):
+            self.assertEqual(
+                b.batch_set_v1([f"cw_{i}"], torch.arange(128, dtype=torch.int64)),
+                [True],
+            )
+        _, pinned, _ = ring.pin_reads_with_gens(["cw_0"])
+        wait_entered = threading.Event()
+        err_holder: List[BaseException] = []
+        real_wait = ring._cv.wait
+
+        def _tracked_wait(timeout=None):
+            wait_entered.set()
+            return real_wait(timeout=timeout)
+
+        def _blocked_writer():
+            try:
+                ring.reserve_write_slots(["cw_wrap"], [(32 * 1024,)])
+            except BaseException as e:
+                err_holder.append(e)
+
+        with mock.patch.object(ring._cv, "wait", side_effect=_tracked_wait):
+            tw = threading.Thread(target=_blocked_writer)
+            tw.start()
+            self.assertTrue(wait_entered.wait(timeout=2.0))
+            b.close()
+            tw.join(timeout=2.0)
+        self.assertFalse(tw.is_alive())
+        self.assertEqual(len(err_holder), 1)
+        self.assertIsInstance(err_holder[0], RuntimeError)
+        ring.unpin_reads(pinned)
+
 
 # ======================================================================
 # PART 2: Real NIXL POSIX io_uring + O_DIRECT Integration Tests
@@ -1905,12 +2286,14 @@ class TestHiCacheNixlSegmentRealNixl(CustomTestCase):
                 persist=False,
             )
         )
-        kv_pool_0 = _MockZeroCopyPool(
-            num_pages=8, page_bytes=256 * 1024, parts_per_page=2
-        )
-        b0.register_mem_pool_host(kv_pool_0)
-        self.assertEqual(b0._rings["kv"].max_segments, 256)
-        b0.close()
+        try:
+            kv_pool_0 = _MockZeroCopyPool(
+                num_pages=8, page_bytes=256 * 1024, parts_per_page=2
+            )
+            b0.register_mem_pool_host(kv_pool_0)
+            self.assertEqual(b0._rings["kv"].max_segments, 256)
+        finally:
+            b0.close()
 
         # 2. 3-pool auto-balancing + 4-dir JBOD round-robin
         b1 = HiCacheNixlSegment(
@@ -1918,143 +2301,170 @@ class TestHiCacheNixlSegmentRealNixl(CustomTestCase):
                 jbod_dirs, max_cap_gb=1.0, seg_mb=4, persist=True, prealloc=4
             )
         )
-        kv_pool = _MockZeroCopyPool(
-            num_pages=32, page_bytes=1104 * 1024, parts_per_page=2
-        )
-        idx_pool = _MockZeroCopyPool(
-            num_pages=32, page_bytes=552 * 1024, parts_per_page=1
-        )
-        dft_pool = _MockZeroCopyPool(
-            num_pages=32, page_bytes=168 * 1024, parts_per_page=2
-        )
-        b1.register_mem_pool_host(kv_pool)
-        b1.register_mem_host_pool_v2(idx_pool, PoolName.INDEXER)
-        b1.register_mem_host_pool_v2(dft_pool, PoolName.DRAFT)
+        try:
+            kv_pool = _MockZeroCopyPool(
+                num_pages=32, page_bytes=1104 * 1024, parts_per_page=2
+            )
+            idx_pool = _MockZeroCopyPool(
+                num_pages=32, page_bytes=552 * 1024, parts_per_page=1
+            )
+            dft_pool = _MockZeroCopyPool(
+                num_pages=32, page_bytes=168 * 1024, parts_per_page=2
+            )
+            b1.register_mem_pool_host(kv_pool)
+            b1.register_mem_host_pool_v2(idx_pool, PoolName.INDEXER)
+            b1.register_mem_host_pool_v2(dft_pool, PoolName.DRAFT)
 
-        self.assertTrue(150 <= b1._rings["kv"].max_segments <= 160)
-        self.assertTrue(74 <= b1._rings[f"pool_{PoolName.INDEXER}"].max_segments <= 80)
-        self.assertTrue(20 <= b1._rings[f"pool_{PoolName.DRAFT}"].max_segments <= 26)
+            self.assertTrue(150 <= b1._rings["kv"].max_segments <= 160)
+            self.assertTrue(
+                74 <= b1._rings[f"pool_{PoolName.INDEXER}"].max_segments <= 80
+            )
+            self.assertTrue(
+                20 <= b1._rings[f"pool_{PoolName.DRAFT}"].max_segments <= 26
+            )
 
-        seg_dirs = [
-            os.path.dirname(os.path.dirname(s.path))
-            for s in b1._rings["kv"]._segments[:4]
-        ]
-        self.assertEqual(seg_dirs, jbod_dirs)
-
-        # 3. Write 16 pages across 3 pools -> close -> restart snapshot recovery
-        torch.manual_seed(1234)
-        n_pages = 16
-        gt_kv = torch.randint(
-            0, 255, kv_pool.kv_buffer[:n_pages].shape, dtype=torch.uint8
-        )
-        gt_idx = torch.randint(
-            0, 255, idx_pool.kv_buffer[:n_pages].shape, dtype=torch.uint8
-        )
-        gt_dft = torch.randint(
-            0, 255, dft_pool.kv_buffer[:n_pages].shape, dtype=torch.uint8
-        )
-        kv_pool.kv_buffer[:n_pages].copy_(gt_kv)
-        idx_pool.kv_buffer[:n_pages].copy_(gt_idx)
-        dft_pool.kv_buffer[:n_pages].copy_(gt_dft)
-
-        keys = [f"page_hash_{i:04d}" for i in range(n_pages)]
-        host_idx = torch.arange(n_pages * 128, dtype=torch.int64)
-        self.assertTrue(all(b1.batch_set_v1(keys, host_idx)))
-        res_v2 = b1.batch_set_v2(
-            [
-                PoolTransfer(name=PoolName.INDEXER, keys=keys, host_indices=host_idx),
-                PoolTransfer(name=PoolName.DRAFT, keys=keys, host_indices=host_idx),
+            seg_dirs = [
+                os.path.dirname(os.path.dirname(s.path))
+                for s in b1._rings["kv"]._segments[:4]
             ]
-        )
-        self.assertTrue(all(res_v2[PoolName.INDEXER]) and all(res_v2[PoolName.DRAFT]))
-        b1.close()
+            self.assertEqual(seg_dirs, jbod_dirs)
+
+            # 3. Write 16 pages across 3 pools -> close -> restart snapshot recovery
+            torch.manual_seed(1234)
+            n_pages = 16
+            gt_kv = torch.randint(
+                0, 255, kv_pool.kv_buffer[:n_pages].shape, dtype=torch.uint8
+            )
+            gt_idx = torch.randint(
+                0, 255, idx_pool.kv_buffer[:n_pages].shape, dtype=torch.uint8
+            )
+            gt_dft = torch.randint(
+                0, 255, dft_pool.kv_buffer[:n_pages].shape, dtype=torch.uint8
+            )
+            kv_pool.kv_buffer[:n_pages].copy_(gt_kv)
+            idx_pool.kv_buffer[:n_pages].copy_(gt_idx)
+            dft_pool.kv_buffer[:n_pages].copy_(gt_dft)
+
+            keys = [f"page_hash_{i:04d}" for i in range(n_pages)]
+            host_idx = torch.arange(n_pages * 128, dtype=torch.int64)
+            self.assertTrue(all(b1.batch_set_v1(keys, host_idx)))
+            res_v2 = b1.batch_set_v2(
+                [
+                    PoolTransfer(
+                        name=PoolName.INDEXER, keys=keys, host_indices=host_idx
+                    ),
+                    PoolTransfer(
+                        name=PoolName.DRAFT, keys=keys, host_indices=host_idx
+                    ),
+                ]
+            )
+            self.assertTrue(
+                all(res_v2[PoolName.INDEXER]) and all(res_v2[PoolName.DRAFT])
+            )
+        finally:
+            b1.close()
 
         b2 = HiCacheNixlSegment(
             self._real_cfg(
                 jbod_dirs, max_cap_gb=1.0, seg_mb=4, persist=True, prealloc=4
             )
         )
-        kv_pool_2 = _MockZeroCopyPool(
-            num_pages=32, page_bytes=1104 * 1024, parts_per_page=2
-        )
-        idx_pool_2 = _MockZeroCopyPool(
-            num_pages=32, page_bytes=552 * 1024, parts_per_page=1
-        )
-        dft_pool_2 = _MockZeroCopyPool(
-            num_pages=32, page_bytes=168 * 1024, parts_per_page=2
-        )
-        b2.register_mem_pool_host(kv_pool_2)
-        b2.register_mem_host_pool_v2(idx_pool_2, PoolName.INDEXER)
-        b2.register_mem_host_pool_v2(dft_pool_2, PoolName.DRAFT)
+        try:
+            kv_pool_2 = _MockZeroCopyPool(
+                num_pages=32, page_bytes=1104 * 1024, parts_per_page=2
+            )
+            idx_pool_2 = _MockZeroCopyPool(
+                num_pages=32, page_bytes=552 * 1024, parts_per_page=1
+            )
+            dft_pool_2 = _MockZeroCopyPool(
+                num_pages=32, page_bytes=168 * 1024, parts_per_page=2
+            )
+            b2.register_mem_pool_host(kv_pool_2)
+            b2.register_mem_host_pool_v2(idx_pool_2, PoolName.INDEXER)
+            b2.register_mem_host_pool_v2(dft_pool_2, PoolName.DRAFT)
 
-        ex = b2.batch_exists_v2(
-            keys,
-            [
-                PoolTransfer(
-                    name=PoolName.INDEXER,
-                    keys=keys,
-                    hit_policy=PoolHitPolicy.ALL_PAGES,
-                ),
-                PoolTransfer(
-                    name=PoolName.DRAFT,
-                    keys=keys,
-                    hit_policy=PoolHitPolicy.ALL_PAGES,
-                ),
-            ],
-        )
-        self.assertEqual(ex.kv_hit_pages, n_pages)
-        self.assertTrue(all(b2.batch_get_v1(keys, host_idx)))
-        g2 = b2.batch_get_v2(
-            [
-                PoolTransfer(name=PoolName.INDEXER, keys=keys, host_indices=host_idx),
-                PoolTransfer(name=PoolName.DRAFT, keys=keys, host_indices=host_idx),
-            ]
-        )
-        self.assertTrue(all(g2[PoolName.INDEXER]) and all(g2[PoolName.DRAFT]))
-        self.assertTrue(torch.equal(kv_pool_2.kv_buffer[:n_pages], gt_kv))
-        self.assertTrue(torch.equal(idx_pool_2.kv_buffer[:n_pages], gt_idx))
-        self.assertTrue(torch.equal(dft_pool_2.kv_buffer[:n_pages], gt_dft))
+            ex = b2.batch_exists_v2(
+                keys,
+                [
+                    PoolTransfer(
+                        name=PoolName.INDEXER,
+                        keys=keys,
+                        hit_policy=PoolHitPolicy.ALL_PAGES,
+                    ),
+                    PoolTransfer(
+                        name=PoolName.DRAFT,
+                        keys=keys,
+                        hit_policy=PoolHitPolicy.ALL_PAGES,
+                    ),
+                ],
+            )
+            self.assertEqual(ex.kv_hit_pages, n_pages)
+            self.assertTrue(all(b2.batch_get_v1(keys, host_idx)))
+            g2 = b2.batch_get_v2(
+                [
+                    PoolTransfer(
+                        name=PoolName.INDEXER, keys=keys, host_indices=host_idx
+                    ),
+                    PoolTransfer(
+                        name=PoolName.DRAFT, keys=keys, host_indices=host_idx
+                    ),
+                ]
+            )
+            self.assertTrue(all(g2[PoolName.INDEXER]) and all(g2[PoolName.DRAFT]))
+            self.assertTrue(torch.equal(kv_pool_2.kv_buffer[:n_pages], gt_kv))
+            self.assertTrue(torch.equal(idx_pool_2.kv_buffer[:n_pages], gt_idx))
+            self.assertTrue(torch.equal(dft_pool_2.kv_buffer[:n_pages], gt_dft))
 
-        # 4. SIGKILL crash simulation + FIFO wrap WAL replay + corrupt tail tolerance
-        kv_ring = b2._rings["kv"]
-        kv_ring.max_segments = 2
-        kv_ring._segments = kv_ring._segments[:2]
-        kv_ring._cur_seg_idx = 0
-        extra_keys = [f"crash_key_{i:04d}" for i in range(8)]
-        gt_extra = torch.randint(
-            0, 255, kv_pool_2.kv_buffer[:8].shape, dtype=torch.uint8
-        )
-        kv_pool_2.kv_buffer[:8].copy_(gt_extra)
-        self.assertTrue(
-            all(b2.batch_set_v1(extra_keys, torch.arange(8 * 128, dtype=torch.int64)))
-        )
-        expected_alive = set(kv_ring._index.keys())
-        wal_path = kv_ring._wal_path
-        kv_ring._wal_fh.flush()
-        with open(wal_path, "ab") as f:
-            f.write(b"\x01\x00\x00\x00")
-        b2.persist_index = False
-        for r in b2._rings.values():
-            r.persist_index = False
-            r.clear_on_close = False
-        b2.close()
+            # 4. SIGKILL crash simulation + FIFO wrap WAL replay + corrupt tail tolerance
+            kv_ring = b2._rings["kv"]
+            with kv_ring._lock:
+                kv_ring.max_segments = 2
+                for dropped in kv_ring._segments[2:]:
+                    kv_ring._close_segment_locked(dropped, unlink=False)
+                kv_ring._segments = kv_ring._segments[:2]
+                kv_ring._cur_seg_idx = 0
+            extra_keys = [f"crash_key_{i:04d}" for i in range(8)]
+            gt_extra = torch.randint(
+                0, 255, kv_pool_2.kv_buffer[:8].shape, dtype=torch.uint8
+            )
+            kv_pool_2.kv_buffer[:8].copy_(gt_extra)
+            self.assertTrue(
+                all(
+                    b2.batch_set_v1(
+                        extra_keys, torch.arange(8 * 128, dtype=torch.int64)
+                    )
+                )
+            )
+            expected_alive = set(kv_ring._index.keys())
+            wal_path = kv_ring._wal_path
+            kv_ring._wal_fh.flush()
+            with open(wal_path, "ab") as f:
+                f.write(b"\x01\x00\x00\x00")
+            b2.persist_index = False
+            for r in b2._rings.values():
+                r.persist_index = False
+                r.clear_on_close = False
+        finally:
+            b2.close()
 
         b3 = HiCacheNixlSegment(
             self._real_cfg(
                 jbod_dirs, max_cap_gb=1.0, seg_mb=4, persist=True, prealloc=2
             )
         )
-        kv_pool_3 = _MockZeroCopyPool(
-            num_pages=32, page_bytes=1104 * 1024, parts_per_page=2
-        )
-        b3.register_mem_pool_host(kv_pool_3)
-        self.assertEqual(set(b3._rings["kv"]._index.keys()), expected_alive)
-        last_4 = extra_keys[-4:]
-        self.assertTrue(
-            all(b3.batch_get_v1(last_4, torch.arange(4 * 128, dtype=torch.int64)))
-        )
-        self.assertTrue(torch.equal(kv_pool_3.kv_buffer[:4], gt_extra[-4:]))
-        b3.close()
+        try:
+            kv_pool_3 = _MockZeroCopyPool(
+                num_pages=32, page_bytes=1104 * 1024, parts_per_page=2
+            )
+            b3.register_mem_pool_host(kv_pool_3)
+            self.assertEqual(set(b3._rings["kv"]._index.keys()), expected_alive)
+            last_4 = extra_keys[-4:]
+            self.assertTrue(
+                all(b3.batch_get_v1(last_4, torch.arange(4 * 128, dtype=torch.int64)))
+            )
+            self.assertTrue(torch.equal(kv_pool_3.kv_buffer[:4], gt_extra[-4:]))
+        finally:
+            b3.close()
 
 
 if __name__ == "__main__":
