@@ -89,6 +89,14 @@ class _RecorderState:
         from sglang.srt.live_update import lifecycle
 
         self.lifecycle = lifecycle
+        # Nested calls also contribute to artifacts being built by outer scopes.
+        stage = lifecycle.Stage
+        self.resource_owners = (
+            stage.WEIGHTS,
+            stage.POOLS,
+            stage.BACKENDS,
+            stage.GRAPHS,
+        )
         self.scopes: contextvars.ContextVar[tuple[Stage, ...]] = contextvars.ContextVar(
             "live_update_scopes", default=()
         )
@@ -118,9 +126,7 @@ class _RecorderState:
         stack = self.scopes.get()
         if stack:
             # Nested helpers can also construct their parent's resources.
-            outer = (
-                stage for stage in stack[:-1] if stage in self.lifecycle.RESOURCE_OWNERS
-            )
+            outer = (stage for stage in stack[:-1] if stage in self.resource_owners)
             return tuple(dict.fromkeys((stack[-1], *outer)))
         if self.active:
             return tuple(dict.fromkeys(self.active))
