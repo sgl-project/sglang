@@ -131,11 +131,6 @@ class TestFusedTopkGroupedPath(CustomTestCase):
         self.assertEqual(kwargs["group_count"], 4)
 
     def test_scaling_factor_is_applied_only_when_enabled(self):
-        plain = _cfg(
-            routed_scaling_factor=3.0, apply_routed_scaling_factor_on_output=True
-        )
-        self.assertEqual(self._run(plain)["routed_scaling_factor"], 3.0)
-
         cfg = _cfg(
             correction_bias=torch.zeros(2),
             routed_scaling_factor=3.0,

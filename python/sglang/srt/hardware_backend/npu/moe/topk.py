@@ -38,11 +38,6 @@ def fused_topk_npu(
     use_grouped_topk = topk_config.use_grouped_topk
     renormalize = topk_config.renormalize
     correction_bias = topk_config.correction_bias
-    plain_softmax = (
-        topk_config.scoring_func == "softmax"
-        and not use_grouped_topk
-        and correction_bias is None
-    )
 
     # The NPU gates select routed experts only; shared columns are appended in
     # _finalize_topk_npu according to the backend's shared-slot layout.
@@ -70,10 +65,13 @@ def fused_topk_npu(
         )
         topk_weights = topk_weights.to(torch.float32)
 
-    # The softmax-only op cannot scale routed weights before a shared FFN sum.
-    elif plain_softmax and (
-        not topk_config.apply_routed_scaling_factor_on_output
-        or topk_config.routed_scaling_factor in (None, 1.0)
+    # Fast path: simple top-k without grouped routing and bias. The op applies
+    # softmax scoring, so it must not match other scoring functions (e.g.
+    # sigmoid without bias).
+    elif (
+        not use_grouped_topk
+        and correction_bias is None
+        and topk_config.scoring_func == "softmax"
     ):
         topk_weights, topk_ids, _ = torch.ops.npu.npu_moe_gating_top_k_softmax(
             router_logits,
@@ -86,9 +84,9 @@ def fused_topk_npu(
             topk_weights = l1_norm(topk_weights)
         topk_weights = topk_weights.to(torch.float32)
 
+    # Support grouped top-k or correction bias or sigmoid or routed_scaling_factor
     elif (
-        plain_softmax
-        or correction_bias is not None
+        correction_bias is not None
         or topk_config.scoring_func == "sigmoid"
         or num_token_non_padded is not None
     ):
