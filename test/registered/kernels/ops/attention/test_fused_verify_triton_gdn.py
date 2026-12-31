@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.srt.utils import is_gfx95_supported, is_sm90_supported
+from sglang.srt.utils import get_device_sm, is_gfx95_supported, is_sm90_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 try:
@@ -32,6 +32,7 @@ try:
 except ImportError:
     KERNELS_AVAILABLE = False
 
+register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
 # backend-specific: the gfx95 TP4 launch config only applies on MI35x.
@@ -119,6 +120,9 @@ def run_fused_mtp(
     intermediate_state_indices=None,
     cache_steps=None,
     retrieve_parent_token=None,
+    u_states_buffer=None,
+    k_states_buffer=None,
+    g_states_buffer=None,
 ):
     """Fused: fused_sigmoid_gating_delta_rule_update."""
     return fused_sigmoid_gating_delta_rule_update(
@@ -141,6 +145,9 @@ def run_fused_mtp(
         intermediate_state_indices=intermediate_state_indices,
         cache_steps=cache_steps,
         retrieve_parent_token=retrieve_parent_token,
+        u_states_buffer=u_states_buffer,
+        k_states_buffer=k_states_buffer,
+        g_states_buffer=g_states_buffer,
     )
 
 
@@ -253,6 +260,195 @@ def test_sm90_verify_launch_is_bit_exact(
     assert _select_recurrent_launch_config(N, H, HV, K, V, False, True) == (4, 1)
     assert torch.equal(out_tuned, out_default)
     assert torch.equal(states_tuned, states_default)
+
+
+_requires_sm120 = pytest.mark.skipif(
+    torch.version.hip is not None or get_device_sm() != 120,
+    reason="requires SM120",
+)
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+def test_sm120_verify_launch_config_is_narrow(monkeypatch):
+    assert recurrent_module._is_sm120 == (
+        torch.version.hip is None and get_device_sm() == 120
+    )
+    for flag in ("_is_hip", "_is_gfx95", "_is_sm90", "_is_sm103", "_is_sm107"):
+        monkeypatch.setattr(recurrent_module, flag, False)
+    monkeypatch.setattr(recurrent_module, "_is_sm120", True)
+    # Lossless tuple verify (dense_verify=False): narrow tiles through N<=64.
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, True) == (8, 1)
+    assert _select_recurrent_launch_config(16, 16, 48, 128, 128, False, True) == (8, 1)
+    assert _select_recurrent_launch_config(17, 16, 32, 128, 128, False, True) == (16, 1)
+    assert _select_recurrent_launch_config(64, 4, 8, 128, 128, False, True) == (16, 1)
+    assert _select_recurrent_launch_config(65, 16, 32, 128, 128, False, True) == (32, 1)
+    # Dense snapshot / tree verify (dense_verify=True): BV=8 only for small
+    # grids (N*HV <= 64).
+    assert _select_recurrent_launch_config(
+        1, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        2, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        1, 16, 48, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        8, 4, 8, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        9, 4, 8, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        4, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        8, 16, 48, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        32, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, False) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, True, True) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 64, 64, False, True) == (32, 1)
+
+
+@_requires_sm120
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("N", [1, 3, 16, 64])
+@pytest.mark.parametrize("T", [4, 16])
+@pytest.mark.parametrize("H,HV", [(16, 32), (16, 48)])
+@pytest.mark.parametrize("tree", [False, True])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_sm120_verify_launch_is_bit_exact(
+    N: int,
+    T: int,
+    H: int,
+    HV: int,
+    tree: bool,
+    state_dtype: torch.dtype,
+):
+    _check_verify_launch(
+        N,
+        T,
+        H,
+        HV,
+        dense_bv=8 if N * HV <= 64 else 32,
+        tuple_bv=8 if N <= 16 else 16,
+        state_dtype=state_dtype,
+        tree=tree,
+    )
+
+
+def _check_verify_launch(
+    N, T, H, HV, *, dense_bv, tuple_bv, state_dtype=torch.float32, tree=False
+):
+    K = V = 128
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
+    state = state.to(state_dtype)
+    retrieve_parent_token = None
+    if tree:
+        steps = torch.arange(T, device="cuda")
+        retrieve_parent_token = (torch.rand(N, T, device="cuda") * steps).long()
+        retrieve_parent_token[:, 0] = -1
+
+    def run(*, tuples, expected_bv, baseline=False):
+        def select(*args, **kwargs):
+            if baseline:
+                return 32, 1
+            config = _select_recurrent_launch_config(*args, **kwargs)
+            assert kwargs["dense_verify"] == (not tuples)
+            assert config == (expected_bv, 1)
+            return config
+
+        if tuples:
+            buffers = dict(
+                u_states_buffer=torch.zeros(
+                    N, T, HV, V, dtype=torch.float32, device="cuda"
+                ),
+                k_states_buffer=torch.zeros(
+                    N, T, HV, K, dtype=torch.float32, device="cuda"
+                ),
+                g_states_buffer=torch.zeros(
+                    N, T, HV, dtype=torch.float32, device="cuda"
+                ),
+            )
+        else:
+            buffers = dict(
+                intermediate_states_buffer=torch.zeros(
+                    N, T, HV, V, K, dtype=state_dtype, device="cuda"
+                )
+            )
+        with patch.object(
+            recurrent_module, "_select_recurrent_launch_config", side_effect=select
+        ) as launch:
+            out = run_fused_mtp(
+                *inputs,
+                state.clone(),
+                indices,
+                cu_seqlens,
+                disable_state_update=True,
+                intermediate_state_indices=indices,
+                cache_steps=T,
+                retrieve_parent_token=retrieve_parent_token,
+                **buffers,
+            )
+        launch.assert_called()
+        return (out, *buffers.values())
+
+    def check(tuples, bv):
+        actual = run(tuples=tuples, expected_bv=bv)
+        if not tuples or bv != 32:
+            reference = run(tuples=tuples, expected_bv=bv, baseline=True)
+            for got, expected in zip(actual, reference, strict=True):
+                assert torch.equal(got, expected)
+        return actual[0]
+
+    dense = check(False, dense_bv)
+    if not tree:
+        assert torch.equal(check(True, tuple_bv), dense)
+
+
+_requires_sm103 = pytest.mark.skipif(
+    torch.version.hip is not None or get_device_sm() != 103,
+    reason="requires SM103",
+)
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+def test_sm103_verify_launch_config_is_narrow(monkeypatch):
+    assert recurrent_module._is_sm103 == (
+        torch.version.hip is None and get_device_sm() == 103
+    )
+    for flag in ("_is_hip", "_is_gfx95", "_is_sm90", "_is_sm107", "_is_sm120"):
+        monkeypatch.setattr(recurrent_module, flag, False)
+    monkeypatch.setattr(recurrent_module, "_is_sm103", True)
+
+    def select(n=1, *, dim=128, kda=False, verify=True, **kwargs):
+        return _select_recurrent_launch_config(
+            n, 16, 48, dim, dim, kda, verify, **kwargs
+        )
+
+    for dense, limit in ((False, 8), (True, 64)):
+        for n in (1, limit):
+            assert select(n, dense_verify=dense) == (4, 1)
+        assert select(limit + 1, dense_verify=dense) == (32, 1)
+        assert select(has_tree_mask=True, dense_verify=dense) == (32, 1)
+
+    assert select(16) == (32, 1)
+    assert select(bf16_io_fp32_state=False) == (32, 1)
+    assert select(verify=False) == (32, 1)
+    assert select(kda=True) == (32, 1)
+    assert select(dim=64) == (32, 1)
+
+
+@_requires_sm103
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("N", [1, 3, 8, 16, 64])
+@pytest.mark.parametrize("T", [4, 8, 16])
+@pytest.mark.parametrize("H,HV", [(16, 32), (16, 48)])
+def test_sm103_verify_launch_is_bit_exact(N: int, T: int, H: int, HV: int):
+    _check_verify_launch(N, T, H, HV, dense_bv=4, tuple_bv=4 if N <= 8 else 32)
 
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")

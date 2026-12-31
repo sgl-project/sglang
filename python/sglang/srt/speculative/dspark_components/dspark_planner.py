@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 import msgspec
 import torch
@@ -51,6 +51,9 @@ from sglang.srt.utils.invariants import (
     resolve_level,
 )
 
+if TYPE_CHECKING:
+    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+
 logger = logging.getLogger(__name__)
 
 # Scheduled verify lengths must not exceed the per-step token budget.
@@ -64,6 +67,9 @@ class VerifyWindow(msgspec.Struct, frozen=True):
     # The iteration's plan of `verify_cache_loc`: the draft block, the verify
     # and the target-hidden KV writes all take their ids from it.
     iteration_ids: IterationIds
+    # With a draft KV ring, the window's draft pool rows: the draft block and the
+    # target-hidden KV writes go there instead of to the plan's ids.
+    draft_ring_locs: Optional[torch.Tensor] = None
 
 
 class VerifyTierResolution(msgspec.Struct, frozen=True):
@@ -886,6 +892,7 @@ def alloc_verify_window(
     seq_lens_cpu: Optional[torch.Tensor],
     bonus: Optional[torch.Tensor] = None,
     anchor_ids: Optional[torch.Tensor] = None,
+    draft_kv_ring: Optional[DFlashDraftKVRing] = None,
 ) -> VerifyWindow:
     """``seq_lens_cpu``: a host bound on ``batch.seq_lens``, which sizes the
     plan's read table. ``anchor_ids``, when given, gets ``bonus`` in column 0
@@ -914,6 +921,13 @@ def alloc_verify_window(
         verify_cache_loc=verify_cache_loc,
         verify_cache_loc_2d=verify_cache_loc.view(bs, verify_w),
         iteration_ids=plan,
+        draft_ring_locs=(
+            None
+            if draft_kv_ring is None
+            else draft_kv_ring.block_locs(
+                batch.req_pool_indices, positions_2d.reshape(-1), verify_w
+            )
+        ),
     )
 
 

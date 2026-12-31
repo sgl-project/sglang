@@ -3,11 +3,10 @@ export const config = {
   supportedHardware: ["h200", "h100", "rtx5090", "rtxpro6000", "xeon"],
   hardware: [
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
-    { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "consumer" },
+    { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "blackwell" },
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
   ],
   runModes: (s) => (s.hw === "xeon" ? ["python"] : ["python", "docker"]),
-  groupHardware: false,
   matchDims: [],
   overlayDims: [
     {
