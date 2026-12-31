@@ -6,13 +6,13 @@ Keep records on the coordinator. E0 seeds the context, PM owns shared records af
 
 - **Coordinator.** `$SKILL` is the absolute path to the installed skill. Keep E0 files, shared state, assignments, drafts, analysis and reports in `$RUN`. Each attempt uses `$LOCAL_TRIAL=$RUN/trials/<trial-id>` for `meta.json`, scripts, patches and results. Unqualified artifact paths are local.
 - **Target container.** Keep device locks in `$REMOTE_RUN=<work_root>/<run_id>` and execution copies in `$REMOTE_TRIAL=$REMOTE_RUN/trials/<trial-id>`. Stage only necessary scripts, patches and runtime inputs. Do not maintain a remote copy of agent state.
-- **Run identity.** Record the run ID, skill `VERSION` and commit or snapshot digest separately from the actual serving revision. Record user overrides for workloads, percentiles, concurrency, budget and `stop_after`.
+- **Run identity.** Record the run ID, skill `VERSION` and commit or snapshot digest separately from the actual serving revision. Record user overrides for workloads, latency targets, concurrency, budget and `stop_after`.
 
 ## Artifact transfer
 
 1. Create the assigned local trial first. For a remote job, confirm the E0 target, full container ID, mounts, execution directory and deployed revision. Prepare changes locally against that revision. Transfer only named inputs over verified SSH and `docker exec -i`. Compare SHA256, check `git apply --check` before applying a patch and verify the resulting diff. Preserve unrelated changes.
 2. Return the actual producer exit, logs, results and gate evidence to the local trial, including on failure. Stream named regular files without a TTY into fresh private staging, reject links and traversal, and compare hashes before accepting them. Do not transfer weights, credentials or data outside the approved scope. If interrupted, reconcile the job and retry only the missing transfer.
-3. Analyze oversized traces or dumps in place when necessary. Keep the analysis, relevant excerpts and an index of the container ID, absolute paths, sizes and digests locally. Retain originals. Record missing or restricted evidence explicitly. Do not accept a result that cannot be checked. Verify local retention or authorized export before disposing of any container.
+3. Analyze large profiling exports in place. Keep the scripts, versions, settings, reproduction steps and key findings on the coordinator. Once these are saved, large traces from this run may be removed within the authorized scope. Raw traces are not a delivery requirement.
 
 ## `STATE.md`
 
