@@ -1094,6 +1094,11 @@ def release_cache_step_buffers(transformer: torch.nn.Module) -> None:
     decoding and the next request's reference/text-encoding stages while
     preserving ``cached_steps`` telemetry and mounted Cache-DiT hooks.
     """
+    # Adaptive RDT owns snapshots outside the Cache-DiT contexts.
+    adaptive_rdt = getattr(transformer, "_adaptive_rdt", None)
+    if adaptive_rdt is not None:
+        adaptive_rdt.reset()
+
     asym_ctrl = getattr(transformer, "_sglang_asym_cache_controller", None)
     if asym_ctrl is not None:
         asym_ctrl.end_forward()

@@ -99,6 +99,7 @@ from sglang.srt.utils.weight_versions import (
 
 if TYPE_CHECKING:
     from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.kv_canary.prefix import ExpectedPrefix
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
@@ -187,6 +188,9 @@ class ReqKvInfo:
     # past cache_protected_len at the tree's slots, freeing its own (or could
     # not tell); False only once an insert reported that it did not.
     row_rebound: Optional[bool] = None
+    # IndexShare snapshot: first page, source, start in out_cache_loc (None
+    # for a compact copy), and number of full pages before radix insertion.
+    dsa_prefill_slots: Optional[tuple[int, torch.Tensor, Optional[int], int]] = None
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
     kv_allocated_len: int = 0
 
@@ -227,6 +231,10 @@ class ReqKvInfo:
     mamba_cow_src_index: Optional[torch.Tensor] = None
     # Deferred clear: newly allocated mamba slot needs zeroing on forward stream
     mamba_needs_clear: bool = False
+    # Depth in the working slot until the first extend after a layer-wise load.
+    mamba_linker_prefix_len: int = 0
+    # Prefix restored into this row by the external linker; skipped on offload.
+    linker_loaded_prefix_len: int = 0
 
     def window_dead_lo(self, page_size: int) -> int:
         # Lowest position this request may free itself in any window: above the
@@ -303,6 +311,7 @@ class ReqKvInfo:
             f"releasing a row that still owns retained windows {self.retained_windows}"
         )
         self.kv_allocated_len = 0
+        self.dsa_prefill_slots = None
         self.window_evicted_seqlens.clear()
         self.retained_windows.clear()
 
@@ -397,6 +406,8 @@ class ReqKvInfo:
         self.mamba_prev_track_seqlen = None
         self.mamba_cow_src_index = None
         self.mamba_needs_clear = False
+        self.mamba_linker_prefix_len = 0
+        self.linker_loaded_prefix_len = 0
         self.kv_committed_len = 0
 
 
@@ -770,6 +781,8 @@ class Req(ReqDllmMixin):
         self.spec_cap_lens_histogram: List[int] = []
 
         # The number of times this request has been retracted / preempted.
+        self.canary_prefix: ExpectedPrefix | None = None
+        self.session_kv_end: int | None = None
         self.retraction_count = 0
         self.retraction_mb_id = None
 
@@ -988,6 +1001,7 @@ class Req(ReqDllmMixin):
 
     def detach_kv(self) -> ReqKvInfo:
         # Hand the KV record to a new holder; the req keeps a fresh empty one.
+        self.kv.dsa_prefill_slots = None
         kv, self.kv = self.kv, ReqKvInfo()
         return kv
 
@@ -1855,6 +1869,8 @@ class Req(ReqDllmMixin):
         self.lock = None
         self.swa_branching_seqlen = None
         self.extend_end = None
+        self.canary_prefix = None
+        self.session_kv_end = None
         self.is_retracted = True
         self.retracted_stain = True
         # A retracted request's age caps count from its return, not its first stay.

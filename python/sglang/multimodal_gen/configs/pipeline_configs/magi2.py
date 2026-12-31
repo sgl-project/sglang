@@ -271,6 +271,7 @@ class Magi2BasePipelineConfig(PipelineConfig):
         "audio_vae",
     )
     dit_config: Magi2BaseConfig = field(default_factory=Magi2BaseConfig)
+    npu_shard_text: bool = True
     dit_precision: str = "bf16"
     vae_config: Magi2VideoVAEConfig = field(default_factory=Magi2VideoVAEConfig)
     audio_vae_precision: str = "fp32"
