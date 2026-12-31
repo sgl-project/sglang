@@ -9,6 +9,7 @@ from sglang.srt.layers.rotary_embedding import (
 )
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
+    Gemma4RotaryEmbedding,
     Phi3LongRoPEScaledRotaryEmbedding,
 )
 from sglang.srt.layers.rotary_embedding.utils import (
@@ -262,6 +263,21 @@ class TestROPE(CustomTestCase):
                     num_q_heads,
                     num_kv_heads,
                 )
+
+    def test_gemma4_scaling_factor(self):
+        """A factor of 2 halves the rotation angle and preserves the unrotated pair."""
+        rope = Gemma4RotaryEmbedding(
+            head_size=4,
+            rotary_dim=2,
+            max_position_embeddings=2,
+            base=10000,
+            is_neox_style=True,
+            dtype=torch.float32,
+            scaling_factor=2.0,
+        )
+        angles = torch.tensor([0.5, 0.0])
+        expected = torch.cat((angles.cos(), angles.sin()))
+        torch.testing.assert_close(rope.cos_sin_cache[1], expected)
 
     def test_phi3_longrope(self):
         torch.manual_seed(1234)
