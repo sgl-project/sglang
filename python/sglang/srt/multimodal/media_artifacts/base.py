@@ -65,6 +65,9 @@ from sglang.srt.multimodal.media_io import (
     smart_to_rgb,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.multimodal_processor_mixin import (
+    attach_task_to_active_gpu_mm_slot,
+)
 
 # Arbitrary; each retry needs a new owner whose other input fails too. After
 # these, a request computes what is left itself.
@@ -121,6 +124,8 @@ class MediaArtifactInput:
     retain: bool = False
     # optional fast CPU BLAKE3 digest for in-batch ViT dedup when all caches are off
     uncached_identity: Optional[bytes] = None
+    # true only when artifact_key commits to a server-verified content_digest
+    artifact_key_binds_content: bool = False
 
 
 class _MediaProbe(msgspec.Struct, frozen=True):
@@ -300,7 +305,9 @@ class MediaArtifactCacheMixin:
             raise NotImplementedError(
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
-        return snapshot_media(source)
+        return snapshot_media(
+            source, apply_exif_orientation=self.apply_exif_orientation
+        )
 
     def prepare_artifact_batch(
         self, entries: Sequence[MediaArtifactInput]
@@ -542,7 +549,7 @@ class MediaArtifactCacheMixin:
             probe.hit or probe.seen_before for probe in probes.values()
         )
         claimed = []
-        for index, probe in probes.items():
+        for index, probe in list(probes.items()):
             if probe.hit:
                 artifacts[index] = probe.result.value
             elif probe.owns_claim:
@@ -558,9 +565,15 @@ class MediaArtifactCacheMixin:
                         ),
                     )
                 )
+                # Drop the decoded media (potentially a CUDA tensor) from probes
+                # now that claimed owns it; steps 4-5 only read probe metadata.
+                if probe.media is not None:
+                    probes[index] = msgspec.structs.replace(probe, media=None)
+        probe = None
         resolved_by_key: dict[str, MediaArtifact] = {}
         if claimed:
             await self._compute_shared_misses(claimed, resolved_by_key, modality)
+            claimed.clear()
 
         # 4. wait for the claims other requests own
         await self._resolve_joined_claims(
@@ -806,13 +819,16 @@ class MediaArtifactCacheMixin:
 
     async def _compute_shared_misses(
         self,
-        claimed: Sequence[_ClaimedMiss],
+        claimed: list[_ClaimedMiss],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
     ) -> None:
         task = self.mm_preprocess_cache.create_background_task(
             self._compute_cache_misses(claimed, resolved_by_key, modality)
         )
+        # Keep the caller's GPU request slot occupied until this shielded task
+        # finishes even if the owner request is cancelled mid-preprocessing.
+        attach_task_to_active_gpu_mm_slot(task)
         # shared work outlives cancellation of this request
         await asyncio.shield(task)
 
@@ -1087,6 +1103,7 @@ class MediaArtifactCacheMixin:
             if snapshot_needed:
                 snapshot, media = await worker_result(future, load_futures)
                 content_digest = snapshot.content_digest
+                artifact_key_binds_content = not can_skip_snapshot
                 artifact_key = (
                     self._uncached_image_artifact_key(source, modality)
                     if can_skip_snapshot
@@ -1105,6 +1122,7 @@ class MediaArtifactCacheMixin:
                 media, uncached_identity = await worker_result(future, load_futures)
                 content_digest = ""
                 artifact_key = uncached_key
+                artifact_key_binds_content = False
             entries.append(
                 MediaArtifactInput(
                     content_digest=content_digest,
@@ -1112,6 +1130,7 @@ class MediaArtifactCacheMixin:
                     modality=modality,
                     media=media,
                     uncached_identity=uncached_identity,
+                    artifact_key_binds_content=artifact_key_binds_content,
                 )
             )
 
@@ -1126,7 +1145,7 @@ class MediaArtifactCacheMixin:
 
     async def _compute_cache_misses(
         self,
-        claimed: Sequence[_ClaimedMiss],
+        claimed: list[_ClaimedMiss],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
     ) -> None:
@@ -1167,13 +1186,24 @@ class MediaArtifactCacheMixin:
                         else decoded_media[claim.miss.key]
                     ),
                     retain=claim.retain,
+                    artifact_key_binds_content=True,
                 )
                 for claim in claimed
             ]
 
             # 2. preprocess all decoded misses as one model batch
             failing_key = claimed[0].miss.key if len(claimed) == 1 else None
+            # Drop decoded media (potentially CUDA tensors) from claims and
+            # decode futures immediately so only ``entries`` holds them during
+            # preprocessing, then clear ``entries`` as soon as artifacts return.
+            for idx, claim in enumerate(claimed):
+                if claim.media is not None:
+                    claimed[idx] = msgspec.structs.replace(claim, media=None)
+            claim = None
+            decoded_media.clear()
+            decodes.clear()
             artifacts = await self._run_preprocess_and_build_artifact_batch(entries)
+            entries = [dataclasses.replace(entry, media=None) for entry in entries]
             if len(artifacts) != len(claimed):
                 raise RuntimeError(
                     "prepare_artifact_batch must return one artifact per cache miss"

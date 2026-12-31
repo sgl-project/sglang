@@ -24,7 +24,7 @@ def make_backend(*, dflash=False, dspark=False, ngram=False, width=1, bs=4, raw_
         captured_req_width=width,
         capture_forward_mode=SimpleNamespace(is_target_verify=lambda: True),
         model_runner=SimpleNamespace(
-            kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+            modelslim_cache_layout=None,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(architectures=["DeepseekV3ForCausalLM"])
             ),
@@ -40,6 +40,7 @@ def make_backend(*, dflash=False, dspark=False, ngram=False, width=1, bs=4, raw_
         _make_graph_key=lambda bs: runner_mod.ShapeKey(size=bs),
     )
     backend._decode_runner = runner
+    backend._replay_order = None
     return backend, runner, attention
 
 
