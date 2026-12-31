@@ -169,9 +169,8 @@ class Scheduler(
         self._local_types = local_types_for_server(server_args)
         self.server_args = server_args
 
-        # local_rank is the physical GPU index for torch.cuda.set_device.
-        # In non-disagg mode, it equals gpu_id. In disagg mode, it may differ
-        # (e.g., denoiser rank 0 on physical GPU 1).
+        # gpu_id is the logical rank. Placement and disaggregation can assign
+        # a different visible device ordinal to torch.cuda.set_device.
         if local_rank is None:
             local_rank = gpu_id
 

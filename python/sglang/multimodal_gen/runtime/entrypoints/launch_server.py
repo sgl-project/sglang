@@ -271,7 +271,13 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
     local_num_gpus = num_gpus // nnodes
     rank_offset = node_rank * local_num_gpus
     local_gpu_ids = server_args.gpu_ids
-    if local_gpu_ids is None:
+    if server_args.enable_topology_aware_placement:
+        from sglang.multimodal_gen.runtime.distributed.placement import (
+            plan_gpu_placement,
+        )
+
+        local_gpu_ids = list(plan_gpu_placement(server_args))
+    elif local_gpu_ids is None:
         local_gpu_ids = [
             server_args.base_gpu_id + i if server_args.stage_role else i
             for i in range(local_num_gpus)
