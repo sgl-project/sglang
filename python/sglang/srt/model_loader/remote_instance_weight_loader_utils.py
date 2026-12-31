@@ -114,6 +114,7 @@ def verify_nccl_param_names_digest(cds, res, url: str, rank: int) -> None:
 
 
 class RemoteInstanceWeightLoaderBackend(str, enum.Enum):
+    NIXL = "nixl"
     NCCL = "nccl"
     TRANSFER_ENGINE = "transfer_engine"
     MODELEXPRESS = "modelexpress"

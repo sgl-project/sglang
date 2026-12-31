@@ -127,7 +127,7 @@ def _weight_files(model_config: ModelConfig) -> str:
     load_format = model.load_format
     if (
         load_format == "remote_instance"
-        and model.remote_instance_weight_loader_backend == "transfer_engine"
+        and model.remote_instance_weight_loader_backend in ("transfer_engine", "nixl")
     ):
         # The reader replaces the seed's auto checkpoint load.
         load_format = "auto"

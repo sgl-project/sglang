@@ -26,4 +26,8 @@ def create_peer_transport(
             session_id=config.remote_instance_weight_loader_transfer_engine_session_id,
             check_version=check_version,
         )
+    if backend == RemoteInstanceWeightLoaderBackend.NIXL:
+        from .nixl import NixlTransport
+
+        return NixlTransport(check_version=check_version)
     raise ValueError(f"Unsupported remote snapshot backend {backend!r}")

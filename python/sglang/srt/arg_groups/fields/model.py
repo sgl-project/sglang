@@ -459,8 +459,8 @@ class Model(msgspec.Struct):
         ),
     ] = None
     remote_instance_weight_loader_backend: A[
-        Literal["transfer_engine", "nccl", "modelexpress"],
-        "Backend for remote_instance loading. Snapshots use transfer_engine (Mooncake).",
+        Literal["transfer_engine", "nccl", "modelexpress", "nixl"],
+        "Backend for remote_instance loading. Snapshots support transfer_engine (Mooncake) and nixl (UCX).",
     ] = "nccl"
     remote_instance_weight_loader_start_seed: A[
         bool,

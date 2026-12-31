@@ -4920,16 +4920,22 @@ def get_model_loader(
         return RemoteModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.REMOTE_INSTANCE:
-        if (
-            load_config.remote_instance_weight_loader_backend
-            == RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE
+        backend = load_config.remote_instance_weight_loader_backend
+        if backend in (
+            RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE,
+            RemoteInstanceWeightLoaderBackend.NIXL,
         ):
             from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
             from sglang.srt.weight_cache.sources.peer import PeerSource
 
             # Only a TransferEngine seed without a snapshot endpoint can serve
             # the legacy named-parameter protocol. Never fall back to disk.
-            source = PeerSource(load_config, required=True, allow_legacy=True)
+            source = PeerSource(
+                load_config,
+                required=True,
+                allow_legacy=backend
+                == RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE,
+            )
             return WeightSnapshotLoader(
                 dataclasses.replace(
                     load_config, fallback_load_format=RemoteInstanceModelLoader

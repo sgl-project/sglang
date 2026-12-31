@@ -23,7 +23,7 @@ WeightSnapshotLoader
 ├── WeightTransport
 │   ├── VmmTransport
 │   ├── MooncakeTransport
-│   └── NixlTransport        (future)
+│   └── NixlTransport
 └── Checkpoint loader fallback
 ```
 
@@ -391,10 +391,11 @@ case that changes the new input under rule 2 and expects a different spec.
 
 Use `--load-format remote_instance` to read from a seed through
 [`PeerSource`](sources/peer.py). The seed and reader share
-[`WeightSnapshotLoader`](snapshot_loader.py). Install [Mooncake](transports/mooncake.py) on both
-hosts and select `--remote-instance-weight-loader-backend transfer_engine`
-on both instances. Use a trusted network.
-
+[`WeightSnapshotLoader`](snapshot_loader.py). Select the same transport on
+both instances with `--remote-instance-weight-loader-backend`. Choose
+`transfer_engine` for [Mooncake](transports/mooncake.py) or `nixl` for
+[NIXL with UCX](transports/nixl.py). Install the selected library on both
+hosts and use a trusted network.
 The seed runs on one node and loads the checkpoint with `auto`. Both sides
 require dense unquantized CUDA BF16 `Qwen3ForCausalLM`, matching TP sizes
 and compatible load specs. For a local checkpoint, the reader also needs
@@ -402,7 +403,8 @@ the same canonical directory and weight file names and sizes for the
 fingerprint. A shared model ID with a pinned revision avoids that dependency.
 
 For a two-GPU smoke test, start the seed, wait for HTTP readiness, then
-start the reader in another shell. Set `MC_FORCE_TCP=1` and
+start the reader in another shell. For NIXL, substitute `nixl` for
+`transfer_engine` in both commands. For Mooncake, set `MC_FORCE_TCP=1` and
 `MOONCAKE_PROTOCOL=tcp` on both sides for a TCP-only test.
 
 ```sh
@@ -436,7 +438,8 @@ instances reject live weight updates.
 
 Only a 404 on initial discovery allows a TransferEngine reader to use the
 older named-parameter protocol served by
-`--remote-instance-weight-loader-start-seed-via-transfer-engine`. NCCL and ModelExpress keep their original paths.
+`--remote-instance-weight-loader-start-seed-via-transfer-engine`. NIXL
+requires a snapshot. NCCL and ModelExpress keep their original paths.
 A programmatic `PeerSource(load_config)` permits the next source on a
 clean miss.
 

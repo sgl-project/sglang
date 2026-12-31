@@ -49,7 +49,7 @@ from sglang.utils import terminate_process
 
 mp.set_start_method("spawn", force=True)
 
-register_cuda_ci(est_time=210, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=300, stage="extra-a", runner_config="2-gpu-large")
 register_amd_ci(est_time=190, stage="extra-a", runner_config="2-gpu-large-amd")
 # backend-specific: torch.xpu allocator snapshot and Mooncake TENT, reached only on XPU
 register_xpu_ci(est_time=300, suite="nightly-kernel-main-test-2-gpu-xpu", nightly=True)
@@ -372,7 +372,15 @@ def _run_load_weights_from_remote_instance(
 class TestLoadWeightsFromRemoteInstance(CustomTestCase):
     @unittest.skipUnless(is_cuda(), "Peer snapshots require CUDA")
     def test_qwen3_peer_snapshot(self):
-        backend = "transfer_engine"
+        self._check_peer_snapshot(
+            "transfer_engine", {"MOONCAKE_PROTOCOL": "tcp", "MC_FORCE_TCP": "1"}
+        )
+
+    @unittest.skipUnless(is_cuda(), "Peer snapshots require CUDA")
+    def test_qwen3_nixl_snapshot(self):
+        self._check_peer_snapshot("nixl", {})
+
+    def _check_peer_snapshot(self, backend, env):
         seed_url = DEFAULT_URL_FOR_TEST
         host, port = seed_url.rsplit(":", 1)
         reader_url = f"{host}:{find_available_port(int(port))}"
@@ -390,7 +398,6 @@ class TestLoadWeightsFromRemoteInstance(CustomTestCase):
             "--disable-flashinfer-autotune",
             *ADMIN_LAUNCH_ARGS_FOR_TEST,
         ]
-        env = {"MOONCAKE_PROTOCOL": "tcp", "MC_FORCE_TCP": "1"}
 
         def launch(url, extra, logs=None):
             return popen_launch_server(

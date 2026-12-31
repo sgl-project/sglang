@@ -1672,14 +1672,17 @@ class TestDerivedPredicatesAgreeAcrossTiers(_IsolatedServerArgs):
         from sglang.srt.arg_groups.overrides import remote_instance_transfer_engine_of
         from sglang.srt.runtime_context import remote_instance_transfer_engine_enabled
 
-        args = _FakeResolvedArgs(
-            remote_instance_weight_loader_start_seed=True,
-            remote_instance_weight_loader_backend="transfer_engine",
-        )
-        get_context().set_server_args(args)
-        self.assertTrue(remote_instance_transfer_engine_enabled())
+        for backend in ("transfer_engine", "nixl"):
+            args = _FakeResolvedArgs(
+                remote_instance_weight_loader_start_seed=True,
+                remote_instance_weight_loader_backend=backend,
+            )
+            get_context().set_server_args(args)
+            self.assertEqual(
+                remote_instance_transfer_engine_enabled(), backend == "transfer_engine"
+            )
 
-        backends = ("nccl", "transfer_engine", "modelexpress")
+        backends = ("nccl", "transfer_engine", "modelexpress", "nixl")
         transports = (None, '{"transport": "transfer_engine"}', '{"transport": "nixl"}')
         for seed_via_te in (False, True):
             for load_format in ("auto", "remote_instance"):
