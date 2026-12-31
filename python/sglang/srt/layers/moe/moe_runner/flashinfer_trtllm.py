@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import contextvars
-import functools
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generator, NamedTuple, Optional, cast
 
 import torch
-from packaging.version import Version
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
@@ -246,17 +244,6 @@ def _trtllm_moe_default_tile_n(
     return tiles[max(i - 1, 0)]
 
 
-@functools.cache
-def _flashinfer_lacks_sm107_moe_fixes(device: torch.device) -> bool:
-    # FlashInfer < 0.7.3 has no FP4 tile-192 kernels and no MoE PDL on SM107
-    # (flashinfer-ai/flashinfer#6271, #6788); drop once the pin is >= 0.7.3.
-    if torch.cuda.get_device_capability(device) != (10, 7):
-        return False
-    import flashinfer
-
-    return Version(flashinfer.__version__) < Version("0.7.3")
-
-
 def _trtllm_mxfp4_moe_runner(
     weights: Any,
     *,
@@ -352,16 +339,13 @@ def select_trtllm_routed_body(
         isinstance(method, Mxfp4MoEMethod)
         and method.uses_trtllm_situ_routed()
         and method.hidden_size == x.shape[-1]
-    ) or _flashinfer_lacks_sm107_moe_fixes(x.device):
+    ):
         return None
     # The CUDA MXFP4 decode/prefill MoE kernels route from the packed top-k themselves.
     if (
         layer.use_cuda_mxfp4_decode_moe and x.shape[0] <= mxfp4_decode_moe.MAX_TOKENS
     ) or (
-        layer.use_cuda_mxfp4_prefill_moe
-        and layer.num_local_experts == mxfp4_prefill_moe.NUM_EXPERTS
-        and layer.moe_ep_rank == 0
-        and x.shape[0] <= mxfp4_prefill_moe.MAX_TOKENS
+        layer.use_cuda_mxfp4_prefill_moe and x.shape[0] <= mxfp4_prefill_moe.MAX_TOKENS
     ):
         return None
     try:
@@ -1835,8 +1819,6 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
     use_cuda_prefill_moe = (
         quant_info.use_cuda_mxfp4_prefill_moe
         and is_standard
-        and quant_info.local_expert_offset == 0
-        and quant_info.w13_weight.shape[0] == mxfp4_prefill_moe.NUM_EXPERTS
         and num_tokens <= mxfp4_prefill_moe.MAX_TOKENS
     )
     use_cuda_decode_moe = (
@@ -1846,13 +1828,13 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
     )
     if quant_info.use_cuda_mxfp4_prefill_moe and not use_cuda_prefill_moe:
         print_info_once(
-            "SGLANG_USE_CUDA_MXFP4_PREFILL_MOE: calls with a non-standard top-k, "
-            "sharded experts, or more than 65536 tokens fall back to flashinfer"
+            "SGLANG_USE_CUDA_MXFP4_PREFILL_MOE: calls with a non-standard top-k "
+            "or more than 65536 tokens fall back to flashinfer"
         )
     elif quant_info.use_cuda_mxfp4_decode_moe and not use_cuda_decode_moe:
         print_info_once(
             "SGLANG_USE_CUDA_MXFP4_DECODE_MOE: calls with a non-standard top-k or "
-            "more than 256 tokens fall back to flashinfer"
+            f"more than {mxfp4_decode_moe.MAX_TOKENS} tokens fall back to flashinfer"
         )
     use_cuda_moe = use_cuda_prefill_moe or use_cuda_decode_moe
     if use_cuda_moe and _deferred_finalize_enabled.get():

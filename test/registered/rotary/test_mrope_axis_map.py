@@ -80,6 +80,28 @@ class TestMRopeAxisMap(CustomTestCase):
             rtol=0,
         )
 
+    def test_glm_native_and_position_cache(self):
+        """GLM reassigns exhausted axes only when interleaving is enabled."""
+        positions = torch.tensor([[0, 1], [2, 3], [4, 5]])
+        q, k = torch.randn(2, 16), torch.randn(2, 8)
+        for interleaved, axes in ((True, [0, 1, 2, 1]), (False, [0, 1, 1, 2])):
+            with self.subTest(interleaved=interleaved):
+                rope = build_mrope([1, 2, 1], 8, interleaved=interleaved, glm=True)
+                cos, sin = rope.cos_sin_cache[positions].chunk(2, dim=-1)
+                axis_map = torch.tensor(axes)
+                cos = select_by_axis(cos, axis_map)
+                sin = select_by_axis(sin, axis_map)
+
+                got_q, got_k = rope.forward_native(positions, q, k)
+                for x, got in ((q, got_q), (k, got_k)):
+                    want = apply_rotary_emb(x.view(2, -1, 8), cos, sin, True)
+                    torch.testing.assert_close(got, want.reshape_as(x), atol=0, rtol=0)
+
+                rope.get_cos_sin_with_position(positions)
+                for x, got in ((cos, rope.position_cos), (sin, rope.position_sin)):
+                    want = x.repeat(1, 2).view(2, 1, 1, 8)
+                    torch.testing.assert_close(got, want, atol=0, rtol=0)
+
     def test_ernie_text_positions_match_native(self):
         """Ernie RoPE rotates 1-D (text-only) positions the way forward_native does on
         every platform; the CUDA dispatch must not raise."""
