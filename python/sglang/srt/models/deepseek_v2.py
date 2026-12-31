@@ -1159,9 +1159,10 @@ class DeepseekV2MoE(nn.Module):
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
 
+        # A provider can take shared weights separately, with no shared Top-K slots.
         self._combine_includes_shared = (
             self.moe_a2a_backend.is_ascend_ops()
-            and self.experts.dispatcher.bind_shared_experts(self)
+            and self.experts.dispatcher.configure_shared_experts(self)
         )
 
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first

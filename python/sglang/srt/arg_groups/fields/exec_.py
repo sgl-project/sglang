@@ -1169,15 +1169,13 @@ class ExecMoe(msgspec.Struct):
     moe_ascend_ops_config: A[
         Optional[str],
         (
-            "Configuration for the ascend_ops MoE backend used by the main "
-            "model and/or speculative draft as a JSON object, "
+            "JSON config for main and draft models that use ascend_ops. "
+            "The default fused_op_provider (cann) supports MegaMoE in either phase, "
             'for example {"prefill":"alltoallv","decode":"fused_op"}. '
-            "Either phase can select fused_op to use MegaMoE. "
-            "The fused_op_provider defaults to 'cann'. Selecting 'deepgemm' "
-            "requires the DeepSeek V4 NPU W4A8 loader with MXFP4 routed experts "
-            "and MXFP8 shared experts. Set 'fused_op' for both phases, or only "
-            "the served phase on a fixed prefill or decode worker, for example "
-            '{"decode":"fused_op","fused_op_provider":"deepgemm"} for decode-only.'
+            "DeepGEMM requires the DeepSeek V4 NPU W4A8 loader with MXFP4 routed "
+            "and MXFP8 shared experts. Set fused_op for every phase the worker "
+            "serves. A fixed decode worker only needs "
+            '{"decode":"fused_op","fused_op_provider":"deepgemm"}.'
         ),
     ] = None
     elastic_ep_backend: A[

@@ -152,9 +152,8 @@ class _MegaMoEState:
     group: Any
     topk_ids: torch.Tensor
     topk_weights: torch.Tensor
-    # Size of the single shared EP buffer. Both phases reuse it: the provider
-    # registers peermem per process group, so a second buffer on the same group
-    # makes the MegaMoE tiling fail with "Failed to get peermem base".
+    # Registered token rows per rank. CANN shares one peermem registration
+    # per EP group, even when prefill and decode have different limits.
     buffer_capacity: int
     deepgemm: Optional[DeepGemmMegaMoE] = field(default=None, kw_only=True)
     valid_topk_ids: bool = False
@@ -188,7 +187,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
-        self.fused_experts = None
+        self.fused_experts: Optional[DeepGemmMegaMoE] = None
         self._mc2_capacity = (
             0
             if self.moe_ascend_ops_config.uses_deepgemm
@@ -225,7 +224,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         ):
             raise ValueError(
                 "ascend_ops fused_op requires EP >= 2, evenly partitioned "
-                "experts and no fused shared experts"
+                "routed experts and no shared expert slots in the routing table"
             )
         if config.apply_router_weight_on_input or config.no_combine:
             raise ValueError(
@@ -254,7 +253,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
 
             self._fused_buffer_capacity = workspace_capacity(
-                self._fused_prefill_capacity
+                prefill_rows=self._fused_prefill_capacity
             )
             self.fused_experts = DeepGemmMegaMoE(config, self._fused_buffer_capacity)
             return
@@ -284,8 +283,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         ) // width
         self._update_fused_buffer_capacity()
 
-    def bind_shared_experts(self, moe) -> bool:
-        """Return whether the provider produces the complete MoE output."""
+    def configure_shared_experts(self, moe) -> bool:
+        """Configure Combine and report whether it includes the shared FFN."""
         if self.fused_experts is None:
             return False
         self.fused_experts.configure_layer(moe)

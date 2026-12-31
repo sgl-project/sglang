@@ -524,13 +524,13 @@ class TestDeepGemmMegaMoE(CustomTestCase):
         from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
 
         provider = SimpleNamespace(geometry={}, capacity=128)
-        for fused, expected in ((False, 2.5), (True, None)):
+        for scaled_in_topk, expected in ((False, 2.5), (True, None)):
             moe = SimpleNamespace(
                 config=SimpleNamespace(),
                 _shared_expert_tp1=True,
                 n_shared_experts=1,
                 routed_scaling_factor=2.5,
-                routed_scaling_factor_fused_in_topk=fused,
+                routed_scaling_factor_fused_in_topk=scaled_in_topk,
             )
             DeepGemmMegaMoE.configure_layer(provider, moe)
             self.assertEqual(provider.routed_post_scale, expected)
@@ -549,8 +549,8 @@ class TestDeepGemmMegaMoE(CustomTestCase):
 
         provider = SimpleNamespace(
             geometry={"hidden": 1},
-            routed=(None, None),
-            shared=(None, None),
+            routed_weights=(None, None),
+            shared_weights=(None, None),
             _mega_moe=run,
             routed_post_scale=2.5,
             num_ai_cores=None,

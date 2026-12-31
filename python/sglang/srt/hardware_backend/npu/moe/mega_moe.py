@@ -78,52 +78,52 @@ def _get_symm_buffer(device, config, group, capacity, topk, quant_mode, quant_dt
     return _get_mega_moe_buffer(device, group, geometry)
 
 
-def _get_deepgemm_buffer(provider, device, is_draft):
+def _get_deepgemm_buffer(provider, device, is_draft: bool):
     return _get_mega_moe_buffer(
-        device, provider.group, provider.geometry, provider=provider, is_draft=is_draft
+        device, provider.group, provider.geometry, deepgemm=provider, is_draft=is_draft
     )
 
 
 def _draft_workspace_base(buffers, provider):
     # DSPARK runs draft and verify in sequence. Each needs its own route views.
-    target = buffers.get(provider.buffer_key(is_draft=False))
-    if target is None or get_spec().speculative_algorithm != "DSPARK":
+    target_entry = buffers.get(provider.buffer_key(is_draft=False))
+    if target_entry is None or get_spec().speculative_algorithm != "DSPARK":
         return None
-    layout, base = target
+    target, base = target_entry
     draft = provider.geometry
     # Auto mode can select different Combine kernels for different layouts.
     if provider.low_latency is None:
-        return base if draft == layout else None
+        return base if draft == target else None
 
     # Narrower projections can require more ring blocks. Only shrink routing
     # dimensions within a fixed projection layout.
     if (
-        draft["hidden"] == layout["hidden"]
-        and draft["intermediate_hidden"] == layout["intermediate_hidden"]
-        and draft["num_shared_experts"] == layout["num_shared_experts"]
-        and draft["num_experts"] <= layout["num_experts"]
-        and draft["num_topk"] <= layout["num_topk"]
-        and draft["num_max_tokens_per_rank"] <= layout["num_max_tokens_per_rank"]
+        draft["hidden"] == target["hidden"]
+        and draft["intermediate_hidden"] == target["intermediate_hidden"]
+        and draft["num_shared_experts"] == target["num_shared_experts"]
+        and draft["num_experts"] <= target["num_experts"]
+        and draft["num_topk"] <= target["num_topk"]
+        and draft["num_max_tokens_per_rank"] <= target["num_max_tokens_per_rank"]
     ):
         return base
     return None
 
 
-def _get_mega_moe_buffer(device, group, geometry, *, provider=None, is_draft=False):
+def _get_mega_moe_buffer(device, group, geometry, *, deepgemm=None, is_draft=False):
     """Register each EP workspace once and validate its layout on reuse."""
-    key = group if provider is None else provider.buffer_key(is_draft)
+    key = group if deepgemm is None else deepgemm.buffer_key(is_draft)
     buffers = get_buffer(_BUFFER_NAME, dict)
     entry = buffers.get(key)
     if entry is not None:
         registered_geometry, buffer = entry
         if geometry != registered_geometry:
             raise ValueError(
-                "MegaMoE layers sharing an EP group require identical symmetric "
+                "MegaMoE layers sharing a workspace require identical symmetric "
                 f"buffer parameters. Registered {registered_geometry}, got {geometry}."
             )
         return buffer
 
-    if provider is not None and torch.npu.is_current_stream_capturing():
+    if deepgemm is not None and torch.npu.is_current_stream_capturing():
         raise RuntimeError(
             "Warm up DeepGEMM before graph capture to register its EP workspace"
         )
@@ -132,13 +132,13 @@ def _get_mega_moe_buffer(device, group, geometry, *, provider=None, is_draft=Fal
     rank = torch.distributed.get_rank(group)
     if not backend.get_hccl_comm_name(rank, init_comm=True):
         raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-    if provider is None:
+    if deepgemm is None:
         _, allocate = _mega_moe_ops()
         buffer = allocate(group, **geometry)
     else:
         from sgl_kernel_npu.operators.moe import get_deepgemm_mega_moe_buffer
 
-        base = _draft_workspace_base(buffers, provider) if is_draft else None
+        base = _draft_workspace_base(buffers, deepgemm) if is_draft else None
         buffer = get_deepgemm_mega_moe_buffer(group, base=base, **geometry)
     buffers[key] = (geometry, buffer)
     return buffer
@@ -225,7 +225,7 @@ def configure_arch35_prefill_capacity(
 
 
 def prepare_arch35_workspace(model, device) -> None:
-    """Register the EP workspace before profiling free HBM."""
+    """Register the main model workspace before sizing the KV cache."""
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
     from sglang.srt.layers.moe.utils import (
         get_moe_a2a_backend,

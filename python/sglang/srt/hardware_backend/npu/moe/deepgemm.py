@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DeepGEMM-Ascend MegaMoE for MXFP4 experts and one shared MXFP8 FFN.
+"""DeepGEMM-Ascend MegaMoE for MXFP4 routed experts and MXFP8 shared experts.
 
 Weight packing adapted from randgun/sglang's dsv41-perf-1202.
 """
@@ -36,27 +36,28 @@ LOW_LATENCY_MAX_ROWS = 4096
 _COMBINE_MASK_BITS = 32
 
 
-def workspace_capacity(prefill: int) -> int:
+def workspace_capacity(prefill_rows: int) -> int:
     """Maximum token rows per rank across the phases this worker serves."""
     pd = get_disagg()
-    role = None if pd.enable_pd_role_switch else pd.disaggregation_mode
+    fixed_role = None if pd.enable_pd_role_switch else pd.disaggregation_mode
     schedule = get_schedule()
-    if role == "decode":
-        prefill = 0
+    if fixed_role == "decode":
+        prefill_rows = 0
     elif (schedule.chunked_prefill_size or 0) <= 0:
         # Without chunking, the first prompt can exceed max_prefill_tokens.
         raise ValueError("DeepGEMM MegaMoE requires --chunked-prefill-size > 0")
-    if role == "prefill":
-        return prefill
+    if fixed_role == "prefill":
+        return prefill_rows
 
-    limit = schedule.max_running_requests
-    if limit is None:
+    max_requests = schedule.max_running_requests
+    if max_requests is None:
         # KV sizing runs later. Match the per-worker cap in resolve_max_num_reqs.
         requests_per_rank = 4096
     else:
-        requests_per_rank = max(1, limit // get_parallel().attn_dp_size)
+        requests_per_rank = max(1, max_requests // get_parallel().attn_dp_size)
     tokens_per_request = max_speculative_num_draft_tokens() or 1
-    return max(prefill, requests_per_rank * tokens_per_request)
+    decode_rows = requests_per_rank * tokens_per_request
+    return max(prefill_rows, decode_rows)
 
 
 def should_scale_in_topk(top_k: int) -> bool:
@@ -109,14 +110,16 @@ def _validate_runtime_config(
         or config.gemm1_alpha is not None
         or config.gemm1_clamp_limit is not None
     ):
-        raise ValueError("DeepGEMM requires SwiGLU")
+        raise ValueError(
+            "DeepGEMM requires SiLU gating without gemm1_alpha or gemm1_clamp_limit"
+        )
 
 
 _WeightPair = tuple[torch.Tensor, torch.Tensor]
 _ExpertWeights = tuple[_WeightPair, _WeightPair]
 
 
-def _routed_fp4_pair(weight: torch.Tensor, scale: torch.Tensor) -> _WeightPair:
+def _routed_mxfp4_pair(weight: torch.Tensor, scale: torch.Tensor) -> _WeightPair:
     if weight.ndim != 3 or weight.dtype != torch.uint8:
         raise ValueError("Packed FP4 expert weights must be a 3D uint8 tensor")
     if scale.dtype != torch.uint8 or scale.size(-1) % 2:
@@ -178,11 +181,13 @@ class DeepGemmMegaMoE:
                 f"This DeepGEMM build requires 32 AI cores, got {cores}. "
                 "Use a build with num_ai_cores support or select the CANN provider."
             )
-        # EP8 MTE's default 20-core grid can leave stale rows after a 4K prefill.
+        # On 28-core EP8, the default 20-core MTE grid can leave stale rows
+        # after a 4K prefill. Use all cores for this configuration.
         self.num_ai_cores = (
-            28 if cores == 28 and parallel.moe_ep_group.world_size == 8 else None
+            cores if cores == 28 and parallel.moe_ep_group.world_size == 8 else None
         )
 
+        # DeepGEMM uses the TP process group for EP traffic. The rank order must match.
         self.group = parallel.tp_group.device_group
         self.swiglu_limit = config.swiglu_limit
         self.capacity = capacity
@@ -193,8 +198,8 @@ class DeepGemmMegaMoE:
             intermediate_hidden=config.intermediate_size_per_partition,
             num_max_tokens_per_rank=self.capacity,
         )
-        self.routed: _ExpertWeights | None = None
-        self.shared: _ExpertWeights | None = None
+        self.routed_weights: _ExpertWeights | None = None
+        self.shared_weights: _ExpertWeights | None = None
 
     def configure_layer(self, moe) -> None:
         if not moe._shared_expert_tp1 or moe.n_shared_experts not in (1, 2):
@@ -208,7 +213,8 @@ class DeepGemmMegaMoE:
         force_general = has_hash_layers or self.capacity > LOW_LATENCY_MAX_ROWS
         self.low_latency = False if force_general else None
 
-        # Scale the BF16 routed sum before adding the unscaled shared output.
+        # None skips Combine scaling when Top-K already applied it. Even 1.0
+        # would round the routed sum to BF16 before adding the shared output.
         self.routed_post_scale = (
             None
             if moe.routed_scaling_factor_fused_in_topk
@@ -216,28 +222,29 @@ class DeepGemmMegaMoE:
         )
 
     @staticmethod
-    def _pack_weights(
+    def _pack_and_replace_weights(
         gate_up: _WeightPair,
         down: _WeightPair,
-        prepare: Callable[[torch.Tensor, torch.Tensor], _WeightPair],
+        prepare_pair: Callable[[torch.Tensor, torch.Tensor], _WeightPair],
     ) -> _ExpertWeights:
         from sgl_kernel_npu.operators.moe import transform_weights_for_mega_moe
 
-        projections = gate_up, down
-        packed = transform_weights_for_mega_moe(prepare(*gate_up), prepare(*down))
-        # Keep the registered Parameters and replace only their storage.
-        for (weight, scale), packed_pair in zip(projections, packed, strict=True):
+        packed = transform_weights_for_mega_moe(
+            prepare_pair(*gate_up), prepare_pair(*down)
+        )
+        # Replace storage without rebinding the registered Parameters.
+        for (weight, scale), packed_pair in zip((gate_up, down), packed, strict=True):
             weight.data, scale.data = packed_pair
-        return projections
+        return gate_up, down
 
     def pack_routed_weights(self, layer: torch.nn.Module) -> None:
-        if self.routed is not None:
-            raise RuntimeError("DeepGEMM weights can only be packed once")
+        if self.routed_weights is not None:
+            raise RuntimeError("DeepGEMM routed weights can only be packed once")
 
-        self.routed = self._pack_weights(
+        self.routed_weights = self._pack_and_replace_weights(
             (layer.w13_weight, layer.w13_weight_scale_inv),
             (layer.w2_weight, layer.w2_weight_scale_inv),
-            _routed_fp4_pair,
+            _routed_mxfp4_pair,
         )
         layer._derived_weight_cache_error = (
             "Online weight updates are unsupported for packed Ascend DeepGEMM weights. "
@@ -246,11 +253,11 @@ class DeepGemmMegaMoE:
 
     def pack_shared_weights(self, shared_experts: torch.nn.Module) -> None:
         """Pack after both MXFP8 linear layers finish checkpoint processing."""
-        if self.routed is None:
+        if self.routed_weights is None:
             raise RuntimeError("DeepGEMM requires packed MXFP4 routed experts")
         gate_up = shared_experts.gate_up_proj
         down = shared_experts.down_proj
-        self.shared = self._pack_weights(
+        self.shared_weights = self._pack_and_replace_weights(
             (gate_up.weight, gate_up.weight_scale_inv),
             (down.weight, down.weight_scale_inv),
             _shared_mxfp8_pair,
@@ -291,8 +298,8 @@ class DeepGemmMegaMoE:
             if weights.data_ptr() != buffer.topk_weights.data_ptr():
                 buffer.topk_weights[:rows].copy_(weights)
 
-        gate_up, down = self.routed
-        shared_gate_up, shared_down = self.shared
+        gate_up, down = self.routed_weights
+        shared_gate_up, shared_down = self.shared_weights
         output = x.new_empty(x.shape)
         self._mega_moe(
             output,

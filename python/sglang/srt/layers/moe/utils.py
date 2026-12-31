@@ -204,8 +204,8 @@ class AscendOpsConfig:
         if not self.uses_deepgemm:
             return
 
-        # Warmup may dispatch through either path. A fixed PD worker only
-        # configures its serving phase, but both paths use the same packed weights.
+        # Warmup can run the other phase on a fixed PD worker. It must use
+        # the same packed weights as the serving phase.
         if fixed_role == "prefill":
             self.decode = "fused_op"
         elif fixed_role == "decode":
@@ -247,10 +247,10 @@ class AscendOpsConfig:
                 f"moe-ascend-ops-config has unknown keys {sorted(unknown)}; "
                 f"expected one of {sorted(allowed)}"
             )
-        role = (
+        fixed_role = (
             None if pd is None or pd.enable_pd_role_switch else pd.disaggregation_mode
         )
-        return cls(**data, fixed_role=role)
+        return cls(**data, fixed_role=fixed_role)
 
 
 class _MoeRunnerBackendPredicates:

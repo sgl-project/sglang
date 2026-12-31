@@ -118,6 +118,7 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
 
         from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
+        # Both shared projections must finish their own weight conversion first.
         for layer in model.modules():
             if isinstance(layer, DeepseekV2MoE) and layer._combine_includes_shared:
                 provider = layer.experts.dispatcher.fused_experts
