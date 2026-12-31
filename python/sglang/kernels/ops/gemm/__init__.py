@@ -597,12 +597,6 @@ register_op(
     "gemm.nvfp4_moe_mtp_mma", KernelBackend.JIT, _SM120, module="sm120_nvfp4_moe"
 )
 register_op(
-    "gemm.sm120_nvfp4_moe",
-    KernelBackend.JIT,
-    _SM120,
-    target="sglang.kernels.ops.gemm.sm120_nvfp4_moe:try_nvfp4_moe",
-)
-register_op(
     "gemm.gptq_marlin_gemm", KernelBackend.JIT, spec.CUDA_ONLY, module="gptq_marlin"
 )
 register_op(

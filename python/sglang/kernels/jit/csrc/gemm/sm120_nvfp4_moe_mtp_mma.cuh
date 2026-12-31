@@ -34,6 +34,8 @@
 // copies at CUTLASS v4.8.0:
 // https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cute/arch/mma_sm120.hpp
 // https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cute/atom/mma_traits_sm120.hpp
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 
 #include <sgl_kernel/type.cuh>
@@ -356,26 +358,25 @@ struct Sm120Nvfp4MoeMtpMma {
       tvm::ffi::TensorView partial,
       tvm::ffi::TensorView out) {
     using namespace host;
-    using namespace device;
     auto dev = SymbolicDevice{};
     dev.set_options<kDLCUDA>();
     auto rows = SymbolicSize{"token_rows"};
     TensorMatcher({rows, K1}).with_dtype<bf16_t>().with_device(dev).verify(x);
-    CHECK_HOST(rows.unwrap() >= 1 && rows.unwrap() <= 4) << "Expected 1 <= M <= 4";
+    CHECK_HOST(rows.unwrap() >= 1 && rows.unwrap() <= 4) << rows.unwrap();
     const uint32_t M = static_cast<uint32_t>(rows.unwrap());
-    TensorMatcher({512, N1, K1 / 2}).with_dtype<uint8_t>().with_device(dev).verify(w1);
+    TensorMatcher({512, N1, K1 / 2}).with_dtype<uint8_t>().with_device(dev).ensure_alignment(16).verify(w1);
     if constexpr (PairLayout)
-      TensorMatcher({512, K2 / 2, N2}).with_dtype<uint8_t>().with_device(dev).verify(w2);
+      TensorMatcher({512, K2 / 2, N2}).with_dtype<uint8_t>().with_device(dev).ensure_alignment(16).verify(w2);
     else
-      TensorMatcher({512, N2, K2 / 2}).with_dtype<uint8_t>().with_device(dev).verify(w2);
-    TensorMatcher({512 * N1 * K1 / 16}).with_dtype<uint8_t>().with_device(dev).verify(s1);
-    TensorMatcher({512 * N2 * K2 / 16}).with_dtype<uint8_t>().with_device(dev).verify(s2);
+      TensorMatcher({512, N2, K2 / 2}).with_dtype<uint8_t>().with_device(dev).ensure_alignment(16).verify(w2);
+    TensorMatcher({512 * N1 * K1 / 16}).with_dtype<uint8_t>().with_device(dev).ensure_alignment(4).verify(s1);
+    TensorMatcher({512 * N2 * K2 / 16}).with_dtype<uint8_t>().with_device(dev).ensure_alignment(4).verify(s2);
     TensorMatcher({512}).with_dtype<float>().with_device(dev).verify(a1).verify(a2);
     TensorMatcher({1}).with_dtype<float>().with_device(dev).verify(g1).verify(g2);
     TensorMatcher({M, TopK}).with_dtype<int32_t>().with_device(dev).verify(ids);
     TensorMatcher({M, TopK}).with_dtype<float>().with_device(dev).verify(routing);
     TensorMatcher({M * TopK * N1 / 8}).with_dtype<int32_t>().with_device(dev).verify(z);
-    TensorMatcher({M * TopK * N1 / 16}).with_dtype<uint8_t>().with_device(dev).verify(zs);
+    TensorMatcher({M * TopK * N1 / 16}).with_dtype<uint8_t>().with_device(dev).ensure_alignment(4).verify(zs);
     TensorMatcher({M * TopK * N2}).with_dtype<bf16_t>().with_device(dev).verify(partial);
     TensorMatcher({M, N2}).with_dtype<bf16_t>().with_device(dev).verify(out);
     LaunchKernel({N1 / 64, TopK, M}, 128, dev.unwrap())
@@ -392,7 +393,12 @@ struct Sm120Nvfp4MoeMtpMma {
             static_cast<uint8_t*>(zs.data_ptr()));
     LaunchKernel({N2 / 64, TopK, M}, 128, dev.unwrap())
         .enable_pdl(PDL)(
-            PairLayout ? nvfp4_pair_mma::fc2<N2, K2, TopK, PDL> : nvfp4_mtp_mma::fc2<N2, K2, TopK, PDL>,
+            [] {
+              if constexpr (PairLayout)
+                return nvfp4_pair_mma::fc2<N2, K2, TopK, PDL>;
+              else
+                return nvfp4_mtp_mma::fc2<N2, K2, TopK, PDL>;
+            }(),
             static_cast<const uint32_t*>(z.data_ptr()),
             static_cast<const uint8_t*>(zs.data_ptr()),
             static_cast<const uint8_t*>(w2.data_ptr()),

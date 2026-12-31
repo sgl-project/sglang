@@ -1,7 +1,8 @@
 // Exact byte transpose for changing weight layout once per request phase.
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 
-#include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 namespace sglang {
 namespace nvfp4_weight_transpose {
@@ -32,14 +33,15 @@ __global__ __launch_bounds__(256) void kernel(const uint8_t* __restrict__ x, uin
   }
 }
 }  // namespace nvfp4_weight_transpose
+
 template <unsigned Rows, unsigned Cols>
 struct Nvfp4WeightTranspose {
   static void run(tvm::ffi::TensorView x, tvm::ffi::TensorView y) {
     using namespace host;
     auto dev = SymbolicDevice{};
     dev.set_options<kDLCUDA>();
-    TensorMatcher({512, Rows, Cols}).with_dtype<uint8_t>().with_device(dev).verify(x);
-    TensorMatcher({512, Cols, Rows}).with_dtype<uint8_t>().with_device(dev).verify(y);
+    TensorMatcher({512, Rows, Cols}).with_dtype<uint8_t>().with_device(dev).ensure_alignment(4).verify(x);
+    TensorMatcher({512, Cols, Rows}).with_dtype<uint8_t>().with_device(dev).ensure_alignment(4).verify(y);
     LaunchKernel({(Cols + 127) / 128, (Rows + 127) / 128, 512}, 256, dev.unwrap())(
         nvfp4_weight_transpose::kernel<Rows, Cols, 128>,
         static_cast<const uint8_t*>(x.data_ptr()),
