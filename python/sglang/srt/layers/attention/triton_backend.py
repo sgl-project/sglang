@@ -437,6 +437,12 @@ class TritonAttnBackend(AttentionBackend):
         # cuda-graph / eager buffer allocators (separate methods) can size them.
         self.lean_block_m = _LEAN_BLOCK_M
         self.static_kv_splits = envs.SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS.get()
+        self.large_batch_min_seqs = (
+            envs.SGLANG_TRITON_DECODE_KV_SPLITS_LARGE_BATCH_MIN_SEQS.get()
+        )
+        self.large_batch_kv_splits_cap = (
+            envs.SGLANG_TRITON_DECODE_KV_SPLITS_LARGE_BATCH_CAP.get()
+        )
         self.max_kv_splits = get_exec().kernel.triton_attention_num_kv_splits
         if self.use_mla and not _is_xpu:
             self.max_kv_splits = _mla_decode_kv_splits_cap(
@@ -688,6 +694,11 @@ class TritonAttnBackend(AttentionBackend):
             )
             return
 
+        max_kv_splits = self.max_kv_splits
+        # num_seq is the graph-padded batch size, so each captured graph has one cap.
+        if 0 < self.large_batch_min_seqs <= num_seq:
+            max_kv_splits = min(max_kv_splits, self.large_batch_kv_splits_cap)
+
         get_num_kv_splits_triton[(1,)](
             num_kv_splits,
             seq_lens,
@@ -695,7 +706,7 @@ class TritonAttnBackend(AttentionBackend):
             num_group,
             self.num_head,
             self.num_kv_head,
-            self.max_kv_splits,
+            max_kv_splits,
             self.device_core_count,
             MAX_NUM_SEQ=SCHEDULE_SEQ,
             uneven_batch_ptr=uneven_batch,
