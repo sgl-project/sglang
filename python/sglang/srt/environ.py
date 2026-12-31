@@ -213,6 +213,17 @@ class EnvInt(EnvField):
             raise ValueError(f'"{value}" is not a valid integer value')
 
 
+class EnvPositiveIntOrNone(EnvField):
+    """Parse a positive integer, returning None on invalid or non-positive values."""
+
+    def parse(self, value: str) -> Optional[int]:
+        try:
+            parsed = int(value)
+        except ValueError:
+            return None
+        return parsed if parsed > 0 else None
+
+
 class _DeprecatedEnvFallback:
     """Mixin for EnvField subclasses: if the canonical env var is not set,
     check *deprecated_name* and emit a FutureWarning before reading it.
@@ -585,12 +596,6 @@ class Envs:
     SGLANG_ENABLE_REQUEST_TRACE_LEVEL = EnvBool(False)
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
     SGLANG_ENABLE_METRICS_DP_ATTENTION = EnvBool(False)
-    SGLANG_TRACE_LOGITS_E2E = EnvBool(False)
-    SGLANG_TRACE_LOGITS_E2E_SYNC = EnvBool(False)
-    SGLANG_TRACE_SAMPLER_E2E = EnvBool(False)
-    SGLANG_TRACE_QWEN_MOE_DEEPEP_E2E = EnvBool(False)
-    SGLANG_DEEPEP_V2_TRACE_CONTIG = EnvBool(False)
-    SGLANG_DEEPEP_V2_TRACE_MASKED = EnvBool(False)
 
     # ===================================================================
     # Debugging and invariant checks
@@ -603,7 +608,6 @@ class Envs:
     # NaN-fill the unified memory pool at boot (debug repro switch).
     SGLANG_DEBUG_POISON_POOL = EnvBool(False)
     SGLANG_DEBUG_REVERT_PR = EnvInt(0)
-    SGLANG_PHASE_CHECKER_DEBUG = EnvBool(False)
     SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK = EnvBool(True)
     # Scheduler state checks. BUSY runs the busy pool check (its value also sets
     # the log verbosity). IDLE runs no check of its own: it picks whether a leak
@@ -1018,6 +1022,9 @@ class Envs:
     # ===================================================================
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
+    # CTA quota of the AOT HiCache KV transfer kernels (sgl_kernel.kvcacheio);
+    # invalid or non-positive values fall back to the stock quota.
+    SGLANG_HICACHE_BLOCK_QUOTA = EnvPositiveIntOrNone(None)
     # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
     # keeps the stock one. Measured useful range 8-16 (32 costs decode time).
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)
@@ -1179,14 +1186,14 @@ class Envs:
     # MXFP4 trtllm-gen MoE: deferred-finalize calls above 32 rows pass the finalized
     # output shape, so they hit FlashInfer's tuned tactics (off: only 97-384 rows do).
     SGLANG_OPT_MXFP4_DEFERRED_FINALIZED_SHAPE = EnvBool(_nv_mega_default)
-    # MXFP4 trtllm-gen MoE on SM100 / SM103: calls with <= 256 tokens run the JIT
+    # MXFP4 trtllm-gen MoE on SM100 / SM103: calls with <= 512 tokens run the JIT
     # routing + persistent FC1 / FC2 kernels (kernels/ops/moe/mxfp4_decode_moe.py) on
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
-    # Kimi K3.1 full-expert (TP=1/EP=1 or DWDP) MXFP4 MoE on SM100 / SM103:
-    # self-contained CUDA JIT path with no FlashInfer dependency (<= 256 tokens ->
-    # mxfp4_decode_moe, 257..65536 tokens -> mxfp4_prefill_moe).
+    # MXFP4 MoE on SM100 / SM103 (TP, EP, or full-expert shapes; SiTU or clamped
+    # SwiGLU): self-contained CUDA JIT path with no FlashInfer dependency
+    # (<= 512 tokens -> mxfp4_decode_moe, 513..65536 tokens -> mxfp4_prefill_moe).
     SGLANG_USE_CUDA_MXFP4_PREFILL_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
@@ -1952,8 +1959,9 @@ class Envs:
     # DeepGEMM Mega MoE
     # ===================================================================
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(8192)
-    # Blackwell MegaMoE uses a whole-grid software barrier. Keep a small
-    # residency margin so every cluster can launch beside other streams.
+    # Blackwell MegaMoE uses a whole-grid software barrier. Keep a baseline
+    # residency margin (on top of SMs reserved for concurrent HiCache/HiSparse
+    # kernel IO) so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
@@ -2533,6 +2541,11 @@ class Envs:
     SGLANG_OPT_FUSED_WO_B_AR_SHAPE_LOG = EnvBool(False)
     # Debug: run both the fused and the unfused wo_b and log their relative L2.
     SGLANG_DEBUG_FUSED_WO_B_AR = EnvBool(False)
+    # BF16 x BF16 -> FP32 GEMMs (routers, DSv4 compressor, FP32 LM head):
+    # "cublas" (default), "hpc" (HPC-Ops, sm90a), "deep_gemm", or "triton"
+    # (split-K Triton kernel whose bits do not depend on operand addresses;
+    # for SM80, where hpc and deep_gemm are unavailable). Deterministic inference
+    # keeps its batch-invariant matmul instead of "triton".
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one
