@@ -1100,7 +1100,8 @@ def filling_page_cache(
 ) -> Iterator[None]:
     """Until the block ends, load the next files of the plan into the page cache.
 
-    The ranks of the group divide the files. `file_reached` is the file that is being
+    The ranks of the group divide the files, and each takes its own section of a file
+    when there are fewer files than ranks. `file_reached` is the file that is being
     read, -1 for none. It is left to its readers, which a second source of pages would
     slow down. No file far behind it is started, so that a host with little memory still
     has the pages when they are read.
@@ -1110,7 +1111,9 @@ def filling_page_cache(
     )
     ended = threading.Event()
 
-    def fill_file(index: int, ranges: list[FileRange]) -> None:
+    def fill_file(
+        index: int, ranges: list[FileRange], section: int, sections: int
+    ) -> None:
         while index > file_reached() + FILES_FILLED_AT_ONCE:
             if ended.wait(0.001):
                 return
@@ -1118,13 +1121,16 @@ def filling_page_cache(
             return
         with open(files[index], "rb", 0) as file:
             for item in ranges:
-                end = item.file_offset + item.length
-                for begin in range(item.file_offset, end, READ_AHEAD_BYTES):
+                begin, end = (
+                    item.file_offset + item.length * cut // sections
+                    for cut in (section, section + 1)
+                )
+                for offset in range(begin, end, READ_AHEAD_BYTES):
                     if ended.is_set():
                         return
-                    length = min(READ_AHEAD_BYTES, end - begin)
+                    length = min(READ_AHEAD_BYTES, end - offset)
                     os.posix_fadvise(
-                        file.fileno(), begin, length, os.POSIX_FADV_WILLNEED
+                        file.fileno(), offset, length, os.POSIX_FADV_WILLNEED
                     )
 
     def fill() -> None:
@@ -1132,8 +1138,12 @@ def filling_page_cache(
         with suppress(Exception), ThreadPoolExecutor(FILES_FILLED_AT_ONCE) as pool:
             by_file = itertools.groupby(plan(), key=lambda item: item.file_index)
             kept = [(index, list(ranges)) for index, ranges in by_file]
-            for index, ranges in kept[rank::ranks]:
-                pool.submit(fill_file, index, ranges)
+            sections = -(-ranks // max(len(kept), 1))
+            work = [
+                (*file, part, sections) for file in kept for part in range(sections)
+            ]
+            for item in work[rank::ranks]:
+                pool.submit(fill_file, *item)
 
     thread = threading.Thread(target=fill, daemon=True)
     thread.start()

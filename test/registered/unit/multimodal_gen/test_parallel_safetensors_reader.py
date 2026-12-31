@@ -7,6 +7,7 @@ import itertools
 import json
 import mmap
 import os
+import queue
 import shutil
 import struct
 import tempfile
@@ -1018,6 +1019,29 @@ class TestParallelSafetensorsParity(CustomTestCase):
         self.assertEqual(requested_at_first_read[0], {1})
         self.assertEqual(requested, {1, 2, 3})
         self.assert_matches_safetensors(loaded)
+
+    def test_ranks_fill_their_own_sections_of_a_single_file(self):
+        section = parallel_safetensors.READ_AHEAD_BYTES
+        plan = [parallel_safetensors.FileRange(0, 0, 0, 4 * section)]
+        group_info = mock.Mock(**{"get_world_size.return_value": 4})
+        for rank in range(4):
+            group_info.get_rank.return_value = rank
+            requested = queue.Queue()
+            with (
+                mock.patch.object(parallel_safetensors, "dist", group_info),
+                mock.patch.object(
+                    parallel_safetensors, "page_cache_is_hot", lambda _: False
+                ),
+                mock.patch.object(
+                    os, "posix_fadvise", lambda *args: requested.put(args)
+                ),
+                parallel_safetensors.filling_page_cache(
+                    self.files[:1], lambda: plan, mock.sentinel.group
+                ),
+            ):
+                _, *advised = requested.get(timeout=5)
+            self.assertEqual(advised[:2], [rank * section, section])
+            self.assertTrue(requested.empty())
 
     def test_device_bound_load_reaches_the_reader(self):
         """The environment switch, or the choice of the load, must take effect through
