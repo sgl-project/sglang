@@ -305,28 +305,6 @@ def _pool_host_weight_bytes(kv_pool: Any, *, mamba_dtype: str = "auto") -> float
     return total
 
 
-def _pinned_mamba_host_gb(hicache_size: float) -> Optional[float]:
-    """SGLANG_HICACHE_MAMBA_SIZE_GB, validated; None keeps the split
-    proportional to the device pools."""
-    from sglang.srt.environ import envs
-
-    pinned = envs.SGLANG_HICACHE_MAMBA_SIZE_GB.get()
-    if pinned is None:
-        return None
-    if not 0 < pinned < hicache_size:
-        raise ValueError(
-            f"SGLANG_HICACHE_MAMBA_SIZE_GB={pinned} must lie in (0, --hicache-size "
-            f"{hicache_size})"
-        )
-    logger.info(
-        "SGLANG_HICACHE_MAMBA_SIZE_GB: %.2f GB of --hicache-size %s for Mamba "
-        "states, the rest for KV",
-        pinned,
-        hicache_size,
-    )
-    return float(pinned)
-
-
 def _split_hicache_size(
     hicache_size: int,
     kv_pools: tuple[Any, ...],
@@ -1661,16 +1639,11 @@ def build_hybrid_mamba_stack(
     kv_host_size, mamba_host_size = None, 0
     memory = get_memory()
     if memory.hicache_size > 0:
-        pinned = _pinned_mamba_host_gb(memory.hicache_size)
-        if pinned is not None:
-            kv_host_size = memory.hicache_size - pinned
-            mamba_host_size = pinned
-        else:
-            kv_host_size, mamba_host_size = _split_hicache_size(
-                memory.hicache_size,
-                (kv_pool, mamba_pool),
-                mamba_dtype=memory.hicache_mamba_dtype,
-            )
+        kv_host_size, mamba_host_size = _split_hicache_size(
+            memory.hicache_size,
+            (kv_pool, mamba_pool),
+            mamba_dtype=memory.hicache_mamba_dtype,
+        )
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
         kv_bytes = sum(kv_pool.get_kv_size_bytes())
