@@ -125,7 +125,7 @@ impl Default for RuntimeConfig {
 #[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
 #[derive(Clone, Debug)]
 pub struct ServerArgs {
-    /// HF repo id / local dir of the model, reported by `/get_model_info`.
+    /// HF repo id / local dir of the model, reported by `/model_info`.
     pub model_path: String,
     /// Model name reported by `/v1/models` and `/server_info`.
     pub served_model_name: String,
@@ -135,12 +135,12 @@ pub struct ServerArgs {
     /// [`Self::public_tokenizer_path`] instead. Empty only in standalone (test)
     /// configs — then boot requires `skip_tokenizer_init`.
     pub tokenizer_path: String,
-    /// `--tokenizer-path` as launched, reported by `/get_model_info` and
+    /// `--tokenizer-path` as launched, reported by `/model_info` and
     /// `/server_info`.
     pub public_tokenizer_path: String,
     /// HF revision, used only when `tokenizer_path` is a repo id. `None` → main.
     pub revision: Option<String>,
-    /// Weight format selected by `--load-format`, reported by `/get_model_info`.
+    /// Weight format selected by `--load-format`, reported by `/model_info`.
     /// The blob carries the post-`__post_init__` value (`auto` is already
     /// narrowed to `gguf` / `mistral` / `runai_streamer` / `remote` where the
     /// checkpoint demands it). Not consumed for loading -- the scheduler owns
@@ -260,7 +260,7 @@ pub struct ServerArgs {
     /// The resolved Python `ModelConfig`, attached at handoff time.
     pub model_config: ModelConfig,
     /// Launch-time sampling defaults merged beneath per-request values and
-    /// advertised by `/get_model_info`.
+    /// advertised by `/model_info`.
     pub preferred_sampling_params: Option<PreferredSamplingParams>,
     /// What a `/generate` request that sends no `max_new_tokens` (and gets
     /// none from `preferred_sampling_params`) asks for: Python's
@@ -768,6 +768,7 @@ pub struct DeploymentInfo {
     pub rust_server_endpoints: Vec<RustServerEndpoint>,
     /// Every Rust listener of this launch on this node; the same table on each.
     pub node_listeners: Vec<NodeRustListener>,
+    pub disaggregation_decode_allocation_policy: Option<String>,
 }
 
 impl DeploymentInfo {
@@ -1218,7 +1219,7 @@ impl RuntimeLoggingConfig {
     }
 }
 
-/// `--preferred-sampling-params`, carried verbatim: `/get_model_info` echoes
+/// `--preferred-sampling-params`, carried verbatim: `/model_info` echoes
 /// whatever Python advertises, and the keys are whatever `SamplingParams`
 /// accepts, so there is no fixed field list to model as a `#[pyclass]`.
 #[derive(Clone, Debug, Serialize)]

@@ -27,6 +27,8 @@ from typing import Any, Optional
 from transformers import PixtralVisionConfig
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
+
 MISTRAL_LARGE_5_MODEL_TYPE = "mistral_large_5"
 MISTRAL_LARGE_5_TEXT_MODEL_TYPE = "mistral_large_5_text"
 MISTRAL_LARGE_5_ARCH = "MistralLarge5ForConditionalGeneration"
@@ -405,3 +407,9 @@ def mistral_large_5_module_names(module: str, text: dict[str, Any]) -> list[str]
     if mapped is None:
         return []
     return [f"{TEXT_PREFIX}layers.{layer_id}.{mapped.removesuffix('.weight')}"]
+
+
+# Deep-copy: the target's ModelConfig may share this hf_config object.
+register_draft_model_arch(
+    MISTRAL_LARGE_5_ARCH, MISTRAL_LARGE_5_MTP_ARCH, deepcopy_config=True
+)

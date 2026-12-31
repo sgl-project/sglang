@@ -137,6 +137,7 @@ from sglang.multimodal_gen.runtime.loader.weights.source import (
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits.flux import FluxSingleTransformerBlock
 from sglang.multimodal_gen.runtime.models.dits.flux_2 import (
+    Flux2Attention,
     Flux2Transformer2DModel,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3DiTModel
@@ -580,20 +581,57 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             ["to_q", "to_k", "to_v"],
         )
 
-    def test_qwen_non_fp8_qkv_checkpoint_tensors_are_not_merged(self):
+    def test_qwen_fp4_merges_weights_and_scales_in_qkv_order(self):
+        mapping = get_param_names_mapping(
+            QwenImageTransformer2DModel.get_param_names_mapping_for_quant_config(
+                ModelOptFp4Config()
+            )
+        )
+        prefix = "transformer_blocks.2.attn"
+        projections = {
+            "to_qkv": ("to_q", "to_k", "to_v"),
+            "to_added_qkv": ("add_q_proj", "add_k_proj", "add_v_proj"),
+        }
+        source = {}
+        for group, names in enumerate(projections.values()):
+            for value, proj in enumerate(names, 1 + 3 * group):
+                name = f"{prefix}.{proj}"
+                source[f"{name}.weight"] = torch.full((2, 4), value, dtype=torch.uint8)
+                source[f"{name}.bias"] = torch.full((2,), value, dtype=torch.bfloat16)
+                source[f"{name}.weight_scale"] = torch.full(
+                    (2, 1), value, dtype=torch.float8_e4m3fn
+                )
+                source[f"{name}.weight_scale_2"] = torch.tensor(0.1 * value)
+                source[f"{name}.input_scale"] = torch.tensor(0.2 * value)
+
+        merged, _ = hf_to_custom_state_dict(source, mapping)
+        for target, names in projections.items():
+            for key in (
+                "weight",
+                "bias",
+                "weight_scale",
+                "weight_scale_2",
+                "input_scale",
+            ):
+                with self.subTest(target=target, key=key):
+                    parts = [source[f"{prefix}.{name}.{key}"] for name in names]
+                    expected = (
+                        torch.stack(parts) if parts[0].ndim == 0 else torch.cat(parts)
+                    )
+                    actual = merged[f"{prefix}.{target}.{key}"]
+                    self.assertEqual(actual.dtype, expected.dtype)
+                    self.assertTrue(torch.equal(actual.float(), expected.float()))
+
+    def test_qwen_unquantized_qkv_checkpoint_tensors_are_not_merged(self):
         prefix = "transformer_blocks.0.attn"
         source_name = f"{prefix}.to_q.weight"
-        for quant_config in (None, ModelOptFp4Config()):
-            with self.subTest(quant_config=quant_config):
-                mapping = get_param_names_mapping(
-                    QwenImageTransformer2DModel.get_param_names_mapping_for_quant_config(
-                        quant_config
-                    )
-                )
-                target_name, merge_index, total_shards = mapping(source_name)
-                self.assertEqual(target_name, source_name)
-                self.assertIsNone(merge_index)
-                self.assertIsNone(total_shards)
+        mapping = get_param_names_mapping(
+            QwenImageTransformer2DModel.get_param_names_mapping_for_quant_config(None)
+        )
+        target_name, merge_index, total_shards = mapping(source_name)
+        self.assertEqual(target_name, source_name)
+        self.assertIsNone(merge_index)
+        self.assertIsNone(total_shards)
 
     def test_flux2_modelopt_fp8_qkv_checkpoint_tensors_are_merged(self):
         mapping = get_param_names_mapping(Flux2Transformer2DModel.param_names_mapping)
@@ -2044,6 +2082,83 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             param_dtype=None,
         )
         self.assertTrue(spec.uses_comfy_layer_markers)
+
+    @patch("sglang.multimodal_gen.runtime.layers.linear.get_group_rank", return_value=0)
+    @patch("sglang.multimodal_gen.runtime.layers.linear.get_group_size", return_value=1)
+    @patch(
+        "sglang.multimodal_gen.runtime.layers.linear.get_tp_group", return_value=None
+    )
+    @patch(
+        "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
+        return_value=1,
+    )
+    @patch(
+        "sglang.multimodal_gen.runtime.layers.attention.selector.get_global_server_args",
+        return_value=SimpleNamespace(attention_backend=None),
+    )
+    @patch(
+        "sglang.multimodal_gen.runtime.models.dits.flux_2.get_tp_world_size",
+        return_value=1,
+    )
+    @patch(
+        "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config.current_platform.get_device_capability",
+        return_value=DeviceCapability(10, 0),
+    )
+    def test_flux2_packed_nvfp4_text_qkv_precision_follows_checkpoint(self, *_mocks):
+        """A packed FLUX.2 NVFP4 checkpoint that quantizes txt_attn.qkv (Klein)
+        must load it as NVFP4, and one that keeps it BF16 (dev) as BF16."""
+
+        def nvfp4_linear(name, out_features, in_features):
+            return {
+                f"{name}.weight": torch.zeros(
+                    (out_features, in_features // 2), dtype=torch.uint8
+                ),
+                f"{name}.weight_scale": torch.zeros(
+                    (out_features, in_features // 16), dtype=torch.float8_e4m3fn
+                ),
+                f"{name}.weight_scale_2": torch.tensor(1.0),
+                f"{name}.input_scale": torch.tensor(1.0),
+            }
+
+        def bf16_linear(name, out_features, in_features):
+            return {
+                f"{name}.weight": torch.zeros(
+                    (out_features, in_features), dtype=torch.bfloat16
+                )
+            }
+
+        # Tensor names and dtypes of block 0 in flux2-dev-nvfp4-mixed.safetensors
+        # (attention BF16) and flux-2-klein-4b-nvfp4.safetensors (attention NVFP4).
+        cases = {
+            "dev": (bf16_linear, UnquantizedLinearMethod),
+            "klein": (nvfp4_linear, ModelOptFp4LinearMethod),
+        }
+        for name, (attention_linear, expected_method) in cases.items():
+            with self.subTest(checkpoint=name):
+                tensors = {
+                    **attention_linear("double_blocks.0.img_attn.qkv", 192, 64),
+                    **attention_linear("double_blocks.0.txt_attn.qkv", 192, 64),
+                    **nvfp4_linear("double_blocks.0.img_mlp.0", 384, 64),
+                    **nvfp4_linear("single_blocks.0.linear1", 576, 64),
+                }
+                with tempfile.NamedTemporaryFile(suffix=".safetensors") as f:
+                    save_file(tensors, f.name)
+                    config = build_nvfp4_config_from_safetensors_list(
+                        [f.name],
+                        param_names_mapping_dict=Flux2Transformer2DModel.param_names_mapping,
+                    )
+                self.assertTrue(config.checkpoint_uses_packed_qkv)
+
+                attn = Flux2Attention(
+                    query_dim=64,
+                    num_heads=4,
+                    dim_head=16,
+                    added_kv_proj_dim=64,
+                    quant_config=config,
+                    prefix="transformer_blocks.0.attn",
+                )
+                self.assertIsInstance(attn.to_qkv.quant_method, expected_method)
+                self.assertIsInstance(attn.to_added_qkv.quant_method, expected_method)
 
     def test_minimax_h3_comfy_nvfp4_resolves_modelopt_backend(self):
         metadata = {

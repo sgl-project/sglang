@@ -130,6 +130,12 @@ class Memory(msgspec.Struct):
             resolvable=True,
         ),
     ] = 0
+    hicache_mamba_size: A[
+        int | None,
+        Arg(
+            help="The size of the host Mamba-state pool in gigabytes, on top of --hicache-size. By default the pool follows --hicache-ratio or takes a share of --hicache-size. Not supported with --enable-unified-memory.",
+        ),
+    ] = None
     hicache_host_memory_fraction: A[
         Optional[float],
         "Fraction of the available host memory, bounded by visible cgroup memory.max/memory.high or v1 memory limits (after a 10 GiB reserve) that the HiCache host pools of all ranks on this machine may use. Applies only when neither --hicache-ratio nor --hicache-size is set: the default ratio is then reduced until the pools fit. Lower it when several engines share a memory cgroup.",
@@ -144,8 +150,8 @@ class Memory(msgspec.Struct):
     hicache_io_backend: A[
         str,
         Arg(
-            help="The IO backend for KV cache transfer between CPU and GPU",
-            choices=["direct", "kernel", "kernel_ascend"],
+            help="The IO backend for KV cache transfer between CPU and GPU. 'direct' moves page_first_direct pages with copy engines; 'direct_kernel' moves the same layout with SM copy kernels driven by GPU-side indices (CUDA; MLA KV and DSA indexer pools only; pre-Blackwell PCIe hosts should keep 'direct').",
+            choices=["direct", "direct_kernel", "kernel", "kernel_ascend"],
         ),
     ] = "kernel"
     hicache_mem_layout: A[
@@ -163,6 +169,19 @@ class Memory(msgspec.Struct):
             ],
         ),
     ] = "page_first"
+    hicache_mamba_dtype: A[
+        str,
+        Arg(
+            help=(
+                "Storage dtype for Mamba/GDN temporal state in HiCache host "
+                "memory and L3 storage. 'auto' keeps the active device dtype; "
+                "'int8' applies per-(head, k-channel) symmetric int8 "
+                "quantization (~3.6x smaller for FP32 GDN states) on D2H and "
+                "dequantizes back on H2D."
+            ),
+            choices=["auto", "int8"],
+        ),
+    ] = "auto"
     hicache_storage_backend: A[
         Optional[str],
         Arg(

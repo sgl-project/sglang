@@ -160,7 +160,7 @@ def _quantize_block_fp8_activation(x, block_size=(128, 128), scale_min=1e-4):
         and x.dtype == torch.bfloat16
         and (block_m, block_k) == (128, 128)
         and x.numel() > 0
-        and torch.cuda.get_device_capability(x.device) == (10, 3)
+        and torch.cuda.get_device_capability(x.device) >= (9, 0)
     ):
         from sglang.kernels.ops.diffusion import quantize_block_fp8_activation
 
@@ -186,6 +186,10 @@ class Fp8Config(SRTFp8Config, QuantizationConfig):
     ``activation_block_size`` opts serialized block weights into shared scales
     over multiple tokens/channels, using the Triton block GEMM without repacking.
     """
+
+    @property
+    def quantize_weights_on_load(self) -> bool:
+        return not self.is_checkpoint_fp8_serialized
 
     def __init__(
         self,

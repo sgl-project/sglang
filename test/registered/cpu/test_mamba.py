@@ -331,6 +331,34 @@ def test_chunk_gated_delta_rule(B, T_PER_SEQ, HK, HV, K, V, POOL_SIZE):
         )
 
 
+def test_chunk_gated_delta_rule_strong_decay():
+    """A log decay beyond the float32 exponent range within one chunk gave NaN."""
+    T, H, D = 70, 4, 128
+    q, k, v = (torch.randn((1, T, H, D), dtype=torch.bfloat16) for _ in range(3))
+    g = torch.tensor([-0.1, -3.0, -10.0, -100.0]).expand(1, T, H).contiguous()
+    beta = torch.sigmoid(torch.randn((1, T, H), dtype=torch.bfloat16))
+    state = torch.randn((1, H, D, D), dtype=torch.float32) * 0.1
+    out_ref, state_ref = torch_recurrent_gated_delta_rule(
+        q, k, v, g, beta, state, True, use_qk_l2norm_in_kernel=True
+    )
+    out = torch.ops.sgl_kernel.chunk_gated_delta_rule_cpu(
+        query=q,
+        key=k,
+        value=v,
+        g=g,
+        beta=beta,
+        initial_state=state,
+        output_final_state=True,
+        cu_seqlens=torch.tensor([0, T], dtype=torch.int32),
+        head_first=False,
+        use_qk_l2norm_in_kernel=True,
+        initial_state_indices=torch.tensor([0], dtype=torch.int32),
+    )
+    atol = rtol = precision[out.dtype]
+    torch.testing.assert_close(out, out_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(state, state_ref, atol=atol, rtol=rtol)
+
+
 @pytest.mark.parametrize("dim", [6, 32])
 @pytest.mark.parametrize(
     "A_log_dtype",
@@ -1448,6 +1476,205 @@ def test_chunk_kda_and_gdn_multi_wave():
     atol = rtol = precision[out_gdn.dtype]
     torch.testing.assert_close(out_gdn, out_gdn_ref, atol=atol, rtol=rtol)
     torch.testing.assert_close(last_gdn, last_gdn_ref, atol=atol, rtol=rtol)
+
+
+def test_chunk_gdn_fused_gating_out_reuse_and_saturated_logits():
+    from sgl_kernel.mamba import chunk_gated_delta_rule_cpu
+
+    torch.manual_seed(808)
+    T, H, Hv, D = 130, 8, 16, 128
+    cu = torch.tensor([0, 70, T], dtype=torch.int32)
+    idx = torch.tensor([0, 2], dtype=torch.int32)
+    q = torch.randn((1, T, H, D), dtype=torch.bfloat16)
+    k = torch.randn((1, T, H, D), dtype=torch.bfloat16)
+    v = torch.randn((1, T, Hv, D), dtype=torch.bfloat16)
+    a = torch.randn((T, Hv), dtype=torch.bfloat16)
+    b = torch.randn((T, Hv), dtype=torch.bfloat16)
+    # Include saturated negative beta logits (< -88.7) to verify _mm512_rcp14_nr_ps stays finite.
+    b[0, :4] = -200.0
+    b[70, :4] = -200.0
+    A_log = torch.randn(Hv, dtype=torch.float32) * 0.5
+    dt_bias = torch.randn(Hv, dtype=torch.float32) * 0.5
+
+    g_ref, beta_ref = torch_gdn_gating(A_log, a, b, dt_bias)
+    s_ref = torch.randn((4, Hv, D, D), dtype=torch.float32) * 0.1
+    s_unfused = s_ref.clone()
+    out_unfused, _, _ = chunk_gated_delta_rule_cpu(
+        q=q,
+        k=k,
+        v=v,
+        g=g_ref,
+        beta=beta_ref.to(torch.bfloat16),
+        initial_state=s_unfused,
+        cu_seqlens=cu,
+        head_first=False,
+        use_qk_l2norm_in_kernel=True,
+        initial_state_indices=idx,
+    )
+
+    s_fused = s_ref.clone()
+    out_buf = torch.empty((1, T, Hv, D), dtype=torch.bfloat16)
+    out_fused, _, _ = chunk_gated_delta_rule_cpu(
+        q=q,
+        k=k,
+        v=v,
+        g=a,
+        beta=b,
+        initial_state=s_fused,
+        cu_seqlens=cu,
+        head_first=False,
+        use_qk_l2norm_in_kernel=True,
+        initial_state_indices=idx,
+        out=out_buf,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        beta_is_raw=True,
+    )
+    assert out_fused.data_ptr() == out_buf.data_ptr()
+    assert torch.isfinite(out_fused).all()
+    assert torch.isfinite(s_fused).all()
+    torch.testing.assert_close(out_fused, out_unfused, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(s_fused, s_unfused, atol=2e-2, rtol=2e-2)
+
+
+def test_gdn_decode_fp32_dt_bias_and_kda_saturated_safe_gate():
+    torch.manual_seed(909)
+    B, H, Hv, D = 2, 4, 8, 128
+    q = torch.randn((B, 1, H, D), dtype=torch.bfloat16)
+    k = torch.randn((B, 1, H, D), dtype=torch.bfloat16)
+    v = torch.randn((B, 1, Hv, D), dtype=torch.bfloat16)
+    a = torch.randn((B, Hv), dtype=torch.bfloat16)
+    b = torch.randn((B, Hv), dtype=torch.bfloat16)
+    A_log = torch.randn(Hv, dtype=torch.float32) * 0.5
+    dt_bias_bf16 = torch.randn(Hv, dtype=torch.bfloat16)
+    dt_bias_fp32 = dt_bias_bf16.float()
+    idx = torch.tensor([0, 1], dtype=torch.int32)
+    cu = torch.tensor([0, 1, 2], dtype=torch.int32)
+
+    s_bf16 = torch.randn((2, Hv, D, D), dtype=torch.float32) * 0.1
+    s_fp32 = s_bf16.clone()
+    o_bf16 = torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu(
+        A_log=A_log,
+        dt_bias=dt_bias_bf16,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=s_bf16,
+        initial_state_indices=idx,
+        cu_seqlens=cu,
+        use_qk_l2norm_in_kernel=True,
+    )
+    o_fp32 = torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu(
+        A_log=A_log,
+        dt_bias=dt_bias_fp32,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=s_fp32,
+        initial_state_indices=idx,
+        cu_seqlens=cu,
+        use_qk_l2norm_in_kernel=True,
+    )
+    torch.testing.assert_close(o_fp32, o_bf16, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(s_fp32, s_bf16, atol=1e-3, rtol=1e-3)
+
+    # KDA safe gate with saturated negative logits (exp(-A*(a+dt_bias)) -> +inf): must stay finite.
+    q_kda, k_kda, v_kda, a_kda, b_kda, A_kda, dt_kda, s_kda, idx_kda, cu_kda = (
+        _make_kda_inputs(num_seqs=2, steps=1, num_heads=8)
+    )
+    a_kda.fill_(-200.0)
+    s_kda_ref = s_kda.clone()
+    o_kda_ref = _kda_recurrent_reference(
+        q_kda,
+        k_kda,
+        v_kda,
+        a_kda,
+        dt_kda,
+        b_kda,
+        A_kda,
+        s_kda_ref,
+        idx_kda,
+        cu_kda,
+        lower_bound=-5.0,
+        use_qk_l2norm_in_kernel=True,
+    )
+    o_kda = torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu(
+        A_log=A_kda,
+        dt_bias=dt_kda,
+        q=q_kda,
+        k=k_kda,
+        v=v_kda,
+        a=a_kda,
+        b=b_kda,
+        initial_state_source=s_kda,
+        initial_state_indices=idx_kda,
+        cu_seqlens=cu_kda,
+        use_qk_l2norm_in_kernel=True,
+        is_kda=True,
+        lower_bound=-5.0,
+    )
+    assert torch.isfinite(o_kda).all()
+    assert torch.isfinite(s_kda).all()
+    torch.testing.assert_close(o_kda, o_kda_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(s_kda, s_kda_ref, atol=2e-2, rtol=2e-2)
+
+
+def test_kda_intel_amx_dispatcher_safe_gate_and_inplace_verify():
+    from sglang.srt.layers.attention.linear.kda_backend import KDAKernelDispatcher
+    from sglang.srt.layers.attention.linear.kernels.kda_cpu import CpuKDAKernel
+    from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
+    from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+
+    dispatcher = KDAKernelDispatcher(
+        decode_backend=LinearAttnKernelBackend.INTEL_AMX,
+        prefill_backend=LinearAttnKernelBackend.INTEL_AMX,
+        verify_backend=LinearAttnKernelBackend.INTEL_AMX,
+    )
+    assert isinstance(dispatcher.decode_kernel, CpuKDAKernel)
+    assert isinstance(dispatcher.decode_kernel, TritonKDAKernel)
+    assert isinstance(dispatcher.verify_kernel, TritonKDAKernel)
+
+    q, k, v, a, b, A_log, dt_bias, state, idx, cu = _make_kda_inputs(
+        num_seqs=2, steps=1, num_heads=8
+    )
+    out_dec = dispatcher.decode(
+        q,
+        k,
+        v,
+        a,
+        b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        ssm_states=state,
+        cache_indices=idx,
+        query_start_loc=cu,
+        lower_bound=-5.0,
+    )
+    assert torch.isfinite(out_dec).all()
+
+    out_ver = dispatcher.target_verify(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        ssm_states=state,
+        cache_indices=idx,
+        query_start_loc=cu,
+        intermediate_states_buffer=None,
+        intermediate_state_indices=idx,
+        cache_steps=1,
+        retrieve_parent_token=None,
+        lower_bound=-5.0,
+        inplace_single_step=True,
+    )
+    assert torch.isfinite(out_ver).all()
 
 
 if __name__ == "__main__":
