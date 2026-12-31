@@ -1427,6 +1427,10 @@ class Envs:
     # states that differ from FLA by bf16 rounding, for the gfx950 Gluon chunk prefill;
     # prefix-cache tracking then uses packed state checkpoints. The default stays off.
     SGLANG_ROCM_GFX950_GDN_PREFILL = EnvBool(False)
+    # Use Triton for QSA MQA scoring on gfx1250.
+    SGLANG_QSA_HIP_TRITON_MQA = EnvBool(True)
+    # Use the stable FlyDSL radix selection for supported QSA rows on gfx1250.
+    SGLANG_QSA_HIP_RADIX_TOPK = EnvBool(True)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
