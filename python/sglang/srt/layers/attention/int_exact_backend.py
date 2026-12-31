@@ -1,7 +1,7 @@
 """Integer-exact attention backend (--attention-backend int_exact).
 
-Keys and values are quantized when written into an int8 cache with fp32 scales per token
-and KV head; the attention itself is sglang.kernels.ops.attention.int_exact_attention.
+Keys and values are quantized when written into the KV pool as integer codes (keys 12-bit,
+values int8), with fp32 scales per token and KV head beside it; the attention itself is sglang.kernels.ops.attention.int_exact_attention.
 A query's output depends only on its own prefix: not on the batch, the chunking of its
 prefill or the device. TritonAttnBackend provides the metadata.
 """
@@ -45,8 +45,8 @@ class IntExactAttnBackend(TritonAttnBackend):
         return memo[1]
 
     def _int8_cache(self, layer) -> Tuple[torch.Tensor, ...]:
-        """The layer's int8 keys and values with fp32 scales. With a one-byte pool (the
-        int_exact quantization's default) the codes live in the pool's own storage."""
+        """The layer's key codes [slots, KV, 2 D] and value codes [slots, KV, D], int8 views of
+        the pool's own two-byte storage, with fp32 scales."""
         kb, vb = self.kv_layers.read(layer.layer_id).kv()
         key = layer.layer_id
         if key not in self._int8_caches:
@@ -54,17 +54,12 @@ class IntExactAttnBackend(TritonAttnBackend):
                 raise NotImplementedError("int_exact attention: MLA")
             rows, KV, D = kb.shape
             dev = kb.device
-            if kb.element_size() == 1:
-                k8, v8 = kb.view(torch.int8), vb.view(torch.int8)
-            else:
-                k8, v8 = (
-                    torch.zeros(rows, KV, D, dtype=torch.int8, device=dev)
-                    for _ in range(2)
-                )
+            if kb.element_size() != 2:
+                raise NotImplementedError(f"int_exact attention: {kb.dtype} KV pool")
             self._int8_caches[key] = (
-                k8,
+                kb.view(torch.int8),
                 torch.ones(rows, KV, dtype=torch.float32, device=dev),
-                v8,
+                vb.view(torch.int8)[..., :D],
                 torch.ones(rows, KV, dtype=torch.float32, device=dev),
             )
         return self._int8_caches[key]
@@ -78,12 +73,9 @@ class IntExactAttnBackend(TritonAttnBackend):
             return
         k8, ks, v8, vs = self._int8_cache(layer)
         KV, D = layer.tp_k_head_num, layer.qk_head_dim
-        kb, _ = self.kv_layers.read(layer.layer_id).kv()
-        # Rows rounded to a two-byte pool's dtype; a one-byte pool's dtype is only its label.
-        dtype = kb.dtype if kb.element_size() > 1 else k.dtype
         int_exact_store_kv(
-            k.reshape(-1, KV * D).to(dtype),
-            v.reshape(-1, KV * D).to(dtype),
+            k.reshape(-1, KV * D),
+            v.reshape(-1, KV * D),
             loc,
             k8,
             ks,

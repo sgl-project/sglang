@@ -106,13 +106,10 @@ class _GemmWorkspaces:
 
 
 class IntExactConfig(QuantizationConfig):
-    """Re-encodes a bf16 / fp16 checkpoint at load; the KV cache holds int8 codes."""
+    """Re-encodes a bf16 / fp16 checkpoint at load; the KV cache holds integer codes."""
 
     def __init__(self):
         super().__init__()
-        # A one-byte KV pool (FP8 under --kv-cache-dtype auto): the attention backend keeps
-        # its int8 codes in that storage. Nothing is ever written to the pool as FP8.
-        self.kv_cache_quant_algo = "FP8"
         self._gemm_workspaces = _GemmWorkspaces()
 
     def get_name(self) -> str:

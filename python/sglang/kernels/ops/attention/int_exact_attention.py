@@ -1,9 +1,9 @@
 """Exact paged attention of the int_exact recipe (quantization="int_exact").
 
-Keys and values live in an int8 cache with fp32 scales per token and KV head
-(kvcache.int_exact_store). Each query row is quantized the same way inside the kernel; QK^T
-and P.V are int8 dot products with int32 sums; the softmax uses a portable exp and int8
-weights (scale 127) with the value scales folded in; two passes over the keys (row
+Keys (12-bit codes in two int8 planes) and values (int8) live in a cache with fp32 scales
+per token and KV head (kvcache.int_exact_store). Each query row is quantized to int8 inside
+the kernel; QK^T and P.V are int8 dot products per plane with exact integer sums; the softmax
+uses a portable exp and 14-bit weights in two int8 planes, with the value scales folded in; two passes over the keys (row
 statistics, then the integer sums), no online rescaling. The keys may be split across
 programs: max and integer sums do not depend on the order. A query's output therefore
 depends only on its own prefix: not on the batch, the chunking of its prefill, the split or
@@ -26,6 +26,11 @@ from sglang.kernels.numerics import div_rn, exp_portable
 # and ~4 programs per CU.
 _TARGET_PROGRAMS = 2048
 _DECODE_TARGET_PROGRAMS, _DECODE_BLOCK_KEYS, _DECODE_WARPS = 1024, 128, 2
+
+# Softmax weights are round(_WEIGHT_QMAX * p) = 128 * hi + lo, both planes in [0, 127].
+_WEIGHT_QMAX = tl.constexpr(16383.0)
+# exp(-11) * 16383 < 0.28: a score this far below its row's maximum has weight 0.
+_ZERO_WEIGHT_SCORE = tl.constexpr(-11.0)
 
 
 @triton.jit
@@ -63,6 +68,8 @@ def _int_exact_attn_kernel(
     stride_q,
     stride_kb,
     stride_vb,
+    stride_kh,
+    stride_vh,
     stride_r2t,
     KV,
     TH,
@@ -84,11 +91,11 @@ def _int_exact_attn_kernel(
     """One split of the keys of one (query block, request, KV head).
 
     Pass 0 writes the split's row maxima (logit, value scale) to M_ / SM_ [NS, T * H].
-    Pass 1 takes the maxima over all splits and adds the split's int32 numerator and
+    Pass 1 takes the maxima over all splits and adds the split's int64 numerator and
     denominator to NUM [T * H, D] / DEN [T * H] atomically. NS is a run-time argument (it
     follows the batch shape); NSC = NS unrolls the loop over splits for decode, 0 for
     prefill. WIN > 0: a key is visible only if qpos - kpos < WIN. HAS_SINK: the head's sink
-    logit joins the row maximum, and round(127 * exp(max(sink - m, -30))) joins the
+    logit joins the row maximum, and its weight round(16383 * exp(max(sink - m, -30))) the
     denominator once (split 0). FUSE (decode with one split): pass 1 also writes O."""
     qb, bkv, sp = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     b, kvh = bkv // KV, bkv % KV
@@ -144,21 +151,20 @@ def _int_exact_attn_kernel(
         if HAS_SINK:
             snk = tl.load(SINK + h, mask=valid, other=0.0).to(tl.float32)
             m = tl.maximum(m, snk)
-        num = tl.zeros([BT * GP, D], tl.int32)
-        den = tl.zeros([BT * GP], tl.int32)
+        num = tl.zeros([BT * GP, D], tl.int64)
+        den = tl.zeros([BT * GP], tl.int64)
     for s0 in range(lo, hi, BS):
         rs = s0 + tl.arange(0, BS)
         kmask = rs < hi
         slot = tl.load(REQ_TO_TOKEN + ridx * stride_r2t + rs, mask=kmask, other=0).to(
             tl.int64
         )
-        k8 = tl.load(
-            KB + slot[:, None] * stride_kb + kvh * D + rd[None, :],
-            mask=kmask[:, None],
-            other=0,
-        )
+        key_row = KB + slot[:, None] * stride_kb + kvh * stride_kh + rd[None, :]
+        k_hi = tl.load(key_row, mask=kmask[:, None], other=0)
+        k_lo8 = tl.load(key_row + D, mask=kmask[:, None], other=0)
         sk = tl.load(KS + slot * KV + kvh, mask=kmask, other=1.0)
-        s = tl.dot(q8, tl.trans(k8), out_dtype=tl.int32)
+        s = tl.dot(q8, tl.trans(k_hi), out_dtype=tl.int32) * 32
+        s += tl.dot(q8, tl.trans(k_lo8), out_dtype=tl.int32)
         l = ((s.to(tl.float32) * sq[:, None]) * sk[None, :]) * scale
         vis = (
             (rs[None, :] <= qpos[:, None])
@@ -176,29 +182,33 @@ def _int_exact_attn_kernel(
             )
             smax_t = tl.maximum(smax_t, tl.max(tl.where(vis_t, sv[None, :], 0.0), 1))
         else:
-            # A block whose every score is below its row's maximum by more than 6 adds
-            # nothing: exp(-6) * 127 < 0.32 rounds every weight there to 0.
-            if tl.max(tl.where(tmask, tl.max(l, 1) - m, -1e30), 0) >= -6.0:
+            # A block in which every weight rounds to 0 adds nothing.
+            top = tl.max(tl.where(tmask, tl.max(l, 1) - m, -1e30), 0)
+            if top >= _ZERO_WEIGHT_SCORE:
                 p = tl.where(vis, exp_portable(tl.maximum(l - m[:, None], -30.0)), 0.0)
-                P = ((p * 127.0 + 12582912.0) - 12582912.0).to(tl.int32)
-                den += tl.sum(P, 1)
+                P = ((p * _WEIGHT_QMAX + 12582912.0) - 12582912.0).to(tl.int32)
+                den += tl.sum(P, 1).to(tl.int64)
                 ratio = div_rn(sv[None, :], tl.where(valid, smax, 1.0)[:, None])
-                w = (((p * ratio) * 127.0 + 12582912.0) - 12582912.0).to(tl.int8)
+                w = ((p * ratio) * _WEIGHT_QMAX + 12582912.0) - 12582912.0
+                w_hi = tl.floor(w / 128.0)
+                w_lo = w - w_hi * 128.0
                 v8 = tl.load(
-                    VB + slot[:, None] * stride_vb + kvh * D + rd[None, :],
+                    VB + slot[:, None] * stride_vb + kvh * stride_vh + rd[None, :],
                     mask=kmask[:, None],
                     other=0,
                 )
-                num += tl.dot(w, v8, out_dtype=tl.int32)
+                block = tl.dot(w_hi.to(tl.int8), v8, out_dtype=tl.int32) * 128
+                block += tl.dot(w_lo.to(tl.int8), v8, out_dtype=tl.int32)
+                num += block.to(tl.int64)
     if PASS == 0:
         if ZERO_SUMS:  # pass 1 is a later launch: this call's sums start at zero
             if sp == 0:
                 tl.store(
                     NUM + srow[:, None] * D + rd[None, :],
-                    tl.zeros([BT * GP, D], tl.int32),
+                    tl.zeros([BT * GP, D], tl.int64),
                     mask=tmask[:, None],
                 )
-                tl.store(DEN + srow, tl.zeros([BT * GP], tl.int32), mask=tmask)
+                tl.store(DEN + srow, tl.zeros([BT * GP], tl.int64), mask=tmask)
         tl.store(M_ + sp * TH + srow, m, mask=tmask)
         tl.store(
             SM_ + sp * TH + srow,
@@ -208,9 +218,9 @@ def _int_exact_attn_kernel(
     else:
         if HAS_SINK:
             ps = (
-                ((exp_portable(tl.maximum(snk - m, -30.0)) * 127.0) + 12582912.0)
+                ((exp_portable(tl.maximum(snk - m, -30.0)) * _WEIGHT_QMAX) + 12582912.0)
                 - 12582912.0
-            ).to(tl.int32)
+            ).to(tl.int64)
             den += tl.where(sp == 0, ps, 0)
         if FUSE:
             smax_o = tl.where(valid, smax, 1.0)
@@ -271,7 +281,8 @@ def int_exact_paged_attention(
 ) -> torch.Tensor:
     """Exact attention of the query rows q [tokens, H * D] into o [tokens, H * D].
 
-    k8 / v8 [slots, KV, D] int8 with k_scale / v_scale [slots, KV] fp32; the per-request
+    k8 [slots, KV, 2 D] (hi plane, then lo) and v8 [slots, KV, D] int8 (any slot and head
+    stride) with k_scale / v_scale [slots, KV] fp32; the per-request
     tensors (seq_lens, q_start, q_lens) are int32; seq_lens counts keys including the
     queries. sinks [H] or None; window > 0: keys with qpos - kpos < window are visible.
     The split count follows only the batch shape (fixed under CUDA graphs) and does not
@@ -297,12 +308,9 @@ def int_exact_paged_attention(
     if fuse:
         num = den = mm
     else:
-        num = torch.empty(T * H, D, dtype=torch.int32, device=q.device)
-        den = torch.empty(T * H, dtype=torch.int32, device=q.device)
-    for buf in (k8, v8):
-        assert buf.stride(2) == 1 and (KV == 1 or buf.stride(1) == D), (
-            "int_exact: each slot's heads must be contiguous"
-        )
+        num = torch.empty(T * H, D, dtype=torch.int64, device=q.device)
+        den = torch.empty(T * H, dtype=torch.int64, device=q.device)
+    assert k8.stride(2) == 1 and v8.stride(2) == 1
     args = (q, k8, v8, k_scale, v_scale, mm, sm, num, den, req_to_token)
     rest = (
         req_pool_indices,
@@ -313,6 +321,8 @@ def int_exact_paged_attention(
         q.stride(0),
         k8.stride(0),
         v8.stride(0),
+        k8.stride(1),
+        v8.stride(1),
         req_to_token.stride(0),
         KV,
         T * H,

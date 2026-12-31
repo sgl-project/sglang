@@ -53,7 +53,6 @@ def _model(
     archs=("Qwen3ForCausalLM",),
     tied=False,
     hybrid_swa=False,
-    context_len=40960,
     head_dim=128,
     rope_scaling=None,
 ):
@@ -63,7 +62,6 @@ def _model(
             tie_word_embeddings=tied, rope_scaling=rope_scaling
         ),
         is_hybrid_swa=hybrid_swa,
-        context_len=context_len,
         head_dim=head_dim,
     )
 
@@ -88,7 +86,7 @@ class TestIntExactStartupCheck(CustomTestCase):
                 _cfg(decode_attention_backend="aiter"),
                 _model(),
             ),
-            "kv-cache-dtype": (_cfg(kv_cache_dtype="bf16"), _model()),
+            "kv-cache-dtype": (_cfg(kv_cache_dtype="fp8_e4m3"), _model()),
             "torch-compile": (_cfg(enable_torch_compile=True), _model()),
             "speculative": (_cfg(speculative_algorithm="EAGLE"), _model()),
             "LoRA": (_cfg(lora_paths=["adapter"]), _model()),
@@ -111,7 +109,6 @@ class TestIntExactStartupCheck(CustomTestCase):
             "disaggregation": (_cfg(disaggregation_mode="prefill"), _model()),
             "tp-size": (_cfg(tp_size=2), _model()),
             "architecture": (_cfg(), _model(archs=("Qwen3MoeForCausalLM",))),
-            "context length": (_cfg(), _model(context_len=262144)),
             "sliding-window": (_cfg(), _model(hybrid_swa=True)),
             "tied": (_cfg(), _model(tied=True)),
             # Phi-3-mini: D = 96, which the Triton kernels cannot tile

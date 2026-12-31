@@ -12,13 +12,8 @@ from sglang.srt.environ import envs
 # code directly (a norm's forward_native, a compiled activation, an nn.Linear head).
 _VERIFIED_ARCHITECTURES = ("Qwen3ForCausalLM", "Phi3ForCausalLM")
 
-# Attention sums of int8 x int8 products are int32: 127 * 127 * keys < 2^31 (the GEMM's
-# INT32_SAFE_TERMS, kept here so argument resolution does not import Triton).
-_MAX_KEYS = (2**31 - 1) // (127 * 127)
-
-# One-byte KV caches the int8 codes live in; a two-byte dtype would add an int8 copy
-# outside the pool's memory budget.
-_KV_CACHE_DTYPES = ("auto", "fp8_e4m3")
+# Two-byte KV caches: the key codes take two bytes per element, in the pool's own storage.
+_KV_CACHE_DTYPES = ("auto", "bf16", "bfloat16")
 
 
 def _backend_problems(cfg: Any) -> List[str]:
@@ -44,7 +39,9 @@ def _backend_problems(cfg: Any) -> List[str]:
             "SGLANG_RUST_SERVER=1 (its routes skip the request checks of int_exact)"
         )
     if cfg.kv_cache_dtype not in _KV_CACHE_DTYPES:
-        problems.append(f"--kv-cache-dtype {cfg.kv_cache_dtype} (int_exact keeps int8)")
+        problems.append(
+            f"--kv-cache-dtype {cfg.kv_cache_dtype} (int_exact needs a two-byte pool)"
+        )
     return problems
 
 
@@ -89,11 +86,6 @@ def _model_problems(model_config: Any) -> List[str]:
         problems.append(
             f"architecture {', '.join(unverified) or 'unknown'} (verified: "
             f"{', '.join(_VERIFIED_ARCHITECTURES)})"
-        )
-    if model_config.context_len > _MAX_KEYS:
-        problems.append(
-            f"context length {model_config.context_len} (attention sums are int32; at most "
-            f"{_MAX_KEYS} keys)"
         )
     if model_config.is_hybrid_swa:
         problems.append("a hybrid sliding-window KV pool")

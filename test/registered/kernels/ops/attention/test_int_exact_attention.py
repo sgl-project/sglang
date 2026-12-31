@@ -29,12 +29,13 @@ def _div(a, c):
     return torch.div(a, torch.full_like(a, float(c)))
 
 
-def _q8(x):
-    """Per-row int8 codes (as float) and scales of x [..., D], the kernels' rounding."""
+def _codes(x, qmax):
+    """Per-row codes in [-qmax, qmax] (as float) and scales of x [..., D], the kernels'
+    rounding."""
     x = torch.where(x.abs() < TINY, torch.zeros_like(x), x)
     amax = x.abs().amax(-1)
-    s = torch.where(amax > 0, _div(amax, 127.0), torch.ones_like(amax)).clamp(min=TINY)
-    q = torch.clamp((x / s.unsqueeze(-1) + C) - C, -127.0, 127.0)
+    s = torch.where(amax > 0, _div(amax, qmax), torch.ones_like(amax)).clamp(min=TINY)
+    q = torch.clamp((x / s.unsqueeze(-1) + C) - C, -qmax, qmax)
     return q, s
 
 
@@ -62,9 +63,9 @@ def _reference(q, k, v, scale, window):
     T, H, D = q.shape
     S, KV, _ = k.shape
     G = H // KV
-    k8, ks = _q8(k.float())
-    v8, vs = _q8(v.float())
-    q8, sq = _q8(q.float())
+    kc, ks = _codes(k.float(), 2047.0)
+    v8, vs = _codes(v.float(), 127.0)
+    q8, sq = _codes(q.float(), 127.0)
     out = torch.empty(T, H, D, dtype=q.dtype, device=q.device)
     pos_k = torch.arange(S, device=q.device)
     for t in range(T):
@@ -74,24 +75,25 @@ def _reference(q, k, v, scale, window):
             vis = vis & (qpos - pos_k < window)
         for h in range(H):
             kvh = h // G
-            s = (k8[:, kvh].double() @ q8[t, h].double()).float()  # exact integer dot
+            s = (kc[:, kvh].double() @ q8[t, h].double()).float()  # exact integer dot
             l = ((s * sq[t, h]) * ks[:, kvh]) * scale
             m = l[vis].max()
             p = torch.where(
                 vis, _exp(torch.clamp(l - m, min=-30.0)), torch.zeros_like(l)
             )
-            P = (p * 127.0 + C) - C
+            P = (p * 16383.0 + C) - C
             smax = vs[:, kvh][vis].max()
-            w = ((p * (vs[:, kvh] / smax)) * 127.0 + C) - C
+            w = ((p * (vs[:, kvh] / smax)) * 16383.0 + C) - C
             num = (w.double() @ v8[:, kvh].double()).float()
-            out[t, h] = ((num * smax) / P.sum().float()).to(q.dtype)
+            out[t, h] = ((num * smax) / P.double().sum().float()).to(q.dtype)
     return out
 
 
 class _Cache:
     def __init__(self, slots, KV, D):
-        self.k8 = torch.zeros(slots, KV, D, dtype=torch.int8, device="cuda")
-        self.v8 = torch.zeros(slots, KV, D, dtype=torch.int8, device="cuda")
+        # Int8 views of a two-byte pool, as the attention backend makes them.
+        kb, vb = torch.zeros(2, slots, KV, D, dtype=torch.bfloat16, device="cuda")
+        self.k8, self.v8 = kb.view(torch.int8), vb.view(torch.int8)[..., :D]
         self.ks = torch.ones(slots, KV, device="cuda")
         self.vs = torch.ones(slots, KV, device="cuda")
 
@@ -215,6 +217,20 @@ class TestIntExactAttention(CustomTestCase):
                     alone.view(torch.int16), batched[r : r + 1].view(torch.int16)
                 )
             )
+
+    def test_sums_over_many_keys_do_not_overflow(self):
+        """Uniform attention over equal values returns the value, at a length whose value
+        sum exceeds int32 (16383 * 127 per key: from 1,033 keys on)."""
+        H, KV, D, n = 4, 2, 64, 5000
+        cache = _Cache(n, KV, D)
+        loc = torch.arange(n, dtype=torch.int32, device="cuda")
+        k = torch.zeros(n, KV, D, dtype=torch.bfloat16, device="cuda")
+        v = torch.full((n, KV, D), 1.5, dtype=torch.bfloat16, device="cuda")
+        _store(cache, k, v, loc)
+        for T in (1, 40):  # decode and extend
+            q = torch.ones(T, H * D, dtype=torch.bfloat16, device="cuda")
+            out = _attend(cache, q, loc[None], [0], [n], [T], H, KV, D, 0.1, 0)
+            self.assertTrue(torch.equal(out, torch.full_like(out, 1.5)))
 
 
 class TestIntExactRope(CustomTestCase):

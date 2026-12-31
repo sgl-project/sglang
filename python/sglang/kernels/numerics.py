@@ -178,23 +178,34 @@ def div_rn(a, b):
 
 
 @triton.jit
-def int8_row_scale(x):
-    """The int8 scale of a row [P] (fp32): amax / 127 by true division; subnormals count as zero
-    (some devices flush them) and an all-zero row gets scale 1."""
+def int_row_scale(x, QMAX: tl.constexpr):
+    """The scale of a row [P] (fp32) with codes up to QMAX: amax / QMAX by true division;
+    subnormals count as zero (some devices flush them) and an all-zero row gets scale 1."""
     x = tl.where(tl.abs(x) < 1.1754943508222875e-38, 0.0, x)
     amax = tl.max(tl.abs(x), 0)
     return tl.maximum(
-        tl.where(amax > 0, div_rn(amax, 127.0 + tl.zeros_like(amax)), 1.0),
+        tl.where(amax > 0, div_rn(amax, QMAX + tl.zeros_like(amax)), 1.0),
         1.1754943508222875e-38,
     )
 
 
 @triton.jit
-def int8_codes(x, s):
-    """round(x / s) half to even, clamped to [-127, 127], as int8 (x fp32, s broadcastable)."""
+def int_codes(x, s, QMAX: tl.constexpr):
+    """round(x / s) half to even, clamped to [-QMAX, QMAX], in fp32 (x fp32, s broadcastable)."""
     x = tl.where(tl.abs(x) < 1.1754943508222875e-38, 0.0, x)
-    q = tl.minimum(tl.maximum((div_rn(x, s) + 12582912.0) - 12582912.0, -127.0), 127.0)
-    return q.to(tl.int8)
+    return tl.minimum(tl.maximum((div_rn(x, s) + 12582912.0) - 12582912.0, -QMAX), QMAX)
+
+
+@triton.jit
+def int8_row_scale(x):
+    """int_row_scale for int8 codes."""
+    return int_row_scale(x, 127.0)
+
+
+@triton.jit
+def int8_codes(x, s):
+    """int_codes for int8, as int8."""
+    return int_codes(x, s, 127.0).to(tl.int8)
 
 
 __all__ = [
@@ -210,6 +221,8 @@ __all__ = [
     "tree_sum",
     "rsqrt_portable",
     "exp_portable",
+    "int_row_scale",
+    "int_codes",
     "int8_row_scale",
     "int8_codes",
 ]
