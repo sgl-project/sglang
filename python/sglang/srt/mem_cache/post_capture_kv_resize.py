@@ -271,15 +271,6 @@ def compute_post_capture_kv_resize(
         is_multimodal=model_runner.model_config.is_multimodal,
         mm_feature_transport=get_mm().mm_feature_transport,
     )
-    # Sequential target/draft forwards reuse workspace at unchanged capacities.
-    canary_workspace_bytes = max(
-        (
-            runner.canary_manager.per_forward_workspace_bytes()
-            for runner in (model_runner, *draft_runners)
-            if runner.canary_manager is not None
-        ),
-        default=0,
-    )
     # Long-context indexer logits sit outside every pool and the replay.
     indexer_logits_bytes = _dsa_indexer_logits_reserve_bytes(model_runner)
     if indexer_logits_bytes:
@@ -305,7 +296,6 @@ def compute_post_capture_kv_resize(
         + pool.post_capture_backed_bytes
         + sum(draft_pool.post_capture_backed_bytes for draft_pool, _ in draft_pools)
         + sum(req_pool.mamba_backed_bytes for req_pool in state_pools)
-        - canary_workspace_bytes
         - indexer_logits_bytes
     )
     if state_pools:
@@ -323,11 +313,6 @@ def compute_post_capture_kv_resize(
     model_runner.req_to_token_pool.reset_aux_cache_allocator()
     for runner in (model_runner, *draft_runners):
         refresh_megakernel_pool_view(runner.model)
-    if canary_workspace_bytes:
-        logger.info(
-            "Post-capture KV sizing: KV-canary per-forward workspace %.2f GB",
-            canary_workspace_bytes / (1 << 30),
-        )
 
     capped_max_running_requests = None
     if model_runner.max_running_requests is not None:

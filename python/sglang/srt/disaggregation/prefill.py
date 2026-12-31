@@ -371,12 +371,12 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         units = resume.unit_ids
         return _DeviceRows(units) if host_indices else units.cpu().numpy()
 
-    def _kv_page_suffix_payload():
-        # Block scales and the page-addressed QSA/MiniMax states follow the KV
-        # pages they describe: decode keeps the ones of the prefix it cached
-        # (decode_prefix_len, page-aligned), and its rows for a prefix still
-        # being restored point at pages of another request. Send only the
-        # suffix, positionally matching decode's _kv_page_suffix_payload, as
+    def _kv_suffix_pages_payload():
+        # Block scales, canary labels and the page-addressed QSA/MiniMax states
+        # follow the KV pages they describe: decode keeps the ones of the prefix
+        # it cached (decode_prefix_len, page-aligned), and its rows for a prefix
+        # still being restored point at pages of another request. Send only the
+        # suffix, positionally matching decode's _kv_suffix_pages_payload, as
         # _dsa_pages_payload does. Prefix 0 sends the whole sequence, as before.
         return state_page_indices(
             scheduler.req_to_token_pool.req_to_token[
@@ -454,18 +454,18 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
     payloads = {
         StateType.MAMBA: _mamba_payload,
         StateType.QSA_PENDING: _qsa_pending_payload,
-        StateType.QSA_COMPRESSED: _kv_page_suffix_payload,
+        StateType.QSA_COMPRESSED: _kv_suffix_pages_payload,
         StateType.SWA: _swa_payload,
         StateType.DSA: _dsa_pages_payload,
         StateType.DSA_TAIL: _dsa_tail_payload,
         StateType.MINIMAX_INDEX_K: _minimax_payload,
-        StateType.MINIMAX_DENSE_KV: _kv_page_suffix_payload,
+        StateType.MINIMAX_DENSE_KV: _kv_suffix_pages_payload,
         StateType.SWA_RING: _swa_ring_payload,
         StateType.DRAFT_RING: _draft_ring_payload,
         StateType.CORRECTOR_RING: _corrector_ring_payload,
         StateType.DSV4_REQUEST_STATE: _request_state_payload,
         StateType.REQUEST_ROW: _request_row_payload,
-        StateType.BLOCK_SCALE: _kv_page_suffix_payload,
+        StateType.BLOCK_SCALE: _kv_suffix_pages_payload,
         StateType.BLOCK_SCALE_SWA: _swa_payload,
     }
     if _is_npu and isinstance(
@@ -490,6 +490,7 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         state_types,
         payloads,
         _swa_payload,
+        suffix_payload=_kv_suffix_pages_payload,
     )
     # State rides the last segment's send, whose indices_event is
     # recorded behind these copies on the same stream. The host
@@ -1375,13 +1376,17 @@ class SchedulerDisaggregationPrefillMixin:
             or get_disagg().disaggregation_decode_allocation_policy != "prefill_start"
         ):
             return
+        signaled_rids: List[str] = []
         for req in batch.reqs:
             if (
                 req.pending_bootstrap
                 and not is_aborted(req)
                 and req.disagg_kv_sender is not None
             ):
-                req.disagg_kv_sender.signal_decode_readiness()
+                if req.disagg_kv_sender.signal_decode_readiness():
+                    signaled_rids.append(req.rid)
+        if signaled_rids and self.rust_server is not None:
+            self.rust_server.push_prefill_started(signaled_rids)
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_disagg_prefill_batch_to_run(
