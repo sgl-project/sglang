@@ -268,6 +268,13 @@ def test_parallel_executor_rank0_error_preserves_error_kinds():
 def _make_two_rank_sync():
     import threading
 
+    from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
+        _allowed_schedulers,
+    )
+
+    # The first lookup imports a stage and its loaders, which can take longer
+    # than a rank waits for its peer.
+    _allowed_schedulers()
     barrier = threading.Barrier(2)
     shared = {}
 
