@@ -419,6 +419,16 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
     def tie_weights(self, **kwargs):
         return self.language_model.tie_weights(**kwargs)
 
+    _missing_text_weights: Optional[Set[str]] = None
+
+    def begin_full_weight_load(self) -> None:
+        self._missing_text_weights = self.language_model._expected_text_weights(
+            "language_model.model"
+        )
+
+    def validate_loaded_weights(self) -> None:
+        Gemma3ForCausalLM.validate_loaded_weights(self)
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = VL_STACKED_MAPPING.mappings
         """Load weights for the model."""
@@ -427,7 +437,6 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
 
         for name, loaded_weight in weights:
             if "language_model" in name:
-                # Gemma3ForCausalLM.load_weights(self, [(name.replace("language_model.", ""), loaded_weight)])
                 causal_loaded_params = Gemma3ForCausalLM.load_weights(
                     self, [(name, loaded_weight)]
                 )
