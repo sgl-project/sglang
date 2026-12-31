@@ -215,6 +215,12 @@ def candidate_topk(
         tp
         and not use_quant_head
         and not with_partition
+        # Large K makes the streaming selection expensive. Small heads and
+        # vocabularies do not amortize the second (merge) kernel.
+        and k <= 16
+        and num_org >= 131072
+        and lm_head.weight.shape[1] >= 4096
+        and get_bf16_gemm_backend().is_auto()
         and can_use_lmhead_umma_topk(hidden, lm_head.weight, k)
     ):
         vals, ids = lmhead_umma_topk(hidden, lm_head.weight, k, num_org=num_org)

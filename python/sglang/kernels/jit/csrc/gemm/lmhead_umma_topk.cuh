@@ -223,7 +223,12 @@ __global__ void __launch_bounds__(kNumThreads, 1) lmhead_umma_topk_kernel(
               for (uint32_t i = 0; i < kChunk; ++i) {
                 if (i < lim) {
                   const float v = __bfloat162float(__float2bfloat16_rn(acc[i]));
-                  insert_topk<TOP_K>(top_v, top_i, min_v, min_i, min_pos, v, static_cast<int32_t>(base_id + i));
+                  // Rank NaNs above +inf by marking their IDs negative. Keep the
+                  // ordinary value/ID comparison in both selection loops.
+                  const int32_t id = static_cast<int32_t>(base_id + i);
+                  const bool nan = isnan(v);
+                  insert_topk<TOP_K>(
+                      top_v, top_i, min_v, min_i, min_pos, nan ? INFINITY : v, nan ? INT32_MIN + id : id);
                 }
               }
             }
@@ -335,8 +340,10 @@ __global__ void merge_topk_kernel(
   }
 
   if (tid < TOP_K) {
-    out_vals[static_cast<int64_t>(row) * TOP_K + tid] = __float2bfloat16_rn(out_v_s[tid]);
-    out_ids[static_cast<int64_t>(row) * TOP_K + tid] = static_cast<int64_t>(out_i_s[tid]);
+    const int32_t id = out_i_s[tid];
+    const auto dst = static_cast<int64_t>(row) * TOP_K + tid;
+    out_vals[dst] = __float2bfloat16_rn(id < 0 ? NAN : out_v_s[tid]);
+    out_ids[dst] = id & INT32_MAX;
   }
 }
 

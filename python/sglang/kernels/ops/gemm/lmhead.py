@@ -188,7 +188,7 @@ def can_use_lmhead_umma_topk(x: torch.Tensor, w: torch.Tensor, k: int) -> bool:
         return False
     if not (
         x.is_cuda
-        and w.is_cuda
+        and w.device == x.device
         and x.dtype == torch.bfloat16
         and w.dtype == torch.bfloat16
         and x.dim() == 2
@@ -197,7 +197,7 @@ def can_use_lmhead_umma_topk(x: torch.Tensor, w: torch.Tensor, k: int) -> bool:
         return False
     n, hidden = x.shape
     w_rows, w_hidden = w.shape
-    if n == 0 or n > 128 or hidden != w_hidden:
+    if n == 0 or n > 128 or hidden == 0 or hidden != w_hidden:
         return False
     if hidden % _UMMA_BLOCK_K != 0 or w_rows < _UMMA_TOPK_BLOCK_N or w_rows % 16 != 0:
         return False
@@ -234,6 +234,8 @@ def lmhead_umma_topk(
     n = x_contig.shape[0]
     w_rows = w.shape[0]
     effective_org = w_rows if num_org is None else min(int(num_org), w_rows)
+    if effective_org < k:
+        raise ValueError("Top-K exceeds the number of unpadded vocabulary entries")
     block_m = _get_umma_block_m(n)
     block_n = _UMMA_TOPK_BLOCK_N
     num_stages = _get_umma_num_stages(block_m, block_n)
