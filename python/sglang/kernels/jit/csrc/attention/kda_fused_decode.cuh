@@ -1,3 +1,5 @@
+#pragma once
+
 // KDA fused decode step for Kimi K3: causal conv1d update + delta-rule
 // recurrence + gated RMSNorm in a single kernel (replaces the three-kernel
 // causal_conv1d_update -> kda_packed_decode -> rms_norm_gated decode chain).
@@ -44,7 +46,6 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <cstdint>
-#include <cstdlib>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <limits>
@@ -63,7 +64,7 @@ static SGL_DEVICE uint32_t to_shared(T* ptr) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
 
-// ---- bulk 1D TMA (PTX ISA §9.7.9.25) ---------------------------------------
+// ---- bulk 1D TMA (PTX ISA Sec. 9.7.9.25) -----------------------------------
 
 // global -> shared::cluster, completed by an smem mbarrier. Arm `bar` with
 // `mbar_arrive_expect_tx(bar, bytes)` before issuing; `bytes` and both
@@ -92,7 +93,7 @@ cp_async_bulk_1d_load_evict_first(void* smem_dst, const void* gmem_src, uint32_t
       : "memory");
 }
 
-// ---- mbarrier (PTX ISA §9.7.13.15) -----------------------------------------
+// ---- mbarrier (PTX ISA Sec. 9.7.13.15) -------------------------------------
 //
 // Only the `try_wait.parity` waiter is wrapped; the caller owns the phase
 // counter and flips it at the stage wrap. After `mbar_init` the bar is at
@@ -112,7 +113,7 @@ static SGL_DEVICE void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
 // Wait for phase `parity` to complete. Looped because the spec allows spurious
 // early wakeups. The default `.acquire` semantics make prior `cp.async.bulk`
 // writes tracked by this mbarrier visible to later generic-proxy reads on this
-// thread with no `fence.proxy.async` (spec §9.7.13.15.16 point 3).
+// thread with no `fence.proxy.async` (spec Sec. 9.7.13.15.16 point 3).
 static SGL_DEVICE void mbar_wait_parity(uint64_t* bar, uint32_t parity) {
   asm volatile(
       "{\n\t.reg .pred p;\n\t"
@@ -121,7 +122,7 @@ static SGL_DEVICE void mbar_wait_parity(uint64_t* bar, uint32_t parity) {
       "r"(parity));
 }
 
-// ---- async-proxy fence (PTX ISA §9.7.13) -----------------------------------
+// ---- async-proxy fence (PTX ISA Sec. 9.7.13) -------------------------------
 
 // Make generic-proxy smem writes visible to the async proxy. Required before
 // any bulk store that reads smem written by regular ld/st.
@@ -645,9 +646,9 @@ struct KdaFusedDecodeKernel {
       const tvm::ffi::TensorView state,         // [slots, H, 128, 128] StateT; inner-contiguous, 16B-aligned slot pitch
       const tvm::ffi::TensorView indices,       // [B] int32 (< 0 = padded slot)
       const tvm::ffi::TensorView out,           // [B, H*128] bf16 dense
-      double scale,
-      double onorm_eps,
-      double lower_bound) {
+      float scale,
+      float onorm_eps,
+      float lower_bound) {
     using namespace host;
 
     constexpr int64_t kH = kHeads;
@@ -673,7 +674,7 @@ struct KdaFusedDecodeKernel {
         .with_dtype<bf16_t>()
         .with_device(device)
         .verify(b);
-    TensorMatcher({Slots_, 3, 3 * kSeg})
+    TensorMatcher({Slots_, 3, 3 * kSeg})  // conv_states
         .with_dtype<bf16_t>()
         .with_device(device)
         .with_strides({-1, -1, 1})
@@ -710,7 +711,7 @@ struct KdaFusedDecodeKernel {
     // at the multi-layer envelope (56M elems on K3). The kernel reads the real
     // slot pitch from state.stride(0); only the inner [HV, V, K] contiguity
     // (strides {V*K, K, 1}) is load-bearing here.
-    TensorMatcher({Slots_, kH, 128, 128})
+    TensorMatcher({Slots_, kH, 128, 128})  // state
         .with_dtype<StateDType>()
         .with_device(device)
         .with_strides({-1, 128 * 128, 128, 1})
@@ -725,7 +726,7 @@ struct KdaFusedDecodeKernel {
         .with_device(device)
         .verify(out);
 
-    const auto B = static_cast<int>(mixed_qkv.size(0));
+    const auto B = B_.unwrap();
     if (B == 0) return;
 
     const auto* mixed_ptr = static_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr());
@@ -736,15 +737,19 @@ struct KdaFusedDecodeKernel {
     // pools. Threaded into every ssm-state read/write; int64 avoids the
     // envelope-pitch overflow.
     const int64_t state_slot_stride = state.stride(0);
+    constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
     const auto fits_int32 = [B](int64_t row_stride, int64_t row_width) {
-      return (B - 1) * row_stride + row_width <= std::numeric_limits<int32_t>::max();
+      return B == 1 || row_stride <= (kInt32Max - (row_width - 1)) / (B - 1);
     };
     CHECK_HOST(fits_int32(a.stride(0), kSeg) && fits_int32(b.stride(0), kH) && fits_int32(onorm_g.stride(0), kSeg))
-        << "kda_fused_decode: g / beta / onorm_g offsets must fit in int32";
+        << a.stride(0) << ' ' << b.stride(0) << ' ' << onorm_g.stride(0);
+    const auto g_row_stride = B > 1 ? static_cast<int32_t>(a.stride(0)) : 0;
+    const auto beta_row_stride = B > 1 ? static_cast<int32_t>(b.stride(0)) : 0;
+    const auto onormg_row_stride = B > 1 ? static_cast<int32_t>(onorm_g.stride(0)) : 0;
     // Full-state staging (4 stages, 64KB, sync-free) wins while the grid is small
     // enough that occupancy isn't the limiter; past that the 48KB 3-stage variant
     // (one sync for the single stage reuse) benches fastest.
-    const int num_blocks = B * static_cast<int>(kH);
+    const auto num_blocks = B * kH;
     const bool few_blocks = num_blocks < 512;
     auto kernel = select_kernel<false>(few_blocks);
     if constexpr (kStreamStateEligible) {
@@ -755,7 +760,7 @@ struct KdaFusedDecodeKernel {
     const size_t smem_bytes = static_cast<size_t>(smem_stages) * kChunkV * kDimK * sizeof(StateT);
     runtime::set_max_dynamic_smem(kernel, smem_bytes);
 
-    LaunchKernel(dim3(B, kH), dim3(kThreads), device.unwrap(), smem_bytes)
+    LaunchKernel(dim3(static_cast<uint32_t>(B), kH), dim3(kThreads), device.unwrap(), smem_bytes)
         .enable_pdl(kUsePDL)(
             kernel,
             /*x_q=*/mixed_ptr,
@@ -779,13 +784,13 @@ struct KdaFusedDecodeKernel {
             static_cast<const int32_t*>(indices.data_ptr()),
             static_cast<StateT*>(state.data_ptr()),
             static_cast<__nv_bfloat16*>(out.data_ptr()),
-            static_cast<float>(lower_bound),
-            static_cast<float>(scale),
-            static_cast<float>(onorm_eps),
+            lower_bound,
+            scale,
+            onorm_eps,
             mixed_qkv.stride(0),
-            static_cast<int32_t>(a.stride(0)),
-            static_cast<int32_t>(b.stride(0)),
-            static_cast<int32_t>(onorm_g.stride(0)),
+            g_row_stride,
+            beta_row_stride,
+            onormg_row_stride,
             conv_states.stride(0),
             conv_states.stride(1),
             state_slot_stride);

@@ -74,6 +74,8 @@ def precompile_kda_fused_decode(
     num_heads: int, use_lower_bound: bool, state_bf16: bool
 ) -> Module:
     """The module for one local head count, forget-gate form and state dtype."""
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("kda_fused_decode requires CUDA SM90+ (Hopper or later)")
     # Measured on H200 at 8/16 heads: evict-first state traffic is 1-9% faster up
     # to 1024 (token, head) blocks and 1-2% slower from 1600. Blackwell was not
     # measured with it, so it keeps the default policy.
@@ -131,7 +133,7 @@ def layout_covered(
     Each kernel checks its device and state dtype before calling this helper.
     The state pool has shape [slots, H, 128, 128] with a 16B-aligned slot pitch.
     """
-    if ssm_states.ndim < 4:
+    if ssm_states.ndim != 4:
         return False
     H, V, K = ssm_states.shape[-3:]
     if H not in supported_heads:
@@ -156,6 +158,7 @@ def layout_covered(
         and b.dtype == torch.bfloat16
         and onorm_g.dtype == torch.bfloat16
         and conv_states.dtype == torch.bfloat16
+        and cache_indices.ndim == 1
         and cache_indices.dtype == torch.int32
         and mixed_qkv.stride(-1) == 1
         and a.stride(-1) == 1
@@ -232,8 +235,8 @@ def kda_fused_decode(
         ssm_states,
         cache_indices,
         out,
-        float(scale),
-        float(onorm_eps),
-        float(lower_bound) if lower_bound is not None else 0.0,
+        scale,
+        onorm_eps,
+        lower_bound if lower_bound is not None else 0.0,
     )
     return out.view(1, B, H, 128)

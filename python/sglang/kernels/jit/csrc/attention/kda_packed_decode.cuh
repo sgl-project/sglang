@@ -1,3 +1,5 @@
+#pragma once
+
 // CUDA port of the triton fused_recurrent_kda_packed_decode_kernel for
 // batched decode. The triton kernel holds a whole [BV, K] fp32 state tile in
 // the registers of a single warp, which caps it at ~5 TB/s of the ~9.6 TB/s
@@ -17,7 +19,7 @@
 // against the triton kernel with tolerance + GSM8K).
 
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For RuntimeCheck
+#include <sgl_kernel/utils.h>   // For CHECK_HOST
 
 #include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/type.cuh>   // For bf16_t, fp32_t, device::cast
@@ -151,6 +153,9 @@ __launch_bounds__(kWarps * 32) void kda_packed_decode_kernel(const KdaPackedDeco
 
 template <int kWarps, bool kUsePDL>
 struct KdaPackedDecodeKernel {
+  static constexpr int64_t kDim = 128;
+  static_assert(
+      kWarps > 0 && kWarps <= 32 && kDim % kWarps == 0, "kWarps must divide 128 and fit within 1024 threads per block");
   static constexpr auto kernel = kda_packed_decode_kernel<kWarps, kUsePDL>;
 
   static void
@@ -162,43 +167,67 @@ struct KdaPackedDecodeKernel {
       const tvm::ffi::TensorView o,
       const tvm::ffi::TensorView state,
       const tvm::ffi::TensorView indices,
-      double scale,
-      double lower_bound,
+      float scale,
+      float lower_bound,
       bool use_lower_bound,
-      int64_t num_q_heads) {
+      int32_t num_q_heads) {
     using namespace host;
 
     auto B_ = SymbolicSize{"batch"};
-    auto MixedDim_ = SymbolicSize{"mixed_dim"};
     auto ADim_ = SymbolicSize{"a_dim"};
     auto HV_ = SymbolicSize{"num_v_heads"};
-    auto V_ = SymbolicSize{"head_v_dim"};
-    auto K_ = SymbolicSize{"head_k_dim"};
-    auto Slots_ = SymbolicSize{"pool_slots"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
 
-    TensorMatcher({B_, MixedDim_}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 1}).verify(mixed_qkv);
-    TensorMatcher({B_, ADim_}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 1}).verify(a);
-    TensorMatcher({B_, HV_}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 1}).verify(b);
-    TensorMatcher({HV_}).with_dtype<fp32_t>().with_device(device).verify(A_log);
-    TensorMatcher({ADim_}).with_dtype<fp32_t>().with_device(device).verify(dt_bias);
-    TensorMatcher({B_, HV_, V_}).with_dtype<bf16_t>().with_device(device).verify(o);
-    TensorMatcher({Slots_, HV_, V_, K_})
+    TensorMatcher({B_, -1})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, 1})
+        .verify(mixed_qkv);
+    TensorMatcher({B_, ADim_})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, 1})
+        .verify(a);
+    TensorMatcher({B_, HV_})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, 1})
+        .verify(b);
+    TensorMatcher({HV_})  //
         .with_dtype<fp32_t>()
         .with_device(device)
-        .with_strides({-1, -1, -1, 1})
+        .verify(A_log);
+    TensorMatcher({ADim_})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(dt_bias);
+    TensorMatcher({B_, HV_, kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(o);
+    TensorMatcher({-1, HV_, kDim, kDim})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .with_strides({-1, kDim * kDim, kDim, 1})
+        .ensure_alignment(sizeof(float4))
         .verify(state);
-    TensorMatcher({B_}).with_dtype<int32_t>().with_device(device).verify(indices);
+    TensorMatcher({B_})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(indices);
 
-    const auto B = static_cast<uint32_t>(B_.unwrap());
-    const auto HV = static_cast<uint32_t>(HV_.unwrap());
-    const auto H = static_cast<uint32_t>(num_q_heads);
-    RuntimeCheck(K_.unwrap() == 128 && V_.unwrap() == 128, "kda_packed_decode is specialized for K = V = 128");
-    RuntimeCheck(
-        ADim_.unwrap() == HV * 128 && H > 0 && HV % H == 0, "a/dt_bias must be [*, HV*K] and HV divisible by H");
-    RuntimeCheck(MixedDim_.unwrap() == 2 * H * 128 + HV * 128, "mixed_qkv last dim must be 2*H*K + HV*V");
-    RuntimeCheck(state.stride(1) == 128 * 128 && state.stride(2) == 128, "state inner layout must be dense [HV, V, K]");
+    const auto B = B_.unwrap();
+    const auto HV = HV_.unwrap();
+    const auto ADim = ADim_.unwrap();
+    const auto mixed_dim = mixed_qkv.size(1);
+
+    CHECK_HOST(num_q_heads > 0) << num_q_heads;
+    CHECK_HOST(HV > 0) << HV;
+    CHECK_HOST(HV % num_q_heads == 0) << HV << ' ' << num_q_heads;
+    CHECK_HOST(ADim == HV * kDim) << ADim << ' ' << HV * kDim;
+    CHECK_HOST(mixed_dim == 2 * kDim * num_q_heads + HV * kDim) << mixed_dim << ' ' << num_q_heads << ' ' << HV;
+
     if (B == 0) return;
 
     const auto params = KdaPackedDecodeParams{
@@ -214,14 +243,14 @@ struct KdaPackedDecodeKernel {
         .stride_a = a.stride(0),
         .stride_b = b.stride(0),
         .stride_state = state.stride(0),
-        .H = H,
-        .HV = HV,
-        .scale = static_cast<fp32_t>(scale),
-        .lower_bound = static_cast<fp32_t>(lower_bound),
+        .H = static_cast<uint32_t>(num_q_heads),
+        .HV = static_cast<uint32_t>(HV),
+        .scale = scale,
+        .lower_bound = lower_bound,
         .use_lower_bound = use_lower_bound ? 1 : 0,
     };
 
-    LaunchKernel(B * HV, kWarps * 32, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
+    LaunchKernel(static_cast<uint32_t>(B * HV), kWarps * 32, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
   }
 };
 
