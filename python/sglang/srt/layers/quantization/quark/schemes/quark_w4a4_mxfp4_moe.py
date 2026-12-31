@@ -163,10 +163,9 @@ _W4A16_W13_ROWS = "gate rows first"
 # (num_experts, hidden_size, per-rank intermediate_size) and then by a token bucket.
 # triton_kernels' default picks num_warps=2 and block_k=128 for small decode batches,
 # which leaves most of the CUs idle on gfx942. Swept on MI325X for
-# MiniMax-M3.1-Flash at TP2 (intermediate 1536) and TP4 (768), and on MI300X for
-# Qwen3-Coder-480B-A35B at TP4 (640); each entry matches the default output.
-# Prefill buckets (> 512 tokens) keep block_k <= 128 at the default block_m=128,
-# since block_k=256 there exceeds gfx942's 64 KiB LDS.
+# MiniMax-M3.1-Flash at TP2 (intermediate 1536) and TP4 (768); each entry matches
+# the default output. Prefill buckets (> 512 tokens) keep block_k <= 128 at the
+# default block_m=128, since block_k=256 there exceeds gfx942's 64 KiB LDS.
 _GFX942_W4A16_OPT_FLAGS = {
     (128, 6144, 1536): {
         "w13": {
@@ -274,7 +273,8 @@ _GFX942_W4A16_OPT_FLAGS = {
             16384: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
         },
     },
-    (160, 6144, 640): {  # Qwen3-Coder-480B-A35B at TP4
+    # Qwen3-Coder-480B-A35B MXFP4 (160 experts, hidden 6144, top-8) at TP4, swept on MI300X.
+    (160, 6144, 640): {
         "w13": {
             1: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
             8: dict(block_m=16, block_n=64, block_k=256, num_warps=4),

@@ -6,7 +6,7 @@ two MiniMax-M3.1-Flash and two GLM-5.4 shapes, check which constraints each GEMM
 call sees, check that a caller's own triton_kernels flags or constraints take
 precedence, and on gfx942 compare tuned and default outputs across MiniMax's
 512 / 513 token cutoff, where the tile size changes. For Qwen3-Coder-480B-A35B they
-compare the outputs only.
+also compare outputs and check the tiles used, in every bucket.
 """
 
 import sys
@@ -51,9 +51,9 @@ SHAPES = {
 }
 # GLM-5.4 MXFP4: 256 routed experts, hidden 6144, intermediate 2048 split over TP.
 GLM54_SHAPES = {f"glm54_tp{tp}": (256, 6144, 2048 // tp) for tp in (4, 8)}
-TABLE_SHAPES = {**SHAPES, **GLM54_SHAPES}
 # Qwen3-Coder-480B-A35B at TP4: top-8, intermediate 2560 split over four ranks.
 QWEN3_CODER_SHAPE, QWEN3_CODER_TOP_K = (160, 6144, 640), 8
+TABLE_SHAPES = {**SHAPES, **GLM54_SHAPES, "qwen3_coder_tp4": QWEN3_CODER_SHAPE}
 GEMMS = ("w13", "w2")
 
 # (num_tokens, bucket): both sides of every cutoff, then the open-ended last bucket.
@@ -90,6 +90,8 @@ EMPTY_ENTRIES = (
     ("glm54_tp4", "w2", 8192),
     ("glm54_tp4", "w2", 16384),
     ("glm54_tp8", "w2", 1024),
+    ("qwen3_coder_tp4", "w2", 512),
+    ("qwen3_coder_tp4", "w2", 1024),
 )
 
 _needs_hip_triton_kernels = unittest.skipUnless(
