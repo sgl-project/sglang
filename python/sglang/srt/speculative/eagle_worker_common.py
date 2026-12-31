@@ -857,8 +857,10 @@ def run_eagle_verify(
     post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
+    on_seq_lens_ready=None,
 ) -> GenerationBatchResult:
     """Shared verify step: target-verify forward, sampling, acceptance bookkeeping.
+    ``on_seq_lens_ready`` gets the accepted lengths once they are final.
 
     The single-layer eagle verify body is the source of truth (superset). One
     switch encodes the multi-layer worker's preserved-verbatim difference:
@@ -993,6 +995,8 @@ def run_eagle_verify(
                 accept_lens=accept_lens,
                 num_draft_tokens=num_draft_tokens,
             )
+        if on_seq_lens_ready is not None:
+            on_seq_lens_ready(new_seq_lens)
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=predict,
@@ -1052,6 +1056,9 @@ def run_eagle_verify(
         )
     else:
         new_seq_lens = batch.seq_lens + accept_lens
+    # The commits below do not change the lengths.
+    if on_seq_lens_ready is not None:
+        on_seq_lens_ready(new_seq_lens)
     if batch.hisparse_coordinator is not None:
         batch.hisparse_coordinator.commit_spec_accept_tokens(
             batch=batch,
@@ -1145,6 +1152,7 @@ def run_eagle_worker_verify(
     use_compact_verify: bool = True,
     post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
+    on_seq_lens_ready=None,
 ) -> GenerationBatchResult:
     max_top_k = compact_verify_max_top_k(batch) if use_compact_verify else None
     return run_eagle_verify(
@@ -1165,4 +1173,5 @@ def run_eagle_worker_verify(
         post_verify_graphs=post_verify_graphs,
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=max_top_k is not None,
+        on_seq_lens_ready=on_seq_lens_ready,
     )

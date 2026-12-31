@@ -1201,9 +1201,22 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     verify_input: EagleVerifyInput = self.draft(batch)
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
-            batch_output = self.verify(batch, pp_proxy_tensors=pp_proxy_tensors)
-            # Publish before draft_extend so the fence is at verify-end.
-            if on_publish is not None:
+            published = False
+
+            def publish_seq_lens(new_seq_lens):
+                # Final here; the state commits of verify() do not change them.
+                nonlocal published
+                published = True
+                on_publish(new_seq_lens)
+
+            batch_output = self.verify(
+                batch,
+                pp_proxy_tensors=pp_proxy_tensors,
+                on_seq_lens_ready=(
+                    publish_seq_lens if on_publish is not None else None
+                ),
+            )
+            if on_publish is not None and not published:
                 on_publish(batch_output.new_seq_lens)
             if (
                 self.speculative_num_steps == 0
@@ -1618,7 +1631,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
             self._rebuild_topk1_chain_buffers()
 
-    def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None):
+    def verify(
+        self,
+        batch: ScheduleBatch,
+        pp_proxy_tensors=None,
+        on_seq_lens_ready=None,
+    ):
         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
         # every request allows it, in the post-verify graphs and the eager verify
         return run_eagle_worker_verify(
@@ -1627,4 +1645,5 @@ class EAGLEWorkerV2(BaseSpecWorker):
             pp_proxy_tensors=pp_proxy_tensors,
             post_verify_graphs=self._post_verify_graphs,
             simulated_acc_len_rng=self._simulated_acc_len_rng,
+            on_seq_lens_ready=on_seq_lens_ready,
         )
