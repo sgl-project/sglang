@@ -373,6 +373,18 @@ _SPLITTABLE_SCHEMA_KEYS = frozenset(
 )
 
 
+def _is_scalar_schema(schema: object) -> bool:
+    """Whether the schema surely admits no JSON object or array."""
+    if not isinstance(schema, dict) or "$ref" in schema:
+        return False
+    if "type" not in schema:
+        branches = schema.get("anyOf")
+        return isinstance(branches, list) and all(map(_is_scalar_schema, branches))
+    types = schema["type"]
+    types = types if isinstance(types, list) else [types]
+    return {"string", "integer", "number", "boolean", "null"}.issuperset(types)
+
+
 def _free_optional_dsml_parameters(fmt: Dict) -> None:
     """Let optional parameters come before, between and after the required ones.
 
@@ -400,22 +412,32 @@ def _free_optional_dsml_parameters(fmt: Dict) -> None:
         or not all(isinstance(key, str) and key in properties for key in required)
     ):
         return
-    optional = {key: v for key, v in properties.items() if key not in required}
-    if not optional or len(properties) < 2:
+    if len(properties) < 2 or properties.keys() <= set(required):
         return
 
-    # NOTE: any_order=True on the whole object admits calls without a required
-    # parameter in xgrammar 0.2.9; mlc-ai/xgrammar#1126 is not in a release yet.
-    gap = {
-        **fmt,
-        "any_order": True,
-        "json_schema": {**schema, "properties": optional, "required": []},
-    }
+    def part(names: List[str], any_order: bool = False) -> Dict:
+        part_schema = {
+            **schema,
+            "properties": {name: properties[name] for name in names},
+            "required": [] if any_order else names,
+            "additionalProperties": False,
+        }
+        return {**fmt, "any_order": any_order, "json_schema": part_schema}
+
+    # NOTE: in xgrammar 0.2.9, any_order=True admits calls without a required
+    # parameter (mlc-ai/xgrammar#1126 is not in a release yet) and drops the checks
+    # on required and repeated keys of nested JSON objects. So it only covers the
+    # optional scalars, which keeps the grammar small.
+    optional = [name for name in properties if name not in required]
+    scalars = [name for name in optional if _is_scalar_schema(properties[name])]
+    gap = part(scalars, any_order=True)
+    if len(scalars) < len(optional):
+        nested = [part([name]) for name in optional if name not in scalars]
+        gap = {"type": "star", "content": {"type": "or", "elements": [gap, *nested]}}
     elements = [gap]
-    for key, value in properties.items():
-        if key in required:
-            one = {**schema, "properties": {key: value}, "required": [key]}
-            elements += [{**fmt, "json_schema": one}, gap]
+    for name in properties:
+        if name in required:
+            elements += [part([name]), gap]
     fmt.clear()
     fmt.update(type="sequence", elements=elements)
 

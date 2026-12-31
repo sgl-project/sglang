@@ -256,6 +256,67 @@ class TestDeepSeekV41ParameterGrammar(CustomTestCase):
                     with self.subTest(required=required, keys=keys):
                         self.assertEqual(accepts(grammar, keys), written == required)
 
+    def test_optional_object_parameters_are_still_checked(self):
+        cfg = {
+            "type": "object",
+            "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+            "required": ["a"],
+            "additionalProperties": False,
+        }
+        schemas = {
+            "object": (cfg, "%s"),
+            "array": ({"type": "array", "items": cfg}, "[%s]"),
+            "nullable": ({"anyOf": [cfg, {"type": "null"}]}, "%s"),
+        }
+        for name, (schema, wrap) in schemas.items():
+            for required in ([], ["q"]):
+                grammar = self._served_grammar(
+                    {
+                        "type": "object",
+                        "properties": {
+                            "q": {"type": "string"},
+                            "n": {"type": "integer"},
+                            "cfg": schema,
+                        },
+                        "required": required,
+                        "additionalProperties": False,
+                    }
+                )
+                for value, valid in (
+                    ('{"a": 1}', True),
+                    ('{"a": 1, "b": 2}', True),
+                    ('{"b": 2}', False),
+                    ('{"a": 1, "a": 2}', False),
+                ):
+                    for keys in itertools.permutations(("q", "n", "cfg")):
+                        with self.subTest(name=name, required=required, keys=keys):
+                            values = {"q": "x", "n": 1, "cfg": 0}
+                            output = self._render(
+                                {k: values[k] for k in keys}, name="f"
+                            )
+                            output = output.replace(">0<", f">{wrap % value}<")
+                            self.assertEqual(
+                                _is_grammar_accept_string(grammar, output), valid
+                            )
+
+    def test_call_without_parameters(self):
+        """The rendered call has a blank line where the parameters would be."""
+        output = self._render({}, name="f")
+        item = {"type": "object", "properties": {"a": {"type": "integer"}}}
+        for schema in ({"type": "integer"}, item):
+            for required in ([], ["x"]):
+                with self.subTest(schema=schema, required=required):
+                    grammar = self._served_grammar(
+                        {
+                            "type": "object",
+                            "properties": {"x": schema, "y": schema},
+                            "required": required,
+                        }
+                    )
+                    self.assertEqual(
+                        _is_grammar_accept_string(grammar, output), not required
+                    )
+
     def test_split_object_keeps_references_and_rejects_repeated_required(self):
         grammar = self._served_grammar(
             {
