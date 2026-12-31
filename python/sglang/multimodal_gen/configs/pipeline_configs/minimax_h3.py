@@ -37,10 +37,8 @@ logger = init_logger(__name__)
 # Dual-DiT deployments (fl2va+ref2va) divide this equally so total host pin
 # remains <= 8.0 GB/rank even before dynamic host-memory reserve clamping.
 DEFAULT_ONLINE_ADALN_HOST_CACHE_GB: float = 8.0
-# Resident adaln_proj is ~24.2 GiB / tp_size while the online GPU slab is
-# ~2.30 GiB unsharded; beyond tp_size=8 the slab would exceed sharded weights.
-DEFAULT_ONLINE_ADALN_WEIGHT_GB: float = 24.2
-DEFAULT_ONLINE_ADALN_SLAB_GB: float = 2.3
+# Resident adaln_proj is ~24.3 GiB / tp_size while the default GPU slab is
+# ~2.31 GiB unsharded; beyond tp_size=8 the slab would exceed sharded weights.
 DEFAULT_ONLINE_ADALN_MAX_TP_SIZE: int = 8
 
 
@@ -369,6 +367,13 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             and not is_gguf_override
         )
 
+    def _default_online_adaln_plan_width(self) -> int:
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+            MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
+        )
+
+        return MINIMAX_H3_ADALN_MAX_PLAN_WIDTH
+
     def auto_resident_weight_savings_gb(self, server_args) -> float:
         enabled = server_args.minimax_h3_adaln_online is True or (
             server_args.minimax_h3_adaln_online is None
@@ -376,10 +381,29 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
         )
         if not enabled:
             return 0.0
-        tp_size = server_args.tp_size or 1
-        return max(
-            0.0, DEFAULT_ONLINE_ADALN_WEIGHT_GB / tp_size - DEFAULT_ONLINE_ADALN_SLAB_GB
+        from sglang.multimodal_gen.runtime.loader.utils import BYTES_PER_GB
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+            online_adaln_slab_bytes,
+            online_adaln_weight_bytes,
         )
+
+        tp_size = server_args.tp_size or 1
+        plan_width = (
+            server_args.minimax_h3_adaln_plan_width
+            if server_args.minimax_h3_adaln_plan_width is not None
+            else self._default_online_adaln_plan_width()
+        )
+        arch = self.dit_config.arch_config
+        weight_gb = online_adaln_weight_bytes(arch) / BYTES_PER_GB
+        slab_gb = (
+            online_adaln_slab_bytes(
+                arch,
+                max_plans=envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS,
+                max_plan_width=plan_width,
+            )
+            / BYTES_PER_GB
+        )
+        return weight_gb / tp_size - slab_gb
 
     def _configure_online_adaln(self, server_args) -> None:
         if server_args.minimax_h3_adaln_online is None and (

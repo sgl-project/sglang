@@ -327,6 +327,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
     def _matches_auto_online_adaln_devices(self, server_args) -> bool:
         if (
             server_args.performance_mode not in ("auto", "speed")
+            or server_args.admin_api_key is not None
             or server_args.transformer_weights_path is not None
             or server_args.component_paths.get("transformer")
             or server_args.component_weights_paths.get("transformer")
@@ -347,6 +348,9 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
                 "NVIDIA RTX PRO 6000 Blackwell",
             )
         )
+
+    def _default_online_adaln_plan_width(self) -> int:
+        return 2
 
     def _is_auto_online_adaln_eligible(
         self, server_args, *, check_residency: bool = True
@@ -379,7 +383,9 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32:
             raise ValueError("MiniMax H3 image online AdaLN requires match precision")
         if server_args.minimax_h3_adaln_plan_width is None:
-            server_args.minimax_h3_adaln_plan_width = 2
+            server_args.minimax_h3_adaln_plan_width = (
+                self._default_online_adaln_plan_width()
+            )
         if (
             server_args.minimax_h3_adaln_plan_width < 2
             and ModelTaskType.I2I in self.get_supported_task_types()

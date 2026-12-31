@@ -415,3 +415,35 @@ def test_image_gb10_speed_enables_online_adaln_and_keeps_dit_resident(make_serve
     )
     assert args.minimax_h3_adaln_online is True
     assert args.residency_mode("transformer") == "resident"
+
+
+@pytest.mark.parametrize("use_env", [False, True])
+def test_image_admin_api_key_disables_auto_online_adaln_on_h200_speed(
+    make_server, monkeypatch, use_env
+):
+    """--admin-api-key and SGLANG_ADMIN_API_KEY keep adaln_proj resident for
+    H3 Image so /update_weights_from_tensor stays functional."""
+    monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    extra = {}
+    if use_env:
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "sk-image-admin")
+    else:
+        extra["admin_api_key"] = "sk-image-admin"
+
+    args = make_server(
+        140.0,
+        device_names=["NVIDIA H200"],
+        performance_mode="speed",
+        **extra,
+    )
+    assert args.minimax_h3_adaln_online is False
+    assert args.pipeline_config.auto_resident_weight_savings_gb(args) == 0.0
+
+    explicit = make_server(
+        140.0,
+        device_names=["NVIDIA H200"],
+        performance_mode="speed",
+        minimax_h3_adaln_online=True,
+        **extra,
+    )
+    assert explicit.minimax_h3_adaln_online is True

@@ -602,6 +602,8 @@ def should_include_warmup_audio(server_args: ServerArgs) -> bool:
 def cleanup_warmup_temp_dirs(warmup_reqs: list[Req]) -> None:
     """Remove any temporary media directories synthesized for warmup requests."""
     for req in warmup_reqs:
+        if not isinstance(req, Req):
+            continue
         for path in req.extra.pop("_warmup_temp_dirs", ()):
             shutil.rmtree(path, ignore_errors=True)
 

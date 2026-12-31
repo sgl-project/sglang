@@ -3299,6 +3299,100 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             self.assertEqual(key_args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
         self.assertEqual(self._placement(env_key), self._placement(cli_key))
 
+    def test_online_adaln_savings_scales_with_gpu_plans_width_and_tp_deficit(self):
+        """Online AdaLN sizing follows SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS
+        and plan width, including negative savings when the slab exceeds the TP shard."""
+        # At 64 plans (width 4), net savings is ~22.0 GiB (61.73 - 22.0 + 12 + 9.8 = 61.5 GiB
+        # + 7.5 GiB headroom = 69.0 GiB <= 75 GiB -> speed keeps resident).
+        # At 256 plans (width 4), the slab grows to ~9.25 GiB (+6.94 GiB), pushing
+        # required VRAM to ~76.0 GiB > 75 GiB -> speed falls back to auto.
+        sizes = self._gib_sizes(
+            {
+                "transformer": (61.73, 2),
+                "text_encoder": (48.0, 2),
+                "video_vae": (9.8, 4),
+            }
+        )
+
+        def make(plans: str, extra_kwargs=None):
+            with (
+                patch(self._P2P_TOPOLOGY_TARGET, return_value=True),
+                patch.dict(
+                    os.environ,
+                    {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS": plans},
+                    clear=False,
+                ),
+            ):
+                return self._from_dict_with_pipeline_config(
+                    MiniMaxH3PipelineConfig(),
+                    memory_gb=75.0,
+                    available_memory_gb=73.5,
+                    checkpoint_sizes=sizes,
+                    kwargs={
+                        "model_path": "MiniMaxAI/MiniMax-H3",
+                        "model_variant": "fl2va",
+                        "performance_mode": "speed",
+                        "num_gpus": 4,
+                        "ulysses_degree": 4,
+                        **(extra_kwargs or {}),
+                    },
+                )
+
+        default_plans = make("64")
+        self.assertEqual(default_plans.residency_mode("transformer"), RESIDENT)
+        self.assertEqual(default_plans.residency_mode("text_encoder"), RESIDENT)
+
+        large_plans = make("256")
+        self.assertEqual(large_plans.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+
+        # TP=4 shard (~6.07 GiB) < 256-plan width-4 slab (~9.25 GiB) -> negative savings
+        # (~-3.18 GiB) adds the slab's extra VRAM cost instead of clamping to 0.
+        with patch.dict(
+            os.environ,
+            {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS": "256"},
+            clear=False,
+        ):
+            tp4 = self._h3_args(
+                num_gpus=4,
+                available_memory_gb=78.5,
+                memory_gb=80.0,
+                tp_size=4,
+                performance_mode="speed",
+                minimax_h3_adaln_online=True,
+            )
+            savings_gb = tp4.pipeline_config.auto_resident_weight_savings_gb(tp4)
+        self.assertLess(savings_gb, -3.0)
+
+    def test_diffusers_backend_counts_full_unsharded_weights_with_tp(self):
+        """Diffusers moves the whole pipeline onto each GPU without TP sharding,
+        so --backend diffusers --num-gpus 4 --tp-size 4 keeps offload on 40 GiB."""
+        wan_a14b_sizes = self._gib_sizes(
+            {
+                "transformer": (28.0, 2),
+                "transformer_2": (28.0, 2),
+                "text_encoder": (11.4, 2),
+                "vae": (0.5, 4),
+            }
+        )
+        for mode in ("auto", "speed"):
+            with self.subTest(mode=mode):
+                args = self._from_dict_with_pipeline_config(
+                    DiffusersGenericPipelineConfig(),
+                    memory_gb=40.0,
+                    available_memory_gb=39.2,
+                    checkpoint_sizes=wan_a14b_sizes,
+                    kwargs={
+                        "model_path": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                        "backend": "diffusers",
+                        "performance_mode": mode,
+                        "num_gpus": 4,
+                        "tp_size": 4,
+                    },
+                )
+                self.assertTrue(args.dit_cpu_offload)
+                self.assertNotEqual(args.residency_mode("transformer"), RESIDENT)
+                self.assertNotEqual(args.residency_mode("text_encoder"), RESIDENT)
+
     def test_speed_dual_expert_resolves_implicit_sp_and_cfg_identically(self):
         """Equivalent explicit and inferred 8xH100 CFG2+SP4 launches must choose
         the same all-resident Wan2.2 placement (9 GiB headroom, not 24 GiB)."""
@@ -3352,6 +3446,38 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             },
         )
         self.assertEqual(wan5b_32.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+
+        # Speed fallback with --direct-gpu-weight-loading keeps the direct-loaded
+        # DiT resident while still offloading the encoder on 32 GiB.
+        wan5b_32_direct = self._from_dict_with_pipeline_config(
+            Wan2_2_TI2V_5B_Config(),
+            memory_gb=32.0,
+            available_memory_gb=31.2,
+            checkpoint_sizes=wan5b_sizes,
+            kwargs={
+                "model_path": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                "performance_mode": "speed",
+                "direct_gpu_weight_loading": True,
+            },
+        )
+        self.assertFalse(wan5b_32_direct.dit_cpu_offload)
+        self.assertEqual(wan5b_32_direct.residency_mode("transformer"), RESIDENT)
+        self.assertEqual(
+            wan5b_32_direct.residency_mode("text_encoder"), LAYERWISE_OFFLOAD
+        )
+        with self.assertRaisesRegex(ValueError, "GPU-resident DiT"):
+            self._from_dict_with_pipeline_config(
+                Wan2_2_TI2V_5B_Config(),
+                memory_gb=32.0,
+                available_memory_gb=31.2,
+                checkpoint_sizes=wan5b_sizes,
+                kwargs={
+                    "model_path": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                    "performance_mode": "speed",
+                    "direct_gpu_weight_loading": True,
+                    "dit_cpu_offload": True,
+                },
+            )
 
         # Wan2.2-A14B on 8x24 GiB: TP8 keeps everything resident, while TP4+CFG2
         # snapshot-offloads both experts and idle text_encoder to fit 14 GiB headroom.

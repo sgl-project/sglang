@@ -33,7 +33,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.quantization.qvg_kv import QVGKVQuantArgs
 from sglang.multimodal_gen.configs.sample.lora import parse_lora_paths
-from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
@@ -89,6 +88,7 @@ from sglang.multimodal_gen.runtime.platforms import (
 from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     PERFORMANCE_MODES,
     ServerArgsAutoTuner,
+    proposed_encoder_folding,
 )
 from sglang.multimodal_gen.runtime.server_args.disagg import DisaggServerArgsMixin
 from sglang.multimodal_gen.runtime.utils.argparse import (
@@ -260,44 +260,11 @@ def _bcg_checkpoint_names(model_ref: str | None) -> set[str]:
 class _ResolvedParallelism(msgspec.Struct, frozen=True):
     tp_size: int
     dp_size: int
-    pp_size: int
     cfg_parallel_degree: int
     enable_cfg_parallel: bool
     sp_degree: int
     auto_cfg_enabled: bool = False
     auto_cfg_disabled: bool = False
-
-
-def _proposed_encoder_folding_group(
-    *,
-    tp_size: int,
-    dp_size: int,
-    sp_degree: int,
-    num_gpus: int | None,
-    task_type: ModelTaskType,
-    disagg_mode: bool,
-    encoder_parallel: str,
-) -> tuple[str | None, int]:
-    # one replica = all its GPUs
-    replica_size = (num_gpus or tp_size) // dp_size
-    if task_type == ModelTaskType.S2V:
-        return None, tp_size
-
-    fold_world = dp_size == 1 and not disagg_mode and replica_size > tp_size
-    # An explicit fold policy is honored for any multi-rank replica —
-    # pure-TP (replica == tp) and dp>1 shapes included. Encoder layout is
-    # independent of the DiT's parallelism; the replica group is simply
-    # "the ranks that share this batch". `auto` keeps its conservative
-    # proposals below and never folds a pure-TP replica.
-    fold_replica = encoder_parallel == "fold" and not disagg_mode and replica_size > 1
-    if fold_replica:
-        return "replica", replica_size
-    if fold_world:
-        return "world", replica_size
-    if tp_size == 1 and sp_degree > 1:
-        # Preserve prior behavior for dp>1 / disaggregated SP runs.
-        return "sp", sp_degree
-    return None, tp_size
 
 
 @dataclasses.dataclass
@@ -1089,40 +1056,14 @@ class ServerArgs(DisaggServerArgsMixin):
             self.transformer_weights_path = resolution.transformer_weights_path
         self.nunchaku_config = resolution.nunchaku_config
 
-    def _proposed_encoder_folding(
-        self,
-        *,
-        tp_size: int | None = None,
-        dp_size: int | None = None,
-        sp_degree: int | None = None,
-    ) -> tuple[str | None, int]:
-        tp = tp_size if tp_size is not None else (self.tp_size or 1)
-        if self.backend == Backend.DIFFUSERS:
-            return None, tp
-        return _proposed_encoder_folding_group(
-            tp_size=tp,
-            dp_size=dp_size if dp_size is not None else (self.dp_size or 1),
-            sp_degree=sp_degree if sp_degree is not None else (self.sp_degree or 1),
-            num_gpus=self.num_gpus,
-            task_type=self.pipeline_config.task_type,
-            disagg_mode=self.disagg_mode,
-            encoder_parallel=self.encoder_parallel,
-        )
-
     def adjust_pipeline_config(self):
         tp_size = self.tp_size or 1
         dp_size = self.dp_size or 1
         sp_degree = self.sp_degree or 1
         replica_size = (self.num_gpus or tp_size) // dp_size
 
-        mode, _ = _proposed_encoder_folding_group(
-            tp_size=tp_size,
-            dp_size=dp_size,
-            sp_degree=sp_degree,
-            num_gpus=self.num_gpus,
-            task_type=self.pipeline_config.task_type,
-            disagg_mode=self.disagg_mode,
-            encoder_parallel=self.encoder_parallel,
+        mode, _ = proposed_encoder_folding(
+            self, tp_size=tp_size, dp_size=dp_size, sp_degree=sp_degree
         )
         if mode is None:
             return
@@ -1165,7 +1106,7 @@ class ServerArgs(DisaggServerArgsMixin):
                 self.vae_cpu_offload = False
             return
 
-        if (
+        if (self.direct_gpu_weight_loading and self.dit_cpu_offload is None) or (
             self.use_fsdp_inference
             and self.num_gpus > 1
             # with data parallelism the FSDP mesh would span the replicas
@@ -1174,7 +1115,8 @@ class ServerArgs(DisaggServerArgsMixin):
             # a GGUF or pre-quantized override may not support FSDP
             and self.transformer_weights_path is None
         ):
-            # FSDP shards only resident components; component offload would bypass it
+            # Direct GPU loading and FSDP keep an unset DiT resident while
+            # remaining free to offload auxiliary components.
             self.dit_cpu_offload = False
 
         # TODO: to be handled by each platform
@@ -1909,7 +1851,6 @@ class ServerArgs(DisaggServerArgsMixin):
         return _ResolvedParallelism(
             tp_size=tp_size,
             dp_size=dp_size,
-            pp_size=pp_size,
             cfg_parallel_degree=cfg_degree,
             enable_cfg_parallel=bool(enable_cfg),
             sp_degree=max(1, sp_degree),

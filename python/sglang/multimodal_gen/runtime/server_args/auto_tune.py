@@ -17,6 +17,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     has_realtime_model_adapter,
@@ -240,6 +241,40 @@ def apply_shared_pool_cpu_allocator_defaults(environ) -> list[str]:
             environ[name] = value
             applied.append(name)
     return applied
+
+
+def proposed_encoder_folding(
+    server_args: ServerArgs,
+    *,
+    tp_size: int,
+    dp_size: int,
+    sp_degree: int,
+) -> tuple[str | None, int]:
+    """Propose an encoder parallel-folding group and its rank count from parallelism."""
+    # one replica = all its GPUs
+    replica_size = (server_args.num_gpus or tp_size) // dp_size
+    if server_args.pipeline_config.task_type == ModelTaskType.S2V:
+        return None, tp_size
+
+    fold_world = dp_size == 1 and not server_args.disagg_mode and replica_size > tp_size
+    # An explicit fold policy is honored for any multi-rank replica —
+    # pure-TP (replica == tp) and dp>1 shapes included. Encoder layout is
+    # independent of the DiT's parallelism; the replica group is simply
+    # "the ranks that share this batch". `auto` keeps its conservative
+    # proposals below and never folds a pure-TP replica.
+    fold_replica = (
+        server_args.encoder_parallel == "fold"
+        and not server_args.disagg_mode
+        and replica_size > 1
+    )
+    if fold_replica:
+        return "replica", replica_size
+    if fold_world:
+        return "world", replica_size
+    if tp_size == 1 and sp_degree > 1:
+        # Preserve prior behavior for dp>1 / disaggregated SP runs.
+        return "sp", sp_degree
+    return None, tp_size
 
 
 class ServerArgsAutoTuner:
@@ -709,7 +744,7 @@ class ServerArgsAutoTuner:
             )
         # tensor parallelism shards the DiT's linear layers across the ranks
         all_dits_gb = one_dit_gb + len(extra_dits) * (
-            deployment_config.dit_weight_gb / (args.tp_size or 1)
+            deployment_config.dit_weight_gb / self._effective_weight_tp_size()
         )
         layerwise = (
             normalize_layerwise_offload_components(args.layerwise_offload_components)
@@ -1080,11 +1115,28 @@ class ServerArgsAutoTuner:
             )
         return self._checkpoint_configs[component_name]
 
+    def _uses_diffusers_backend(self) -> bool:
+        args = self.server_args
+        return args.backend == "diffusers" or isinstance(
+            args.pipeline_config, DiffusersGenericPipelineConfig
+        )
+
+    def _effective_weight_tp_size(self) -> int:
+        # Diffusers loads the full pipeline onto each rank without TP sharding.
+        return (
+            1
+            if self._uses_diffusers_backend()
+            else max(1, self.server_args.tp_size or 1)
+        )
+
     def _resolved_encoder_ranks(self, component_name: str) -> int:
+        if self._uses_diffusers_backend():
+            return 1
         args = self.server_args
         resolved = args._resolve_cfg_and_sp_degrees()
         tp_size = resolved.tp_size
-        mode, fold_group_size = args._proposed_encoder_folding(
+        mode, fold_group_size = proposed_encoder_folding(
+            args,
             tp_size=tp_size,
             dp_size=resolved.dp_size,
             sp_degree=resolved.sp_degree,
@@ -1129,7 +1181,7 @@ class ServerArgsAutoTuner:
         self, sizes, *, speed: bool
     ) -> dict[str, float]:
         args = self.server_args
-        tp_size = args.tp_size or 1
+        tp_size = self._effective_weight_tp_size()
         encoders = (
             LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
             LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
@@ -1242,7 +1294,7 @@ class ServerArgsAutoTuner:
         args = self.server_args
         if args.pipeline_config.task_type.is_video_gen():
             sp = self._resolved_sp_degree()
-            tp = max(1, args.tp_size or 1)
+            tp = self._effective_weight_tp_size()
             return max(
                 SPEED_VIDEO_SHARDED_ACTIVATION_GB / (sp * math.sqrt(tp))
                 + SPEED_VIDEO_FIXED_OVERHEAD_GB,
@@ -1255,7 +1307,7 @@ class ServerArgsAutoTuner:
 
     def _dual_expert_speed_headroom_gb(self) -> float:
         sp = self._resolved_sp_degree()
-        tp = max(1, self.server_args.tp_size or 1)
+        tp = self._effective_weight_tp_size()
         return (
             DUAL_EXPERT_SPEED_SHARDED_HEADROOM_GB / (sp * math.sqrt(tp))
             + DUAL_EXPERT_SPEED_FIXED_OVERHEAD_GB
@@ -1301,6 +1353,7 @@ class ServerArgsAutoTuner:
             or not current_platform.enable_dit_layerwise_offload_by_default()
             or envs.SGLANG_CACHE_DIT_ENABLED
             or args.use_fsdp_inference
+            or args.direct_gpu_weight_loading
             or args.explicit_residency_mode("transformer") is not None
             or self._keeps_all_components_resident()
         ):
@@ -1308,7 +1361,10 @@ class ServerArgsAutoTuner:
 
         deployment_config = self._deployment_config()
         if self._placement_mode() in deployment_config.dit_layerwise_offload_modes:
-            if self._placement_mode() == "auto" and (args.tp_size or 1) > 1:
+            if (
+                self._placement_mode() == "auto"
+                and self._effective_weight_tp_size() > 1
+            ):
                 return self._dit_overflows_device_in_auto(
                     deployment_config, default_if_unsized=True
                 )
@@ -1425,6 +1481,7 @@ class ServerArgsAutoTuner:
                 and not current_platform.device_shares_host_memory()
                 and not args.enable_breakable_cuda_graph
                 and not args.enable_torch_compile
+                and not args.direct_gpu_weight_loading
                 and args.explicit_residency_mode("transformer") is None
                 and args.explicit_residency_mode("transformer_2") is None
             )
@@ -1524,6 +1581,7 @@ class ServerArgsAutoTuner:
         can_snapshot_dit = (
             not args.enable_breakable_cuda_graph
             and not args.enable_torch_compile
+            and not args.direct_gpu_weight_loading
             and args.explicit_residency_mode("transformer") is None
             and args.explicit_residency_mode("transformer_2") is None
         )
@@ -1642,7 +1700,12 @@ class ServerArgsAutoTuner:
             return default_if_unsized
         dtype = resolve_precision(args, "dit", precision_attr="dit_precision")
         # tensor parallelism shards the DiT's linear layers across the ranks
-        dit_gb = num_params * dtype.itemsize / (args.tp_size or 1) / BYTES_PER_GB
+        dit_gb = (
+            num_params
+            * dtype.itemsize
+            / self._effective_weight_tp_size()
+            / BYTES_PER_GB
+        )
         overflows = dit_gb > available_gb * AUTO_DIT_MAX_DEVICE_FRACTION
         logger.info(
             "Auto memory policy for %s: the DiT needs %.1f GiB per GPU in %s, %s "
@@ -1784,6 +1847,8 @@ class ServerArgsAutoTuner:
         args = self.server_args
         deployment_config = self._deployment_config()
         if not self._supports_high_confidence_fsdp():
+            return False
+        if args.direct_gpu_weight_loading:
             return False
         if envs.SGLANG_CACHE_DIT_ENABLED:
             logger.info("Skipping automatic FSDP defaults because cache-dit is enabled")
