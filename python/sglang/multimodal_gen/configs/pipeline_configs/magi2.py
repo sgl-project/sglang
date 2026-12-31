@@ -285,9 +285,22 @@ class Magi2BasePipelineConfig(PipelineConfig):
     flow_shift: float = 7.0
     audio_shift: float = 3.0
     ep_size: int | None = None
+    magi2_expert_heads_per_slot: int | None = None
+    magi2_expert_slots: int | None = None
 
     @staticmethod
     def add_pipeline_cli_args(parser):
+        parser.add_argument(
+            "--magi2-expert-heads-per-slot",
+            type=int,
+            help="Consecutive BF16 MoE heads per shared memory slot (default: 1).",
+        )
+        parser.add_argument(
+            "--magi2-expert-slots",
+            type=int,
+            help="Total shared memory slots for BF16 expert streaming (default: 2). "
+            "Use 1 to disable read-ahead.",
+        )
         parser.add_argument(
             "--target",
             type=json.loads,

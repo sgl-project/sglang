@@ -100,7 +100,7 @@ For prequantized weights, replace the BF16 Base download with [GPTQ INT4](#gptq-
 <table>
   <thead><tr><th>Checkpoint</th><th>Hugging Face repo &amp; pinned revision</th><th>Supported hardware</th><th><code>SGLANG_MAGI2_BASE_TIER</code></th><th>Base disk / single-GPU RAM (no prefetch)</th><th>Setup</th></tr></thead>
   <tbody>
-    <tr><td>Official BF16</td><td><a href="https://huggingface.co/sand-ai/MAGI-2"><code>sand-ai/MAGI-2</code></a> (<code>43a3c128</code>)</td><td>4/8× B300/B200, 1/4/8× H200, 4/8× MI355X/MI350X, 8× Ascend 950</td><td>unset (BF16), <code>{"fp8_*"}</code>, <code>{"nvfp4_*"}</code> (4× B300/B200), <code>mxfp4_fast</code> (AMD)</td><td>~960 GiB / ~740–1000 GiB</td><td><a href="#prepare-the-checkpoint">Official BF16</a></td></tr>
+    <tr><td>Official BF16</td><td><a href="https://huggingface.co/sand-ai/MAGI-2"><code>sand-ai/MAGI-2</code></a> (<code>43a3c128</code>)</td><td>4/8× B300/B200, 1/4/8× H200, 4/8× MI355X/MI350X, 8× Ascend 950, <a href="#launch-examples">1× DGX Spark (BF16 streaming)</a></td><td>unset (BF16), <code>{"fp8_*"}</code>, <code>{"nvfp4_*"}</code> (4× B300/B200), <code>mxfp4_fast</code> (AMD)</td><td>~960 GiB / ~740–1000 GiB</td><td><a href="#prepare-the-checkpoint">Official BF16</a></td></tr>
     <tr><td>GPTQ INT4 (V1)</td><td><a href="https://huggingface.co/RadixArk/MAGI-2-INT4"><code>RadixArk/MAGI-2-INT4</code></a> (<code>f40a2bb8</code>, <code>v1/MAGI-2-int4</code>)</td><td>1/2/4/8× H200, 1/2× RTX PRO 6000, 1/2/4× RTX 5090</td><td><code>gptq_int4</code></td><td>271 GiB / ~285–323 GiB</td><td><a href="#gptq-int4-experts">GPTQ INT4</a></td></tr>
     <tr><td>Pre-quantized NVFP4</td><td><a href="https://huggingface.co/mesmertech/MAGI-2-NVFP4"><code>mesmertech/MAGI-2-NVFP4</code></a> (<code>95c0f349</code>)</td><td>1/2× RTX PRO 6000, 1× RTX 5090, 4× B300/B200</td><td><code>nvfp4_cost</code> (recommended), <code>nvfp4_w4a4</code>, <code>nvfp4_w4a16</code></td><td>~243 GiB / ~300–337 GiB</td><td><a href="#nvfp4-experts-on-blackwell">NVFP4</a></td></tr>
   </tbody>
@@ -507,6 +507,33 @@ sglang serve \
 The mixed profile sets `SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:16` at startup. Only the routed experts in blocks 10–25 use MXFP4. Attention, shared experts and modality projections retain MXFP8.
 
 Use the [Ascend request](#ascend-request) to reproduce the [250-frame measurements](#text-to-video-with-audio).
+</Accordion>
+
+<Accordion title="DGX Spark (GB10)">
+Place the [official BF16 checkpoint](#prepare-the-checkpoint) on a local NVMe SSD and keep it unchanged while the model is loaded. Use one GPU on Linux with `--quality lossless`. Disable Cache-DiT, FSDP, LoRA and `torch.compile`.
+
+On DGX Spark, `dit=resident` keeps the dense DiT weights in memory while `--layerwise-prefetch-size experts=1` streams the routed experts from SSD. The GPU reads one MoE head directly from a shared memory slot while the next head loads into a second slot.
+
+```bash DGX Spark, 896x512, 2 seconds
+unset SGLANG_MAGI2_BASE_TIER
+CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_LOAD_THREADS=8 SGLANG_CACHE_DIT_ENABLED=0 \
+sglang generate --model-path "$MODEL_PATH" --backend sglang \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
+  --layerwise-prefetch-size experts=1 --quality lossless --enable-cache-dit false \
+  --seed 42 --guidance-scale 1 --num-inference-steps 16 \
+  --width 896 --height 512 --num-frames 50 --fps 25 --save-output \
+  --prompt "An architect draws a precise line on paper."
+```
+
+For BF16 streaming on DGX Spark, tune the read size and slot count independently.
+
+- `--magi2-expert-heads-per-slot` sets how many consecutive heads to read together within a layer (1–16, default 1). The GPU still computes one head at a time.
+- `--magi2-expert-slots` sets the total number of slots, including the one in use (default 2). Set it to 1 to disable read-ahead.
+
+Budget about **1.5 GiB × heads per slot × slots** for expert weights (3 GiB by default). Leave room for activations within your container memory limit. Each DiT forward still reads 864 GiB of expert weights.
 </Accordion>
 
 ### RTX Blackwell

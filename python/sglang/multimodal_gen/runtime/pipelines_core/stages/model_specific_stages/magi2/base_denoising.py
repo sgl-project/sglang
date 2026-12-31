@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+from contextlib import nullcontext
 from itertools import groupby
 
 import msgspec
@@ -29,6 +30,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     streams_layers_every_forward,
 )
+from sglang.multimodal_gen.runtime.models.dits.magi2_base import Magi2BaseDiT
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     MAGI2_MODALITY_AUDIO,
     MAGI2_MODALITY_TEXT,
@@ -934,6 +936,16 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         elif isinstance(sampler, Magi2EulerScheduler):
             dt_v_all, dt_a_all = sampler.precompute_dts(video.device)
 
+        stream = (
+            transformer.expert_stream if isinstance(transformer, Magi2BaseDiT) else None
+        )
+        if stream is not None and (
+            batch.sampling_params.quality != "lossless"
+            or self._cache_dit_requested_for_batch(batch)
+        ):
+            raise ValueError(
+                "MAGI-2 expert streaming requires --quality lossless --enable-cache-dit false"
+            )
         if server_args.tp_size > 1 and (
             self._cache_dit_requested_for_batch(batch)
             or batch.sampling_params.quality == "exact"
@@ -945,6 +957,7 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         batch.extra["_magi2_has_video_ref"] = bool(conditions.get("ref_videos"))
         try:
             with (
+                stream.session() if stream is not None else nullcontext(),
                 self.progress_bar(
                     total=len(times), batch=batch, desc="MAGI-2 denoising"
                 ) as bar,
@@ -965,7 +978,8 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 )
                 bcg_runner = (
                     self._maybe_get_bcg_runner(transformer)
-                    if self._can_use_bcg(
+                    if stream is None
+                    and self._can_use_bcg(
                         transformer,
                         step_plan=step_plan,
                         enable_breakable_cuda_graph=server_args.enable_breakable_cuda_graph,
