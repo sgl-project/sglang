@@ -31,12 +31,24 @@ enum LaunchFlags : uint32_t {
   // Push with one multicast store to the plane's multicast VA instead of one unicast store per rank (the host picks
   // this instantiation when the plane has a multicast VA).
   MULTICAST = 4,
+  // A producer kernel (mxfp8_small_m_gemm_push 1-shot/2-shot) already pushed this
+  // rank's partial into this epoch's slots: the kernel only polls, reduces and runs the epilogue.
+  PRE_PUSHED = 8,
+  // Skip the initial PDLWaitPrimary before reading PushEpoch (deferred into FinalizeSum for non-pre-pushed MoE, or
+  // omitted for PRE_PUSHED where Lamport polling synchronizes with the producer). Callers must guarantee no preceding
+  // AR on the plane is still in flight and, with PRE_PUSHED, keep producer input buffers alive past the consumer's
+  // output allocations/launch so allocator reuse cannot overwrite live producer reads under PDL overlap.
+  PREFETCH_METADATA = 16,
 };
 
-// Geometry, workspace and launch of the 1-shot kernel, or with `kTwoShot` the 2-shot kernel (which ignores
-// `kFlags`), for one (world size, hidden, cluster size, PDL).
+// Geometry, workspace and launch of the 1-shot kernel, or with `kTwoShot` the 2-shot kernel (which honors
+// `PRE_PUSHED` and `PREFETCH_METADATA` while fixing multicast=false, trigger-after-push=false and occupancy=0),
+// for one (world size, hidden, cluster size, PDL).
 template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTwoShot>
 struct PushLauncher {
+  static constexpr bool kPdl = kUsePDL;
+  static constexpr bool kTwoShotMode = kTwoShot;
+
   template <uint32_t kFlags, Prologue PrologueT, Epilogue EpilogueT>
   static void launch(
       CommunicatorRef comm,
@@ -61,6 +73,8 @@ struct PushLauncher {
     const auto launch = [&](auto kernel) {
       LaunchKernel(grid, Tile::kNumThreads, device).enable_pdl(kUsePDL)(kernel, params);
     };
+    constexpr bool kPrefetchMetadata = kFlags & PREFETCH_METADATA;
+    constexpr bool kPrePushed = kFlags & PRE_PUSHED;
     if constexpr (kTwoShot) {
       constexpr auto kernel = fused_all_reduce_2shot<
           kWorldSize,
@@ -71,7 +85,9 @@ struct PushLauncher {
           /*kMulticast=*/false,
           /*kOccupancy=*/0,
           PrologueT,
-          EpilogueT>;
+          EpilogueT,
+          kPrefetchMetadata,
+          kPrePushed>;
       launch(kernel);
     } else {
       constexpr bool kTriggerAfterPush = kFlags & TRIGGER_AFTER_PUSH;
@@ -84,9 +100,11 @@ struct PushLauncher {
           kUsePDL,
           kTriggerAfterPush,
           kMulticast,
+          kPrePushed,
           kOccupancy,
           PrologueT,
-          EpilogueT>;
+          EpilogueT,
+          kPrefetchMetadata>;
       launch(kernel);
     }
   }
@@ -117,17 +135,32 @@ void launch_finalize(
     TensorView expanded_idx_to_permuted_idx,
     TensorView expert_weights,
     Optional<TensorView> shared_output,
-    const typename Epi::Params& epi) {
+    const typename Epi::Params& epi,
+    bool prefetch_metadata = false) {
   using Mode = SharedExpertMode;
-  if (shared_output.has_value()) {
-    using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::ADD>;
-    const auto pro =
-        Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, {});
-    Launcher::template launch<kFlags, Pro, Epi>(comm, shape, pro, epi);
+  auto invoke = [&]<uint32_t kF, typename Pro>(const typename Pro::Params& pro) {
+    if constexpr (!Launcher::kTwoShotMode) {
+      Launcher::template launch_multicast_if_available<kF, Pro, Epi>(comm, shape, pro, epi);
+    } else {
+      Launcher::template launch<kF, Pro, Epi>(comm, shape, pro, epi);
+    }
+  };
+  auto dispatch = [&]<uint32_t kF, bool kWaitMeta>() {
+    if (shared_output.has_value()) {
+      using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::ADD, kWaitMeta>;
+      const auto pro =
+          Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, {});
+      invoke.template operator()<kF, Pro>(pro);
+    } else {
+      using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::NONE, kWaitMeta>;
+      const auto pro = Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, {}, {});
+      invoke.template operator()<kF, Pro>(pro);
+    }
+  };
+  if (prefetch_metadata) {
+    dispatch.template operator()<kFlags | PREFETCH_METADATA, Launcher::kPdl>();
   } else {
-    using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::NONE>;
-    const auto pro = Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, {}, {});
-    Launcher::template launch<kFlags, Pro, Epi>(comm, shape, pro, epi);
+    dispatch.template operator()<kFlags, false>();
   }
 }
 
