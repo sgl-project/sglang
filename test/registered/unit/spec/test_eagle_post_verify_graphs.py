@@ -109,6 +109,7 @@ def _verify_kwargs(worker):
         eagle_worker_common.run_eagle_worker_verify(
             worker,
             batch=None,
+            verify_input=None,
             post_verify_graphs=worker._post_verify_graphs,
             simulated_acc_len_rng=worker._simulated_acc_len_rng,
         )

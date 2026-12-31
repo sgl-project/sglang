@@ -462,15 +462,15 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
             seq_lens_cpu=torch.tensor([4, 5]),
             seq_lens_sum=9,
             out_cache_loc=torch.arange(2),
-            spec_info=SimpleNamespace(
-                draft_token_num=1, positions=torch.tensor([3, 4])
-            ),
         )
         fwd_ver = ForwardBatch.init_new(
             batch=ver_batch,
             model_runner=runner,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             return_hidden_states_before_norm=False,
+            spec_info=SimpleNamespace(
+                draft_token_num=1, positions=torch.tensor([3, 4])
+            ),
         )
         self.assertIsNone(fwd_ver.bidir_blocks)
 

@@ -414,7 +414,7 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
         stashed.num_tokens_for_logprob_per_req = 1
         return stashed
 
-    def draft(self, batch: ScheduleBatch):
+    def draft(self, batch: ScheduleBatch, spec_info: FrozenKVMTPDraftInput):
         if batch.forward_mode.is_idle():
             return FrozenKVMTPVerifyInput.create_idle_input(
                 self.topk,
@@ -422,7 +422,6 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
                 self.speculative_num_draft_tokens,
             )
 
-        spec_info = batch.spec_info
         assert isinstance(spec_info, FrozenKVMTPDraftInput)
 
         # Per-iter bookkeeping (maybe_evict_swa, decode_batch_idx tick) is done
@@ -437,6 +436,7 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
         forward_batch = ForwardBatch.init_new(
             batch,
             self.draft_runner,
+            spec_info=spec_info,
             return_hidden_states_before_norm=False,
         )
         assert forward_batch.capture_hidden_mode == CaptureHiddenMode.LAST
@@ -645,7 +645,9 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
             bonus_tokens, last_hidden
         )
 
-    def forward_batch_generation(self, batch: ScheduleBatch, on_publish=None):
+    def forward_batch_generation(
+        self, batch: ScheduleBatch, on_publish=None, *, spec_info=None
+    ):
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             batch_output = self.target_worker.forward_batch_generation(
                 batch, capture_hidden_mode=CaptureHiddenMode.FULL
@@ -669,16 +671,15 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
                 )
                 return batch_output
         else:
-            if batch.spec_info is None:
-                batch.spec_info = self._idle_seed()
+            if spec_info is None:
+                spec_info = self._idle_seed()
             with (
                 draft_scope(self.draft_parallel_layout),
                 spec_stage_span("draft"),
             ):
-                verify_input = self.draft(batch)
+                verify_input = self.draft(batch, spec_info)
             assert verify_input.is_verify_input()
-            batch.spec_info = verify_input
-            batch_output = self.verify(batch)
+            batch_output = self.verify(batch, verify_input)
             # Publish before draft-extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
@@ -693,10 +694,16 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
 
             return batch_output
 
-    def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None):
+    def verify(
+        self,
+        batch: ScheduleBatch,
+        verify_input: FrozenKVMTPVerifyInput,
+        pp_proxy_tensors=None,
+    ):
         return run_eagle_worker_verify(
             self,
             batch,
+            verify_input,
             pp_proxy_tensors=pp_proxy_tensors,
             post_verify_graphs=self._post_verify_graphs,
             simulated_acc_len_rng=self._simulated_acc_len_rng,

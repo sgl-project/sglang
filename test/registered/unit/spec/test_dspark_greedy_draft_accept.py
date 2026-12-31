@@ -181,7 +181,7 @@ class TestGreedyDraftAccept(CustomTestCase):
                 sampling_info=SimpleNamespace(
                     facts=SamplingFacts(),
                 ),
-                draft_input=None,
+                prep=None,
                 gamma=GAMMA,
                 verify_num_draft_tokens=GAMMA + 1,
             )
@@ -254,7 +254,7 @@ class TestAcceptSamplingPrimitives(CustomTestCase):
                 target_logits=target_logits,
                 draft_probs=draft_probs,
                 sampling_info=sampling_info,
-                draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+                prep=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
                 gamma=GAMMA,
                 verify_num_draft_tokens=rows,
                 uniform_samples=u,
@@ -303,7 +303,7 @@ class TestAcceptSamplingPrimitives(CustomTestCase):
             draft_probs=torch.tensor(
                 [[[0.2, 0.8, 0.0, 0.0], [0.2, 0.0, 0.8, 0.0]]] * bs
             ),
-            draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+            prep=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
             gamma=gamma,
             verify_num_draft_tokens=width,
         )

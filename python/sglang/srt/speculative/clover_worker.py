@@ -32,6 +32,7 @@ from sglang.srt.speculative.clover_utils import (
     clover_accept_tokens,
     clover_correct_drafts,
 )
+from sglang.srt.speculative.spec_info import require_bonus_tokens
 from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
 from sglang.srt.utils.async_probe import sanitize_nan_logits
 
@@ -235,7 +236,9 @@ class CloverWorker(BaseSpecWorker):
         return self._accept_graph_outputs
 
     @torch.no_grad()
-    def forward_batch_generation(self, batch, on_publish=None, pp_proxy_tensors=None):
+    def forward_batch_generation(
+        self, batch, on_publish=None, pp_proxy_tensors=None, *, spec_info=None
+    ):
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             result = self.target_worker.forward_batch_generation(
                 batch, pp_proxy_tensors=pp_proxy_tensors
@@ -251,9 +254,6 @@ class CloverWorker(BaseSpecWorker):
 
         bs = batch.batch_size()
         width = self.block_size
-        state = batch.spec_info
-        if not isinstance(state, CloverDraftInput):
-            raise RuntimeError("CLOVER decode requires pending tokens from prefill")
         if bs == 0:
             empty = torch.empty(0, device=self.device, dtype=torch.int64)
             return GenerationBatchResult(
@@ -263,6 +263,9 @@ class CloverWorker(BaseSpecWorker):
                 next_draft_input=CloverDraftInput.from_tokens(empty, empty),
                 speculative_num_draft_tokens=width,
             )
+        bonus_tokens = require_bonus_tokens(
+            spec_info, "CLOVER decode requires pending tokens from prefill"
+        )
         step_penalties = batch.sampling_info.penalties
         penalties = (
             step_penalties.logit_penalties() if step_penalties is not None else None
@@ -288,7 +291,7 @@ class CloverWorker(BaseSpecWorker):
         block = torch.full(
             (bs, width), self.mask_id, device=self.device, dtype=torch.int64
         )
-        block[:, 0].copy_(state.bonus_tokens)
+        block[:, 0].copy_(bonus_tokens)
         draft_fb = self._preview_batch(batch, block, positions, cache_loc, plan)
         candidates = self._draft(
             draft_fb,

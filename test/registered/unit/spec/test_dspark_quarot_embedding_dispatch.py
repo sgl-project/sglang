@@ -114,7 +114,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                             is_extend_in_batch=False,
                             dp_spec_prefill_coordination_applied=False,
                         ),
-                        draft_input=SimpleNamespace(bonus_tokens=torch.tensor([1, 2])),
+                        bonus_tokens=torch.tensor([1, 2]),
                         verify_window=SimpleNamespace(
                             positions_2d=torch.tensor([[5, 6, 7], [9, 10, 11]]),
                             verify_cache_loc_2d=torch.arange(6).reshape(2, 3),

@@ -8,7 +8,7 @@ from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_spec
-from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
+from sglang.srt.speculative.spec_info import SpecDecodePrep, SpecInput, SpecInputType
 
 
 def resolve_uno_forward_width() -> int:
@@ -38,14 +38,6 @@ class UnoDraftInput(SpecInput):
     topk_index: ClassVar[Optional[torch.Tensor]] = None
     hidden_states: ClassVar[Optional[torch.Tensor]] = None
 
-    # Host-side upper bound for the allocator mapping prepared for this step.
-    reserved_seq_lens_cpu: Optional[torch.Tensor] = None
-    reserved_seq_lens_sum: Optional[int] = None
-
-    # Sampling metadata prepared before either internal forward.
-    max_top_k: int = 1
-    uniform_top_k_value: Optional[int] = None
-
     def __post_init__(self):
         super().__init__(SpecInputType.UNO_STATE)
 
@@ -60,112 +52,93 @@ class UnoDraftInput(SpecInput):
     def tail_width(self) -> int:
         return self.forward_width + 1
 
-    @classmethod
-    def create_idle_input(
-        cls,
-        *,
-        device,
-        forward_width: int,
-    ) -> "UnoDraftInput":
-        return cls(
-            bonus_tokens=torch.empty(
-                (0,),
-                dtype=torch.int64,
-                device=device,
-            ),
-            new_seq_lens=torch.empty(
-                (0,),
-                dtype=torch.int64,
-                device=device,
-            ),
-            forward_width=forward_width,
-        )
 
-    def prepare_for_decode(self, batch: ScheduleBatch) -> None:
-        batch.maybe_evict_swa()
+def uno_prepare_for_decode(batch: ScheduleBatch) -> SpecDecodePrep:
+    batch.maybe_evict_swa()
 
-        batch_size = batch.batch_size()
-        if batch_size == 0:
-            return
+    batch_size = batch.batch_size()
+    if batch_size == 0:
+        return SpecDecodePrep()
 
-        committed_lengths: list[int] = []
+    committed_lengths: list[int] = []
 
-        max_top_k = 1
-        uniform_top_k_value = None
-        uniform_top_k = True
+    max_top_k = 1
+    uniform_top_k_value = None
+    uniform_top_k = True
 
-        for index, req in enumerate(batch.reqs):
-            if req.kv is None:
-                raise RuntimeError("UNO decode request has no KV allocation.")
+    for index, req in enumerate(batch.reqs):
+        if req.kv is None:
+            raise RuntimeError("UNO decode request has no KV allocation.")
 
-            committed = int(req.kv.kv_committed_len)
-            allocated = int(req.kv.kv_allocated_len)
+        committed = int(req.kv.kv_committed_len)
+        allocated = int(req.kv.kv_allocated_len)
 
-            if allocated < committed:
-                raise RuntimeError(
-                    "UNO encountered an invalid KV watermark: "
-                    f"committed={committed}, allocated={allocated}."
-                )
+        if allocated < committed:
+            raise RuntimeError(
+                "UNO encountered an invalid KV watermark: "
+                f"committed={committed}, allocated={allocated}."
+            )
 
-            committed_lengths.append(committed)
+        committed_lengths.append(committed)
 
-            top_k = int(req.sampling_params.top_k)
-            max_top_k = max(max_top_k, top_k)
-            if index == 0:
-                uniform_top_k_value = top_k
-            elif uniform_top_k and top_k != uniform_top_k_value:
-                uniform_top_k = False
+        top_k = int(req.sampling_params.top_k)
+        max_top_k = max(max_top_k, top_k)
+        if index == 0:
+            uniform_top_k_value = top_k
+        elif uniform_top_k and top_k != uniform_top_k_value:
+            uniform_top_k = False
 
-        self.max_top_k = max_top_k
-        self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
+    allocated_lens, target_lens, num_new_tokens = decode_alloc_targets(
+        batch.reqs, page_size=batch.token_to_kv_pool_allocator.page_size
+    )
 
-        allocated_lens, target_lens, num_new_tokens = decode_alloc_targets(
-            batch.reqs, page_size=batch.token_to_kv_pool_allocator.page_size
-        )
+    current_cpu = torch.tensor(
+        allocated_lens,
+        dtype=torch.int32,
+        device="cpu",
+    )
+    next_cpu = torch.tensor(
+        target_lens,
+        dtype=torch.int32,
+        device="cpu",
+    )
+    current_device = current_cpu.to(
+        batch.device,
+        non_blocking=True,
+    )
+    next_device = next_cpu.to(
+        batch.device,
+        non_blocking=True,
+    )
 
-        current_cpu = torch.tensor(
-            allocated_lens,
-            dtype=torch.int32,
-            device="cpu",
-        )
-        next_cpu = torch.tensor(
-            target_lens,
-            dtype=torch.int32,
-            device="cpu",
-        )
-        current_device = current_cpu.to(
-            batch.device,
-            non_blocking=True,
-        )
-        next_device = next_cpu.to(
-            batch.device,
-            non_blocking=True,
-        )
+    alloc_for_spec_decode(
+        batch.tree_cache,
+        batch.req_to_token_pool,
+        reqs=batch.reqs,
+        req_pool_indices=batch.req_pool_indices,
+        cur_kv_lens=current_device,
+        cur_kv_lens_cpu=current_cpu,
+        nxt_kv_lens=next_device,
+        nxt_kv_lens_cpu=next_cpu,
+        num_needed_tokens=num_new_tokens,
+        batch=batch,
+    )
 
-        alloc_for_spec_decode(
-            batch.tree_cache,
-            batch.req_to_token_pool,
-            reqs=batch.reqs,
-            req_pool_indices=batch.req_pool_indices,
-            cur_kv_lens=current_device,
-            cur_kv_lens_cpu=current_cpu,
-            nxt_kv_lens=next_device,
-            nxt_kv_lens_cpu=next_cpu,
-            num_needed_tokens=num_new_tokens,
-            batch=batch,
-        )
+    for req in batch.reqs:
+        req.decode_batch_idx += 1
 
-        for req in batch.reqs:
-            req.decode_batch_idx += 1
-
-        batch.seq_lens_cpu = torch.tensor(
-            committed_lengths,
-            dtype=torch.int64,
-            device="cpu",
-        )
-        batch.seq_lens_sum = sum(committed_lengths)
-        self.reserved_seq_lens_cpu = next_cpu
-        self.reserved_seq_lens_sum = sum(target_lens)
+    batch.seq_lens_cpu = torch.tensor(
+        committed_lengths,
+        dtype=torch.int64,
+        device="cpu",
+    )
+    batch.seq_lens_sum = sum(committed_lengths)
+    return SpecDecodePrep(
+        reserved_kv_lens_cpu=next_cpu,
+        reserved_kv_lens_sum=sum(target_lens),
+        max_top_k=max_top_k,
+        uniform_top_k_value=uniform_top_k_value if uniform_top_k else None,
+    )
 
 
 @dataclass

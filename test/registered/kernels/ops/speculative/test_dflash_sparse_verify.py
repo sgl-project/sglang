@@ -159,7 +159,7 @@ def _dense_selector_accept(
         target_logits=full,
         draft_probs=draft_probs,
         sampling_info=sampling_info,
-        draft_input=draft_input,
+        prep=draft_input,
         gamma=block - 1,
         verify_num_draft_tokens=block,
     )

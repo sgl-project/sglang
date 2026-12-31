@@ -87,6 +87,7 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_block_spec_info,
     make_draft_input_v2,
 )
+from sglang.srt.speculative.spec_info import SpecDecodePrep, require_bonus_tokens
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_LEN,
@@ -146,12 +147,14 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         batch: ScheduleBatch,
         on_publish=None,
         pp_proxy_tensors=None,
+        *,
+        spec_info=None,
     ) -> GenerationBatchResult:
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             return self._forward_prefill(batch, on_publish)
         if batch.forward_mode.is_idle():
             return self._forward_idle(on_publish)
-        return self._forward_decode(batch, on_publish)
+        return self._forward_decode(batch, on_publish, spec_info)
 
     def _begin_prefill(self, batch):
         pass
@@ -205,7 +208,7 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         )
 
     def _prepare_verify_batch(
-        self, batch, draft_input, *, verify_ids, verify_slots, positions
+        self, batch, prep: SpecDecodePrep, *, verify_ids, verify_slots, positions
     ):
         width = self.block_size
         batch.out_cache_loc = verify_slots.flatten()
@@ -221,9 +224,9 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
             if seq_lens_cpu is not None:
                 batch.seq_lens_cpu = seq_lens_cpu + width
                 batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
-            elif draft_input.nxt_kv_lens_cpu is not None:
-                batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
-                batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
+            elif prep.reserved_kv_lens_cpu is not None:
+                batch.seq_lens_cpu = prep.reserved_kv_lens_cpu
+                batch.seq_lens_sum = int(prep.reserved_kv_lens_sum)
             forward_batch, _ = verify_input.prepare_for_verify(
                 batch, self.target_worker, defer_metadata_init=True
             )
@@ -236,12 +239,12 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
             batch=None, forward_batch=forward_batch, is_verify=True
         )
 
-    def _forward_decode(self, batch: ScheduleBatch, on_publish):
-        draft_input = batch.spec_info
-        if not isinstance(draft_input, DFlashDraftInputV2):
-            raise RuntimeError(self._draft_input_error)
+    def _forward_decode(self, batch: ScheduleBatch, on_publish, spec_info):
+        bonus_tokens = require_bonus_tokens(spec_info, self._draft_input_error)
+        assert batch.spec_decode_prep is not None
+        prep = batch.spec_decode_prep
         prefix_lens = batch.seq_lens
-        target_out, candidates, verify = self._verify(batch, draft_input)
+        target_out, candidates, verify = self._verify(batch, bonus_tokens, prep)
         logits_output = target_out.logits_output
         if verify is None:
             logits, info = logits_output.next_token_logits, None
@@ -259,7 +262,7 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
             candidates=candidates,
             next_token_logits=logits,
             sampling_info=info,
-            draft_input=draft_input,
+            prep=prep,
         )
         accept_tokens, accept_lens = block_accept_tokens(
             candidates, num_correct_drafts, bonus_tokens
@@ -315,7 +318,9 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
             kv_weight_version_record=target_out.kv_weight_version_record,
         )
 
-    def _accept(self, *, candidates, next_token_logits, sampling_info, draft_input):
+    def _accept(
+        self, *, candidates, next_token_logits, sampling_info, prep: SpecDecodePrep
+    ):
         if (
             sampling_info is not None
             and not sampling_info.facts.all_greedy
@@ -326,8 +331,8 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
                     candidates=candidates,
                     next_token_logits=next_token_logits,
                     sampling_info=sampling_info,
-                    max_top_k=draft_input.max_top_k,
-                    uniform_top_k_value=draft_input.uniform_top_k_value,
+                    max_top_k=prep.max_top_k,
+                    uniform_top_k_value=prep.uniform_top_k_value,
                 )
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, num_correct_drafts)
@@ -346,7 +351,7 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
 class DFlyWorkerV2(_BaseDFlyWorkerV2):
     """Hy4-Flash embeds its draft and binds sampling before launching the target."""
 
-    _draft_input_error = "DFLY expects DFlashDraftInputV2 on the running batch"
+    _draft_input_error = "DFLY expects bonus_tokens in spec_info"
 
     def _init_draft(self, gpu_id, nccl_port):
         self.device = self.model_runner.device
@@ -447,7 +452,7 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
             topk=self._topk_capture[:, :bs],
         )
 
-    def _verify(self, batch, draft_input):
+    def _verify(self, batch, bonus_tokens: torch.Tensor, prep: SpecDecodePrep):
         batch.seq_lens.record_stream(torch.cuda.current_stream())
         bs = len(batch.seq_lens)
         width = self.block_size
@@ -456,11 +461,11 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
         verify = self.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(candidates)
         )
-        verify_forward_batch = self._prepare_verify(batch, draft_input)
+        verify_forward_batch = self._prepare_verify(batch, bonus_tokens, prep)
         return self._run_target(verify_forward_batch), candidates, verify
 
     def _prepare_verify(
-        self, batch: ScheduleBatch, draft_input: DFlashDraftInputV2
+        self, batch: ScheduleBatch, bonus_tokens: torch.Tensor, prep: SpecDecodePrep
     ) -> ForwardBatch:
         bs = len(batch.seq_lens)
         width = self.block_size
@@ -470,11 +475,11 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
             dtype=torch.int64,
             device=self.device,
         )
-        block_ids[:, 0] = draft_input.bonus_tokens
+        block_ids[:, 0] = bonus_tokens
         positions = batch.seq_lens.to(torch.int64)[:, None] + self._block_offsets
         return self._prepare_verify_batch(
             batch,
-            draft_input,
+            prep,
             verify_ids=block_ids,
             verify_slots=self._allocate_verify_slots(batch),
             positions=positions,
@@ -1011,10 +1016,12 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
         batch: ScheduleBatch,
         on_publish=None,
         pp_proxy_tensors=None,
+        *,
+        spec_info=None,
     ) -> GenerationBatchResult:
         # Publish only once the generation and committed length have been recorded.
         result = super().forward_batch_generation(
-            batch, pp_proxy_tensors=pp_proxy_tensors
+            batch, pp_proxy_tensors=pp_proxy_tensors, spec_info=spec_info
         )
         if on_publish is not None:
             on_publish(result.new_seq_lens)
@@ -1039,18 +1046,20 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
             ),
         )
 
-    def _verify(self, batch, draft_input):
+    def _verify(self, batch, bonus_tokens: torch.Tensor, prep: SpecDecodePrep):
         bs = batch.batch_size()
         block_size = self.block_size
         verify_slots = self._allocate_verify_slots(batch).view(bs, block_size)
         live = self._live_rows(batch)
-        bonus_tokens = draft_input.bonus_tokens
         self._wait_for_target_hicache_load(batch)
         # The target drafts into the remaining columns before embedding.
         verify_ids = bonus_tokens.new_zeros((bs, block_size), dtype=torch.int64)
         verify_ids[:, 0].copy_(bonus_tokens)
         verify_forward_batch = self._prepare_verify(
-            batch, verify_ids=verify_ids.flatten(), verify_slots=verify_slots
+            batch,
+            prep,
+            verify_ids=verify_ids.flatten(),
+            verify_slots=verify_slots,
         )
         self._execution.stage(live=live)
         self._capture.begin(num_rows=bs * block_size)
@@ -1067,13 +1076,14 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
     def _prepare_verify(
         self,
         batch: ScheduleBatch,
+        prep: SpecDecodePrep,
         *,
         verify_ids: torch.Tensor,
         verify_slots: torch.Tensor,
     ) -> ForwardBatch:
         return self._prepare_verify_batch(
             batch,
-            batch.spec_info,
+            prep,
             verify_ids=verify_ids,
             verify_slots=verify_slots,
             positions=dfly_verify_positions(

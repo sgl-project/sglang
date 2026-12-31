@@ -99,6 +99,7 @@ class DFlashRuntime(Protocol):
         batch: ScheduleBatch,
         *,
         on_publish: Optional[Callable[..., None]],
+        spec_info: Any = None,
     ) -> Optional[GenerationBatchResult]:
         """The decode branch of ``forward_batch_generation``. None, decided alike on
         every TP rank before any launch, runs SGLang's round. A runtime that binds
@@ -333,7 +334,7 @@ class DFlashBinding:
             candidates=candidates,
             next_token_logits=next_token_logits,
             sampling_info=sampling_info,
-            draft_input=draft_input,
+            prep=draft_input,
             prefix_lens=prefix_lens,
             bs=candidates.shape[0],
             target_predict=target_predict,

@@ -415,7 +415,7 @@ class TboDPAttentionPreparer:
 
         if local_batch is not None:
             token_num_per_seq = get_token_num_per_seq(
-                forward_mode=local_batch.forward_mode, spec_info=local_batch.spec_info
+                forward_mode=local_batch.forward_mode
             )
 
             if (

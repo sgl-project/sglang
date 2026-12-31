@@ -14,7 +14,6 @@ from sglang.kernels.ops.speculative.dflash import (
 )
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.environ import envs
-from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
     _dflash_top_p_renorm_prob,
     _get_or_create_chain_verify_buffers,
@@ -24,6 +23,7 @@ from sglang.srt.utils import is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+    from sglang.srt.speculative.spec_info import SpecDecodePrep
 
 try:
     from sglang.kernels.ops.speculative.dspark.dspark_accept_split import (
@@ -51,7 +51,7 @@ def accept_sampling(
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
-    draft_input: DFlashDraftInputV2,
+    prep: SpecDecodePrep,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
@@ -67,7 +67,7 @@ def accept_sampling(
         target_logits=target_logits,
         draft_probs=draft_probs,
         sampling_info=sampling_info,
-        draft_input=draft_input,
+        prep=prep,
         gamma=gamma,
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
@@ -85,7 +85,7 @@ def accept_sampling_triton(
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
-    draft_input: DFlashDraftInputV2,
+    prep: SpecDecodePrep,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
@@ -101,7 +101,7 @@ def accept_sampling_triton(
         target_logits=target_logits,
         draft_probs=draft_probs,
         sampling_info=sampling_info,
-        draft_input=draft_input,
+        prep=prep,
         gamma=gamma,
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
@@ -209,7 +209,7 @@ def _accept_sampling_core(
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
     sampling_info: SamplingBatchInfo | _RequestSlice,
-    draft_input: DFlashDraftInputV2,
+    prep: SpecDecodePrep,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
@@ -311,8 +311,8 @@ def _accept_sampling_core(
                 sampling_info=sampling_info,
                 draft_token_num=verify_num_draft_tokens,
                 bs=bs,
-                max_top_k=draft_input.max_top_k,
-                uniform_top_k_value=draft_input.uniform_top_k_value,
+                max_top_k=prep.max_top_k,
+                uniform_top_k_value=prep.uniform_top_k_value,
             )
     (
         retrieve_index,
@@ -362,7 +362,7 @@ def _dispatch_accept_sampling(
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
-    draft_input: DFlashDraftInputV2,
+    prep: SpecDecodePrep,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
@@ -386,7 +386,7 @@ def _dispatch_accept_sampling(
             target_logits=target_logits,
             draft_probs=draft_probs,
             sampling_info=sampling_info,
-            draft_input=draft_input,
+            prep=prep,
             gamma=gamma,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
@@ -399,7 +399,7 @@ def _dispatch_accept_sampling(
         target_logits=target_logits,
         draft_probs=draft_probs,
         sampling_info=sampling_info,
-        draft_input=draft_input,
+        prep=prep,
         gamma=gamma,
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
@@ -487,7 +487,7 @@ def _accept_sampling_rows(
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
-    draft_input: DFlashDraftInputV2,
+    prep: SpecDecodePrep,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
@@ -515,7 +515,7 @@ def _accept_sampling_rows(
             sampling_seeds=None if seed is None else seed[start:end],
             facts=sampling_info.facts,
         ),
-        draft_input=draft_input,
+        prep=prep,
         gamma=gamma,
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=(
@@ -534,7 +534,7 @@ def _accept_sampling_split(
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
-    draft_input: DFlashDraftInputV2,
+    prep: SpecDecodePrep,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
@@ -564,7 +564,7 @@ def _accept_sampling_split(
             target_logits=target_logits,
             draft_probs=draft_probs,
             sampling_info=sampling_info,
-            draft_input=draft_input,
+            prep=prep,
             gamma=gamma,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,

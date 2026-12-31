@@ -687,7 +687,6 @@ class DMTPWorkerV2(DFlashWorkerV2):
     def _keep_batch(self, batch):
         fields = (
             "input_ids",
-            "spec_info",
             "forward_mode",
             "prefix_lens",
             "extend_lens",

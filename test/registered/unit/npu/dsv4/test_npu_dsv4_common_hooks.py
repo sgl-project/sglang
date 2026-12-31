@@ -146,7 +146,6 @@ class TestMaybeBuildVerifyBundle(CustomTestCase):
             ),
             req_pool_indices_cpu=torch.tensor([0]),
             seq_lens_cpu=torch.tensor([4]),
-            spec_info=None,
             out_cache_loc=torch.tensor([3, 4, 7, 8]),
             token_to_kv_pool_allocator=SimpleNamespace(
                 translate_loc_from_full_to_swa=MagicMock(
@@ -184,14 +183,14 @@ class TestMaybeBuildVerifyBundle(CustomTestCase):
 
     def test_ragged_verify_lens_cpu(self):
         ragged = SimpleNamespace(verify_lens_cpu=[2])
-        batch = self._batch(spec_info=SimpleNamespace(ragged_verify_layout=ragged))
-        out = h.maybe_build_dsv4_verify_bundle(batch, 2)
+        batch = self._batch()
+        out = h.maybe_build_dsv4_verify_bundle(batch, 2, ragged_verify_layout=ragged)
         self.assertIsInstance(out, DSV4OutCacheLoc)
 
     def test_ragged_verify_lens_device(self):
         ragged = SimpleNamespace(verify_lens_cpu=None, verify_lens=torch.tensor([2]))
-        batch = self._batch(spec_info=SimpleNamespace(ragged_verify_layout=ragged))
-        out = h.maybe_build_dsv4_verify_bundle(batch, 2)
+        batch = self._batch()
+        out = h.maybe_build_dsv4_verify_bundle(batch, 2, ragged_verify_layout=ragged)
         self.assertIsInstance(out, DSV4OutCacheLoc)
 
 

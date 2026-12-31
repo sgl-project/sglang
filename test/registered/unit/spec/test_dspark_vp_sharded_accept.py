@@ -58,7 +58,7 @@ class TestDsparkVpShardedAccept(CustomTestCase):
                     vocab_shard=shard,
                 ),
                 sampling_info=sampling_info,
-                draft_input=None,
+                prep=None,
                 gamma=2,
                 verify_num_draft_tokens=3,
                 rejection_noise=make_rejection_noise(11, "cpu"),
@@ -289,7 +289,7 @@ class TestDsparkVpShardedAccept(CustomTestCase):
                             target_logits=target[:, start:end].contiguous(),
                             draft_block=block,
                             sampling_info=SimpleNamespace(facts=SamplingFacts()),
-                            draft_input=None,
+                            prep=None,
                             gamma=slots - 1,
                             verify_num_draft_tokens=slots,
                             cutoff_layout=(

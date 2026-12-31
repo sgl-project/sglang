@@ -504,7 +504,7 @@ from sglang.srt.speculative.dfly_validation import (
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.uno_validation import validate_uno_request
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
@@ -3512,11 +3512,10 @@ class Scheduler(
 
     def resolve_forward_inputs(
         self, batch: ScheduleBatch, future_map: Optional[FutureMap]
-    ) -> None:
+    ) -> Optional[SpecInput | RelayPayload]:
         if self.uocr_runtime is not None:
-            self.uocr_runtime.resolve_forward_inputs(batch, future_map)
-            return
-        resolve_forward_inputs(batch, future_map)
+            return self.uocr_runtime.resolve_forward_inputs(batch, future_map)
+        return resolve_forward_inputs(batch, future_map)
 
     def init_request_receiver(self) -> None:
         self.request_receiver = SchedulerRequestReceiver(
@@ -6845,7 +6844,7 @@ class Scheduler(
         # NOTE: - for all future tensors, we shall always read from future map
         #       - for all non-future tensors (produced only by schedule stream),
         #       we shall keep its reference not being release during all the forwarding pass
-        # Snapshot all fields: spec V2 rebinds seq_lens / spec_info mid-forward.
+        # Snapshot all fields: spec V2 rebinds seq_lens / forward_mode mid-forward.
         attr_snapshot = schedule_batch_field_values(batch)
         self.batch_record_ct = (self.batch_record_ct + 1) % 2
         # List (not tuple) so that workers can register additional refs via
@@ -6857,7 +6856,7 @@ class Scheduler(
         """Make SB transactional across one forward (overlap and non-overlap).
 
         1. Snapshot SB fields so V2's mid-forward mutations (forward_mode /
-           input_ids / seq_lens / spec_info / ...) can be undone. Non-spec
+           input_ids / seq_lens / ...) can be undone. Non-spec
            mutates no SB fields during forward (sampling_info is frozen).
         2. (overlap=True only) Pin (batch, snapshot) into batch_record_buf
            for 2 iters so GPU tensors in the snapshot survive the caching
@@ -6991,8 +6990,9 @@ class Scheduler(
                     # post-forward must not un-consume staging.
                     if batch.is_dllm():
                         resolve_dllm_inputs(batch)
+                        spec_info = None
                     else:
-                        self.resolve_forward_inputs(batch, self.future_map)
+                        spec_info = self.resolve_forward_inputs(batch, self.future_map)
                     if checker is not None:
                         checker.on_inputs_resolved(batch)
 
@@ -7007,6 +7007,7 @@ class Scheduler(
                             fwd_kwargs["on_publish"] = partial(
                                 self.future_map.publish, req_pool_indices
                             )
+                            fwd_kwargs["spec_info"] = spec_info
 
                         # FIXME: pp is not compatible with overlap
                         batch_result = self.active_worker.forward_batch_generation(
@@ -7052,21 +7053,23 @@ class Scheduler(
                             self._copy_result_to_cpu(batch_result, batch)
 
                 batch.input_ids = None
-                batch.spec_info = None
+                batch.spec_decode_prep = None
             elif not batch.spec_algorithm.is_none():
                 is_verify_round = get_parallel().pp_size > 1 and not (
                     batch.forward_mode.is_extend() or batch.is_extend_in_batch
                 )
-                if is_verify_round:
+                spec_info = (
                     self._pp_spec_rebuild_verify_input(batch)
+                    if is_verify_round
+                    else self.resolve_forward_inputs(batch, self.future_map)
+                )
+                if checker is not None:
+                    checker.on_inputs_resolved(batch)
                 if not self.pp_group.is_last_rank:
                     # PP+spec: non-last stages run only their model chunk on
                     # the verify-shaped batch; sampling, accept and draft all
                     # live on the last stage. The plain tp_worker path already
                     # returns pp_hidden_states_proxy_tensors for relay.
-                    self.resolve_forward_inputs(batch, self.future_map)
-                    if checker is not None:
-                        checker.on_inputs_resolved(batch)
                     if is_verify_round:
                         from sglang.srt.speculative.eagle_utils import (
                             eagle_prepare_for_verify,
@@ -7080,7 +7083,7 @@ class Scheduler(
                         with self._forward_isolation(batch, overlap=False):
                             verify_forward_batch, can_run_cuda_graph = (
                                 eagle_prepare_for_verify(
-                                    batch.spec_info,
+                                    spec_info,
                                     self.req_to_token_pool,
                                     batch,
                                     self.tp_worker,
@@ -7102,23 +7105,23 @@ class Scheduler(
                         )
                     else:
                         batch_result = self.active_worker.forward_batch_generation(
-                            batch, pp_proxy_tensors=pp_proxy_tensors
+                            batch,
+                            pp_proxy_tensors=pp_proxy_tensors,
+                            spec_info=spec_info,
                         )
                     batch.input_ids = None
-                    batch.spec_info = None
+                    batch.spec_decode_prep = None
                 else:
-                    self.resolve_forward_inputs(batch, self.future_map)
-                    if checker is not None:
-                        checker.on_inputs_resolved(batch)
                     with self._forward_isolation(batch, overlap=False):
                         batch_result = self.active_worker.forward_batch_generation(
-                            batch, pp_proxy_tensors=pp_proxy_tensors
+                            batch,
+                            pp_proxy_tensors=pp_proxy_tensors,
+                            spec_info=spec_info,
                         )
                     if get_parallel().pp_size == 1:
                         self._relay_forward_payload(
                             batch, batch.req_pool_indices, batch_result
                         )
-                    batch.spec_info = None
                     new_seq_lens = batch_result.new_seq_lens
                     # Extend rounds return batch.seq_lens itself; copying it back
                     # would block the scheduler until the whole forward has run.
@@ -7128,6 +7131,7 @@ class Scheduler(
                             batch.seq_lens_cpu = new_seq_lens.to("cpu")
                             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
                     batch.input_ids = None  # rebuilt next iter from draft_token
+                    batch.spec_decode_prep = None
                     self.update_cache_from_scheduler(batch, batch_result)
                     # Only the last PP rank owns real results requiring D2H; other ranks
                     # consume device tensors rebuilt from the output ring.

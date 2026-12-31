@@ -112,7 +112,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
-    from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
+    from sglang.srt.speculative.spec_info import SpecDecodePrep, SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
 
@@ -615,9 +615,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Sampling info
     sampling_info: SamplingBatchInfo = None
 
-    # Speculative decoding
-    # spec_info: Optional[SpecInput] = None
-    spec_info: Optional[SpecInput] = None
+    # Intra-step decode prep for block-verify / UNO speculative algorithms.
+    spec_decode_prep: Optional[SpecDecodePrep] = None
 
     # Read-only views for the existing forward and verify interfaces.
     @property
@@ -1320,6 +1319,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.req_pool_indices_cpu = torch.empty(0, dtype=torch.int64)
         self.seq_lens_sum = 0
         self.extend_num_tokens = 0
+        self.spec_decode_prep = None
         # Workers launch some idle batches themselves, without the scheduler's builds.
         self.sampling_info = SamplingBatchInfo.empty(
             vocab_size=self.model_config.vocab_size, device=self.device
@@ -1328,6 +1328,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
         self._clear_tracking()
+        self.spec_decode_prep = None
         # Decode embeds the last output token via embed_tokens; clear the stale
         # prefill-time tensors so they don't leak into ForwardBatch.
         self.input_embeds = None
@@ -1562,7 +1563,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,
             spec_algorithm=self.spec_algorithm,
-            spec_info=self.spec_info,
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,
             dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
             dp_spec_prefill_coordination_prefills=self.dp_spec_prefill_coordination_prefills,

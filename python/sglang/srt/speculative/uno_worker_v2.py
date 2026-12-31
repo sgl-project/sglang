@@ -29,7 +29,11 @@ from sglang.srt.speculative.eagle_worker_common import (
     build_eagle_verify_input,
     run_eagle_verify,
 )
-from sglang.srt.speculative.spec_info import SpecInputType, SpeculativeAlgorithm
+from sglang.srt.speculative.spec_info import (
+    SpecInputType,
+    SpeculativeAlgorithm,
+    require_bonus_tokens,
+)
 from sglang.srt.speculative.spec_utils import get_plan_stream
 from sglang.srt.speculative.uno_cuda_graph_runner import (
     UnoDecodeCudaGraphRunner,
@@ -410,11 +414,16 @@ class UnoWorkerV2(BaseSpecWorker):
     def _forward_decode_tree(
         self,
         batch: ScheduleBatch,
+        spec_info,
         on_publish,
     ) -> GenerationBatchResult:
         """Run UNO's F-wide proposal pass, then native EAGLE Q-node verify."""
 
-        draft_state = batch.spec_info
+        bonus_tokens = require_bonus_tokens(
+            spec_info, "UNO decode expected bonus_tokens in spec_info."
+        )
+        assert batch.spec_decode_prep is not None
+        prep = batch.spec_decode_prep
 
         if batch.seq_lens.is_cuda:
             batch.seq_lens.record_stream(
@@ -423,7 +432,7 @@ class UnoWorkerV2(BaseSpecWorker):
 
         batch_size = len(batch.seq_lens)
         committed_seq_lens = batch.seq_lens.clone()
-        seed_tokens = draft_state.bonus_tokens.reshape(-1).to(
+        seed_tokens = bonus_tokens.reshape(-1).to(
             device=self.device,
             dtype=torch.int64,
         )
@@ -436,11 +445,11 @@ class UnoWorkerV2(BaseSpecWorker):
             )
             draft_seq_lens_cpu = committed_seq_lens_cpu + self.forward_width
             draft_seq_lens_sum = int(draft_seq_lens_cpu.sum())
-        elif draft_state.reserved_seq_lens_cpu is not None:
+        elif prep.reserved_kv_lens_cpu is not None:
             # This host tensor is a planning upper bound only.  The device
             # frontier below remains the exact committed length.
-            draft_seq_lens_cpu = draft_state.reserved_seq_lens_cpu
-            draft_seq_lens_sum = draft_state.reserved_seq_lens_sum
+            draft_seq_lens_cpu = prep.reserved_kv_lens_cpu
+            draft_seq_lens_sum = prep.reserved_kv_lens_sum
         else:
             draft_seq_lens_cpu = None
             draft_seq_lens_sum = None
@@ -492,8 +501,8 @@ class UnoWorkerV2(BaseSpecWorker):
                 seed_tokens=seed_tokens,
                 draft_logits=draft_logits,
                 sampling_info=sampling_info,
-                max_top_k=draft_state.max_top_k,
-                uniform_top_k_value=draft_state.uniform_top_k_value,
+                max_top_k=prep.max_top_k,
+                uniform_top_k_value=prep.uniform_top_k_value,
             )
 
         proposal = build_uno_tree_proposal(
@@ -531,7 +540,6 @@ class UnoWorkerV2(BaseSpecWorker):
             tree_mask_mode=default_tree_mask_mode(),
             device=self.device,
         )
-        verify_batch.spec_info = verify_input
         if self.plan_stream is not None:
             # C+1 was produced on the forward stream immediately above.  The
             # generic EAGLE path receives an older, already-visible frontier;
@@ -542,6 +550,7 @@ class UnoWorkerV2(BaseSpecWorker):
             )
         eagle_result = run_eagle_verify(
             verify_batch,
+            verify_input=verify_input,
             speculative_runtime_hooks=self._speculative_runtime_hooks,
             target_worker=self.target_worker,
             req_to_token_pool=self.model_runner.req_to_token_pool,
@@ -552,7 +561,7 @@ class UnoWorkerV2(BaseSpecWorker):
             num_draft_tokens=self.verify_width,
             device=self.device,
             finalize_tree_path=True,
-            uno_target_max_top_k=draft_state.max_top_k,
+            uno_target_max_top_k=prep.max_top_k,
         )
 
         packed = pack_uno_tree_result(
@@ -591,12 +600,17 @@ class UnoWorkerV2(BaseSpecWorker):
     def _forward_decode(
         self,
         batch: ScheduleBatch,
+        spec_info,
         on_publish,
     ) -> GenerationBatchResult:
         if self.tree_mode:
-            return self._forward_decode_tree(batch, on_publish)
+            return self._forward_decode_tree(batch, spec_info, on_publish)
 
-        draft_state = batch.spec_info
+        bonus_tokens = require_bonus_tokens(
+            spec_info, "UNO decode expected bonus_tokens in spec_info."
+        )
+        assert batch.spec_decode_prep is not None
+        prep = batch.spec_decode_prep
 
         if batch.seq_lens.is_cuda:
             batch.seq_lens.record_stream(
@@ -606,7 +620,7 @@ class UnoWorkerV2(BaseSpecWorker):
         batch_size = len(batch.seq_lens)
         committed_seq_lens = batch.seq_lens.clone()
 
-        seed_tokens = draft_state.bonus_tokens.reshape(-1).to(
+        seed_tokens = bonus_tokens.reshape(-1).to(
             device=self.device,
             dtype=torch.int64,
         )
@@ -620,14 +634,14 @@ class UnoWorkerV2(BaseSpecWorker):
             verify_seq_lens_cpu = committed_seq_lens_cpu + self.tail_width
             draft_seq_lens_sum = int(draft_seq_lens_cpu.sum())
             verify_seq_lens_sum = int(verify_seq_lens_cpu.sum())
-        elif draft_state.reserved_seq_lens_cpu is not None:
+        elif prep.reserved_kv_lens_cpu is not None:
             # Triton only needs a safe host planning bound. The allocator's
             # retained reservation avoids a D2H copy when FutureMap keeps the
             # exact committed frontier on GPU.
-            draft_seq_lens_cpu = draft_state.reserved_seq_lens_cpu
-            verify_seq_lens_cpu = draft_state.reserved_seq_lens_cpu
-            draft_seq_lens_sum = draft_state.reserved_seq_lens_sum
-            verify_seq_lens_sum = draft_state.reserved_seq_lens_sum
+            draft_seq_lens_cpu = prep.reserved_kv_lens_cpu
+            verify_seq_lens_cpu = prep.reserved_kv_lens_cpu
+            draft_seq_lens_sum = prep.reserved_kv_lens_sum
+            verify_seq_lens_sum = prep.reserved_kv_lens_sum
         else:
             draft_seq_lens_cpu = None
             verify_seq_lens_cpu = None
@@ -661,8 +675,8 @@ class UnoWorkerV2(BaseSpecWorker):
         )
         sampling_info = batch.sampling_info
         all_greedy = sampling_info.facts.all_greedy
-        max_top_k = draft_state.max_top_k
-        uniform_top_k_value = draft_state.uniform_top_k_value
+        max_top_k = prep.max_top_k
+        uniform_top_k_value = prep.uniform_top_k_value
         draft_result, candidates = self._run_draft_block(
             draft_forward_batch,
             need_top1=all_greedy,
@@ -744,6 +758,8 @@ class UnoWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
+        *,
+        spec_info=None,
     ) -> GenerationBatchResult:
         self._validate_batch(batch)
 
@@ -751,7 +767,7 @@ class UnoWorkerV2(BaseSpecWorker):
             return self._forward_prefill(batch, on_publish)
 
         if batch.forward_mode == ForwardMode.DECODE:
-            return self._forward_decode(batch, on_publish)
+            return self._forward_decode(batch, spec_info, on_publish)
 
         raise RuntimeError(
             f"UNO expected an EXTEND or DECODE batch, got {batch.forward_mode}."

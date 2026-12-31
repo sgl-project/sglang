@@ -1068,6 +1068,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         batch: ScheduleBatch,
         model_runner: ModelRunner,
         *,
+        spec_info: Optional[SpecInput] = None,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
         return_hidden_states_before_norm: bool,
         ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
@@ -1094,7 +1095,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
             capture_hidden_mode = get_required_capture_hidden_mode(
                 request_capture_hidden_mode,
-                batch.spec_info,
+                spec_info,
             )
 
         # extend-mode-only fields are None on decode/idle
@@ -1239,7 +1240,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             ),
             # Compound (carry their own device tensors)
             sampling_info=batch.sampling_info,
-            spec_info=batch.spec_info,
+            spec_info=spec_info,
             ragged_verify_layout=ragged_verify_layout,
         )
 
@@ -1706,7 +1707,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     ):
         ragged_layout = None
         if seq_positions is None:
-            seq_positions = batch.spec_info.positions
+            seq_positions = self.spec_info.positions
             ragged_layout = self.ragged_verify_layout
         base = compute_spec_mrope_positions(
             seq_positions,

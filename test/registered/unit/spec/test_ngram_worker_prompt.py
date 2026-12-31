@@ -44,13 +44,11 @@ class TestNgramWorkerPrompt(CustomTestCase):
                     req.output_ids = array("q", [4])
                     # This launch, plus the unprocessed last round when pending.
                     req.inflight_steps = 2 if last_round_pending else 1
-                    batch = SimpleNamespace(
-                        reqs=[req],
-                        spec_info=SimpleNamespace(
-                            accept_tokens=torch.tensor([5, 0, 0, 0]),
-                            accept_lens=torch.tensor([1]),
-                        ),
+                    spec_info = SimpleNamespace(
+                        accept_tokens=torch.tensor([5, 0, 0, 0]),
+                        accept_lens=torch.tensor([1]),
                     )
+                    batch = SimpleNamespace(reqs=[req])
                     sequence = [1, 2, 3, 4, 5, 6, 7, 8]
                     worker.ngram_corpus.batch_put([sequence])
                     worker.ngram_corpus.synchronize()
@@ -73,7 +71,7 @@ class TestNgramWorkerPrompt(CustomTestCase):
                         expected = reference.batch_get(
                             [req.rid], [tokens], [len(tokens)]
                         )
-                        actual = worker._prepare_draft_tokens(batch)
+                        actual = worker._prepare_draft_tokens(batch, spec_info)
                         np.testing.assert_array_equal(actual[0], expected[0])
                         np.testing.assert_array_equal(actual[1], expected[1])
                         worker._update_ngram_corpus(batch)

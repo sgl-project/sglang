@@ -599,7 +599,7 @@ def _draft_extend_for_prefill_split(
         batch, tail_tokens=tail_tokens
     )
 
-    kv_batch.spec_info = EagleDraftExtendInput(
+    extend_input = EagleDraftExtendInput(
         hidden_states=target_hidden_states[kv_rows],
         num_tokens_per_req=1,
         num_tokens_for_logprob_per_req=1,
@@ -608,6 +608,7 @@ def _draft_extend_for_prefill_split(
     forward_batch = ForwardBatch.init_new(
         kv_batch,
         draft_runner,
+        spec_info=extend_input,
         capture_hidden_mode=CaptureHiddenMode.NULL,
         return_hidden_states_before_norm=False,
         iteration_ids=iteration_ids,
@@ -652,7 +653,7 @@ def _run_draft_extend_for_prefill(
     iteration_ids: Optional[IterationIds] = None,
     write_cols: Optional[Cols] = None,
 ) -> EagleDraftInput:
-    batch.spec_info = EagleDraftExtendInput(
+    extend_input = EagleDraftExtendInput(
         hidden_states=target_hidden_states,
         num_tokens_per_req=1,
         num_tokens_for_logprob_per_req=1,
@@ -666,6 +667,7 @@ def _run_draft_extend_for_prefill(
     forward_batch = ForwardBatch.init_new(
         batch,
         draft_runner,
+        spec_info=extend_input,
         capture_hidden_mode=capture_hidden_mode,
         return_hidden_states_before_norm=False,
         iteration_ids=iteration_ids,

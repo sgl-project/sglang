@@ -734,8 +734,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
             capture_bs=capture_bs,
         )
 
-    def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
-        draft_input: EagleDraftInput = batch.spec_info
+    def draft(
+        self,
+        batch: ScheduleBatch,
+        draft_input: EagleDraftInput,
+        *,
+        with_topology: bool = False,
+    ):
         if (
             _is_mlu
             and self.draft_attn_backend is not None
@@ -1176,6 +1181,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         batch: ScheduleBatch,
         on_publish=None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        *,
+        spec_info=None,
     ):
         self._wait_for_fused_hicache_load(batch)
         if self.draft_runner is None:
@@ -1199,31 +1206,36 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     )
                 else:
                     return self._forward_dp_spec_prefill_coordination(
-                        batch, plan, on_publish, pp_proxy_tensors
+                        batch,
+                        plan,
+                        on_publish,
+                        pp_proxy_tensors,
+                        spec_info=spec_info,
                     )
         else:
             self.activate_step_by_batch(batch.seq_lens.shape[0])
 
-            if batch.spec_info is None:
-                batch.spec_info = self._create_idle_draft_input()
-            if batch.spec_info is not None and batch.spec_info.is_verify_input():
+            if spec_info is None:
+                spec_info = self._create_idle_draft_input()
+            if spec_info.is_verify_input():
                 # PP+spec: the scheduler pre-built this round's verify input
                 # from relayed per-req chains -- it must match what earlier
                 # stages already ran, so do not re-draft here.
-                verify_input = batch.spec_info
+                verify_input = spec_info
             elif self.speculative_num_steps == 0:
                 # Drafting disabled (high batch size). _draft_extend below still
                 # runs, keeping draft KV warm for when the batch shrinks.
-                verify_input = self._build_trivial_verify_input(batch)
+                verify_input = self._build_trivial_verify_input(batch, spec_info)
             else:
                 with (
                     draft_scope(self.draft_parallel_layout),
                     spec_stage_span("draft"),
                 ):
-                    verify_input: EagleVerifyInput = self.draft(batch)
+                    verify_input: EagleVerifyInput = self.draft(batch, spec_info)
             assert verify_input.is_verify_input()
-            batch.spec_info = verify_input
-            batch_output = self.verify(batch, pp_proxy_tensors=pp_proxy_tensors)
+            batch_output = self.verify(
+                batch, verify_input, pp_proxy_tensors=pp_proxy_tensors
+            )
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
@@ -1260,7 +1272,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 # iteration. Mimic the head-of-iteration state draft() expects;
                 # the scheduler's forward isolation reverts these SB edits, and
                 # the chain rides out on batch_output.
-                batch.spec_info = batch_output.next_draft_input
                 batch.seq_lens = batch_output.new_seq_lens
                 batch.forward_mode = ForwardMode.DECODE
                 # eagle_prepare_for_verify left the verify tokens here; the
@@ -1276,7 +1287,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     spec_stage_span("draft"),
                 ):
                     next_verify_input, parent_list, top_scores_index = self.draft(
-                        batch, with_topology=True
+                        batch, batch_output.next_draft_input, with_topology=True
                     )
                 batch_output.next_verify_chain = next_verify_input.draft_token
                 # The tree shape is data-dependent once topk > 1, so the other
@@ -1354,7 +1365,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         return batch_output
 
     def _forward_dp_spec_prefill_coordination(
-        self, batch, plan, on_publish, pp_proxy_tensors
+        self, batch, plan, on_publish, pp_proxy_tensors, *, spec_info=None
     ):
         """Run draft, target, and draft-extend with each rank's local mode."""
         rank = get_parallel().attn_dp_rank
@@ -1367,6 +1378,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         ) or self.draft_parallel_layout.local_dp
         is_prefill = batch.forward_mode.is_extend()
         draft_batch = batch
+        draft_input = spec_info
         if is_prefill:
             draft_batch = ScheduleBatch.init_new(
                 [],
@@ -1382,14 +1394,15 @@ class EAGLEWorkerV2(BaseSpecWorker):
             draft_batch.global_num_tokens_for_logprob = (
                 batch.global_num_tokens_for_logprob
             )
-        if draft_batch.spec_info is None:
-            draft_batch.spec_info = self._create_idle_draft_input()
+            draft_input = None
+        if draft_input is None:
+            draft_input = self._create_idle_draft_input()
         plan.apply(draft_batch, "draft", rank, local_only=draft_local_only)
         with (
             draft_scope(self.draft_parallel_layout),
             spec_stage_span("draft"),
         ):
-            verify_input = self.draft(draft_batch)
+            verify_input = self.draft(draft_batch, draft_input)
 
         plan.apply(batch, "target", rank, local_only=target_local_only)
         if is_prefill:
@@ -1402,8 +1415,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             ]
             return result
 
-        batch.spec_info = verify_input
-        result = self.verify(batch)
+        result = self.verify(batch, verify_input)
         if on_publish is not None:
             on_publish(result.new_seq_lens)
         plan.apply(batch, "draft_extend", rank, local_only=draft_local_only)
@@ -1416,10 +1428,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self._post_verify_graphs.join()
         return result
 
-    def _build_trivial_verify_input(self, batch: ScheduleBatch) -> EagleVerifyInput:
+    def _build_trivial_verify_input(
+        self, batch: ScheduleBatch, draft_input: EagleDraftInput
+    ) -> EagleVerifyInput:
         model_runner = self.target_worker.model_runner
         return build_trivial_verify_input(
             batch,
+            draft_input,
             attn_backend=model_runner.attn_backend,
             topk=self.topk,
             device=self.device,
@@ -1647,12 +1662,18 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
             self._rebuild_topk1_chain_buffers()
 
-    def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None):
+    def verify(
+        self,
+        batch: ScheduleBatch,
+        verify_input: EagleVerifyInput,
+        pp_proxy_tensors=None,
+    ):
         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
         # every request allows it, in the post-verify graphs and the eager verify
         return run_eagle_worker_verify(
             self,
             batch,
+            verify_input,
             pp_proxy_tensors=pp_proxy_tensors,
             post_verify_graphs=self._post_verify_graphs,
             simulated_acc_len_rng=self._simulated_acc_len_rng,

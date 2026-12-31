@@ -252,7 +252,7 @@ class TestAcceptOnShard(CustomTestCase):
             target_logits=torch.zeros(8, WIDTH),
             draft_block=self._block(),
             sampling_info=SimpleNamespace(facts=facts),
-            draft_input=None,
+            prep=None,
             gamma=3,
             verify_num_draft_tokens=4,
             **kwargs,

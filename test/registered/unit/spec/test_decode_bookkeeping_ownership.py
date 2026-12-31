@@ -55,11 +55,11 @@ _SB = "managers/schedule_batch.py"
 _EAGLE_DECODE = ("speculative/eagle_utils.py", "eagle_prepare_for_decode")
 _DFLASH_DECODE = (
     "speculative/dflash_info_v2.py",
-    "DFlashDraftInputV2.prepare_for_decode",
+    "dflash_prepare_for_decode",
 )
 _UNO_DECODE = (
     "speculative/uno_info.py",
-    "UnoDraftInput.prepare_for_decode",
+    "uno_prepare_for_decode",
 )
 _RESOLVE = (
     "managers/scheduler_components/batch_result_processor.py",

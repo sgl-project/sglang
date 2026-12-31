@@ -308,7 +308,6 @@ class TestPrefillCompleteResult(CustomTestCase):
             dsa_topk_indices=torch.tensor([[5, 6]]),
         )
         batch = _batch(req)
-        batch.spec_info = draft
         result = GenerationBatchResult(
             next_token_ids=torch.tensor([11]), next_draft_input=draft
         )

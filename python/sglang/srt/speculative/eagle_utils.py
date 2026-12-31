@@ -560,6 +560,7 @@ def eagle_prepare_for_verify(
     verify_forward_batch = ForwardBatch.init_new(
         batch,
         target_worker.model_runner,
+        spec_info=verify_input,
         capture_hidden_mode=capture_mode,
         return_hidden_states_before_norm=False,
         spec_mrope_positions=verify_input.prepared_mrope_positions,

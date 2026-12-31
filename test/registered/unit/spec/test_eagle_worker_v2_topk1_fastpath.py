@@ -107,7 +107,6 @@ class TestEagleWorkerV2ZeroStepVerifyInput(CustomTestCase):
         bonus_tokens = torch.tensor([11, 22, 33], dtype=torch.int32, device=DEVICE)
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
-            spec_info=EagleDraftInput(bonus_tokens=bonus_tokens),
             seq_lens=torch.tensor([5, 6, 7], dtype=torch.int64, device=DEVICE),
             seq_lens_sum=18,
             seq_lens_cpu=None,
@@ -115,6 +114,7 @@ class TestEagleWorkerV2ZeroStepVerifyInput(CustomTestCase):
 
         verify_input = build_trivial_verify_input(
             batch,
+            EagleDraftInput(bonus_tokens=bonus_tokens),
             attn_backend=SimpleNamespace(verify_mask=None),
             topk=1,
             device=DEVICE,

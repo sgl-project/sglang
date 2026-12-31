@@ -59,6 +59,7 @@ class DSparkRuntime(Protocol):
         batch: ScheduleBatch,
         *,
         on_publish: Optional[Callable[..., None]],
+        spec_info: Any = None,
     ) -> Optional[GenerationBatchResult]:
         """The decode branch of ``forward_batch_generation``. None, decided alike on
         every TP rank before any launch, runs SGLang's round."""

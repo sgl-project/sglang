@@ -229,12 +229,9 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 batch.req_to_token_pool = batch.token_to_kv_pool_allocator = None
                 batch.tree_cache = batch.model_config = None
                 batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
-                batch.spec_info = (
-                    None if is_prefill or not plan.counts[rank] else object()
-                )
+                spec_info = None if is_prefill or not plan.counts[rank] else object()
                 batch.seq_lens = torch.tensor([12])
                 idle = make_batch(plan.counts, plan.logprob_counts)
-                idle.spec_info = None
                 idle.prepare_for_idle = MagicMock()
                 result = SimpleNamespace(
                     new_seq_lens=batch.seq_lens,
@@ -257,15 +254,16 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     self.assertFalse(current.can_run_dp_prefill_cuda_graph)
                     events.append(phase)
 
-                def draft(current):
+                def draft(current, draft_input):
                     record("draft", current)
                     self.assertIs(current, idle if is_prefill else batch)
+                    self.assertIsNotNone(draft_input)
                     return verify_input
 
-                def target(current, **kwargs):
+                def target(current, *args, **kwargs):
                     record("target", current)
                     if not is_prefill:
-                        self.assertIs(current.spec_info, verify_input)
+                        self.assertIs(args[0], verify_input)
                     return result
 
                 def extend(current, *args, **kwargs):
@@ -331,6 +329,7 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                         plan,
                         lambda value: events.append("publish"),
                         None,
+                        spec_info=spec_info,
                     )
                 self.assertIs(actual, result)
                 self.assertEqual(events, ["draft", "target", "publish", "draft_extend"])

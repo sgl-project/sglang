@@ -229,7 +229,7 @@ class NGRAMWorker(BaseSpecWorker):
             )
 
     def _prepare_draft_tokens(
-        self, batch: ScheduleBatch
+        self, batch: ScheduleBatch, spec_info: Optional[NgramVerifyInput]
     ) -> tuple[np.ndarray, np.ndarray]:
         bs = len(batch.reqs)
         stride = self.draft_token_num
@@ -257,8 +257,8 @@ class NGRAMWorker(BaseSpecWorker):
 
         if any(pending):
             prev_token_ids, prev_accept_lens = (
-                batch.spec_info.accept_tokens,
-                batch.spec_info.accept_lens,
+                spec_info.accept_tokens,
+                spec_info.accept_lens,
             )
             if not prev_token_ids.is_cpu:
                 prev_token_ids = prev_token_ids.cpu()
@@ -300,12 +300,14 @@ class NGRAMWorker(BaseSpecWorker):
         )
         return req_drafts, mask
 
-    def _prepare_for_speculative_decoding(self, batch: ScheduleBatch):
+    def _prepare_for_speculative_decoding(
+        self, batch: ScheduleBatch, spec_info: Optional[NgramVerifyInput]
+    ) -> Optional[NgramVerifyInput]:
         # Decode-only: extend goes through the plain target forward, and an
         # IDLE batch must keep its forward_mode instead of being rewritten to
         # TARGET_VERIFY below (relevant once DP attention support lands).
         if not batch.forward_mode.is_decode():
-            return
+            return None
 
         bs = len(batch.reqs)
 
@@ -327,7 +329,7 @@ class NGRAMWorker(BaseSpecWorker):
                 for i in range(bs)
             ]
 
-        req_drafts, mask = self._prepare_draft_tokens(batch)
+        req_drafts, mask = self._prepare_draft_tokens(batch, spec_info)
         tree_mask.copy_(torch.from_numpy(mask), non_blocking=True)
         draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
 
@@ -380,7 +382,7 @@ class NGRAMWorker(BaseSpecWorker):
 
         prepare_mamba_track_for_verify(batch)
 
-        batch.spec_info = NgramVerifyInput(
+        return NgramVerifyInput(
             draft_token=draft_tokens,
             custom_mask=tree_mask,
             positions=positions,
@@ -428,17 +430,21 @@ class NGRAMWorker(BaseSpecWorker):
         self.ngram_corpus.batch_put(batch_tokens)
 
     def forward_batch_generation(
-        self, batch: ScheduleBatch, on_publish=None, pp_proxy_tensors=None
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        pp_proxy_tensors=None,
+        *,
+        spec_info=None,
     ) -> GenerationBatchResult:
         fwd_stream = torch.get_device_module(self.device).current_stream()
         record_stream_for_v2_verify(batch, None, fwd_stream)
         bs = len(batch.reqs)
 
         set_time_batch(batch.reqs, "set_spec_draft_start_time", trace_only=True)
-        self._prepare_for_speculative_decoding(batch)
+        verify_input = self._prepare_for_speculative_decoding(batch, spec_info)
         set_time_batch(batch.reqs, "set_spec_draft_end_time", trace_only=True)
 
-        verify_input: NgramVerifyInput = batch.spec_info
         accept_lens = torch.ones(bs, dtype=torch.int32, device=self.device)
 
         if batch.forward_mode.is_target_verify():
@@ -447,7 +453,10 @@ class NGRAMWorker(BaseSpecWorker):
                 batch, VerifyRows.tree(verify_input, full_mask=True)
             )
             batch_result = self.target_worker.forward_batch_generation(
-                batch, pp_proxy_tensors=pp_proxy_tensors, is_verify=True
+                batch,
+                pp_proxy_tensors=pp_proxy_tensors,
+                is_verify=True,
+                spec_info=verify_input,
             )
 
             logits_output, can_run_cuda_graph = (

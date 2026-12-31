@@ -454,7 +454,7 @@ def test_dflash_family_accept_uses_block_verification(any_greedy):
                 facts=SamplingFacts(any_greedy=any_greedy),
                 temperatures=torch.ones(batch, 1, device=DEVICE),
             ),
-            draft_input=SimpleNamespace(max_top_k=1, uniform_top_k_value=None),
+            prep=SimpleNamespace(max_top_k=1, uniform_top_k_value=None),
             gamma=2,
             verify_num_draft_tokens=3,
             block_verification=block_verification,
@@ -507,7 +507,7 @@ def test_ragged_cutoff_preserves_distribution(block):
             facts=SamplingFacts(),
             temperatures=torch.ones(batch, 1, device=DEVICE),
         ),
-        draft_input=SimpleNamespace(max_top_k=1, uniform_top_k_value=None),
+        prep=SimpleNamespace(max_top_k=1, uniform_top_k_value=None),
         gamma=gamma,
         verify_num_draft_tokens=gamma + 1,
         cutoff_layout=SimpleNamespace(verify_lens=verify_lens),
@@ -614,7 +614,7 @@ def test_dspark_seeded_verification(filtered, max_top_k, greedy_draft, monkeypat
             target_logits=logits,
             draft_block=block,
             sampling_info=info,
-            draft_input=SimpleNamespace(
+            prep=SimpleNamespace(
                 max_top_k=4 if filtered else None, uniform_top_k_value=None
             ),
             gamma=width - 1,

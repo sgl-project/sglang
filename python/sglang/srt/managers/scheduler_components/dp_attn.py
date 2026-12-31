@@ -113,14 +113,9 @@ def _spec_input_cuda_graph_compatible(
     ):
         return True
     if local_batch.forward_mode.is_decode() and not spec_algorithm.is_none():
-        if future_map is not None:
-            return future_map.is_cuda_graph_compatible(local_batch.req_pool_indices_cpu)
-        assert local_batch.spec_info is not None, (
-            "speculative decode batch without spec_info requires future_map"
-        )
-        return local_batch.spec_info.cuda_graph_compatible
-    spec_info = local_batch.spec_info
-    return spec_info is None or spec_info.cuda_graph_compatible
+        assert future_map is not None, "speculative decode batch requires future_map"
+        return future_map.is_cuda_graph_compatible(local_batch.req_pool_indices_cpu)
+    return True
 
 
 def _resolve_elastic_world_num_dp_ranks(

@@ -133,9 +133,10 @@ def offer_future_relay_buffers(relay: FutureRelayBuffers) -> None:
 
 def resolve_forward_inputs(
     batch: ScheduleBatch, future_map: Optional[FutureMap]
-) -> None:
-    """Materialize input_ids at forward entry. Two sources:
+) -> Optional[SpecInput | RelayPayload]:
+    """Materialize input_ids at forward entry and return any relayed spec input.
 
+    Two sources:
     - Prefill: H2D copy from pinned CPU staging (prefill_input_ids_cpu).
     - Decode/spec_v2: gather from FutureMap (last iter's sampled token).
     """
@@ -178,7 +179,8 @@ def resolve_forward_inputs(
             )
 
     if future_map is not None and not batch.spec_algorithm.is_none():
-        future_map._resolve_spec_extras(batch)
+        return future_map._resolve_spec_extras(batch)
+    return None
 
 
 CONFIDENCE_RELAY_RING_LAG: int = 2
@@ -601,45 +603,75 @@ class FutureMap:
             publish_ready=self.publish_ready,
         )
 
-    def _resolve_spec_extras(self, batch: ScheduleBatch) -> None:
+    def _resolve_spec_extras(
+        self, batch: ScheduleBatch
+    ) -> Optional[SpecInput | RelayPayload]:
         if not batch.forward_mode.is_decode():
-            return
+            return None
         indices = batch.req_pool_indices
         if indices.shape[0] == 0:
-            return
-        if batch.spec_info is not None and batch.spec_info.is_verify_input():
-            # PP+spec decode already rebuilt EagleVerifyInput from the PP relay table.
-            return
+            return None
+        is_bonus_only = (
+            self.spec_algo.is_clover()
+            or self.spec_algo.uses_block_verify()
+            or self.spec_algo.is_uno()
+        )
         if self.takes_deferred_relay(batch):
             _, payload, relay_draft_input = self._deferred_relay
             self._deferred_relay = None
-            if batch.spec_info is None:
-                if not self.spec_algo.is_ngram():
-                    relay_draft_input.bonus_tokens = relay_draft_input.bonus_tokens.to(
-                        self.output_tokens_buf.dtype
-                    )
-                batch.spec_info = relay_draft_input
-            else:
-                # Preserve intra-step decode-prep fields built by prepare_for_decode.
-                batch.spec_info.bonus_tokens = payload.bonus_tokens.to(
+            if is_bonus_only:
+                return RelayPayload(
+                    bonus_tokens=payload.bonus_tokens.to(self.output_tokens_buf.dtype)
+                )
+            if not self.spec_algo.is_ngram():
+                relay_draft_input.bonus_tokens = relay_draft_input.bonus_tokens.to(
                     self.output_tokens_buf.dtype
                 )
-            return
+            return relay_draft_input
         self.flush_deferred_relay()
-        draft_input = batch.spec_info
-        if draft_input is None:
-            from sglang.srt.speculative.spec_utils import make_decode_spec_input
-
-            draft_input = make_decode_spec_input(
-                self.spec_algo, self.device, batch.seq_lens
-            )
-            batch.spec_info = draft_input
         if self.spec_algo.is_ngram():
-            draft_input.accept_tokens = self.accept_tokens_buf[indices].flatten()
-            draft_input.accept_lens = self.accept_lens_buf[indices]
-            return
+            from sglang.srt.speculative.ngram_info import NgramVerifyInput
+
+            return NgramVerifyInput(
+                draft_token_num=get_spec().speculative_num_draft_tokens,
+                new_seq_lens=batch.seq_lens,
+                accept_tokens=self.accept_tokens_buf[indices].flatten(),
+                accept_lens=self.accept_lens_buf[indices],
+            )
         if indices.device.type != "cpu":
             indices.record_stream(torch.get_device_module(self.device).current_stream())
+        if is_bonus_only:
+            bonus_tokens = self._take_bonus_tokens(indices)
+            if _DEBUG_ASSERT:
+                _assert_nonneg_and_invalidate(
+                    bonus_tokens, self.output_tokens_buf, indices
+                )
+            return RelayPayload(bonus_tokens=bonus_tokens)
+        from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+
+        capture_hidden_mode = (
+            CaptureHiddenMode.NULL
+            if self.spec_algo.is_standalone()
+            else CaptureHiddenMode.LAST
+        )
+        if self.spec_algo.is_frozen_kv_mtp():
+            from sglang.srt.speculative.frozen_kv_mtp_info import (
+                FrozenKVMTPDraftInput,
+            )
+
+            draft_input = FrozenKVMTPDraftInput(
+                capture_hidden_mode=capture_hidden_mode,
+                num_tokens_per_req=1,
+                num_tokens_for_logprob_per_req=1,
+            )
+        else:
+            from sglang.srt.speculative.eagle_info import EagleDraftInput
+
+            draft_input = EagleDraftInput(
+                capture_hidden_mode=capture_hidden_mode,
+                num_tokens_per_req=1,
+                num_tokens_for_logprob_per_req=1,
+            )
         if self.need_topk:
             hidden_states_buf = (
                 self.hidden_states_buf if self.need_hidden_states else None
@@ -674,6 +706,7 @@ class FutureMap:
             _assert_nonneg_and_invalidate(
                 draft_input.bonus_tokens, self.output_tokens_buf, indices
             )
+        return draft_input
 
     def _take_bonus_tokens(self, indices: torch.Tensor) -> torch.Tensor:
         pregathered, self._pregathered_bonus = self._pregathered_bonus, None
