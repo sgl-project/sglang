@@ -61,7 +61,6 @@ if TYPE_CHECKING:
     SGLANG_KITCHEN_INT8_MIN_SPLIT_N: int
     SGLANG_DISABLE_COSMOS3_GUARDRAILS: bool
     SGLANG_SANA_WM_SKIP_REFINER: bool
-    SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST: bool
     SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV: bool
     SGLANG_LTX2_TWO_STAGE_DEVICE_MODE: str | None
     SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS: str | None
@@ -425,11 +424,6 @@ environment_variables["SGLANG_DISABLE_COSMOS3_GUARDRAILS"] = lambda: (
 environment_variables["SGLANG_SANA_WM_SKIP_REFINER"] = lambda: (
     os.getenv("SGLANG_SANA_WM_SKIP_REFINER", "").strip().lower()
     in {"1", "true", "yes", "on"}
-)
-# MiniMax-H3 prepared Sage SubBlock attention fused pre/post kernels (set "0"
-# to run the unfused reference path).
-environment_variables["SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST"] = lambda: (
-    os.getenv("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
 )
 # Disable prepared Sage QKV Ulysses routing when set to "1" or "true".
 environment_variables["SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV"] = lambda: (

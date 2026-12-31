@@ -354,5 +354,25 @@ def _qwen3_handlers():
     }
 
 
+@cache
+def _qwen3_moe_handlers():
+    from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
+    from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerCore
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+    from sglang.srt.utils.common import LazyValue
+
+    # Walk the lazy expert descriptor's fields without materializing its
+    # weight views. The reader's closure must still refer to its own model.
+    return _qwen3_handlers() | {
+        MoeRunner: ModelWalker.fields,
+        TritonRunnerCore: ModelWalker.fields,
+        StandardDispatcher: ModelWalker.fields,
+        LazyValue: ModelWalker.fields,
+    }
+
+
 # Keyed by LoadSpec.model_class. Unregistered models get common handlers only.
-_MODEL_HANDLERS = {"sglang.srt.models.qwen3.Qwen3ForCausalLM": _qwen3_handlers}
+_MODEL_HANDLERS = {
+    "sglang.srt.models.qwen3.Qwen3ForCausalLM": _qwen3_handlers,
+    "sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM": _qwen3_moe_handlers,
+}

@@ -1313,6 +1313,14 @@ class Envs:
     # hash top-k) also MXFP8-quantizes the MoE input, and the sort places those scales, in place
     # of aiter's sort + stage1 quant (kernels/ops/moe/rocm_dsv4_tp_router/). Routing is bit-equal.
     SGLANG_HIP_DSV4_TP_MOE_ROUTER_SORT = EnvBool(False)
+    # GLM-5.x (E=288, top-8, aiter MoE runner, gfx950): for 1..128 rows one launch runs the router
+    # GEMV, top-k, this EP rank's aiter MoE sort, the stage1 FP8 quant and the output zeroing
+    # (kernels/ops/moe/glm_moe_front_gfx950/), in place of 7 launches. Routing is bit-equal.
+    SGLANG_HIP_GLM5_MOE_FRONT = EnvBool(False)
+    # GLM-5.x under EP > 1 (aiter runner, no a2a): fuse the shared expert as one extra local expert
+    # per EP rank, each token's shared slot striped onto rank (row % ep_size) as id 288 + rank,
+    # instead of the TP-sharded shared MLP and its add (+1 expert of weights per rank).
+    SGLANG_HIP_GLM5_SHARED_EP_FUSION = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.
@@ -1410,6 +1418,9 @@ class Envs:
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
+    # gfx950 GLM-5.3 prefill sparse attention reads the KV pool through a window below
+    # 2 GiB so Triton keeps its buffer-op lowering (kernels/ops/attention/dsa/triton_sparse_mla)
+    SGLANG_ROCM_SPARSE_MLA_KV_WINDOW = EnvBool(True)
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
     # any other value keeps the unfused KDA decode.
     SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND = EnvStr("gfx950")
