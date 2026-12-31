@@ -87,6 +87,9 @@ from sglang.srt.layers.quantization.fp8_utils import (
     cutlass_fp8_supported,
     use_triton_w8a8_fp8_kernel,
 )
+from sglang.srt.layers.quantization.unquant import (
+    register_gfx950_unquantized_gemm_shapes,
+)
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.quantization.vision import (
     VISION_ATTN_QKV_MAPPER,
@@ -179,6 +182,7 @@ from sglang.srt.utils import (
     get_device_sm,
     is_cpu,
     is_cuda,
+    is_gfx942_supported,
     is_npu,
 )
 from sglang.srt.utils.aiter import use_aiter_gfx95
@@ -1835,6 +1839,37 @@ class Glm5NextModel(nn.Module):
         return hidden_states, aux_hidden_states
 
 
+# (N, K) of the BF16 linear layers at hidden size 6144 (GLM-5.4) that have row-major
+# launches on gfx942 (bf16_tiled_small_m_gemm), per rank at TP2, TP4 and TP8. The TP2
+# o_proj and shared_experts.down_proj have no launch.
+_GFX942_ROWMAJOR_LINEAR_SHAPES = (
+    (2624, 6144),  # fused_qkv_a_proj_with_mqa, replicated
+    (8192, 2048),  # q_b_proj
+    (4096, 2048),  # also the DSA indexer's wq_b at every TP size
+    (2048, 2048),
+    (6144, 4096),  # o_proj at TP4 and TP8
+    (6144, 2048),
+    (2048, 6144),  # shared_experts.gate_up_proj
+    (1024, 6144),
+    (512, 6144),
+    (6144, 512),  # shared_experts.down_proj at TP4 and TP8
+    (6144, 256),
+)
+
+
+def _enable_gfx942_rowmajor_launches(hidden_size: int) -> None:
+    if not is_gfx942_supported() or hidden_size != 6144:
+        return
+    from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+        enable_gfx942_glm5_launches,
+    )
+
+    enable_gfx942_glm5_launches()
+    register_gfx950_unquantized_gemm_shapes(
+        rowmajor_weights=_GFX942_ROWMAJOR_LINEAR_SHAPES
+    )
+
+
 class Glm5NextForConditionalGeneration(nn.Module):
     supports_pd_decode_metadata_only_mm_inputs = True
     vision_weight_prefixes = ("visual.",)
@@ -1922,6 +1957,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.lm_head = None
         self.logits_processor = None
         if not self.encoder_only:
+            _enable_gfx942_rowmajor_launches(text_config.hidden_size)
             # The weight loader reads this after the build.
             self.num_fused_shared_experts = get_num_fused_shared_experts()
             if self.num_fused_shared_experts:

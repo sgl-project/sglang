@@ -114,9 +114,9 @@ ROW_MAJOR_ROT = {
 }
 
 
-# gfx942: row-major launches tuned on MI325X at the Muse decode shapes, up to 32 rows (HBM-resident weights, us with
-# the sum, vs hipBLASLt at 1 / 8 / 32 rows). Two stages keep the largest tile within its 64 KiB of LDS. The joint
-# pooler + split router and the unpooler have these shapes at every TP size, QKV and the O projection at TP4.
+# gfx942: row-major launches up to 32 rows, tuned on HBM-resident weights at Muse's decode shapes (MI325X); in brackets
+# us with the sum at 1 / 8 / 32 rows vs hipBLASLt. Every tile fits gfx942's 64 KiB of LDS. The joint pooler + split
+# router and the unpooler have these shapes at every TP size, the QKV and O projection at TP4.
 _GFX942_ROW_MAJOR = {
     # QKV (20.1 / 21.6 / 24.1 vs 23.9 / 24.8 / 25.7), and the joint pooler + split router except at 8, 16 and 24 rows
     (4608, 8192, 16): (64, 64, 8, 4, 2),
@@ -127,8 +127,37 @@ _GFX942_ROW_MAJOR = {
     # MoE unpooler at 17..32 rows (21.8 vs 24.9 at 32)
     (8192, 4096, 32): (64, 128, 4, 8, 2),
 }
+# The same for GLM-5.4 (MI300X, its TP2 shapes on MI325X), added to ROW_MAJOR by enable_gfx942_glm5_launches.
+_GFX942_GLM5_ROW_MAJOR = {
+    # fused QKV-A, the same at every TP size (12.7 / 13.4 / 15.6 vs 17.4 / 17.5 / 18.2)
+    (2624, 6144, 16): (64, 128, 16, 2, 1),
+    (2624, 6144, 32): (32, 256, 4, 2, 2),
+    # Q-B at TP8 (6.0 / 6.1 vs 6.6 / 6.6) and TP4 (8.6 vs 9.5 at 16 rows, 9.4 vs 9.9 at 32); at TP2 it has the shape of
+    # Muse's O projection above
+    (2048, 2048, 16): (64, 128, 8, 4, 3),
+    (4096, 2048, 16): (32, 128, 4, 2, 2),
+    (4096, 2048, 32): (64, 256, 4, 8, 2),
+    # attention O projection at TP4 (15.7 / 16.7 / 20.2 vs 18.0 / 18.5 / 20.6) and TP8 (10.4 / 10.8 vs 12.5 / 12.7)
+    (6144, 4096, 16): (64, 128, 8, 2, 2),
+    (6144, 4096, 32): (64, 128, 4, 4, 2),
+    (6144, 2048, 16): (64, 128, 4, 4, 2),
+    # shared expert gate / up at TP4 (7.1 / 7.4 / 8.3 vs 8.6 / 8.7 / 10.1) and TP8 (5.9 / 6.3 / 6.7 vs 7.3 / 7.5 / 7.7)
+    # and at TP2 (10.4 vs 11.3 at 16 rows, 11.1 vs 12.0 at 32)
+    (2048, 6144, 16): (64, 256, 8, 4, 1),
+    (2048, 6144, 32): (32, 256, 8, 4, 2),
+    (1024, 6144, 16): (32, 256, 8, 2, 2),
+    (1024, 6144, 32): (32, 256, 8, 4, 2),
+    (512, 6144, 16): (32, 128, 16, 2, 3),
+    (512, 6144, 32): (32, 128, 16, 4, 3),
+    # shared expert down at TP4 (4.1 / 4.3 / 4.6 vs 5.2 / 5.2 / 5.3) and TP8 (2.5 / 2.6 / 2.9 vs 4.5 / 4.5 / 4.6)
+    (6144, 512, 16): (32, 256, 1, 2, 1),
+    (6144, 512, 32): (32, 256, 1, 4, 2),
+    (6144, 256, 16): (32, 256, 1, 2, 2),
+    (6144, 256, 32): (32, 256, 1, 2, 2),
+}
 # The 0 keeps a gfx950 rotation of the same key off a launch tuned without one.
 _GFX942_ROW_MAJOR_ROT = {(4608, 8192, 16): 3, (8192, 4096, 32): 0}
+_GFX942_GLM5_ROW_MAJOR_ROT = {(6144, 4096, 32): 5}
 _ON_GFX942 = False
 # gfx1250 (wave32): row-major launches tuned at the Muse TP8 decode / verify shapes (M 8 / 32 / 64 / 128).
 _GFX1250_ROW_MAJOR = {
@@ -232,6 +261,14 @@ def _install_arch_launches() -> None:
 
 
 _install_arch_launches()
+
+
+def enable_gfx942_glm5_launches() -> None:
+    """Add GLM-5.4's gfx942 launches to ``ROW_MAJOR``. The model calls this when it is built: some callers look a
+    launch up by weight shape alone, and another model's weight can have one of these shapes."""
+    if _ON_GFX942:
+        ROW_MAJOR.update(_GFX942_GLM5_ROW_MAJOR)
+        ROW_MAJOR_ROT.update(_GFX942_GLM5_ROW_MAJOR_ROT)
 
 
 @triton.jit
@@ -402,15 +439,14 @@ def tiled_gemm(x: torch.Tensor, tiled: torch.Tensor, n: int, k: int) -> torch.Te
 def rowmajor_gemm_applies(x: torch.Tensor, weight: torch.Tensor) -> bool:
     """Whether ``rowmajor_gemm(x, weight)`` covers these operands (tuned launch for this shape and row count)."""
     # gfx942's launches sum K in an order that depends on the row count.
-    if (
-        _ON_GFX942
-        and is_batch_invariant_mode_enabled()
-        and x.shape[0] > 0
-        and (*weight.shape, _bm(x.shape[0])) in _GFX942_ROW_MAJOR
-    ):
-        return False
+    if _ON_GFX942 and is_batch_invariant_mode_enabled() and x.shape[0] > 0:
+        key = (*weight.shape, _bm(x.shape[0]))
+        if key in _GFX942_ROW_MAJOR or key in _GFX942_GLM5_ROW_MAJOR:
+            return False
     return (
         x.dim() == 2
+        and x.is_cuda
+        and weight.device == x.device
         and x.is_contiguous()
         and weight.is_contiguous()
         and x.dtype == weight.dtype == torch.bfloat16
