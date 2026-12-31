@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import atexit
 import contextlib
 import logging
 import os
@@ -9,13 +8,12 @@ from typing import Optional
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.benchmark import marker
 from sglang.kernels.jit.benchmark.utils import get_benchmark_range, multigpu_bench_main
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_nccl_group_once, init_world_group_once
 
 register_cuda_ci(
     est_time=120,
@@ -50,33 +48,12 @@ WORLD_SIZES = get_benchmark_range(WORLD_SIZES, [2, 4, 8])
 # ---------------------------------------------------------------------------
 
 
-@cache_once
 def _init_cpu_group() -> dist.ProcessGroup:
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)),
-        local_rank=local_rank,
-        backend="nccl",
-    )
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
-    torch.cuda.set_stream(torch.cuda.Stream())
-    return coord.cpu_group
+    return init_world_group_once(silence_logging=False).cpu_group
 
 
-@cache_once
 def _init_nccl_group() -> dist.ProcessGroup:
-    _init_cpu_group()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    device_group = torch.distributed.new_group(
-        backend="nccl",
-        device_id=torch.device(f"cuda:{local_rank}"),
-    )
-    assert isinstance(device_group, dist.ProcessGroup)
-    return device_group
+    return init_nccl_group_once(silence_logging=False)
 
 
 # ---------------------------------------------------------------------------

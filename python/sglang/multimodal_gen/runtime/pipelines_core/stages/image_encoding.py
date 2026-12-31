@@ -664,7 +664,7 @@ class LTX2ImageEncodingStage(PipelineStage):
             try:
                 if server_args.pipeline_config.vae_tiling:
                     self.vae.enable_tiling()
-            except Exception:
+            except AttributeError:
                 pass
             should_cast_vae = not vae_autocast_enabled
             if not vae_autocast_enabled:

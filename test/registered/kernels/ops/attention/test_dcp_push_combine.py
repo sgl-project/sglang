@@ -13,7 +13,6 @@ Usage::
 from __future__ import annotations
 
 import atexit
-import logging
 import os
 
 import pytest
@@ -27,9 +26,10 @@ from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
-from sglang.srt.runtime_context import SpawnRanks, get_parallel
+from sglang.srt.runtime_context import SpawnRanks
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.parallel_groups import publish
 
@@ -45,20 +45,12 @@ def _setup() -> ps.GroupCoordinator:
     global _COMM
     local_rank = int(os.environ["LOCAL_RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
     publish(
         ServerArgs(model_path="dummy", tp_size=world_size),
         role="test",
         ranks=SpawnRanks(world_rank=local_rank),
     )
-    coord = ps.init_world_group(
-        ranks=list(range(world_size)), local_rank=local_rank, backend="nccl"
-    )
-    ps._WORLD = coord
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
-    logging.disable(logging.INFO)
+    coord = init_world_group_once(non_default_stream=False)
     comm = CustomAllReduceV2(
         coord.cpu_group,
         torch.device(f"cuda:{local_rank}"),
