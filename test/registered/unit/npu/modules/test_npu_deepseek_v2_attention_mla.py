@@ -455,7 +455,10 @@ class TestDcpQProjection(CustomTestCase):
         from sglang.srt.hardware_backend.npu.attention import mla_preprocess as mla
 
         weight = torch.arange(2 * _HEAD_DIM * _Q_LORA, dtype=_DTYPE).view(-1, _Q_LORA)
-        decode = SimpleNamespace(disaggregation_mode="decode")
+        decode = SimpleNamespace(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_local_prefill=False,
+        )
         with (
             patch.object(mod, "get_disagg", return_value=decode),
             patch.object(mla, "get_disagg", return_value=decode),
