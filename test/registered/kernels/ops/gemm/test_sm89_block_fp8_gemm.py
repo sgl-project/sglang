@@ -22,9 +22,10 @@ BLOCK = [128, 128]
 
 
 def _is_sm89_or_sm90() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability() in (
-        (8, 9),
-        (9, 0),
+    return (
+        torch.version.hip is None
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() in ((8, 9), (9, 0))
     )
 
 
@@ -150,6 +151,9 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
         self.assertFalse(
             use_hopper_fp8_block_gemv(1, 4096, 12288, BLOCK, allow_all_n_for_m16=True)
         )
+        # HIP/ROCm must be excluded even when torch.cuda.is_available() is True
+        with mock.patch.object(torch.version, "hip", "6.3.0"):
+            self.assertFalse(use_hopper_fp8_block_gemv(1, 4096, 4096, BLOCK))
 
     def test_smem_limits_cached_per_device(self):
         from types import SimpleNamespace

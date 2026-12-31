@@ -152,6 +152,8 @@ def use_hopper_fp8_block_gemv(
     # across all N up to M=16.
     if not allow_all_n_for_m16 and m > 8 and n > 1536:
         return False
+    if torch.version.hip is not None:
+        return False
     if not torch.cuda.is_available():
         return True
     device_index = _resolve_device_index(device)

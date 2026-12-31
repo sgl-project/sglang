@@ -2791,21 +2791,8 @@ def triton_w8a8_block_fp8_linear(
         platform.is_cuda
         and platform.device_capability == (8, 9)
         and output_dtype == torch.bfloat16
+        and not act_scale_ue8m0
         and not is_batch_invariant_mode_enabled()
-        and q_input.is_cuda
-        and q_input.dtype == torch.float8_e4m3fn
-        and q_input.is_contiguous()
-        and x_scale.dtype == torch.float32
-        and x_scale.is_contiguous()
-        and weight.dtype == torch.float8_e4m3fn
-        and weight.is_contiguous()
-        and weight_scale.dtype == torch.float32
-        and weight_scale.is_contiguous()
-        and weight.device == q_input.device == weight_scale.device == x_scale.device
-        and q_input.shape[1] == weight.shape[1]
-        and x_scale.shape == (q_input.shape[0], q_input.shape[1] // 128)
-        and weight_scale.shape
-        == ((weight.shape[0] + 127) // 128, weight.shape[1] // 128)
         and use_hopper_fp8_block_gemv(
             q_input.shape[0],
             weight.shape[0],
