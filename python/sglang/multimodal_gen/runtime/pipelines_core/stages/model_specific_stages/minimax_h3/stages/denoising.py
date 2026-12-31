@@ -25,6 +25,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
     AscendFAMetadata,
     AscendFAMetadataBuilder,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
+    AttentionMetadata,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.cube_sparse_attn import (
     CubeSparseAttentionMetadata,
     CubeSparseAttentionMetadataBuilder,
@@ -879,6 +882,25 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
         transformer_backend = (server_args.component_attention_backends or {}).get(
             "transformer", server_args.attention_backend
         )
+        if str(transformer_backend).lower() == "sol_attn":
+            config = server_args.attention_backend_config or {}
+            version = int(config.get("version", 1))
+            if version not in (1, 2):
+                raise ValueError("MiniMax-H3 Sol attention version must be 1 or 2")
+            if version == 2:
+                from sglang.multimodal_gen.runtime.layers.attention.backends.sol_attn import (
+                    SolAttn2Metadata,
+                )
+
+                # Only the final video span is generated. Text, references
+                # and target audio all precede it, including in Ref2VA.
+                target = packed["video_spans"][-1]
+                attn_metadata = SolAttn2Metadata(
+                    prefix_tokens=target["start"],
+                    used=target["start"] + math.prod(target["latent_shape"]),
+                    total=packed["seq_len"],
+                    beta=float(config.get("beta", 1.35)),
+                )
         if current_platform.is_npu() and (
             transformer_backend is None or transformer_backend.lower() == "fa"
         ):
@@ -1241,7 +1263,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
         packed_branches=None,
         capture_device_varlen: bool = False,
         capture_bcg: bool = False,
-        attn_metadata: AscendFAMetadata | CubeSparseAttentionMetadata | None = None,
+        attn_metadata: AscendFAMetadata | AttentionMetadata | None = None,
         build_vsa_h3_step_metadata: Callable[[int], Any] | None = None,
         num_steps: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
