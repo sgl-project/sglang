@@ -57,6 +57,8 @@ pub enum ResponseItem {
     Frame(ChunkEvent),
     /// The final generation step.
     Done(ChunkEvent),
+    /// Prefill first scheduled this request under deferred decode allocation.
+    PrefillStarted,
     /// A control-request result encoded by the Python scheduler.
     Control(Bytes),
     /// Reply to an internal service request (`RequestKind::Detokenize`): raw
@@ -90,6 +92,9 @@ pub const DISPATCH_TAG_ERROR: u8 = 3;
 /// A bodiless acknowledgement of the health probes a busy scheduler skipped,
 /// sent after its next step.
 pub const DISPATCH_TAG_HEALTH_ACK: u8 = 4;
+/// A batch of `PrefillStarted` rids (msgpack `Vec<String>`) emitted when
+/// prefill first schedules requests under `prefill_start` decode allocation.
+pub const DISPATCH_TAG_PREFILL_STARTED: u8 = 5;
 
 /// Read `n` little-endian f32s from `data` at `*off`, advancing `*off`. `None` when
 /// the range runs past the buffer (a malformed / positional-ABI-drifted frame): the
@@ -1059,6 +1064,15 @@ pub fn frame_error(rid: &str, message: &str) -> Bytes {
 /// Frame a health-probe acknowledgement: the tag alone.
 pub fn frame_health_ack() -> Bytes {
     Bytes::from_static(&[DISPATCH_TAG_HEALTH_ACK])
+}
+
+/// Frame a batch of `PrefillStarted` rids: `[PREFILL_STARTED tag][msgpack(rids)]`.
+pub fn frame_prefill_started(rids: &[String]) -> Bytes {
+    let payload = rmp_serde::to_vec(rids).expect("Vec<String> msgpack serialization");
+    let mut buf = Vec::with_capacity(1 + payload.len());
+    buf.push(DISPATCH_TAG_PREFILL_STARTED);
+    buf.extend_from_slice(&payload);
+    Bytes::from(buf)
 }
 
 /// One scheduler output increment — the common, always-present frame. `token_ids`

@@ -2741,10 +2741,12 @@ def test_moss_image_norm_epilogue_gate_and_graph_replay(monkeypatch, epilogue):
         x = torch.randn(1, 33, 3072, device="cuda", dtype=torch.bfloat16)
         scale = torch.randn(1, 3072, device="cuda", dtype=torch.bfloat16)
         shift = torch.randn_like(scale)
-        call = lambda: moss_image._norm_modulate(norm, x, scale, shift)
-        reference = lambda: (
-            norm.forward_native(x) * (1 + scale[:, None]) + shift[:, None]
-        )
+
+        def call():
+            return moss_image._norm_modulate(norm, x, scale, shift)
+
+        def reference():
+            return norm.forward_native(x) * (1 + scale[:, None]) + shift[:, None]
     else:
         monkeypatch.setattr(moss_image, "_NORM_ROPE_FUSION", gate)
         norm = moss_image._RMSNorm(128).cuda().bfloat16()
@@ -2753,10 +2755,15 @@ def test_moss_image_norm_epilogue_gate_and_graph_replay(monkeypatch, epilogue):
             torch.randn(1, 33, 128, device="cuda", dtype=torch.bfloat16)
             for _ in range(2)
         )
-        call = lambda: moss_image._norm_rope(norm, x, rope, 24)
-        reference = lambda: moss_image._rotate_native(
-            norm.forward_native(x.unflatten(-1, (24, 128))), rope
-        ).flatten(2)
+
+        def call():
+            return moss_image._norm_rope(norm, x, rope, 24)
+
+        def reference():
+            return moss_image._rotate_native(
+                norm.forward_native(x.unflatten(-1, (24, 128))), rope
+            ).flatten(2)
+
     with torch.no_grad():
         # The unverified graph must capture the existing fallback without a sync.
         cold = torch.cuda.CUDAGraph()
@@ -2874,7 +2881,10 @@ def test_wan_fused_qkv_keeps_bits_and_frees_with_its_layers():
     with _wan_block_env():
         block = _wan_block()
         x, args, cache = _wan_block_inputs()
-        run = lambda: _bits(block(x, *args, rope_cos_sin_cache=cache))
+
+        def run():
+            return _bits(block(x, *args, rope_cos_sin_cache=cache))
+
         projs = (block.to_q, block.to_k, block.to_v)
         weights = [proj.weight.clone() for proj in projs]
         ref = run()
@@ -3003,7 +3013,9 @@ def test_wan_text_kv_lives_for_one_loop_of_one_request():
         expert, expert_2 = _WanTextKVModel(), _WanTextKVModel()
         context = torch.randn(1, 64, 1024, device="cuda", dtype=torch.bfloat16)
         positive, negative = torch.randn(2, 1, 64, 4096, device="cuda")
-        new_req = lambda: Req(sampling_params=SamplingParams(prompt="test"))
+
+        def new_req():
+            return Req(sampling_params=SamplingParams(prompt="test"))
 
         def text_kvs(model, source, req):
             with set_forward_context(0, None, req):
