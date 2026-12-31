@@ -29,6 +29,12 @@ from sglang.srt.entrypoints.search.exa_client import (
     EXA_INTEGRATION_NAME,
     ExaClient,
 )
+from sglang.srt.entrypoints.search.keenable_client import (
+    KEENABLE_TITLE_HEADER,
+    KEENABLE_TITLE_VALUE,
+    KeenableClient,
+    KeenableSearchConfig,
+)
 from sglang.srt.entrypoints.tool import HarmonyBrowserTool
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -45,12 +51,15 @@ BOOM_URLS = (
 )
 
 
-def _search_env(*, provider=None, epochal_key=None, exa_key=None) -> ExitStack:
+def _search_env(
+    *, provider=None, epochal_key=None, exa_key=None, keenable_key=None
+) -> ExitStack:
     """Pin every web search knob, so a developer's own env cannot leak in."""
     stack = ExitStack()
     stack.enter_context(envs.SGLANG_WEB_SEARCH_PROVIDER.override(provider))
     stack.enter_context(envs.EPOCHAL_API_KEY.override(epochal_key))
     stack.enter_context(envs.EXA_API_KEY.override(exa_key))
+    stack.enter_context(envs.KEENABLE_API_KEY.override(keenable_key))
     return stack
 
 
@@ -73,10 +82,15 @@ class TestProviderSelection(unittest.TestCase):
             ({}, None),
             ({"provider": "none"}, None),
             ({"provider": "DISABLED", "exa_key": "k"}, None),
+            ({"provider": "off", "keenable_key": "k"}, None),
             ({"exa_key": "k"}, ExaClient),
             ({"epochal_key": "k"}, EpochalClient),
+            ({"keenable_key": "k"}, KeenableClient),
             ({"exa_key": "k", "epochal_key": "k"}, ExaClient),
+            ({"exa_key": "k", "keenable_key": "k"}, ExaClient),
             ({"provider": "epochal", "exa_key": "k"}, EpochalClient),
+            ({"provider": "keenable", "exa_key": "k"}, KeenableClient),
+            ({"provider": "KEENABLE"}, KeenableClient),
         ):
             with self.subTest(**env), _search_env(**env):
                 self.assertIs(native_web_search_enabled(), expected is not None)
@@ -104,6 +118,13 @@ class TestProviderSelection(unittest.TestCase):
                 self.assertEqual(envs.SGLANG_EXA_NUM_RESULTS.get(), 15)
         with envs.SGLANG_WEB_SEARCH_NUM_RESULTS.override(99):
             self.assertEqual(EpochalSearchConfig.from_env().num_results, 10)
+            self.assertEqual(KeenableSearchConfig.from_env().num_results, 10)
+        with _search_env(provider="keenable"):
+            with envs.SGLANG_WEB_SEARCH_NUM_RESULTS.override(25):
+                backend = create_web_search_backend()
+                self.assertIsInstance(backend, KeenableClient)
+                self.assertTrue(backend.is_keyless)
+                self.assertEqual(backend.config.num_results, 25)
 
 
 class TestSearchPayloads(unittest.TestCase):
@@ -351,6 +372,229 @@ class TestEpochalOverHttp(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(throttled.exception.status_code, 429)
         self.assertIn("Rate limit reached", str(throttled.exception))
         self.assertLess(len(str(throttled.exception)), 600)
+
+
+class TestKeenableOverHttp(unittest.IsolatedAsyncioTestCase):
+    async def _browse(self, browser, context, recipient: str, args: dict) -> str:
+        context.messages = [
+            Message.from_role_and_content(
+                Role.ASSISTANT, meteorjson.dumps(args).decode()
+            ).with_recipient(recipient)
+        ]
+        (reply,) = await browser.get_result(context)
+        return reply.content[0].text
+
+    async def test_keyed_and_keyless_endpoints_headers_and_browser_actions(self):
+        """Keyed Keenable calls hit /v1/search and /v1/fetch with X-API-Key,
+        while keyless calls use the /public endpoints with X-Keenable-Title;
+        per-page fetch errors never leak into cached page_text for browser.find."""
+        seen: list[tuple[str, dict[str, str], dict]] = []
+
+        async def handle_search(request: web.Request):
+            body = await request.json()
+            seen.append((request.path, dict(request.headers), body))
+            return web.json_response(
+                {
+                    "results": [
+                        {
+                            "title": "Release Notes",
+                            "url": TARGET_URL,
+                            "snippet": "fast serving",
+                            "published_at": "2026-01-01T00:00:00Z",
+                        },
+                        {
+                            "title": "Other Host",
+                            "url": "https://other.org/post",
+                            "snippet": "ignored under multi-domain filter",
+                        },
+                    ]
+                }
+            )
+
+        async def handle_fetch(request: web.Request):
+            body = await request.json()
+            seen.append((request.path, dict(request.headers), body))
+            results = []
+            for url in body["urls"]:
+                if url == MISSING_URL:
+                    results.append(
+                        {
+                            "url": url,
+                            "status_code": 404,
+                            "error": {
+                                "code": "target_http_error",
+                                "message": "Not Found",
+                            },
+                        }
+                    )
+                elif url == "https://example.com/blocked":
+                    results.append({"url": url, "error": "Blocked by robots.txt"})
+                else:
+                    results.append(
+                        {
+                            "url": url,
+                            "title": "Release Notes",
+                            "content": "# Heading\nKeenable markdown body\nTail",
+                            "truncated": False,
+                            "total_chars": 36,
+                        }
+                    )
+            return web.json_response({"results": results})
+
+        runner, base_url = await _start_mock_server(
+            {
+                "/v1/search": handle_search,
+                "/v1/fetch": handle_fetch,
+                "/v1/search/public": handle_search,
+                "/v1/fetch/public": handle_fetch,
+            }
+        )
+        keyed = KeenableClient("kn-secret", base_url=base_url)
+        keyless = KeenableClient(base_url=base_url)
+        self.addAsyncCleanup(runner.cleanup)
+        self.addAsyncCleanup(keyed.close)
+        self.addAsyncCleanup(keyless.close)
+
+        browser = HarmonyBrowserTool(client=keyed)
+        context = SimpleNamespace(messages=[], tool_state={})
+
+        found = await self._browse(browser, context, "browser.search", {"query": "sgl"})
+        self.assertIn("Release Notes", found)
+        self.assertIn(TARGET_URL, found)
+        self.assertIn("fast serving", found)
+        self.assertEqual(seen[-1][0], "/v1/search")
+        self.assertEqual(seen[-1][1].get("X-API-Key"), "kn-secret")
+        self.assertNotIn(KEENABLE_TITLE_HEADER, seen[-1][1])
+        self.assertEqual(seen[-1][2], {"query": "sgl", "max_results": 10})
+
+        opened = await self._browse(browser, context, "browser.open", {"cursor": 1})
+        self.assertIn("Opened page: Release Notes", opened)
+        self.assertIn("Keenable markdown body", opened)
+        self.assertEqual(seen[-1][0], "/v1/fetch")
+        self.assertEqual(seen[-1][1].get("X-API-Key"), "kn-secret")
+        self.assertEqual(seen[-1][2], {"urls": [TARGET_URL]})
+
+        matched = await self._browse(
+            browser, context, "browser.find", {"cursor": 1, "pattern": "markdown"}
+        )
+        self.assertIn("Keenable markdown body", matched)
+
+        missing = await self._browse(
+            browser, context, "browser.find", {"url": MISSING_URL, "pattern": "Not"}
+        )
+        self.assertIn("HTTP 404: Not Found", missing)
+        self.assertNotIn("Matches for", missing)
+
+        batch = await keyless.contents(
+            [TARGET_URL, MISSING_URL, "https://example.com/blocked"]
+        )
+        self.assertEqual(seen[-1][0], "/v1/fetch/public")
+        self.assertEqual(seen[-1][1].get(KEENABLE_TITLE_HEADER), KEENABLE_TITLE_VALUE)
+        self.assertNotIn("X-API-Key", seen[-1][1])
+        self.assertIsNone(batch["results"][0]["error"])
+        self.assertIn("Keenable markdown body", batch["results"][0]["text"])
+        self.assertEqual(batch["results"][1]["error"], "HTTP 404: Not Found")
+        self.assertIsNone(batch["results"][1]["status_code"])
+        self.assertEqual(batch["results"][1]["text"], "")
+        self.assertEqual(batch["results"][2]["error"], "Blocked by robots.txt")
+        self.assertIsNone(batch["results"][2]["status_code"])
+
+        keyless_data = await keyless.search(
+            "sgl",
+            num_results=99,
+            domains=["example.com", "docs.sglang.io"],
+            exclude_domains=["sub.example.com"],
+        )
+        self.assertEqual(seen[-1][0], "/v1/search/public")
+        self.assertEqual(seen[-1][1].get(KEENABLE_TITLE_HEADER), KEENABLE_TITLE_VALUE)
+        self.assertNotIn("X-API-Key", seen[-1][1])
+        self.assertEqual(
+            seen[-1][2],
+            {
+                "query": "sgl",
+                "max_results": 50,
+                "exclude_domains": ["sub.example.com"],
+            },
+        )
+        self.assertEqual(
+            [item["url"] for item in keyless_data["results"]], [TARGET_URL]
+        )
+        self.assertEqual(
+            keyless_data["results"][0]["published_at"], "2026-01-01T00:00:00Z"
+        )
+
+        await keyed.search(
+            "sgl", domains=["example.com"], exclude_domains=["sub.example.com"]
+        )
+        self.assertEqual(seen[-1][2]["site"], "example.com")
+        self.assertEqual(seen[-1][2]["exclude_domains"], ["sub.example.com"])
+
+        count_before = len(seen)
+        self.assertEqual((await keyed.search("sgl", domains=["   "]))["results"], [])
+        self.assertEqual((await keyed.contents([]))["results"], [])
+        self.assertEqual(len(seen), count_before)
+
+    async def test_http_errors_decode_errors_and_timeouts(self):
+        """HTTP errors surface status and vendor message with operator warnings,
+        malformed JSON raises SearchClientError, and slow calls time out."""
+
+        async def unauthorized(request: web.Request):
+            return web.json_response(
+                {"error": "unauthorized", "message": "Invalid API key"}, status=401
+            )
+
+        async def rate_limited(request: web.Request):
+            return web.json_response(
+                {"error": "rate_limited", "message": "Hourly IP limit exceeded"},
+                status=429,
+            )
+
+        async def invalid_json(request: web.Request):
+            return web.Response(text="not-json", status=200)
+
+        async def slow(request: web.Request):
+            await asyncio.sleep(0.5)
+            return web.json_response({"results": []})
+
+        runner, base_url = await _start_mock_server(
+            {
+                "/v1/search": unauthorized,
+                "/v1/search/public": rate_limited,
+                "/v1/fetch": invalid_json,
+                "/v1/fetch/public": slow,
+            }
+        )
+        keyed = KeenableClient("bad-key", base_url=base_url)
+        keyless = KeenableClient(base_url=base_url, timeout=0.05)
+        self.addAsyncCleanup(runner.cleanup)
+        self.addAsyncCleanup(keyed.close)
+        self.addAsyncCleanup(keyless.close)
+
+        with self.assertLogs(
+            "sglang.srt.entrypoints.search.keenable_client", "WARNING"
+        ) as logs:
+            with self.assertRaises(SearchClientError) as refused:
+                await keyed.search("sglang")
+        self.assertEqual(refused.exception.status_code, 401)
+        self.assertIn("Invalid API key", str(refused.exception))
+        self.assertIn("rejected KEENABLE_API_KEY", "\n".join(logs.output))
+
+        with self.assertLogs(
+            "sglang.srt.entrypoints.search.keenable_client", "WARNING"
+        ) as logs:
+            with self.assertRaises(SearchClientError) as throttled:
+                await keyless.search("sglang")
+        self.assertEqual(throttled.exception.status_code, 429)
+        self.assertIn("Hourly IP limit exceeded", str(throttled.exception))
+        self.assertIn("keyless rate limit reached", "\n".join(logs.output))
+
+        with self.assertRaises(SearchClientError) as bad_decode:
+            await keyed.contents([TARGET_URL])
+        self.assertIsNone(bad_decode.exception.status_code)
+        self.assertIn("not-json", str(bad_decode.exception))
+
+        with self.assertRaises(asyncio.TimeoutError):
+            await keyless.contents([TARGET_URL])
 
 
 class TestNativeToolServer(unittest.IsolatedAsyncioTestCase):

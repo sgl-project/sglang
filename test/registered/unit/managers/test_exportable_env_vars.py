@@ -38,12 +38,14 @@ class TestSchedulerInternalStateEnvVars(unittest.TestCase):
                 {
                     "EPOCHAL_API_KEY": "an-epochal-credential",
                     "EXA_API_KEY": "a-credential",
+                    "KEENABLE_API_KEY": "a-keenable-credential",
                 },
             ):
                 exported = exportable_env_vars()
 
         self.assertNotIn("EPOCHAL_API_KEY", exported)
         self.assertNotIn("EXA_API_KEY", exported)
+        self.assertNotIn("KEENABLE_API_KEY", exported)
 
     def test_a_non_utf8_value_is_encoded_rather_than_dropped(self):
         """An undecodable byte in one variable must not cost the whole response its json encoding."""
