@@ -673,16 +673,16 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
 
     def _resolve_model(self, request: ResponsesRequest) -> Optional[ORJSONResponse]:
-        """Resolve a registered adapter by name or as served-model:adapter."""
+        """Resolve an adapter by name or as served-model:adapter."""
         model = request.model
         served = self.tokenizer_manager.served_model_name
         if model is None or model == served:
             request._lora_path = None
             return None
 
-        registry = self.tokenizer_manager.lora_registry
-        if model and registry is not None:
-            adapters = registry.get_all_adapters()
+        # The tokenizer can reload adapters evicted from the host registry.
+        adapters = self.tokenizer_manager.lora_ref_cache
+        if model and adapters:
             if model in adapters:
                 request._lora_path = model
                 return None

@@ -1808,8 +1808,9 @@ def test_harmony_browser_result_continues_a_non_streaming_response():
 
 
 @pytest.mark.parametrize("model,stream", [("style", False), ("x:style", True)])
-def test_lora_selection_survives_tool_turns(model, stream):
-    """Both spellings must select the adapter before and after a tool result."""
+@pytest.mark.parametrize("evicted", [False, True])
+def test_lora_selection_survives_tool_turns(model, stream, evicted):
+    """Both spellings survive a tool turn even after host LRU eviction."""
     serving = _browsing_serving(
         _FakeBrowserTool(),
         _browser_call_ids("browser.search", {"query": "sglang"}),
@@ -1820,7 +1821,8 @@ def test_lora_selection_survives_tool_turns(model, stream):
     )
     manager = serving.tokenizer_manager
     adapter = LoRARef(lora_name="style", lora_path="/style")
-    manager.lora_registry = LoRARegistry([adapter])
+    manager.lora_registry = LoRARegistry([] if evicted else [adapter])
+    manager.lora_ref_cache = {"style": adapter}
     generate = manager.generate_request
     paths = []
 
@@ -1842,9 +1844,9 @@ def test_lora_selection_survives_tool_turns(model, stream):
 def test_unknown_lora_model_returns_404(response_serving, model):
     """Unknown adapters and adapters used as a base must fail before generation."""
     serving = response_serving()
-    serving.tokenizer_manager.lora_registry = LoRARegistry(
-        [LoRARef(lora_name="style", lora_path="/style")]
-    )
+    adapter = LoRARef(lora_name="style", lora_path="/style")
+    serving.tokenizer_manager.lora_registry = LoRARegistry([adapter])
+    serving.tokenizer_manager.lora_ref_cache = {"style": adapter}
     request = ResponsesRequest(model=model, input="hi", store=False)
     response = asyncio.run(serving.create_responses(request))
     assert isinstance(response, ORJSONResponse)
