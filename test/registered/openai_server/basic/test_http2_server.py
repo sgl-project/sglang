@@ -56,7 +56,7 @@ class TestHTTP2Server(CustomTestCase):
         self.assertEqual(resp.status_code, 200)
 
     def test_get_model_info(self):
-        resp = requests.get(f"{self.base_url}/get_model_info")
+        resp = requests.get(f"{self.base_url}/model_info")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("model_path", resp.json())
 

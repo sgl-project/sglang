@@ -26,6 +26,16 @@ class Flux3ActionSamplingParams(ActionSamplingParams):
     return_timing: bool = True
     # False bypasses the per-caption text context cache for this request.
     enable_prefix_cache: bool = True
+
+    @classmethod
+    def request_extra_types(cls) -> tuple[type, ...]:
+        from sglang.multimodal_gen.runtime.models.dits.flux3 import Flux3SegmentState
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.flux3_action import (
+            Flux3ActionObservation,
+        )
+
+        return (Flux3ActionObservation, Flux3SegmentState)
+
     # Camera frames keyed by camera name (``wrist``, ``left``, ...), or a
     # prebuilt ``composite``; HWC uint8 arrays, PIL images or tensors.
     images: dict[str, Any] | None = field(

@@ -83,6 +83,24 @@ class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
     def get_default_attention_backend(self) -> str:
         return "mlu"
 
+    def post_load_model(self, model: torch.nn.Module) -> None:
+        # MoE needs current_platform, which is unavailable during discovery.
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+        if get_moe_a2a_backend().is_mlu():
+            from sglang.srt.layers.moe.token_dispatcher.base import prebuild_dispatchers
+            from sglang.srt.layers.moe.token_dispatcher.mlu import MLUEPDispatcher
+
+            # FFN boundaries bind their plans when the layer stack closes.
+            MLUEPDispatcher.bind_token_sharding(model)
+            prebuild_dispatchers(model)
+
+    def on_destroy_model_parallel(self) -> None:
+        # Defer MoE dependencies until platform discovery is complete.
+        from sglang.srt.layers.moe.token_dispatcher.mlu import MLUEPBuffer
+
+        MLUEPBuffer.destroy()
+
     def get_kv_pool_cls(self, *, kind: KVPoolKind) -> Optional[type]:
         if kind == "mha":
             prefill_backend, _ = attention_backends()

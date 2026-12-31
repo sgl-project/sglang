@@ -16,6 +16,10 @@ register_npu_ci(est_time=20, suite="nightly-acc-test-4-npu-a5", nightly=True)
 pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="NPU required")
 
 
+def test_fp8_long_context_keeps_resident_table_compact():
+    cases.test_fp8_long_context_keeps_resident_table_compact()
+
+
 def test_fp8_prefill_plan_page_table_and_valid_mask():
     cases.test_fp8_prefill_plan_page_table_and_valid_mask()
 
