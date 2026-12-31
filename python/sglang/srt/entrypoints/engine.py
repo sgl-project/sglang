@@ -1038,7 +1038,7 @@ class Engine(EngineScoreMixin, EngineBase):
             infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
             # Keep the seed's memory addresses out of public server_info.
             if any("peer_shard" in info for info in infos):
-                from sglang.srt.weight_cache.peer_registry import PeerRegistry
+                from sglang.srt.weight_cache.sources.peer import PeerRegistry
 
                 port_args.peer_registry = PeerRegistry.from_shards(
                     [info.pop("peer_shard") for info in infos],
