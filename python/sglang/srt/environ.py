@@ -596,8 +596,6 @@ class Envs:
     SGLANG_ENABLE_REQUEST_TRACE_LEVEL = EnvBool(False)
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
     SGLANG_ENABLE_METRICS_DP_ATTENTION = EnvBool(False)
-    SGLANG_DEEPEP_V2_TRACE_CONTIG = EnvBool(False)
-    SGLANG_DEEPEP_V2_TRACE_MASKED = EnvBool(False)
 
     # ===================================================================
     # Debugging and invariant checks
