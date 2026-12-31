@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
 from sglang.multimodal_gen.runtime.layers.utils import direct_register_custom_op
+from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -56,6 +57,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_triton_ops import (
     fused_mhc_mix_input,
     fused_mhc_norm_project,
     fused_mhc_post_sinkhorn_4x4,
+    fused_modality_rmsnorm,
     fused_qkv_qk_norm_partial_rope,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
@@ -72,6 +74,22 @@ MAGI2_PREVIEW_FORWARD_KWARGS = frozenset(
         "ref_special",
     }
 )
+
+
+def _preview_pre_norm(
+    norm: Magi2ModalityRMSNorm, x: torch.Tensor, modality_ids: torch.Tensor
+) -> torch.Tensor:
+    if request_allows("lossless"):
+        fused = fused_modality_rmsnorm(
+            x,
+            norm.weight,
+            modality_ids,
+            num_modality=norm.num_modality,
+            eps=norm.eps,
+        )
+        if fused is not None:
+            return fused
+    return norm(x, modality_ids)
 
 
 class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
@@ -219,14 +237,18 @@ class Magi2PreviewBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
     ) -> torch.Tensor:
-        proj = fused_mhc_norm_project(
-            streams,
-            self.mhc_norm.weight,
-            self.mhc_attn.phi_fused,
-            modality_ids,
-            num_modality=self.mhc_norm.num_modality,
-            num_stream=self.num_stream,
-            eps=self.mhc_norm.eps,
+        proj = (
+            fused_mhc_norm_project(
+                streams,
+                self.mhc_norm.weight,
+                self.mhc_attn.phi_fused,
+                modality_ids,
+                num_modality=self.mhc_norm.num_modality,
+                num_stream=self.num_stream,
+                eps=self.mhc_norm.eps,
+            )
+            if request_allows("lossless")
+            else None
         )
         if proj is not None:
             h_pre, h_post, h_res = proj
@@ -245,14 +267,18 @@ class Magi2PreviewBlock(nn.Module):
         )
         streams = self.mhc_attn.mix_output(streams, attn_out, h_post, h_res)
 
-        proj = fused_mhc_norm_project(
-            streams,
-            self.mhc_norm.weight,
-            self.mhc_mlp.phi_fused,
-            modality_ids,
-            num_modality=self.mhc_norm.num_modality,
-            num_stream=self.num_stream,
-            eps=self.mhc_norm.eps,
+        proj = (
+            fused_mhc_norm_project(
+                streams,
+                self.mhc_norm.weight,
+                self.mhc_mlp.phi_fused,
+                modality_ids,
+                num_modality=self.mhc_norm.num_modality,
+                num_stream=self.num_stream,
+                eps=self.mhc_norm.eps,
+            )
+            if request_allows("lossless")
+            else None
         )
         if proj is not None:
             h_pre, h_post, h_res = proj
@@ -282,7 +308,7 @@ class Magi2DenseMLP(nn.Module):
         self.down_proj = Magi2ModalityLinear(inter, hidden, num_modality=modality)
 
     def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
-        h = self.pre_norm(x, modality_ids)
+        h = _preview_pre_norm(self.pre_norm, x, modality_ids)
         h = swiglu7_interleaved(self.up_gate_proj(h, modality_ids))
         return self.down_proj(h, modality_ids)
 
@@ -324,7 +350,7 @@ class Magi2MoEMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
-        h = self.pre_norm(x, modality_ids)
+        h = _preview_pre_norm(self.pre_norm, x, modality_ids)
 
         routed = self.merge_linear(self.moe_mlp(self.split_linear(h)))
 
@@ -376,23 +402,27 @@ class Magi2PreviewAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
     ) -> torch.Tensor:
-        normed = self.pre_norm(x, modality_ids)
+        normed = _preview_pre_norm(self.pre_norm, x, modality_ids)
         qkv = self.linear_qkv(normed, modality_ids)
         gate = self.linear_g(normed, modality_ids)
 
         tokens = qkv.shape[0]
-        fused_qk = fused_qkv_qk_norm_partial_rope(
-            qkv,
-            rope,
-            self.q_norm.weight,
-            self.k_norm.weight,
-            modality_ids if self.q_norm.num_modality > 1 else None,
-            num_heads=self.num_heads,
-            num_kv_heads=self.num_heads,
-            head_dim=self.head_dim,
-            num_modality=self.q_norm.num_modality,
-            q_eps=self.q_norm.eps,
-            k_eps=self.k_norm.eps,
+        fused_qk = (
+            fused_qkv_qk_norm_partial_rope(
+                qkv,
+                rope,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                modality_ids if self.q_norm.num_modality > 1 else None,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_heads,
+                head_dim=self.head_dim,
+                num_modality=self.q_norm.num_modality,
+                q_eps=self.q_norm.eps,
+                k_eps=self.k_norm.eps,
+            )
+            if request_allows("lossless")
+            else None
         )
         qkv_v = qkv.view(tokens, 3, self.num_heads, self.head_dim)
         v = qkv_v[:, 2]
@@ -412,7 +442,7 @@ class Magi2PreviewAttention(nn.Module):
             q = q.to(v.dtype)
             k = k.to(v.dtype)
         out = self.attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
-        gated = fused_attn_head_gate(out, gate)
+        gated = fused_attn_head_gate(out, gate) if request_allows("lossless") else None
         out = gated if gated is not None else out * torch.sigmoid(gate).unsqueeze(-1)
         out = out.reshape(tokens, self.num_heads * self.head_dim)
         return self.linear_proj(out, modality_ids)
@@ -563,11 +593,12 @@ class Magi2MHC(nn.Module):
         return h_pre, h_post, h_res.view(-1, n, n)
 
     def mix_input(self, streams: torch.Tensor, h_pre: torch.Tensor) -> torch.Tensor:
-        fused = fused_mhc_mix_input(
-            streams, h_pre, self.alpha_pre, self.bias_pre, self.matmul_scale
-        )
-        if fused is not None:
-            return fused
+        if request_allows("lossless"):
+            fused = fused_mhc_mix_input(
+                streams, h_pre, self.alpha_pre, self.bias_pre, self.matmul_scale
+            )
+            if fused is not None:
+                return fused
         gate = torch.sigmoid(self.alpha_pre * self.matmul_scale * h_pre + self.bias_pre)
         # Left in torch: inductor fuses this into its consumer, where a custom op
         # is opaque and cannot be fused (measured 5s/clip slower as a kernel).
@@ -580,16 +611,20 @@ class Magi2MHC(nn.Module):
         h_post: torch.Tensor,
         h_res: torch.Tensor,
     ) -> torch.Tensor:
-        fused = fused_mhc_post_sinkhorn_4x4(
-            h_post,
-            h_res,
-            self.alpha_post,
-            self.bias_post,
-            self.alpha_res,
-            self.bias_res,
-            scale=self.matmul_scale,
-            num_iters=self.sinkhorn_iters,
-            eps=self.eps,
+        fused = (
+            fused_mhc_post_sinkhorn_4x4(
+                h_post,
+                h_res,
+                self.alpha_post,
+                self.bias_post,
+                self.alpha_res,
+                self.bias_res,
+                scale=self.matmul_scale,
+                num_iters=self.sinkhorn_iters,
+                eps=self.eps,
+            )
+            if request_allows("lossless")
+            else None
         )
         if fused is not None:
             post, res = fused

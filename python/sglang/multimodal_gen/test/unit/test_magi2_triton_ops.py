@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits import magi2_triton_ops as ops
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     Magi2ModalityRMSNorm,
@@ -196,5 +199,16 @@ def test_fused_attn_head_gate_and_swiglu7_parity():
     xf = ug.float()
     g0, u0 = xf[..., ::2].clamp(max=7.0), xf[..., 1::2].clamp(-7.0, 7.0)
     ref_sw = (g0 * torch.sigmoid(1.702 * g0) * (u0 + 1.0)).to(torch.bfloat16)
-    f_sw = swiglu7_interleaved(ug)
+    f_sw = ops.fused_swiglu7_interleaved(ug)
+    assert f_sw is not None
     _assert_bf16_parity(f_sw, ref_sw)
+
+    exact_batch = SimpleNamespace(sampling_params=SimpleNamespace(quality="exact"))
+    with set_forward_context(0, None, forward_batch=exact_batch, quality="exact"):
+        assert torch.equal(swiglu7_interleaved(ug), ref_sw)
+
+    lossless_batch = SimpleNamespace(
+        sampling_params=SimpleNamespace(quality="lossless")
+    )
+    with set_forward_context(0, None, forward_batch=lossless_batch, quality="lossless"):
+        assert torch.equal(swiglu7_interleaved(ug), f_sw)

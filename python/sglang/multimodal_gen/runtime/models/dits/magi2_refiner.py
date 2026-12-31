@@ -27,6 +27,7 @@ from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2RefinerConfig,
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_block
+from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -267,7 +268,7 @@ class Magi2RefinerAttention(nn.Module):
             q, k = fused_qk
 
         out = self.attention(q, k, v, grid=grid)
-        gated = fused_attn_head_gate(out, gate)
+        gated = fused_attn_head_gate(out, gate) if request_allows("lossless") else None
         out = gated if gated is not None else out * torch.sigmoid(gate).unsqueeze(-1)
         return self.linear_proj(out.reshape(tokens, q_width), modality_ids)
 
