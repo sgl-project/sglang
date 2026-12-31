@@ -521,55 +521,51 @@ void flashmla_sched_meta(
     tvm::ffi::Optional<tvm::ffi::TensorView> topk_length,
     tvm::ffi::Optional<tvm::ffi::TensorView> extra_topk_length,
     tvm::ffi::Optional<tvm::ffi::TensorView> seqlens_k,
-    int64_t block_size_n,
-    int64_t fixed_overhead_num_blocks,
-    int64_t topk,
-    int64_t extra_topk,
-    int64_t schedule) {
+    int32_t block_size_n,
+    int32_t fixed_overhead_num_blocks,
+    int32_t topk,
+    int32_t extra_topk,
+    int32_t schedule) {
   using namespace host;
   using namespace flashmla;
 
-  auto parts = SymbolicSize{"num_sm_parts"};
-  auto meta_ints = SymbolicSize{"meta_ints"};
-  auto b_plus_one = SymbolicSize{"batch_size_plus_one"};
   auto device_ = SymbolicDevice{};
-  device_.set_options<kDLGPU>();
+  device_.set_options<kDLCUDA>();
 
-  TensorMatcher({parts, meta_ints}).with_dtype<int32_t>().with_device(device_).verify(tile_scheduler_metadata);
-  TensorMatcher({b_plus_one}).with_strides({1}).with_dtype<int32_t>().with_device(device_).verify(num_splits);
+  // flashmla_windowed_sched_meta_kernel stores tile_scheduler_metadata via int4 (STG.E.128).
+  TensorMatcher({-1, kMetaInts})  // tile_scheduler_metadata
+      .with_dtype<int32_t>()
+      .with_device(device_)
+      .ensure_alignment(alignof(int4))
+      .verify(tile_scheduler_metadata);
+  TensorMatcher({-1}).with_strides({1}).with_dtype<int32_t>().with_device(device_).verify(num_splits);
 
-  const int num_sm_parts = static_cast<int>(parts.unwrap());
-  const int b = static_cast<int>(b_plus_one.unwrap()) - 1;
-  RuntimeCheck(
-      static_cast<int>(meta_ints.unwrap()) == kMetaInts,
-      "tile_scheduler_metadata must be [num_sm_parts, ",
-      kMetaInts,
-      "], got last dim ",
-      meta_ints.unwrap());
-  RuntimeCheck(b >= 1, "batch size must be positive, got ", b);
-  RuntimeCheck(num_sm_parts >= 1, "num_sm_parts must be positive, got ", num_sm_parts);
-  RuntimeCheck(block_size_n >= 1, "block_size_n must be positive, got ", block_size_n);
+  const int num_sm_parts = static_cast<int>(tile_scheduler_metadata.size(0));
+  const int b = static_cast<int>(num_splits.size(0) - 1);
+  CHECK_HOST(b >= 1) << b;
+  CHECK_HOST(num_sm_parts >= 1) << num_sm_parts;
+  CHECK_HOST(block_size_n >= 1) << block_size_n;
+  CHECK_HOST(fixed_overhead_num_blocks >= 0) << fixed_overhead_num_blocks;
+  CHECK_HOST(topk == -1 || topk > 0) << topk;
+  CHECK_HOST(extra_topk >= 0) << extra_topk;
+  CHECK_HOST(topk != -1 || seqlens_k.has_value());
+  CHECK_HOST(schedule == kSerial || schedule == kParallel || schedule == kWindowed) << schedule;
 
-  auto opt_ptr = [&](const tvm::ffi::Optional<tvm::ffi::TensorView>& t, const char* name) -> const int* {
+  auto opt_ptr = [&](const tvm::ffi::Optional<tvm::ffi::TensorView>& t) -> const int* {
     if (!t.has_value()) return nullptr;
-    auto n = SymbolicSize{"batch_size"};
-    TensorMatcher({n}).with_strides({1}).with_dtype<int32_t>().with_device(device_).verify(t.value());
-    RuntimeCheck(static_cast<int>(n.unwrap()) == b, name, " must have ", b, " entries, got ", n.unwrap());
+    TensorMatcher({b}).with_strides({1}).with_dtype<int32_t>().with_device(device_).verify(t.value());
     return static_cast<const int*>(t.value().data_ptr());
   };
 
-  RuntimeCheck(topk != -1 || seqlens_k.has_value(), "a dense schedule (topk == -1) needs seqlens_k");
-  RuntimeCheck(schedule == kSerial || schedule == kParallel || schedule == kWindowed, "invalid schedule ", schedule);
-
   Params p{
       .b = b,
-      .block_size_n = static_cast<int>(block_size_n),
-      .fixed_overhead_num_blocks = static_cast<int>(fixed_overhead_num_blocks),
-      .topk = static_cast<int>(topk),
-      .extra_topk = static_cast<int>(extra_topk),
-      .topk_length = opt_ptr(topk_length, "topk_length"),
-      .extra_topk_length = opt_ptr(extra_topk_length, "extra_topk_length"),
-      .seqlens_k = opt_ptr(seqlens_k, "seqlens_k"),
+      .block_size_n = block_size_n,
+      .fixed_overhead_num_blocks = fixed_overhead_num_blocks,
+      .topk = topk,
+      .extra_topk = extra_topk,
+      .topk_length = opt_ptr(topk_length),
+      .extra_topk_length = opt_ptr(extra_topk_length),
+      .seqlens_k = opt_ptr(seqlens_k),
       .tile_scheduler_metadata = static_cast<int*>(tile_scheduler_metadata.data_ptr()),
       .num_splits = static_cast<int*>(num_splits.data_ptr()),
       .num_sm_parts = num_sm_parts,
@@ -587,11 +583,11 @@ void flashmla_sched_meta(
   }
 
   std::size_t smem = sizeof(int) * static_cast<std::size_t>(serial_smem_ints(b, num_sm_parts));
-  RuntimeCheck(smem <= kMaxDynamicSmem, "schedule does not fit in shared memory: ", smem, " bytes");
+  CHECK_HOST(smem <= kMaxDynamicSmem) << smem;
   // DCP's actual per-rank lengths can be much smaller than top-k. Reserve
   // what fits, and let the kernel fall back if this replay needs more states.
   if (schedule == kParallel && topk > 0 && b >= kMinParallelBatch) {
-    const int64_t row_blocks = (topk + extra_topk + block_size_n - 1) / block_size_n + 1;
+    const int64_t row_blocks = (static_cast<int64_t>(topk) + extra_topk + block_size_n - 1) / block_size_n + 1;
     const int64_t free_ints = kParallelSmemLimit / static_cast<int>(sizeof(int)) - serial_smem_ints(b, num_sm_parts) -
                               parallel_walk_smem_ints(b, num_sm_parts, 0);
     const int64_t max_states = std::min(static_cast<int64_t>(b) * row_blocks, std::max<int64_t>(free_ints / 2, 0));
