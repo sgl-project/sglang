@@ -37,6 +37,9 @@ STALL_MS = 2000  # long enough for the host to queue every call first
 
 
 class _NormGate:
+    def quant_fp8_heads_applies(self, heads, gate):
+        return False
+
     def forward(self, heads, gate):
         return (heads.float() * torch.sigmoid(gate.float())).to(torch.bfloat16)
 
@@ -83,7 +86,6 @@ def _run_pipelined(rank, world, port):
     )
     try:
         sp._ULYSSES_PIPELINE = True
-        sp._ULYSSES_LOCAL_GATE = True
         # same weights on every rank
         gen = torch.Generator(device=device).manual_seed(1234)
         width = Q_SIZE + 2 * KV_SIZE + Q_SIZE

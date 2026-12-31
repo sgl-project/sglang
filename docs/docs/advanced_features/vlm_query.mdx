@@ -62,6 +62,11 @@ that collisions are impossible.
   namespace instead, together with every media before them and `cache_salt`.
   Such a request shares KV only with requests that start with the same media;
   media appended after the last such item still share through their spans.
+  On native Qwen2.5-VL, Kimi-K3 and Pixtral causal prefix trees, a media
+  span contributes its full identity to the key from its first token,
+  including a one-token image or a narrow Pixtral patch row. Appending a
+  new image can therefore reuse earlier turns. A native Qwen2.5-VL video
+  fences the suffix starting at its first token.
 - A request names all of its media, and so shares KV only with requests that
   carry the same media list, when:
   - the model cross-attends to an encoder state built from the whole request

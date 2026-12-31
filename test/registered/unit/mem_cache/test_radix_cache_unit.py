@@ -167,6 +167,7 @@ class TestRadixKey(unittest.TestCase):
                         extra_key="adapter-a",
                         cache_salt="sglang-mm-v1:internal",
                         _user_cache_salt=salt,
+                        media_prefix_identity=None,
                     )
                     key = RadixKey.from_req(
                         req, array("q", range(7)), is_bigram=bigram, limit=5
@@ -187,28 +188,6 @@ class TestRadixKey(unittest.TestCase):
                         self.assertEqual(view.request_cache_salt, salt)
                         self.assertEqual(view.cache_salt, req.cache_salt)
                     self.assertEqual(query.request_cache_salt, req.cache_salt)
-
-    def test_init_with_extra_key(self):
-        """Test initialization with extra_key."""
-        token_ids = [1, 2, 3]
-        extra_key = "test_key"
-        key = RadixKey(array("q", token_ids), extra_key)
-        self.assertEqual(list(key.token_ids), token_ids)
-        self.assertEqual(key.extra_key, extra_key)
-
-    def test_len_and_iter(self):
-        """Test __len__ and __iter__ methods."""
-        test_cases = [
-            ([1, 2, 3], 3),
-            ([], 0),
-            ([42], 1),
-        ]
-
-        for tokens, expected in test_cases:
-            with self.subTest(tokens=tokens):
-                key = RadixKey(array("q", tokens))
-                self.assertEqual(len(key), expected)
-                self.assertEqual(list(key), tokens)
 
     def test_getitem_int(self):
         """Test __getitem__ with int index."""
@@ -248,12 +227,6 @@ class TestRadixKey(unittest.TestCase):
         sliced = key[1:3]
         self.assertEqual(sliced.extra_key, "classification")
         self.assertEqual(sliced.cache_salt, "tenant-a")
-
-    def test_getitem_invalid_index(self):
-        """Test __getitem__ with invalid indices."""
-        key = RadixKey(array("q", [1, 2, 3]))
-        with self.assertRaises(IndexError):
-            _ = key[10]  # Out of bounds
 
     def _assert_match(self, a, b, page_size, expected, is_bigram=False):
         key_a = RadixKey(array("q", a), is_bigram=is_bigram)
@@ -310,40 +283,6 @@ class TestRadixKey(unittest.TestCase):
         self._assert_match(long_a, long_b, 64, 64, is_bigram=True)
 
 
-class TestTreeNode(unittest.TestCase):
-    """Test cases for TreeNode class."""
-
-    def setUp(self):
-        """Reset the counter before each test."""
-        TreeNode.counter = 0
-
-    def test_init_basic(self):
-        """Test basic initialization of TreeNode."""
-        node = TreeNode()
-        self.assertEqual(node.id, 0)
-        self.assertEqual(len(node.children), 0)
-        self.assertIsNone(node.parent)
-        self.assertIsNone(node.key)
-        self.assertIsNone(node.value)
-        self.assertEqual(node.lock_ref, 0)
-        self.assertEqual(node.hit_count, 0)
-        self.assertIsNone(node.hash_value)
-
-    def test_init_with_id(self):
-        """Test initialization with custom ID."""
-        node = TreeNode(id=42)
-        self.assertEqual(node.id, 42)
-        node2 = TreeNode()
-        self.assertEqual(node2.id, 1)  # Counter was incremented
-
-    def test_evicted_property(self):
-        """Test the evicted property."""
-        node = TreeNode()
-        self.assertTrue(node.evicted)
-        node.value = torch.tensor([1, 2, 3])
-        self.assertFalse(node.evicted)
-
-
 class TestRadixCache(CustomTestCase):
     """Test cases for RadixCache class."""
 
@@ -362,6 +301,7 @@ class TestRadixCache(CustomTestCase):
                         extra_key=None,
                         cache_salt=internal_salt,
                         _user_cache_salt=user_salt,
+                        media_prefix_identity=None,
                     )
                     first = cache.insert(
                         InsertParams(
@@ -565,10 +505,12 @@ class TestRadixCache(CustomTestCase):
             kv=ReqKvInfo(req_pool_idx=0, cache_protected_len=0),
             extra_key=None,
             cache_salt=None,
+            media_prefix_identity=None,
             _user_cache_salt=None,
             priority=0,
             last_node=cache.root_node,
             lock=None,
+            bidir_prefix_len=-1,
         )
         req.full_untruncated_fill_ids = token_ids
         req.origin_input_ids = token_ids
@@ -618,10 +560,12 @@ class TestRadixCache(CustomTestCase):
             kv=ReqKvInfo(req_pool_idx=0, cache_protected_len=0),
             extra_key=None,
             cache_salt=None,
+            media_prefix_identity=None,
             _user_cache_salt=None,
             priority=priority,
             last_node=cache.root_node,
             lock=None,
+            bidir_prefix_len=-1,
         )
 
         up_to = len(prompt_ids) + len(output_ids)

@@ -42,12 +42,14 @@ from sglang.srt.mem_cache.hicache_storage import (
     merge_source_transfers,
 )
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
+from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.observability.trace import (
     TraceNullContext,
     TraceReqContext,
@@ -136,6 +138,7 @@ class PPPrefetchTicket:
     matched_prefix_tokens: List[int]
     pool_specs: tuple[PPPrefetchPoolSpec, ...]
     storage_read_metadata: Optional[dict[str, Any]] = None
+    media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
 
 
 class PPPrefetchDecision(Enum):
@@ -362,6 +365,9 @@ def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
 
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
+    # Logical-page KV sharding: pools on their own slots that are not page-interleaved
+    # (the SWA window); every shard rank moves all their rows.
+    kv_shard_replicated_pools: frozenset = frozenset()
 
     def _register_thread_trace_info(self, thread_label: str) -> None:
         """Register the storage thread's caller and rank attribution."""
@@ -409,6 +415,13 @@ class HybridCacheController(BaseHiCacheController):
         self.is_kv_sharded = isinstance(
             mem_pool_host.anchor_entry.host_pool, PageInterleaveHostPool
         )
+        if self.is_kv_sharded:
+            self.kv_shard_replicated_pools = frozenset(
+                name
+                for name, entry in mem_pool_host.entry_map.items()
+                if entry is not mem_pool_host.anchor_entry
+                and not isinstance(entry.device_pool, PageInterleaveKVPoolMixin)
+            )
         self.extra_host_mem_release_queues: dict[PoolName, Queue[torch.Tensor]] = {}
         self.pp_prefetch_command_group = None
         self.pp_prefetch_command_thread = None
@@ -516,8 +529,7 @@ class HybridCacheController(BaseHiCacheController):
         """Only opt in backends whose FULL object is the complete shared page."""
         return storage_backend in (None, "mori", "file")
 
-    # The per-pool v2 burst runs after super() returns; on_host_pools_registered()
-    # fires at its end, so the base class leaves the firing to us.
+    # Only Mooncake needs its v2 pools registered before the TP probe.
     _registers_host_pools_after_super_attach = True
 
     def attach_storage_backend(
@@ -558,12 +570,16 @@ class HybridCacheController(BaseHiCacheController):
                 prefetch_threshold=prefetch_threshold,
                 model_name=model_name,
                 storage_backend_extra_config=storage_backend_extra_config,
+                _early_host_pools=host_pools or (),
             )
         except Exception:
             if self.pp_prefetch_command_group is not None:
                 torch.distributed.destroy_process_group(self.pp_prefetch_command_group)
                 self.pp_prefetch_command_group = None
             raise
+
+        if storage_backend == "mooncake":
+            return
 
         if (
             self.storage_backend.consumes_kv_hints()
@@ -593,6 +609,13 @@ class HybridCacheController(BaseHiCacheController):
         if not isinstance(self.mem_pool_host, HostPoolGroup):
             raise TypeError("Dynamic HiCache sidecars require HostPoolGroup.")
         storage_attached = self.enable_storage and self.storage_backend is not None
+        if (
+            storage_attached
+            and getattr(self.storage_backend, "begin_shared_backup", None) is not None
+        ):
+            raise RuntimeError(
+                "Detach storage before extending a shared TP page layout"
+            )
         if storage_attached and getattr(self.storage_host_pool, "dcp_size", 1) > 1:
             # Sidecars added after attach (e.g. the DFLASH draft) miss the
             # attach-time DCP check.
@@ -800,7 +823,10 @@ class HybridCacheController(BaseHiCacheController):
         extra_pools: Optional[list[PoolTransfer]] = None,
         flush: bool = True,
         start_owner: Optional[int] = None,
+        node_ids: Optional[list[int]] = None,
     ) -> Optional[torch.Tensor]:
+        """Queue a D2H backup; flush=False defers the start_writing() submit.
+        node_ids, when given, replaces node_id as the op's ack list."""
         allocation = self.allocate_host_transfers(
             device_indices, extra_pools, start_owner=start_owner
         )
@@ -808,15 +834,16 @@ class HybridCacheController(BaseHiCacheController):
             return None
         host_indices, pool_transfers = allocation
 
-        self.write_queue.append(
-            CacheOperation(
-                host_indices,
-                device_indices,
-                node_id,
-                priority,
-                pool_transfers=pool_transfers or None,
-            )
+        operation = CacheOperation(
+            host_indices,
+            device_indices,
+            node_id,
+            priority,
+            pool_transfers=pool_transfers or None,
         )
+        if node_ids is not None:
+            operation.node_ids = list(node_ids)
+        self.write_queue.append(operation)
         if flush:
             self.start_writing()
         return host_indices
@@ -1244,8 +1271,8 @@ class HybridCacheController(BaseHiCacheController):
         """
         anchor = self.mem_pool_host.anchor_entry
 
-        def transferred_tokens(indices):
-            if self.is_kv_sharded:
+        def transferred_tokens(indices, pool=None):
+            if self.is_kv_sharded and pool not in self.kv_shard_replicated_pools:
                 return int(
                     anchor.host_pool.placement.local_mask(
                         indices, anchor.host_pool.shard_rank
@@ -1264,7 +1291,7 @@ class HybridCacheController(BaseHiCacheController):
         for t in op.pool_transfers or []:
             if t.indices_from_pool is None and t.host_indices is not None:
                 source_len[t.name] = source_len.get(t.name, 0) + transferred_tokens(
-                    t.host_indices
+                    t.host_indices, t.name
                 )
         for t in op.pool_transfers or []:
             entry = self.mem_pool_host.entry_map.get(t.name)
@@ -1274,7 +1301,7 @@ class HybridCacheController(BaseHiCacheController):
                 num_slots = source_len.get(t.indices_from_pool, 0)
             else:
                 num_slots = (
-                    transferred_tokens(t.host_indices)
+                    transferred_tokens(t.host_indices, t.name)
                     if t.host_indices is not None
                     else 0
                 )
@@ -1303,6 +1330,7 @@ class HybridCacheController(BaseHiCacheController):
             "full_attn_allocator",
             self.mem_pool_device_allocator,
         )
+        start_class = None
         if caller_owned:
             assert len(device_indices) == len(host_indices)
         elif not need_load_kv:
@@ -1316,9 +1344,9 @@ class HybridCacheController(BaseHiCacheController):
             if isinstance(full_allocator, PageInterleavePoolAllocator):
                 # Loaded pages keep their host copies' owners; host slots share
                 # the device placement, so the first page id gives the class.
+                start_class = int(host_indices[0]) // full_allocator.page_size
                 device_indices = full_allocator.alloc_cyclic(
-                    start_class=int(host_indices[0]) // full_allocator.page_size,
-                    need_size=len(host_indices),
+                    start_class=start_class, need_size=len(host_indices)
                 )
             else:
                 device_indices = full_allocator.alloc(len(host_indices))
@@ -1337,6 +1365,11 @@ class HybridCacheController(BaseHiCacheController):
                 if self.kv_storage is not None:
                     _, give_back = self.kv_storage.owner_load_alloc()
                     give_back(device_indices)
+                elif start_class is not None:
+                    # A cyclic run goes back by the class it was drawn from.
+                    full_allocator.free_segment(
+                        device_indices, start_pos=0, rotation_base=start_class
+                    )
                 else:
                     full_allocator.free(device_indices)
             return None
@@ -1401,6 +1434,7 @@ class HybridCacheController(BaseHiCacheController):
         pool_transfers: Optional[list[PoolTransfer]],
         assume_stored: bool = False,
         *,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         storage_read_metadata: Optional[dict[str, Any]] = None,
         kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
     ) -> PrefetchSubmission:
@@ -1432,10 +1466,12 @@ class HybridCacheController(BaseHiCacheController):
                 cache_salt=prefetch_key.cache_salt,
                 request_cache_salt=prefetch_key.request_cache_salt,
                 is_bigram=prefetch_key.is_bigram,
+                media_identity=prefetch_key.media_identity,
             ),
             last_hash=last_hash,
             prefix_keys=list(prefix_keys) if prefix_keys else None,
             matched_prefix_tokens=list(matched_prefix_tokens or []),
+            media_identity=media_identity,
             pool_specs=tuple(
                 PPPrefetchPoolSpec.from_transfer(transfer)
                 for transfer in pool_transfers or []
@@ -1730,8 +1766,7 @@ class HybridCacheController(BaseHiCacheController):
             pool_transfers=extra_pools,
             kv_event_metadata=kv_event_metadata,
         )
-        self.backup_queue.put(operation)
-        return operation.id
+        return self._enqueue_storage_backup(operation)
 
     def _storage_hit_query(self, operation) -> tuple[list[str], int]:
         hash_value = get_storage_hash_str(
@@ -1936,11 +1971,21 @@ class HybridCacheController(BaseHiCacheController):
             for transfer in operation.pool_transfers:
                 if transfer.host_indices is None or transfer.device_indices is None:
                     raise ValueError(f"Unresolved L2 transfer for {transfer.name}.")
-                host, device = prepare(
-                    self.mem_pool_host.entry_map[transfer.name].host_pool,
-                    transfer.host_indices,
-                    transfer.device_indices,
-                )
+                host_pool = self.mem_pool_host.entry_map[transfer.name].host_pool
+                if (
+                    transfer.indices_from_pool is None
+                    and transfer.name in self.kv_shard_replicated_pools
+                ):
+                    host, device = self._move_pool_indices(
+                        host_pool,
+                        transfer.host_indices,
+                        transfer.device_indices,
+                        write_back_jit=write_back_jit,
+                    )
+                else:
+                    host, device = prepare(
+                        host_pool, transfer.host_indices, transfer.device_indices
+                    )
                 if host.numel() == 0:
                     continue
                 resolved_pool_transfers.append(
@@ -2072,6 +2117,10 @@ class HybridCacheController(BaseHiCacheController):
 
     def _page_backup_kv_with_trace(self, operation):
         """Write the main KV pool with hybrid RPC context."""
+        if operation.shared_backup is not None:
+            operation.shared_backup.extra_info = _storage_write_extra(operation)
+            return super()._page_backup(operation)
+
         prefix_keys = operation.prefix_keys
         for start in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
             if self.storage_stop_event.is_set():
@@ -2115,7 +2164,8 @@ class HybridCacheController(BaseHiCacheController):
         # MLA rank with no sidecar issues zero RPCs and must not create an empty
         # Backup span. super() runs only the KV core loop, so no double-init with
         # base _page_backup.
-        needs_backup = bool(backup_transfers) or not self.backup_skip
+        skip_kv = self.backup_skip
+        needs_backup = bool(backup_transfers) or not skip_kv
         if needs_backup:
             _init_op_trace(operation, rid=operation.id, role="Backup")
 
@@ -2134,15 +2184,24 @@ class HybridCacheController(BaseHiCacheController):
                 if self.storage_stop_event.is_set():
                     # Stopping: no new backend writes.
                     break
-                results.update(
-                    self.storage_backend.batch_set_v2(transfers, extra_info=extra_info)
-                )
+                try:
+                    results.update(
+                        self.storage_backend.batch_set_v2(
+                            transfers, extra_info=extra_info
+                        )
+                    )
+                except Exception:
+                    if operation.shared_backup is None:
+                        raise
+                    # Keep contributing the primary KV, but fail the backup below.
+                    logger.exception("Failed to back up auxiliary storage")
+                    break
             pool_hits = count_pool_hits(results)
             operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
 
-        if not self.backup_skip:
+        if not skip_kv:
             self._page_backup_kv_with_trace(operation)
-        else:
+        if skip_kv or (backup_transfers and operation.shared_backup is not None):
             sidecar_ok = bool(backup_transfers)
             if sidecar_ok:
                 for transfer in backup_transfers:
@@ -2166,9 +2225,10 @@ class HybridCacheController(BaseHiCacheController):
                         operation.id,
                         [transfer.name for transfer in backup_transfers],
                     )
-            operation.completed_tokens = (
-                len(operation.hash_value) * self.page_size if sidecar_ok else 0
-            )
+            if not sidecar_ok:
+                operation.completed_tokens = 0
+            elif skip_kv:
+                operation.completed_tokens = len(operation.hash_value) * self.page_size
 
         if needs_backup:
             _finish_op_trace(operation)

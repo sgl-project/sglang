@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import logging
 import os
 import pathlib
@@ -11,6 +12,7 @@ import shutil
 import uuid
 from typing import TYPE_CHECKING, List, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.jit.utils.arch import (
@@ -38,8 +40,16 @@ if TYPE_CHECKING:
 
     _DISABLE_TORCH_COMPILE = lambda f: f
 else:
-    # NOTE: this is not friendly to type checking
-    _DISABLE_TORCH_COMPILE = torch.compiler.disable
+
+    def _DISABLE_TORCH_COMPILE(fn):
+        disabled = torch.compiler.disable(fn)
+
+        # Eager parallel builds must not toggle Dynamo's frame evaluator.
+        return functools.wraps(fn)(
+            lambda *a, **kw: (disabled if torch.compiler.is_compiling() else fn)(
+                *a, **kw
+            )
+        )
 
 
 logger = logging.getLogger(__name__)
@@ -153,7 +163,8 @@ def load_jit(
         cuda_files = converted  # absolute paths pass through resolve_sources below
         extra_cuda_cflags = _filter_hgcc_flags(extra_cuda_cflags) + sailify_flags
 
-    module_args = tuple(str(arg) for arg in args)
+    # Build lists first so concurrent gc.get_objects() cannot crash tuple resize.
+    module_args = tuple([str(arg) for arg in args])
     compile_arch = resolve_compile_arch(cuda_arch_policy, module_args[0])
     spec = BuildSpec(
         module_args=module_args,
@@ -162,12 +173,20 @@ def load_jit(
         cpp_wrappers=tuple(cpp_wrappers or ()),
         cuda_wrappers=tuple(cuda_wrappers or ()),
         cflags=tuple(DEFAULT_CFLAGS + (extra_cflags or [])),
-        cuda_cflags=tuple(get_default_target_flags(compile_arch) + extra_cuda_cflags),
+        cuda_cflags=tuple(extra_cuda_cflags),
         ldflags=tuple(DEFAULT_LDFLAGS + (extra_ldflags or [])),
         include_paths=tuple(includes),
         header_only=header_only,
-        cuda_units=tuple(tuple(unit) for unit in cuda_units or ()),
+        cuda_units=tuple([tuple(unit) for unit in cuda_units or ()]),
         compile_arch=compile_arch,
+    )
+    # On HIP the default flags probe the GPU, which only a module hipcc compiles needs.
+    with_device = spec.has_device_code
+    default_cuda_cflags = get_default_target_flags(
+        compile_arch, with_device=with_device
+    )
+    spec = msgspec.structs.replace(
+        spec, cuda_cflags=tuple(default_cuda_cflags) + spec.cuda_cflags
     )
 
     # Generated once and threaded through: the cache key is taken over this
@@ -176,7 +195,10 @@ def load_jit(
 
     build_key = cache.compute_build_key(spec, build_file=build_file)
     scope = cache.build_key_dir(
-        module_name=spec.module_name, build_key=build_key, arch=spec.compile_arch
+        module_name=spec.module_name,
+        build_key=build_key,
+        arch=spec.compile_arch,
+        with_device=with_device,
     )
 
     prebuilt = _find_prebuilt(spec=spec, scope=scope)

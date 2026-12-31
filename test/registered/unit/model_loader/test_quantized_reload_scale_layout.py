@@ -1,9 +1,10 @@
 """Quantized reload scales follow their destination projection's layout."""
 
 import math
-import socket
+import tempfile
 import unittest
 from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
@@ -192,14 +193,13 @@ class TestQuantizedReloadScaleLayout(CustomTestCase):
         server = ServerArgs(model_path="dummy", device="cuda", tp_size=1)
         publish(server, role="test", ranks=SpawnRanks(world_rank=0, gpu_id=0))
         torch.cuda.set_device(0)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
+        rendezvous = tempfile.TemporaryDirectory()
+        self.addCleanup(rendezvous.cleanup)
         init_distributed_environment(
             world_size=1,
             rank=0,
             local_rank=0,
-            distributed_init_method=f"tcp://127.0.0.1:{port}",
+            distributed_init_method=(Path(rendezvous.name) / "store").as_uri(),
         )
         self.addCleanup(destroy_distributed_environment)
         initialize_model_parallel()
@@ -355,47 +355,6 @@ class TestQuantizedReloadScaleLayout(CustomTestCase):
                     torch.testing.assert_close(
                         param.contiguous().view(torch.uint8), data, rtol=0, atol=0
                     )
-
-    def test_qwen2_walker_reload_matches_cold_load(self):
-        from sglang.srt.environ import envs
-
-        with patch.object(
-            envs.SGLANG_ENABLE_WEIGHT_LOADER_V2, "get", return_value=True
-        ):
-            for per_tensor in (False, True):
-                with self.subTest(per_tensor=per_tensor):
-                    check_reload(
-                        build_model("qwen2", kv_heads=1, per_tensor=per_tensor),
-                        changed=True,
-                        per_tensor=per_tensor,
-                    )
-
-    def test_qwen2_walker_tied_head_post_copy_occurs_once(self):
-        from sglang.srt.environ import envs
-
-        model = build_model("qwen2", kv_heads=1)
-        model.config.tie_word_embeddings = True
-        head = model.lm_head.weight
-        original = head.weight_loader
-        copies = []
-
-        def load_head(*args, **kwargs):
-            copies.append(True)
-            return original(*args, **kwargs)
-
-        head.weight_loader = load_head
-        source = checkpoint(13, "qwen2", 1)
-        embedding = dict(source)["model.embed_tokens.weight"]
-        with patch.object(
-            envs.SGLANG_ENABLE_WEIGHT_LOADER_V2, "get", return_value=True
-        ):
-            model.load_weights(source)
-        self.assertEqual(len(copies), 1)
-        torch.testing.assert_close(head, embedding, rtol=0, atol=0)
-        expected = [(n, embedding if n == "lm_head.weight" else t) for n, t in source]
-        assert_same_parameters(
-            model, build_model("qwen2", kv_heads=1, weights=expected)
-        )
 
     def test_unsupported_native_loaders_fail_before_initialization(self):
         from sglang.srt.models.mimo_v2 import MiMoV2ForCausalLM

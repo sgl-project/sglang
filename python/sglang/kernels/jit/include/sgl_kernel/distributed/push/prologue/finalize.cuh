@@ -41,7 +41,12 @@ enum class SharedExpertMode : uint32_t {
 
 /// The MoE finalize prologue: `sum_k weights[row, k] * gemm2_out[idx[row * kTopK + k]]` (idx -1 skipped) in fp32,
 /// rounded to bf16, then the shared expert as `kMode` says.
-template <uint32_t kHiddenSize, uint32_t kTopK, typename WeightT, SharedExpertMode kMode>
+template <
+    uint32_t kHiddenSize,
+    uint32_t kTopK,
+    typename WeightT,
+    SharedExpertMode kMode,
+    bool kWaitPDLAfterMeta = false>
 struct FinalizeSum {
  public:
   using Vec = VecStorage<bf16_t>;
@@ -69,6 +74,7 @@ struct FinalizeSum {
       idx[k] = idx_row[k];
       weight[k] = weight_row[k];
     }
+    if constexpr (kWaitPDLAfterMeta) PDLWaitPrimary<true>();
     [[maybe_unused]] Vec shared;
     [[maybe_unused]] float gate;
     if constexpr (kMode != NONE) {
