@@ -1217,6 +1217,7 @@ pub(crate) async fn unary_chat_response(
                 let (reasoning_text, text) = split_reasoning(
                     tool_options.reasoning_parser(
                         reasoning_parser.as_deref(),
+                        tool_parser.as_deref(),
                         reasoning_options.force_reasoning,
                     ),
                     reasoning_options,
@@ -1317,8 +1318,11 @@ pub(crate) fn chat_event_stream(
         ),
     };
     let recipe_parses = deepseek.is_some();
-    let reasoning_parser =
-        tool_options.reasoning_parser(reasoning_parser, reasoning_options.force_reasoning);
+    let reasoning_parser = tool_options.reasoning_parser(
+        reasoning_parser,
+        parser.as_deref(),
+        reasoning_options.force_reasoning,
+    );
     let raw = async_stream::stream! {
         let count = submitted.len();
         let mut streams = Vec::with_capacity(count);
@@ -1371,6 +1375,7 @@ pub(crate) fn chat_event_stream(
         while let Some((index, event)) = events.next().await {
             let output = match event {
                 CoreEvent::Delta(output) | CoreEvent::Finished(output) => output,
+                CoreEvent::PrefillStarted => continue,
                 CoreEvent::Failed(error) => {
                     yield Annotated {
                         data: None,
