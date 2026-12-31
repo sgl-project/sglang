@@ -233,6 +233,12 @@ register_op(
     module="kimi_k3_situ_and_mul_quant",
 )
 
+register_op(
+    "moe.sigmoid_topk_mega_pre_dispatch",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_PLUS,
+)
+
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_op(

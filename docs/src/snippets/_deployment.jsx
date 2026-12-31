@@ -1601,6 +1601,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
 
     const exactEntry = entries.find((e) => e && matchesPartial(effectiveSel, e.match)) || null;
+    const sglangVersion = exactEntry?.sglang_version ?? benchmarks.sglang_version;
+    const weightsRevision = exactEntry?.weights_revision ?? benchmarks.weights_revision;
     const sameHwGpu = entries.filter(
       (e) =>
         e && e.match &&
@@ -2062,15 +2064,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             )}
           </div>
           <div style={s.benchHeaderRight} className="sg-bench-right">
-            {benchmarks.sglang_version && (
+            {sglangVersion && (
               <div style={s.benchVersion} className="sg-bench-ver">
                 <span>Measured on</span>
-                <code>{benchmarks.sglang_version}</code>
+                <code>{sglangVersion}</code>
               </div>
             )}
-            {benchmarks.weights_revision && (
+            {weightsRevision && (
               <div style={s.benchVersion} className="sg-bench-ver">
-                <code>{benchmarks.weights_revision}</code>
+                <code>{weightsRevision}</code>
               </div>
             )}
           </div>
