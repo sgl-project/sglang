@@ -1,4 +1,4 @@
-"""Process records, plans and transaction replies must survive serialization."""
+"""Tests for the Live Update development tool."""
 
 import unittest
 

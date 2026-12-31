@@ -7,8 +7,7 @@ The second needs a probe during a workload.
 ## Layout
 
 - [src/](src/) contains the Python package.
-- [tests/](tests/) checks [message serialization](tests/test_message_serialization.py)
-  against the engine contracts.
+- [tests/test_live_update.py](tests/test_live_update.py) covers the tool interfaces.
 - [rules/](rules/) is reserved for future agent guidance.
 
 ## Preview an edit
