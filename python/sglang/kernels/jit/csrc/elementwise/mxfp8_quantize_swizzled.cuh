@@ -268,8 +268,7 @@ void mxfp8_quantize_swizzled(
   const bool aligned32 = (reinterpret_cast<uintptr_t>(input.data_ptr()) & 31u) == 0u;
   const int64_t v16_elems_per_cta = 16ll * static_cast<int64_t>(kThreads);
   if (m >= static_cast<uint32_t>(kV32MinRows) && aligned32 &&
-      static_cast<uint64_t>(m64) * static_cast<uint64_t>(k64) <= kV16MaxElems &&
-      k64 <= kMaxGridY * v16_elems_per_cta) {
+      static_cast<uint64_t>(m64) * static_cast<uint64_t>(k64) <= kV16MaxElems && k64 <= kMaxGridY * v16_elems_per_cta) {
     const uint32_t grid_y = static_cast<uint32_t>(div_ceil(k64, v16_elems_per_cta));
     LaunchKernel(dim3{m, grid_y}, kThreads, d)
         .enable_pdl(kUsePDL)(dev::mxfp8_quantize_swizzled_v16_kernel<kUsePDL, kThreads>, params);
