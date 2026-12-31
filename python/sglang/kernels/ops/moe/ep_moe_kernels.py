@@ -201,11 +201,15 @@ def deepep_run_moe_deep_preprocess(topk_ids: torch.Tensor, num_experts: int):
     return reorder_topk_ids, src2dst, seg_indptr
 
 
-def cutlass_w4_run_moe_ep_preproess(topk_ids: torch.Tensor):
+def prepare_w4a8_routes(topk_ids: torch.Tensor, num_experts: int):
     src2dst = torch.empty(topk_ids.numel(), device=topk_ids.device, dtype=torch.int32)
-    if topk_ids.numel() == 0:
-        return src2dst
     sorted_topk_ids, reorder_ids = torch.sort(topk_ids.view(-1), stable=True)
+
+    bounds = torch.arange(num_experts + 1, device=topk_ids.device, dtype=topk_ids.dtype)
+    boundaries = torch.searchsorted(sorted_topk_ids, bounds, out_int32=True)
+    offsets = boundaries - boundaries[0]
+    if topk_ids.numel() == 0:
+        return src2dst, offsets
 
     BLOCK_SIZE = 512
     grid = (triton.cdiv(topk_ids.numel(), BLOCK_SIZE),)
@@ -213,7 +217,7 @@ def cutlass_w4_run_moe_ep_preproess(topk_ids: torch.Tensor):
         sorted_topk_ids, reorder_ids, src2dst, topk_ids.numel(), BLOCK_SIZE
     )
 
-    return src2dst
+    return src2dst, offsets
 
 
 @triton.jit
@@ -3011,7 +3015,7 @@ def fill_gateup_input_triton_kernel(
     topk_ids_ptr,
     topk,
     hidden_size,
-    scale_size,
+    scale_size: tl.constexpr,
     m_max,
     scale_row_stride,
     scale_col_stride,
@@ -3027,6 +3031,11 @@ def fill_gateup_input_triton_kernel(
     src_ptr = input_ptr + src_idx * hidden_size
     if IS_FP8:
         scale_src_ptr = scale_ptr + src_idx * scale_row_stride
+        scale_cols = tl.arange(0, triton.next_power_of_2(scale_size))
+        scale_mask = scale_cols < scale_size
+        in_scale = tl.load(
+            scale_src_ptr + scale_cols * scale_col_stride, mask=scale_mask
+        )
 
     vec = tl.arange(0, BLOCK_SIZE)
     for idx in range(topk):
@@ -3047,22 +3056,12 @@ def fill_gateup_input_triton_kernel(
                     scale_dst_ptr = (
                         gateup_input_scale_ptr + expert * scale_size * m_max + m
                     )
-                    for start_offset in tl.range(0, scale_size, BLOCK_SIZE):
-                        offset = start_offset + vec
-                        mask = offset < scale_size
-                        in_scale = tl.load(
-                            scale_src_ptr + offset * scale_col_stride, mask=mask
-                        )
-                        tl.store(scale_dst_ptr + offset * m_max, in_scale, mask=mask)
+                    tl.store(
+                        scale_dst_ptr + scale_cols * m_max, in_scale, mask=scale_mask
+                    )
                 else:
                     scale_dst_ptr = gateup_input_scale_ptr + dst_idx * scale_size
-                    for start_offset in tl.range(0, scale_size, BLOCK_SIZE):
-                        offset = start_offset + vec
-                        mask = offset < scale_size
-                        in_scale = tl.load(
-                            scale_src_ptr + offset * scale_col_stride, mask=mask
-                        )
-                        tl.store(scale_dst_ptr + offset, in_scale, mask=mask)
+                    tl.store(scale_dst_ptr + scale_cols, in_scale, mask=scale_mask)
 
 
 def moe_ep_deepgemm_preprocess(
@@ -3113,7 +3112,7 @@ def moe_ep_deepgemm_preprocess(
     if block_shape is None:
         block_shape = [128, 128]
     assert len(block_shape) == 2
-    block_n, block_k = block_shape[0], block_shape[1]
+    _, block_k = block_shape
     is_fp8 = output_dtype == torch.float8_e4m3fn
     # Quantize FP8 values with the UE8M0 scale directly. Rounding only the
     # scale afterward can change the represented activation by up to 2x.
@@ -3270,55 +3269,55 @@ def zero_experts_compute_triton(
 
 @triton.jit
 def compute_problem_sizes_w4a8_kernel(
-    masked_m_ptr,
-    problem_sizes1_ptr,
-    problem_sizes2_ptr,
+    counts_or_offsets,
+    sizes1,
+    sizes2,
+    offsets_out,
     n,
     k,
     num_experts,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = pid < num_experts
-    final_occurrences = tl.load(masked_m_ptr + pid, mask=mask, other=0)
+    expert = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    valid = expert < num_experts
+    first = tl.load(counts_or_offsets + expert, mask=valid, other=0)
+    if offsets_out is None:
+        count = first
+    else:
+        end = tl.load(counts_or_offsets + expert + 1, mask=valid, other=0)
+        count = end - first
+        tl.store(offsets_out + expert, first, mask=valid)
+        tl.store(offsets_out + expert + 1, end, mask=expert == num_experts - 1)
 
-    ps1_idx_0 = pid * 3
-    ps1_idx_1 = ps1_idx_0 + 1
-    ps1_idx_2 = ps1_idx_0 + 2
-
-    ps2_idx_0 = pid * 3
-    ps2_idx_1 = ps2_idx_0 + 1
-    ps2_idx_2 = ps2_idx_0 + 2
-
-    ps1_mask_0 = ps1_idx_0 < num_experts * 3
-    ps1_mask_1 = ps1_idx_1 < num_experts * 3
-    ps1_mask_2 = ps1_idx_2 < num_experts * 3
-    ps2_mask_0 = ps2_idx_0 < num_experts * 3
-    ps2_mask_1 = ps2_idx_1 < num_experts * 3
-    ps2_mask_2 = ps2_idx_2 < num_experts * 3
-
-    tl.store(problem_sizes1_ptr + ps1_idx_0, 2 * n, mask=ps1_mask_0)
-    tl.store(problem_sizes1_ptr + ps1_idx_1, final_occurrences, mask=ps1_mask_1)
-    tl.store(problem_sizes1_ptr + ps1_idx_2, k, mask=ps1_mask_2)
-
-    tl.store(problem_sizes2_ptr + ps2_idx_0, k, mask=ps2_mask_0)
-    tl.store(problem_sizes2_ptr + ps2_idx_1, final_occurrences, mask=ps2_mask_1)
-    tl.store(problem_sizes2_ptr + ps2_idx_2, n, mask=ps2_mask_2)
+    tl.store(sizes1 + expert * 3, 2 * n, mask=valid)
+    tl.store(sizes1 + expert * 3 + 1, count, mask=valid)
+    tl.store(sizes1 + expert * 3 + 2, k, mask=valid)
+    tl.store(sizes2 + expert * 3, k, mask=valid)
+    tl.store(sizes2 + expert * 3 + 1, count, mask=valid)
+    tl.store(sizes2 + expert * 3 + 2, n, mask=valid)
 
 
 def compute_problem_sizes_w4a8(
-    masked_m, problem_sizes1, problem_sizes2, n, k, num_experts
+    counts_or_offsets,
+    problem_sizes1,
+    problem_sizes2,
+    n,
+    k,
+    num_experts,
+    *,
+    offsets_out=None,
 ):
-    BLOCK_SIZE = 256
-    grid = lambda meta: (triton.cdiv(num_experts, meta["BLOCK_SIZE"]),)
-    compute_problem_sizes_w4a8_kernel[grid](
-        masked_m,
+    """Use per-expert counts, or copy segment offsets and take their differences."""
+    block_size = 256
+    compute_problem_sizes_w4a8_kernel[(triton.cdiv(num_experts, block_size),)](
+        counts_or_offsets,
         problem_sizes1,
         problem_sizes2,
+        offsets_out,
         n,
         k,
         num_experts,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_SIZE=block_size,
     )
     return problem_sizes1, problem_sizes2
 
