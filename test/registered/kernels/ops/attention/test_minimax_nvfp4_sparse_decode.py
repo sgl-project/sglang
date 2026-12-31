@@ -22,17 +22,17 @@ SEQ_LEN = 1024
 E2M1_MAG = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 
 
-def _inputs(bs):
-    slots = bs * SEQ_LEN
+def _inputs(bs, *, seq_len=SEQ_LEN):
+    slots = bs * seq_len
     q = torch.randn(bs, NQH, HD, dtype=torch.bfloat16, device="cuda")
     kv = torch.randn(2, slots, HD, dtype=torch.bfloat16, device="cuda")
-    req_to_token = torch.empty(bs, SEQ_LEN, dtype=torch.int32, device="cuda")
-    npages = SEQ_LEN // BLK
+    req_to_token = torch.empty(bs, seq_len, dtype=torch.int32, device="cuda")
+    npages = seq_len // BLK
     for b in range(bs):
         pages = torch.randperm(npages, device="cuda") + b * npages
         page_slots = pages[:, None] * BLK + torch.arange(BLK, device="cuda")
         req_to_token[b] = page_slots.reshape(-1).to(torch.int32)
-    seq_lens = SEQ_LEN - torch.randint(1, BLK, (bs,), dtype=torch.int32, device="cuda")
+    seq_lens = seq_len - torch.randint(1, BLK, (bs,), dtype=torch.int32, device="cuda")
     for b in range(bs):
         # Unwritten slots hold garbage; NaN there makes any read of them show.
         kv[:, req_to_token[b, int(seq_lens[b]) :].long()] = float("nan")
@@ -62,12 +62,14 @@ def _nvfp4(x):
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="NVFP4 K/V decode is gfx950 only")
-# Each request's top-k is 8 blocks: 16 requests get one block per chunk, 64 requests 4,
-# and 512 requests run the whole top-k as one chunk.
-@pytest.mark.parametrize("bs", [16, 64, 512])
-def test_nvfp4_decode_matches_dequantized_cache(bs):
+# The short rows use padding. Eight rows with a longer context fill all 16 chunks.
+# At 64 and 512 rows, several selected blocks share each chunk.
+@pytest.mark.parametrize(
+    "bs, seq_len", [(1, 128), (8, 4096), (16, SEQ_LEN), (64, SEQ_LEN), (512, SEQ_LEN)]
+)
+def test_nvfp4_decode_matches_dequantized_cache(bs, seq_len):
     torch.manual_seed(0)
-    q, kv, req_to_token, seq_lens, slot_ids, topk_idx = _inputs(bs)
+    q, kv, req_to_token, seq_lens, slot_ids, topk_idx = _inputs(bs, seq_len=seq_len)
     (k_nvfp4, k_ref), (v_nvfp4, v_ref) = _nvfp4(kv[0]), _nvfp4(kv[1])
     assert _use_nvfp4_decode_gfx950(q, k_nvfp4, v_nvfp4, topk_idx, BLK)
     common = dict(

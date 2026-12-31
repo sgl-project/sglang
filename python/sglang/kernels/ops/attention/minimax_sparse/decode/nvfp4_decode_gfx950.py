@@ -204,14 +204,27 @@ def _load_tiles(
     per-register offset parts (k_s, ks_s, v_row) are added last, so the loads take them
     as instruction offsets.
     """
-    k_pay_ptr, k_sc_ptr, v_pay_ptr, v_sc_ptr = ptrs
-    k_lane, k_s, ks_lane, ks_s, v_lane, vs_lane, v_tok_lane, v_row = offsets
     rec_l: gl.constexpr = gl.BlockedLayout([4], [64], [W], [0])
     rec = tab.index(gl.minimum(i, gl.maximum(c_end - 1, 0))).load(rec_l)
     ar = gl.arange(0, 4, layout=rec_l)
     pay_off = _field(rec, ar, 0) * 16
     sc_off = _field(rec, ar, 1) * 8
     nvalid = gl.where(i < c_end, _field(rec, ar, 2), 0)
+    return _read_tiles(ptrs, offsets, pay_off, sc_off, nvalid, PAY_ROW, SC_ROW)
+
+
+@gluon.jit
+def _read_tiles(
+    ptrs,
+    offsets,
+    pay_off,
+    sc_off,
+    nvalid,
+    PAY_ROW: gl.constexpr,
+    SC_ROW: gl.constexpr,
+):
+    k_pay_ptr, k_sc_ptr, v_pay_ptr, v_sc_ptr = ptrs
+    k_lane, k_s, ks_lane, ks_s, v_lane, vs_lane, v_tok_lane, v_row = offsets
     ky = buffer_load(ptr=k_pay_ptr, offsets=(k_lane + pay_off) + k_s)
     ks = buffer_load(ptr=k_sc_ptr, offsets=(ks_lane + sc_off) + ks_s)
     vz = buffer_load(ptr=v_pay_ptr, offsets=(v_lane + pay_off) + v_row * (PAY_ROW // 4))
@@ -450,11 +463,32 @@ def _nvfp4_sparse_decode_kernel(
     ky_l: gl.constexpr = gl.SliceLayout(3, k5_l)
     ks_l: gl.constexpr = gl.SliceLayout(2, gl.SliceLayout(4, k6_l))
 
-    tab, c_end = _block_table(
-        req_to_token_ptr, idx_ptr, seq_lens, slot_ids, pid_b, pid_kh, c_start, chunk,
-        max_slots, max_topk, max_kv_len, stride_r2t_b, stride_ti_h, stride_ti_b,
-        pay_page, pay_head, sc_page, sc_head, BN, TOPK_P, PAGE_SIZE, PAY_ROW, SC_ROW, W,
-    )  # fmt: skip
+    # A chunk with a single page needs neither an LDS table nor a second
+    # (masked) attention tile. Keep the same slot wrapping as _block_table.
+    if NUM_TOPK_CHUNKS == TOPK_P:
+        seq_len = gl.minimum(gl.load(seq_lens + pid_b), max_kv_len).to(gl.int32)
+        sid = (gl.load(slot_ids + pid_b).to(gl.int64) + max_slots) % max_slots
+        idx_base = idx_ptr + pid_kh * stride_ti_h + pid_b * stride_ti_b
+        block = gl.load(idx_base + pid_c).to(gl.int32)
+        start = block * BN
+        valid = (block >= 0) & (start < seq_len)
+        slot = gl.load(
+            req_to_token_ptr + sid * stride_r2t_b + start,
+            mask=valid,
+            other=0,
+        )
+        slot = ((slot.to(gl.int64) + max_slots) % max_slots).to(gl.int32)
+        page = slot // PAGE_SIZE
+        row = slot % PAGE_SIZE
+        pay_off = page * pay_page + pid_kh * pay_head + row * (PAY_ROW // 4)
+        sc_off = page * sc_page + pid_kh * sc_head + row * SC_ROW
+        nvalid = gl.where(valid, seq_len - start, 0)
+    else:
+        tab, c_end = _block_table(
+            req_to_token_ptr, idx_ptr, seq_lens, slot_ids, pid_b, pid_kh, c_start, chunk,
+            max_slots, max_topk, max_kv_len, stride_r2t_b, stride_ti_h, stride_ti_b,
+            pay_page, pay_head, sc_page, sc_head, BN, TOPK_P, PAGE_SIZE, PAY_ROW, SC_ROW, W,
+        )  # fmt: skip
 
     # Q in the K-index order 32s + 8a + e <-> dim 32a + 8s + e, the same for every warp.
     qk = _idx(D, dot_a, 3, 2)
@@ -485,15 +519,19 @@ def _nvfp4_sparse_decode_kernel(
     m_i = gl.full([W, H], -1e30, gl.float32, gl.SliceLayout(2, mfma_l))
     l_i = gl.zeros([W, H], gl.float32, gl.SliceLayout(2, mfma_l))
     state = (m_i, l_i, gl.zeros([W, H, D], gl.float32, mfma_l))
-    # Unrolled by two: block i + 1 loads at the top and block i + 2 after block i, so each
-    # load has a block of compute to land, and no prefetched tile is register-copied (the
-    # copy would wait on the load).
-    tiles_a = _load_tiles(ptrs, tab, c_start, c_end, offsets, W, PAY_ROW, SC_ROW)
-    for i in range(c_start, c_end, 2):
-        tiles_b = _load_tiles(ptrs, tab, i + 1, c_end, offsets, W, PAY_ROW, SC_ROW)
-        state = _attend(qa, tiles_a, state, s_tok, qk_scale, mfma_l, k5_l, k6_l)
-        tiles_a = _load_tiles(ptrs, tab, i + 2, c_end, offsets, W, PAY_ROW, SC_ROW)
-        state = _attend(qa, tiles_b, state, s_tok, qk_scale, mfma_l, k5_l, k6_l)
+    if NUM_TOPK_CHUNKS == TOPK_P:
+        tiles = _read_tiles(ptrs, offsets, pay_off, sc_off, nvalid, PAY_ROW, SC_ROW)
+        state = _attend(qa, tiles, state, s_tok, qk_scale, mfma_l, k5_l, k6_l)
+    else:
+        # Unrolled by two: block i + 1 loads at the top and block i + 2 after block i, so each
+        # load has a block of compute to land, and no prefetched tile is register-copied (the
+        # copy would wait on the load).
+        tiles_a = _load_tiles(ptrs, tab, c_start, c_end, offsets, W, PAY_ROW, SC_ROW)
+        for i in range(c_start, c_end, 2):
+            tiles_b = _load_tiles(ptrs, tab, i + 1, c_end, offsets, W, PAY_ROW, SC_ROW)
+            state = _attend(qa, tiles_a, state, s_tok, qk_scale, mfma_l, k5_l, k6_l)
+            tiles_a = _load_tiles(ptrs, tab, i + 2, c_end, offsets, W, PAY_ROW, SC_ROW)
+            state = _attend(qa, tiles_b, state, s_tok, qk_scale, mfma_l, k5_l, k6_l)
 
     o_base = pid_c * stride_o_c + pid_b * stride_o_b + pid_kh * H * stride_o_h
     lse_base = pid_c * stride_l_c + pid_b * stride_l_b + pid_kh * H * stride_l_h
