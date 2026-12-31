@@ -12,6 +12,9 @@ OffloadComponentName = Literal["dit", "text_encoder", "image_encoder", "vae"]
 @dataclass(frozen=True)
 class ModelDeploymentConfig:
     dit_layerwise_offload_modes: tuple[Literal["auto", "memory"], ...] = ()
+    # True allows auto mode to fall back to layerwise offload when weights
+    # overflow the card without changing memory-mode placement on larger GPUs.
+    dit_layerwise_fallback_on_overflow: bool = False
     # False: auto-tuning never selects layerwise offload for auxiliary components
     # (encoders, VAE). Explicit choices still go through model validation.
     auto_auxiliary_layerwise_offload: bool = True
