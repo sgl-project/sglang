@@ -7,9 +7,9 @@ HIDDEN, INTER = 4096, 4096
 
 
 def rand_fp8_scale(*shape, generator=None) -> torch.Tensor:
-    return (
-        torch.rand(shape, device="cuda", generator=generator) * 0.5 + 0.5
-    ).to(torch.float8_e4m3fn)
+    return (torch.rand(shape, device="cuda", generator=generator) * 0.5 + 0.5).to(
+        torch.float8_e4m3fn
+    )
 
 
 def rand_fp4(*shape, generator=None) -> torch.Tensor:

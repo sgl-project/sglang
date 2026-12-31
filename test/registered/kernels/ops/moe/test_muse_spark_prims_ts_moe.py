@@ -7,7 +7,9 @@ import sys
 
 import pytest
 import torch
-from _muse_spark_moe_test_utils import (
+
+from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.muse_spark_moe import (
     HIDDEN,
     INTER,
     LOCAL_EXPERTS,
@@ -22,8 +24,6 @@ from _muse_spark_moe_test_utils import (
     run_fp4_routed_moe,
     unpermute_outputs,
 )
-
-from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, stage="extra-b", runner_config="4-gpu-b200")
 

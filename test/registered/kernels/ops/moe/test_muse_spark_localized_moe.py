@@ -4,15 +4,15 @@ import sys
 
 import pytest
 import torch
-from _muse_spark_moe_test_utils import (
+
+from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.muse_spark_moe import (
     capture_cuda_graph,
     make_fp4_experts,
     make_fp4_inputs,
     make_fp4_weight_tensors,
     run_fp4_routed_moe,
 )
-
-from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=60,
