@@ -55,7 +55,6 @@ def _make_fake_moe(overlap_spec, seen_pre_quant, *, shared_expert=object()):
         supports_deferred_finalize=True,
         enable_shared_expert_fusion=False,
         _tiny_router_max_tokens=0,
-        _tiny_router_align=32,
         _router_quant_overlap_spec=overlap_spec,
         gate=lambda h: (torch.zeros(h.shape[0], 4), None),
         topk=lambda h, logits: BypassedTopKOutput(
@@ -391,20 +390,8 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         disable PDL when pre_quant runs concurrently and keep PDL otherwise."""
         from sglang.kernels.ops.gemm import tiny_gemm as tiny_gemm_mod
 
-        fake_x = SimpleNamespace(
-            shape=(16, 128),
-            dtype=torch.bfloat16,
-            ndim=2,
-            is_cuda=True,
-            is_contiguous=lambda: True,
-            data_ptr=lambda: 64,
-            clone=lambda: fake_x,
-        )
-        fake_w = SimpleNamespace(
-            dtype=torch.bfloat16,
-            is_contiguous=lambda: True,
-            data_ptr=lambda: 64,
-        )
+        fake_x = torch.zeros(16, 128, dtype=torch.bfloat16)
+        fake_w = torch.zeros(4, 128, dtype=torch.bfloat16)
         fake_fp8 = flashinfer_trtllm.Fp8GroupQuantInputPreQuant(
             torch.zeros(16, 128, dtype=torch.float8_e4m3fn),
             torch.ones(1, 16, dtype=torch.float32),

@@ -27,7 +27,6 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
-from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_gate_sigmoid_mul,
     fused_gate_sigmoid_mul_add,
@@ -542,7 +541,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self.top_k = config.num_experts_per_tok
         self.is_nextn = is_nextn
         self._tiny_router_max_tokens = 0
-        self._tiny_router_align = 32
         if (
             _is_cuda
             and not _is_hip
@@ -554,8 +552,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 hidden_size=config.hidden_size,
                 weight_dtype=self.gate.weight.dtype,
             )
-            if self._tiny_router_max_tokens > 0:
-                self._tiny_router_align = current_arch().cuda.max_vec_bytes
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size
@@ -939,17 +935,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # router_logits: (num_tokens, n_experts)
         if (
             self._tiny_router_max_tokens > 0
-            # data_ptr() alignment checks do not trace under torch.compile.
             and not torch.compiler.is_compiling()
             and 1 <= hidden_states.shape[0] <= self._tiny_router_max_tokens
-            and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.ndim == 2
-            and hidden_states.is_contiguous()
-            and hidden_states.data_ptr() % self._tiny_router_align == 0
             and self.gate.weight.dtype == torch.bfloat16
-            and self.gate.weight.is_contiguous()
-            and self.gate.weight.data_ptr() % self._tiny_router_align == 0
             and not is_batch_invariant_mode_enabled()
             and not get_exec().deterministic.enable_deterministic_inference
         ):
