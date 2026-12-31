@@ -149,6 +149,15 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
     logger.info("DeepSeek-V4.1 Engram tables: %s", config)
 
 
+def _validate_deepseek_v41_speculation(algorithm: str | None) -> None:
+    if algorithm is not None and str(algorithm).upper() != "DSPARK":
+        raise ValueError(
+            f"DeepSeek-V4.1 supports only DSPARK for speculative decoding (got {algorithm}). "
+            "DeepSeekV4TokenToKVPool.move_kv_cache is not implemented for moving "
+            "accepted tokens in generic speculative decoding (see #54347)."
+        )
+
+
 def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None:
     """Apply DeepSeek V4 environment defaults, request limits, and validation."""
     cfg = resolving_view(server_args)
@@ -247,7 +256,9 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
             f"Setting max_running_requests to {cfg.max_running_requests} for {model_arch}."
         )
 
-    if cfg.speculative_algorithm is not None:
+    if hf_config.model_type == "deepseek_v41":
+        _validate_deepseek_v41_speculation(cfg.speculative_algorithm)
+    elif cfg.speculative_algorithm is not None:
         assert cfg.speculative_algorithm in (
             "EAGLE",
             "DSPARK",
@@ -425,12 +436,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                     f"--enable-encoder-swa-bounded-replay does not support {feature} yet"
                 )
 
+    _validate_deepseek_v41_speculation(cfg.speculative_algorithm)
     unsupported = (
-        (
-            "speculative decoding other than DSpark",
-            cfg.speculative_algorithm is not None
-            and str(cfg.speculative_algorithm).upper() != "DSPARK",
-        ),
         ("HiSparse", cfg.enable_hisparse),
         ("the unified KV layout", is_unified_kv_triton()),
         (
