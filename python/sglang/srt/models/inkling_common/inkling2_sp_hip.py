@@ -3,8 +3,8 @@
 Rank r owns rows [r * S, (r + 1) * S) of the step's Tpad = W * S rows (T padded up to a multiple of W). Between the
 collectives each rank keeps a window of S + HALO rows: HALO rows before its block (rank 0: after it), so the causal
 short convolution of its block sees three rows of history. The attention and MoE outputs are reduced with a
-row-block reduce-scatter (QuickReduce at the ROCM_QUICK_REDUCE_QUANTIZATION level: INT4 / INT6 / INT8; unquantized,
-fp16 transport and sum, for NONE or unset) into the window instead of an all-reduce; the attention input is computed
+row-block reduce-scatter (QuickReduce at the ROCM_QUICK_REDUCE_QUANTIZATION level: INT4 / INT6 / INT8; unquantized
+for NONE or unset) into the window instead of an all-reduce; the attention input is computed
 on the block and all-gathered (in FP8 with per-128-channel scales at a quantized level, exactly otherwise), the MoE
 input is routed and MX-quantized on the block and its packed rows are all-gathered exactly. Conv states are updated
 by the rank owning each sequence's last row and synchronized across ranks once at the end of the forward (decode
@@ -15,7 +15,8 @@ TP8/EP8, where AITER's fused MoE is enabled) on one node with custom all-reduce 
 MIN_TOKENS up to the chunked-prefill size whose rows per rank give every part of the MoE gather a multiple of 16
 bytes (``wanted`` and ``applies``). At a quantized level it changes the numerics: one quantization per sum instead
 of two per all-reduce, and the attention input passes through FP8; with ROCM_QUICK_REDUCE_QUANTIZATION unset or
-NONE the gathers are exact and the reduce-scatter is unquantized (fp16 transport and sum).
+NONE the gathers are exact and the reduce-scatter is unquantized (QuickRsAg: fp16 transport and sum; AITER's: bf16
+transport and fp32 sum).
 
 The layers' reduce-scatters and gathers run on AITER's FlyDSL row-block collectives (FlyDSLQuickRsAg) where every
 rank's AITER has them and they serve the group, else on QuickRsAg (``_Comms``).
@@ -71,8 +72,8 @@ _QUICK_REDUCE_LEVELS = {"INT4": INT4, "INT6": INT6, "INT8": INT8}
 
 def quick_reduce_level() -> int:
     """The reduce-scatter level SP runs at, from ROCM_QUICK_REDUCE_QUANTIZATION like the quick all-reduce: INT4 /
-    INT6 / INT8 as set, anything else (unset or NONE included) FP (unquantized: fp16 transport and sum), so a
-    server that asked for no quantized quick reduce gets no quantized reduces."""
+    INT6 / INT8 as set, anything else (unset or NONE included) FP (unquantized), so a server that asked for no
+    quantized quick reduce gets no quantized reduces."""
     return _QUICK_REDUCE_LEVELS.get(
         os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE"), FP
     )
