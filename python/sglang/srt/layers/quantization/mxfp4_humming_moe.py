@@ -7,7 +7,7 @@ import torch
 from torch.nn import Module, Parameter
 
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
-from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils import log_info_on_rank0, round_up
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
@@ -17,15 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 class Mxfp4HummingMoEMethod:
-    """MXFP4 (E8M0 scales) MoE quantization method using the Humming runner.
-
-    Used for DeepSeek-V4 FP8 checkpoints when `--moe-runner-backend humming` is
-    selected together with `SGLANG_DSV4_FP4_EXPERTS=1` (which sets
-    ``Fp8Config.is_fp4_experts``). The FP8 base method handles raw weight
-    creation; after load we cast ``w{13,2}_weight_scale_inv`` to
-    ``float8_e8m0fnu`` and call ``prepare_humming_moe_layer`` to lay out the
-    experts in the format the Humming kernel expects.
-    """
+    """Humming runner for FP8 checkpoints with MXFP4 routed experts."""
 
     def __init__(self, fp8_method, prefix: str):
         self._fp8 = fp8_method
@@ -53,11 +45,22 @@ class Mxfp4HummingMoEMethod:
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        if hidden_size % 128 or intermediate_size_per_partition % 32:
+            raise ValueError(
+                f"MXFP4 Humming requires hidden_size ({hidden_size}) divisible by 128 "
+                f"and intermediate_size_per_partition ({intermediate_size_per_partition}) "
+                "divisible by 32."
+            )
+        # FusedMoE slices by checkpoint width and zero-fills each gate, up and down
+        # tail. Keep Humming's W13 (N multiple of 256) and W2 (K multiple of 128) in sync.
+        padded_size = round_up(intermediate_size_per_partition, 128)
+        layer.intermediate_size_per_partition = padded_size
+        layer.moe_runner_config.intermediate_size_per_partition = padded_size
         self._fp8.create_weights(
             layer,
             num_experts,
             hidden_size,
-            intermediate_size_per_partition,
+            padded_size,
             params_dtype,
             **extra_weight_attrs,
         )
@@ -67,9 +70,6 @@ class Mxfp4HummingMoEMethod:
             humming_input_schema,
             prepare_humming_moe_layer,
         )
-        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
-            _pad_intermediate_size,
-        )
 
         # FP8 base normalization (ROCm-specific handling etc.)
         self._fp8.process_weights_after_loading(layer)
@@ -78,13 +78,9 @@ class Mxfp4HummingMoEMethod:
             return
 
         input_schema = humming_input_schema(layer)
-        if input_schema.get_activation_bits() < 16:
-            # W2 activation groups must span the same padded K as the packed weights.
-            _pad_intermediate_size(layer, warn=False)
-
         log_info_on_rank0(
             logger,
-            f"Preparing DeepSeekV4 MXFP4 experts for Humming backend "
+            f"Preparing MXFP4 experts for Humming backend "
             f"(layer: {self.prefix}, intermediate: {layer.intermediate_size_per_partition}, "
             f"activation bits: {input_schema.get_activation_bits()}, "
             f"group size: {input_schema.input_scale_group_size})...",

@@ -26,6 +26,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_post_permute,
     register_pre_permute,
 )
+from sglang.srt.layers.moe.moe_runner.deep_gemm import _silu_and_mul_clamp
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -176,6 +177,12 @@ class HummingRunnerCore(MoeRunnerCore):
         self.global_num_experts = config.num_experts
         self.activation = config.activation
         self.swiglu_limit = config.swiglu_limit
+        # The fused FP8 paths only support clamping before SiLU.
+        self.post_silu_limit = (
+            config.gemm1_clamp_limit
+            if config.activation == "silu" and config.gemm1_alpha is None
+            else None
+        )
         self.layer: torch.nn.Module | None = None
         self.humming_gemm_configs = {}
         HummingRunnerCore.runner_cores[id(self)] = self
@@ -395,6 +402,9 @@ class HummingRunnerCore(MoeRunnerCore):
         return buffers
 
     def apply_activation(self, inputs: torch.Tensor, outputs: torch.Tensor):
+        if self.post_silu_limit is not None:
+            _silu_and_mul_clamp(inputs, outputs, self.post_silu_limit)
+            return
         if self.activation == "silu" and self.swiglu_limit is not None:
             from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
                 act_and_mul_triton,
@@ -479,7 +489,8 @@ class HummingRunnerCore(MoeRunnerCore):
         groups = intermediate // 128
         num_threads = intermediate // 8
         use_fused_masked_act_quant = (
-            w2_meta.a_dtype == dtypes.float8e4m3
+            self.post_silu_limit is None
+            and w2_meta.a_dtype == dtypes.float8e4m3
             and w2_meta.input_quant_mode == InputQuantizationMode.DynamicGroup
             and w2_meta.as_dtype == dtypes.float32
             and w2_meta.input_scale_group_size == 128
@@ -534,6 +545,7 @@ class HummingRunnerCore(MoeRunnerCore):
         quanted_down = buffers.get("quanted_down_input")
         if (
             quanted_down is not None
+            and self.post_silu_limit is None
             and w2_meta.a_dtype == dtypes.float8e4m3
             and w2_meta.input_quant_mode == InputQuantizationMode.DynamicGroup
             and w2_meta.as_dtype == dtypes.float32
