@@ -13,7 +13,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
 
-import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -664,7 +663,7 @@ class ExpertPrefetch:
                     if file is None:
                         begin = head * gpu.nbytes + offset
                         part = cpu.view(torch.uint8).view(-1)[begin : begin + size]
-                        np.copyto(host.numpy(), part.numpy(), casting="no")
+                        host.copy_(part)
                     target[offset : offset + size].copy_(host, non_blocking=True)
                     self._inflight[i].record(stream)
             return stream.record_event(), dst
@@ -686,15 +685,19 @@ class ExpertPrefetch:
             compute = torch.cuda.current_stream(device)
             slots = []
             try:
-                if self._staging is None:
-                    self._staging = torch.empty(
-                        (2, self._chunk + (2 * DIRECT_IO_ALIGN if self._direct else 0)),
-                        dtype=torch.uint8,
-                        device="cpu",
-                        pin_memory=True,
-                    )
                 # The copy worker runs outside the caller’s inference-mode context.
                 with torch.inference_mode(False):
+                    if self._staging is None:
+                        self._staging = torch.empty(
+                            (
+                                2,
+                                self._chunk
+                                + (2 * DIRECT_IO_ALIGN if self._direct else 0),
+                            ),
+                            dtype=torch.uint8,
+                            device="cpu",
+                            pin_memory=True,
+                        )
                     for _ in range(2):
                         slots.append(
                             tuple(torch.empty_like(t, device=device) for t in template)
