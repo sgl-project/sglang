@@ -609,6 +609,80 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.assertEqual(first.mm_items[0].cache_key, appended.mm_items[0].cache_key)
         self.assertEqual(rotated.mm_items[0].cache_key, appended.mm_items[2].cache_key)
 
+    def test_epd_video_identity_tracks_mrope_grid_and_second_per_grid_ts(self):
+        _, processor = self._make_image_processor()
+        processor.model_type = "qwen2_5_vl"
+
+        prompt = [START, VIDEO, END, 2]
+        rows = torch.arange(48, dtype=torch.float32).reshape(16, 3)
+        grid = torch.tensor([[2, 4, 8]])
+        rotated_grid = grid[:, [0, 2, 1]]
+
+        # 1. Equal embedding rows with transposed video_grid_thw must not collide.
+        first = processor.get_validated_mm_data(
+            prompt,
+            {Modality.VIDEO: rows},
+            video_grid_thw=grid,
+            second_per_grid_ts=torch.tensor([8.0]),
+        )
+        rotated = processor.get_validated_mm_data(
+            prompt,
+            {Modality.VIDEO: rows},
+            video_grid_thw=rotated_grid,
+            second_per_grid_ts=torch.tensor([8.0]),
+        )
+        self.assertEqual(first.input_ids, rotated.input_ids)
+        self.assertFalse(torch.equal(first.mrope_positions, rotated.mrope_positions))
+        self.assertNotEqual(first.mm_items[0].cache_key, rotated.mm_items[0].cache_key)
+
+        # 2. Equal embedding rows and equal video_grid_thw with different
+        #    second_per_grid_ts (different FPS) change M-RoPE and must not collide.
+        fast_fps = processor.get_validated_mm_data(
+            prompt,
+            {Modality.VIDEO: rows},
+            video_grid_thw=grid,
+            second_per_grid_ts=torch.tensor([0.2]),
+        )
+        self.assertEqual(first.input_ids, fast_fps.input_ids)
+        self.assertFalse(torch.equal(first.mrope_positions, fast_fps.mrope_positions))
+        self.assertNotEqual(first.mm_items[0].cache_key, fast_fps.mm_items[0].cache_key)
+
+        # 3. Multi-video prompt preserves per-video identity for prefix reuse.
+        appended = processor.get_validated_mm_data(
+            prompt + prompt,
+            {Modality.VIDEO: torch.cat([rows, rows])},
+            video_grid_thw=torch.cat([grid, grid]),
+            second_per_grid_ts=torch.tensor([8.0, 0.2]),
+        )
+        torch.testing.assert_close(
+            first.mrope_positions, appended.mrope_positions[:, : len(first.input_ids)]
+        )
+        self.assertEqual(first.mm_items[0].cache_key, appended.mm_items[0].cache_key)
+        self.assertEqual(fast_fps.mm_items[0].cache_key, appended.mm_items[1].cache_key)
+
+        # 4. Timestamp-split videos (qwen3_vl) emit one item per temporal frame;
+        #    each frame item must receive its own [1, H, W] grid without indexing errors.
+        processor.model_type = "qwen3_vl"
+        ts_prompt = [START, VIDEO, END, 2, START, VIDEO, END, 2]
+        ts_out = processor.get_validated_mm_data(
+            ts_prompt,
+            {Modality.VIDEO: torch.cat([rows, rows])},
+            video_grid_thw=torch.cat([grid, rotated_grid]),
+            video_timestamps=[[0.0, 1.0], [0.0, 1.0]],
+        )
+        self.assertEqual(len(ts_out.mm_items), 4)
+        for idx in (0, 1):
+            torch.testing.assert_close(
+                ts_out.mm_items[idx].model_specific_data["video_grid_thw"],
+                torch.tensor([[1, 4, 8]]),
+            )
+        for idx in (2, 3):
+            torch.testing.assert_close(
+                ts_out.mm_items[idx].model_specific_data["video_grid_thw"],
+                torch.tensor([[1, 8, 4]]),
+            )
+        self.assertNotEqual(ts_out.mm_items[0].cache_key, ts_out.mm_items[2].cache_key)
+
     def test_qwen4_processor_receives_input_ids(self):
         seen, b = [], _make_hf_processor(Qwen3VLProcessor, 16)._processor
         b.tokenizer.add_tokens(["<|im_", "end|>"])
