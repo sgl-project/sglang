@@ -5,6 +5,7 @@ import types
 from unittest import mock
 
 import pytest
+import torch
 
 from sglang.srt.layers.attention import mqa_logits_utils
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -60,6 +61,51 @@ def test_deterministic_inference_budget_ignores_free_memory():
     ((budget, queried),) = results
     assert not queried
     assert budget == _budget(deterministic=False, free_bytes=64 * 2**30)[0]
+
+
+def test_torch_packed_mqa_scores_respect_request_boundaries():
+    """Packed prefill must honor the Torch fallback and mask adjacent keys in each chunk."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention import sparse_mqa_backend as mqa
+    from sglang.srt.layers.attention.dsa.utils import resolve_fp8_mqa_logits_fn
+
+    lens = torch.tensor([2049, 2], dtype=torch.int32)
+    keys = torch.zeros(2051, 128)
+    keys[[0, 2048, 2049, 2050], 0] = torch.tensor([1.0, 2.0, -4.0, float("nan")])
+    scales = torch.ones(2051, 1)
+    scales[2048:2050, 0] = torch.tensor([2.0, 4.0])
+    keys_u8 = keys.to(torch.float8_e4m3fn).view(torch.uint8)
+    scales_u8 = scales.view(torch.uint8)
+    rows = mqa.SparseMqaRows(torch.arange(2), torch.tensor([2049, 1]))
+    q = torch.zeros(2, 2, 128)
+    q[:, 0, 0], q[:, 1, 0] = 1, -1
+    index_q = q.to(torch.float8_e4m3fn)
+    index_weights = torch.tensor([[2.0, 3.0], [2.0, 3.0]])
+    chunks = []
+    resolve_fp8_mqa_logits_fn.cache_clear()
+    try:
+        with envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True):
+            fp8_mqa_logits, width, kv, starts, ends = mqa._prepare_packed_mqa_scorer(
+                keys_u8, scales_u8, lens, rows
+            )
+            assert width == 2052
+            for start in range(rows.requests.numel()):
+                part = slice(start, start + 1)
+                chunks.append(
+                    fp8_mqa_logits(
+                        index_q[part],
+                        kv,
+                        index_weights[part],
+                        starts[part],
+                        ends[part],
+                        clean_logits=False,
+                    )
+                )
+    finally:
+        resolve_fp8_mqa_logits_fn.cache_clear()
+    expected = torch.zeros(2, 2052)
+    expected[0, 0], expected[0, 2048], expected[1, 2049] = 2, 8, 48
+    torch.testing.assert_close(torch.cat(chunks), expected)
 
 
 if __name__ == "__main__":

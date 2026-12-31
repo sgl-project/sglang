@@ -69,6 +69,13 @@ def calculate_diff(batch_size, vocab_size, p):
     sglang_samples = flashinfer.sampling.top_k_top_p_sampling_from_probs(
         normalized_prob, top_k_tensor, top_p_tensor, filter_apply_order="joint"
     )
+    for name, samples in (("torch", torch_samples), ("sglang", sglang_samples)):
+        assert samples.shape == (batch_size,), (
+            f"{name} samples shape mismatch: {samples.shape} != {(batch_size,)}"
+        )
+        assert (samples >= 0).all() and (samples < vocab_size).all(), (
+            f"{name} samples out of range [0, {vocab_size})"
+        )
 
 
 # parameter space - simplified for CI

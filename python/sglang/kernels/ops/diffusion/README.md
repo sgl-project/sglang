@@ -320,8 +320,10 @@ quantized representation selected by the FLUX.2 checkpoint path.
 `conv_bias_epilogue` exists because PyTorch's cuDNN conv path adds the bias as
 a separate broadcast `add_` after `cudnn_convolution`, and on channels_last
 outputs aten does not vectorise that add (1.5 TB/s vs 4.1 TB/s here on H200;
-~10% of a Wan 2.1 decode). Run the conv without bias and apply the bias in one
-pass with aten's exact arithmetic (fp32 add, one rounding), optionally fused
+~10% of a Wan 2.1 decode); on ROCm it also supports contiguous NCHW/NCDHW to
+fuse `conv + bias + residual` into one pass. Run the conv without bias and
+apply the bias in one pass with aten's exact arithmetic (fp32 add, one
+rounding), optionally fused
 with the residual add that follows (`x.dtype(x.dtype(conv + b) + h)`, the two
 roundings of the eager chain). The Wan decoder defers `conv1`'s bias into the
 following norm (`WanRMS_norm.forward(x, conv_bias=...)`, absorbed by the fused

@@ -29,6 +29,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.runtime_context import get_lora, get_parallel
 from sglang.srt.utils.device import get_device, is_hip
 
@@ -146,6 +147,9 @@ class StandardDispatcher(BaseDispatcher):
         self.num_experts = moe_runner_config.num_experts
         self.num_local_experts = moe_runner_config.num_local_experts
         self.num_local_shared_experts = moe_runner_config.num_fused_shared_experts
+        self.striped_shared_slots = bool(
+            getattr(moe_runner_config, "striped_shared_slots", False)
+        )
         self.num_local_routed_experts = (
             self.num_local_experts - self.num_local_shared_experts
         )
@@ -168,6 +172,7 @@ class StandardDispatcher(BaseDispatcher):
         if self.prebuild_pending:
             self.local_expert_mapping = self._build_local_expert_mapping()
 
+    @mark_stage(Stage.CONSTRUCT)
     def _build_local_expert_mapping(self) -> torch.Tensor:
         # Global expert id -> local slot, -1 for experts held elsewhere;
         # fused shared experts take the last ids, behind the routed slots.
@@ -177,7 +182,16 @@ class StandardDispatcher(BaseDispatcher):
         mapping[self.moe_ep_rank * routed : (self.moe_ep_rank + 1) * routed] = (
             torch.arange(0, routed, dtype=torch.int32, device=device)
         )
-        if self.num_local_shared_experts > 0:
+        if getattr(self, "striped_shared_slots", False):
+            # rank r's replica of the shared expert(s): ids num_routed + r * shared + i
+            shared = self.num_local_shared_experts
+            first = (
+                self.num_experts - self.moe_ep_size * shared + self.moe_ep_rank * shared
+            )
+            mapping[first : first + shared] = torch.arange(
+                routed, routed + shared, dtype=torch.int32, device=device
+            )
+        elif self.num_local_shared_experts > 0:
             mapping[-self.num_local_shared_experts :] = torch.arange(
                 routed,
                 routed + self.num_local_shared_experts,

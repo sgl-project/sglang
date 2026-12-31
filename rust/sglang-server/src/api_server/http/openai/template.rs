@@ -7,37 +7,112 @@ use serde_json::Value;
 use sglang_processor::dynamo_protocols::types::CreateChatCompletionRequest;
 
 pub use sglang_processor::ChatFormatter;
-use sglang_processor::{TemplateArgs, TemplateError};
+use sglang_processor::{ChatPrepareOptions, TemplateError, ValidatedChat};
 
 pub(super) use crate::message::request::RenderedChat;
 
 /// Extra variables for the chat template (`chat_template_kwargs`).
 pub type ChatTemplateKwargs = HashMap<String, serde_json::Value>;
 
+/// Standalone server validation options: run full Draft 2020-12 structural
+/// schema validation while allowing `pattern` / `patternProperties` regexes
+/// without a Python fallback engine.
+pub(super) const STANDALONE_PREPARE_OPTIONS: ChatPrepareOptions = ChatPrepareOptions {
+    allow_unverified_schema_regex: true,
+};
+
 /// Render a chat request for the tokenizer pool: the raw `body` through the
 /// SGLang request path, or `request` through the template when that declines it;
 /// either way the `continue_final_message` text stays apart from the prompt.
 pub(super) fn render_chat(
     formatter: &ChatFormatter,
-    body: Value,
+    body: &Value,
     request: &CreateChatCompletionRequest,
     defaults: &ChatTemplateKwargs,
 ) -> Result<RenderedChat, TemplateError> {
-    let args = TemplateArgs::new(&body, defaults);
-    let ids = formatter
-        .encode_request(body.clone(), defaults)
-        .transpose()?;
-    let (rendered, ids) = match formatter.render_request(body, defaults) {
-        Err(TemplateError::NeedsRenderFallback { .. }) => {
-            (formatter.render_template(request, &args), None)
+    render_or_compat(
+        formatter,
+        false,
+        || formatter.prepare_chat_with(body, defaults, STANDALONE_PREPARE_OPTIONS),
+        || {
+            reject_compat_non_system_message_tools(body)?;
+            formatter.prepare_chat_compat(request, body, defaults)
+        },
+        |error| error,
+    )
+}
+
+pub(super) fn render_validated_chat(
+    formatter: &ChatFormatter,
+    chat: &ValidatedChat,
+    defaults: &ChatTemplateKwargs,
+    prefer_compat: bool,
+) -> Result<RenderedChat, TemplateError> {
+    render_or_compat(
+        formatter,
+        prefer_compat,
+        || chat.prepare(formatter, defaults),
+        || prepare_validated_chat_compat(formatter, chat, defaults),
+        |error| error,
+    )
+}
+
+/// Dynamo's typed non-system messages (e.g. `developer`) drop message-level
+/// `tools`, so compatibility rendering must reject them rather than silently
+/// omitting declarations that `ValidatedChat` accepted and enforces.
+pub(super) fn reject_compat_non_system_message_tools(body: &Value) -> Result<(), TemplateError> {
+    let has_non_system_tools = body["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            let is_system = message["role"]
+                .as_str()
+                .is_some_and(|role| role.eq_ignore_ascii_case("system"));
+            !is_system
+                && message["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty())
+        })
+    });
+    if has_non_system_tools {
+        return Err(TemplateError::Renderer {
+            message: "non-system message-level tools require strict template rendering".into(),
+        });
+    }
+    Ok(())
+}
+
+fn prepare_validated_chat_compat(
+    formatter: &ChatFormatter,
+    chat: &ValidatedChat,
+    defaults: &ChatTemplateKwargs,
+) -> Result<RenderedChat, TemplateError> {
+    reject_compat_non_system_message_tools(chat.body())?;
+    // Re-deserialize the original history for compat rendering; Dynamo's
+    // typed developer message omits message-level `tools`.
+    let typed = super::chat::deserialize_compat_chat_request(chat.body()).map_err(|error| {
+        TemplateError::Renderer {
+            message: error.to_string(),
         }
-        rendered => (rendered, ids),
-    };
-    rendered.map(|(prompt, continuation)| RenderedChat {
-        prompt,
-        continuation,
-        ids,
-    })
+    })?;
+    formatter.prepare_chat_compat(&typed, chat.body(), defaults)
+}
+
+pub(super) fn render_or_compat<E>(
+    formatter: &ChatFormatter,
+    prefer_compat: bool,
+    prepare: impl FnOnce() -> Result<RenderedChat, TemplateError>,
+    compat: impl FnOnce() -> Result<RenderedChat, E>,
+    map_err: impl FnOnce(TemplateError) -> E,
+) -> Result<RenderedChat, E> {
+    if prefer_compat && formatter.allows_compat_fallback() {
+        return compat();
+    }
+    match prepare() {
+        Ok(rendered) => Ok(rendered),
+        Err(TemplateError::NeedsRenderFallback { .. }) if formatter.allows_compat_fallback() => {
+            compat()
+        }
+        Err(error) => Err(map_err(error)),
+    }
 }
 
 #[cfg(test)]
@@ -90,7 +165,7 @@ mod tests {
                 Err(TemplateError::NeedsRenderFallback { .. })
             ));
             let request = serde_json::from_value(body.clone()).unwrap();
-            let rendered = render_chat(&formatter, body, &request, &HashMap::new()).unwrap();
+            let rendered = render_chat(&formatter, &body, &request, &HashMap::new()).unwrap();
             let prompt = rendered.prompt.as_str();
             assert!(prompt.contains("<|user|>Hi"), "{prompt}");
             assert!(
@@ -180,7 +255,7 @@ mod tests {
             );
             let request: CreateChatCompletionRequest =
                 serde_json::from_value(body.clone()).unwrap();
-            let rendered = render_chat(&formatter, body, &request, &HashMap::new())
+            let rendered = render_chat(&formatter, &body, &request, &HashMap::new())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let prompt = rendered.prompt.as_str();
             assert!(
@@ -220,7 +295,7 @@ mod tests {
             ],
         });
         let request: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
-        match render_chat(&formatter, body, &request, &HashMap::new()) {
+        match render_chat(&formatter, &body, &request, &HashMap::new()) {
             Err(TemplateError::Renderer { .. }) => {}
             Err(other) => panic!("expected a Renderer error, got {other:?}"),
             Ok(_) => panic!("an unpaired tool message must not render"),
