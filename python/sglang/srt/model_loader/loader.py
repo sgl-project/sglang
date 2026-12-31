@@ -49,6 +49,7 @@ from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -65,6 +66,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_parallel,
+    get_platform,
     get_server_args,
     get_spec,
     is_pure_pd_decode,
@@ -382,6 +384,7 @@ def resolve_model_shared_experts(
     )
 
 
+@mark_stage(Stage.CONSTRUCT)
 def _initialize_model(
     model_config: ModelConfig,
     load_config: LoadConfig,
@@ -407,7 +410,15 @@ def _initialize_model(
     if load_config.draft_model_idx is not None:
         kwargs["draft_model_idx"] = load_config.draft_model_idx
 
-    model = model_class(**kwargs)
+    if get_platform().is_sail and model_config.quantization == "compressed-tensors":
+        from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
+            building_model,
+        )
+
+        with building_model(model_config):
+            model = model_class(**kwargs)
+    else:
+        model = model_class(**kwargs)
     check_stage_producers(model)
     # Mark the model, not its layers: another model, such as a draft, may
     # register some of those layers as its own. Ask the configs the layers were
@@ -494,6 +505,7 @@ class BaseModelLoader(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -1361,6 +1373,7 @@ class DefaultModelLoader(BaseModelLoader):
             )
         return model.eval()
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -1383,6 +1396,7 @@ class DefaultModelLoader(BaseModelLoader):
         )
 
     @staticmethod
+    @mark_stage(Stage.WEIGHTS)
     def load_weights_and_postprocess(model, weights, target_device):
         DefaultModelLoader.load_weights_only(model, weights, target_device)
         DefaultModelLoader.postprocess_weights(model, target_device)
@@ -1477,6 +1491,7 @@ class LayeredModelLoader(DefaultModelLoader):
         load_config.load_format = LoadFormat.AUTO
         super().__init__(load_config)
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -1598,6 +1613,7 @@ class QuantizedRLModelLoader(DefaultModelLoader):
             return func
         return types.MethodType(func, obj)
 
+    @mark_stage(Stage.WEIGHTS)
     def load_weights_and_postprocess(self, model, weights, target_device):
         """
         Initial load: Load BF16 → Record state → Apply FP8 quantization.
@@ -1871,6 +1887,7 @@ class DummyModelLoader(BaseModelLoader):
         else:
             quant_method.process_weights_after_loading(module)
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -2000,6 +2017,7 @@ class ShardedStateLoader(BaseModelLoader):
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(model_config.model_path, model_config.revision)
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -2233,6 +2251,7 @@ class PreshardedModelLoader(DefaultModelLoader):
         if not self._presharded_ready(presharded_dir):
             super().download_model(model_config)
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -2319,6 +2338,12 @@ class PreshardedModelLoader(DefaultModelLoader):
             shard_config["modelopt_fp8_moe_layout_version"] = 1
         a2a_backend = get_moe_a2a_backend()
         runner_backend = get_moe_runner_backend()
+        if get_platform().is_sail and a2a_backend.is_megamoe():
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_config import (
+                presharded_layout,
+            )
+
+            shard_config["sail_megamoe"] = presharded_layout(model_config)
         if runner_backend.is_flashinfer_cutedsl() and (
             a2a_backend.is_none() or a2a_backend.is_flashinfer()
         ):
@@ -3517,6 +3542,7 @@ class BitsAndBytesModelLoader(BaseModelLoader):
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(model_config.model_path, model_config.revision)
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -3645,6 +3671,7 @@ class GGUFModelLoader(BaseModelLoader):
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(model_config.model_path)
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -3721,6 +3748,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
     def download_model(self, model_config: ModelConfig) -> None:
         raise NotImplementedError
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -4077,6 +4105,7 @@ class RemoteModelLoader(BaseModelLoader):
                     with device_loading_context(module, target_device):
                         quant_method.process_weights_after_loading(module)
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -4171,6 +4200,7 @@ class IncModelLoader(DefaultModelLoader):
             return None
         return super().model_quant_config(model_config)
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -4443,6 +4473,7 @@ class ModelOptModelLoader(DefaultModelLoader):
             except Exception as e:
                 rank0_log(f"Warning: Failed to export tokenizer: {e}")
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,
@@ -4764,6 +4795,7 @@ class RunaiModelStreamerLoader(BaseModelLoader):
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(model_config.model_path, model_config.revision)
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,

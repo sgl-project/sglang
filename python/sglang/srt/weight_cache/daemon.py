@@ -47,6 +47,7 @@ import torch.distributed as dist
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     SpawnRanks,
@@ -306,6 +307,7 @@ class WeightCacheDaemon:
             f"world_size={self.tp_size * self.pp_size})"
         )
 
+    @mark_stage(Stage.WEIGHTS)
     def load(self):
         """Publish this rank's weights after the owners agree on the load."""
         # A raw loader can run its own collectives. Only the local export is

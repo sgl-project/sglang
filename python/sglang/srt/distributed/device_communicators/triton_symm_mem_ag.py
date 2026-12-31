@@ -16,6 +16,7 @@ import torch.distributed._symmetric_memory as symm_mem
 import triton
 import triton.language as tl
 
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
@@ -543,6 +544,7 @@ class MultimemAllGatherer:
     def prebuild_pending(self) -> bool:
         return self._state is self._UNINIT
 
+    @mark_stage(Stage.WORKER_STATE)
     def prebuild(self, *, hidden_size: int, dtype: torch.dtype) -> bool:
         """Build the bf16 state outside graph capture; True when built.
         Other dtypes disable it, as ``_build`` does."""
@@ -554,6 +556,7 @@ class MultimemAllGatherer:
         self._state = self._create_state(hidden_size=hidden_size)
         return self._state is not None
 
+    @mark_stage(Stage.WORKER_STATE)
     def _build(self, x: torch.Tensor):
         if x.dim() != 2 or x.dtype != torch.bfloat16:
             return None
