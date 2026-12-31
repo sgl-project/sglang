@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 import triton
 from safetensors.torch import load_file
+from torch.nn.modules import module as nn_module
 from transformers.utils import cached_file
 
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
@@ -135,6 +136,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
@@ -156,6 +158,7 @@ from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 # Configs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_lora,
     get_model,
@@ -1910,6 +1913,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         )
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
+        self._has_quant_config = quant_config is not None
 
         alt_stream = get_stream("alt") if _is_cuda or _hip_use_alt_stream else None
 
@@ -2044,6 +2048,119 @@ class Qwen3_5ForCausalLM(nn.Module):
     def end_layer(self) -> int:
         return self._end_layer
 
+    def _uses_plain_eager_layers(
+        self,
+        forward_batch: ForwardBatch,
+        input_deepstack_embeds: Optional[torch.Tensor],
+    ) -> bool:
+        if (
+            not _is_cuda
+            or getattr(forward_batch, "forward_mode", None) != ForwardMode.EXTEND
+            or self.layers_to_capture
+            or (
+                input_deepstack_embeds is not None
+                and input_deepstack_embeds.numel() > 0
+            )
+            or get_is_capture_mode()
+            or torch.compiler.is_compiling()
+            or nn_module._global_forward_pre_hooks
+            or nn_module._global_forward_hooks
+        ):
+            return False
+        cached = self.__dict__.get("_plain_eager_layers")
+        if cached is None:
+            parallel = get_parallel()
+            exec_cfg = get_exec()
+            cached = (
+                type(self) is Qwen3_5ForCausalLM
+                and not self._has_quant_config
+                and self.flashinfer_mnnvl_cutedsl_fusion is None
+                and _qwen3_5_is_dense(self.config)
+                and not _qwen3_5_is_moe(self.config)
+                and self.start_layer < self.end_layer
+                and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+                and self.pp_group.world_size == 1
+                and parallel.tp_size == 1
+                and not is_dp_attention_enabled()
+                and parallel.attn_cp_size == 1
+                and parallel.dcp_size == 1
+                and not parallel.enable_layernorm_sp
+                and not (get_lora().enable_lora or get_lora().lora_paths)
+                and exec_cfg.deterministic.rl_on_policy_target is None
+                and exec_cfg.offload.cpu_offload_gb == 0
+                and exec_cfg.offload.offload_group_size <= 0
+                and type(self.norm) is GemmaRMSNorm
+                and all(
+                    type(self.layers[i])
+                    in (Qwen3_5LinearDecoderLayer, Qwen3_5AttentionDecoderLayer)
+                    and type(self.layers[i].mlp) is Qwen2MoeMLP
+                    and type(self.layers[i].input_layernorm) is GemmaRMSNorm
+                    and type(self.layers[i].post_attention_layernorm) is GemmaRMSNorm
+                    for i in range(self.start_layer, self.end_layer)
+                )
+            )
+            if cached:
+
+                def _resolve(norm):
+                    return norm.plain_cuda_norm() or norm
+
+                self._plain_eager_plan = (
+                    [
+                        (
+                            type(self.layers[i]) is Qwen3_5LinearDecoderLayer,
+                            self.layers[i],
+                            _resolve(self.layers[i].input_layernorm),
+                            _resolve(self.layers[i].post_attention_layernorm),
+                        )
+                        for i in range(self.start_layer, self.end_layer)
+                    ],
+                    _resolve(self.norm),
+                )
+            self._plain_eager_layers = cached
+        if not cached:
+            return False
+        if any(
+            layer._forward_pre_hooks
+            or layer._forward_hooks
+            or "forward" in layer.__dict__
+            for _, layer, _, _ in self._plain_eager_plan[0]
+        ):
+            return False
+        return True
+
+    def _forward_plain_eager(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        hidden_states = (
+            self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+        )
+        if hidden_states.shape[0] == 0:
+            return hidden_states
+        layer_plan, final_norm = self._plain_eager_plan
+        residual = None
+        for is_linear, layer, input_norm, post_attn_norm in layer_plan:
+            if residual is None:
+                residual = hidden_states
+                hidden_states = input_norm(hidden_states)
+            else:
+                hidden_states, residual = input_norm(hidden_states, residual, None)
+            if is_linear:
+                hidden_states = layer.linear_attn(hidden_states, forward_batch)
+            else:
+                hidden_states = layer.self_attention(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+            hidden_states, residual = post_attn_norm(hidden_states, residual)
+            hidden_states = layer.mlp(hidden_states)
+        hidden_states, _ = final_norm(hidden_states, residual)
+        return hidden_states
+
     @torch.no_grad()
     def forward(
         self,
@@ -2054,6 +2171,10 @@ class Qwen3_5ForCausalLM(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
         input_deepstack_embeds: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        if self._uses_plain_eager_layers(forward_batch, input_deepstack_embeds):
+            return self._forward_plain_eager(
+                input_ids, positions, forward_batch, input_embeds
+            )
         if (
             self.flashinfer_mnnvl_cutedsl_fusion is not None
             and input_deepstack_embeds is not None
