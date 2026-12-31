@@ -270,6 +270,7 @@ def _prefill_batch_and_result(
             sampling_mask_output=None,
         ),
         next_token_ids=torch.tensor(next_tokens),
+        next_draft_input=None,
         extend_input_len_per_req=[2, 3],
         extend_logprob_start_len_per_req=None,
         output_ids=None,

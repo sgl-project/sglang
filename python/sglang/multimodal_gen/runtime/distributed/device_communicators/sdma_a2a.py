@@ -61,6 +61,7 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_mult
     _partition_shared_kv_q_groups,
     _PipelinePlan,
 )
+from sglang.multimodal_gen.runtime.utils.device_errors import exception_chain_has
 
 logger = logging.getLogger(__name__)
 
@@ -292,13 +293,7 @@ class SdmaTransferError(IpcPeerTimeoutError):
 
     @classmethod
     def caused(cls, error: BaseException) -> bool:
-        seen = set()
-        while error is not None and id(error) not in seen:
-            if isinstance(error, cls):
-                return True
-            seen.add(id(error))
-            error = error.__cause__ or error.__context__
-        return False
+        return exception_chain_has(error, cls)
 
 
 class SdmaA2AState:
@@ -360,6 +355,7 @@ class SdmaA2AState:
         self.plans = {}
         self._send_scratch = None
         self._cus = 0
+        self._ring_agreements: dict[object, object] = {}
 
     def _destroy_signals(self) -> None:
         if self.lib is None:

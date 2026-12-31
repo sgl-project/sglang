@@ -1251,32 +1251,19 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
             mix_with_running=lambda mb: mixed_seen.append(list(mb.reqs)),
         )
 
-        # use real DFlashDraftInputV2 with overlap future_indices to verify both
-        # partitions' relay indices and nxt_kv_lens_cpu after partial hold-back
-        from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-
-        spec_info = DFlashDraftInputV2(
-            topk_p=torch.zeros((2, 1)),
-            topk_index=torch.zeros((2, 1), dtype=torch.int64),
-            bonus_tokens=T([100, 200]),
-            new_seq_lens=T([2, 2]),
-            hidden_states=torch.zeros((2, 1)),
-            nxt_kv_lens_cpu=T([10, 20], dtype=torch.int32),
-            future_indices=T([10, 20]),
-        )
-        mix_spec_info_seen: list[DFlashDraftInputV2] = []
+        # verify both partitions' pool-indexed relay indices and lengths after partial hold-back
+        mix_batches_seen: list[ScheduleBatch] = []
         mem_selected_seen: list[list[int] | None] = []
         running_part = ScheduleBatch(
             reqs=[reg_req, ev_len],
             has_eviction_reqs=True,
             device="cpu",
             model_config=NS(is_encoder_decoder=False),
-            req_pool_indices=T([0, 1]),
-            req_pool_indices_cpu=T([0, 1]),
-            seq_lens=T([2, 2]),
-            seq_lens_cpu=T([2, 2]),
-            orig_seq_lens=T([2, 2], dtype=torch.int32),
-            spec_info=spec_info,
+            req_pool_indices=T([10, 20]),
+            req_pool_indices_cpu=T([10, 20]),
+            seq_lens=T([5, 7]),
+            seq_lens_cpu=T([5, 7]),
+            orig_seq_lens=T([5, 7], dtype=torch.int32),
         )
         running_part.check_decode_mem = lambda selected_indices=None: (
             mem_selected_seen.append(selected_indices) or True
@@ -1284,7 +1271,7 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
         running_part.prepare_for_decode = lambda: None
         new_batch_part.mix_with_running = lambda mb: (
             mixed_seen.append(list(mb.reqs)),
-            mix_spec_info_seen.append(mb.spec_info),
+            mix_batches_seen.append(mb),
         )
         returned_part = Scheduler._mix_prefill_with_running(
             sched_dflash, new_batch=new_batch_part, running_batch=running_part
@@ -1294,10 +1281,13 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
         assert new_batch_part.decoding_reqs == [reg_req]
         assert returned_part.reqs == [ev_len]
         assert returned_part.has_eviction_reqs is True
-        assert returned_part.spec_info.future_indices.tolist() == [20]
-        assert returned_part.spec_info.nxt_kv_lens_cpu.tolist() == [20]
-        assert mix_spec_info_seen[0].future_indices.tolist() == [10]
-        assert mix_spec_info_seen[0].nxt_kv_lens_cpu.tolist() == [10]
+        assert returned_part.req_pool_indices.tolist() == [20]
+        assert returned_part.req_pool_indices_cpu.tolist() == [20]
+        assert returned_part.seq_lens.tolist() == [7]
+        assert mix_batches_seen[0].has_eviction_reqs is False
+        assert mix_batches_seen[0].req_pool_indices.tolist() == [10]
+        assert mix_batches_seen[0].req_pool_indices_cpu.tolist() == [10]
+        assert mix_batches_seen[0].seq_lens.tolist() == [5]
 
         # 2c. partial hold when KV cannot fit mix_indices exits before copy/filter
         new_batch_oom = NS(
@@ -1309,19 +1299,11 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
             has_eviction_reqs=True,
             device="cpu",
             model_config=NS(is_encoder_decoder=False),
-            req_pool_indices=T([0, 1]),
-            req_pool_indices_cpu=T([0, 1]),
-            seq_lens=T([2, 2]),
-            seq_lens_cpu=T([2, 2]),
-            orig_seq_lens=T([2, 2], dtype=torch.int32),
-            spec_info=DFlashDraftInputV2(
-                topk_p=torch.zeros((2, 1)),
-                topk_index=torch.zeros((2, 1), dtype=torch.int64),
-                bonus_tokens=T([100, 200]),
-                new_seq_lens=T([2, 2]),
-                hidden_states=torch.zeros((2, 1)),
-                future_indices=T([10, 20]),
-            ),
+            req_pool_indices=T([10, 20]),
+            req_pool_indices_cpu=T([10, 20]),
+            seq_lens=T([5, 7]),
+            seq_lens_cpu=T([5, 7]),
+            orig_seq_lens=T([5, 7], dtype=torch.int32),
         )
         running_oom.check_decode_mem = lambda selected_indices=None: (
             oom_selected.append(selected_indices) and False
@@ -1332,7 +1314,7 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
         assert oom_selected == [[0]]
         assert returned_oom is running_oom
         assert returned_oom.reqs == [reg_req, ev_len]
-        assert returned_oom.spec_info.future_indices.tolist() == [10, 20]
+        assert returned_oom.req_pool_indices.tolist() == [10, 20]
         assert new_batch_oom.decoding_reqs is None
 
         # 3. Same-session vs multi-session serialization check:
