@@ -1,5 +1,5 @@
-"""Nemotron Shortcut logit-space routing, SDSA index-key sidecar invariants and the
-SDSA decode-select per-forward tables on CPU."""
+"""Nemotron Shortcut logit-space routing, SDSA index-key sidecar invariants, NVFP4
+KV conversion planning, and the SDSA decode-select per-forward tables on CPU."""
 
 import unittest
 from types import SimpleNamespace
@@ -12,6 +12,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.layers.attention import sdsa_backend  # noqa: E402
 from sglang.srt.mem_cache.sdsa_kv_pool import index_key_pool_info  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import route_logit_space  # noqa: E402
 
@@ -60,6 +61,38 @@ class TestSdsaIndexKeySidecar(CustomTestCase):
         for buffer, source in zip(buffer_info.buffers, index_k_buffer_pool):
             self.assertEqual(tuple(buffer.shape), (128, 1, 16))
             self.assertEqual(buffer.data_ptr(), source.data_ptr())
+
+
+class TestNvfp4UnionGroups(CustomTestCase):
+    def test_union_groups_cover_rows_and_fit_the_workspace(self):
+        # A fresh prefill, a request with more keys than the workspace holds,
+        # and a single row; chunks of 5 rows clip the first two.
+        top_k, capacity, max_rows, chunk_rows = 4, 16, 3, 5
+        spans = [(0, 7, 1), (7, 4, 30), (11, 1, 5)]
+        chunks = sdsa_backend._plan_union_groups(
+            spans=spans,
+            chunk_rows=chunk_rows,
+            max_rows=max_rows,
+            top_k=top_k,
+            capacity=capacity,
+        )
+        self.assertEqual(len(chunks), 3)
+        covered = []
+        for c, launches in enumerate(chunks):
+            for groups in launches:
+                self.assertLessEqual(sum(g[1] for g in groups), max_rows)
+                self.assertLessEqual(
+                    sum(min(n * top_k, keys) for _, n, _, keys in groups), capacity
+                )
+                for start, n, request, keys in groups:
+                    first, rows, first_keys = spans[request]
+                    last = c * chunk_rows + start + n - 1
+                    # One request's rows; keys are its last row's causal keys.
+                    self.assertTrue(first <= last - n + 1 and last < first + rows)
+                    self.assertEqual(keys, first_keys + last - first)
+                    covered += range(last - n + 1, last + 1)
+        # Every row once, in order, so a launch's groups are contiguous rows.
+        self.assertEqual(covered, list(range(12)))
 
 
 from sglang.srt.layers.attention import sdsa_decode_select as sds  # noqa: E402

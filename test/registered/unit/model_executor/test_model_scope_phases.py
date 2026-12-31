@@ -31,10 +31,7 @@ class TestModelScopePhases(CustomTestCase):
         self.runner.init_sharded_greedy_configuration()
         self.runner._sampling_observer = self.runner._forward_observer = None
         self.runner.model = torch.nn.Module()
-        # No table is installed in this process, so the runner's own entry is used.
-        self.runner._unresolved_role_config = ModelExecutionConfig(
-            shared_experts=self.layout
-        )
+        self.runner.execution_config = ModelExecutionConfig(shared_experts=self.layout)
         self.runner.is_draft_worker = True
         self.runner.spec_aux_config = mock.MagicMock()
         self.runner.model_config = SimpleNamespace(
