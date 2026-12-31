@@ -2594,8 +2594,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 row_lo, row_hi = tp_split.row_lo, tp_split.row_hi
         elem_bytes = MQA_LOGITS_BF16_BYTES_PER_ELEM if bf16_logits else MQA_LOGITS_BYTES_PER_ELEM  # fmt: skip
         # Unfused or legacy sgl-kernel top-k casts bf16 logits to fp32 (both live at once).
-        tb = getattr(metadata, "topk_backend", None)
-        bf16_topk_casts_fp32 = bool(bf16_logits and tb is not None and tb.is_sgl_kernel() and (getattr(metadata, "force_unfused_topk", False) or not envs.SGLANG_DSA_FUSE_TOPK.get() or not tb.should_use_topk_v2()))  # fmt: skip
+        bf16_topk_casts_fp32 = bool(bf16_logits and (tb := getattr(metadata, "topk_backend", None)) is not None and tb.is_sgl_kernel() and (getattr(metadata, "force_unfused_topk", False) or not envs.SGLANG_DSA_FUSE_TOPK.get() or not tb.should_use_topk_v2()))  # fmt: skip
         budget_elem_bytes = elem_bytes + (MQA_LOGITS_BYTES_PER_ELEM if bf16_topk_casts_fp32 else 0)  # fmt: skip
         budget_scale = 2 if (bf16_logits and not bf16_topk_casts_fp32) else 1
         use_cuda_scratch = (

@@ -1034,7 +1034,9 @@ class DeepseekSparseAttnBackend(
     topk: int = 0
     _uses_paged_mqa_indexer: bool = True
     _effective_index_k_dcp: int = 1
-    _paged_mqa_logits_backend: DSAPagedMQALogitsBackend = DSAPagedMQALogitsBackend.DEEPGEMM  # fmt: skip
+    _paged_mqa_logits_backend: DSAPagedMQALogitsBackend = (
+        DSAPagedMQALogitsBackend.DEEPGEMM
+    )
     _paged_mqa_num_heads: int | None = None
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
@@ -1135,7 +1137,9 @@ class DeepseekSparseAttnBackend(
             self.attn_dcp_size = get_parallel().attn_dcp_size
             self.attn_dcp_rank = get_parallel().attn_dcp_rank
         self.attn_dp_size = get_parallel().attn_dp_size
-        self._effective_index_k_dcp = self.attn_dcp_size if self.dsa_shards_index_k else 1  # fmt: skip
+        self._effective_index_k_dcp = (
+            self.attn_dcp_size if self.dsa_shards_index_k else 1
+        )
         self.real_page_span = self.physical_page_size * self._effective_index_k_dcp
         if self.dsa_shards_index_k and self.dsa_index_kpool > 1:
             raise ValueError("DSA index kpool does not support --dcp-size > 1.")
@@ -6077,9 +6081,10 @@ class DeepseekSparseAttnBackend(
 
     def _is_sm90_cp_interleave(self, forward_batch: ForwardBatch) -> bool:
         return (
-            can_dsa_prefill_cp_interleave(forward_batch)
+            get_parallel().attn_cp_size > 1
             and get_platform().is_cuda
             and self.device_capability == (9, 0)
+            and can_dsa_prefill_cp_interleave(forward_batch)
         )
 
     def _pad_topk_indices(
