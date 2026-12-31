@@ -297,6 +297,12 @@ def _set_xpu_ccl_defaults() -> None:
     if getattr(get_exec().kernel, "enable_xpu_monokernel", False):
         os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "0")
         return
+    # The path hangs once ranks of one communicator have run different numbers of
+    # all-reduces on others. Attention DP does that: a rank with tokens reduces its
+    # embeddings over its attention-TP group, an idle rank does not.
+    if get_parallel().attn_dp_size > 1:
+        os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "0")
+        return
     if "Arc" in torch.xpu.get_device_name():
         os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "1")
 
