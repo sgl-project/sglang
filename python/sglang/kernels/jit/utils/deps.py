@@ -114,7 +114,10 @@ def get_mathdx_root() -> Optional[pathlib.Path]:
     # ``nvidia.mathdx`` (no __init__, so spec.origin is None); resolve it via
     # submodule_search_locations rather than _find_package_root, which only
     # handles regular packages.
-    spec = importlib.util.find_spec("nvidia.mathdx")
+    try:
+        spec = importlib.util.find_spec("nvidia.mathdx")
+    except ModuleNotFoundError:
+        return None
     if spec is not None:
         roots = list(spec.submodule_search_locations or [])
         if spec.origin is not None:
