@@ -87,6 +87,47 @@ import { agentxMi355x } from "/src/snippets/agentx/Qwen/qwen3.8-flash-next-mi355
 
 <AgentX data={[agentx, agentxMi355x]} />
 
+### Experimental MI455X TP1 configuration
+
+This validation profile targets a single MI455X (gfx1250) with the Quark MXFP4 checkpoint, FP8 attention and FP8 PLE embeddings. Image compatibility, model accuracy and throughput are pending validation. Use an isolated host with room for the host cache, PLE offload, model loading and runtime allocations.
+
+Use the same SGLang and AITER revisions for each comparison. Record the image digest and both commits. The ROCm 10.0 and 10.1 gfx1250 images have different Triton builds, so measure them separately.
+
+```bash
+SGLANG_USE_AITER=1 \
+SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
+SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 \
+python3 -m sglang.launch_server \
+  --model-path amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 \
+  --tp-size 1 --quantization quark --attention-backend aiter \
+  --json-model-override-args '{"text_config":{"ple_embedding_dtype":"float8_e4m3fn"}}' \
+  --ple-offload-embedding --kv-cache-dtype fp8_e4m3 --qsa-indexer-dtype fp8_e4m3 \
+  --speculative-algorithm NEXTN --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
+  --speculative-draft-kv-cache-dtype fp8_e4m3 --enable-linear-replayssm-spec \
+  --mamba-radix-cache-strategy extra_buffer_lazy --mamba-ssm-dtype bfloat16 \
+  --mamba-track-interval 262144 --mamba-max-states-per-path 2 \
+  --max-mamba-cache-size 480 --hybrid-cache-checkpoints-level 3 \
+  --enable-hierarchical-cache --hicache-size 289 --hicache-mem-layout page_first \
+  --hicache-io-backend kernel --hicache-write-policy write_back \
+  --mem-fraction-static 0.88 --page-size 64 --chunked-prefill-size 16384 \
+  --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-decode 128 \
+  --schedule-policy shortest-prefill-first --max-running-requests 128 \
+  --prefill-decode-interval 30 --prefill-decode-interval-min-bs 2 \
+  --enable-metrics --enable-cache-report
+```
+
+Start with one request and check the generated tokens against a reference. Keep natural speculative acceptance enabled. Record actual acceptance, cache hit rates, queue delay, time to first token, inter-token latency and throughput at each load. This profile uses the standard runtime without the optional monokernel plugin.
+
+| Client concurrency | Running request cap and decode graph maximum | Host cache (GB) | Optional Mamba share (GB) | Prefill/decode interval | Minimum batch |
+|---|---|---|---|---|---|
+| 64 | 128 | 289 | 71 | 30 | 2 |
+| 128 | 128 | 289 | 71 | 30 | 0 |
+| 256 | 128 | 289 | 71 | 15 | 44 |
+| 384 | 192 | 450 | 110 | 10 | 44 |
+
+The server queues requests above the running cap. Change both `--max-running-requests` and `--cuda-graph-max-bs-decode` together. The optional `SGLANG_HICACHE_MAMBA_SIZE_GB` allocation comes from the total host budget. Leave it unset for proportional sizing. Compare host LRU refresh, side-state copy and SPF ranking reuse independently before combining them. Keep ranking reuse disabled for the reference run.
+
 ### MI355X deployment measured with SemiAnalysis InferenceX
 
 Select **MI355X** and the [Quark MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8). The [sweep](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/47581187386) measured NEXTN MTP on one GPU (TP1) at concurrency 1, 2, 12, 24, 48, and 80.
