@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import functools
 import logging
+import os
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -32,6 +34,65 @@ from sglang.srt.runtime_context import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def _pair_attn2_device(device) -> bool:
+    cap = torch.cuda.get_device_capability(device)
+    if cap != (10, 7):
+        # No silent fallback; the first prefill runs at start-up (Scheduler.measure_prefill_peak).
+        raise RuntimeError(f"PAIRATT2 BOOT STOP: SGLANG_DSA_PAIR_ATTN2=1 needs sm_107, device is sm_{cap[0]}{cap[1]}")
+    logger.info("SGLANG_DSA_PAIR_ATTN2: on (sm_107)")
+    return True
+
+
+@functools.cache
+def _pair_attn2_grid(device) -> int:
+    # One persistent grid for every batch, so the kernel compiles once (at start-up), not per pair count.
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+_PAIR_ATTN2_ENGAGED = False
+_PAIR_ATTN2_MISSED = set()
+
+
+def _pair_attn2_engage(out, q3, kv2, page_table_1, extend_lens, scale, layer_id, seq_lens):
+    """Once a process: the first request's first pair alone (1 pair, same grid) must equal its rows of the
+    full batch, bitwise."""
+    global _PAIR_ATTN2_ENGAGED
+    from sglang.kernels.ops.attention.dsa.pair_attn2.api import pair_attend
+
+    n = min(2, extend_lens[0])
+    grid = _pair_attn2_grid(q3.device)
+    small = pair_attend(q3[:n].contiguous(), kv2, _pair_attn2_build(page_table_1[:n], [n], kv2.shape[0], seq_lens[:n]), scale, grid=grid)
+    if not torch.equal(small, out.view(q3.shape[0], q3.shape[1], -1)[:n]):
+        raise RuntimeError(f"PAIRATT2 BOOT STOP: a 1-pair launch with grid {grid} differs from the full batch (layer {layer_id})")
+    _PAIR_ATTN2_ENGAGED = True
+    logger.info("PAIRATT2 ENGAGED sm_107 grid=%d layer=%d tokens=%d requests=%d one-pair-check=equal",
+                grid, layer_id, q3.shape[0], len(extend_lens))
+
+
+def _pair_attn2_miss(reason):
+    if reason not in _PAIR_ATTN2_MISSED:
+        _PAIR_ATTN2_MISSED.add(reason)
+        logger.warning("PAIRATT2 NOT TAKEN %s (first time in this process)", reason)
+
+
+def _pair_attn2_build(page_table_1, extend_lens, kv_rows, seq_lens):
+    """Pairs, union rows and token masks of a prefill batch (dsa/pair_attn2)."""
+    from sglang.kernels.ops.attention.dsa.pair_attn2.union_build import build_pairs_from_lens
+
+    return build_pairs_from_lens(
+        page_table_1.to(torch.int32).contiguous(),
+        extend_lens,
+        kv_rows=kv_rows,
+        seq_lens=seq_lens,
+    )
+
+
+# SGLANG_DSA_PAIR_ATTN2=1 (default off): prefill sparse MLA on sm_107 with two adjacent query tokens of a request in
+# one 128-row MMA over the union of their selected rows (kernels/ops/attention/dsa/pair_attn2); 64 heads, top-k 2,048.
+_PAIR_ATTN2 = os.environ.get("SGLANG_DSA_PAIR_ATTN2", "0") == "1"
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
     dequantize_k_cache_paged_dsa,
@@ -76,6 +137,10 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     dcp_localize_compact,
     init_dcp_candidate_all_gather,
     init_dcp_topk_merge,
+)
+from sglang.srt.layers.attention.dsa.dsa_draft_metadata import (
+    draft_decode_metadata_writable,
+    write_draft_decode_metadata,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
@@ -136,6 +201,76 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpecInput
+
+
+# SGLANG_SPEC_META_SIDE_STREAM=1: the EAGLE worker stages the target-verify and
+# draft-extend replay metadata before the draft graph; their kernels then run on a
+# side stream beside it instead of between graph replays (see SideMetadataStage).
+META_SIDE_STREAM = os.environ.get("SGLANG_SPEC_META_SIDE_STREAM", "0") == "1"
+_meta_side_streams: dict = {}
+
+
+@dataclass
+class SideMetadataStage:
+    """Inputs of one replay-metadata build, final on the main stream at ``event``.
+
+    The build depends only on (seq_lens + seq_lens_offset, req_pool_indices,
+    req_to_token), not on any graph output, so it may run on a side stream as soon
+    as ``event`` completes. Taken by the next ``forward_mode`` metadata build of
+    the backend it was staged on when rows <= bs; padded rows get the graph
+    runners' padding (seq_lens fill value, req_pool slot 0)."""
+
+    event: torch.cuda.Event
+    seq_lens: torch.Tensor
+    req_pool_indices: torch.Tensor
+    seq_lens_offset: int
+    forward_mode: ForwardMode
+
+
+# Side builds so far (and how many of them padded), fallbacks by kind, and which
+# fallback lines were printed (once per process each).
+_side_meta_stats = {
+    "builds": 0,
+    "padded": 0,
+    "fallbacks": {},
+    "first_fallback": False,
+    "late_fallback": False,
+}
+# A fallback after this many side builds is past warmup: logged once more as "late".
+SIDE_META_LATE_AFTER = 100
+
+
+def _meta_side_stream(device) -> torch.cuda.Stream:
+    stream = _meta_side_streams.get(device)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _meta_side_streams[device] = stream
+    return stream
+
+
+def note_side_metadata_fallback(kind: str, detail: str = "") -> None:
+    """Count a fallback to the serial build by kind; log the first one, and the
+    first one after SIDE_META_LATE_AFTER side builds (past warmup), once each."""
+    stats = _side_meta_stats
+    stats["fallbacks"][kind] = stats["fallbacks"].get(kind, 0) + 1
+    late = stats["builds"] >= SIDE_META_LATE_AFTER
+    key = "late_fallback" if late else "first_fallback"
+    if stats[key]:
+        return
+    stats[key] = True
+    logger.info(
+        "SPEC_META_SIDE_STREAM fallback%s: %s %s(after %d side builds)",
+        " late" if late else "",
+        kind,
+        f"{detail} " if detail else "",
+        stats["builds"],
+    )
+
+
+def side_metadata_counters() -> str:
+    stats = _side_meta_stats
+    fb = ",".join(f"{k}:{v}" for k, v in sorted(stats["fallbacks"].items())) or "0"
+    return f"side_builds={stats['builds']} side_padded={stats['padded']} side_fallbacks={fb}"
 
 
 def prepare_kv_for_attention(
@@ -362,6 +497,12 @@ class DSAMetadata:
     # 2D context_lens used to build the schedule above; the indexer reuses it
     # as DG's `context_lens` arg so the broadcast doesn't rebuild per layer.
     paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None
+    # Separate one-query schedule for cap8: DG's [B,8] schedule is not its ABI.
+    cap8_paged_mqa_context_lens: Optional[torch.Tensor] = None
+    cap8_paged_mqa_schedule_metadata: Optional[torch.Tensor] = None
+    # Capture stores one length per token row; this records its request grouping.
+    # Eager metadata keeps per-request lengths and leaves this unset.
+    cap8_graph_query_group_size: Optional[int] = None
     # Precomputed once per forward batch and reused across layers: the
     # DeepSeek-V4 top-k v2 plan (cluster-threshold metadata) for the folded
     # decode top-k transform. None unless the SGL top-k v2 path is enabled.
@@ -578,6 +719,7 @@ class DeepseekSparseAttnBackend(
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+    _side_meta_stage: Optional[SideMetadataStage] = None
     # Decode/verify/draft graph replay rebuilds metadata from static buffers
     # (page-table width) and never reads seq_lens_cpu / seq_lens_sum; opt out of
     # the D2H sync. The eager fallback derives lengths from GPU seq_lens, and the
@@ -1071,8 +1213,17 @@ class DeepseekSparseAttnBackend(
         # TODO: SM90 supports DG-native next_n in {1,2} too — enable once
         # validated; for now DG-native is SM100+ only.
         next_n = self.speculative_num_draft_tokens
+        # Draft extend v2 extends every request by exactly next_n tokens; the row
+        # count check keeps this layout in step with the indexer's (B, next_n) gate.
+        # DCP-sharded index-K keeps its per-token draft-extend lens.
+        native_mode = forward_mode.is_target_verify() or (
+            forward_mode.is_draft_extend_v2()
+            and envs.SGLANG_OPT_DSA_DRAFT_EXTEND_NATIVE_MQA_LOGITS.get()
+            and not self.dsa_shards_index_k
+            and seqlens_expanded.numel() == batch_size * next_n
+        )
         dg_native_verify = (
-            forward_mode.is_target_verify()
+            native_mode
             and next_n
             and next_n >= 2
             and get_platform().is_sm100
@@ -1098,6 +1249,24 @@ class DeepseekSparseAttnBackend(
             ctx_lens.dtype
         )
 
+    def _build_cap8_paged_mqa_metadata(self, context_lens):
+        if (
+            not envs.SGLANG_DSA_DECODE_CAP8_LOGITS.get()
+            or context_lens is None
+            or context_lens.dim() != 2
+            or context_lens.shape[1] not in (6, 7, 8)
+            or self.dsa_shards_index_k
+            or self.dsa_index_kpool != 1
+        ):
+            return None, None
+        # Build once per forward, shared by all indexer layers. Per-query
+        # causal masking stays in the unchanged downstream expanded lengths.
+        lengths = context_lens[:, -1].contiguous()
+        schedule = resolve_paged_mqa_logits_metadata_fn()(
+            lengths[:, None], 64, resolve_num_sms()
+        )
+        return lengths, schedule
+
     def _refresh_paged_mqa_schedule_metadata(
         self,
         metadata: DSAMetadata,
@@ -1110,6 +1279,18 @@ class DeepseekSparseAttnBackend(
             object.__setattr__(metadata, "paged_mqa_schedule_metadata", new_schedule)
         else:
             metadata.paged_mqa_schedule_metadata.copy_(new_schedule)
+        if envs.SGLANG_DSA_DECODE_CAP8_LOGITS.get():
+            lengths, schedule = self._build_cap8_paged_mqa_metadata(seqlens_32_2d)
+            for name, value in (
+                ("cap8_paged_mqa_context_lens", lengths),
+                ("cap8_paged_mqa_schedule_metadata", schedule),
+            ):
+                if value is not None:
+                    current = getattr(metadata, name)
+                    if current is None:
+                        object.__setattr__(metadata, name, value)
+                    else:
+                        current.copy_(value)
 
     def _build_topk_v2_plan(
         self, seqlens_expanded: torch.Tensor
@@ -1225,6 +1406,71 @@ class DeepseekSparseAttnBackend(
             0, max_seqlen_k, page_size, device=page_table.device, dtype=torch.int32
         )
         return page_table[:, strided_indices] // page_size
+
+    def stage_side_metadata(self, stage: Optional[SideMetadataStage]) -> None:
+        self._side_meta_stage = stage
+
+    def _run_staged_metadata(
+        self,
+        stage: SideMetadataStage,
+        *,
+        bs: int,
+        forward_mode: ForwardMode,
+        spec_info: Optional[SpecInput],
+        actual_forward_mode: Optional[ForwardMode],
+    ) -> bool:
+        """This replay's metadata from the staged inputs on the side stream; the
+        main stream waits for it here, before the graph that reads it."""
+        rows = stage.seq_lens.shape[0]
+        kind = None
+        if stage.forward_mode != forward_mode:
+            kind, detail = "mode", f"staged {stage.forward_mode.name} built {forward_mode.name}"
+        elif rows == 0 or rows > bs or stage.req_pool_indices.shape[0] != rows:
+            kind, detail = "rows", f"{forward_mode.name} rows {rows} bs {bs}"
+        elif rows < bs and self.dsa_index_kpool > 1:
+            kind, detail = "padded_kpool", f"{forward_mode.name} rows {rows} bs {bs}"
+        elif torch.cuda.is_current_stream_capturing():
+            kind, detail = "capture", forward_mode.name
+        if kind is not None:
+            note_side_metadata_fallback(kind, detail)
+            return False
+        main = torch.cuda.current_stream()
+        side = _meta_side_stream(stage.seq_lens.device)
+        side.wait_event(stage.event)
+        with torch.cuda.stream(side):
+            seq_lens = stage.seq_lens
+            req_pool_indices = stage.req_pool_indices
+            if stage.seq_lens_offset:
+                seq_lens = seq_lens + stage.seq_lens_offset
+            if rows < bs:
+                # Graph padding as the runners' replay inputs: seq_lens fill value
+                # (kpool 1) and req_pool slot 0 past the live rows.
+                padded = seq_lens.new_full((bs,), self.get_cuda_graph_seq_len_fill_value())
+                padded[:rows] = seq_lens
+                seq_lens = padded
+                padded = req_pool_indices.new_zeros((bs,))
+                padded[:rows] = req_pool_indices
+                req_pool_indices = padded
+            self._apply_cuda_graph_metadata(
+                bs=bs,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                seq_lens_cpu=None,
+                forward_mode=forward_mode,
+                spec_info=spec_info,
+                actual_forward_mode=actual_forward_mode,
+            )
+            done = torch.cuda.Event()
+            done.record(side)
+        # Main-stream tensors read on the side stream stay allocated until it is done.
+        stage.seq_lens.record_stream(side)
+        stage.req_pool_indices.record_stream(side)
+        main.wait_event(done)
+        if _side_meta_stats["builds"] == 0:
+            logger.info("SPEC_META_SIDE_STREAM engaged (%s, bs %d)", forward_mode.name, bs)
+        _side_meta_stats["builds"] += 1
+        _side_meta_stats["padded"] += rows < bs
+        return True
 
     def init_forward_metadata_out_graph(
         self,
@@ -1551,6 +1797,9 @@ class DeepseekSparseAttnBackend(
                 paged_mqa_ctx_lens_2d, 64, resolve_num_sms()
             )
 
+        cap8_lengths, cap8_schedule = self._build_cap8_paged_mqa_metadata(
+            paged_mqa_ctx_lens_2d
+        )
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
@@ -1576,6 +1825,8 @@ class DeepseekSparseAttnBackend(
             ),
             paged_mqa_schedule_metadata=paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=paged_mqa_ctx_lens_2d,
+            cap8_paged_mqa_context_lens=cap8_lengths,
+            cap8_paged_mqa_schedule_metadata=cap8_schedule,
             dsa_cache_seqlens_int32=dsa_cache_seqlens_int32,
             dsa_cu_seqlens_q=dsa_cu_seqlens_q,
             dsa_cu_seqlens_k=dsa_cu_seqlens_k,
@@ -1956,6 +2207,9 @@ class DeepseekSparseAttnBackend(
                 paged_mqa_ctx_lens_2d, 64, resolve_num_sms()
             )
 
+        cap8_lengths, cap8_schedule = self._build_cap8_paged_mqa_metadata(
+            paged_mqa_ctx_lens_2d
+        )
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
@@ -1967,12 +2221,19 @@ class DeepseekSparseAttnBackend(
             flashmla_metadata=flashmla_metadata,
             paged_mqa_schedule_metadata=paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=paged_mqa_ctx_lens_2d,
+            cap8_paged_mqa_context_lens=cap8_lengths,
+            cap8_paged_mqa_schedule_metadata=cap8_schedule,
             dsa_cache_seqlens_int32=dsa_cache_seqlens_int32,
             dsa_cu_seqlens_q=dsa_cu_seqlens_q,
             dsa_cu_seqlens_k=dsa_cu_seqlens_k,
             dsa_seqlens_expanded=seqlens_expanded,
             real_page_table=real_page_table,
             dsa_extend_seq_lens_list=dsa_extend_seq_lens_list,
+            cap8_graph_query_group_size=(
+                self.speculative_num_draft_tokens
+                if forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
+                else None
+            ),
             topk_v2_plan=self._build_topk_v2_plan(seqlens_expanded),
         )
         metadata = self._init_kpool_metadata_capture(metadata, bs, forward_mode)
@@ -2009,6 +2270,18 @@ class DeepseekSparseAttnBackend(
                 actual_forward_mode,
             )
             return
+
+        stage = self._side_meta_stage
+        if stage is not None:
+            self._side_meta_stage = None
+            if self._run_staged_metadata(
+                stage,
+                bs=bs,
+                forward_mode=forward_mode,
+                spec_info=spec_info,
+                actual_forward_mode=actual_forward_mode,
+            ):
+                return
 
         metadata: DSAMetadata = self.decode_cuda_graph_metadata[bs]
 
@@ -2156,19 +2429,25 @@ class DeepseekSparseAttnBackend(
             # selection, not by reshaping the page table here.
             max_seqlen_k = self._graph_page_table_width(metadata)
             total_extend_len = self.speculative_num_draft_tokens * bs
+            use_fused_metadata = (
+                (is_cuda() or _is_hip) and self.dsa_index_kpool <= 1
+            ) or self.experimental_kpool_metadata_fusion
 
             # See target-verify note: fill on-device to avoid the blocking
-            # pageable H2D from torch.tensor(list, device=cuda).
-            extend_seq_lens = torch.full(
-                (bs,),
-                self.speculative_num_draft_tokens,
-                dtype=torch.int32,
-                device=self.device,
+            # pageable H2D from torch.tensor(list, device=cuda). The bounded
+            # kernel takes the static length (max_extend_len) as a scalar.
+            extend_seq_lens = (
+                None
+                if use_fused_metadata and self.dsa_meta_bounded
+                else torch.full(
+                    (bs,),
+                    self.speculative_num_draft_tokens,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
             )
 
-            if (
-                (is_cuda() or _is_hip) and self.dsa_index_kpool <= 1
-            ) or self.experimental_kpool_metadata_fusion:
+            if use_fused_metadata:
                 self._fused_draft_extend_metadata(
                     seq_lens=seq_lens,
                     extend_seq_lens=extend_seq_lens,
@@ -4389,12 +4668,54 @@ class DeepseekSparseAttnBackend(
                 )
             return _restore_live_rows(out, row_plan), lse
 
-        out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
-            query=q,
-            block_tables=block_tables,
-            seq_lens=seq_lens,
-            **attention_kwargs,
-        )
+        if (
+            _PAIR_ATTN2
+            and is_prefill
+            and kernel_heads == 64
+            and page_table_1.shape[1] == 2048
+            and not (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+            and sum(metadata.dsa_extend_seq_lens_list) == batch_size
+            and _pair_attn2_device(q.device)
+        ):
+            from sglang.kernels.ops.attention.dsa.pair_attn2.api import pair_attend
+
+            kv2 = kv.reshape(-1, head_dim)
+            plan = _pair_attn2_build(
+                page_table_1,
+                metadata.dsa_extend_seq_lens_list,
+                kv2.shape[0],
+                seq_lens,
+            )
+            out = pair_attend(
+                q.view(batch_size, kernel_heads, head_dim), kv2, plan, bmm1_scale,
+                grid=_pair_attn2_grid(q.device),
+            ).view(batch_size, 1, kernel_heads, -1)
+            if not _PAIR_ATTN2_ENGAGED:
+                _pair_attn2_engage(out, q.view(batch_size, kernel_heads, head_dim), kv2, page_table_1,
+                                   metadata.dsa_extend_seq_lens_list, bmm1_scale, layer.layer_id, seq_lens)
+        elif (
+            _PAIR_ATTN2
+            and is_prefill
+            and not (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+            and _pair_attn2_miss(
+                f"heads={kernel_heads} topk_width={page_table_1.shape[1]} "
+                f"extend_sum_eq_rows={sum(metadata.dsa_extend_seq_lens_list) == batch_size}"
+            )
+        ):
+            pass
+        else:
+            out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+                query=q,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                **attention_kwargs,
+            )
         if kernel_heads != layer.tp_q_head_num:
             out = out[..., : layer.tp_q_head_num, :].contiguous()
         return _restore_live_rows(out, row_plan)
@@ -4564,6 +4885,7 @@ class DeepseekSparseAttnBackend(
 
 
 class DeepseekSparseAttnMultiStepBackend:
+    _draft_decode_logged = False  # one log line per process
     # Per-step draft decode replays from precomputed GPU metadata; opt out so
     # decide_needs_cpu_seq_lens' OR over the backends stays False.
     needs_cpu_seq_lens: bool = False
@@ -4589,6 +4911,22 @@ class DeepseekSparseAttnMultiStepBackend:
                     seed_dsa_topk_from_draft_extend=seed_dsa_topk_from_draft_extend,
                 )
             )
+        self.draft_schedule_refresh_steps = self._draft_schedule_refresh_steps(
+            seed_dsa_topk_from_draft_extend
+        )
+        # bs -> draft_decode_metadata_writable; reset when that bs is captured.
+        self._draft_decode_writable: dict[int, bool] = {}
+
+    def _draft_schedule_refresh_steps(
+        self, seed_dsa_topk_from_draft_extend: bool
+    ) -> range:
+        # Steps that reuse the draft-extend indexer top-k never run the indexer,
+        # so their DeepGEMM paged-MQA schedule is never read.
+        if seed_dsa_topk_from_draft_extend:
+            return range(0)
+        # The precompute replay refreshes every step but the 3-way-copy ones.
+        first = 3 if self.speculative_num_steps > 3 else 0
+        return range(first, len(self.attn_backends))
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         for i in range(self.speculative_num_steps - 1):
@@ -4619,6 +4957,7 @@ class DeepseekSparseAttnMultiStepBackend:
                 self.attn_backends[i].init_forward_metadata_out_graph(
                     inner_fb, in_capture=True
                 )
+            self._draft_decode_writable.pop(forward_batch.batch_size, None)
             return
 
         self._init_forward_metadata_replay(forward_batch)
@@ -4629,6 +4968,29 @@ class DeepseekSparseAttnMultiStepBackend:
 
     def _init_forward_metadata_replay(self, forward_batch: ForwardBatch) -> None:
         bs = forward_batch.batch_size
+        writable = self._draft_decode_writable.get(bs)
+        if writable is None:
+            writable = draft_decode_metadata_writable(self.attn_backends, bs)
+            self._draft_decode_writable[bs] = writable
+            if not type(self)._draft_decode_logged:
+                type(self)._draft_decode_logged = True
+                logger.info(
+                    "DSA draft-decode replay metadata: %s (first decision at bs %d, "
+                    "%d step backends)",
+                    "one bounded launch" if writable else "precompute + copies",
+                    bs,
+                    len(self.attn_backends),
+                )
+        if writable:
+            write_draft_decode_metadata(
+                backends=self.attn_backends,
+                seq_lens=forward_batch.seq_lens,
+                req_pool_indices=forward_batch.req_pool_indices,
+                bs=bs,
+                schedule_refresh_steps=self.draft_schedule_refresh_steps,
+            )
+            return
+
         # Precompute metadata once (shared across all backends)
         precomputed = self.attn_backends[0]._precompute_replay_metadata(
             bs=bs,

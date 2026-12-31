@@ -199,8 +199,9 @@ class BaseKVSender(ABC):
         """
         ...
 
-    def mark_prefill_complete(self) -> None:
-        """Publish retained final-prefill KV for an enabled allocation policy."""
+    def mark_prefill_complete(self, released_prefix_len: int = 0) -> None:
+        """Publish retained final-prefill KV for an enabled allocation policy;
+        ``released_prefix_len``: the hit prefix freed, which decode lands itself."""
         raise NotImplementedError
 
     def pop_decode_prefix_len(self) -> int:
@@ -250,6 +251,12 @@ class BaseKVReceiver(ABC):
     def supports_host_destination(self) -> bool:
         """Whether this receiver's peer and layout support host KV destinations."""
         return False
+
+    @property
+    def released_prefix_len(self) -> int:
+        """Tokens of hit prefix prefill freed after its forward (its readiness
+        says so); decode lands them from their source."""
+        return 0
 
     def is_abort_release_safe(self) -> bool:
         """Whether all writes to an aborted host destination have drained.

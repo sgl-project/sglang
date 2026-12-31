@@ -1,12 +1,30 @@
 from __future__ import annotations
 
+import logging
+
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+
+import os
 
 import torch
 
 from sglang.srt.environ import envs
+
+from .topk_overflow_prefix import (
+    fast_topk_transform_fused_overflow_prefix,
+    load_overflow_prefix_op,
+)
+
+if envs.SGLANG_DSA_TOPK_OVERFLOW_PREFIX.get():
+    load_overflow_prefix_op()  # at import, so a missing library stops the start
 from sglang.srt.runtime_context import get_exec, get_spec
+
+if (
+    envs.SGLANG_DSA_DECODE_GVR_TOPK.get()
+    and envs.SGLANG_TOPK_V2_MODE.get() == 2
+):
+    logging.getLogger(__name__).info("GVR top-k disabled: deterministic mode 2")
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -52,6 +70,30 @@ class DSATopKBackend(Enum):
     def should_use_topk_v2(self) -> bool:
         return self.is_sgl_kernel() and envs.SGLANG_OPT_USE_TOPK_V2.get()
 
+    def hcb_port_handles(
+        self,
+        logits: torch.Tensor,
+        topk: int,
+        topk_transform_method: TopkTransformMethod,
+        row_starts: Optional[torch.Tensor],
+        batch_idx_list,
+        force_unfused_topk: bool = False,
+    ) -> bool:
+        """True when topk_transform sends this call to the hcb prefill port (single source of the condition)."""
+        if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk or not self.is_sgl_kernel():
+            return False
+        from sglang.srt.layers.attention.dsa.hcb_prefill_port import enabled
+
+        return (
+            topk_transform_method == TopkTransformMethod.PAGED
+            and enabled()
+            and topk == 2048
+            and row_starts is not None
+            and logits.is_cuda
+            and logits.dtype == torch.float32
+            and isinstance(batch_idx_list, torch.Tensor)
+        )
+
     def topk_func(
         self,
         score: torch.Tensor,
@@ -62,6 +104,13 @@ class DSATopKBackend(Enum):
         if self.is_sgl_kernel():
             from sgl_kernel import fast_topk_v2
 
+            if row_starts is not None and topk == 2048 and score.dtype == torch.float32:
+                from sglang.srt.layers.attention.dsa.hcb_prefill_port import fi_positions
+
+                pos = fi_positions(score, lengths, row_starts,
+                                   lambda: fast_topk_v2(score, lengths, topk, row_starts=row_starts))
+                if pos is not None:
+                    return pos
             return fast_topk_v2(score, lengths, topk, row_starts=row_starts)
         if self.is_torch():
             return _topk_unfused(
@@ -103,6 +152,7 @@ class DSATopKBackend(Enum):
         batch_idx_list: Optional[List[int]] = None,
         force_unfused_topk: bool = False,
         packed_extend_topk: bool = False,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
@@ -195,11 +245,45 @@ class DSATopKBackend(Enum):
             )
 
             if topk_transform_method == TopkTransformMethod.PAGED:
+                from sglang.srt.layers.attention.dsa.hcb_prefill_port import enabled, topk_paged
+
+                if (enabled() and topk == 2048 and row_starts is not None
+                        and logits.is_cuda and logits.dtype == torch.float32
+                        and isinstance(batch_idx_list, torch.Tensor)):
+                    if out is not None:
+                        return topk_paged(logits, lengths, attn_metadata.page_table_1,
+                                          cu_seqlens_q_topk, row_starts, batch_idx_list, out=out)
+                    return topk_paged(logits, lengths, attn_metadata.page_table_1,
+                                      cu_seqlens_q_topk, row_starts, batch_idx_list)
                 page_table_size_1 = (
                     attn_metadata.page_table_1[batch_idx_list]
                     if batch_idx_list is not None
                     else attn_metadata.page_table_1
                 )
+                # The experiment changes only legacy PAGED prefill selection.
+                # Keep page-table expansion and every earlier v2 dispatch intact.
+                if (
+                    envs.SGLANG_DSA_TOPK_OVERFLOW_PREFIX.get()
+                    and cu_seqlens_q_topk is not None
+                    and not packed_extend_topk
+                    and (
+                        batch_idx_list is None
+                        or isinstance(batch_idx_list, torch.Tensor)
+                    )
+                    and topk == 2048
+                    and not (
+                        row_starts is None
+                        and cu_seqlens_q_topk.shape[0] - 1 == logits.shape[0]
+                    )
+                ):
+                    return fast_topk_transform_fused_overflow_prefix(
+                        score=logits,
+                        lengths=lengths,
+                        page_table_size_1=page_table_size_1,
+                        cu_seqlens_q=cu_seqlens_q_topk,
+                        topk=topk,
+                        row_starts=row_starts,
+                    )
                 return fast_topk_transform_fused(
                     score=logits,
                     lengths=lengths,
@@ -374,9 +458,36 @@ def _topk_transform_v2_paged(
     )
 
     page_size = attn_metadata.page_size
+    if (
+        envs.SGLANG_DSA_DECODE_GVR_TOPK.get()
+        and envs.SGLANG_TOPK_V2_MODE.get() != 2
+        and logits.device.type == "cuda"
+        and topk == 2048
+        and page_size == 64
+        and 0 < num_rows <= 256
+        # Full-graph tables include 79 speculative headroom slots at F3
+        # fixed-eight/page64, then round up to 128 extra score columns.
+        # These physical columns are distinct from each row's live KV length.
+        and logits.shape[1] <= 1048576 + 128
+        and attn_metadata.cache_seqlens_int32.dim() == 1
+        and num_rows == _GVR_NEXT_N * attn_metadata.cache_seqlens_int32.shape[0]
+    ):
+        from sglang.kernels.ops.attention.dsa.gvr_decode_topk import (
+            gvr_decode_topk,
+        )
+
+        return gvr_decode_topk(
+            logits, lengths, page_table,
+            attn_metadata.cache_seqlens_int32, next_n=_GVR_NEXT_N,
+        )
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
     topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
     return out
+
+
+# Verify rows per request the GVR decode gate expects (= speculative_num_draft_tokens); default 8 (MTP K7) keeps the
+# stock gate. MTP K5 / K6 runs set it to K + 1 so their verify batches stay on GVR.
+_GVR_NEXT_N = int(os.environ.get("SGLANG_DSA_GVR_NEXT_N", "8"))
 
 
 def _topk_transform_v2_packed(

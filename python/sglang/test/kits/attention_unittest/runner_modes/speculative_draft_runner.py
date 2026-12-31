@@ -161,6 +161,8 @@ class _TinyDraftModel(nn.Module):
 
 
 class _EagleDraftWorkerHarness:
+    draft_argmax_exchange = False
+
     def __init__(
         self,
         *,

@@ -288,9 +288,12 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
 
         # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
         # which holds for EAGLE/MTP drafts that reuse the target's attention config.
+        # Under PP only the last stage runs the draft (EAGLEWorkerV2._hosts_draft).
         if (
-            kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone()
-        ) and not kvc.is_draft_worker:
+            (kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone())
+            and not kvc.is_draft_worker
+            and get_parallel().pp_group.is_last_rank
+        ):
             eagle_draft_num_layers = kvc.spec_aux_config.eagle_draft_num_layers
             fused_full_entry = kvc.fused_entry_bytes("full")
             if fused_full_entry is not None:

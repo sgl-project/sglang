@@ -560,5 +560,11 @@ POSITIONAL_FIELD_ORDER = (
     "uocr_doc_page_window",
     "uocr_max_page_tokens",
     "enable_fp4_indexer",
+    "shortest_prefill_aging_factor",
+    "pp_transport_backend",
+    "pp_copy_engine_slot_mb",
+    "disaggregation_decode_late_binding",
+    "disaggregation_decode_late_binding_threshold",
+    "disaggregation_decode_late_binding_ack_timeout",
 )
 # fmt: on

@@ -19,6 +19,7 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
@@ -168,6 +169,49 @@ def should_run_flashinfer_autotune(
     return True
 
 
+PORTABLE_ENV = "SGLCMP_FI_AUTOTUNE_PORTABLE"
+
+
+def _portable_rank_suffix(mr: ModelRunner) -> Optional[str]:
+    """Node-independent stand-in for the GPU UUID in the tactic file name.
+
+    The physical NVML index keeps one writer per file on a node (engines on
+    different GPUs of one node get different files, as with the UUID). The
+    platform key (GPU name, compute capability, driver, torch, CUDA, FlashInfer)
+    makes a file from another node hit only on the same platform; FlashInfer's
+    own ``_metadata`` check still refuses library mismatches at load. Any
+    failure keeps the UUID key.
+    """
+    try:
+        import flashinfer
+        import pynvml
+
+        props = torch.cuda.get_device_properties(mr.gpu_id)
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{props.uuid}")
+            index = int(pynvml.nvmlDeviceGetIndex(handle))
+            driver = pynvml.nvmlSystemGetDriverVersion()
+        finally:
+            pynvml.nvmlShutdown()
+        if isinstance(driver, bytes):
+            driver = driver.decode()
+        plat = {
+            "gpu": torch.cuda.get_device_name(mr.gpu_id),
+            "cc": list(torch.cuda.get_device_capability(mr.gpu_id)),
+            "driver": str(driver),
+            "torch": torch.__version__,
+            "cuda": str(torch.version.cuda),
+            "flashinfer": getattr(flashinfer, "__version__", "unknown"),
+        }
+    except Exception as e:  # keep the stricter UUID key
+        logger.warning("FlashInfer autotune: %s=1 but no platform key (%r); keeping the GPU UUID key", PORTABLE_ENV, e)
+        return None
+    key = hashlib.sha256(json.dumps(plat, sort_keys=True).encode()).hexdigest()[:12]
+    logger.info("FlashInfer autotune portable key: phys%d plat%s %s", index, key, plat)
+    return f"_phys{index}_plat{key}"
+
+
 def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     import flashinfer
 
@@ -206,6 +250,9 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     )
     cache_dir.mkdir(parents=True, exist_ok=True)
     rank_key = f"rank_tp{get_parallel().tp_rank}_pp{get_parallel().pp_rank}_dp{get_parallel().dp_rank or 0}"
+    portable = _portable_rank_suffix(mr) if os.environ.get(PORTABLE_ENV) == "1" else None
+    if portable is not None:
+        return cache_dir / f"{rank_key}{portable}.json"
     if (
         get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
         and not mr.is_draft_worker
@@ -441,7 +488,7 @@ def maybe_flashinfer_autotune_extend(
         # Entering the autotune context loads / saves the tactic cache and syncs
         # ranks, so a model that has nothing to tune must decline before it.
         prefill_autotune = None
-    if prefill_autotune is not None and mr.is_generation and not mr.is_draft_worker:
+    if prefill_autotune is not None and mr.is_generation:
         with flashinfer_autotune_context(mr, run_lm_head=False):
             tuned = prefill_autotune(num_tokens, dtype=mr.dtype)
         if tuned:

@@ -282,6 +282,14 @@ class BaseRunner(ABC):
             )
             self._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
             maybe_flashinfer_autotune_extend(self, decode_num_tokens=batch_size)
+        elif (
+            mr.is_draft_worker
+            and get_disagg().disaggregation_mode == "prefill"
+            and should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+        ):
+            # A prefill draft captures no decode graph, so nothing else tunes it;
+            # its model hook tunes the prefill-sized kernels.
+            maybe_flashinfer_autotune_extend(self, decode_num_tokens=0)
 
         if (
             envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()

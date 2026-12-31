@@ -165,6 +165,17 @@ class UnifiedCacheLinker(ABC):
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
     prefetch_policy = "timeout"
+    # True: the linker reports its loads off the scheduler thread. The
+    # scheduler never calls finish_layer_wise_loading; at a batch's result it
+    # asks load_failed per request instead.
+    finishes_itself = False
+    # True (with finishes_itself, under PD prefill_complete): a request whose
+    # load failed computes again instead of aborting (prefill.py
+    # _void_failed_loads); load_requeued then forgets the load.
+    recomputes_failed_loads = False
+    # Not None: hands this rank's own tier pages to the loads that read them
+    # (claim_local; unified_cache_handover). Selected at wrapper startup.
+    local_tier_claimer: Optional[object] = None
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -221,6 +232,17 @@ class UnifiedCacheLinker(ABC):
     @abstractmethod
     def cancel_queued_load(self, rid: str) -> bool:
         """Cancel a load that has not started yet."""
+
+    def load_requeued(self, rid: str) -> None:
+        """``rid``, whose load failed, computes again as a new attempt: forget
+        that load, so the attempt looks its prefix up again."""
+
+    def load_failed(self, rid: str) -> bool:
+        """With ``finishes_itself``: at the result of a batch ``rid`` ran in,
+        once its forward completed (so it is past every layer wait), whether a
+        load of ``rid`` failed. A field read, never a wait: a failed load
+        keeps the forward's layer waits until nothing writes its pages."""
+        return False
 
     @abstractmethod
     def offload(
@@ -298,6 +320,7 @@ class UnifiedCacheLinkerWrapper:
 
         self.cache = cache
         self.cache_linker = cache_linker
+        self.recomputes_failed_loads = cache_linker.recomputes_failed_loads
         self.load_mode = cache_linker.load_mode
         if self.load_mode == "prefetch" and cache.pp_size > 1:
             raise ValueError("External linker prefetch currently requires PP=1.")
@@ -318,6 +341,13 @@ class UnifiedCacheLinkerWrapper:
         # Loaded tails stay outside the tree until their forward completes.
         self.private_load_indices: dict[str, torch.Tensor] = {}
         self.inflight_load_index = -1
+        # finishes_itself: started loads whose outcome no result has read as a
+        # success yet (a failed one stays until the request is released).
+        self.unverified_load_rids: set[str] = set()
+        # Void requests whose radix insert the failed load turned off (on
+        # again when they compute again).
+        if self.recomputes_failed_loads:
+            self.void_insert_rids: set[str] = set()
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
         # Page-aligned radix-key prefix excluded from offload during an insert.
@@ -325,6 +355,16 @@ class UnifiedCacheLinkerWrapper:
 
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
+
+        # Without a claimer, load_back stays the class's own.
+        self.local_handover = None
+        if cache_linker.local_tier_claimer is not None:
+            from sglang.srt.mem_cache.unified_cache.unified_cache_handover import (
+                LocalHandover,
+            )
+
+            self.local_handover = LocalHandover(self, cache_linker.local_tier_claimer)
+            self.load_back = self._load_back_handover
 
     @property
     def layer_done_counter(self) -> object:
@@ -709,6 +749,86 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids.append(req.rid)
         return len(full_transfer.device_indices), req.last_node
 
+    def _load_back_handover(self, req: Req) -> tuple[int, NodeId]:
+        """:meth:`load_back` when the linker hands over its own tier pages.
+
+        Before FULL allocates, the claimer hands the request the pages of its
+        accepted rows; FULL takes pages for the other rows only. A request
+        without accepted rows takes :meth:`load_back` unchanged.
+        """
+        hit = self.hit_markers.get(req.rid)
+        if hit is None:
+            return 0, req.last_node
+        first = hit.device_hit_len // self.cache.page_size
+        receipt = self.local_handover.claim_local(
+            req.rid, first, first + len(hit.tail_hashes)
+        )
+        if receipt is None or not receipt.accepted:
+            return UnifiedCacheLinkerWrapper.load_back(self, req)
+        cache = self.cache
+        del self.hit_markers[req.rid]
+
+        device_hit_len = hit.device_hit_len
+        tail_hashes = hit.tail_hashes
+        prefix_len = device_hit_len + len(tail_hashes) * cache.page_size
+
+        # The handed-over pages are the request's: until FULL's transfer holds
+        # them, full_transfer frees them on failure; afterwards ABORT does.
+        full_transfer = self.local_handover.full_transfer(receipt, tail_hashes, first)
+        if full_transfer is None:
+            return 0, req.last_node
+        component_transfers: list[tuple[TreeComponent, PoolTransfer]] = [
+            (self._components[0], full_transfer)
+        ]
+        for component in self._components[1:]:
+            transfer = component.build_external_linker_transfer(
+                LinkerTransferPhase.LOAD, None, tail_hashes
+            )
+            if transfer is None:
+                self._update_load(
+                    ExternalLinkerLoadPhase.ABORT,
+                    req,
+                    component_transfers,
+                    prefix_len,
+                )
+                return 0, req.last_node
+            component_transfers.append((component, transfer))
+
+        try:
+            queued = self.cache_linker.load(
+                req.rid, [transfer for _, transfer in component_transfers]
+            )
+        except BaseException:
+            self._update_load(
+                ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
+            )
+            raise
+        if not queued:
+            self._update_load(
+                ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
+            )
+            return 0, req.last_node
+        self._update_load(
+            ExternalLinkerLoadPhase.PREPARE,
+            req,
+            component_transfers,
+            prefix_len,
+        )
+
+        if self._skip_swa:
+            req.kv.set_evicted_seqlen(
+                ComponentType.SWA,
+                max(req.kv.get_evicted_seqlen(ComponentType.SWA), prefix_len),
+            )
+        if (
+            req.swa_branching_seqlen is not None
+            and req.swa_branching_seqlen <= prefix_len
+        ):
+            req.swa_branching_seqlen = None
+        self.private_load_indices[req.rid] = full_transfer.device_indices
+        self.inflight_load_rids.append(req.rid)
+        return len(full_transfer.device_indices), req.last_node
+
     def _update_load(
         self,
         phase: ExternalLinkerLoadPhase,
@@ -846,6 +966,47 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_index = self.cache_linker.start_layer_wise_loading()
         return self.inflight_load_index
 
+    @property
+    def finishes_itself(self) -> bool:
+        return self.cache_linker.finishes_itself
+
+    def forget_started_loads(self) -> None:
+        """``finishes_itself``: after the batch's forward is launched, what
+        ``finish_loads`` clears there, without waiting for the loads."""
+        rids, self.inflight_load_rids = self.inflight_load_rids, []
+        self.inflight_load_index = -1
+        for rid in rids:
+            self.private_load_indices.pop(rid, None)
+        self.unverified_load_rids.update(rids)
+
+    def failed_loads(self, rids: list[str]) -> list[str]:
+        """``finishes_itself``, at a batch's result after its forward: the rids
+        of ``rids`` whose load failed, identically on every rank (reduced as
+        ``finish_loads`` reduces, only for a batch with a started load)."""
+        rids = [rid for rid in rids if rid in self.unverified_load_rids]
+        if not rids:
+            return []
+        failed = torch.tensor(
+            [int(self.cache_linker.load_failed(rid)) for rid in rids],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(failed, torch.distributed.ReduceOp.MAX)
+        out = []
+        for rid, bad in zip(rids, failed.tolist()):
+            if bad:
+                out.append(rid)
+            else:
+                self.unverified_load_rids.discard(rid)
+        if out:
+            logger.error(
+                "External linker load failed for %d request(s): %s"
+                if self.recomputes_failed_loads
+                else "External linker load failed; aborting %d request(s): %s",
+                len(out),
+                out,
+            )
+        return out
+
     def finish_loads(self) -> list[str]:
         """Wait for the loads of the batch that just ran; return the rids whose
         KV did not land, identically on every rank.
@@ -887,6 +1048,9 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
+        self.unverified_load_rids.clear()
+        if self.recomputes_failed_loads:
+            self.void_insert_rids.clear()
         for pending in self.pending_offloads:
             self.cache.tree_core.finish_external_linker_offload(
                 pending.publish_node_ids, pending.lock_node_id, False
@@ -897,6 +1061,9 @@ class UnifiedCacheLinkerWrapper:
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
+        self.unverified_load_rids.discard(rid)
+        if self.recomputes_failed_loads:
+            self.void_insert_rids.discard(rid)
         self._cancel_prefetch(request)
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.

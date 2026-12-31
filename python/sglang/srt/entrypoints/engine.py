@@ -24,11 +24,13 @@ import atexit
 import copy
 import dataclasses
 import gc
+import json
 import logging
 import multiprocessing as mp
 import os
 import random
 import signal
+import socket
 import tempfile
 import threading
 import time
@@ -809,6 +811,7 @@ class Engine(EngineScoreMixin, EngineBase):
                     base_gpu_id=get_device().base_gpu_id,
                     gpu_id_step=get_device().gpu_id_step,
                 )
+                gpu_id = _ordered_gpu_id(gpu_id, pp_size_per_node * tp_size_per_node)
                 cleanup_stale_daemon_files(current_platform.get_device_uuid(gpu_id))
 
         for pp_rank in pp_rank_range:
@@ -821,6 +824,7 @@ class Engine(EngineScoreMixin, EngineBase):
                     base_gpu_id=get_device().base_gpu_id,
                     gpu_id_step=get_device().gpu_id_step,
                 )
+                gpu_id = _ordered_gpu_id(gpu_id, pp_size_per_node * tp_size_per_node)
                 proc = spawn_weight_cache_daemon(
                     server_args,
                     gpu_id=gpu_id,
@@ -849,6 +853,7 @@ class Engine(EngineScoreMixin, EngineBase):
                         base_gpu_id=get_device().base_gpu_id,
                         gpu_id_step=get_device().gpu_id_step,
                     )
+                    gpu_id = _ordered_gpu_id(gpu_id, pp_size_per_node * tp_size_per_node)
                     ready_path = get_ready_path(
                         current_platform.get_device_uuid(gpu_id)
                     )
@@ -956,6 +961,7 @@ class Engine(EngineScoreMixin, EngineBase):
                         + ((pp_rank % pp_size_per_node) * tp_size_per_node)
                         + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
                     )
+                    gpu_id = _ordered_gpu_id(gpu_id, pp_size_per_node * tp_size_per_node)
 
                     with maybe_reindex_device_id(gpu_id) as gpu_id:
                         if prelaunch_dp_schedulers:
@@ -2120,6 +2126,41 @@ def _wait_for_scheduler_ready(
                     raise _scheduler_died_error(j, scheduler_procs[j])
 
     return scheduler_infos
+
+
+_LOCAL_GPU_ORDER = None
+
+
+def _local_gpu_order(n_local: int) -> Optional[Tuple[int, ...]]:
+    """Slot -> GPU order of this node from SGLANG_PP_GPU_ORDER_FILE (JSON with ``order``, or a directory holding
+    <short host name>.json); None (identity) when unset, unreadable or not a permutation: never stops a boot."""
+    global _LOCAL_GPU_ORDER
+    if _LOCAL_GPU_ORDER is None:
+        _LOCAL_GPU_ORDER = ()
+        path = envs.SGLANG_PP_GPU_ORDER_FILE.get()
+        if path:
+            if os.path.isdir(path):
+                path = os.path.join(path, socket.gethostname().split(".")[0] + ".json")
+            try:
+                with open(path) as f:
+                    rec = json.load(f)
+                order = tuple(int(x) for x in rec["order"])
+                if sorted(order) != list(range(n_local)) or get_device().gpu_id_step != 1:
+                    raise ValueError(f"order {list(order)} is not a permutation of {n_local} GPUs (gpu_id_step 1)")
+                _LOCAL_GPU_ORDER = order
+                logger.info(
+                    f"PP GPU order: slot -> local GPU {list(order)} from {path} "
+                    f"(predicted gain {rec.get('pred_gain_pct')} %, {rec.get('reason')})"
+                )
+            except Exception as e:
+                logger.warning(f"PP GPU order: {path} not used ({type(e).__name__}: {e}); identity order")
+    return _LOCAL_GPU_ORDER or None
+
+
+def _ordered_gpu_id(gpu_id: int, n_local: int) -> int:
+    order = _local_gpu_order(n_local)
+    i = gpu_id - get_device().base_gpu_id
+    return get_device().base_gpu_id + order[i] if order and 0 <= i < n_local else gpu_id
 
 
 def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:

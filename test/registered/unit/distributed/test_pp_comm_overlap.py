@@ -97,6 +97,64 @@ class TestPPCommOverlap(CustomTestCase):
         self.assertIs(received, tensor_dict)
         self.assertIs(event, recv_event)
 
+    def _send_with_copy_engine(self, tensor_dict, msg_type):
+        log = []
+        ready_event = object()
+
+        class CommStreamContext:
+            def __enter__(self):
+                log.append("enter_comm_stream")
+
+            def __exit__(self, *exc):
+                log.append("exit_comm_stream")
+
+        comm_stream = Mock()
+        comm_stream.wait_event.side_effect = lambda event: log.append(("wait", event))
+        pp_group = Mock()
+        pp_group.send_tensor_dict.side_effect = lambda **_: log.append("send") or []
+        copy_engine = Mock()
+        copy_engine.send.return_value = (object(), object())
+        scheduler = _make_scheduler(
+            pp_copy_engine=copy_engine,
+            pp_comm_stream_ctx=CommStreamContext(),
+            device_module=SimpleNamespace(current_stream=lambda: comm_stream),
+            pp_group=pp_group,
+            attn_tp_group=None,
+        )
+        scheduler._pp_send_dict_to_next_stage(
+            tensor_dict, msg_type=msg_type, ready_event=ready_event
+        )
+        return log, ready_event, copy_engine
+
+    def test_output_is_serialized_after_its_ready_event(self):
+        # Top log probs ride the output as lists of device tensors, which the
+        # CPU channel pickles: that read must follow the forward's event.
+        top_idx = torch.empty((1, 5), dtype=torch.int64, device="meta")
+        log, ready_event, copy_engine = self._send_with_copy_engine(
+            {
+                "next_token_ids": torch.empty(1, dtype=torch.int64, device="meta"),
+                "next_token_top_logprobs_idx": [top_idx[0]],
+            },
+            msg_type="output",
+        )
+
+        self.assertEqual(
+            log,
+            ["enter_comm_stream", ("wait", ready_event), "send", "exit_comm_stream"],
+        )
+        copy_engine.send.assert_not_called()
+
+    def test_proxy_is_staged_on_copy_engine(self):
+        hidden_states = torch.empty((4, 8), device="meta")
+        log, ready_event, copy_engine = self._send_with_copy_engine(
+            {"hidden_states": hidden_states}, msg_type="proxy"
+        )
+
+        copy_engine.send.assert_called_once_with(
+            [("hidden_states", hidden_states)], ready_event=ready_event
+        )
+        self.assertEqual(log, ["send"])
+
 
 if __name__ == "__main__":
     unittest.main()

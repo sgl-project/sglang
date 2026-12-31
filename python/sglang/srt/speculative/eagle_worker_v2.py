@@ -1,13 +1,16 @@
 import contextlib
 import logging
+import os
 import time
 from typing import Callable, List, Optional
 
 import torch
 
 from sglang.kernels.ops.speculative.topk1 import (
+    draft_topk1_argmax_from_partials,
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
+    draft_topk1_postprocess_from_partials,
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.environ import envs
@@ -25,6 +28,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import (
     draft_model_build_scope,
     speculative_moe_a2a_backend_context,
@@ -52,6 +56,7 @@ from sglang.srt.runtime_context import (
     get_context,
     get_device,
     get_exec,
+    get_forward,
     get_model,
     get_parallel,
     get_schedule,
@@ -143,6 +148,39 @@ _is_xpu = is_xpu()
 logger = logging.getLogger(__name__)
 
 
+# The eager-window knobs; with any on, SPEC_EAGER_COUNTERS is logged every
+# EAGER_COUNTERS_EVERY decode rounds.
+_EAGER_KNOBS_ON = any(
+    os.environ.get(name, "0") == "1"
+    for name in (
+        "SGLANG_SPEC_META_SIDE_STREAM",
+        "SGLANG_SPEC_DRAFT_PROBS_REUSE",
+        "SGLANG_SPEC_SKIP_UNREAD_TREE_MASK",
+        "SGLANG_OPT_SPEC_RELAY_IN_PLACE",
+    )
+)
+EAGER_COUNTERS_EVERY = 200
+
+
+def _log_eager_counters(rounds: int) -> None:
+    from sglang.srt.layers.attention.dsa_backend import side_metadata_counters
+    from sglang.srt.managers.overlap_utils import RELAY_STATS
+    from sglang.srt.speculative.eagle_utils import DRAFT_PROBS_STATS
+    from sglang.srt.speculative.eagle_worker_common import TREE_MASK_STATS
+
+    logger.info(
+        "SPEC_EAGER_COUNTERS rounds=%d %s draft_probs_rezero=%d mask_fill_skipped=%d "
+        "relay_deferred=%d relay_taken=%d relay_flushed=%d",
+        rounds,
+        side_metadata_counters(),
+        DRAFT_PROBS_STATS["rezero"],
+        TREE_MASK_STATS["skipped"],
+        RELAY_STATS["deferred"],
+        RELAY_STATS["taken"],
+        RELAY_STATS["flushed"],
+    )
+
+
 def _select_spec_graph_runner_cls(
     *,
     builtin_runner_cls: Callable[[], Optional[type]],
@@ -175,6 +213,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
         eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
     )
+    # Greedy topk=1 drafts may take the token from exchanged vocab-shard argmax
+    # partials (the draft_argmax_only forward flag); set in __init__, off for
+    # harnesses that skip it.
+    draft_argmax_exchange: bool = False
+    draft_extend_argmax_only: bool = False
+    # Logits width of the opted-in draft processors (the token-id bound).
+    draft_argmax_vocab_size: Optional[int] = None
 
     def __init__(
         self,
@@ -234,12 +279,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Alias for better readability
         self.draft_runner = self.draft_worker.model_runner
+        self._init_draft_argmax_exchange()
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
         self.tree_mask_mode = default_tree_mask_mode()
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+        # SGLANG_SPEC_META_SIDE_STREAM: a metadata stage is pending on a backend,
+        # staged from these (seq_lens, req_pool_indices) tensors.
+        self._side_metadata_staged = False
+        self._side_metadata_inputs = None
 
     def alloc_memory_pool(
         self,
@@ -302,6 +352,62 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         if (c := self.draft_runner.canary_manager) is not None:
             c.mark_init_finished()
+
+    def _init_draft_argmax_exchange(self) -> None:
+        """Opt the draft model's own LM-head processors into argmax partials."""
+        if not (
+            _is_cuda
+            and self.topk == 1
+            and (
+                envs.SGLANG_SPEC_DRAFT_ARGMAX_EXCHANGE.get()
+                or envs.SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD.get()
+            )
+        ):
+            return
+        target_processors = {
+            id(module)
+            for module in self.target_worker.model_runner.model.modules()
+            if isinstance(module, LogitsProcessor)
+        }
+        # The protocol: each draft processor's enable_draft_argmax_exchange()
+        # decides; False (ineligible, or a subclass that serves the draft top-1
+        # on its own path) keeps that processor on its logits path.
+        draft_processors = [
+            module
+            for module in self.draft_runner.model.modules()
+            if isinstance(module, LogitsProcessor)
+            and id(module) not in target_processors
+        ]
+        enabled, declined = [], []
+        for lp in draft_processors:
+            if lp.enable_draft_argmax_exchange():
+                enabled.append(lp)
+            else:
+                # A declining override may not have reset the attribute.
+                lp.draft_argmax_exchange = False
+                declined.append(type(lp).__name__)
+        self.draft_argmax_exchange = bool(enabled)
+        # Draft extend picks its first token by plain argmax unless it samples.
+        self.draft_extend_argmax_only = (
+            self.draft_argmax_exchange
+            and not get_spec().speculative_use_rejection_sampling
+        )
+        if enabled:
+            self.draft_argmax_vocab_size = max(lp.vocab_size for lp in enabled)
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "Draft argmax exchange: %s.",
+                (
+                    f"on, {len(enabled)} draft LM-head processor(s) opted in "
+                    f"(draft extend: {self.draft_extend_argmax_only}, replicated "
+                    f"DP LM head sharded: {any(lp.can_exchange_argmax_dp for lp in enabled)})"
+                    if enabled
+                    else "steps aside, the draft LM-head processor(s) "
+                    f"{', '.join(sorted(set(declined))) or '(none)'} declined "
+                    "(not pure-TP vocab-parallel, or the processor keeps its "
+                    "own draft top-1 path)"
+                ),
+            )
 
     def _init_dsa_index_share_state(self) -> None:
         # Populate DSA index-share fields from the draft runner's hf_config.
@@ -686,6 +792,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and draft_input.dsa_topk_indices is None
         ):
             can_run_decode_cuda_graph = False
+        self._stage_side_metadata(batch)
         self.draft_runtime.begin_draft_round(
             runner=self.cuda_graph_runner,
             batch=batch,
@@ -756,6 +863,77 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return verify_input, parent_list, top_scores_index
         return verify_input
 
+    def _side_metadata_backends(self) -> tuple:
+        """(target backend, draft-extend backend) as (backend, stage method) pairs;
+        a backend without the method is left out."""
+        out = []
+        for backend in (
+            self.target_worker.model_runner.attn_backend,
+            self.draft_extend_attn_backend,
+        ):
+            stage = getattr(backend, "stage_side_metadata", None)
+            if stage is not None:
+                out.append((backend, stage))
+        return tuple(out)
+
+    def _stage_side_metadata(self, batch: ScheduleBatch) -> None:
+        """SGLANG_SPEC_META_SIDE_STREAM: the iteration's verify metadata reads
+        (seq_lens, req_pool_indices, req_to_token) and the draft extend's reads
+        seq_lens + num_draft_tokens; all are final here, before the draft graph.
+        Record that point so both builds can run beside the draft graph."""
+        from sglang.srt.layers.attention.dsa_backend import (
+            META_SIDE_STREAM,
+            SideMetadataStage,
+            note_side_metadata_fallback,
+        )
+
+        if not META_SIDE_STREAM or batch.forward_mode.is_idle():
+            return
+        if (
+            not batch.seq_lens.is_cuda
+            or batch.hisparse_coordinator is not None
+            or get_parallel().pp_size > 1
+        ):
+            note_side_metadata_fallback("not_staged", "cpu seq_lens, hisparse or PP > 1")
+            return
+        event = torch.cuda.Event()
+        event.record()
+        self._side_metadata_staged = True
+        self._side_metadata_inputs = (batch.seq_lens, batch.req_pool_indices)
+        offsets = {
+            ForwardMode.TARGET_VERIFY: 0,
+            ForwardMode.DRAFT_EXTEND_V2: self.speculative_num_draft_tokens,
+        }
+        for backend, stage in self._side_metadata_backends():
+            mode = (
+                ForwardMode.TARGET_VERIFY
+                if backend is self.target_worker.model_runner.attn_backend
+                else ForwardMode.DRAFT_EXTEND_V2
+            )
+            stage(
+                SideMetadataStage(
+                    event=event,
+                    seq_lens=batch.seq_lens,
+                    req_pool_indices=batch.req_pool_indices,
+                    seq_lens_offset=offsets[mode],
+                    forward_mode=mode,
+                )
+            )
+
+    def clear_side_metadata(self) -> None:
+        """Drop a stage its forward did not take (e.g. an eager verify)."""
+        if not self._side_metadata_staged:
+            return
+        from sglang.srt.layers.attention.dsa_backend import note_side_metadata_fallback
+
+        self._side_metadata_staged = False
+        self._side_metadata_inputs = None
+        for backend, stage in self._side_metadata_backends():
+            pending = backend._side_meta_stage
+            if pending is not None:
+                note_side_metadata_fallback("not_taken", pending.forward_mode.name)
+            stage(None)
+
     def draft_forward(self, forward_batch: ForwardBatch):
         # Parse args
         spec_info: EagleDraftInput = forward_batch.spec_info
@@ -793,6 +971,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         if needs_draft_probs:
             draft_probs_list: List[torch.Tensor] = [spec_info.draft_probs]
+        argmax_only = self.draft_argmax_exchange and not needs_draft_probs
 
         topk1_chain_fits = (
             self.topk == 1
@@ -853,6 +1032,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         forward_batch=forward_batch,
                     ),
                     canary_index_ctx,
+                    get_forward().scoped(draft_argmax_only=argmax_only),
                 ):
                     logits_output = self.draft_runner.forward(
                         forward_batch
@@ -863,7 +1043,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
-                if needs_draft_probs:
+                argmax_partials = logits_output.next_token_argmax_partials
+                if argmax_partials is not None:
+                    topk_p, topk_index = draft_topk1_postprocess_from_partials(
+                        argmax_partials,
+                        forward_batch.positions,
+                        draft_tokens_topk1,
+                        i + 1,
+                    )
+                elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -898,11 +1086,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope:
                     forward_batch.mrope_positions.add_(1)
+                vocab_size = (
+                    logits_output.next_token_logits.shape[-1]
+                    if argmax_partials is None
+                    else self.draft_argmax_vocab_size
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    vocab_size,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={vocab_size}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1126,6 +1319,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         iteration_ids: Optional[IterationIds] = None,
     ):
         self.draft_runtime.note_draft_extend()
+        if self._side_metadata_staged and (
+            self._side_metadata_inputs[0] is not batch.seq_lens
+            or self._side_metadata_inputs[1] is not batch.req_pool_indices
+        ):
+            # The batch changed since draft(): its stage no longer matches.
+            from sglang.srt.layers.attention.dsa_backend import (
+                note_side_metadata_fallback,
+            )
+
+            note_side_metadata_fallback("batch_changed")
+            self.clear_side_metadata()
         # Cast to int64 before entering plan stream to avoid cross-stream
         # synchronization issues with .to() inside the plan stream context.
         if batch_result.prepared_draft_extend_inputs is not None:
@@ -1220,9 +1424,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch, select_index
                 )
             else:
-                draft_logits_output = self.draft_runner.forward(
-                    forward_batch
-                ).logits_output
+                with get_forward().scoped(
+                    draft_argmax_only=self.draft_extend_argmax_only
+                ):
+                    draft_logits_output = self.draft_runner.forward(
+                        forward_batch
+                    ).logits_output
 
         maybe_detect_nan(
             draft_logits_output.next_token_logits,
@@ -1246,9 +1453,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
-            draft_logits_output.next_token_logits = (
-                draft_logits_output.next_token_logits[select_index]
-            )
+            if draft_logits_output.next_token_logits is not None:
+                draft_logits_output.next_token_logits = (
+                    draft_logits_output.next_token_logits[select_index]
+                )
+            if draft_logits_output.next_token_argmax_partials is not None:
+                draft_logits_output.next_token_argmax_partials = (
+                    draft_logits_output.next_token_argmax_partials[select_index]
+                )
             if draft_logits_output.hidden_states is not None:
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                     select_index
@@ -1257,6 +1469,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The always-present strategy returns captured top-1 or invokes this
         # unchanged selected-row stock sampler.
         def stock_extend_tokens():
+            if draft_logits_output.next_token_argmax_partials is not None:
+                # Same order as the torch.argmax below: NaN first, lowest index on ties.
+                ret_topk_p, ret_topk_index = draft_topk1_argmax_from_partials(
+                    draft_logits_output.next_token_argmax_partials
+                )
+                return None, ret_topk_p, ret_topk_index
             if get_spec().speculative_use_rejection_sampling:
                 return sample_draft_proposal(
                     draft_logits_output.next_token_logits,
@@ -1346,6 +1564,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self.device = get_device().device
         self._target_worker = target_worker
         self.page_size = get_schedule().page_size
+        # Decode rounds seen, for the periodic SPEC_EAGER_COUNTERS line.
+        self._eager_rounds = 0
         self.speculative_algorithm = SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
         )
@@ -1502,6 +1722,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     )
         else:
             self.activate_step_by_batch(batch.seq_lens.shape[0])
+            if _EAGER_KNOBS_ON:
+                self._eager_rounds += 1
+                if self._eager_rounds % EAGER_COUNTERS_EVERY == 0:
+                    _log_eager_counters(self._eager_rounds)
 
             if batch.spec_info is None:
                 capture_mode = (
@@ -1562,6 +1786,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     self.draft_worker._draft_extend_for_decode(
                         batch, batch_output, iteration_ids=verify_input.iteration_ids
                     )
+            self.draft_worker.clear_side_metadata()
             if self._post_verify_graphs is not None:
                 # The mamba state commit may still run on a side stream.
                 self._post_verify_graphs.join()

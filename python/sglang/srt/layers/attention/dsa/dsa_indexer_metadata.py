@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Optional, Tuple
@@ -16,6 +17,10 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa_backend import DSAMetadata
+
+
+_SKIP_DEAD_CU = os.environ.get("SGLANG_DSA_SKIP_DEAD_CU", "0")
+_SKIP_DEAD_CU_STATS = {"calls": 0, "bad": 0}
 
 
 class BaseIndexerMetadata(ABC):
@@ -146,6 +151,67 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
         ke_offset: Optional[torch.Tensor] = None,
         batch_idx_list: Optional[List[int]] = None,
         topk_indices_offset_override: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        # SGLANG_DSA_SKIP_DEAD_CU: 0 (default) | 1 skip | shadow. When the hcb prefill port handles a PAGED call, the cu_seqlens /
+        # repeat_interleave tensors below are never read (the port's variant-2 selector ignores its cu view and the topk offset is
+        # not forwarded), so skip computing them. "shadow" serves the original result and compares the skipped one.
+        mode = _SKIP_DEAD_CU
+        if (
+            mode != "0"
+            and cu_seqlens_q is not None
+            and topk_indices_offset_override is None
+            and self.topk_backend.hcb_port_handles(
+                logits, topk, self.topk_transform_method, ks, batch_idx_list, self.force_unfused_topk
+            )
+        ):
+            seq_lens_topk = ke_offset if ke_offset is not None else self.get_seqlens_expanded()
+
+            def _skipped(dst):
+                return self.topk_backend.topk_transform(
+                    logits=logits,
+                    lengths=seq_lens_topk,
+                    topk=topk,
+                    topk_transform_method=self.topk_transform_method,
+                    attn_metadata=self.attn_metadata,
+                    cu_seqlens_q_topk=None,
+                    topk_indices_offset=None,
+                    row_starts=ks,
+                    batch_idx_list=batch_idx_list,
+                    force_unfused_topk=self.force_unfused_topk,
+                    packed_extend_topk=self.packed_extend_topk,
+                    out=dst,
+                )
+
+            if mode == "1":
+                return _skipped(out)
+            ref = self._topk_transform_compute(
+                logits, topk, ks, cu_seqlens_q, ke_offset, batch_idx_list, topk_indices_offset_override
+            )
+            got = _skipped(None)
+            ok = torch.equal(ref, got)
+            _SKIP_DEAD_CU_STATS["calls"] += 1
+            _SKIP_DEAD_CU_STATS["bad"] += 0 if ok else 1
+            if not ok or _SKIP_DEAD_CU_STATS["calls"] % 200 == 1:
+                print(
+                    f"[dsa_skip_cu shadow] rows={logits.shape[0]} equal={ok} "
+                    f"calls={_SKIP_DEAD_CU_STATS['calls']} bad={_SKIP_DEAD_CU_STATS['bad']}",
+                    flush=True,
+                )
+            return ref
+        return self._topk_transform_compute(
+            logits, topk, ks, cu_seqlens_q, ke_offset, batch_idx_list, topk_indices_offset_override
+        )
+
+    def _topk_transform_compute(
+        self,
+        logits: torch.Tensor,
+        topk: int,
+        ks: Optional[torch.Tensor],
+        cu_seqlens_q: Optional[torch.Tensor],
+        ke_offset: Optional[torch.Tensor],
+        batch_idx_list: Optional[List[int]],
+        topk_indices_offset_override: Optional[torch.Tensor],
     ) -> torch.Tensor:
         if topk_indices_offset_override is not None:
             cu_topk_indices_offset = topk_indices_offset_override

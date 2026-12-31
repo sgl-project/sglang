@@ -41,6 +41,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_scratch_bytes
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -382,6 +383,76 @@ def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) ->
         else 1
     )
     return dcp_size // execution_width
+
+
+# Sizing of a PP prefill stage from what it needs, not from mem_fraction_static (SGLANG_PREFILL_STAGE_KV_SIZING=1):
+# pool = the stage's free memory after its weights, minus the terms below.
+# Per context token of a batch: the FP8 row the NVFP4 context gather writes, its slot and its page-table entry.
+# The index-K gather (132 B) is freed before it.
+CONTEXT_TOKEN_BYTES = 576 + 4 + 4
+# Per top-k pick: the pick, its page-table slot, its compact row (int32 each) and the int64 slots of the remap.
+PICK_BYTES = 4 + 4 + 4 + 8 + 8
+# Hidden-state-sized tensors ([new tokens, hidden], 2 B) alive in the attention step: PP receive buffers, residual,
+# norm and projection outputs; the last stage adds the draft's.
+HIDDEN_TENSORS, DRAFT_HIDDEN_TENSORS = 8, 6
+# Attention workspace allocated after the pool (0.4 GB), plus what the allocator holds beyond the live bytes: up to
+# 2.2 GB with expandable segments (blocks are per stream), about 4 without. Too little shows as num_alloc_retries.
+ALLOCATOR_SLACK_BYTES = 3 << 30
+# Peak of the live bytes of the largest batch at this boot, without the KV pool and without the logits pool
+# (Scheduler.measure_prefill_peak): the logits block is taken all the time, also while idle, so it comes on top whole.
+# Where the sum exceeds the terms below, the pool shrinks by the difference.
+measured_prefill_need = 0
+
+
+def prefill_runtime_reserve(
+    *, new_tokens: int, context_tokens: int, hf_config, last_stage: bool
+) -> dict[str, int]:
+    """Bytes by owner that a stage needs next to its KV pool at its largest batch. The logits chunk has its own
+    allocator pool; the other terms are the attention step's, the largest live set outside it."""
+    tensors = HIDDEN_TENSORS + (DRAFT_HIDDEN_TENSORS if last_stage else 0)
+    rank, rope = hf_config.kv_lora_rank, hf_config.qk_rope_head_dim
+    return {
+        "logits": mqa_logits_scratch_bytes(),
+        # MLA per head: the projected query and the attention output (2 B), the FP8 query with its rope part.
+        "attention": new_tokens * hf_config.num_attention_heads * (2 * rank * 2 + rank + rope),
+        "context": context_tokens * CONTEXT_TOKEN_BYTES,
+        "picks": new_tokens * hf_config.index_topk * PICK_BYTES,
+        "hidden": new_tokens * hf_config.hidden_size * 2 * tensors,
+        "slack": ALLOCATOR_SLACK_BYTES,
+        "driver": envs.SGLANG_DRIVER_RESERVE_MB.get() << 20,
+    }
+
+
+def prefill_stage_kv_bytes(*, gpu_id: int, hf_config) -> int:
+    schedule = get_schedule()
+    context_tokens = envs.SGLANG_PREFILL_MAX_BATCH_CONTEXT.get()
+    if min(context_tokens, mqa_logits_scratch_bytes(), envs.SGLANG_DRIVER_RESERVE_MB.get()) <= 0:
+        raise ValueError(
+            "SGLANG_PREFILL_STAGE_KV_SIZING needs SGLANG_PREFILL_MAX_BATCH_CONTEXT, "
+            "SGLANG_DSA_MQA_LOGITS_BUDGET_MB and SGLANG_DRIVER_RESERVE_MB"
+        )
+    terms = prefill_runtime_reserve(
+        new_tokens=schedule.max_prefill_tokens,
+        context_tokens=context_tokens,
+        hf_config=hf_config,
+        last_stage=get_parallel().pp_group.is_last_rank,
+    )
+    gc.collect()
+    torch.cuda.empty_cache()
+    free, total = torch.cuda.mem_get_info(gpu_id)
+    computed = sum(terms.values())
+    measured = measured_prefill_need + terms["logits"] + terms["slack"] + terms["driver"]
+    pool = free - max(computed, measured)
+    logger.info(
+        "Prefill stage KV sizing: free=%.2f GB of %.2f, reserve computed=%.2f (%s) measured=%.2f GB, pool=%.2f GB",
+        free / 1e9,
+        total / 1e9,
+        computed / 1e9,
+        " ".join(f"{k}={v / 1e9:.2f}" for k, v in terms.items()),
+        measured / 1e9,
+        pool / 1e9,
+    )
+    return pool
 
 
 @dataclass(slots=True, kw_only=True)
@@ -2919,17 +2990,30 @@ class KVCacheConfigurator:
         # KV pool budget = currently-free GPU memory minus the non-static runtime
         # slack (pre_model_load_memory * (1 - mem_fraction_static)). Whatever is
         # already resident (model weights, etc.) is thus charged against it.
+        if envs.SGLANG_PREFILL_STAGE_KV_SIZING.get():
+            return prefill_stage_kv_bytes(
+                gpu_id=self.gpu_id, hf_config=self.model_config.hf_config
+            )
         # Weight-loading temporaries can still be referenced at this point, and
         # empty_cache() (which get_available_gpu_memory already calls) cannot
         # reclaim referenced blocks. Without collecting first, the KV budget is
         # measured against an understated free-memory figure and the pool can be
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
+        # Bytes per token differ between PP stages, so the tightest rank is taken
+        # within the stage; _apply_token_constraints takes the MIN of the tokens.
+        parallel = get_parallel()
+        group = parallel.tp_group if parallel.pp_size > 1 else parallel.world_group
         available_gpu_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
-            distributed=get_parallel().launch_world_size > 1,
-            cpu_group=get_parallel().world_group.cpu_group,
+            distributed=(
+                parallel.tp_size
+                if parallel.pp_size > 1
+                else parallel.launch_world_size
+            )
+            > 1,
+            cpu_group=group.cpu_group,
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)

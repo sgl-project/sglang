@@ -48,6 +48,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV3ForC
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_model, get_parallel, get_spec
 from sglang.srt.utils import BumpAllocator, is_cuda, is_npu
+from sglang.srt.utils.triton_utils import next_power_of_2
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +314,33 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch
         )
+
+    def wants_prefill_autotune(self) -> bool:
+        backend = self.model.decoder.mlp.experts.runner_backend
+        return backend is not None and (
+            backend.is_flashinfer_trtllm() or backend.is_flashinfer_trtllm_routed()
+        )
+
+    @torch.no_grad()
+    def autotune_prefill_kernels(self, num_tokens: int, *, dtype: torch.dtype) -> int:
+        """Tune the routed experts at the prefill chunk on the loaded weights.
+        No attention or KV state is touched; the runner owns the autotune context."""
+        from flashinfer.autotuner import autotune
+
+        moe = self.model.decoder.mlp
+        # The trtllm MoE maps every batch above 4,096 rows to the next power of
+        # two, so the full chunk is one bucket; profile only that one.
+        bucket = next_power_of_2(num_tokens)
+        hidden_states = torch.randn(
+            (bucket, self.config.hidden_size),
+            dtype=dtype,
+            device=moe.experts.w13_weight.device,
+        )
+        with autotune(True, tuning_buckets=(bucket,)):
+            topk_output = moe.topk(hidden_states, moe.gate(hidden_states))
+            moe.experts(hidden_states, topk_output)
+        logger.info("FlashInfer prefill autotune: draft MoE at M=%d.", bucket)
+        return 1
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
@@ -117,6 +118,11 @@ class FutureRelayBuffers:
 
 
 _offered_relay: Optional[FutureRelayBuffers] = None
+logger = logging.getLogger(__name__)
+# SGLANG_OPT_SPEC_RELAY_IN_PLACE counters (SPEC_EAGER_COUNTERS): rounds whose relay
+# was deferred, deferred relays taken in place by the next round, and ones flushed
+# (stashed after all because the next batch differed).
+RELAY_STATS = {"deferred": 0, "taken": 0, "flushed": 0}
 
 
 def offer_future_relay_buffers(relay: FutureRelayBuffers) -> None:
@@ -434,6 +440,7 @@ class FutureMap:
             and accepted_lengths is not None
             and future_indices.shape[0] > 0
         ):
+            RELAY_STATS["deferred"] += 1
             self.defer_relay(future_indices, payload, draft_input)
             return
         self.stash(future_indices, payload)
@@ -449,6 +456,7 @@ class FutureMap:
     def flush_deferred_relay(self) -> None:
         relay, self._deferred_relay = self._deferred_relay, None
         if relay is not None:
+            RELAY_STATS["flushed"] += 1
             self._stash(relay[0], relay[1])
 
     def _maybe_init_forward_bufs(self, payload: RelayPayload) -> None:
@@ -577,6 +585,9 @@ class FutureMap:
             # the worker left topk / hidden / bonus on this very draft input; the
             # gather would return the bonus in the relay buffer's dtype
             self._deferred_relay = None
+            if RELAY_STATS["taken"] == 0:
+                logger.info("SPEC_RELAY_IN_PLACE engaged (bs %d)", indices.shape[0])
+            RELAY_STATS["taken"] += 1
             draft_input.bonus_tokens = draft_input.bonus_tokens.to(
                 self.output_tokens_buf.dtype
             )

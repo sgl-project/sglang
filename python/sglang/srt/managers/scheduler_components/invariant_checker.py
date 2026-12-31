@@ -434,9 +434,12 @@ class SchedulerInvariantChecker:
                     f"committed={kv.kv_committed_len}, "
                     f"allocated={kv.kv_allocated_len}, row_width={row_width}",
                 )
-            owners.append((label, kv.req_pool_idx, kv.kv_allocated_len))
+            # A released prefix's row entries name pages already freed.
+            owners.append(
+                (label, kv.req_pool_idx, kv.released_prefix_len, kv.kv_allocated_len)
+            )
 
-        owners: list[tuple[str, Optional[int], int]] = []
+        owners: list[tuple[str, Optional[int], int, int]] = []
         for req in self._requests_owning_rows():
             _add_owner(f"req {req.rid}", req.kv)
         for sid, kv in self.tree_cache.session_records().items():
@@ -444,14 +447,18 @@ class SchedulerInvariantChecker:
                 _add_owner(f"slot {sid[:8]}", kv)
 
         active = [
-            (label, rpi, al) for label, rpi, al in owners if rpi is not None and al > 0
+            (label, rpi, lo, al)
+            for label, rpi, lo, al in owners
+            if rpi is not None and al > 0
         ]
         if not active:
             return
 
-        idx = torch.as_tensor([rpi for _, rpi, _ in active], device=rtt.device)
-        allocs = torch.as_tensor([al for _, _, al in active], device=rtt.device)
-        mask = torch.arange(row_width, device=rtt.device)[None, :] < allocs[:, None]
+        idx = torch.as_tensor([rpi for _, rpi, _, _ in active], device=rtt.device)
+        starts = torch.as_tensor([lo for _, _, lo, _ in active], device=rtt.device)
+        allocs = torch.as_tensor([al for _, _, _, al in active], device=rtt.device)
+        positions = torch.arange(row_width, device=rtt.device)[None, :]
+        mask = (positions >= starts[:, None]) & (positions < allocs[:, None])
         owner_locs = rtt[idx][mask]
 
         # Sub-allocators to check: a flat allocator is its own single sub; a
