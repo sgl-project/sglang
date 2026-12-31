@@ -143,7 +143,7 @@ request goes to the rank with the most. When every rank is at its cap, requests
 wait at the controller in arrival order and go to whichever rank frees a slot
 first; prefill keeps their KV meanwhile. The placed rank reserves at once
 without a second registration, and prefill sends the KV there. Requests
-with multimodal inputs stay on the rank that admitted them.
+with multimodal inputs and turns of a session stay on the rank that admitted them.
 
 `kv_ready` requires `--disaggregation-mode decode`, a `prefill_complete`,
 `prefill_start` or `just_in_time` policy, Mooncake, DP attention with more than

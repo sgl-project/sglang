@@ -4333,7 +4333,14 @@ class Scheduler(
                 self.model_config.token_id_vocab_size,
                 eos_token_ids=self.model_config.hf_eos_token_id,
                 disagg_mode=self.disaggregation_mode,
-                req_factory=partial(self._create_generation_req, recv_req),
+                req_factory=partial(
+                    self._create_generation_req,
+                    recv_req,
+                    decode_late_placed=recv_req.decode_late_placed,
+                    decode_late_placement_eligible=eligible_for_late_placement(
+                        recv_req
+                    ),
+                ),
                 dllm_config=self.dllm_config,
             )
             if self.enable_session_radix_cache:

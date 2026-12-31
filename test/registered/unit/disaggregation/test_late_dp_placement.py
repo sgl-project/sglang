@@ -29,6 +29,7 @@ from sglang.srt.managers import io_struct
 from sglang.srt.managers.io_struct import (
     AbortReq,
     DecodePlacementReq,
+    SessionParams,
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.load_snapshot import (
@@ -193,6 +194,17 @@ class TestLatePlacementBroker(CustomTestCase):
         self.assertTrue(late_dp_placement.eligible_for_late_placement(_gen_req()))
         broker.remember(mm_req)
         self.assertEqual(broker.num_pending(), 0)
+
+    def test_session_request_stays_on_its_home_rank(self):
+        """Its history lives there; a request outside a session is still placed."""
+        broker = LatePlacementBroker(2)
+        turn = msgspec.structs.replace(_gen_req(), session_params=SessionParams(id="s"))
+        for req, eligible in ((turn, False), (_gen_req(), True)):
+            self.assertEqual(
+                late_dp_placement.eligible_for_late_placement(req), eligible
+            )
+            broker.remember(req)
+            self.assertEqual(broker.num_pending(), int(eligible))
 
     def test_abort_before_placement_follows_the_request_to_its_rank(self):
         """A client abort broadcast while the request moves between ranks misses

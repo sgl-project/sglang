@@ -92,11 +92,12 @@ def _room_ttl_s() -> float:
 
 
 def eligible_for_late_placement(req: TokenizedGenerateReqInput) -> bool:
-    """Whether the DP controller may hand ``req`` to another rank. Multimodal
-    features can travel in shared memory that the first rank to read them unlinks,
-    so the controller could not send them again; such a request stays on the rank
-    that admitted it. The controller's book and the decode rank both apply this."""
-    return req.mm_inputs is None
+    """Whether the DP controller may hand ``req`` to another rank; if not, it stays
+    on the rank that admitted it. Multimodal features can travel in shared memory
+    that the first rank to read them unlinks, so the controller could not send them
+    again, and a session's history lives on one rank. The controller's book and the
+    decode rank both apply this."""
+    return req.mm_inputs is None and req.session_params is None
 
 
 # ----------------------------------------------------------------------------

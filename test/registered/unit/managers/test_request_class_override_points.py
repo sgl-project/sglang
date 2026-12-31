@@ -127,6 +127,10 @@ class TestRequestClassOverridePoints(CustomTestCase):
                 self.assertIsInstance(req, _TaggedReq)
                 self.assertEqual(req.source_rid, recv.rid)
                 self.assertEqual(req.rid, recv.rid)
+                if name != "unknown-session":  # aborted at intake
+                    self.assertEqual(
+                        req.decode_late_placement_eligible, session_params is None
+                    )
         dllm_cfg = DllmConfig(
             algorithm="NemotronFastDiffuser",
             algorithm_config={},
