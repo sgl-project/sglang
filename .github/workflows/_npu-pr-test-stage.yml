@@ -42,6 +42,10 @@ on:
         description: 'Test the sglang preinstalled in the image instead of the sglang source checked out at ref.'
         type: boolean
         default: false
+      validation_track:
+        description: 'Validation track label (product, test-only, or image-sglang) for run provenance and health-accounting separation.'
+        type: string
+        default: ''
       skip_pr_test_health_check:
         description: 'Set to true to skip the PR test health check (fast-fail gate).'
         type: string
@@ -277,6 +281,13 @@ jobs:
           cp ~/.cache/modelscope/hub/datasets/tmp/test.jsonl /tmp
 
           USE_IMAGE_SGLANG="${{ inputs.use_image_sglang }}"
+          CHECKOUT_SHA="$(git rev-parse --short=12 HEAD)"
+          IMAGE_REF="${{ inputs.image }}"
+          IMAGE_SHORT="${IMAGE_REF##*/}"
+          TRACK="${{ inputs.validation_track }}"
+          if [[ -z "${TRACK}" ]]; then
+            TRACK="$([[ "${USE_IMAGE_SGLANG}" == "true" ]] && echo "image-sglang" || echo "product")"
+          fi
 
           if [[ "${USE_IMAGE_SGLANG}" == "true" ]]; then
             # Keep the image's sglang but overlay the checked-out test helpers and
@@ -297,14 +308,21 @@ jobs:
           import sglang.benchmark
 
           print("sglang:", sglang.__file__)
+          print("sglang_version:", sglang.__version__)
           print("test:", sglang.test.__file__)
           print("benchmark:", sglang.benchmark.__file__)
           PY
+            echo "::notice::Validation track=${TRACK} | product=image:${IMAGE_SHORT} (${IMAGE_REF}), test=${CHECKOUT_SHA} | product_health_eligible=false"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "> **Validation track:** \`${TRACK}\` — \`product=image:${IMAGE_SHORT}, test=${CHECKOUT_SHA}\` (image: \`${IMAGE_REF}\`; **not counted toward product-code health**)" >> "${GITHUB_STEP_SUMMARY}"
+            fi
           elif [[ "${{ inputs.is_nightly_pipeline_job }}" == "true" ]]; then
             # Run the checkout's sglang; the image only supplies the environment.
             echo "PYTHONPATH=$(pwd)/python${PYTHONPATH:+:${PYTHONPATH}}" >> "$GITHUB_ENV"
+            echo "::notice::Validation track=${TRACK} | product=checkout:${CHECKOUT_SHA}, test=${CHECKOUT_SHA} | image=${IMAGE_REF} | product_health_eligible=true"
           else
             bash scripts/ci/npu/npu_ci_install_dependency.sh ${{ inputs.npu_device_type }}
+            echo "::notice::Validation track=${TRACK} | product=checkout:${CHECKOUT_SHA}, test=${CHECKOUT_SHA} | image=${IMAGE_REF} | product_health_eligible=true"
           fi
 
           if [[ "${{ inputs.is_nightly_pipeline_job }}" == "true" || "${{ inputs.collect_nightly_tests }}" == "true" || "${USE_IMAGE_SGLANG}" == "true" ]]; then

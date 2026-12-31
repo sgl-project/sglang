@@ -66,6 +66,10 @@ on:
         description: 'Test the sglang preinstalled in the image instead of the sglang source checked out at ref.'
         type: boolean
         default: false
+      validation_track:
+        description: 'Validation track label (product, test-only, or image-sglang) for run provenance and health-accounting separation.'
+        type: string
+        default: ''
       github-token:
         description: 'GitHub token for API calls'
         type: string
@@ -369,8 +373,23 @@ jobs:
 
           # Use the checked-out sglang unless the caller asked for the image's
           # preinstalled one.
+          CHECKOUT_SHA_FULL="$(git rev-parse HEAD)"
+          CHECKOUT_SHA="${CHECKOUT_SHA_FULL:0:12}"
+          IMAGE_REF="${{ inputs.image }}"
+          IMAGE_SHORT="${IMAGE_REF##*/}"
+          TRACK="${{ inputs.validation_track }}"
+          if [ -z "${TRACK}" ]; then
+            if [ "${{ inputs.use_image_sglang }}" = "true" ]; then
+              TRACK="image-sglang"
+            else
+              TRACK="product"
+            fi
+          fi
           if [ "${{ inputs.use_image_sglang }}" != "true" ]; then
             export PYTHONPATH="${sglang_source_path}/python${PYTHONPATH:+:${PYTHONPATH}}"
+            PRODUCT_SOURCE="checkout:${CHECKOUT_SHA}"
+            PRODUCT_HEALTH_ELIGIBLE="true"
+            echo "::notice::Validation track=${TRACK} | product=${PRODUCT_SOURCE}, test=${CHECKOUT_SHA} | image=${IMAGE_REF} | product_health_eligible=true"
           else
             # Keep the image's sglang but overlay the checked-out test helpers and
             # benchmark scripts, so changes under python/sglang/{test,benchmark}
@@ -390,9 +409,21 @@ jobs:
           import sglang.benchmark
 
           print("sglang:", sglang.__file__)
+          print("sglang_version:", sglang.__version__)
           print("test:", sglang.test.__file__)
           print("benchmark:", sglang.benchmark.__file__)
           PY
+            PRODUCT_SOURCE="image:${IMAGE_SHORT}"
+            PRODUCT_HEALTH_ELIGIBLE="false"
+            echo "::notice::Validation track=${TRACK} | product=${PRODUCT_SOURCE} (${IMAGE_REF}), test=${CHECKOUT_SHA} | product_health_eligible=false"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "> **Validation track:** \`${TRACK}\` — \`product=${PRODUCT_SOURCE}, test=${CHECKOUT_SHA}\` (image: \`${IMAGE_REF}\`; **not counted toward product-code health**)" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          fi
+          if [ "${{ inputs.is_nightly_pipeline_job }}" = "true" ] && [ -n "${METRICS_DATA_FILE:-}" ]; then
+            python3 -c "import json,sys; print(json.dumps({'validation_track':sys.argv[1],'product_source':sys.argv[2],'image':sys.argv[3],'checkout_sha':sys.argv[4],'product_health_eligible':sys.argv[5]=='true'}))" \
+              "${TRACK}" "${PRODUCT_SOURCE}" "${IMAGE_REF}" "${CHECKOUT_SHA_FULL}" "${PRODUCT_HEALTH_ELIGIBLE}" \
+              > "${METRICS_DATA_FILE}/validation_track.json"
           fi
 
           # External env scripts may reference unset shell vars (e.g. ZSH_VERSION),

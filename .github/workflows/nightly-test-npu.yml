@@ -25,7 +25,12 @@ on:
         type: string
         default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-950'
       use_image_sglang:
-        description: 'Test the sglang preinstalled in the image (image under test) instead of the sglang source checked out at ref.'
+        description: 'Test the sglang preinstalled in the image (image under test) instead of the sglang source checked out at ref. On direct workflow_dispatch, requires a scoped job_filter (not "all").'
+        required: false
+        type: boolean
+        default: false
+      force_checkout_sglang:
+        description: 'Force checkout sglang even when ref has only test/benchmark changes relative to the default branch.'
         required: false
         type: boolean
         default: false
@@ -65,6 +70,16 @@ on:
         required: false
         type: boolean
         default: false
+      force_checkout_sglang:
+        description: 'Force checkout sglang even when ref has only test/benchmark changes.'
+        required: false
+        type: boolean
+        default: false
+      validation_track:
+        description: 'Optional validation track label propagated from the caller (product, test-only, or image-sglang).'
+        required: false
+        type: string
+        default: ''
       accuracy_dataset:
         description: 'Force the dataset of multi-node accuracy cases (gsm8k/gpqa_diamond). Empty or "auto" keeps the weekday rule.'
         required: false
@@ -81,26 +96,45 @@ jobs:
       job_filter: ${{ steps.set-vars.outputs.job_filter }}
       image_a3: ${{ steps.set-vars.outputs.image_a3 }}
       image_a5: ${{ steps.set-vars.outputs.image_a5 }}
+      use_image_sglang: ${{ steps.set-vars.outputs.use_image_sglang }}
+      validation_track: ${{ steps.set-vars.outputs.validation_track }}
+      product_health_eligible: ${{ steps.set-vars.outputs.product_health_eligible }}
+      track_label: ${{ steps.set-vars.outputs.track_label }}
       run_start_metadata: ${{ steps.set-vars.outputs.run_start_metadata }}
       accuracy_dataset: ${{ steps.set-vars.outputs.accuracy_dataset }}
       accuracy_date_parity: ${{ steps.set-vars.outputs.accuracy_date_parity }}
     steps:
+      - name: Checkout validation track classifier
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/ci/npu/classify_validation_track.py
+          sparse-checkout-cone-mode: false
+
       # When triggered by PR, no inputs parameters are used. The latest community code is tested by default.
       - name: Set image config
         id: set-vars
         env:
           # Pass untrusted PR metadata through environment variables to avoid shell‑script interpolation,
           # mitigating script injection risks from fork branch names.
+          GH_TOKEN: ${{ github.token }}
           HEAD_LABEL: ${{ github.event.pull_request.head.label }}
           JOB_FILTER: ${{ inputs.job_filter }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_USE_IMAGE_SGLANG: ${{ inputs.use_image_sglang }}
+          INPUT_FORCE_CHECKOUT_SGLANG: ${{ inputs.force_checkout_sglang }}
+          INPUT_VALIDATION_TRACK: ${{ inputs.validation_track }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ -z "${{ inputs.ref }}" ]; then
+          if [ -z "${INPUT_REF}" ]; then
             echo "ref=" >> $GITHUB_OUTPUT
           else
-            echo "ref=${{ inputs.ref }}" >> $GITHUB_OUTPUT
+            echo "ref=${INPUT_REF}" >> $GITHUB_OUTPUT
           fi
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
-          echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
+          EFFECTIVE_JOB_FILTER="${JOB_FILTER:-all}"
+          echo "job_filter=${EFFECTIVE_JOB_FILTER}" | tee -a $GITHUB_OUTPUT
           # Reject unknown job ids so a typo cannot skip every job while the gate
           # still reports success.
           NIGHTLY_JOBS="nightly-test-1-npu-a3 nightly-test-2-npu-a3 nightly-test-4-npu-a3 nightly-test-8-npu-a3 nightly-test-16-npu-a3 nightly-perf-test-2-npu-a3 nightly-perf-test-4-npu-a3 nightly-perf-test-16-npu-a3 nightly-acc-test-2-npu-a3 nightly-acc-test-16-npu-a3 nightly-acc-test-4-npu-a5 nightly-poc-multi-node-tests nightly-poc-multi-node-accuracy-odd-day nightly-poc-multi-node-accuracy-even-day nightly-poc-multi-node-mix-tests"
@@ -114,30 +148,100 @@ jobs:
             done
           fi
           if [ -z "${{ inputs.image_a3 }}" ]; then
-            echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3" >> $GITHUB_OUTPUT
+            IMAGE_A3="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3"
           else
-            echo "image_a3=${{ inputs.image_a3 }}" >> $GITHUB_OUTPUT
+            IMAGE_A3="${{ inputs.image_a3 }}"
           fi
+          echo "image_a3=${IMAGE_A3}" >> $GITHUB_OUTPUT
           if [ -z "${{ inputs.image_a5 }}" ]; then
-            echo "image_a5=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-950" >> $GITHUB_OUTPUT
+            IMAGE_A5="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-950"
           else
-            echo "image_a5=${{ inputs.image_a5 }}" >> $GITHUB_OUTPUT
+            IMAGE_A5="${{ inputs.image_a5 }}"
           fi
+          echo "image_a5=${IMAGE_A5}" >> $GITHUB_OUTPUT
+
+          # Resolve validation track: #50560's checkout track stays the default for
+          # scheduled runs and product changes. Manual use_image_sglang=true on a
+          # direct workflow_dispatch must be scoped by job_filter so one dispatch
+          # cannot switch the entire nightly off checkout code.
+          if [ "${INPUT_USE_IMAGE_SGLANG}" = "true" ] && [ "${INPUT_FORCE_CHECKOUT_SGLANG}" = "true" ]; then
+            echo "::error::use_image_sglang and force_checkout_sglang cannot both be true."
+            exit 1
+          fi
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_USE_IMAGE_SGLANG}" = "true" ] && [ "${EFFECTIVE_JOB_FILTER}" = "all" ]; then
+            echo "::error::use_image_sglang=true on direct nightly workflow_dispatch requires an explicit job_filter (not 'all') so one dispatch cannot send the whole nightly back to image code. Use full-test-npu.yml for full-suite image qualification."
+            exit 1
+          fi
+
+          CHECKOUT_SHA="${GITHUB_SHA}"
+          if [ -n "${INPUT_REF}" ]; then
+            if [[ "${INPUT_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+              CHECKOUT_SHA="${INPUT_REF}"
+            elif RESOLVED_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${INPUT_REF}" --jq .sha 2>/dev/null)" && [ -n "${RESOLVED_SHA}" ]; then
+              CHECKOUT_SHA="${RESOLVED_SHA}"
+            fi
+          fi
+          SHORT_SHA="${CHECKOUT_SHA:0:12}"
+          IMAGE_A3_SHORT="${IMAGE_A3##*/}"
+
+          USE_IMAGE_SGLANG="false"
+          VALIDATION_TRACK="${INPUT_VALIDATION_TRACK:-product}"
+          PRODUCT_HEALTH_ELIGIBLE="true"
+          TRACK_LABEL="product=checkout:${SHORT_SHA}, test=${SHORT_SHA}"
+
+          if [ "${INPUT_USE_IMAGE_SGLANG}" = "true" ]; then
+            USE_IMAGE_SGLANG="true"
+            VALIDATION_TRACK="${INPUT_VALIDATION_TRACK:-image-sglang}"
+            PRODUCT_HEALTH_ELIGIBLE="false"
+            TRACK_LABEL="product=image:${IMAGE_A3_SHORT}, test=${SHORT_SHA}"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_FORCE_CHECKOUT_SGLANG}" != "true" ] && [ -n "${INPUT_REF}" ] && [ "${INPUT_REF}" != "${DEFAULT_BRANCH}" ] && [ -f scripts/ci/npu/classify_validation_track.py ]; then
+            COMPARE_JSON="/tmp/nightly_compare.json"
+            CHANGED_FILES="/tmp/nightly_changed_files.txt"
+            if gh api "repos/${GITHUB_REPOSITORY}/compare/${DEFAULT_BRANCH}...${INPUT_REF}" > "${COMPARE_JSON}" 2>/dev/null; then
+              COMPARE_STATUS="$(jq -r '.status // ""' "${COMPARE_JSON}")"
+              FILE_COUNT="$(jq -r '.files | length' "${COMPARE_JSON}")"
+              if [ "${COMPARE_STATUS}" = "identical" ] || [ "${FILE_COUNT}" -eq 0 ]; then
+                echo "Compare ${DEFAULT_BRANCH}...${INPUT_REF} has no changed files (status=${COMPARE_STATUS}); keeping product (checkout) track."
+              elif [ "${FILE_COUNT}" -ge 300 ]; then
+                echo "::warning::Compare ${DEFAULT_BRANCH}...${INPUT_REF} returned ${FILE_COUNT} files (GitHub compare cap); failing closed to product (checkout) track."
+              else
+                jq -r '.files[].filename' "${COMPARE_JSON}" > "${CHANGED_FILES}"
+                DECISION_JSON="$(python3 scripts/ci/npu/classify_validation_track.py \
+                  --changed-files "${CHANGED_FILES}" \
+                  --image "${IMAGE_A3}" \
+                  --checkout-sha "${CHECKOUT_SHA}" \
+                  --github-summary "${GITHUB_STEP_SUMMARY:-/dev/null}" \
+                  --json)"
+                USE_IMAGE_SGLANG="$(jq -r 'if .use_image_sglang then "true" else "false" end' <<< "${DECISION_JSON}")"
+                VALIDATION_TRACK="$(jq -r '.validation_track' <<< "${DECISION_JSON}")"
+                PRODUCT_HEALTH_ELIGIBLE="$(jq -r 'if .product_health_eligible then "true" else "false" end' <<< "${DECISION_JSON}")"
+                TRACK_LABEL="$(jq -r '.track_label' <<< "${DECISION_JSON}")"
+              fi
+            else
+              echo "::warning::Could not compare ${DEFAULT_BRANCH}...${INPUT_REF}; failing closed to product (checkout) track."
+            fi
+          fi
+
+          echo "use_image_sglang=${USE_IMAGE_SGLANG}" | tee -a $GITHUB_OUTPUT
+          echo "validation_track=${VALIDATION_TRACK}" | tee -a $GITHUB_OUTPUT
+          echo "product_health_eligible=${PRODUCT_HEALTH_ELIGIBLE}" | tee -a $GITHUB_OUTPUT
+          echo "track_label=${TRACK_LABEL}" | tee -a $GITHUB_OUTPUT
+
           # If the nightly pipeline is triggered by a PR, this variable takes the source branch label of the PR;
           # otherwise, it uses the explicit ref under test, falling back to the current ref's name.
           BRANCH_LABEL="$HEAD_LABEL"
           if [ -z "${BRANCH_LABEL}" ]; then
-            BRANCH_LABEL="${{ inputs.ref }}"
+            BRANCH_LABEL="${INPUT_REF}"
           fi
           if [ -z "${BRANCH_LABEL}" ]; then
             BRANCH_LABEL="${{ github.ref_name }}"
           fi
           BRANCH_LABEL="$(echo "${BRANCH_LABEL}" | tr -cd 'a-zA-Z0-9._/:' | tr '/:' '--')"
-          # Package run metadata (branch/workflow/create_time) as a single JSON for reuse by all
-          # test jobs; create_time is UTC+8 date + time (minute precision) recorded once at run
-          # start, shared even across midnight.
+          # Package run metadata (branch/workflow/create_time/validation_track) as a single JSON
+          # for reuse by all test jobs; create_time is UTC+8 date + time (minute precision)
+          # recorded once at run start, shared even across midnight.
           BEIJING_CREATE_TIME="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
-          RUN_START_METADATA="$(python3 -c "import json,sys; print(json.dumps({'branch_label':sys.argv[1],'workflow_name':sys.argv[2],'create_time':sys.argv[3]}))" "$BRANCH_LABEL" "${{ github.workflow }}" "${BEIJING_CREATE_TIME}")"
+          RUN_START_METADATA="$(python3 -c "import json,sys; print(json.dumps({'branch_label':sys.argv[1],'workflow_name':sys.argv[2],'create_time':sys.argv[3],'validation_track':sys.argv[4],'product_health_eligible':sys.argv[5]=='true'}))" "$BRANCH_LABEL" "${{ github.workflow }}" "${BEIJING_CREATE_TIME}" "${VALIDATION_TRACK}" "${PRODUCT_HEALTH_ELIGIBLE}")"
           # Write to GITHUB_OUTPUT and print to the log in one command.
           echo "run_start_metadata=${RUN_START_METADATA}" | tee -a $GITHUB_OUTPUT
           # Multi-node accuracy dataset: an explicit input wins; otherwise gsm8k
@@ -183,7 +287,8 @@ jobs:
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       self_name: nightly-test-1-npu-a3
       runner_config: linux-aarch64-a3-2-
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -200,7 +305,8 @@ jobs:
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       self_name: nightly-test-2-npu-a3
       runner_config: linux-aarch64-a3-2-
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -218,7 +324,8 @@ jobs:
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       self_name: nightly-test-4-npu-a3
       runner_config: linux-aarch64-a3-4-
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -238,7 +345,8 @@ jobs:
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       self_name: nightly-test-8-npu-a3
       runner_config: linux-aarch64-a3-8-
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -255,7 +363,8 @@ jobs:
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       self_name: nightly-test-16-npu-a3
       runner_config: linux-aarch64-a3-16-
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -272,7 +381,8 @@ jobs:
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       runner: linux-aarch64-a3-800t-2
       test_type: 'perf'
       test_suite: nightly-perf-test-2-npu-a3
@@ -290,7 +400,8 @@ jobs:
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       runner: linux-aarch64-a3-800t-4
       test_type: 'perf'
       test_suite: nightly-perf-test-4-npu-a3
@@ -308,7 +419,8 @@ jobs:
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       runner: linux-aarch64-a3-800t-16
       test_type: 'perf'
       test_suite: nightly-perf-test-16-npu-a3
@@ -328,7 +440,8 @@ jobs:
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       runner: linux-aarch64-a3-2-
       test_type: 'accuracy'
       test_suite: nightly-acc-test-2-npu-a3
@@ -347,7 +460,8 @@ jobs:
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       runner: linux-aarch64-a3-16-
       test_type: 'accuracy'
       test_suite: nightly-acc-test-16-npu-a3
@@ -365,7 +479,8 @@ jobs:
      uses: ./.github/workflows/_npu-single-node-test-stage.yml
      with:
        ref: ${{ inputs.ref || '' }}
-       use_image_sglang: ${{ inputs.use_image_sglang || false }}
+       use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+       validation_track: ${{ needs.set-image-config.outputs.validation_track }}
        runner: linux-amd64-a5-4
        test_type: 'accuracy'
        test_suite: nightly-acc-test-4-npu-a5
@@ -450,7 +565,8 @@ jobs:
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'perf' }}
       test_config_name: ${{ matrix.test_config.name }}
@@ -499,7 +615,8 @@ jobs:
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'accuracy' }}
       test_config_name: ${{ matrix.test_config.name }}
@@ -544,7 +661,8 @@ jobs:
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'accuracy' }}
       test_config_name: ${{ matrix.test_config.name }}
@@ -589,7 +707,8 @@ jobs:
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       ref: ${{ inputs.ref || '' }}
-      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      use_image_sglang: ${{ needs.set-image-config.outputs.use_image_sglang == 'true' }}
+      validation_track: ${{ needs.set-image-config.outputs.validation_track }}
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'perf' }}
       test_config_name: ${{ matrix.test_config.name }}
@@ -680,6 +799,13 @@ jobs:
           }
 
           echo "## Nightly Test Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Validation track:** \`${{ needs.set-image-config.outputs.validation_track }}\` (\`${{ needs.set-image-config.outputs.track_label }}\`)" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ needs.set-image-config.outputs.product_health_eligible }}" = "false" ]; then
+            echo "- **Health accounting:** NOT counted toward product-code health (isolated track)" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "- **Health accounting:** counted toward product-code health" >> $GITHUB_STEP_SUMMARY
+          fi
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Group | Status |" >> $GITHUB_STEP_SUMMARY
           echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY

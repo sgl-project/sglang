@@ -85,6 +85,11 @@ on:
         type: boolean
         default: false
         description: 'If true, pods import sglang from the image''s site-packages instead of the checkout mounted at /root/sglang/python (requires a ref whose e2e harness supports image mode). False uses the checkout (nightly default).'
+      validation_track:
+        required: false
+        type: string
+        default: ''
+        description: 'Validation track label (product, test-only, or image-sglang) for run provenance and health-accounting separation.'
       sgl_router_artifact:
         required: false
         type: string
@@ -409,8 +414,36 @@ jobs:
           fi
 
           # Record the commit actually checked out (may differ from github.sha
-          # when a ref input is given).
-          echo "commit id: $(git rev-parse HEAD)" > "$(dirname "${sglang_test_results_output_path}")/commit_id"
+          # when a ref input is given) and the validation track provenance so
+          # downstream dashboards can separate image-track runs from product health.
+          CHECKOUT_SHA_FULL="$(git rev-parse HEAD)"
+          CHECKOUT_SHA="${CHECKOUT_SHA_FULL:0:12}"
+          IMAGE_REF="${{ inputs.image }}"
+          IMAGE_SHORT="${IMAGE_REF##*/}"
+          TRACK="${{ inputs.validation_track }}"
+          if [ -z "${TRACK}" ]; then
+            if [ "${{ inputs.use_image_sglang }}" = "true" ]; then
+              TRACK="image-sglang"
+            else
+              TRACK="product"
+            fi
+          fi
+          if [ "${{ inputs.use_image_sglang }}" = "true" ]; then
+            PRODUCT_SOURCE="image:${IMAGE_SHORT}"
+            PRODUCT_HEALTH_ELIGIBLE="false"
+            echo "::notice::Validation track=${TRACK} | product=${PRODUCT_SOURCE} (${IMAGE_REF}), test=${CHECKOUT_SHA} | product_health_eligible=false"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "> **Validation track:** \`${TRACK}\` — \`product=${PRODUCT_SOURCE}, test=${CHECKOUT_SHA}\` (image: \`${IMAGE_REF}\`; **not counted toward product-code health**)" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          else
+            PRODUCT_SOURCE="checkout:${CHECKOUT_SHA}"
+            PRODUCT_HEALTH_ELIGIBLE="true"
+            echo "::notice::Validation track=${TRACK} | product=${PRODUCT_SOURCE}, test=${CHECKOUT_SHA} | image=${IMAGE_REF} | product_health_eligible=true"
+          fi
+          echo "commit id: ${CHECKOUT_SHA_FULL}" > "$(dirname "${sglang_test_results_output_path}")/commit_id"
+          python3 -c "import json,sys; print(json.dumps({'validation_track':sys.argv[1],'product_source':sys.argv[2],'image':sys.argv[3],'checkout_sha':sys.argv[4],'product_health_eligible':sys.argv[5]=='true'}))" \
+            "${TRACK}" "${PRODUCT_SOURCE}" "${IMAGE_REF}" "${CHECKOUT_SHA_FULL}" "${PRODUCT_HEALTH_ELIGIBLE}" \
+            > "$(dirname "${sglang_test_results_output_path}")/validation_track.json"
 
           if [ "$transformers_version" != "" ];then
             CMD="${CMD} --transformers-version ${transformers_version}"
@@ -459,6 +492,7 @@ jobs:
           path: |
             /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/${{ steps.case_name.outputs.name }}
             /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/commit_id
+            /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/validation_track.json
           if-no-files-found: ignore
           retention-days: 7
           compression-level: 9
