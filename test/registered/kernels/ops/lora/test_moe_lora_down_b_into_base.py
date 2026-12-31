@@ -337,5 +337,68 @@ def test_into_base_pipeline_replays_correctly_in_a_real_cuda_graph(
     assert "down_b:delta" not in _workspace_buffer_names(into_base_runner)
 
 
+@cutedsl_cuda_only
+def test_output_tensor_zero_copy_in_place_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
+    from sglang.srt.layers.moe.topk import StandardTopKOutput
+    from sglang.srt.lora.moe.runner import MoeLoraBatch, MoeLoraRunner
+
+    monkeypatch.setattr(MoeLoraRunner, "_allocate_output", standalone_output_allocation)
+    device = torch.device("cuda")
+    num_tokens, num_experts = 16, 4
+    plan, _, launch_config = _into_base_pair()
+    gpu = _make_gpu_tensors(num_tokens, num_experts, device)
+    runner = _build_runner(plan, launch_config, "contiguous", gpu, num_experts)
+    runner.providers["route_major"] = runner.providers["test"]
+    x = gpu["hidden_states"]
+    topk = StandardTopKOutput(
+        gpu["topk_weights"], gpu["topk_ids"], gpu["router_logits"]
+    )
+    batch = MoeLoraBatch(
+        gate_up_lora_a=gpu["gate_up_lora_a"],
+        gate_up_lora_b=gpu["gate_up_lora_b"],
+        down_lora_a=gpu["down_lora_a"],
+        down_lora_b=gpu["down_lora_b"],
+        token_lora_mapping=_token_lora_mapping("mixed", num_tokens).to(device),
+        is_prefill=True,
+    )
+    disp = StandardDispatchOutput(x, None, topk)
+    ref = runner.run(disp, batch).hidden_states.clone()
+    ref_base = runner.run_base_only(
+        disp, is_prefill=True, use_cuda_graph=False
+    ).hidden_states.clone()
+
+    for run_fn, expected in (
+        (lambda d: runner.run(d, batch).hidden_states, ref),
+        (
+            lambda d: (
+                runner.run_base_only(
+                    d, is_prefill=True, use_cuda_graph=False
+                ).hidden_states
+            ),
+            ref_base,
+        ),
+    ):
+        buf = torch.empty_like(x)
+        out = run_fn(disp._replace(output_tensor=buf))
+        assert out.data_ptr() == buf.data_ptr() and torch.equal(out, expected)
+
+    x_alias = x.clone()
+    out_alias = runner.run(
+        StandardDispatchOutput(x_alias, None, topk, output_tensor=x_alias), batch
+    ).hidden_states
+    assert out_alias.data_ptr() == x_alias.data_ptr() and torch.equal(out_alias, ref)
+
+    for bad in (
+        torch.empty((num_tokens - 1, x.shape[1]), dtype=x.dtype, device=device),
+        torch.empty_like(x, dtype=torch.float32),
+        torch.empty((x.shape[1], num_tokens), dtype=x.dtype, device=device).t(),
+    ):
+        out_fb = runner.run(disp._replace(output_tensor=bad), batch).hidden_states
+        assert out_fb.data_ptr() != bad.data_ptr() and torch.equal(out_fb, ref)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

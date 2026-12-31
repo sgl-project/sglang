@@ -1131,6 +1131,8 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 module.prepare_mxfp8_cutlass_scales()
                 module.prepare_mega_moe()
                 module.prepare_routed_exchange()
+            elif isinstance(module, Inkling2MoE):
+                module.prepare_lora_comm()
             elif isinstance(module, Inkling2LogitsProcessor):
                 module.warm_logits_gather(
                     self.llm.lm_head.weight.shape[0], self.llm.lm_head.weight.device

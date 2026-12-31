@@ -12,6 +12,7 @@ from sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120 import (
     nvfp4_swiglu_quant_bf16_lowm,
 )
 from sglang.kernels.ops.communication.inkling2_comm import (
+    ONESHOT_MAX_TOKENS,
     ROUTED_EXCHANGE_MIN_ROWS,
     all_reduce,
     multicast_all_reduce,
@@ -79,11 +80,18 @@ from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.models.inkling_common.moe import renorm_topk_logits_scaled
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
+    get_exec,
     get_parallel,
     get_platform,
 )
 
 BF16_COMBINE_MIN_TOKENS = 512
+
+
+def _group_handles_custom_ar(group, x: torch.Tensor) -> bool:
+    """Whether ``group.all_reduce`` will take a fast custom AR path instead of NCCL."""
+    ca = getattr(group, "ca_comm", None)
+    return ca is not None and not ca.disabled and ca.should_custom_ar(x)
 
 
 def _capped_swiglu(gate_up, gammas, gate_cap, up_cap, offsets=None):
@@ -1695,6 +1703,23 @@ class Inkling2MoE(nn.Module):
         self.gate = Inkling2Gate(config)
         checkpoint_prefix = "model." + prefix + ".experts."
         if get_moe_runner_backend().is_lora():
+            platform = get_platform()
+            execution = get_exec()
+            self._lora_reduce_group = (
+                parallel.moe_tp_group
+                if parallel.moe_tp_size > 1
+                else parallel.moe_ep_group
+                if parallel.moe_ep_size > 1
+                else None
+            )
+            self._lora_use_oneshot = (
+                self._lora_reduce_group is not None
+                and self._lora_reduce_group.world_size in (4, 8)
+                and platform.is_cuda
+                and not platform.is_sm120
+                and not execution.comm.disable_custom_all_reduce
+                and not execution.deterministic.enable_deterministic_inference
+            )
             self.experts = FusedMoE(
                 num_experts=config.n_routed_experts,
                 top_k=config.num_experts_per_tok,
@@ -1702,7 +1727,7 @@ class Inkling2MoE(nn.Module):
                 intermediate_size=config.intermediate_size,
                 layer_id=layer_id,
                 params_dtype=torch.bfloat16,
-                reduce_results=True,
+                reduce_results=False,
                 quant_config=quant_config,
                 prefix=add_prefix("experts", prefix),
                 gate_softcap=config.mlp_gate_softcap,
@@ -1714,6 +1739,21 @@ class Inkling2MoE(nn.Module):
         self.experts = Inkling2Experts(
             config, config.n_routed_experts, checkpoint_prefix, quant_config
         )
+
+    def prepare_lora_comm(self):
+        """Warm the shared one-shot symmetric-memory all-reduce buffer before
+        CUDA graph capture (reuses tag='')."""
+        if not getattr(self, "_lora_use_oneshot", False):
+            return
+        from sglang.srt.distributed.device_communicators.symm_workspace import (
+            is_multicast_supported,
+        )
+
+        group = self._lora_reduce_group
+        if not is_multicast_supported(group.cpu_group, group.device):
+            self._lora_use_oneshot = False
+            return
+        oneshot_all_reduce_input(group, 1, self.gate.weight.shape[1], torch.bfloat16)
 
     def local_input_rows(self, tokens, combine):
         """(start, count) of the MoE-input rows this rank needs, or None for all."""
@@ -1735,7 +1775,21 @@ class Inkling2MoE(nn.Module):
                 topk_ids=ids,
                 router_logits=None,
             )
-            out = self.experts(x, topk_output)
+            group = self._lora_reduce_group
+            buffer = (
+                oneshot_all_reduce_input(group, x.shape[0], x.shape[1], x.dtype)
+                if self._lora_use_oneshot
+                and x.shape[0] > ONESHOT_MAX_TOKENS
+                and not _group_handles_custom_ar(group, x)
+                else None
+            )
+            out = self.experts(x, topk_output, output_tensor=buffer)
+            if buffer is not None:
+                if out.data_ptr() != buffer.data_ptr():
+                    buffer.copy_(out)
+                out = oneshot_all_reduce(buffer, group, acc_f32=True)
+            elif group is not None:
+                out = group.all_reduce(out)
             return out if combine else RoutedOutput(out, None, 0)
         if self.experts.uses_hip_path():
             from sglang.srt.models.inkling_common.inkling2_moe_hip import moe_forward

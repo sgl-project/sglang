@@ -451,6 +451,7 @@ class MoeLoraRunner:
                 topk_output,
                 batch,
                 num_tokens,
+                output_tensor=dispatch_output.output_tensor,
             )
         return StandardCombineInput(hidden_states=output)
 
@@ -463,6 +464,8 @@ class MoeLoraRunner:
         topk_output,
         batch: MoeLoraBatch,
         num_tokens: int,
+        *,
+        output_tensor: torch.Tensor | None = None,
     ) -> torch.Tensor:
         topk_ids = topk_output.topk_ids
         routes, gate_up, base_gemm_state, gateup_out = self._run_gate_up(
@@ -486,7 +489,8 @@ class MoeLoraRunner:
             batch,
             num_tokens,
         )
-        output = self._allocate_output(
+        output = self._resolve_output(
+            output_tensor,
             num_tokens=num_tokens,
             dtype=hidden_states.dtype,
             device=act_out.device,
@@ -532,7 +536,8 @@ class MoeLoraRunner:
         topk_ids = topk_output.topk_ids
 
         num_tokens = hidden_states.shape[0]
-        output = self._allocate_output(
+        output = self._resolve_output(
+            dispatch_output.output_tensor,
             num_tokens=num_tokens,
             dtype=hidden_states.dtype,
             device=hidden_states.device,
@@ -1204,6 +1209,28 @@ class MoeLoraRunner:
             return slots
 
         return self.workspace.route(mapping, ("slots_used",), build)
+
+    def _resolve_output(
+        self,
+        output_tensor: torch.Tensor | None,
+        *,
+        num_tokens: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if (
+            output_tensor is not None
+            and output_tensor.is_contiguous()
+            and output_tensor.shape == (num_tokens, self.hidden_size)
+            and output_tensor.dtype == dtype
+            and output_tensor.device == device
+        ):
+            return output_tensor
+        return self._allocate_output(
+            num_tokens=num_tokens,
+            dtype=dtype,
+            device=device,
+        )
 
     def _allocate_output(
         self,
