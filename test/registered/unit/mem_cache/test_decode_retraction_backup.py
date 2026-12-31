@@ -958,7 +958,11 @@ class TestDecodeRetractionBackup(CustomTestCase):
             is_mla_backend=False,
             enable_staging=False,
             transfer_queue=SimpleNamespace(
-                queue=decode_queue(ListKind.PD_RECEIVING), enable_staging=False
+                queue=decode_queue(ListKind.PD_RECEIVING),
+                enable_staging=False,
+                dispatch_send_metadata=lambda entry, args, kwargs: (
+                    entry.kv_receiver.send_metadata(*args, **kwargs)
+                ),
             ),
             queue=decode_queue(ListKind.PD_PREALLOC),
             retracted_queue=IndexedReqList(ListKind.PD_RETRACTED),

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
+from sglang.srt.kv_canary.plan_input import live_extend_token_count
 from sglang.srt.kv_canary.token_oracle.oracle import TokenOracle
 
 if TYPE_CHECKING:
@@ -23,6 +24,17 @@ class TokenOracleManager:
     ) -> None:
         positions = forward_batch.positions
         input_ids = forward_batch.input_ids
+        live = live_extend_token_count(forward_batch)
+        if live is not None:
+            # Prefill replay can omit request IDs. Its input tokens are already known.
+            if live > min(input_ids.numel(), positions.numel()):
+                raise ValueError(
+                    f"kv-canary: live extend token count={live} exceeds inputs"
+                )
+            expected_inputs_out.tokens[:live].copy_(input_ids[:live])
+            expected_inputs_out.positions[:live].copy_(positions[:live])
+            return
+
         num_tokens = int(input_ids.shape[0])
 
         if num_tokens == 0:

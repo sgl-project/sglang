@@ -3,12 +3,17 @@ from __future__ import annotations
 import inspect
 import logging
 import re
+from contextlib import contextmanager
 from enum import Enum
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.kernels.ops.gemm.blackwell_fp8_block_gemv import (
+    blackwell_fp8_block_gemv,
+    use_blackwell_fp8_block_gemv,
+)
 from sglang.kernels.ops.gemm.fp8_kernel import (
     get_w8a8_channelwise_fp8_config,
     triton_scaled_mm,
@@ -323,7 +328,9 @@ def view_aiter_fused_rms_transposed_fp8_scale_tuple(
     return (value[0], view_aiter_fused_rms_transposed_fp8_scale(value[1]), *value[2:])
 
 
-def emit_transposed_bpreshuffle_scale(m: int, *, on_bpreshuffle_gfx95: bool) -> bool:
+def emit_transposed_bpreshuffle_scale(
+    m: int, *, on_bpreshuffle_gfx95: bool, bpreshuffled_gfx942: bool = False
+) -> bool:
     """Whether a producer should emit its fp8 scale already transposed.
 
     Producer sites choose between two equivalent gfx95 bpreshuffle scale layouts:
@@ -333,9 +340,11 @@ def emit_transposed_bpreshuffle_scale(m: int, *, on_bpreshuffle_gfx95: bool) -> 
     zero-copy path is only taken on gfx95 bpreshuffle and only for M(tokens) >= 2:
     at M == 1 the ``[1, G]`` and ``[G, 1]`` byte orders coincide, so the transposed
     emit buys nothing and the materialize path is used. Centralizes the gate shared
-    by the gfx95 bpreshuffle producer sites.
+    by the gfx95 bpreshuffle producer sites. ``bpreshuffled_gfx942`` opts in a
+    producer whose consumer runs the gfx942 preshuffled CK GEMM, which reads the
+    same layout.
     """
-    return on_bpreshuffle_gfx95 and m >= 2
+    return (on_bpreshuffle_gfx95 or bpreshuffled_gfx942) and m >= 2
 
 
 def use_aiter_triton_gemm_w8a8_tuned_gfx950(n: int, k: int) -> bool:
@@ -1022,6 +1031,11 @@ def can_use_xpu_fp8_moe(
     use_mxfp8: bool = False,
 ) -> bool:
     """Check FP8 layouts and runner options supported by native XPU MoE."""
+    if _is_xpu:
+        from sgl_kernel import is_xe3_arch
+
+        if is_xe3_arch():
+            return False
     valid_block = (
         weight_block_size in (None, [1, 32])
         if use_mxfp8
@@ -1041,9 +1055,27 @@ def can_use_xpu_fp8_moe(
     # clamp op (silu_and_mul_clamp) clamps before SiLU, while gemm1_clamp_limit
     # alone (BailingMoeV3, Step-3.5) clamps after it, as the triton runner does.
     supported_clamp = config.gemm1_clamp_limit is None or config.gemm1_alpha is not None
+    hidden_size = config.hidden_size
+    intermediate_size = config.intermediate_size_per_partition
+    supported_shape = hidden_size is None or intermediate_size is None
+    if not supported_shape:
+        w13_n = intermediate_size * 2 if config.is_gated else intermediate_size
+        supported_shape = (
+            w13_n % 64 == 0 and hidden_size % 64 == 0 and intermediate_size % 32 == 0
+        )
+        if weight_block_size is not None and not use_mxfp8:
+            block_n, block_k = weight_block_size
+            supported_shape = (
+                supported_shape
+                and intermediate_size % block_n == 0
+                and intermediate_size % block_k == 0
+                and hidden_size % block_n == 0
+                and hidden_size % block_k == 0
+            )
     return (
         config.params_dtype == torch.bfloat16
         and valid_block
+        and supported_shape
         and supported_act
         and supported_clamp
         and not config.apply_router_weight_on_input
@@ -1203,6 +1235,23 @@ def can_serve_block_fp8_as_mxfp8(
     return not resolve_block_fp8_mxfp8_backend().is_unsupported()
 
 
+def _uses_b12x_for_block_fp8_mxfp8(backend: Mxfp8DenseGemmBackend) -> bool:
+    return (
+        backend.is_flashinfer_cutlass()
+        and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
+    )
+
+
+def block_fp8_mxfp8_k_alignment(backend: Mxfp8DenseGemmBackend) -> int:
+    """Minimum K alignment for serving a 32-wide-K ue8m0 block-fp8 linear via MXFP8.
+
+    On SM12x, FlashInfer's b12x kernel requires K % 128 == 0; falling back to
+    CUTLASS MXFP8 for K % 128 != 0 is 2-3x slower than keeping the layer on the
+    Triton block-FP8 kernel.
+    """
+    return 128 if _uses_b12x_for_block_fp8_mxfp8(backend) else 32
+
+
 def _b12x_or_cutlass_mxfp8_linear(
     input, weight, *args, pin_tactic: bool = True, **kwargs
 ):
@@ -1216,10 +1265,7 @@ def _b12x_or_cutlass_mxfp8_linear(
 
 def dispatch_block_fp8_mxfp8_linear(backend: Mxfp8DenseGemmBackend) -> Callable:
     """The MXFP8 linear for a block-fp8 weight served as MXFP8."""
-    if (
-        backend.is_flashinfer_cutlass()
-        and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
-    ):
+    if _uses_b12x_for_block_fp8_mxfp8(backend):
         return _b12x_or_cutlass_mxfp8_linear
     if backend.is_flashinfer_cutlass():
         return partial(
@@ -1973,6 +2019,25 @@ def _fp8_block_gemv_enabled() -> bool:
     return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
 
 
+def _use_blackwell_fp8_block_gemv(
+    m: int,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    block_size: List[int],
+) -> bool:
+    n, k = weight.shape
+    return (
+        use_blackwell_fp8_block_gemv(m, n, k, block_size)
+        and get_fp8_gemm_runner_backend().is_auto()
+        and not _deterministic_inference_enabled()
+        and not is_batch_invariant_mode_enabled()
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.is_contiguous()
+        and weight_scale.dtype == torch.int32
+        and weight_scale.shape == (n, ceil_div(k // 128, 4))
+    )
+
+
 def _use_fp8_block_gemv(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -2231,15 +2296,22 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
                 device=input.device,
             )
             return _finish(result)
-        result = w8a8_block_fp8_matmul_deepgemm(
-            input_2d,
-            weight,
-            input_scale,
-            weight_scale,
-            block_size,
-            output_dtype=output_dtype,
-            output=gemm_out,
-        )
+        if input_scale.dtype == torch.int32 and _use_blackwell_fp8_block_gemv(
+            input_2d.shape[0], weight, weight_scale, block_size
+        ):
+            result = blackwell_fp8_block_gemv(
+                input_2d, input_scale, weight, weight_scale, out=gemm_out
+            )
+        else:
+            result = w8a8_block_fp8_matmul_deepgemm(
+                input_2d,
+                weight,
+                input_scale,
+                weight_scale,
+                block_size,
+                output_dtype=output_dtype,
+                output=gemm_out,
+            )
         if bias is not None:
             result += bias
         if direct:
@@ -2251,10 +2323,32 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
 
     if get_platform().is_sm90 and act_scale_ue8m0:
         # Keep the checkpoint's power-of-two activation quantization. SM90
-        # consumes fp32 scales; DeepGEMM aligns their storage for TMA.
-        q_input, x_scale = sglang_per_token_group_quant_fp8(
-            input_2d, block_size[1], scale_ue8m0=True
-        )
+        # consumes fp32 col-major TMA-aligned scales; emitting that layout
+        # directly avoids deep_gemm::transpose_fp32 on every GEMM.
+        if (
+            input_2d.dtype == torch.bfloat16
+            and block_size[1] == 32
+            and input_2d.data_ptr() % 32 == 0
+        ):
+            from sglang.kernels.ops.quantization.fp8_kernel import (
+                create_per_token_group_quant_fp8_output_scale,
+            )
+
+            x_scale = create_per_token_group_quant_fp8_output_scale(
+                x_shape=input_2d.shape,
+                device=input_2d.device,
+                group_size=block_size[1],
+                column_major_scales=True,
+                scale_tma_aligned=True,
+                scale_ue8m0=False,
+            )
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d, block_size[1], scale_ue8m0=True, output_s=x_scale
+            )
+        else:
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d, block_size[1], scale_ue8m0=True
+            )
     elif not _is_musa and not _is_sail:
         q_input, x_scale = sglang_per_token_group_quant_fp8(
             input_2d,
@@ -2368,6 +2462,30 @@ def fp8_input_quant_format(weight: torch.Tensor, num_tokens: int) -> str:
     return "fp8" if _use_aiter_bpreshuffle_gfx95 else ""
 
 
+# Scoped replacement of the gfx950 bpreshuffle block-fp8 GEMM below, armed for one
+# DeepSeek-V4 attention block by layers/attention/dsv4/hip_attn_block.py; returns None
+# for every GEMM it does not take. Module state: set only by bpreshuffle_gemm_override's
+# try/finally on the forward thread, so it is None for any call outside that block.
+_bpreshuffle_gemm_override: Optional[Callable[..., Optional[torch.Tensor]]] = None
+# (weight, rows) -> True for a GEMM the armed override takes; a load-bound
+# _attn_proj_gemm on that weight steps aside so the override sees it.
+_bpreshuffle_gemm_claims: Optional[Callable[[torch.Tensor, int], bool]] = None
+
+
+@contextmanager
+def bpreshuffle_gemm_override(
+    fn: Callable[..., Optional[torch.Tensor]],
+    claims: Callable[[torch.Tensor, int], bool],
+):
+    global _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims
+    prev = (_bpreshuffle_gemm_override, _bpreshuffle_gemm_claims)
+    _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims = fn, claims
+    try:
+        yield
+    finally:
+        _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims = prev
+
+
 def aiter_w8a8_block_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -2434,6 +2552,23 @@ def aiter_w8a8_block_fp8_linear(
         if bias is not None:
             output += bias
         return output.to(dtype=out_dtype).view(*output_shape)
+
+    # A per-shape gfx950 GEMM bound to this weight at load (DeepSeek-V4 attention
+    # projections, deepseek_v4_attn_proj_gfx950); None outside its tuned rows keeps the chain below.
+    proj_gemm = getattr(weight, "_attn_proj_gemm", None)
+    if (
+        proj_gemm is not None
+        and _use_aiter_bpreshuffle_gfx95
+        and input_scale is None
+        and bias is None
+        and not (
+            _bpreshuffle_gemm_claims is not None
+            and _bpreshuffle_gemm_claims(weight, input_2d.shape[0])
+        )
+    ):
+        out = proj_gemm(input_2d, weight, weight_scale)
+        if out is not None:
+            return out.view(*output_shape)
 
     n, k = weight.shape
     # gfx942: Fp8LinearMethod passes bpreshuffled for a weight it preshuffled at load.
@@ -2514,13 +2649,23 @@ def aiter_w8a8_block_fp8_linear(
     else:
         gemm_a8w8_blockscale_op = ck_gemm_a8w8_blockscale
 
-    output = gemm_a8w8_blockscale_op(
-        q_input,
-        weight,
-        x_scale,
-        weight_scale,
-        dtype=output_dtype,
-    )
+    output = None
+    if (
+        _bpreshuffle_gemm_override is not None
+        and _use_aiter_bpreshuffle_gfx95
+        and not use_triton
+    ):
+        output = _bpreshuffle_gemm_override(
+            q_input, weight, x_scale, weight_scale, output_dtype
+        )
+    if output is None:
+        output = gemm_a8w8_blockscale_op(
+            q_input,
+            weight,
+            x_scale,
+            weight_scale,
+            dtype=output_dtype,
+        )
 
     if bias is not None:
         output += bias
@@ -3052,11 +3197,15 @@ def requant_weight_ue8m0_inplace(weight, weight_scale_inv, weight_block_size):
     assert isinstance(weight, torch.nn.Parameter)
     assert isinstance(weight_scale_inv, torch.nn.Parameter)
 
+    same_device = weight.device == weight_scale_inv.device
+    src_w = weight.data if same_device else weight.to(weight_scale_inv.device)
+    src_s = weight_scale_inv.data if same_device else weight_scale_inv.data.clone()
     new_weight, new_weight_scale_inv = requant_weight_ue8m0(
-        weight.to(weight_scale_inv.device), weight_scale_inv, weight_block_size
+        src_w, src_s, weight_block_size, inplace=True
     )
 
-    offloader.update_param(weight, new_weight)
+    if not same_device or new_weight.data_ptr() != weight.data.data_ptr():
+        offloader.update_param(weight, new_weight)
     weight_scale_inv.data = new_weight_scale_inv
 
 
@@ -3109,12 +3258,11 @@ def requant_weight_ue8m0(
     weight: torch.Tensor,
     weight_scale_inv: torch.Tensor,
     weight_block_size: List[int],
+    inplace: bool = False,
 ):
-    # 3D+ weights stack multiple experts (e.g. MoE); requant each group separately.
-    # 2D weights are a single matrix and fall through to the direct path below.
     if weight.dim() > 2:
         return _requant_weight_ue8m0_grouped(
-            weight, weight_scale_inv, weight_block_size
+            weight, weight_scale_inv, weight_block_size, inplace=inplace
         )
 
     *_, n, k = weight.shape
@@ -3142,18 +3290,25 @@ def _requant_weight_ue8m0_grouped(
     weight: torch.Tensor,
     weight_scale_inv: torch.Tensor,
     weight_block_size: List[int],
+    inplace: bool = False,
 ):
     *group_dims, n, k = weight.shape
     w_groups = weight.reshape(-1, n, k)
     s_groups = weight_scale_inv.reshape(-1, *weight_scale_inv.shape[-2:])
     num_groups = w_groups.shape[0]
 
-    out_w = None
-    out_s = None
-    for g in range(num_groups):
+    step = (
+        1
+        if n % weight_block_size[0]
+        else max(1, min(32, (64 << 20) // max(n * k * 14, 1)))
+    )
+    out_w = w_groups if inplace else None
+    out_s = s_groups if inplace else None
+    for start in range(0, num_groups, step):
+        stop = min(start + step, num_groups)
         weight_dequant = block_quant_dequant(
-            w_groups[g],
-            s_groups[g],
+            w_groups[start:stop],
+            s_groups[start:stop],
             weight_block_size,
             torch.bfloat16,
         )
@@ -3163,13 +3318,13 @@ def _requant_weight_ue8m0_grouped(
         )
         if out_w is None:
             out_w = torch.empty(
-                (num_groups, *w_g.shape), dtype=w_g.dtype, device=w_g.device
+                (num_groups, *w_g.shape[1:]), dtype=w_g.dtype, device=w_g.device
             )
             out_s = torch.empty(
-                (num_groups, *s_g.shape), dtype=s_g.dtype, device=s_g.device
+                (num_groups, *s_g.shape[1:]), dtype=s_g.dtype, device=s_g.device
             )
-        out_w[g] = w_g
-        out_s[g] = s_g
+        out_w[start:stop].copy_(w_g)
+        out_s[start:stop].copy_(s_g)
 
     out_w = out_w.view(*group_dims, n, k)
     out_s = out_s.view(*group_dims, *out_s.shape[-2:])
@@ -3376,6 +3531,14 @@ def per_block_cast_to_fp8(
     assert x.dim() == 2
     m, n = x.shape
     block_m, block_n = block_size
+    if m % block_m == 0 and n % block_n == 0 and x.is_contiguous():
+        x_view = x.view(-1, block_m, n // block_n, block_n)
+        x_amax = x_view.abs().float().amax(dim=(1, 3), keepdim=True).clamp(1e-4)
+        sf = ceil_to_ue8m0(x_amax / 448.0)
+        return (
+            (x_view * (1.0 / sf)).to(torch.float8_e4m3fn).view(m, n),
+            sf.view(x_view.size(0), x_view.size(2)),
+        )
     x_padded = torch.zeros(
         (ceil_align(m, block_m), ceil_align(n, block_n)),
         dtype=x.dtype,

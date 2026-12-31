@@ -1380,7 +1380,9 @@ class MambaComponent(TreeComponent):
             hit_policy=PoolHitPolicy.TRAILING_PAGES,
         )
         if phase == LinkerTransferPhase.LOAD:
-            transfer.device_indices = self._alloc_mamba_slot()
+            transfer.device_indices = self._try_alloc_mamba_slot()
+            if transfer.device_indices is None:
+                return None
         return transfer
 
     def update_external_linker_load(
@@ -1402,6 +1404,10 @@ class MambaComponent(TreeComponent):
         # The layer-gated load writes the request's private state directly.
         req.kv.mamba_pool_idx = transfer.device_indices[0]
         self._adopt_loaded_state(req)
+        if self.cache.enable_mamba_extra_buffer and not storage.quantizes_checkpoints(
+            sub_pool
+        ):
+            req.kv.mamba_linker_prefix_len = prefix_len
         return transfer
 
     def _adopt_loaded_state(self, req: Req) -> None:

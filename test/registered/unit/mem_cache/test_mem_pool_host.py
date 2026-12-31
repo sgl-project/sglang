@@ -566,6 +566,24 @@ class TestLazyHostPoolRelease(CustomTestCase):
         finally:
             host.destroy()
 
+        # With a fixed size, the stage takes the slot count of the other stages.
+        with unittest.mock.patch(
+            "sglang.srt.mem_cache.pool_host.mamba.sync_fixed_hicache_size",
+            side_effect=lambda size, _: min(size, 100),
+        ):
+            host = MambaPoolHost(
+                info.buffer_info,
+                host_to_device_ratio=2,
+                host_size=2,
+                device_capacity=4,
+                layout="page_first",
+                pin_memory=False,
+            )
+        try:
+            self.assertEqual(host.size, 101)
+        finally:
+            host.destroy()
+
     def test_fixed_mamba_capacity_with_empty_pp_stage(self):
         """A stage without Mamba layers must share the other stage's slot limit."""
 

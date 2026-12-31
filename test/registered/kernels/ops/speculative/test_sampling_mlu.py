@@ -166,7 +166,7 @@ class TestMLUVerify(CustomTestCase):
         return num_correct_drafts, predicts.view(bs, width)
 
     def test_seeded_chain_final_token_is_batch_invariant(self):
-        # This seed puts the final draw on a vocabulary CDF boundary on MLU590.
+        # This seed puts the final draw on a vocabulary CDF boundary on MLU.
         logits = torch.randn(151936, generator=torch.Generator().manual_seed(43))
         probs = logits.softmax(0).to("mlu").expand(2, 4, -1).clone()
         # The first request accepts all three drafts; the second rejects the first.
@@ -222,7 +222,7 @@ class TestMLUVerify(CustomTestCase):
                 self.assertEqual(results[0], results[1])
 
     def test_seeded_top_k_verify_bonus_is_batch_invariant(self):
-        # This seed places the bonus draw at a top-k CDF boundary on MLU590.
+        # This seed places the bonus draw at a top-k CDF boundary on MLU.
         bonus_logits = torch.randn(32768, generator=torch.Generator().manual_seed(102))
         width = 4
         bonus_tokens = []
