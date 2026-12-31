@@ -9,10 +9,7 @@
 
 #include <dlpack/dlpack.h>
 
-#include <concepts>
-#include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 namespace sglang {
 
@@ -136,8 +133,8 @@ __global__ void UpdateTokenTableKernel(
 
 struct NgramEmbeddingKernel {
   static void compute_n_gram_ids(
-      const int64_t ne_n,
-      const int64_t ne_k,
+      const int32_t ne_n,
+      const int32_t ne_k,
       const tvm::ffi::TensorView ne_weights,
       const tvm::ffi::TensorView ne_mods,
       const tvm::ffi::TensorView exclusive_ne_embeder_size_sums,
@@ -147,11 +144,11 @@ struct NgramEmbeddingKernel {
       const tvm::ffi::TensorView row_indices,
       const tvm::ffi::TensorView column_starts,
       const tvm::ffi::TensorView n_gram_ids,
-      const int64_t eos_token_id) {
+      const int32_t eos_token_id) {
     using namespace host;
 
-    CHECK_HOST(ne_n > 1 && ne_k > 0) << "compute_n_gram_ids: bad ne_n " << ne_n << " / ne_k " << ne_k;
-    const int64_t num_n_grams = (ne_n - 1) * ne_k;
+    CHECK_HOST(ne_n > 1 && ne_k > 0) << ne_n << ' ' << ne_k;
+    const auto num_n_grams = static_cast<int64_t>(ne_n - 1) * ne_k;
     auto batch = SymbolicSize{"batch_size"};
     auto token_num = SymbolicSize{"token_num"};
     auto device_ = SymbolicDevice{};
@@ -194,30 +191,29 @@ struct NgramEmbeddingKernel {
         .with_device(device_)
         .verify(n_gram_ids);
 
-    const int batch_size = static_cast<int>(batch.unwrap());
-    const int max_context_len = static_cast<int>(ne_token_table.size(1));
-    const auto stream = LaunchKernel::resolve_device(device_.unwrap());
+    const auto batch_size = batch.unwrap();
+    CHECK_HOST(ne_token_table.numel() > 0) << ne_token_table.size(0) << ' ' << ne_token_table.size(1);
+    if (batch_size == 0 || token_num.unwrap() == 0) return;
 
     constexpr int BLOCK_THREADS = 256;
-    const int num_configs = (static_cast<int>(ne_n) - 1) * static_cast<int>(ne_k);
-    const int grid_size = num_configs * batch_size;
+    const auto grid_size = static_cast<int>(num_n_grams * batch_size);
 
-    LaunchKernel(grid_size, BLOCK_THREADS, stream)(
+    LaunchKernel(grid_size, BLOCK_THREADS, device_.unwrap())(
         device::ngram_embedding::ComputeNGramIdsKernel,
-        batch_size,
-        static_cast<int>(ne_n),
-        static_cast<int>(ne_k),
+        static_cast<int>(batch_size),
+        ne_n,
+        ne_k,
         static_cast<int*>(ne_weights.data_ptr()),
         static_cast<int*>(ne_mods.data_ptr()),
         static_cast<int*>(exclusive_ne_embeder_size_sums.data_ptr()),
         static_cast<int*>(tokens.data_ptr()),
         static_cast<int*>(exclusive_req_len_sums.data_ptr()),
         static_cast<int*>(ne_token_table.data_ptr()),
-        max_context_len,
+        static_cast<int>(ne_token_table.size(1)),
         static_cast<const int64_t*>(row_indices.data_ptr()),
         static_cast<int*>(column_starts.data_ptr()),
         static_cast<int*>(n_gram_ids.data_ptr()),
-        static_cast<int>(eos_token_id));
+        eos_token_id);
   }
 
   static void update_token_table(
@@ -263,10 +259,10 @@ struct NgramEmbeddingKernel {
     void* ignore_tokens_ptr = ignore_tokens.data_ptr();
     const bool has_ignore_tokens = ignore_tokens_ptr != nullptr && ignore_tokens.numel() > 0;
 
+    CHECK_HOST(ne_token_table.numel() > 0) << ne_token_table.size(0) << ' ' << ne_token_table.size(1);
+
     const int batch_size = static_cast<int>(req_lens.size(0));
-    if (batch_size <= 0) {
-      return;
-    }
+    if (batch_size == 0 || tokens.size(0) == 0) return;
 
     const int max_context_len = static_cast<int>(ne_token_table.size(1));
     const auto stream = LaunchKernel::resolve_device(device_.unwrap());

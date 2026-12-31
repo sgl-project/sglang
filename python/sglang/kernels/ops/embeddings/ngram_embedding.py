@@ -1,19 +1,15 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils import cache_once, empty_sentinel, load_jit
 from sglang.kernels.kernel_api_logging import debug_kernel_api
-from sglang.srt.utils import is_xpu
-
-if TYPE_CHECKING:
-    from tvm_ffi.module import Module
 
 
 @cache_once
-def _jit_ngram_embedding_module() -> Module:
+def _ngram_embedding_module():
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        return torch.ops.sgl_kernel
     return load_jit(
         "ngram_embedding",
         cuda_files=["speculative/ngram_embedding.cuh"],
@@ -56,8 +52,7 @@ def compute_n_gram_ids(
         n_gram_ids: output tensor for n-gram ids
         eos_token_id: tokens before an eos are excluded from the n-gram context
     """
-    module = torch.ops.sgl_kernel if is_xpu() else _jit_ngram_embedding_module()
-    module.compute_n_gram_ids(
+    _ngram_embedding_module().compute_n_gram_ids(
         ne_n,
         ne_k,
         ne_weights,
@@ -93,11 +88,9 @@ def update_token_table(
         req_lens: request lengths
         ignore_tokens: tokens to be ignored (marked as negative in table)
     """
-    module = torch.ops.sgl_kernel if is_xpu() else _jit_ngram_embedding_module()
     if ignore_tokens is None:
-        # Create an empty tensor for ignore_tokens
-        ignore_tokens = tokens.new_empty(0, dtype=tokens.dtype)
-    module.update_token_table(
+        ignore_tokens = empty_sentinel(tokens.device, torch.int32)
+    _ngram_embedding_module().update_token_table(
         tokens,
         ne_token_table,
         row_indices,
