@@ -215,12 +215,12 @@ jobs:
         run: |
           CUSTOM_BUILD_SGL_KERNEL=${{ fromJson(inputs.caller_inputs).sgl_kernel }} bash ${{ steps.rc.outputs.install }}
 
-      - name: Run pre-suite commands
+      - name: "Run test: pre-suite commands"
         if: inputs.pre_suite_commands != ''
         timeout-minutes: ${{ inputs.pre_suite_timeout_minutes }}
         run: ${{ inputs.pre_suite_commands }}
 
-      - name: Run diffusion suite
+      - name: "Run test: diffusion suite"
         id: suite
         timeout-minutes: ${{ inputs.run_timeout_minutes }}
         env:
@@ -243,7 +243,7 @@ jobs:
             --suite "$SUITE" \
             --timeout-per-file $(( ${{ inputs.run_timeout_minutes }} * 60 ))
 
-      - name: Check SRT smoke cases
+      - name: "Run test: SRT smoke cases"
         id: srt_smoke
         if: >-
           ${{ !cancelled() && inputs.smoke_cases != '' &&

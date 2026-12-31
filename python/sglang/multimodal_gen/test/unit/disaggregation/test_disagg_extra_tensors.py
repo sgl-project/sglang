@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import msgspec
 import pytest
 import torch
 
@@ -128,3 +129,33 @@ def test_qwen21_conditioning_survives_disagg_transfer(edit):
             )
         else:
             assert restored["condition_latents"] is None
+
+
+def test_sparse_tensor_fields_retain_holes_and_empty_tensors():
+    fields = {"images": [None, torch.ones(2)], "audio": torch.empty(0, 3)}
+    header, frames = pack_tensors(fields, {"request_id": "one"})
+    received, scalar = unpack_tensors([header, *(f._view for f in frames)])
+    assert scalar == {"request_id": "one"}
+    assert received["images"][0] is None
+    torch.testing.assert_close(received["images"][1], fields["images"][1])
+    torch.testing.assert_close(received["audio"], fields["audio"])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"shape": [0]},
+        {"shape": [-1]},
+        {"shape": [True]},
+        {"list_index": -2},
+        {"list_index": 1000000},
+        {"unknown": 1},
+        {"dtype": "int64"},
+    ],
+)
+def test_invalid_tensor_descriptor_is_rejected(change):
+    header, frames = pack_tensors({"sample": torch.ones(1, dtype=torch.float32)})
+    metadata = msgspec.json.decode(header)
+    metadata["tensor_descriptors"][0].update(change)
+    with pytest.raises(ValueError):
+        unpack_tensors([msgspec.json.encode(metadata), frames[0]._view])

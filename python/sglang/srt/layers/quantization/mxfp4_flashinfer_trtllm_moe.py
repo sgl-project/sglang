@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig
 
 
-def _pad_intermediate_size(layer: Module) -> None:
+def _pad_intermediate_size(layer: Module, warn: bool = True) -> None:
     intermediate_size = layer.w13_weight.shape[1] // 2
     padded_size = (intermediate_size + 127) // 128 * 128
     if padded_size == intermediate_size:
@@ -85,6 +85,8 @@ def _pad_intermediate_size(layer: Module) -> None:
         param.data = padded
 
     layer.intermediate_size_per_partition = padded_size
+    if not warn:
+        return
     print_warning_once(
         f"flashinfer_mxfp4 MoE padded the local intermediate size from "
         f"{intermediate_size} to {padded_size} for 128-element kernel alignment "
@@ -338,6 +340,26 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             with_bias=False,
             precision=self.flashinfer_mxfp4_moe_precision,
         )
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            reserve_trtllm_moe_workspace,
+        )
+
+        reserve_trtllm_moe_workspace(
+            layer=layer,
+            hidden_size=routed_hidden_size(layer),
+            intermediate_size=(
+                layer.w2_weight.shape[2] * 2
+                if layer.w2_weight.dtype == torch.uint8
+                else layer.w2_weight.shape[2]
+            ),
+            quant_mode=(
+                "mxfp4_mxfp8"
+                if self.flashinfer_mxfp4_moe_precision == "default"
+                else "mxfp4_bf16"
+            ),
+            weight_scale_1=layer.w13_weight_scale_inv,
+            weight_scale_2=layer.w2_weight_scale_inv,
+        )
 
     def _register_static_scale_ones(self, layer: Module) -> None:
         device = layer.w13_weight.device
@@ -463,6 +485,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         from sglang.kernels.ops.moe import mxfp4_decode_moe
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             _make_deferred_finalize_output,
+            get_trtllm_moe_workspace,
             is_deferred_finalize_enabled,
             trtllm_moe_enable_pdl,
         )
@@ -551,6 +574,9 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             tune_max_num_tokens=next_power_of_2(num_tokens),
             output=symm_output,
             enable_pdl=trtllm_moe_enable_pdl(num_tokens),
+            workspace_buffer=(
+                None if defer_finalize else get_trtllm_moe_workspace(x_quant.device)
+            ),
         )
         if defer_finalize:
             output = _make_deferred_finalize_output(result, top_k=top_k)

@@ -235,6 +235,22 @@ class TestReplicatedTokenRows(CustomTestCase):
         torch.testing.assert_close(output, torch.tensor([[22.0], [24.0]]))
         group.reduce_scatter_tensor.assert_called_once()
 
+    def test_raw_process_group_uses_reduce_scatter_single(self):
+        group = object()
+        full_partial = torch.tensor([[1.0], [2.0], [3.0]])
+        with (
+            patch.object(layernorm_sp.dist, "get_world_size", return_value=2),
+            patch.object(layernorm_sp.dist, "get_rank", return_value=1),
+            patch.object(layernorm_sp, "reduce_scatter_single") as reduce_scatter,
+        ):
+            output = layernorm_sp.reduce_scatter_token_rows(full_partial, group=group)
+
+        reduce_scatter.assert_called_once()
+        args, kwargs = reduce_scatter.call_args
+        self.assertIs(args[0], output)
+        self.assertIs(kwargs["group"], group)
+        torch.testing.assert_close(args[1], torch.tensor([[1.0], [2.0], [3.0], [0.0]]))
+
     def test_complete_output_is_sharded_without_sum(self):
         group = SimpleNamespace(
             world_size=2,
