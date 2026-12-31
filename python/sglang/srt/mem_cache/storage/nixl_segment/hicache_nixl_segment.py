@@ -41,7 +41,7 @@ from .config import (
     _probe_pool_page_bytes,
     _storage_tp_rank,
 )
-from .segment_ring import _SegmentRing
+from .segment_ring import _RingCapacityShrunkError, _SegmentRing
 
 try:
     from nixl._api import nixl_agent, nixl_agent_config
@@ -808,36 +808,47 @@ class HiCacheNixlSegment(HiCacheStorage):
             return [False] * len(keys)
 
         ring = self._get_ring("kv")
-        safe_step = ring.max_batch_pages(ring.page_bytes)
 
         if self.is_zero_copy:
-            if page_num <= safe_step:
-                return self._batch_set_v1_chunk(keys, host_indices, ring)
             out_zc: List[bool] = []
-            for start in range(0, page_num, safe_step):
+            start = 0
+            while start < page_num:
+                safe_step = ring.max_batch_pages(ring.page_bytes)
                 end = min(start + safe_step, page_num)
-                out_zc.extend(
-                    self._batch_set_v1_chunk(
-                        keys[start:end],
-                        host_indices[start * page_size : end * page_size],
-                        ring,
+                try:
+                    out_zc.extend(
+                        self._batch_set_v1_chunk(
+                            keys[start:end],
+                            host_indices[start * page_size : end * page_size],
+                            ring,
+                        )
                     )
-                )
+                except _RingCapacityShrunkError:
+                    continue
+                start = end
             return out_zc
 
         # Bounce-buffer path: chunk to min(bounce_batch_size, safe_step) under lock
-        step = min(self.cfg.bounce_batch_size, safe_step)
         out: List[bool] = []
         with self._kv_bounce_set_lock:
-            for start in range(0, page_num, step):
-                end = min(start + step, page_num)
-                out.extend(
-                    self._batch_set_v1_chunk(
-                        keys[start:end],
-                        host_indices[start * page_size : end * page_size],
-                        ring,
-                    )
+            start = 0
+            while start < page_num:
+                step = min(
+                    self.cfg.bounce_batch_size,
+                    ring.max_batch_pages(ring.page_bytes),
                 )
+                end = min(start + step, page_num)
+                try:
+                    out.extend(
+                        self._batch_set_v1_chunk(
+                            keys[start:end],
+                            host_indices[start * page_size : end * page_size],
+                            ring,
+                        )
+                    )
+                except _RingCapacityShrunkError:
+                    continue
+                start = end
         return out
 
     def _batch_get_v1_chunk(
@@ -1024,9 +1035,6 @@ class HiCacheNixlSegment(HiCacheStorage):
         if not prepared:
             return results
 
-        step = self.cfg.bounce_batch_size
-        for _, ctx, ring, _ in prepared:
-            step = min(step, ring.max_batch_pages(ctx.page_bytes))
         max_len = max(len(t.keys or []) for t, _, _, _ in prepared)
         held_locks = self._acquire_bounce_locks(
             [ctx for _, ctx, _, _ in prepared], for_write=True
@@ -1035,7 +1043,11 @@ class HiCacheNixlSegment(HiCacheStorage):
         written_pages = 0
         written_bytes = 0
         try:
-            for start in range(0, max_len, step):
+            start = 0
+            while start < max_len:
+                step = self.cfg.bounce_batch_size
+                for _, ctx, ring, _ in prepared:
+                    step = min(step, ring.max_batch_pages(ctx.page_bytes))
                 mem_descs: List[Tuple[int, int, int]] = []
                 file_descs: List[Tuple[int, int, int]] = []
                 pending_nvme_commits: List[
@@ -1084,6 +1096,10 @@ class HiCacheNixlSegment(HiCacheStorage):
                         pending_nvme_commits.append(
                             (ring, reservations, transfer, start, end)
                         )
+                except _RingCapacityShrunkError:
+                    for ring, reservations, _, _, _ in pending_nvme_commits:
+                        ring.abort_writes(reservations)
+                    continue
                 except Exception:
                     for ring, reservations, _, _, _ in pending_nvme_commits:
                         ring.abort_writes(reservations)
@@ -1106,6 +1122,7 @@ class HiCacheNixlSegment(HiCacheStorage):
                             ring.abort_writes(reservations)
                             for i in range(s, e):
                                 results[transfer.name][i] = False
+                start += step
         finally:
             for lk in held_locks:
                 lk.release()

@@ -25,12 +25,14 @@ _WAL_MAGIC_V2 = b"HNXW0002"
 _WAL_OP_PUT = 1
 _WAL_OP_WRAP = 2
 
+# WAL header: <8sQ (magic, compaction_epoch)
+_WAL_HDR = struct.Struct("<8sQ")
 # PUT header: <BIIIH  (op=1, seg_id, offset, generation, n_parts) + n_parts*<I + <H key_len + key_bytes [+ <I crc32 in v2]
 _WAL_PUT_HDR = struct.Struct("<BIIIH")
 # WRAP record: <BII   (op=2, seg_id, new_generation) [+ <I crc32 in v2]
 _WAL_WRAP_REC = struct.Struct("<BII")
-# Snapshot header: <8sIII  (magic, cur_seg_idx_plus_1, num_segments, num_entries)
-_SNAP_HDR = struct.Struct("<8sIII")
+# Snapshot header: <8sQIII  (magic, compaction_epoch, cur_seg_idx_plus_1, num_segments, num_entries)
+_SNAP_HDR = struct.Struct("<8sQIII")
 # Snapshot segment metadata: <III (seg_id, generation, write_offset)
 _SNAP_SEG = struct.Struct("<III")
 # Snapshot entry header: <IIIH (seg_id, offset, generation, n_parts) + n_parts*<I + <H key_len + key_bytes
@@ -65,15 +67,21 @@ def encode_wal_puts(
     return bytes(buf)
 
 
-def parse_wal_magic(data: bytes) -> Optional[Tuple[int, bool]]:
-    """Return `(header_len, has_crc)` if `data` starts with a valid WAL magic, else None."""
-    if len(data) < len(_WAL_MAGIC_V2):
+def encode_wal_header(epoch: int, *, checksum: bool = True) -> bytes:
+    magic = _WAL_MAGIC_V2 if checksum else _WAL_MAGIC_V1
+    return _WAL_HDR.pack(magic, epoch)
+
+
+def parse_wal_header(data: bytes) -> Optional[Tuple[int, bool, int]]:
+    """Return `(header_len, has_crc, compaction_epoch)` if `data` starts with a
+    valid WAL header, else None."""
+    if len(data) < _WAL_HDR.size:
         return None
-    magic = data[: len(_WAL_MAGIC_V2)]
+    magic, epoch = _WAL_HDR.unpack_from(data, 0)
     if magic == _WAL_MAGIC_V2:
-        return len(magic), True
+        return _WAL_HDR.size, True, epoch
     if magic == _WAL_MAGIC_V1:
-        return len(magic), False
+        return _WAL_HDR.size, False, epoch
     return None
 
 
@@ -178,6 +186,7 @@ def build_snapshot_bytes(
     index_items: Iterable[Tuple[str, Tuple[int, int, int, Tuple[int, ...]]]],
     num_entries: int,
     *,
+    epoch: int = 0,
     checksum: bool = True,
 ) -> bytearray:
     """Serialize a v1/v2 ring snapshot into a contiguous bytearray."""
@@ -185,6 +194,7 @@ def build_snapshot_bytes(
     buf = bytearray()
     buf += _SNAP_HDR.pack(
         magic,
+        epoch,
         max(0, cur_seg_idx + 1),
         len(seg_meta),
         num_entries,
@@ -207,11 +217,17 @@ def parse_snapshot_file(
     *,
     ring_name: str = "",
 ) -> Optional[
-    Tuple[int, List[Tuple[int, int, int]], Dict[str, Tuple[int, int, int, Tuple[int, ...]]]]
+    Tuple[
+        int,
+        int,
+        List[Tuple[int, int, int]],
+        Dict[str, Tuple[int, int, int, Tuple[int, ...]]],
+    ]
 ]:
     """Read and validate a v1/v2 snapshot file.
 
-    Returns `(cur_seg_idx, seg_meta_list, raw_index_entries)` or None if missing/invalid.
+    Returns `(compaction_epoch, cur_seg_idx, seg_meta_list, raw_index_entries)`
+    or None if missing/invalid.
     """
     if not os.path.exists(snap_path):
         return None
@@ -224,7 +240,7 @@ def parse_snapshot_file(
 
     if len(data) < _SNAP_HDR.size:
         return None
-    magic, cur_plus_1, n_segs, n_ents = _SNAP_HDR.unpack_from(data, 0)
+    magic, epoch, cur_plus_1, n_segs, n_ents = _SNAP_HDR.unpack_from(data, 0)
     if magic == _SNAP_MAGIC_V2:
         if len(data) < _SNAP_HDR.size + _CRC_STRUCT.size:
             logger.warning(
@@ -278,4 +294,4 @@ def parse_snapshot_file(
         pos += klen
         entries[key] = (sid, off, gen, psizes)
 
-    return cur_seg_idx, seg_meta, entries
+    return epoch, cur_seg_idx, seg_meta, entries

@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.storage.mmap import alloc_mmap
 from sglang.srt.mem_cache.storage.nixl_segment import (
     HiCacheNixlSegment,
     HiCacheNixlSegmentConfig,
+    segment_ring,
 )
 from sglang.srt.mem_cache.storage.nixl_segment.config import _sanitize_ring_name
 from sglang.test.test_utils import CustomTestCase
@@ -1033,7 +1034,7 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
         real_open = os.open
 
         def _fake_open(path, flags, mode=0o777):
-            if hasattr(os, "O_DIRECT") and (flags & os.O_DIRECT):
+            if flags & segment_ring._O_DIRECT:
                 raise OSError(errno.EINVAL, "O_DIRECT unsupported on tmpfs")
             return real_open(path, flags, mode)
 
@@ -1514,25 +1515,21 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
                     keys=["t0", "t1"],
                     hit_policy=PoolHitPolicy.TRAILING_PAGES,
                 ),
+                PoolTransfer(
+                    name=PoolName.INDEXER,
+                    hit_policy=PoolHitPolicy.BLOCK_GROUPS,
+                    block_pages=4,
+                ),
             ]
-            if hasattr(PoolHitPolicy, "BLOCK_GROUPS"):
-                transfers.append(
-                    PoolTransfer(
-                        name=PoolName.INDEXER,
-                        hit_policy=PoolHitPolicy.BLOCK_GROUPS,
-                        block_pages=4,
-                    )
-                )
 
             for b in (b_w, b_r):
                 res_swa = b.batch_exists_v2(keys, transfers[:1])
                 self.assertEqual(res_swa.kv_hit_pages, 8)
                 self.assertEqual(res_swa.restorable_prefix_pages, [3, 8])
 
-                if hasattr(PoolHitPolicy, "BLOCK_GROUPS"):
-                    res_both = b.batch_exists_v2(keys, transfers)
-                    self.assertEqual(res_both.kv_hit_pages, 8)
-                    self.assertEqual(res_both.restorable_prefix_pages, [8])
+                res_both = b.batch_exists_v2(keys, transfers)
+                self.assertEqual(res_both.kv_hit_pages, 8)
+                self.assertEqual(res_both.restorable_prefix_pages, [8])
         finally:
             b_r.close()
             b_w.close()
@@ -1620,6 +1617,234 @@ class TestHiCacheNixlSegmentUnit(CustomTestCase):
                 self.assertEqual(backend.batch_exists(["fk0", "fk1"]), 2)
             finally:
                 backend.close()
+
+    def test_19_follower_compaction_epoch_retry(self):
+        """Follower reload must not pair snapshot N with WAL N+1 when writer
+        compacts between reading snapshot and opening WAL."""
+        base = [str(self.tmp_path / "epoch_race")]
+        overrides = {
+            "segment_bytes": 64 * 1024,
+            "max_capacity_gb": 0.00013,  # 2 x 64 KiB segments
+            "prealloc_segments": 2,
+            "persist_index": False,
+        }
+        w = _make_mock_backend(
+            _make_cfg(base, tp_rank=0, tp_size=2, is_mla_model=True, extra_overrides=overrides)
+        )
+        f = _make_mock_backend(
+            _make_cfg(base, tp_rank=1, tp_size=2, is_mla_model=True, extra_overrides=overrides)
+        )
+        try:
+            pw = _MockZeroCopyPool(num_pages=4, page_bytes=64 * 1024, parts_per_page=1)
+            pf = _MockZeroCopyPool(num_pages=4, page_bytes=64 * 1024, parts_per_page=1)
+            w.register_mem_pool_host(pw)
+            f.register_mem_pool_host(pf)
+
+            idx1 = torch.arange(128, dtype=torch.int64)
+            # Write A0 into segment 0 (0xAA) and P0 into segment 1 (0x11), then checkpoint -> epoch 1
+            pw.kv_buffer[0].fill_(0xAA)
+            self.assertEqual(w.batch_set_v1(["A0"], idx1), [True])
+            pw.kv_buffer[0].fill_(0x11)
+            self.assertEqual(w.batch_set_v1(["P0"], idx1), [True])
+            w.checkpoint()
+            # Sync follower at epoch 1 so it caches A0 at segment 0 (gen 1),
+            # then advance writer to epoch 2 so the next follower read reloads.
+            self.assertEqual(f.batch_exists(["A0", "P0"]), 2)
+            w.checkpoint()
+
+            # Inject concurrent writer wrap + re-backup + compaction inside the
+            # follower's first parse_snapshot_file call (snapshot N vs WAL N+1).
+            real_parse = segment_ring.parse_snapshot_file
+            parse_calls = 0
+
+            def _racy_parse(snap_path: str, *, ring_name: str = ""):
+                nonlocal parse_calls
+                parse_calls += 1
+                res = real_parse(snap_path, ring_name=ring_name)
+                if parse_calls == 1:
+                    # Wrap segment 0, overwrite it with B0 (0xBB), re-write A0 (0xAA)
+                    # into segment 1, and compact to epoch N+1.
+                    pw.kv_buffer[0].fill_(0xBB)
+                    self.assertEqual(w.batch_set_v1(["B0"], idx1), [True])
+                    pw.kv_buffer[0].fill_(0xAA)
+                    self.assertEqual(w.batch_set_v1(["A0"], idx1), [True])
+                    w.checkpoint()
+                return res
+
+            with mock.patch.object(
+                segment_ring, "parse_snapshot_file", side_effect=_racy_parse
+            ):
+                pf.kv_buffer[:2].zero_()
+                idx2 = torch.arange(2 * 128, dtype=torch.int64)
+                self.assertEqual(f.batch_get_v1(["A0", "B0"], idx2), [True, True])
+
+            self.assertGreaterEqual(parse_calls, 2)
+            self.assertTrue(
+                torch.equal(
+                    pf.kv_buffer[0], torch.full_like(pf.kv_buffer[0], 0xAA)
+                )
+            )
+            self.assertTrue(
+                torch.equal(
+                    pf.kv_buffer[1], torch.full_like(pf.kv_buffer[1], 0xBB)
+                )
+            )
+        finally:
+            f.close()
+            w.close()
+
+    def test_20_fallocate_enospc_wrap_and_eopnotsupp_fallback(self):
+        """EOPNOTSUPP falls back to ftruncate; ENOSPC unlinks failed segment,
+        caps max_segments, and wraps cleanly within allocated segments."""
+        # 1. EOPNOTSUPP falls back to ftruncate
+        base_eop = [str(self.tmp_path / "falloc_eopnotsupp")]
+        real_ftruncate = os.ftruncate
+        with (
+            mock.patch(
+                "os.posix_fallocate",
+                side_effect=OSError(errno.EOPNOTSUPP, "Operation not supported"),
+            ),
+            mock.patch("os.ftruncate", wraps=real_ftruncate) as m_ftrunc,
+        ):
+            b_eop = _make_mock_backend(
+                _make_cfg(
+                    base_eop,
+                    extra_overrides={
+                        "segment_bytes": 64 * 1024,
+                        "max_capacity_gb": 0.001,
+                        "prealloc_segments": 2,
+                        "persist_index": False,
+                    },
+                )
+            )
+            try:
+                p_eop = _MockZeroCopyPool(num_pages=4, page_bytes=32 * 1024)
+                b_eop.register_mem_pool_host(p_eop)
+                self.assertEqual(m_ftrunc.call_count, 2)
+                self.assertEqual(len(b_eop._rings["kv"]._segments), 2)
+                idx = torch.arange(2 * 128, dtype=torch.int64)
+                p_eop.kv_buffer[:2].fill_(0x42)
+                self.assertEqual(b_eop.batch_set_v1(["e0", "e1"], idx), [True, True])
+            finally:
+                b_eop.close()
+
+        # 2. ENOSPC during growth: unlinks failed segment, caps max_segments, wraps
+        base_nospc = [str(self.tmp_path / "falloc_enospc")]
+        real_falloc = os.posix_fallocate
+        alloc_calls = 0
+
+        def _falloc_two_then_enospc(fd: int, offset: int, length: int):
+            nonlocal alloc_calls
+            alloc_calls += 1
+            if alloc_calls > 2:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_falloc(fd, offset, length)
+
+        with mock.patch("os.posix_fallocate", side_effect=_falloc_two_then_enospc):
+            b_ns = _make_mock_backend(
+                _make_cfg(
+                    base_nospc,
+                    extra_overrides={
+                        "segment_bytes": 64 * 1024,
+                        "max_capacity_gb": 0.01,  # wants ~160 segments, disk allows 2
+                        "prealloc_segments": 1,
+                        "persist_index": False,
+                    },
+                )
+            )
+            try:
+                p_ns = _MockZeroCopyPool(num_pages=10, page_bytes=32 * 1024)
+                b_ns.register_mem_pool_host(p_ns)
+                ring = b_ns._rings["kv"]
+                self.assertGreater(ring.max_segments, 2)
+
+                # Write an oversized batch of 8 pages (needs 4 segments) in a single
+                # call; segment 2 hits ENOSPC -> unlinked, max_segments capped at 2,
+                # batch re-chunks and wraps cleanly within the 2 allocated segments.
+                for i in range(8):
+                    p_ns.kv_buffer[i].fill_(0x30 + i)
+                keys = [f"ns_{i}" for i in range(8)]
+                idx8 = torch.arange(8 * 128, dtype=torch.int64)
+                self.assertEqual(b_ns.batch_set_v1(keys, idx8), [True] * 8)
+
+                self.assertEqual(ring.max_segments, 2)
+                self.assertEqual(len(ring._segments), 2)
+                seg_files = sorted(
+                    f for f in os.listdir(ring.meta_dir) if f.endswith(".bin")
+                )
+                self.assertEqual(
+                    seg_files, ["kv_seg_00000.bin", "kv_seg_00001.bin"]
+                )
+
+                # Last 4 keys (2 segments x 2 pages) must read back intact
+                p_ns.kv_buffer[:4].zero_()
+                idx4 = torch.arange(4 * 128, dtype=torch.int64)
+                self.assertEqual(b_ns.batch_get_v1(keys[4:], idx4), [True] * 4)
+                for i in range(4):
+                    self.assertTrue(
+                        torch.equal(
+                            p_ns.kv_buffer[i],
+                            torch.full_like(p_ns.kv_buffer[i], 0x30 + 4 + i),
+                        )
+                    )
+                # Subsequent writes wrap cleanly without attempting new segment allocations
+                alloc_calls_before = alloc_calls
+                p_ns.kv_buffer[0].fill_(0x77)
+                self.assertEqual(
+                    b_ns.batch_set_v1(["ns_after"], torch.arange(128, dtype=torch.int64)),
+                    [True],
+                )
+                self.assertEqual(alloc_calls, alloc_calls_before)
+                p_ns.kv_buffer[0].zero_()
+                self.assertEqual(
+                    b_ns.batch_get_v1(["ns_after"], torch.arange(128, dtype=torch.int64)),
+                    [True],
+                )
+                self.assertTrue(
+                    torch.equal(
+                        p_ns.kv_buffer[0], torch.full_like(p_ns.kv_buffer[0], 0x77)
+                    )
+                )
+            finally:
+                b_ns.close()
+
+        # 3. ENOSPC during prealloc() caps max_segments and unlinks failed file
+        base_pre = [str(self.tmp_path / "falloc_prealloc_enospc")]
+        pre_calls = 0
+
+        def _prealloc_two_then_enospc(fd: int, offset: int, length: int):
+            nonlocal pre_calls
+            pre_calls += 1
+            if pre_calls > 2:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_falloc(fd, offset, length)
+
+        with mock.patch("os.posix_fallocate", side_effect=_prealloc_two_then_enospc):
+            b_pre = _make_mock_backend(
+                _make_cfg(
+                    base_pre,
+                    extra_overrides={
+                        "segment_bytes": 64 * 1024,
+                        "max_capacity_gb": 0.01,
+                        "prealloc_segments": 6,
+                        "persist_index": False,
+                    },
+                )
+            )
+            try:
+                p_pre = _MockZeroCopyPool(num_pages=4, page_bytes=32 * 1024)
+                b_pre.register_mem_pool_host(p_pre)
+                ring_pre = b_pre._rings["kv"]
+                self.assertEqual(ring_pre.max_segments, 2)
+                self.assertEqual(len(ring_pre._segments), 2)
+                seg_files = sorted(
+                    f for f in os.listdir(ring_pre.meta_dir) if f.endswith(".bin")
+                )
+                self.assertEqual(
+                    seg_files, ["kv_seg_00000.bin", "kv_seg_00001.bin"]
+                )
+            finally:
+                b_pre.close()
 
 
 # ======================================================================
