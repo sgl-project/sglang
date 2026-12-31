@@ -19,6 +19,7 @@ from sglang.srt.managers.cache_controller import (
     CacheOperation,
     HiCacheController,
     LayerDoneCounter,
+    LayerLoadingEvent,
 )
 from sglang.srt.mem_cache import l2_transfer
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
@@ -839,6 +840,31 @@ class TestLoadBackEventDone(AsyncLoadEnqueueTestBase):
         slot = counter.update_producer()
         counter.events[slot].fail(RuntimeError("submission failed"))
         counter.events[slot].mark_enqueue_done()
+        with self.assertRaises(RuntimeError) as caught:
+            cache.is_load_back_event_done(slot)
+        self.assertEqual(str(caught.exception.__cause__), "submission failed")
+
+    def test_a_failure_landing_between_the_reads_is_not_reported_done(self):
+        # The loader fails a burst before marking it enqueued, but both can
+        # land after readiness already passed its failure check. Readiness
+        # must take the enqueue gate first: a slot it sees as enqueued then
+        # shows its failure too, instead of reading as done.
+        class _FailsOnEnqueueRead(LayerLoadingEvent):
+            """is_enqueue_done() lands the loader's whole failure sequence
+            first, modelling it arriving between the consumer's reads."""
+
+            def is_enqueue_done(self):
+                if self._failure is None:
+                    self.fail(RuntimeError("submission failed"))
+                    self.mark_enqueue_done()
+                return super().is_enqueue_done()
+
+        counter = LayerDoneCounter(self.layer_num, async_enqueue=True)
+        counter.events[0] = _FailsOnEnqueueRead(self.layer_num, async_enqueue=True)
+        cache = _RadixCacheView(SimpleNamespace(layer_done_counter=counter))
+
+        slot = counter.update_producer()
+        self.assertEqual(slot, 0)
         with self.assertRaises(RuntimeError) as caught:
             cache.is_load_back_event_done(slot)
         self.assertEqual(str(caught.exception.__cause__), "submission failed")

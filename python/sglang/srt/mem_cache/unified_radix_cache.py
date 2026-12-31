@@ -6400,13 +6400,16 @@ class UnifiedRadixCache(BasePrefixCache):
             return True
 
         event = self.cache_controller.layer_done_counter.events[consumer_index]
+        # A burst still queued for enqueue has not recorded finish_event yet.
+        if not event.is_enqueue_done():
+            return False
         # Readiness alone releases a consumer that never waits per layer: a
         # decode batch carries no consumer index, so the PD local restore
-        # takes its go-ahead from here. A burst that failed to enqueue must
-        # raise here too, or those rows reach a forward uncopied.
+        # takes its go-ahead from here, and a failed burst must raise here.
+        # The loader fails a burst before marking it enqueued, so checked
+        # behind the gate above the failure cannot land between the reads.
         event.raise_if_failed()
-        # A burst still queued for enqueue has not recorded finish_event yet.
-        return event.is_enqueue_done() and event.finish_event.query()
+        return event.finish_event.query()
 
     def has_free_load_back_slot(self) -> bool:
         """Acks are reaped in lockstep, so every rank agrees on this."""
