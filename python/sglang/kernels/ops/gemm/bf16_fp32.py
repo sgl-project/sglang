@@ -7,6 +7,11 @@ from packaging.version import Version
 
 from sglang.kernels.arch import current_arch
 from sglang.srt.environ import envs
+from sglang.srt.utils import cpu_has_amx_support, is_cpu
+
+_is_cpu_amx = is_cpu() and cpu_has_amx_support()
+if _is_cpu_amx:
+    import sgl_kernel  # noqa: F401
 
 _linear_bf16_fp32_algo = envs.SGLANG_OPT_BF16_FP32_GEMM_ALGO.get()
 _HPC_GEMM_WEIGHT_CACHE_ATTR = "_sglang_bf16xfp32_weight_cache"
@@ -151,6 +156,12 @@ def linear_bf16_fp32(
     *,
     hpc_kernel_min_m: Optional[int] = None,
 ) -> torch.Tensor:
+    if (
+        _is_cpu_amx
+        and y.dtype == torch.float32
+        and x.dtype in (torch.bfloat16, torch.float16)
+    ):
+        return torch.ops.sgl_kernel.linear_bf16_fp32_cpu(x, y, None)
     if hpc_kernel_min_m is not None:
         output = _linear_bf16_fp32_hpc(x, y, min_m=hpc_kernel_min_m)
         if output is not None:
