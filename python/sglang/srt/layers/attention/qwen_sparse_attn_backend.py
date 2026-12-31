@@ -2853,11 +2853,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 batch_invariant=is_batch_invariant_mode_enabled(),
             )
             return output.reshape(q.shape[0], -1)
-        row_req_pool_indices = (
-            metadata.row_req_pool_indices
-            if metadata.row_req_pool_indices is not None
-            else forward_batch.req_pool_indices
-        )
         gfx950_attention = _resolve_gfx950_sparse_attention()
         if (
             gfx950_attention is not None
@@ -2867,13 +2862,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             and q.dtype == torch.bfloat16
         ):
             logger.info_once("QSA sparse decode runs on the gfx950 Gluon kernel")
+            row_requests = metadata.row_req_pool_indices
+            if row_requests is None:
+                row_requests = forward_batch.req_pool_indices
             output = gfx950_attention(
                 q.contiguous(),
                 k_buffer,
                 v_buffer,
                 topk_indices,
                 self.req_to_token_pool.req_to_token,
-                row_req_pool_indices,
+                row_requests,
                 metadata.sequence_lengths,
                 scale=layer.scaling,
             )
@@ -2911,6 +2909,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
             )
 
+        row_req_pool_indices = (
+            metadata.row_req_pool_indices
+            if metadata.row_req_pool_indices is not None
+            else forward_batch.req_pool_indices
+        )
         if is_hip():
             if k_buffer.dim() != 3:
                 raise NotImplementedError(
