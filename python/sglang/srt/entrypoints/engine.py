@@ -191,6 +191,7 @@ logger = logging.getLogger(__name__)
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 _is_cuda = is_cuda()
+_SCALA_CUDA_MAX_CONNECTIONS = "32"
 
 
 def _server_args_for_logging(server_args: ServerArgs) -> Dict[str, Any]:
@@ -2079,15 +2080,16 @@ def _scope_scala_cuda_connections(enable_scala: bool):
     # Eight transfer streams can occupy all eight default queues waiting for
     # CONSUMED, blocking the graph that would signal it.
     current = os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS")
-    if current == "32":
+    if current == _SCALA_CUDA_MAX_CONNECTIONS:
         return contextlib.nullcontext()
     if current is not None:
         logger.warning(
-            "SCALA workers will use CUDA_DEVICE_MAX_CONNECTIONS=32 during "
+            "SCALA workers will use CUDA_DEVICE_MAX_CONNECTIONS=%s during "
             "decode to avoid blocking graph progress. The caller's setting "
-            "will be restored after launch."
+            "will be restored after launch.",
+            _SCALA_CUDA_MAX_CONNECTIONS,
         )
-    return temp_set_env(CUDA_DEVICE_MAX_CONNECTIONS="32")
+    return temp_set_env(CUDA_DEVICE_MAX_CONNECTIONS=_SCALA_CUDA_MAX_CONNECTIONS)
 
 
 def _set_envs_and_config(server_args: ServerArgs):

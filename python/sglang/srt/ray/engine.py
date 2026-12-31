@@ -26,6 +26,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.entrypoints.engine import (
+    _SCALA_CUDA_MAX_CONNECTIONS,
     Engine,
     SchedulerInitResult,
     _calculate_rank_ranges,
@@ -34,6 +35,7 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import merge_scheduler_info_layouts
 from sglang.srt.ray.scheduler_actor import SchedulerActor
 from sglang.srt.runtime_context import (
+    get_memory,
     get_parallel,
 )
 from sglang.srt.server_args import (
@@ -208,7 +210,7 @@ def _create_scheduler_actor(
         rank0_node_ip: IP of rank-0's node, used for NCCL rendezvous.
         dist_init_addr: Distributed init address (tcp://rank0_node_ip:nccl_port).
     """
-    return SchedulerActor.options(
+    options = dict(
         num_cpus=0,
         num_gpus=1,
         name=(
@@ -220,7 +222,13 @@ def _create_scheduler_actor(
             placement_group=pg,
             placement_group_bundle_index=bundle_idx,
         ),
-    ).remote(
+    )
+    if get_memory().enable_scala:
+        # An existing Ray cluster does not inherit the driver's environment.
+        options["runtime_env"] = {
+            "env_vars": {"CUDA_DEVICE_MAX_CONNECTIONS": _SCALA_CUDA_MAX_CONNECTIONS}
+        }
+    return SchedulerActor.options(**options).remote(
         server_args=server_args,
         port_args=port_args,
         gpu_id=gpu_id,
