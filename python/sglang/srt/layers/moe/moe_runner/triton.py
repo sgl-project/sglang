@@ -300,13 +300,8 @@ def _try_small_batch_bf16_moe(
     from sglang.srt.layers.moe.topk import TopKOutputChecker
     from sglang.srt.runtime_context import get_context, get_exec
 
-    if (
-        is_batch_invariant_mode_enabled()
-        or (
-            get_context().is_config_namespace_published("exec")
-            and get_exec().deterministic.enable_deterministic_inference
-        )
-        or not TopKOutputChecker.format_is_standard(dispatch_output.topk_output)
+    if is_batch_invariant_mode_enabled() or not TopKOutputChecker.format_is_standard(
+        dispatch_output.topk_output
     ):
         return None
 
@@ -319,6 +314,13 @@ def _try_small_batch_bf16_moe(
         topk_ids,
     ):
         return None
+
+    if get_context().is_config_namespace_published("exec"):
+        config = get_exec()
+        if config.deterministic.enable_deterministic_inference or (
+            config.moe.enable_fused_moe_sum_all_reduce and topk_ids.shape[1] > 2
+        ):
+            return None
 
     out = None
     if not runner_config.inplace:
