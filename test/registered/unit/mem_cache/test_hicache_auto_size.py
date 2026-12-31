@@ -856,6 +856,39 @@ class TestHiCacheAutoSize(CustomTestCase):
                     get_disagg().disaggregation_decode_retraction_backup, "none"
                 )
 
+    def test_canary_excludes_auto_host_pool_with_ample_budget(self):
+        worker = self._make_decode_tp_worker()
+        for mode, expected in (
+            ("none", "host_pool"),
+            ("log", "cpu_tensor"),
+            ("raise", "cpu_tensor"),
+        ):
+            with (
+                self.subTest(mode=mode),
+                self._decode_env(
+                    8 << 30, kv_canary=mode, page_size=2, hicache_ratio=2.0
+                ),
+            ):
+                self.assertEqual(
+                    tree_cache_builder.resolve_decode_retraction_backend(
+                        tp_worker=worker
+                    ),
+                    expected,
+                )
+
+    def test_sparse_npu_before_attention_binds_host_pool(self):
+        from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+
+        pool = Mock(
+            spec=NPUMLATokenToKVPool,
+            pd_host_pool=None,
+            sparse_kv_budget_plan=object(),
+            k_buffer=None,
+            v_buffer=None,
+        )
+        allocator = SimpleNamespace(state=None, get_kvcache=lambda: pool)
+        self.assertEqual(sizing.min_cpu_retraction_bytes(None, allocator, pool), 0)
+
     def test_rebootstrap_pool_skips_cpu_snapshot_sizing_without_get_kv_size_bytes(self):
         """Rebootstrap-only pools (e.g. DeepSeek-V4) return 0 without get_kv_size_bytes()."""
 
@@ -1451,11 +1484,13 @@ class TestHiCacheAutoSize(CustomTestCase):
             small_win = sizing.min_cpu_retraction_bytes(
                 swa_req_pool, swa_alloc, swa_pool, sliding_window_size=8
             )
-            kv_storage_of(swa_req_pool, swa_alloc).bind_window_retention(
-                8, {"swa": 400}
-            )
+            storage = kv_storage_of(swa_req_pool, swa_alloc)
+            storage.bind_window_retention(8, {"swa": 400})
             widened_win = sizing.min_cpu_retraction_bytes(
-                swa_req_pool, swa_alloc, swa_pool, sliding_window_size=8
+                swa_req_pool,
+                swa_alloc,
+                swa_pool,
+                sliding_window_size=max(storage.retained_window_lengths().values()),
             )
             self.assertGreater(widened_win, small_win)
 

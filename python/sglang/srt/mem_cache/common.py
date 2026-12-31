@@ -382,7 +382,12 @@ def retraction_needs_rebootstrap(
     # Ascend split KV stores main KV at the indexer's physical token IDs.
     # Freeing those pages also releases the host KV for reuse.
     return isinstance(pool, DeepSeekV4TokenToKVPool) or (
-        isinstance(pool, NPUMLATokenToKVPool) and pool.pd_host_pool is not None
+        isinstance(pool, NPUMLATokenToKVPool)
+        # Fused sparse KV publishes its plan before attention binds pd_host_pool.
+        and (
+            pool.pd_host_pool is not None
+            or getattr(pool, "sparse_kv_budget_plan", None) is not None
+        )
     )
 
 

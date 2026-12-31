@@ -548,21 +548,17 @@ def _draft_swa_entry(
     )
 
 
-def _mtp_full_device_pools(params: CacheInitParams) -> tuple[Any, ...]:
+def mtp_full_device_pools(pools: tuple[Any, ...]) -> tuple[Any, ...]:
     # Each draft depth may use full or sliding-window attention.
-    return tuple(
-        pool.full_kv_pool
-        for pool in params.mtp_draft_device_pools
-        if pool.full_kv_pool.layer_num
-    )
+    return tuple(pool.full_kv_pool for pool in pools if pool.full_kv_pool.layer_num)
 
 
-def _mtp_swa_device_pools(
-    params: CacheInitParams, *, full_indices: bool
+def mtp_swa_device_pools(
+    pools: tuple[Any, ...], *, full_indices: bool
 ) -> tuple[Any, ...]:
     return tuple(
         pool.swa_kv_pool
-        for pool in params.mtp_draft_device_pools
+        for pool in pools
         if pool.swa_kv_pool.layer_num and pool.swa_uses_full_indices == full_indices
     )
 
@@ -612,9 +608,13 @@ def build_hybrid_swa_stack(
         device_swa_evict_fn=device_swa_evict_fn,
         # For SWA hybrid, device allocation goes through the inner allocator.
         swa_attn_allocator=params.token_to_kv_pool_allocator.swa_attn_allocator,
-        mtp_full_device_pools=_mtp_full_device_pools(params),
-        mtp_swa_device_pools=_mtp_swa_device_pools(params, full_indices=False),
-        mtp_swa_full_device_pools=_mtp_swa_device_pools(params, full_indices=True),
+        mtp_full_device_pools=mtp_full_device_pools(params.mtp_draft_device_pools),
+        mtp_swa_device_pools=mtp_swa_device_pools(
+            params.mtp_draft_device_pools, full_indices=False
+        ),
+        mtp_swa_full_device_pools=mtp_swa_device_pools(
+            params.mtp_draft_device_pools, full_indices=True
+        ),
     )
     cache_controller = _build_cache_controller(
         params=params,
@@ -1731,9 +1731,13 @@ def build_hybrid_mamba_swa_stack(
         host_swa_evict_fn=host_swa_evict_fn,
         device_swa_evict_fn=device_swa_evict_fn,
         swa_attn_allocator=swa_attn_allocator,
-        mtp_full_device_pools=_mtp_full_device_pools(params),
-        mtp_swa_device_pools=_mtp_swa_device_pools(params, full_indices=False),
-        mtp_swa_full_device_pools=_mtp_swa_device_pools(params, full_indices=True),
+        mtp_full_device_pools=mtp_full_device_pools(params.mtp_draft_device_pools),
+        mtp_swa_device_pools=mtp_swa_device_pools(
+            params.mtp_draft_device_pools, full_indices=False
+        ),
+        mtp_swa_full_device_pools=mtp_swa_device_pools(
+            params.mtp_draft_device_pools, full_indices=True
+        ),
         transfer_layer_id_max=transfer_layer_id_max,
     )
     host_pool_group.add_entry(

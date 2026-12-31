@@ -452,31 +452,69 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 self._draft_indexer_page_bytes += (entries * scale_dtype.itemsize,)
 
     def get_mapping_lengths(self) -> list[int]:
-        if self.page_stride_bytes != self.page_bytes:
-            return [self.page_num * self.page_stride_bytes]
-        if (
-            self.layout not in ("page_first_kv_split", "layer_first_kv_split")
-            or self._native_buffers is None
-        ):
-            return super().get_mapping_lengths()
-        native = self._native_buffers
-        k_width = native.k_width if self.dsa_kv_cache_store_fp8 else self.kv_lora_rank
+        return self.mapping_lengths(
+            page_num=self.page_num,
+            page_size=self.page_size,
+            layer_num=self.layer_num,
+            kv_cache_dim=self.kv_cache_dim,
+            dtype=self.dtype,
+            align=self.storage_page_align,
+            layout=self.layout,
+            native=self._native_buffers,
+            packed=self.dsa_kv_cache_store_fp8,
+            rank=self.kv_lora_rank,
+            rope_dim=self.qk_rope_head_dim,
+            draft_index_layers=getattr(self, "_draft_index_layers", 0),
+            size_per_token=self.size_per_token,
+        )
+
+    @staticmethod
+    def mapping_lengths(
+        *,
+        page_num,
+        page_size,
+        layer_num,
+        kv_cache_dim,
+        dtype,
+        align,
+        layout,
+        native,
+        packed,
+        rank,
+        rope_dim,
+        draft_index_layers=0,
+        size_per_token=None,
+    ):
+        page_bytes = page_size * layer_num * kv_cache_dim * dtype.itemsize
+        if page_bytes % align:
+            return [page_num * (-(-page_bytes // align) * align)]
+        if layout not in (
+            "page_first_kv_split",
+            "layer_first_kv_split",
+        ) or not isinstance(native, MLASplitBuffers):
+            return [
+                page_num
+                * (page_bytes if size_per_token is None else page_size * size_per_token)
+            ]
+        rows = page_num * page_size * layer_num
+        v_dtype = (
+            native.v.dtype
+            if (
+                dtype == torch.float8_e4m3fn
+                and not packed
+                and native.v is not None
+                and native.v.dtype == torch.bfloat16
+            )
+            else dtype
+        )
         lengths = [
-            self.page_num
-            * self.page_size
-            * self.layer_num
-            * k_width
-            * self.dtype.itemsize,
-            self.page_num
-            * self.page_size
-            * self.layer_num
-            * self.qk_rope_head_dim
-            * self._v_dtype.itemsize,
+            rows * (native.k_width if packed else rank) * dtype.itemsize,
+            rows * rope_dim * v_dtype.itemsize,
         ]
-        index_layers = len(native.index_layer_indices) + self._draft_index_layers
+        index_layers = len(native.index_layer_indices) + draft_index_layers
         if native.index_k is not None:
             lengths.append(
-                self.page_num
+                page_num
                 * native.index_k.shape[2]
                 * index_layers
                 * native.index_width
@@ -485,7 +523,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         if native.index_scales is not None:
             # Scale mirror in the device scale dtype.
             lengths.append(
-                self.page_num
+                page_num
                 * native.index_scales.shape[2]
                 * index_layers
                 * native.index_scales.dtype.itemsize

@@ -296,6 +296,7 @@ def resolve_decode_retraction_backend(*, tp_worker: BaseTpWorker) -> str:
     # recurrent state stays on cpu_tensor.
     supports_host_pool = (
         _is_auto_retraction_host_pool_eligible()
+        and not canary_enabled
         and not unified_hybrid_swa
         and not uses_ssm_state(tp_worker.model_runner.model_config)
         and (
@@ -574,9 +575,8 @@ def build_tree_cache(
     req_to_token_pool, token_to_kv_pool_allocator, _ = tp_worker.get_memory_pool()
     # The tail a running request keeps of each window, which the prefix tree,
     # PD peers and admission read from the storage alone.
-    kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).bind_window_retention(
-        sliding_window_size, draft_window_reaches
-    )
+    storage = kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator)
+    storage.bind_window_retention(sliding_window_size, draft_window_reaches)
     mtp_draft_device_pools = (
         () if hicache_draft_plan is None else hicache_draft_plan.packed_device_pools
     )
@@ -706,7 +706,9 @@ def build_tree_cache(
             req_to_token_pool,
             token_to_kv_pool_allocator,
             token_to_kv_pool,
-            sliding_window_size=sliding_window_size,
+            sliding_window_size=max(
+                storage.retained_window_lengths().values(), default=sliding_window_size
+            ),
         )
     allow_retraction_fallback = (
         not enable_hierarchical_cache

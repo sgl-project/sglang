@@ -20,7 +20,6 @@ from sglang.srt.mem_cache.device_pool_info import (
     MambaStateBufferInfo,
     MHABufferInfo,
     MLABufferInfo,
-    MLASplitBuffers,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
@@ -219,55 +218,22 @@ def _leaf_mapping_lengths(
         layer_num = len(kv_info.layer_indices) + draft_layer_num
         if layer_num <= 0:
             return None
-        host_tokens = page_num * page_size
-        align = get_storage_page_align(
-            get_memory().hicache_mem_layout, get_allocator_type()
+        from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+
+        layout = get_memory().hicache_mem_layout
+        return MLATokenToKVPoolHost.mapping_lengths(
+            page_num=page_num,
+            page_size=page_size,
+            layer_num=layer_num,
+            kv_cache_dim=kv_info.kv_cache_dim,
+            dtype=kv_info.dtype,
+            align=get_storage_page_align(layout, get_allocator_type()),
+            layout=layout,
+            native=kv_info.buffers,
+            packed=kv_info.packed_fp8,
+            rank=kv_info.kv_lora_rank,
+            rope_dim=kv_info.qk_rope_head_dim,
         )
-        page_bytes = (
-            page_size * kv_info.kv_cache_dim * kv_info.dtype.itemsize * layer_num
-        )
-        page_stride_bytes = ceil_align(page_bytes, align)
-        if page_stride_bytes != page_bytes:
-            return [page_num * page_stride_bytes]
-        if isinstance(
-            kv_info.buffers, MLASplitBuffers
-        ) and get_memory().hicache_mem_layout in (
-            "page_first_kv_split",
-            "layer_first_kv_split",
-        ):
-            native = kv_info.buffers
-            v_dtype = (
-                native.v.dtype
-                if (
-                    kv_info.dtype == torch.float8_e4m3fn
-                    and not kv_info.packed_fp8
-                    and native.v is not None
-                    and native.v.dtype == torch.bfloat16
-                )
-                else kv_info.dtype
-            )
-            k_width = native.k_width if kv_info.packed_fp8 else kv_info.kv_lora_rank
-            lengths = [
-                host_tokens * layer_num * k_width * kv_info.dtype.itemsize,
-                host_tokens * layer_num * kv_info.qk_rope_head_dim * v_dtype.itemsize,
-            ]
-            if native.index_k is not None:
-                lengths.append(
-                    page_num
-                    * native.index_k.shape[2]
-                    * len(native.index_layer_indices)
-                    * native.index_width
-                    * native.index_k.dtype.itemsize
-                )
-            if native.index_scales is not None:
-                lengths.append(
-                    page_num
-                    * native.index_scales.shape[2]
-                    * len(native.index_layer_indices)
-                    * native.index_scales.dtype.itemsize
-                )
-            return lengths
-        return [page_num * page_stride_bytes]
     host_tokens = page_num * page_size
     capacity = _leaf_capacity_tokens(pool)
     if capacity <= 0:
@@ -307,19 +273,14 @@ def _projected_pool_mappings(
         )
         return per_pool
 
-    mtp_full = tuple(
-        p.full_kv_pool for p in packed_draft_pools if p.full_kv_pool.layer_num
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+        mtp_full_device_pools,
+        mtp_swa_device_pools,
     )
-    mtp_swa = tuple(
-        p.swa_kv_pool
-        for p in packed_draft_pools
-        if p.swa_kv_pool.layer_num and not p.swa_uses_full_indices
-    )
-    mtp_swa_full = tuple(
-        p.swa_kv_pool
-        for p in packed_draft_pools
-        if p.swa_kv_pool.layer_num and p.swa_uses_full_indices
-    )
+
+    mtp_full = mtp_full_device_pools(packed_draft_pools)
+    mtp_swa = mtp_swa_device_pools(packed_draft_pools, full_indices=False)
+    mtp_swa_full = mtp_swa_device_pools(packed_draft_pools, full_indices=True)
 
     per_pool: list[list[int]] = []
     full_page_num: int | None = None
@@ -381,28 +342,16 @@ def _indexer_sidecar_mapping_lengths(
         if get_memory().hicache_mem_layout == "layer_first":
             return [per_layer_bytes] * n_layers
         return [n_layers * per_layer_bytes]
-    non_empty = [buf for buf in buffer_info.buffers if buf.shape[0] > 0]
-    if not non_empty:
-        return []
-    parallel = get_parallel()
-    dcp_size = parallel.attn_dcp_size if parallel.dcp_enabled else 1
-    num_host_pages = (
-        page_num if (dcp_size == 1 or dsa_shards_index_k()) else page_num * dcp_size
+    from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+
+    return DSAIndexerPoolHost.mapping_lengths_for_buffer_info(
+        buffer_info,
+        page_num=page_num,
+        page_size=page_size,
+        align=get_storage_page_align(
+            get_memory().hicache_mem_layout, get_allocator_type()
+        ),
     )
-    # Matches DSAIndexerPoolHost._initialize_host_buffers() / get_mapping_lengths().
-    indexer_size = num_host_pages * page_size
-    indexer_page_num = (indexer_size + page_size + 1) // page_size
-    indexer_page_stride_size = (
-        buffer_info.kernel_page_bytes // buffer_info.page_size
-    ) * page_size
-    storage_pages_per_key = 1 if (dcp_size == 1 or dsa_shards_index_k()) else dcp_size
-    align = (
-        get_storage_page_align(get_memory().hicache_mem_layout, get_allocator_type())
-        if storage_pages_per_key == 1
-        else 1
-    )
-    page_bytes = len(non_empty) * indexer_page_stride_size
-    return [indexer_page_num * ceil_align(page_bytes, align)]
 
 
 def _append_indexer_sidecar_mappings(
@@ -468,9 +417,7 @@ def _projected_sidecar_draft_mappings(
     if swa_page_num is None:
         return None
     per_pool: list[list[int]] = []
-    draft_swa = (
-        draft if getattr(draft, "follows_target_swa_ids", False) else draft.swa_kv_pool
-    )
+    draft_swa = draft.swa_kv_pool
     if draft_swa is not None and getattr(draft_swa, "layer_num", 1) > 0:
         lengths = _leaf_mapping_lengths(
             draft_swa, page_num=swa_page_num, page_size=page_size
@@ -856,21 +803,6 @@ def _chain_allocator_cpu_retraction_bytes(
     return total
 
 
-def _static_retained_window_length(allocator, fallback: int | None) -> int | None:
-    storage = getattr(allocator, "storage", None) or allocator.__dict__.get(
-        "_static_kv_storage"
-    )
-    if storage is not None:
-        retention = getattr(storage, "_window_retention", None)
-        if retention:
-            return max(retention.values())
-        if hasattr(storage, "_retained_lengths"):
-            retained = storage._retained_lengths()
-            if retained:
-                return max(retained.values())
-    return fallback
-
-
 def min_cpu_retraction_bytes(
     req_pool,
     allocator,
@@ -900,11 +832,7 @@ def min_cpu_retraction_bytes(
         and binds_window_tails(kv_cache, allocator)
         and not get_disagg().disaggregation_decode_enable_radix_cache
     )
-    window_length = (
-        _static_retained_window_length(allocator, sliding_window_size)
-        if tail_bound
-        else None
-    )
+    window_length = sliding_window_size if tail_bound else None
     retirement = window_retirement(shares_prefixes=False) if tail_bound else None
 
     total = _pool_cpu_retraction_bytes(
