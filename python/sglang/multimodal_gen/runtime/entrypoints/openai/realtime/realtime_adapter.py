@@ -97,6 +97,7 @@ def build_realtime_sampling_params(
     num_frames: int | None,
     num_inference_steps: int | None,
     chunk_size: int,
+    **model_kwargs,
 ):
     return build_sampling_params(
         request_id,
@@ -132,6 +133,7 @@ def build_realtime_sampling_params(
         quality=getattr(request, "quality", None),
         condition_inputs=chunk_inputs.condition_inputs,
         realtime_chunk_size=chunk_size,
+        **model_kwargs,
     )
 
 

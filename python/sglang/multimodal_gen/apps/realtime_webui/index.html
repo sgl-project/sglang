@@ -121,7 +121,7 @@
               </div>
             </div>
             <div class="control-cluster" aria-label="Look around">
-              <span class="control-title">Look</span>
+              <span class="control-title">Look (IJKL)</span>
               <div class="camera-pad look-pad">
                 <span></span>
                 <button data-action="i" data-key="↑">Pitch +</button>
@@ -148,11 +148,11 @@
         </section>
 
         <section class="panel presets" aria-label="Presets and camera">
-          <div class="section-title">LingBot</div>
+          <div class="section-title" id="modelTitle">LingBot</div>
           <div class="spec-grid">
-            <span><b>25 fps</b> target</span>
+            <span><b id="targetFps">25 fps</b> target</span>
             <span><b>chunked</b> stream</span>
-            <span><b>480p/720p</b></span>
+            <span><b id="streamSize">480p/720p</b></span>
             <span><b>Cam + Act</b></span>
           </div>
           <div class="section-title">Presets</div>
@@ -163,6 +163,6 @@
       </section>
     </main>
   <script src="./playback_controller.js?v=realtime-playback-v13"></script>
-  <script src="./app.js?v=realtime-record-v75"></script>
+  <script src="./app.js?v=realtime-record-v76"></script>
 </body>
 </html>

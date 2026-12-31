@@ -1,22 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
+
 import pytest
 import torch
 from fastapi import HTTPException
 from starlette.datastructures import FormData
 from torch.nn import functional as F
+from transformers import BatchEncoding
 
+from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput
 from sglang.multimodal_gen.configs.pipeline_configs.abot_world_iris import (
     IrisPipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.abot_world_iris import IrisSamplingParams
 from sglang.multimodal_gen.registry import get_model_info
+from sglang.multimodal_gen.runtime.cache.conditioning import (
+    ConditioningCache,
+    invalidate_conditioning_caches,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
+    RealtimeEvent,
+    RealtimeVideoGenerationsRequest,
     VideoGenerationsRequest,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.generate_session import (
+    GenerateSession,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
+    get_realtime_model_adapter,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.video_api import (
     _build_video_sampling_params,
     _multipart_video_extras,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.models.dits.abot_world_iris import (
     REF_TOKENS,
     IrisActionAdapter,
@@ -32,8 +49,14 @@ from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.abot_world_iris import (
     IrisDenoisingStage,
+    IrisTextEncodingStage,
 )
+from sglang.multimodal_gen.runtime.realtime.session import RealtimeSession
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, set_global_server_args
+from sglang.multimodal_gen.runtime.warmup.server import (
+    build_client_warmup_reqs,
+    should_run_synthetic_server_warmup,
+)
 
 
 @pytest.fixture
@@ -107,6 +130,248 @@ def test_iris_video_request_duration(cuda_platform, iris_model_path):
         build(seconds=1)
     with pytest.raises(HTTPException, match="Expected 25 frames"):
         build(num_frames=13)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"warmup_mode": "server"}, {"enable_torch_compile": True}]
+)
+def test_iris_server_warmup(cuda_platform, iris_model_path, kwargs):
+    """Registering realtime controls must still allow offline startup warmup."""
+    args = ServerArgs.from_kwargs(model_path=iris_model_path, **kwargs)
+    assert should_run_synthetic_server_warmup(args)
+    reqs = build_client_warmup_reqs(args, warmup_input_path="first.png")
+    assert reqs
+    for req in reqs:
+        assert req.session is None
+        assert req.image_path == ["first.png"]
+
+
+@pytest.fixture
+def iris_realtime_session(cuda_platform, iris_model_path, tmp_path):
+    args = ServerArgs.from_kwargs(
+        model_path=iris_model_path, input_save_path=str(tmp_path)
+    )
+    args.pipeline_config.light_decoder_path = "taew2_2.pth"
+    set_global_server_args(args)
+    adapter = get_realtime_model_adapter(args)
+    session = GenerateSession()
+    session.set_adapter(adapter)
+    return args, adapter, session
+
+
+def test_iris_realtime_controls(iris_realtime_session):
+    """Every chunk must retain the flow shift from the init request."""
+    args, adapter, session = iris_realtime_session
+    request = RealtimeVideoGenerationsRequest(
+        type="init", prompt="day", num_frames=81, flow_shift=3.0
+    )
+    with pytest.raises(ValueError, match="first_frame"):
+        asyncio.run(adapter.on_init(session, request))
+    request.first_frame = b"image"
+    request.condition_inputs = {"camera_actions": [["w", "j"], ["D"]]}
+    asyncio.run(adapter.on_init(session, request))
+    session.set_request(request)
+
+    def sample():
+        batch = adapter.prepare_next_request(session, args, session.new_chunk())
+        session.generate_chunk_completed()
+        assert batch.sampling_params.vae_decoder == "light"
+        assert batch.flow_shift == 3.0
+        return (
+            batch.prompt,
+            batch.sampling_params.action_sequence,
+            batch.realtime_event_id,
+        )
+
+    def send(kind, payload, event_id):
+        adapter.ingest_event(
+            session,
+            RealtimeEvent(type="event", kind=kind, payload=payload, event_id=event_id),
+        )
+
+    assert sample() == ("day", ["WJ"], None)
+    assert sample() == ("day", ["D"], None)
+    assert sample() == ("day", [""], None)
+    send("camera_actions", {"mode": "state", "transitions": [{"actions": ["i"]}]}, 1)
+    assert sample() == ("day", ["I"], 1)
+    send("prompt", "night", 2)
+    assert sample() == ("night", ["I"], 2)
+    assert sample() == ("night", ["I"], 2)
+    send("camera_actions", {"mode": "state", "transitions": [{"actions": []}]}, 3)
+    assert sample() == ("night", [""], 3)
+    with pytest.raises(ValueError, match="WASD/IJKL"):
+        send("camera_actions", [["x"]], 4)
+    send(
+        "composite_input",
+        {
+            "input_types": ["prompt", "camera_actions"],
+            "prompt": "snow",
+            "camera_actions": [["s", "L"]],
+        },
+        5,
+    )
+    assert sample() == ("snow", ["SL"], 5)
+
+
+def test_iris_realtime_script_limit(iris_realtime_session):
+    """Oversized scripts must not drop the first block or replace active controls."""
+    _, adapter, session = iris_realtime_session
+    script = [["W"]] + [[]] * 510 + [["D"]]
+    oversized = script + [["S"]]
+    request = RealtimeVideoGenerationsRequest(
+        type="init",
+        prompt="day",
+        first_frame=b"image",
+        condition_inputs={"camera_actions": oversized},
+    )
+    with pytest.raises(ValueError, match="camera_actions.*512"):
+        asyncio.run(adapter.on_init(session, request))
+    state = session.adapter_state
+    assert state.sample_camera_actions(1) is None
+
+    request.condition_inputs["camera_actions"] = script
+    asyncio.run(adapter.on_init(session, request))
+    session.set_request(request)
+    composite = {
+        "input_types": ["prompt", "camera_actions"],
+        "prompt": "night",
+        "camera_actions": oversized,
+    }
+    for kind, payload in (
+        ("camera_actions", oversized),
+        ("composite_input", composite),
+    ):
+        event = RealtimeEvent(type="event", kind=kind, payload=payload)
+        with pytest.raises(ValueError, match="camera_actions.*512"):
+            adapter.ingest_event(session, event)
+    assert not state.has_prompt()
+    assert state.sample_camera_actions(512) == script
+
+
+@pytest.mark.parametrize("disable_cache", [False, True])
+def test_iris_realtime_text(cuda_platform, iris_model_path, monkeypatch, disable_cache):
+    """The empty local prompt contributes its own EOS even for short global prompts."""
+    args = ServerArgs.from_kwargs(
+        model_path=iris_model_path, disable_conditioning_cache=disable_cache
+    )
+    set_global_server_args(args)
+    for module in ("text_encoding", "model_specific_stages.abot_world_iris"):
+        monkeypatch.setattr(
+            f"sglang.multimodal_gen.runtime.pipelines_core.stages.{module}.get_local_torch_device",
+            lambda: torch.device("cpu"),
+        )
+
+    def tokenize(texts, max_length, **kwargs):
+        ids = torch.zeros(len(texts), max_length, dtype=torch.long)
+        for row, text in zip(ids, texts, strict=True):
+            n = min(len(text), max_length - 1)
+            row[:n] = 2
+            row[n] = 1  # EOS
+        return BatchEncoding({"input_ids": ids, "attention_mask": ids.ne(0).long()})
+
+    class Encoder(torch.nn.Module):
+        def forward(self, input_ids, attention_mask, **kwargs):
+            # Mark the EOS with the segment length when encoding a live request.
+            batch = get_forward_context().forward_batch
+            if batch is not None and batch.session is not None:
+                input_ids = input_ids.masked_fill(input_ids == 1, input_ids.shape[1])
+            return BaseEncoderOutput(
+                last_hidden_state=input_ids.unsqueeze(-1).float(),
+                attention_mask=attention_mask,
+            )
+
+    stage = IrisTextEncodingStage([Encoder().eval()], [tokenize])
+    session = RealtimeSession()
+
+    def encode(prompt, session, max_length=None):
+        batch = Req(
+            sampling_params=IrisSamplingParams(prompt=prompt),
+            session=session,
+            max_sequence_length=max_length,
+        )
+        return stage.forward(batch, args)
+
+    cache = ConditioningCache(65536)
+    with cache.scope(enabled=not disable_cache), cache.group_scope():
+        short = encode("day", session)
+        # Identical tokenizer inputs must not share different QKV projections.
+        offline = encode("day", None, max_length=384)
+        assert offline.prompt_embeds[0][0, 3, 0] == 1
+    assert short.prompt_embeds[0].shape == (1, 512, 1)
+    assert short.prompt_embeds[0][0, 3, 0] == 384
+    assert short.prompt_embeds[0][0, 384, 0] == 128
+    assert short.prompt_seq_lens == [[5]]
+    for mask in (short.prompt_attention_mask[0], short.prompt_embeds_mask[0]):
+        assert mask[0].nonzero().flatten().tolist() == [0, 1, 2, 3, 384]
+    if not disable_cache:
+        assert encode("day", session).prompt_embeds[0] is short.prompt_embeds[0]
+
+    long = "x" * 400
+    live = encode(long, session).prompt_embeds[0][0, :, 0]
+    assert live[382:386].tolist() == [2, 384, 128, 0]
+    offline = encode(long, None).prompt_embeds[0][0, :, 0]
+    assert offline[384] == 2
+    assert offline[400] == 1
+
+
+def test_iris_realtime_denoising(cuda_platform, iris_model_path):
+    """A prompt or weight change refreshes text projections without replaying video."""
+    args = ServerArgs.from_kwargs(model_path=iris_model_path)
+    set_global_server_args(args)
+    commits = []
+
+    class Transformer:
+        blocks = [None]
+        text_scale = 1.0
+
+        def act_control_adapter(self, keys, height, width):
+            return keys
+
+        def __call__(self, latent, timestep, context, action, cache, *, commit=False):
+            layer = cache[0]
+            projected = context * self.text_scale
+            if layer.text_kv is None:
+                layer.text_kv = projected
+            assert torch.equal(layer.text_kv, projected)
+            if commit:
+                commits.append((latent.shape[2], action, layer.keys is None))
+                layer.keys = latent
+            return torch.ones_like(latent) * context.mean()
+
+    stage = IrisDenoisingStage(
+        Transformer(), SelfForcingFlowMatchScheduler(num_inference_steps=1000)
+    )
+    generator = torch.Generator().manual_seed(42)
+
+    def generate(actions, session=None, index=0, prompt="day"):
+        batch = Req(
+            sampling_params=IrisSamplingParams(action_sequence=actions, prompt=prompt),
+            prompt_embeds=[torch.full((1, 3, 4), 1.0 if prompt == "day" else 2.0)],
+            image_latent=torch.ones(1, 2, 1, 2, 2),
+            generator=[generator],
+            session=session,
+            block_idx=index,
+        )
+        return stage(batch, args).latents
+
+    expected = generate(["W", "D"])
+    commits.clear()
+    generator.manual_seed(42)
+    session = RealtimeSession()
+    first = generate(["W"], session)
+    second = generate(["D"], session, 1)
+    torch.testing.assert_close(torch.cat([first, second], 2), expected)
+    generate(["L"], session, 2, "night")
+    invalidate_conditioning_caches()
+    stage.transformer.text_scale = 2.0
+    generate(["A"], session, 3, "night")
+    assert commits == [
+        (1, "W", True),
+        (3, "W", False),
+        (3, "D", False),
+        (3, "L", False),
+        (3, "A", False),
+    ]
 
 
 def test_iris_multi_output_denoising(cuda_platform, iris_model_path):

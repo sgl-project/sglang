@@ -44,6 +44,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     VerificationResult,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.realtime.states import RealtimeCausalDecodeState
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
@@ -172,6 +173,11 @@ class DecodingStage(PipelineStage):
                 stage_name,
                 self.component_name,
                 target_dtype=vae_dtype,
+                # Light requests never use the full VAE. Delay residency until
+                # forward has selected the decoder when both are available.
+                start_at_stage_entry=not getattr(
+                    server_args.pipeline_config, "light_decoder_path", None
+                ),
                 keep_ready_after_warmup=True,
             )
         ]
@@ -615,7 +621,13 @@ class DecodingStage(PipelineStage):
         latents = server_args.pipeline_config.prepare_decoding_latents(
             batch, server_args=server_args, vae=self.vae
         )
-        frames = light.decode(latents)
+        carry = None
+        if light.is_video and batch.session is not None:
+            state = batch.session.get_or_create_state(RealtimeCausalDecodeState)
+            if state.conv_cache is None:
+                state.conv_cache = {}
+            carry = state.conv_cache
+        frames = light.decode(latents, carry=carry)
         trajectory_decoded = None
         if batch.return_trajectory_decoded:
             B, T, C, F, H, W = batch.trajectory_latents.shape
