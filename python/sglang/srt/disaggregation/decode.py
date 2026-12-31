@@ -23,7 +23,9 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import queue
 import random
+import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -69,6 +71,7 @@ from sglang.srt.disaggregation.utils import (
     KVClassType,
     MetadataBuffers,
     NetworkTransferWaiter,
+    PeerIncompatibilityError,
     ReqToMetadataIdxAllocator,
     TransferBackend,
     _is_fake_transfer,
@@ -157,6 +160,8 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
     HybridReqToTokenPool,
     KVCache,
     ReqToTokenPool,
@@ -193,6 +198,27 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+
+_DEFER_PUBLISH_DEVICE_TYPES = ("cuda", "xpu")
+
+
+def _resolve_defer_publish(
+    *, enable_hisparse: bool, enable_staging: bool, device_available: bool
+) -> bool:
+    # A page-index readback on the WAR-fenced schedule stream would wait on the
+    # in-flight forward, so publish on the next call, off that stream.
+    return (
+        envs.SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH.get()
+        and get_schedule().launches_before_result
+        and not enable_hisparse
+        # Staging registers a room only at publish but polls every queued request.
+        and not enable_staging
+        # XPU also needs SGLANG_ENABLE_WAR_BARRIER, which is on by default only on CUDA.
+        and get_device().device in _DEFER_PUBLISH_DEVICE_TYPES
+        and device_available
+        and is_war_barrier_enabled()
+    )
+
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
@@ -561,7 +587,8 @@ class DecodeRequest:
 
 
 class _PendingPublish(msgspec.Struct, frozen=True):
-    allocated: torch.cuda.Event
+    # A torch.cuda.Event on CUDA, which does not subclass torch.Event.
+    allocated: Any
     decode_req: DecodeRequest
     dst_kv_indices: torch.Tensor
     prefix_len: int
@@ -578,6 +605,79 @@ class _PendingReceive(msgspec.Struct, frozen=True):
     move_epoch: int
     page_size: int
     refresh: Callable[[], Tuple[Any, Optional[List]]]
+
+
+def _stage_payload_to_host(payload):
+    if isinstance(payload, torch.Tensor):
+        if payload.numel() == 0:
+            return torch.empty(payload.shape, dtype=payload.dtype).numpy()
+        src = payload if payload.is_contiguous() else payload.contiguous()
+        host = torch.empty(src.shape, dtype=src.dtype, pin_memory=True)
+        host.copy_(src, non_blocking=True)
+        return host.numpy()
+    if isinstance(payload, (list, tuple)):
+        return type(payload)(_stage_payload_to_host(item) for item in payload)
+    return payload
+
+
+class _AsyncMetadataSender:
+    """Single-threaded FIFO worker offloading ZMQ send_metadata off the scheduler."""
+
+    def __init__(self, max_pending: int = 16) -> None:
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        # Bound outstanding sends while always leaving room for the stop sentinel.
+        self._pending_slots = threading.BoundedSemaphore(max_pending)
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def submit(self, receiver: CommonKVReceiver, args: tuple, kwargs: dict) -> None:
+        if receiver._is_send_cancelled():
+            return
+        with self._lock:
+            if not self._closed and self._pending_slots.acquire(blocking=False):
+                if self._thread is None:
+                    self._thread = threading.Thread(
+                        target=self._run,
+                        name="disagg-decode-metadata-sender",
+                        daemon=True,
+                    )
+                    self._thread.start()
+                # Mark published before the worker can send so abort can arm drain.
+                receiver.init_time = time.time()
+                self._queue.put((receiver, args, kwargs))
+                return
+        # Restore inline backpressure when the worker is saturated or closed.
+        receiver.send_metadata(*args, **kwargs)
+
+    def close(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            thread = self._thread
+            self._thread = None
+            if thread is not None:
+                self._queue.put(None)
+        if thread is not None and threading.current_thread() is not thread:
+            thread.join(timeout=timeout)
+
+    def _run(self) -> None:
+        while (item := self._queue.get()) is not None:
+            receiver, args, kwargs = item
+            try:
+                if not receiver._is_send_cancelled():
+                    receiver.send_metadata(*args, **kwargs, timeout_started=True)
+            except Exception as e:
+                logger.exception(
+                    "Async send_metadata failed for bootstrap_room=%s",
+                    receiver.bootstrap_room,
+                )
+                receiver._record_async_failure(f"Async send_metadata failed: {e}")
+            finally:
+                # Drop pinned payloads before freeing a slot or waiting for more work.
+                del item, args, kwargs, receiver
+                self._pending_slots.release()
 
 
 class DecodePreallocQueue(DecodeHiCachePreallocMixin):
@@ -638,25 +738,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.host_reserved_tokens = 0
         self.host_window_entries = []
         self.gloo_group = parallel.attn_tp_group.cpu_group
+        self._device_module = scheduler.device_module
         # Destinations published or deferred, but not yet on the transfer queue.
         self._num_published_destinations = 0
-        # A page-index readback on the WAR-fenced schedule stream would wait on the
-        # in-flight forward, so publish on the next call, off that stream.
-        self._defer_publish = (
-            envs.SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH.get()
-            and get_schedule().launches_before_result
-            and not scheduler.enable_hisparse
-            # Staging registers a room only at publish but polls every queued request.
-            and not transfer_queue.enable_staging
-            and torch.cuda.is_available()
-            and is_war_barrier_enabled()
+        self._defer_publish = _resolve_defer_publish(
+            enable_hisparse=scheduler.enable_hisparse,
+            enable_staging=transfer_queue.enable_staging,
+            device_available=self._device_module.is_available(),
         )
+        if parallel.tp_rank == 0:
+            logger.info(
+                "Decode deferred destination publish: %s",
+                "enabled" if self._defer_publish else "disabled",
+            )
         self._pending_publish: List[_PendingPublish] = []
-        # Assumes nothing else in-process draws priority -1 (true for srt on CUDA),
-        # so this cannot alias a stream that waits on the forward; on ROCm,
+        # Assumes nothing else in-process draws priority -1 (true for srt on CUDA
+        # and XPU), so this cannot alias a stream that waits on the forward; on ROCm,
         # high-priority NCCL streams share the pool, a slot repeating every 32 draws.
         self._publish_stream = (
-            torch.cuda.Stream(priority=-1) if self._defer_publish else None
+            self._device_module.Stream(priority=-1) if self._defer_publish else None
         )
         self.tp_rank = parallel.tp_rank
         self.gpu_id = gpu_id
@@ -1366,7 +1466,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             self._ensure_last_attempt_time[bootstrap_addr] = now
 
-            if self.kv_manager.try_ensure_parallel_info(bootstrap_addr):
+            try:
+                info_ready = self.kv_manager.try_ensure_parallel_info(bootstrap_addr)
+            except PeerIncompatibilityError as e:
+                logger.error("Incompatible prefill peer %s: %s", bootstrap_addr, e)
+                for decode_req in reqs:
+                    decode_req.awaiting_prefill_dp_rank = False
+                    if decode_req.kv_receiver is not None:
+                        decode_req.kv_receiver.abort()
+                self._ensure_last_attempt_time.pop(bootstrap_addr, None)
+                continue
+
+            if info_ready:
                 if bootstrap_addr in self._ensure_last_attempt_time:
                     del self._ensure_last_attempt_time[bootstrap_addr]
                 ready[bootstrap_addr] = reqs
@@ -1501,6 +1612,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req, prefill_dp_rank in resolved:
             self._init_receiver(decode_req, prefill_dp_rank)
 
+    def _max_prealloc_per_step(self) -> int:
+        """Maximum device preallocations admitted in one step (0 = unlimited)."""
+        return 0
+
+    def _try_preallocate_batch(
+        self,
+        *,
+        queue: List[DecodeRequest],
+        indices_to_remove: set[int],
+        rids_to_check: Optional[set[str]],
+        max_prealloc_per_step: int,
+        scan: _ReceiveScan,
+    ) -> Optional[List[DecodeRequest]]:
+        """Optional batched preallocation fast path; return None for per-request loop."""
+        return None
+
     def move_preallocated(
         self,
         dst: ReqList,
@@ -1569,6 +1696,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # Then, preallocate the remaining requests if possible
         self.host_pool_blocked = False
+        max_prealloc_per_step = self._max_prealloc_per_step()
+        batched_preallocated = self._try_preallocate_batch(
+            queue=queue,
+            indices_to_remove=indices_to_remove,
+            rids_to_check=rids_to_check,
+            max_prealloc_per_step=max_prealloc_per_step,
+            scan=scan,
+        )
+        if batched_preallocated is not None:
+            preallocated_reqs.extend(batched_preallocated)
+            scan.device_count += len(batched_preallocated)
+            queue = []
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
@@ -1578,6 +1717,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             if not decode_req.waiting_for_input:
                 continue
+
+            if max_prealloc_per_step > 0 and scan.device_count >= max_prealloc_per_step:
+                break
 
             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
                 break
@@ -1687,7 +1829,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # A take of pages a forward may still use (freed while it ran)
                 # queued its wait for that forward on this stream first, so this
                 # event, and the readback the publish gates on it, follow it.
-                allocated = torch.cuda.Event()
+                allocated = self._device_module.Event()
                 allocated.record()
                 storage = self._storage()
                 # The publish reads these rows' ids back later, off the
@@ -1773,8 +1915,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             else:
                 # A page move since the allocation rebinds these ids on the
                 # schedule stream: read them back after it.
-                self._publish_stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(self._publish_stream):
+                self._publish_stream.wait_stream(self._device_module.current_stream())
+            # End the prealloc hold before publishing so _send_kv_metadata can
+            # either record the peer transfer or take a single fresh readback hold.
+            storage.end_receive_hold(entry.decode_req.req)
+            with self._device_module.stream(self._publish_stream):
                 self._publish_destination(
                     decode_req=entry.decode_req,
                     dst_kv_indices=entry.dst_kv_indices,
@@ -1783,13 +1928,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     fill_len=entry.fill_len,
                     metadata_buffer_preassigned=True,
                 )
-            # The publish recorded the rows' transfer: the hold has done its part.
-            storage.end_receive_hold(entry.decode_req.req)
             # The publish counted it again; the transfer queue has held it since.
             self.note_destinations_queued(1)
         # Order the publish stream's writes (e.g. request-state clears) before
         # later schedule-stream work, which the forwards wait on.
-        torch.cuda.current_stream().wait_stream(self._publish_stream)
+        self._device_module.current_stream().wait_stream(self._publish_stream)
 
     def state_transfer_payloads(
         self,
@@ -1797,7 +1940,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         *,
         total_prefix_len: int,
         seq_len: int,
-        mamba_on_device: bool = False,
+        on_device: bool = False,
     ) -> List:
         """One transfer payload per registered state entry: the rows of req
         that prefill writes past total_prefix_len, up to seq_len. The KV
@@ -1812,7 +1955,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     req.kv.req_pool_idx
                 ]
             )
-            return [indices if mamba_on_device else indices.cpu().numpy()]
+            return [indices if on_device else indices.cpu().numpy()]
 
         def _swa_payload(sub_pool=None):
             storage = kv_storage_of(
@@ -1826,7 +1969,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 token_start=total_prefix_len,
                 token_boundary=seq_len,
             )
-            return resume.unit_ids.cpu().numpy()
+            return resume.unit_ids if on_device else resume.unit_ids.cpu().numpy()
 
         def _full_kv_pages_payload():
             kv_indices_full = self.req_to_token_pool.req_to_token[
@@ -1834,18 +1977,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ]
             # Indexer lives on device pool; always use device page_size
             device_page_size = self.token_to_kv_pool.page_size
-            return kv_to_page_indices(kv_indices_full, device_page_size)
+            return kv_to_page_indices(
+                kv_indices_full, device_page_size, on_device=on_device
+            )
 
-        def _block_scale_suffix_payload():
-            # Mirror of prefill's _block_scale_suffix_payload: the cached prefix
-            # keeps the block scales of its own pages; only the pages past
-            # decode_prefix_len receive scales.
+        def _kv_suffix_pages_payload():
+            # Block scales and full-band labels follow the KV pages past
+            # the page-aligned prefix already cached on decode.
             return suffix_page_indices(
                 self.req_to_token_pool.req_to_token,
                 req.kv.req_pool_idx,
                 total_prefix_len,
                 seq_len,
                 self.token_to_kv_pool.page_size,
+                on_device=on_device,
             )
 
         def _minimax_payload():
@@ -1853,6 +1998,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
                 page_size=self.token_to_kv_pool.page_size,
                 prefix_len=total_prefix_len,
+                on_device=on_device,
             )
 
         def _dsa_pages_payload():
@@ -1865,6 +2011,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 total_prefix_len,
                 seq_len,
                 dsa_index_k_page_tokens(self.token_to_kv_pool.page_size),
+                on_device=on_device,
             )
 
         def _dsa_tail_payload():
@@ -1922,7 +2069,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.CORRECTOR_RING: _corrector_ring_payload,
             StateType.DSV4_REQUEST_STATE: _request_state_payload,
             StateType.REQUEST_ROW: _request_row_payload,
-            StateType.BLOCK_SCALE: _block_scale_suffix_payload,
+            StateType.BLOCK_SCALE: _kv_suffix_pages_payload,
             StateType.BLOCK_SCALE_SWA: _swa_payload,
         }
         if _is_npu and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
@@ -1944,6 +2091,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.kv_manager.kv_args.state_types,
             payloads,
             _swa_payload,
+            suffix_payload=_kv_suffix_pages_payload,
         )
 
     def _publish_destination(
@@ -1983,12 +2131,26 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         seq_len = fill_len
 
         state_types = self.kv_manager.kv_args.state_types
-        non_blocking_metadata = (
-            self.transfer_queue.enable_staging
-            and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+        non_blocking_state_types = set(state_types) <= {
+            StateType.MAMBA,
+            StateType.SWA,
+        }
+        # Under deferred publish, `_publish_stream` is gated behind `entry.allocated`
+        # (which follows an in-flight forward whenever pages were reused). A blocking
+        # `.cpu()` readback on `_publish_stream` stalls the scheduler CPU thread for
+        # the full forward duration; async pinned D2H + `readback_ready` avoids it.
+        deferred_non_blocking = (
+            self._defer_publish
+            and metadata_buffer_preassigned
+            and kv_indices.is_cuda
+            and not self.scheduler.enable_hisparse
+            and non_blocking_state_types
+            and not _is_fake_transfer(decode_req.req)
+        )
+        non_blocking_metadata = deferred_non_blocking or (
+            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and not self.scheduler.enable_hisparse
             and torch.cuda.is_available()
-            and set(state_types) <= {StateType.MAMBA}
             and not _is_fake_transfer(decode_req.req)
         )
 
@@ -1996,7 +2158,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             decode_req.req,
             total_prefix_len=total_prefix_len,
             seq_len=seq_len,
-            mamba_on_device=non_blocking_metadata,
+            on_device=non_blocking_metadata,
         )
 
         device_page_indices = None
@@ -2047,7 +2209,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.req,
                 total_prefix_len=total_prefix_len,
                 seq_len=seq_len,
-                mamba_on_device=non_blocking_metadata,
+                on_device=False,
             )
 
         reset_state = None
@@ -2105,28 +2267,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         storage.end_receive_hold(decode_req.req)
         return page_indices, metadata_index, state_indices
 
-    def _send_waits_for_forward(self, *, non_blocking: bool, to_device: bool) -> bool:
-        """Whether the send waits for the forward in flight: under overlap, for a
-        device destination without a pinned readback or a deferred publish."""
-        return (
-            get_schedule().launches_before_result
-            and not self._defer_publish
-            and to_device
-            and not non_blocking
-        )
-
     def _reset_before_send(
-        self, reset_state: Callable[[], None], *, held: bool
+        self, reset_state: Callable[[], None], *, on_forward_stream: bool
     ) -> None:
         """Run ``reset_state`` after the row's previous owner, before the peer.
 
-        Under overlap the previous owner may still have a forward in flight, so a
-        held send resets on the forward stream, before the event it waits for.
+        Under overlap the previous owner may still have a forward in flight.
+        For a device destination published in this iteration, reset on the
+        forward stream before recording the event that gates the send.
         Otherwise none is left: a deferred publish runs an iteration after its
         allocation, without overlap forwards run on this stream, and under PP a
         row is freed only after its owner's result (`d2h_event`, behind this
         stage's forward via `launch_event`)."""
-        if not held:
+        if not on_forward_stream:
             reset_state()
             return
         with self.scheduler.device_module.stream(self.scheduler.forward_stream):
@@ -2154,42 +2307,37 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.req_to_metadata_buffer_idx_allocator.alloc()
             )
         assert decode_req.metadata_buffer_index is not None
-        # A pinned readback fences the forward only after the reset.
-        assert reset_state is None or not non_blocking
         to_device = metadata_kwargs.get("destination") != KVTransferDestination.HOST
-        held = self._send_waits_for_forward(
-            non_blocking=non_blocking, to_device=to_device
+        if non_blocking:
+            assert to_device and receive_rows is not None and refresh is not None
+        wait_for_forward = (
+            get_schedule().launches_before_result
+            and not self._defer_publish
+            and to_device
         )
+        held = wait_for_forward and not non_blocking
         if reset_state is not None:
-            self._reset_before_send(reset_state, held=held)
+            self._reset_before_send(reset_state, on_forward_stream=wait_for_forward)
         readback_ready = None
         if non_blocking:
-
-            def to_host(indices):
-                host = torch.empty(indices.shape, dtype=indices.dtype, pin_memory=True)
-                host.copy_(indices, non_blocking=True)
-                return host.numpy()
-
-            # The receive is recorded by the device ids: the host copies are
-            # read only once the readback is done.
-            device_pages = (kv_indices[::page_size] // page_size).int()
-            device_state_indices = state_indices
-            page_indices = to_host(device_pages)
-            state_indices = [
-                [to_host(indices) for indices in payload] for payload in state_indices
-            ]
+            # Hold the rows until readback finishes, then record them by host ids.
+            device_pages = self._transfer_page_indices_on_device(
+                decode_req, kv_indices, page_size
+            )
+            page_indices = _stage_payload_to_host(device_pages)
+            state_indices = _stage_payload_to_host(state_indices)
             # Fence both the D2H and the prior forward before exposing reused pages.
-            if get_schedule().launches_before_result:
-                forward_done = self.scheduler.device_module.Event()
+            device_module = self.scheduler.device_module
+            if wait_for_forward:
+                forward_done = device_module.Event()
                 forward_done.record(stream=self.scheduler.forward_stream)
-                torch.cuda.current_stream().wait_event(forward_done)
-            readback_ready = torch.cuda.Event()
+                device_module.current_stream().wait_event(forward_done)
+            readback_ready = device_module.Event()
             readback_ready.record()
         else:
             page_indices = self._transfer_page_indices(
                 decode_req, kv_indices, page_size
             )
-            device_pages, device_state_indices = page_indices, state_indices
             if (
                 reset_state is not None
                 and not held
@@ -2204,7 +2352,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # given, and prefill's RDMA follows no stream: send once it is done.
             ready = self.scheduler.device_module.Event()
             ready.record(stream=self.scheduler.forward_stream)
-        if held and receive_rows is not None and refresh is not None:
+        if (
+            ready is not None
+            and to_device
+            and receive_rows is not None
+            and refresh is not None
+        ):
             storage = self._storage()
             storage.hold_receive_rows(
                 decode_req.req,
@@ -2216,9 +2369,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 move_epoch=storage.move_epoch(), page_size=page_size, refresh=refresh
             )
         elif to_device:
-            self._record_receive(
-                decode_req, device_pages, page_size, device_state_indices
-            )
+            self._record_receive(decode_req, page_indices, page_size, state_indices)
         if (
             metadata_kwargs.get("destination") != KVTransferDestination.HOST
             and self.transfer_queue.enable_staging
@@ -2234,7 +2385,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if ready is not None:
             decode_req.pending_metadata = (ready, args, metadata_kwargs)
         else:
-            decode_req.kv_receiver.send_metadata(*args, **metadata_kwargs)
+            self.transfer_queue.dispatch_send_metadata(
+                decode_req, args, metadata_kwargs
+            )
         if (
             decode_req.is_rebootstrap
             and get_disagg().disaggregation_decode_allocation_policy == "early"
@@ -2374,18 +2527,34 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         restore_tokens: int = 0,
     ) -> DecodeLoad:
         running = self.scheduler.running_batch.reqs
-        transfers = sum(not r.host_staged for r in self.transfer_queue.queue.items())
-        return DecodeLoad(
+        transfers = [
+            decode_req.req
+            for decode_req in self.transfer_queue.queue.items()
+            if not decode_req.host_staged
+        ]
+        prebuilt = self._prebuilt_reqs()
+        load = DecodeLoad(
             active=len(running)
-            + transfers
+            + len(transfers)
             + len(self.scheduler.waiting_queue)
             + extra_reserved_reqs,
-            prebuilt=self._prebuilt_req_count(),
+            prebuilt=len(prebuilt),
             running=running,
             retracted=self.retracted_queue if credit is not None else (),
             credit=credit,
             restore_tokens=restore_tokens,
         )
+        if get_disagg().disaggregation_decode_retraction_backup == "none":
+            load.max_running = self.scheduler.max_running_requests
+            load.unreleased = self.transfer_queue.num_pending_deferred_releases()
+            # The takes of this pass (`extra_reserved_reqs`) are not yet listed.
+            load.held = (
+                *running,
+                *transfers,
+                *self.scheduler.waiting_queue,
+                *prebuilt,
+            )
+        return load
 
     def _admission_budget(
         self,
@@ -2401,18 +2570,31 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         return self.preallocator.budget(load, clip=CLIP_MAX_NEW_TOKEN)
 
-    def _prebuilt_req_count(self) -> int:
+    def _prebuilt_reqs(self) -> Sequence[Req]:
         # A just-finished prebuilt batch is temporarily absent from every queue.
         last_batch = self.scheduler.last_batch
         if last_batch and last_batch.forward_mode.is_prebuilt():
-            return len(last_batch.reqs)
-        return 0
+            return last_batch.reqs
+        return ()
 
     def _transfer_page_indices(
         self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int
     ) -> np.ndarray:
         # int32 for ZMQ serialization -- from_zmq reads np.int32.
         return kv_to_page_indices(kv_indices, page_size).astype(np.int32)
+
+    def _transfer_page_indices_on_device(
+        self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int
+    ) -> torch.Tensor | np.ndarray:
+        """Device-side int32 page ids for non-blocking pinned readback, or
+        host page ids when a subclass overrides ``_transfer_page_indices``."""
+        if (
+            type(self)._transfer_page_indices
+            is DecodePreallocQueue._transfer_page_indices
+            and "_transfer_page_indices" not in self.__dict__
+        ):
+            return (kv_indices[::page_size] // page_size).int()
+        return self._transfer_page_indices(decode_req, kv_indices, page_size)
 
     def _reset_window_floors(self, req: Req) -> None:
         for window in (self.draft_kv_ring, self.corrector_context):
@@ -2481,6 +2663,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
 
     enable_host_receive: bool = False
+    enable_staging: bool = False
+    _metadata_sender: Optional[_AsyncMetadataSender] = None
+    _on_disagg_decode_commit = None
 
     def __init__(
         self,
@@ -2508,6 +2693,17 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             get_disagg().disaggregation_decode_host_receive_threshold < 1
         )
         self.tree_cache = tree_cache
+        full_pool = tree_cache.token_to_kv_pool_allocator.get_kvcache()
+        if isinstance(full_pool, HybridLinearKVPool):
+            full_pool = full_pool.full_kv_pool
+        tail_cache = (
+            full_pool.request_tail_cache
+            if isinstance(full_pool, DSATokenToKVPool)
+            else None
+        )
+        self._on_disagg_decode_commit = (
+            tail_cache.on_disagg_decode_commit if tail_cache is not None else None
+        )
         self.spec_algorithm = scheduler.spec_algorithm
         # Prefill layouts whose digests cannot be compared, logged once each.
         self._skipped_checksum_signatures: set = set()
@@ -2577,6 +2773,32 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
         return False
 
+    def _stamp_canary_labels(
+        self, req: Req, *, first_output_id: int, committed_prefix: int
+    ) -> None:
+        """Recreate the labels a real prefill transfer would have supplied."""
+        canary = self.scheduler.tp_worker.model_runner.canary_manager
+        if canary is None:
+            return
+
+        from sglang.srt.kv_canary.pd_labels import stamp_fake_transfer_handoff
+
+        stamp_fake_transfer_handoff(
+            req=req,
+            committed_prefix=committed_prefix,
+            first_output_id=first_output_id,
+            storage=kv_storage_of(
+                self.tree_cache.req_to_token_pool,
+                self.tree_cache.token_to_kv_pool_allocator,
+            ),
+            target_canary=canary,
+            draft_worker=self.scheduler.spec_worker,
+        )
+
+    def _spec_uses_metadata_tensors(self) -> bool:
+        """Whether speculative decoding consumes topk/hidden-state metadata."""
+        return not self.spec_algorithm.is_none()
+
     def _commit_transfer_to_req(self, decode_req: DecodeRequest):
         # Keep the checksum before the metadata slot is freed; it is verified
         # when the request enters a batch.
@@ -2586,6 +2808,88 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             decode_req.req.expected_kv_checksum = (
                 digest if self._kv_checksum_comparable(signature) else 0
             )
+        req = decode_req.req
+        mb = self.metadata_buffers
+        if (
+            isinstance(mb, MetadataBuffers)
+            and not _is_fake_transfer(req)
+            and not decode_req.is_rebootstrap
+            and not req.return_logprob
+            and not req.return_sampling_mask
+            and not self._spec_uses_metadata_tensors()
+            and self._on_disagg_decode_commit is None
+        ):
+            # Fast path: read only the scalars needed from the pinned CPU
+            # metadata row before the slot is released, avoiding 10x .clone()
+            # on unused logprob / speculative / hidden-state buffers.
+            actual_room = int(mb.bootstrap_room[idx, 0].item())
+            expected_room = req.bootstrap_room if req.bootstrap_room is not None else 0
+            if actual_room == 0:
+                logger.error(
+                    f"Metadata unexpectedly not ready after readiness gate: "
+                    f"request {req.rid}, bootstrap_room={expected_room}, "
+                    f"metadata_buffer_index={idx}"
+                )
+                prepare_abort(
+                    req,
+                    "Metadata unexpectedly not ready after readiness gate "
+                    "(bootstrap_room=0)",
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                return
+            if actual_room != expected_room:
+                error_msg = (
+                    f"Context corruption detected: Request {req.rid} "
+                    f"(bootstrap_room={expected_room}) received metadata from "
+                    f"bootstrap_room={actual_room}. "
+                    f"Metadata buffer index: {idx}. "
+                    f"This indicates metadata buffer index collision."
+                )
+                logger.error(error_msg)
+                prepare_abort(
+                    req,
+                    "Metadata corruption detected - bootstrap_room mismatch",
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                return
+
+            self._commit_hicache_local_restore_to_req(decode_req)
+            committed_output_id = int(mb.output_ids[idx, 0].item())
+            customized_info = mb.get_customized_info(idx)
+            if customized_info is not None:
+                if req.customized_info is None:
+                    req.customized_info = {}
+                for key, values in customized_info.items():
+                    req.customized_info.setdefault(key, []).extend(values)
+            self.scheduler.batch_result_processor.commit_handoff_token(
+                req,
+                committed_output_id,
+                logprob_token_id=None,
+                logprob=None,
+                top_logprobs_val=None,
+                top_logprobs_idx=None,
+                sampling_mask_idx=None,
+                sampling_mask_logprobs=None,
+            )
+            ct = mb.cached_tokens[idx, :7].tolist()
+            req.cached_tokens = ct[0]
+            req.already_computed = ct[0]
+            req.cached_tokens_device = ct[1]
+            req.cached_tokens_host = ct[2]
+            req.cached_tokens_storage = ct[3]
+            req.mm_image_tokens = ct[4]
+            req.mm_audio_tokens = ct[5]
+            req.mm_video_tokens = ct[6]
+            req.mm_token_counts_ready = True
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            req.time_stats.set_wait_queue_entry_time()
+            return
+
         (
             output_id,
             cached_tokens,
@@ -2611,7 +2915,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             else 0
         )
 
-        if _is_fake_transfer(decode_req.req):
+        is_fake = _is_fake_transfer(decode_req.req)
+        if is_fake:
             pass
         elif actual_room == 0:
             # Should never happen: _poll_with_metadata_gate already confirmed
@@ -2652,6 +2957,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
 
         self._commit_hicache_local_restore_to_req(decode_req)
+        if self._on_disagg_decode_commit is not None:
+            self._on_disagg_decode_commit(
+                slot=decode_req.req.kv.req_pool_idx,
+                seq_len=pre_alloc_fill_len(decode_req.req),
+                is_fake_transfer=is_fake,
+            )
 
         # Case 3: Success - commit the transfer
         # A rebootstrap resumes from its last output id, already committed; the
@@ -2660,9 +2971,19 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if resumes_output:
             assert len(decode_req.req.output_ids) > 0, decode_req.req.rid
         else:
-            if _is_fake_transfer(decode_req.req):
+            if is_fake:
                 committed_output_id = _generate_fake_prefill_handoff_output_id(
                     decode_req.req
+                )
+                self._stamp_canary_labels(
+                    decode_req.req,
+                    first_output_id=committed_output_id,
+                    # The prefix the bootstrap committed: rows the decode held.
+                    committed_prefix=(
+                        0
+                        if decode_req.prefix_match is None
+                        else decode_req.prefix_match.decode_prefix_len
+                    ),
                 )
             else:
                 committed_output_id = output_id[0].item()
@@ -2788,6 +3109,32 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         transferred_reqs, _ = self.move_transferred_with_outcomes(dst)
         return transferred_reqs
 
+    def close(self) -> None:
+        sender = self._metadata_sender
+        self._metadata_sender = None
+        if sender is not None:
+            sender.close()
+
+    def dispatch_send_metadata(
+        self, decode_req: DecodeRequest, args: tuple, kwargs: dict
+    ) -> None:
+        receiver = decode_req.kv_receiver
+        if (
+            envs.SGLANG_ENABLE_DISAGG_DECODE_ASYNC_SEND_METADATA.get()
+            and not decode_req.is_rebootstrap
+            and not self.enable_staging
+            and kwargs.get("destination", KVTransferDestination.DEVICE)
+            == KVTransferDestination.DEVICE
+            and isinstance(receiver, CommonKVReceiver)
+            and receiver.bootstrap_infos is not None
+        ):
+            if not receiver._is_send_cancelled():
+                if self._metadata_sender is None:
+                    self._metadata_sender = _AsyncMetadataSender()
+                self._metadata_sender.submit(receiver, args, kwargs)
+            return
+        receiver.send_metadata(*args, **kwargs)
+
     def publish_pending_metadata(self, polls: Optional[List[int]] = None) -> None:
         pending = []
         ready = []
@@ -2813,7 +3160,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                             decode_req, args
                         )
                     )
-                decode_req.kv_receiver.send_metadata(*args, **kwargs)
+                self.dispatch_send_metadata(decode_req, args, kwargs)
                 if (
                     decode_req.is_rebootstrap
                     and get_disagg().disaggregation_decode_allocation_policy == "early"
@@ -3004,6 +3351,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 # Unregister first: a chunk scattered for a room still registered
                 # would index the row the release clears, i.e. other requests' KV.
                 self._unregister_staging_room(decode_req.req.bootstrap_room)
+                decode_req.pending_metadata = None
+                decode_req.pending_receive = None
                 self.request_retirer.release(decode_req.req, checkpoint=False)
                 receiver = decode_req.kv_receiver
                 receiver.clear()
@@ -3345,13 +3694,15 @@ class SchedulerDisaggregationDecodeMixin:
             if batch:
                 with _decode_span(name="forward", step=self.forward_ct + 1):
                     batch_result = self.run_batch(batch)
-                # Allocation may read page indices back to the host. Submit it
-                # before the scheduler's WAR wait, after launching this forward,
-                # unless batch selection retracted a request onto retracted_queue.
-                if prealloc_now:
+                # A sweep can still be reading the window mapping that
+                # allocation evicts. Keep the ordinary overlap otherwise.
+                late_read = self._consume_canary_late_shared_read()
+                if prealloc_now and not late_read:
                     self._preallocate_new_requests()
                 with _decode_span(name="queue_result", step=batch.forward_iter):
-                    self._apply_war_barrier()
+                    self._apply_war_barrier(canary_late_read=late_read)
+                    if prealloc_now and late_read:
+                        self._preallocate_new_requests()
                     self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
                 if prealloc_now:
@@ -3414,6 +3765,8 @@ class SchedulerDisaggregationDecodeMixin:
                         running_batch.hisparse_coordinator = self.hisparse_coordinator
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
+                    if self.sort_running_longest_kv_first:
+                        running_batch.sort_longest_kv_first()
 
         ret = None
         if not running_batch.is_empty():
@@ -3473,16 +3826,15 @@ class SchedulerDisaggregationDecodeMixin:
             if get_exec().features.enable_watermark:
                 seed_pd_watermark(
                     self.tp_worker.model_runner.watermark,
-                    batch.reqs,
-                    self.sampling_params_pool.watermark_candidates_host,
+                    self.sampling_params_pool.watermark_candidates(batch.reqs),
                 )
             batch.process_prebuilt(self.future_map)
         if nonblocking:
             batch.req_pool_indices.record_stream(self.forward_stream)
             batch.seq_lens.record_stream(self.forward_stream)
-        if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
+        if self.spec_algorithm.is_ngram() and self.spec_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
-            self.draft_worker.insert_prompt_tails(batch)
+            self.spec_worker.insert_prompt_tails(batch)
         return batch
 
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:
@@ -3636,6 +3988,15 @@ class SchedulerDisaggregationDecodeMixin:
             if num_not_used_batch <= 0:
                 return None
 
+        admit_cap = self.disagg_decode_admit_cap
+        if admit_cap is not None:
+            admit_cap.front_resumed(self.waiting_queue)
+            num_not_used_batch = admit_cap.allowance(
+                waiting_queue=self.waiting_queue,
+                running_reqs=running_batch.reqs,
+                free_slots=num_not_used_batch,
+            )
+
         # pop req from waiting queue
         can_run_list: List[Req] = []
 
@@ -3664,6 +4025,8 @@ class SchedulerDisaggregationDecodeMixin:
                 if req.kv.kv_committed_len is not None:
                     req.extend_end = req.kv.kv_committed_len
 
+        if admit_cap is not None:
+            admit_cap.on_admitted(can_run_list)
         if len(can_run_list) == 0:
             return None
         # They run from here on; one the checksum or the prebuilt result ends

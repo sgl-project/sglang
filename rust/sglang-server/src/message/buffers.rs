@@ -30,7 +30,8 @@ pub enum DType {
     U64,
     /// Raw BF16 bits; Python reinterprets them without a copy.
     U16,
-    /// Opaque bytes -- a msgpack sidecar for structured scalars.
+    /// Bytes: a msgpack sidecar for structured scalars, or a u8 feature
+    /// tensor (`TensorData::U8`).
     U8,
 }
 
