@@ -9,10 +9,7 @@ from typing import TYPE_CHECKING
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.kv_cache_dtype import (
-    QUANT_MODE_MXFP4,
-    QUANT_MODE_MXFP8,
-)
+from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_MXFP4, QUANT_MODE_MXFP8
 from sglang.srt.utils.common import ceil_div
 
 if TYPE_CHECKING:
@@ -82,12 +79,14 @@ class BudgetPlan:
         prefill_workspace_tokens: int = 0,
         resident_rows: int | None = None,
         uses_fp8_kv: bool = False,
+        shared_decode_pool: bool = False,
     ) -> None:
         resident_rows = request_rows if resident_rows is None else resident_rows
         if not 1 <= resident_rows <= request_rows:
             raise ValueError("Resident rows must be between 1 and request rows.")
         self.request_rows = request_rows
         self.resident_rows = resident_rows
+        self.shared_decode_pool = shared_decode_pool
         self.uses_fp8_kv = uses_fp8_kv
         self.context_len = context_len
         self.num_layers = num_layers
@@ -319,6 +318,7 @@ def resolve_sparse_kv_budget(
     max_query_width: int = 1,
     prefill_workspace_tokens: int = 0,
     resident_rows: int | None = None,
+    shared_decode_pool: bool = False,
 ) -> BudgetPlan:
     """Resolve and validate native persistent allocations before pool sizing."""
     kv_lora_rank = model_config.kv_lora_rank
@@ -338,12 +338,10 @@ def resolve_sparse_kv_budget(
             index_head_dim=index_head_dim,
             page_size=page_size,
         )
-        if (
-            top_k != 2048
-            or context_len > 262144
-            or copy_sfa_query_heads not in (8, 16, 32, 64, 128)
-        ):
-            raise ValueError("Invalid FP8 KV geometry on arch35.")
+        if top_k != 2048 or copy_sfa_query_heads not in (8, 16, 32, 64, 128):
+            raise ValueError(
+                f"Invalid FP8 KV geometry on arch35: {top_k=}, {copy_sfa_query_heads=}."
+            )
     elif (
         kv_dtype != torch.bfloat16
         or kv_bytes_per_token
@@ -379,6 +377,7 @@ def resolve_sparse_kv_budget(
         index_head_dim=index_head_dim,
         prefill_workspace_tokens=prefill_workspace_tokens,
         uses_fp8_kv=uses_fp8_kv,
+        shared_decode_pool=shared_decode_pool,
     )
 
 

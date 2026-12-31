@@ -17,27 +17,35 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
+import time
 from abc import ABC, abstractmethod
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 
+from sglang.srt.arg_groups.cuda_graph_hook import (
+    generate_prefill_cuda_graph_batch_sizes,
+)
 from sglang.srt.batch_overlap.two_batch_overlap import TboCudaGraphRunnerPlugin
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.cp.padding import get_cp_padding_align_size
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     dp_capacity_for,
     require_attn_tp_gather,
     require_gathered_buffer,
+    require_mlp_sync,
     require_mlp_tp_gather,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     NgramEmbeddingInfo,
@@ -54,7 +62,9 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
     attach_flashinfer_managed_autotune_cache,
     autotune_dummy_run_ctx,
     is_flashinfer_autotune_replay_only,
+    is_solo_elastic_ep_joiner_warmup,
     maybe_flashinfer_autotune_extend,
+    maybe_load_flashinfer_autotune_cache,
     run_flashinfer_autotune_forward,
     should_run_flashinfer_tuning_pass,
 )
@@ -63,11 +73,14 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_flags,
+    get_forward,
     get_parallel,
+    get_schedule,
+    max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import create_dummy_verify_input
-from sglang.srt.utils import empty_context, log_info_on_rank0
+from sglang.srt.utils import ceil_align, empty_context, log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.graph_memory_usage import GraphCaptureUsage
@@ -320,23 +333,104 @@ class BaseRunner(ABC):
                     "_autotune_buffers() must return a reusable buffer set for autotune"
                 )
                 self._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
+                del buffers
                 maybe_flashinfer_autotune_extend(
                     self, decode_num_tokens=self._decode_autotune_num_tokens(batch_size)
                 )
+        elif is_solo_elastic_ep_joiner_warmup(self.model_runner):
+            maybe_load_flashinfer_autotune_cache(self.model_runner)
 
-        if (
+        if self.pp_size > 1:
+            self._warmup_pp_kernels()
+        self._warmup_vision_encoder()
+
+    def _warmup_pp_kernels(self) -> None:
+        from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
+
+        mr = self.model_runner
+        disagg = get_disagg().disaggregation_mode
+        align = get_cp_padding_align_size()
+        if require_mlp_sync():
+            align = math.lcm(align, self.attn_tp_size)
+
+        runs = []
+        warmup_deep_gemm = (
             envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()
             and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and get_parallel().pp_size > 1
             and not mr.spec_algorithm.is_speculative()
+        )
+        if warmup_deep_gemm:
+            # Cover DeepGEMM split counts down to one split at 64 rows per SM.
+            sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+            sizes = (1, 128, max(sms // 8, 2) * 64, max(sms // 4, 4) * 64, sms * 64)
+            for bs in sorted({ceil_align(n, align) for n in sizes}):
+                if mr.is_generation and disagg != "prefill":
+                    runs.append((ForwardMode.DECODE, bs, None))
+                if disagg != "decode":
+                    runs.append((ForwardMode.EXTEND, bs, None))
+
+        # Dummies have no CP metadata, sharded KV allocation or active canary.
+        if (
+            disagg != "decode"
+            and mr.is_generation
+            and not mr.is_draft_worker
+            and get_exec().graph.cuda_graph_config.prefill.backend == Backend.DISABLED
+            and get_parallel().attn_cp_size == 1
+            and not get_parallel().enable_kv_cache_sharding
+            and mr.canary_manager is None
         ):
-            from sglang.srt.layers.deep_gemm_wrapper.compile_utils import (
-                pp_parallel_deep_gemm_warmup,
+            schedule = get_schedule()
+            limit = min(
+                2048,
+                mr.model_config.context_len,
+                schedule.max_total_tokens or 2048,
+                max_prefill_buffer_tokens() or schedule.max_prefill_tokens,
             )
+            # dual_gemm compiles per token count up to 16. Larger GEMMs change kernel at
+            # counts between the capture sizes, such as 33. Qwen4 has other kernels
+            # above 1024 tokens, which one long run compiles.
+            sizes = [
+                *range(1, 65),
+                *generate_prefill_cuda_graph_batch_sizes(min(limit, 512)),
+                limit,
+            ]
+            for n in sorted({ceil_align(n, align) for n in sizes}):
+                if n <= limit:
+                    runs.append((ForwardMode.EXTEND, 1, n))
 
-            pp_parallel_deep_gemm_warmup(self)
-
-        self._warmup_vision_encoder()
+        if not runs:
+            return
+        counts = {n or bs for _, bs, n in runs}
+        largest = max(counts)
+        start = time.perf_counter()
+        mr.forward_stream.wait_stream(torch.cuda.current_stream())
+        with torch.inference_mode(), torch.cuda.stream(mr.forward_stream):
+            if warmup_deep_gemm:
+                buffers = self._alloc_dummy_decode_buffers(largest)
+            else:
+                buffers = self._alloc_dummy_decode_buffers(
+                    1, num_tokens_per_req=largest, allocate_logits_buffer=False
+                )
+            for mode, bs, n in runs:
+                # The DP logits gather expects N rows but one request emits only one.
+                skip_head = autotune_dummy_run_mode(run_lm_head=False) if n else None
+                with skip_head or empty_context():
+                    self._dummy_run(
+                        batch_size=bs,
+                        forward_mode_override=mode,
+                        extend_num_tokens_per_req=n,
+                        buffers=buffers,
+                        run_ctx=get_forward().scoped(is_extend_in_batch=n is not None),
+                    )
+            torch.cuda.synchronize()
+        del buffers
+        torch.cuda.empty_cache()
+        logger.info(
+            "PP kernel warmup: %d sizes up to %d tokens in %.2f s",
+            len(counts),
+            largest,
+            time.perf_counter() - start,
+        )
 
     def _warmup_vision_encoder(self) -> None:
         mr = self.model_runner
@@ -811,6 +905,8 @@ class BaseRunner(ABC):
             return_logprob=False,
             positions=positions,
             extend_num_tokens=extend_num_tokens,
+            # Dummy EXTEND runs bypass ForwardBatch.init_new and have no token padding.
+            global_num_token_non_padded_cpu=extend_num_tokens,
             extend_seq_lens=extend_seq_lens,
             extend_prefix_lens=extend_prefix_lens,
             extend_start_loc=extend_start_loc,
@@ -860,7 +956,6 @@ class BaseRunner(ABC):
                 forward_batch.dp_padding_mode.is_max_len(),
                 global_num_tokens_cpu,
             )
-            set_is_extend_in_batch(False)
 
             kwargs = {}
             if (
@@ -888,6 +983,7 @@ class BaseRunner(ABC):
 
         torch.get_device_module(mr.device).synchronize()
         get_parallel().tp_group.barrier()
+        set_is_extend_in_batch(False)
         with forward_context(
             ForwardContext(attn_backend=mr.attn_backend), forward_batch=forward_batch
         ):

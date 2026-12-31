@@ -156,6 +156,12 @@ class SRTPlatform(DeviceMixin):
         """Optional DeepSeek V4 model operations; None keeps the native model path."""
         return None
 
+    def get_dwdp_manager_cls(self) -> type:
+        """Return the manager class used when DWDP is enabled."""
+        from sglang.srt.layers.moe.dwdp.dwdp_manager import DwdpManager
+
+        return DwdpManager
+
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.
 
