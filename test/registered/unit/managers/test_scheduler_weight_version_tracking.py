@@ -1,5 +1,5 @@
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, MagicMock, Mock, patch
@@ -7,6 +7,7 @@ from unittest.mock import DEFAULT, MagicMock, Mock, patch
 import torch
 from torch import nn
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     EndWeightUpdateReqInput,
@@ -590,7 +591,9 @@ class TestReleaseMemoryOccupation(_WeightUpdaterManagerTestBase):
         ):
             with self.subTest(tags=tags):
                 events = []
-                manager = self._manager(Mock(), session=False)
+                manager = self._manager(
+                    SimpleNamespace(model=nn.Module()), session=False
+                )
                 manager.scheduler = SimpleNamespace(
                     pause_state=SimpleNamespace(paused=False),
                     request_lists=dict,
@@ -607,10 +610,16 @@ class TestReleaseMemoryOccupation(_WeightUpdaterManagerTestBase):
                     patch.object(saver, "_memory_saver", backend, create=True),
                     patch.object(saver, "get_device_module") as device,
                     patch("torch.get_device_module") as release_device,
-                    patch.object(updater, "_export_static_state") as export,
+                    patch.object(
+                        updater,
+                        "_export_static_state",
+                        wraps=updater._export_static_state,
+                    ) as export,
                     patch.object(updater, "control_request_barrier") as barrier,
                 ):
-                    export.side_effect = lambda model: events.append("export")
+                    export.side_effect = lambda model: (
+                        events.append("export") or DEFAULT
+                    )
                     barrier.side_effect = lambda: events.append("barrier")
                     release_device.return_value.synchronize.side_effect = lambda: (
                         events.append("release_sync")
@@ -666,6 +675,96 @@ class TestResumeMemoryOccupation(_WeightUpdaterManagerTestBase):
         )
 
         self.assertEqual(req_to_token.tolist(), [[0, 0], [11, 11]])
+
+
+class TestSleepStateAudit(_WeightUpdaterManagerTestBase):
+    @contextmanager
+    def _sleep_weights(self, model, *, audit=True):
+        manager = self._manager(SimpleNamespace(model=model), session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = saver.TorchMemorySaverAdapter.create(
+            enable=False
+        )
+        with envs.SGLANG_SLEEP_STATE_AUDIT.override(audit):
+            manager.release_memory_occupation(
+                ReleaseMemoryOccupationReqInput(tags=["weights"])
+            )
+            yield
+            manager.resume_memory_occupation(
+                ResumeMemoryOccupationReqInput(tags=["weights"])
+            )
+
+    def test_disabled_skips_audit(self):
+        model = nn.Module()
+        model.register_buffer("scale", torch.ones(1))
+        model.plain = torch.ones(1)
+        with (
+            patch.object(
+                updater,
+                "_snapshot_sleep_state",
+                side_effect=AssertionError("unexpected audit"),
+            ),
+            self._sleep_weights(model, audit=False),
+        ):
+            model.scale.zero_()
+            model.plain.zero_()
+        self.assertEqual(model.scale.item(), 1)
+        self.assertEqual(model.plain.item(), 0)
+
+    def test_reports_plain_tensor_drift_without_restoring_it(self):
+        """Zeroed plain tensors must be visible even through cyclic helpers."""
+
+        class Peer:
+            __slots__ = ("counter", "owner")
+
+        model = nn.Module()
+        model.layer = nn.Linear(2, 2, bias=False)
+        layer = model.layer
+        layer.gain = torch.ones(2, 3, dtype=torch.bfloat16).t()
+        layer.tables = [{"mask": (torch.ones(2),)}]
+        layer.helper = SimpleNamespace(offset=torch.ones(1))
+        layer.helper.peer = Peer()
+        layer.helper.peer.owner = layer.helper
+        layer.helper.peer.counter = torch.tensor(1)
+        layer.lost = torch.ones(1)
+        with (
+            self.assertLogs(updater.logger, level="WARNING") as logs,
+            self._sleep_weights(model),
+        ):
+            layer.gain.zero_()
+            layer.tables[0]["mask"][0].zero_()
+            layer.helper.offset.zero_()
+            del layer.lost
+            layer.helper.peer.counter.add_(1)
+
+        report = "\n".join(logs.output)
+        self.assertEqual(len(logs.output), 5)
+        for path in ("layer.gain", "layer.tables[0]['mask'][0]", "layer.helper.offset"):
+            self.assertIn(f"path={path} status=zeroed", report)
+        self.assertEqual(report.count("all_zero=True"), 3)
+        self.assertIn("path=layer.lost status=missing", report)
+        self.assertIn("path=layer.helper.peer.counter status=changed", report)
+        self.assertIn("shape=(3, 2) dtype=torch.bfloat16", report)
+        self.assertRegex(report, r"before=[0-9a-f]{12} after=[0-9a-f]{12}")
+        self.assertFalse(layer.gain.is_contiguous())
+        self.assertEqual(layer.gain.count_nonzero().item(), 0)
+
+    def test_restored_buffers_and_updated_parameters_are_clean(self):
+        model = nn.Linear(2, 2, bias=False)
+        model.register_buffer("scale", torch.ones(1))
+        model.refs = [model.weight, model.scale]
+        model.plain = torch.ones(1)
+        with (
+            self.assertLogs(updater.logger, level="INFO") as logs,
+            self._sleep_weights(model),
+        ):
+            model.weight.detach().fill_(7)
+            model.scale.zero_()
+
+        self.assertEqual(model.scale.item(), 1)
+        self.assertTrue(model.weight.eq(7).all())
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("checked=2 changed=0", logs.output[0])
 
 
 class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):

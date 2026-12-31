@@ -197,6 +197,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE` | Enable strict memory checks while the scheduler is idle. | `true` |
 | `SGLANG_NATIVE_MOVE_KV_CACHE` | Use the native implementation to move KV cache entries. | `false` |
 | `SGLANG_MEMORY_SAVER_CUDA_GRAPH` | Allow CUDA graphs under the release/resume memory saver. | `false` |
+| `SGLANG_SLEEP_STATE_AUDIT` | Log changed, missing, or zeroed buffers and plain tensor attributes across weight release and resume. This diagnostic copies tensors to the CPU for hashing and leaves restoration unchanged. | `false` |
 | `SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION` | Use out-of-place position mutation for Gemma models. | `false` |
 | `SGLANG_MAMBA_CONV_DTYPE` | dtype for the Mamba convolution state. | `bfloat16` |
 | `SGLANG_MAMBA_SSM_DTYPE` | dtype for the Mamba SSM state. `--mamba-ssm-dtype` takes precedence; when both are unset, the checkpoint config's `mamba_ssm_dtype` for models that read it (KDA and lightning linear attention do not), else `float32`. See [Linear-attention state dtype and FlashInfer](/docs/advanced_features/attention_backend#linear-attention-state-dtype-and-flashinfer). | Not set |

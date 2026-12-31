@@ -3,8 +3,9 @@ from __future__ import annotations
 import logging
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from types import MemberDescriptorType, ModuleType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -31,6 +32,7 @@ from sglang.srt.distributed.communication_op import (
     control_request_all_gather_object,
     control_request_barrier,
 )
+from sglang.srt.environ import envs
 from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
@@ -73,7 +75,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 from sglang.srt.model_executor.runner_utils.pool import (
     sync_graph_pool_reader_events,
 )
-from sglang.srt.model_executor.weight_checker import overall_checksum
+from sglang.srt.model_executor.weight_checker import _sha256_tensor, overall_checksum
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
@@ -608,10 +610,13 @@ class SchedulerWeightUpdaterManager:
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             assert_weight_cache_inactive("release_memory_occupation")
-            self.stashed_model_static_state = _export_static_state(
-                self.tp_worker.model_runner.model
-            )
+            model = self.tp_worker.model_runner.model
+            self.stashed_model_static_state = _export_static_state(model)
             control_request_barrier()
+            if envs.SGLANG_SLEEP_STATE_AUDIT.get():
+                self.stashed_model_static_state["sleep_audit"] = _snapshot_sleep_state(
+                    model
+                )
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 
@@ -643,10 +648,12 @@ class SchedulerWeightUpdaterManager:
             assert_weight_cache_inactive("resume_memory_occupation")
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
             control_request_barrier()
-            _import_static_state(
-                self.tp_worker.model_runner.model,
-                self.stashed_model_static_state,
-            )
+            model = self.tp_worker.model_runner.model
+            _import_static_state(model, self.stashed_model_static_state)
+            if "sleep_audit" in self.stashed_model_static_state:
+                _log_sleep_state_changes(
+                    model, self.stashed_model_static_state["sleep_audit"]
+                )
             del self.stashed_model_static_state
             self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
 
@@ -760,3 +767,105 @@ def _import_static_state(model, static_params):
         self_named_buffers = dict(model.named_buffers())
         for name, tensor in static_params["buffers"]:
             self_named_buffers[name][...] = tensor
+
+
+class _SleepTensorDigest(msgspec.Struct, frozen=True):
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    device: torch.device
+    sha256: str
+    all_zero: bool
+
+
+def _sleep_state_fields(obj: object) -> Iterator[tuple[str, Any]]:
+    # Helpers can have instance attributes, slots, or both.
+    with suppress(TypeError):
+        yield from vars(obj).items()
+    for cls in type(obj).__mro__:
+        if "__slots__" not in vars(cls):
+            continue
+        for name, slot in vars(cls).items():
+            if isinstance(slot, MemberDescriptorType):
+                with suppress(AttributeError):  # Unset slot.
+                    yield name, slot.__get__(obj)
+
+
+def _sleep_state_tensors(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    tensors = dict(model.named_buffers())
+    seen_objs: set[int] = {id(tensor) for tensor in tensors.values()}
+    pending = [
+        (f"{name}.{attr}" if name else attr, value)
+        for name, module in model.named_modules()
+        for attr, value in _sleep_state_fields(module)
+        if attr not in {"_parameters", "_buffers", "_modules"}
+    ]
+    while pending:
+        path, obj = pending.pop()
+        if id(obj) in seen_objs or isinstance(
+            obj, (torch.nn.Parameter, torch.nn.Module, type, ModuleType)
+        ):
+            continue
+        seen_objs.add(id(obj))
+        if isinstance(obj, torch.Tensor):
+            tensors[path] = obj
+        elif isinstance(obj, (list, tuple)):
+            pending.extend((f"{path}[{i}]", item) for i, item in enumerate(obj))
+        elif isinstance(obj, dict):
+            pending.extend((f"{path}[{key!r}]", item) for key, item in obj.items())
+        else:
+            pending.extend(
+                (f"{path}.{key}", item) for key, item in _sleep_state_fields(obj)
+            )
+    return tensors
+
+
+def _snapshot_sleep_state(model: torch.nn.Module) -> dict[str, _SleepTensorDigest]:
+    snapshot = {}
+    for path, tensor in _sleep_state_tensors(model).items():
+        try:
+            value = tensor.detach().cpu().resolve_conj().resolve_neg()
+            if value.is_quantized:
+                value = value.dequantize()
+            snapshot[path] = _SleepTensorDigest(
+                tuple(tensor.shape),
+                tensor.dtype,
+                tensor.device,
+                _sha256_tensor(value),
+                not bool(value.any()),
+            )
+        except (RuntimeError, TypeError) as exc:
+            logger.warning("Sleep state audit skipped path=%s error=%s", path, exc)
+    return snapshot
+
+
+def _log_sleep_state_changes(
+    model: torch.nn.Module, before: dict[str, _SleepTensorDigest]
+) -> None:
+    after = _snapshot_sleep_state(model)
+    changed = 0
+    for path, old in before.items():
+        new = after.get(path)
+        if old == new:
+            continue
+        changed += 1
+        if new is None:
+            status = "missing"
+        elif new.all_zero and not old.all_zero:
+            status = "zeroed"
+        else:
+            status = "changed"
+        meta = new or old
+        logger.warning(
+            "Sleep state audit path=%s status=%s shape=%s dtype=%s device=%s "
+            "all_zero=%s before=%s after=%s",
+            path,
+            status,
+            meta.shape,
+            meta.dtype,
+            meta.device,
+            new.all_zero if new else None,
+            old.sha256[:12],
+            new.sha256[:12] if new else None,
+        )
+    if not changed:
+        logger.info("Sleep state audit checked=%d changed=0", len(before))
