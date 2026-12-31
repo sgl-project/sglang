@@ -528,15 +528,17 @@ class PrefillAdder:
         return available
 
     def _realize_prefill_kv(self, extend_len: int, *, load_tokens: int = 0) -> bool:
-        """Whether this admission's extend (and host load-back) fits in KV
-        that is free now, after reclaim."""
+        """Whether reclaim and the admitted match can cover this prefill's KV."""
         if not self._kv_backoff:
             return True
-        need = (
+        extend_need = (
             self._kv_committed_tokens
             + extend_len
             + self.token_to_kv_pool_allocator.page_size
-            + load_tokens
+        )
+        # Host load-back runs before match.keep() releases the tail.
+        need = load_tokens + max(
+            0, extend_need - self.memory_budget.pending_session_tail_tokens()
         )
         if self._obtainable_kv_tokens(need, extend_len=extend_len) >= need:
             return True

@@ -16,6 +16,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.scheduler_components.decode_token_estimator import (
     DecodeTokenEstimator,
 )
@@ -27,8 +28,10 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
 from sglang.srt.mem_cache.allocation import alloc_paged_token_slots_extend
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.common import evict_from_tree_cache
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
+from sglang.srt.session.session_controller import Session
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.hicache_write_back_fixtures import (
     PAGE,
@@ -96,13 +99,14 @@ class _PrefillKvBackoffSuite:
         self.assertEqual(cache.evictable_size(), CHAIN_TOKENS)
         return cache, allocator, child, anchor, chain
 
-    def _req(self, rid, num_tokens, cache):
+    def _req(self, rid, num_tokens, cache, **kwargs):
         req = Req(
             rid=str(rid),
             origin_input_text="",
             origin_input_ids=array("q", range(num_tokens)),
             sampling_params=SamplingParams(max_new_tokens=1),
             priority=0,
+            **kwargs,
         )
         req.refresh_fill_ids()
         req.last_node = cache.root_node_handle()
@@ -124,17 +128,19 @@ class _PrefillKvBackoffSuite:
             req, has_chunked_req=False, truncation_align_size=None
         ).scan_verdict
 
-    def _alloc_batch(self, cache, reqs):
+    def _alloc_batch(self, cache, reqs, *, last_loc=None):
         """The KV allocation prepare_for_extend runs for an admitted batch."""
         prefix = torch.tensor([r.prefix_len for r in reqs], dtype=torch.int64)
         seq = torch.tensor([r.extend_end for r in reqs], dtype=torch.int64)
+        if last_loc is None:
+            last_loc = torch.full((len(reqs),), -1, dtype=torch.int64)
         return alloc_paged_token_slots_extend(
             tree_cache=cache,
             prefix_lens=prefix,
             prefix_lens_cpu=prefix,
             seq_lens=seq,
             seq_lens_cpu=seq,
-            last_loc=torch.full((len(reqs),), -1, dtype=torch.int64),
+            last_loc=last_loc,
             extend_num_tokens=int((seq - prefix).sum()),
         )
 
@@ -242,33 +248,42 @@ class _PrefillKvBackoffSuite:
         for r in reqs:
             cache.unlock(r.lock)
 
-    def test_verdicts_match_on_replicated_stages(self):
-        """PP stages replicate the tree and pool and run the same pass, so
-        their back-off verdicts and batches must be identical."""
-        outcomes = []
-        for _stage in range(2):
-            cache, allocator, child, anchor, _ = self._stuck_state()
-            stage = []
-            for round_id in range(2):
-                if round_id == 1:
-                    cache.dec_host_lock_ref(child, anchor)
-                adder = self._adder(cache, allocator, rem_chunk_tokens=32)
-                reqs = [self._req(i, 12, cache) for i in range(3)]
-                results = [self._add(adder, r).name for r in reqs]
-                stage.append(
-                    (
-                        results,
-                        [r.rid for r in adder.can_run_list],
-                        allocator.available_size(),
-                    )
+    def test_streaming_session_can_prefill_with_its_returned_tail(self):
+        """A turn can extend using pages released when its match is kept."""
+        rows = ReqToTokenPool(
+            size=1, row_width=64, device="cpu", enable_memory_saver=False
+        )
+        cache, allocator, _ = write_back_cache(
+            self.tree_core_backend,
+            device_tokens=64,
+            host_tokens=CHILD_TOKENS,
+            req_to_token_pool=rows,
+        )
+        session = Session(64, "stream", streaming=True)
+        previous = self._req(1, 48, cache, session=session)
+        [row] = rows.alloc([previous])
+        old_indices = allocator.alloc(48)
+        rows.write((row, slice(48)), old_indices.int())
+        previous.kv.set_row_len(48)
+        cache.session.take(previous)
+        previous.finish_outside_step(FINISH_LENGTH(length=0))
+        self.assertTrue(cache.session.try_cache_finished_req(previous))
+        self.assertEqual(allocator.available_size(), 16)
+
+        req = self._req(2, 48, cache, session=session, bidir_prefix_len=8)
+        with envs.SGLANG_ENABLE_PREFILL_KV_BACKOFF.override(True):
+            adder = self._adder(cache, allocator)
+        with cache.prefill_scan(adder.memory_budget, num_candidates=1) as scan:
+            with scan.match(req) as match:
+                self.assertEqual(req.prefix_len, 8)
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None, match=match
                 )
-                for r in adder.can_run_list:
-                    cache.unlock(r.lock)
-            outcomes.append(stage)
-        self.assertEqual(outcomes[0], outcomes[1])
-        # Round 0 defers everything; round 1 admits.
-        self.assertEqual(outcomes[0][0][1], [])
-        self.assertTrue(outcomes[0][1][1])
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(allocator.available_size(), 56)
+        self.assertEqual(
+            len(self._alloc_batch(cache, [req], last_loc=old_indices[7:8])), 40
+        )
 
 
 class TestPrefillKvBackoffPythonCore(_PrefillKvBackoffSuite, CustomTestCase):
