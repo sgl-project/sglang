@@ -2,6 +2,8 @@
 determinism (two ROCm Triton miscompilations showed up only as nondeterminism)."""
 
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -420,6 +422,120 @@ def test_expert_gemm_fnuz_matches_software_bitwise(tokens):
     flat = ids.flatten().long()
     local = ((flat >= start) & (flat < start + nexp)).nonzero().flatten()
     assert torch.equal(out[0][local].view(torch.int32), out[1][local].view(torch.int32))
+
+
+def _fnuz_experts(monkeypatch):
+    """MXFP8 experts as gfx942 holds them (no MFMA order), its FNUZ check on, and a
+    checkpoint for them."""
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+    from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
+    from sglang.srt.model_loader.utils import set_default_torch_dtype
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+    from sglang.test.inkling2_test_utils import precision_group
+
+    monkeypatch.setattr(experts_hip, "FNUZ_CVT", True)
+    monkeypatch.setattr(experts_hip, "MFMA_ORDER", False)
+    monkeypatch.setattr(
+        moe,
+        "get_parallel",
+        lambda: SimpleNamespace(
+            moe_tp_rank=0, moe_tp_size=1, moe_ep_rank=0, moe_ep_size=1
+        ),
+    )
+    prefix = "model.llm.layers.0.mlp.experts."
+    names = [prefix + name + "_weight" for name in ("w13", "w2")]
+    quant = Inkling2QuantConfig(
+        {"model": {"parameter_groups": [precision_group("mxfp8", names)]}}
+    )
+    config = SimpleNamespace(
+        hidden_size=64,
+        intermediate_size=128,
+        mlp_gate_softcap=4,
+        mlp_up_softcap=25,
+        num_experts_per_tok=2,
+        route_scale=8.0,
+    )
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        experts = moe.Inkling2Experts(config, 4, prefix, quant)
+    checkpoint = {}
+    for name, param in experts.named_parameters():
+        if param.dtype == torch.uint8:
+            value = torch.randint(120, 130, param.shape, device="cuda")
+        else:
+            value = torch.rand(param.shape, device="cuda") + 0.125
+        checkpoint[name] = value.to(param.dtype)
+    return experts, checkpoint
+
+
+def test_fnuz_needs_a_post_load_check(monkeypatch):
+    """Experts take the FNUZ tile only for bytes a post-load check has read, whether
+    weight loaders or a sharded-state copy wrote them."""
+    experts, checkpoint = _fnuz_experts(monkeypatch)
+    for name, param in experts.named_parameters():
+        param.weight_loader(param, checkpoint[name])
+    assert not experts.fnuz_ok("w13") and not experts.fnuz_ok("w2")
+    # sharded-state and remote loaders copy into the params, then run post-load
+    experts.w13_scale.data[0, 0, 0] = 254
+    experts.swizzle_nvfp4_scales()
+    assert not experts.fnuz_ok("w13") and experts.fnuz_ok("w2")
+
+
+@pytest.mark.parametrize("name,byte", [("w13_scale", 254), ("w2_weight", 0x7F)])
+def test_fnuz_reload_cannot_break_an_eligible_expert(monkeypatch, name, byte):
+    """Captured graphs keep the FNUZ tile, so bytes it cannot read are refused before
+    the weight loader or a direct update writes them, and fail post-load otherwise."""
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        WeightUpdater,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    experts, checkpoint = _fnuz_experts(monkeypatch)
+    for key, param in experts.named_parameters():
+        param.weight_loader(param, checkpoint[key])
+    experts.swizzle_nvfp4_scales()
+    assert experts.fnuz_ok("w13") and experts.fnuz_ok("w2")
+
+    param, good = experts.get_parameter(name), checkpoint[name].view(torch.uint8)
+    bad = checkpoint[name].clone()
+    bad.view(torch.uint8)[0, 0, 0] = byte
+    with pytest.raises(ValueError, match="FNUZ"):
+        param.weight_loader(param, bad)
+    assert torch.equal(param.view(torch.uint8), good)
+
+    updater = WeightUpdater(
+        tp_rank=0,
+        device="cuda",
+        gpu_id=0,
+        model_config=None,
+        custom_weight_loaders={},
+        get_model=lambda: experts,
+        update_model_fields=lambda *args, **kwargs: None,
+        recapture_cuda_graph=lambda: None,
+        get_model_runner=lambda: None,
+    )
+    with (
+        patch(
+            "sglang.srt.weight_cache.utils.get_model",
+            return_value=SimpleNamespace(weight_cache_mode="off"),
+        ),
+        patch(
+            "sglang.srt.model_executor.model_runner_components.weight_updater.monkey_patch_torch_reductions"
+        ),
+        get_parallel().override(tp_size=1, tp_rank=0, pp_size=1, pp_rank=0),
+    ):
+        success, message = updater.update_weights_from_tensor(
+            [(name, bad)], load_format="direct"
+        )
+        assert not success and "FNUZ" in message
+        assert torch.equal(param.view(torch.uint8), good)
+        success, message = updater.update_weights_from_tensor(
+            [(name, checkpoint[name])], load_format="direct"
+        )
+        assert success, message
+
+    param.data.copy_(bad)  # a sharded-state reload writes without a loader
+    with pytest.raises(ValueError, match="FNUZ"):
+        experts.swizzle_nvfp4_scales()
 
 
 def test_dynamic_conv_projection_partials():

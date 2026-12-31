@@ -522,6 +522,9 @@ class WeightUpdater:
             for name, tensor in named_tensors
         ]
         if load_format == "direct":
+            error = _direct_weight_values_error(self.get_model(), named_tensors)
+            if error is not None:
+                return False, error
             _model_load_weights_direct(self.get_model(), named_tensors)
         elif load_format in self.custom_weight_loaders:
             custom_loader = dynamic_import(load_format)
@@ -739,8 +742,29 @@ class _DiskWeightUpdateSourceValidator(Protocol):
 
 
 @runtime_checkable
+class _DirectWeightValueCheck(Protocol):
+    def _direct_weight_value_error(
+        self, param: torch.Tensor, value: torch.Tensor
+    ) -> Optional[str]: ...
+
+
+@runtime_checkable
 class _DirectWeightUpdateRefreshable(Protocol):
     def _refresh_after_direct_weight_update(self) -> None: ...
+
+
+def _direct_weight_values_error(
+    model: torch.nn.Module, named_tensors: List[Tuple[str, torch.Tensor]]
+) -> Optional[str]:
+    """Why a module refuses one of these values, asked before any direct write."""
+    modules = [m for m in model.modules() if isinstance(m, _DirectWeightValueCheck)]
+    if modules:
+        params = dict(model.named_parameters())
+        for name, value in named_tensors:
+            for module in modules:
+                if error := module._direct_weight_value_error(params[name], value):
+                    return error
+    return None
 
 
 def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tensor]]):

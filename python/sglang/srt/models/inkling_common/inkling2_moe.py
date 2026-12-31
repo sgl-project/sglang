@@ -82,6 +82,10 @@ from sglang.srt.runtime_context import (
 )
 
 BF16_COMBINE_MIN_TOKENS = 512
+_FNUZ_REFUSAL = (
+    "NaN bytes or scale exponents above 253 cannot replace weights that run gfx942's "
+    "FNUZ conversion; restart the server to load them"
+)
 
 
 def _capped_swiglu(gate_up, gammas, gate_cap, up_cap, offsets=None):
@@ -240,7 +244,6 @@ class Inkling2Experts(nn.Module):
                 if quantized
                 else torch.get_default_dtype()
             )
-            fnuz_check = quantized and hip_path and not nvfp4
             weight = nn.Parameter(
                 self._empty_weight(weight_shape, weight_dtype), requires_grad=False
             )
@@ -248,13 +251,7 @@ class Inkling2Experts(nn.Module):
             self._aiter_checkpoint[name + "_weight"] = (weight_shape, weight_dtype)
             set_weight_attrs(
                 weight,
-                {
-                    "weight_loader": partial(
-                        loader,
-                        aiter_name=name + "_weight",
-                        fnuz_check="weight" if fnuz_check else None,
-                    )
-                },
+                {"weight_loader": partial(loader, aiter_name=name + "_weight")},
             )
             if quantized:
                 scale = nn.Parameter(
@@ -278,8 +275,6 @@ class Inkling2Experts(nn.Module):
                     )
                 if scale_reorder is not None:
                     loader = partial(loader, reorder=scale_reorder)
-                if fnuz_check:
-                    loader = partial(loader, fnuz_check="scale")
                 set_weight_attrs(
                     scale,
                     {"weight_loader": partial(loader, aiter_name=name + "_scale")},
@@ -317,6 +312,9 @@ class Inkling2Experts(nn.Module):
         self._marlin = {}
         # identity src2dst of combined decode rows (Hopper Marlin and ROCm paths)
         self._identity = None
+        # gfx942's FNUZ tile per MXFP8 GEMM, set by check_fnuz after the first load
+        # (absent: software tile), then fixed, since captured graphs hold the choice.
+        self._fnuz_ok: dict[str, bool] = {}
         self.max_routed_ids = min(
             ROUTE_MAX_ROWS * config.num_experts_per_tok, ROUTE_MAX_IDS
         )
@@ -410,7 +408,6 @@ class Inkling2Experts(nn.Module):
         checkpoint_shape=None,
         reorder=None,
         aiter_name=None,
-        fnuz_check=None,
     ):
         if self.aiter_moe is not None and aiter_name is not None:
             self._stage_aiter_reload(aiter_name, loaded, dim, expert_axis, param.device)
@@ -420,15 +417,9 @@ class Inkling2Experts(nn.Module):
             checkpoint_shape is not None and tuple(param.shape) != checkpoint_shape
         )
         target = param.data.new_empty(checkpoint_shape) if swizzled else param.data
-        self._copy_shard(target, loaded, dim, expert_axis)
+        self._copy_shard(target, loaded, dim, expert_axis, param=param)
         if swizzled:
             param.data.copy_(swizzle_blockscale(target).flatten(1))
-        if fnuz_check is not None:
-            from sglang.kernels.ops.moe.inkling2_experts_hip import fnuz_compatible
-
-            if not fnuz_compatible(target, fnuz_check):
-                # One-way: a rejected tensor stays exact, also after reloads.
-                param.fnuz_incompatible = True
         if reorder is not None:
             # One expert at a time bounds the temporary.
             for expert in param.data:
@@ -450,7 +441,7 @@ class Inkling2Experts(nn.Module):
         """Drop tensors a failed reload staged, so they never pair with the next reload's."""
         self.aiter_staged = {}
 
-    def _copy_shard(self, target, loaded, dim, expert_axis):
+    def _copy_shard(self, target, loaded, dim, expert_axis, param=None):
         expected = list(target.shape)
         if expert_axis:
             expected[0] *= self.ep_size
@@ -466,9 +457,11 @@ class Inkling2Experts(nn.Module):
             )
         if expert_axis:
             loaded = loaded.chunk(self.ep_size, dim=0)[self.ep_rank]
-        target.copy_(
-            loaded if dim is None else loaded.chunk(self.tp_size, dim=dim)[self.tp_rank]
-        )
+        if dim is not None:
+            loaded = loaded.chunk(self.tp_size, dim=dim)[self.tp_rank]
+        if param is not None and (error := self._fnuz_error(param, loaded)):
+            raise ValueError(error)
+        target.copy_(loaded)
 
     def in_mfma_order(self, name):
         """Whether name's quantized weights and scales were loaded in MFMA order."""
@@ -479,11 +472,38 @@ class Inkling2Experts(nn.Module):
 
     def fnuz_ok(self, name):
         """Whether name's MXFP8 weights and scales may take the gfx942 FNUZ tile."""
-        weight, scale = getattr(self, name + "_weight"), getattr(self, name + "_scale")
-        return not (
-            getattr(weight, "fnuz_incompatible", False)
-            or getattr(scale, "fnuz_incompatible", False)
-        )
+        return self._fnuz_ok.get(name, False)
+
+    def check_fnuz(self):
+        """Post-load: the first one decides fnuz_ok from the loaded bytes; later ones
+        fail if bytes written past the loader no longer match that choice."""
+        from sglang.kernels.ops.moe.inkling2_experts_hip import fnuz_compatible
+
+        for name in ("w13", "w2"):
+            weight = getattr(self, name + "_weight")
+            scale = getattr(self, name + "_scale")
+            if weight.dtype != torch.float8_e4m3fn:
+                continue
+            ok = fnuz_compatible(weight, "weight") and fnuz_compatible(scale, "scale")
+            if self._fnuz_ok.setdefault(name, ok) and not ok:
+                raise ValueError(f"{name}: {_FNUZ_REFUSAL}")
+
+    def _fnuz_error(self, param, tensor):
+        """Why tensor may not be written into param, or None: a GEMM that took the
+        FNUZ tile, also in captured graphs, cannot read every byte pattern."""
+        for name in (name for name, ok in self._fnuz_ok.items() if ok):
+            for kind in ("weight", "scale"):
+                if param is not getattr(self, f"{name}_{kind}"):
+                    continue
+                from sglang.kernels.ops.moe.inkling2_experts_hip import fnuz_compatible
+
+                # cast as copy_ will, to check the bytes that would be stored
+                if not fnuz_compatible(tensor.to(param.dtype), kind):
+                    return f"{name}_{kind}: {_FNUZ_REFUSAL}"
+        return None
+
+    def _direct_weight_value_error(self, param, value):
+        return self._fnuz_error(param, value)
 
     def _mega_covers(self, low, high):
         return self.mega is not None and (low > high or self.mega.min_tokens <= low)

@@ -48,6 +48,8 @@ def prepare_experts(experts):
                 f"{sorted(experts._aiter_checkpoint.keys() - experts.aiter_staged.keys())}"
             )
         return
+    if experts_hip.FNUZ_CVT and experts.uses_hip_path():
+        experts.check_fnuz()
     if experts._identity is None:
         experts._identity = torch.arange(
             1 << 17, dtype=torch.int32, device=experts.w13_weight.device

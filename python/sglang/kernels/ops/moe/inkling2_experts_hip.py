@@ -116,7 +116,7 @@ FNUZ_CVT = tl.constexpr(
 def fnuz_compatible(tensor, kind):
     """Whether an MXFP8 expert tensor meets _mxfp8_fnuz_tile's preconditions: kind
     "weight" (e4m3fn) has no NaN byte, kind "scale" (ue8m0) no exponent above 253,
-    where doubling the scale would overflow. Checked once at load."""
+    where doubling the scale would overflow."""
     assert kind in ("weight", "scale"), kind
     # One expert at a time bounds the temporaries, as the loader's reorder does.
     for expert in tensor.view(torch.uint8):
