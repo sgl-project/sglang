@@ -1436,8 +1436,7 @@ def handle_nixl_dispatch_token_budget(server_args: Any) -> None:
         # Post-capture KV sizing also caps it at the decode graph max_bs; its
         # recorded decision fails at KV setup if a later hook declares more.
         per_worker = _AUTO_MAX_REQUESTS_PER_WORKER
-        decision = getattr(server_args, "_auto_kv_sizing_decision", None)
-        if decision is not None and decision.active:
+        if server_args._auto_kv_sizing_decision.active:
             per_worker = min(per_worker, view.cuda_graph_config.decode.max_bs)
     if per_worker <= per_worker_cap:
         return

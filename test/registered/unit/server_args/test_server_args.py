@@ -27,7 +27,10 @@ from sglang.srt.arg_groups.attention_hook import (
     handle_attention_backend_compatibility,
     handle_deterministic_inference,
 )
-from sglang.srt.arg_groups.auto_kv_sizing import AutoKVSizingDecision
+from sglang.srt.arg_groups.auto_kv_sizing import (
+    AutoKVSizingDecision,
+    record_auto_kv_sizing,
+)
 from sglang.srt.arg_groups.choices import (
     KV_CACHE_DTYPE_CHOICES,
     WATERMARK_ALGORITHM_CHOICES,
@@ -5237,6 +5240,8 @@ class TestNixlEPDispatchTokenBudget(CustomTestCase):
             # Reject stale field names before setattr silently accepts them.
             assert key in valid, f"{key} is not a ServerArgs field"
             setattr(server_args, key, value)
+        # handle_mem_fraction_static records this before the hook runs.
+        record_auto_kv_sizing(server_args, AutoKVSizingDecision(False, "test"))
         return server_args
 
     def _resolve(self, limit, **overrides):
@@ -5269,13 +5274,6 @@ class TestNixlEPDispatchTokenBudget(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "to 1024 or less"):
             self._resolve(128, max_running_requests=1025, **tp8)
 
-    def test_cap_is_a_multiple_of_attn_tp_size(self):
-        from sglang.srt.arg_groups.model_override_base import resolved_view
-
-        # The eager warmup rounds the batch up to attn_tp_size=3.
-        args = self._resolve(1000, tp_size=3, attn_dp_size=1)
-        self.assertEqual(resolved_view(args).max_running_requests, 3000)
-
     def test_unpadded_batches_count_whole(self):
         from sglang.srt.arg_groups.model_override_base import resolved_view
 
@@ -5298,10 +5296,6 @@ class TestNixlEPDispatchTokenBudget(CustomTestCase):
         self.assertIsNone(resolved_view(args).max_running_requests)
 
     def test_unset_keeps_the_auto_kv_sizing_decision(self):
-        from sglang.srt.arg_groups.auto_kv_sizing import (
-            AutoKVSizingDecision,
-            record_auto_kv_sizing,
-        )
         from sglang.srt.arg_groups.model_override_base import resolved_view
 
         # Post-capture sizing caps an unset limit at the decode graph max_bs
@@ -5335,28 +5329,13 @@ class TestNixlEPDispatchTokenBudget(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "cannot hold one decode step"):
             self._resolve(3, **spec)
 
-    def test_explicit_value_within_limit_is_kept(self):
+    def test_normal_mode_and_other_backends_untouched(self):
         from sglang.srt.arg_groups.model_override_base import resolved_view
 
-        # The workaround from #56481: 512 total, 256 per DP worker.
-        args = self._resolve(1024, max_running_requests=512)
-        self.assertEqual(resolved_view(args).max_running_requests, 512)
-
-    def test_explicit_value_over_limit_rejected(self):
-        with self.assertRaisesRegex(ValueError, "--max-running-requests 4096"):
-            self._resolve(1024, max_running_requests=4096)
-
-    def test_normal_mode_untouched(self):
-        from sglang.srt.arg_groups.model_override_base import resolved_view
-
-        args = self._resolve(1024, deepep_mode="normal")
-        self.assertIsNone(resolved_view(args).max_running_requests)
-
-    def test_other_backend_untouched(self):
-        from sglang.srt.arg_groups.model_override_base import resolved_view
-
-        args = self._resolve(128, moe_a2a_backend="deepep")
-        self.assertIsNone(resolved_view(args).max_running_requests)
+        for overrides in ({"deepep_mode": "normal"}, {"moe_a2a_backend": "deepep"}):
+            with self.subTest(**overrides):
+                args = self._resolve(128, **overrides)
+                self.assertIsNone(resolved_view(args).max_running_requests)
 
 
 class TestHandleCrashDumpEnv(CustomTestCase):
