@@ -1660,7 +1660,7 @@ fn stopped(output: &CoreOutput) -> bool {
     )
 }
 
-pub(crate) fn chat_sse_data(
+fn chat_sse_data(
     chunks: impl Stream<Item = Result<CreateChatCompletionStreamResponse, String>>,
 ) -> impl Stream<Item = String> {
     chunks

@@ -26,8 +26,8 @@ use tonic::{Code, Status};
 use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
-    OutputParsing, SamplingDefaults, chat_chunk_stream, chat_sampling, chat_sse_data,
-    prepare_chat_prompt, resolve_chat_reasoning_state, unary_chat_response,
+    OutputParsing, SamplingDefaults, chat_chunk_stream, chat_sampling, prepare_chat_prompt,
+    resolve_chat_reasoning_state, unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
 use super::http::openai::{ChatFormatter, ChatTemplateKwargs, unix_seconds_u32};
@@ -783,7 +783,7 @@ impl Anthropic<'_> {
             None,
             false,
         );
-        Ok(Box::pin(anthropic_events(chat_sse_data(chunks), model)))
+        Ok(Box::pin(anthropic_events(chunks, model)))
     }
 
     /// `POST /v1/messages/count_tokens`: the rendered prompt's token count.
@@ -1103,7 +1103,7 @@ impl StreamState {
         events
     }
 
-    /// The `[DONE]` handling: close, then message_delta and message_stop.
+    /// Finalize at EOF so the usage chunk after the finish reason is included.
     fn finish(&mut self) -> Vec<api::AnthropicStreamEvent> {
         let mut events = self.ensure_started(None);
         if !self.had_content && self.finish_reason.is_none() {
@@ -1234,7 +1234,8 @@ impl StreamState {
 }
 
 /// The OpenAI chat stream's error frame, `{"error": {"message", "code"}}`.
-fn upstream_error(payload: &serde_json::Value) -> Option<(&'static str, String)> {
+fn upstream_error(frame: &str) -> Option<(&'static str, String)> {
+    let payload: serde_json::Value = serde_json::from_str(frame).ok()?;
     let error = payload.get("error")?.as_object()?;
     let message = error
         .get("message")
@@ -1257,7 +1258,7 @@ fn upstream_error(payload: &serde_json::Value) -> Option<(&'static str, String)>
 
 /// Python's `_generate_anthropic_stream` over the chat stream's frames.
 fn anthropic_events(
-    chunks: impl Stream<Item = String> + Send + 'static,
+    chunks: impl Stream<Item = Result<CreateChatCompletionStreamResponse, String>> + Send + 'static,
     model: String,
 ) -> impl Stream<Item = api::AnthropicStreamEvent> + Send + 'static {
     async_stream::stream! {
@@ -1272,29 +1273,25 @@ fn anthropic_events(
             final_usage: None,
         };
         futures::pin_mut!(chunks);
-        while let Some(frame) = chunks.next().await {
-            if frame == "[DONE]" {
-                for event in state.finish() {
-                    yield event;
-                }
-                continue;
-            }
-            match serde_json::from_str::<CreateChatCompletionStreamResponse>(&frame) {
+        while let Some(item) = chunks.next().await {
+            match item {
                 Ok(chunk) => {
                     for event in state.chunk(chunk) {
                         yield event;
                     }
                 }
-                Err(_) => {
-                    let payload: serde_json::Value = serde_json::from_str(&frame).unwrap_or_default();
-                    let (kind, message) = upstream_error(&payload)
-                        .unwrap_or(("api_error", "Stream processing error".to_owned()));
+                Err(error) => {
+                    let (kind, message) = upstream_error(&error)
+                        .unwrap_or_else(|| ("api_error", "Stream processing error".to_owned()));
                     for event in state.flush_on_error(kind, &message) {
                         yield event;
                     }
                     return;
                 }
             }
+        }
+        for event in state.finish() {
+            yield event;
         }
     }
 }
@@ -1548,7 +1545,7 @@ mod tests {
                     value["choices"] = serde_json::json!([]);
                     value["usage"] = usage;
                 }
-                value.to_string()
+                Ok(serde_json::from_value(value).unwrap())
             };
         let frames = vec![
             chunk(serde_json::json!({"role": "assistant"}), None, None),
@@ -1576,7 +1573,6 @@ mod tests {
                     serde_json::json!({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}),
                 ),
             ),
-            "[DONE]".to_string(),
         ];
         let events: Vec<api::AnthropicStreamEvent> =
             anthropic_events(futures::stream::iter(frames), "m".into())
@@ -1632,14 +1628,14 @@ mod tests {
     /// error + message_stop, never a half-open stream.
     #[tokio::test]
     async fn stream_error_frames_close_the_wire_cleanly() {
-        let frames = vec![
-            serde_json::json!({
-                "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
-                "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": null}]
-            })
-            .to_string(),
-            serde_json::json!({"error": {"message": "boom", "type": "InternalServerError", "code": 500}})
-                .to_string(),
+        let chunk = serde_json::from_value(serde_json::json!({
+            "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
+            "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": null}]
+        }))
+        .unwrap();
+        let frames = [
+            Ok(chunk),
+            Err(r#"{"error":{"message":"boom","type":"InternalServerError","code":500}}"#.into()),
         ];
         let events: Vec<api::AnthropicStreamEvent> =
             anthropic_events(futures::stream::iter(frames), "m".into())
