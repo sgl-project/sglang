@@ -1,32 +1,19 @@
 # GLM-5.3-Flash on GB300
 
-Use branch `agentx/glm53-flash-unified-20261230` of both forks. The two checkouts contain all four source configurations, including the CUDA and Python changes. The default package sources are the C61 configuration. Select the other configurations **before installing or building**. No branch switch, alternate Git ref, network access or pre-existing build cache is required to select a profile.
+Install the matching SGLang and SGL NVIDIA MegaKernel runtime revisions together in one image. Set `SGLANG_GLM53_FLASH_PROFILE` in each worker **before the first import**. Use a fresh process when changing profiles. The profile selects the implementation. The preset supplies defaults and explicit optimization settings take precedence. Use the full recipe for capacity, precision, numeric settings, topology and launch flags.
 
-| Profile | Serving topology | GB300 GPUs |
-| --- | --- | ---: |
-| `c61` | Two TP2 prefill workers and four TP4 decode workers | 20 |
-| `tp4-c1` | One TP4 worker | 4 |
-| `tp8-c1` | One TP8 worker | 8 |
-| `tp16-c1` | One TP16 worker | 16 |
+| Profile | Role | TP | Workers | SGLANG_GLM53_FLASH_PRESET |
+|---|---|---:|---:|---|
+| `tp4-c1` | Aggregate | 4 | 1 | `gb300-tp4-c1` |
+| `tp8-c1` | Aggregate | 8 | 1 | `gb300-tp8-c1` |
+| `tp16-c1` | Aggregate | 16 | 1 | `gb300-tp8-c1` |
+| `c61` | Prefill | 2 | 2 | Unset |
+| `c61` | Decode | 4 | 4 | `gb300-tp4-c48` |
 
-## Prepare a matched pair
+The TP16 recipe inherits the TP8 preset and overrides individual switches. C61 uses both roles in one deployment. Leaving the profile unset keeps the default implementation for existing launches. Set it explicitly for these four configurations so the worker can check its resolved role, TP and preset.
 
-Run from the directory containing both repositories with Python 3.10+ and Git 2.31+ on Linux.
+Keep writable JIT and extension caches separate by image, job, profile and role. For native quality runs, start clean workers without any inherited `SGLANG_SIMULATE_ACC_*` variables. Check the worker configuration and dispatch records after warmup. The timed recipe uses MTP5, match-expected at 3.6 and real draft tokens.
 
-```bash
-branch=agentx/glm53-flash-unified-20261230
-git clone --depth 1 --branch "$branch" https://github.com/nv-samcheng/sglang.git
-git clone --depth 1 --branch "$branch" https://github.com/nv-samcheng/sgl-nvidia-mega.git
-python3 sglang/agentx/prepare.py --mega sgl-nvidia-mega --verify
-python3 sglang/agentx/prepare.py --mega sgl-nvidia-mega tp16-c1 --output ./ready/tp16-c1
-```
+## Historical references
 
-Use the exported `ready/tp16-c1/sglang` and `ready/tp16-c1/sgl-nvidia-mega` together. The output includes `profile.json` for provenance. Use a fresh output directory and a separate build cache for each profile. Export uses committed package sources from HEAD. Local edits to the package files are ignored. Make downstream edits in the exported copy.
-
-## How the merge works
-
-The four source trees have incompatible versions of the same modules. The differences cover draft sampling, the MoE execution path, graph staging and reductions. Combining them by taking a single side of a merge conflict would change at least one measured build.
-
-The `agentx` directories hold the source differences in sequence from C61 to TP4, TP8 and TP16. The helper checks the matching manifests, verifies each patch digest and compares each complete Git tree with the measured snapshot using a temporary index. It publishes the output directory only after both trees match. You can use a shallow clone because the deltas travel with the branch.
-
-Use the matching server settings and the original model revision. Timing and accuracy use different launch settings. For native quality checks, remove all simulated speculative acceptance settings. The source check does not run the benchmark or establish an accuracy score.
+The patch files and `profiles.json` preserve the original source comparisons. The export tool checks complete trees and only applies to the original SGLang `ba0ee9717e453548e227e18bad66a081f6663afc` and Mega `698bfc46129d0aac724572ea14ffaba2276363c6` reference pair. Do not run it on the integrated branch or at launch. The Docker pins from `ba2a26ba92ff795c2e13b927a02294acabf5c7d5` describe the base image. The private candidate build takes both integrated source archives listed in the paired release manifest.
