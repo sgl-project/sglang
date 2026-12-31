@@ -203,6 +203,206 @@ class TestDecodeQueueCleanup(CustomTestCase):
             queue._ensure_prefill_info({"127.0.0.1:11500": [waiting]})
         self.assertEqual(queue.kv_manager.tries, 1)
 
+    def test_incompatible_canary_peer_is_isolated_from_healthy_peer(self):
+        """Missing or mismatched KV canary labels fail only the bad peer's
+        requests immediately, leaving healthy peers ready and allowing a later
+        retry once the bad peer is fixed. Transient HTTP, transport-backend and
+        wire-version mismatches retain normal retry counting."""
+        from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
+        from sglang.srt.disaggregation.base.conn import KVArgs
+        from sglang.srt.disaggregation.common.conn import CommonKVManager
+        from sglang.srt.disaggregation.utils import setup_state_kv_args, state_wire
+        from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+        from sglang.srt.kv_canary.pd_labels import label_state_entries
+        from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+        def register(mode):
+            pool = MHATokenToKVPool(
+                size=32,
+                page_size=16,
+                dtype=torch.bfloat16,
+                head_num=1,
+                head_dim=16,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+            )
+            requests = ReqToTokenPool(
+                size=2, row_width=32, device="cpu", enable_memory_saver=False
+            )
+            alloc = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
+            storage = kv_storage_of(requests, alloc)
+            if mode is not None:
+                labels = StaticCanaryStorage.attach(
+                    pool=pool,
+                    config=CanaryConfig(
+                        mode=CanaryMode.RAISE,
+                        ring_capacity=16,
+                        sweep_interval=0,
+                        real_kv_hash_mode=mode,
+                        enable_write_input_assert=False,
+                        enable_verify_token_assert=False,
+                        stats_print_every_n_steps=0,
+                    ),
+                    device=torch.device("cpu"),
+                    kv_token_id_vs_position_offset=0,
+                )
+                storage.bind_label_entries(
+                    label_state_entries(
+                        labels.bands(), page_size=pool.page_size, hash_mode=mode
+                    )
+                )
+            args = KVArgs()
+            args.page_size = pool.page_size
+            args.watermark_policy = None
+            setup_state_kv_args(args, storage)
+            return args
+
+        decode_args = register(RealKvHashMode.PARTIAL)
+        good_wire = state_wire(register(RealKvHashMode.PARTIAL))
+        wrong_wire = state_wire(register(RealKvHashMode.ALL))
+        missing_wire = state_wire(register(None))
+
+        class PeerDirectory:
+            try_ensure_parallel_info = CommonKVManager.try_ensure_parallel_info
+            _check_prefill_state_entries = CommonKVManager._check_prefill_state_entries
+            _check_prefill_canary_labels = CommonKVManager._check_prefill_canary_labels
+            has_parallel_info = CommonKVManager.has_parallel_info
+
+        def make_queue(pp_size=1):
+            mgr = PeerDirectory()
+            mgr.prefill_info_table = {}
+            mgr.transfer_backend = "mooncake"
+            mgr.supported_versions = {1: (1, 1)}
+            mgr.kv_cache_dtype_str = "auto"
+            mgr.kv_layout = mgr.dsv41_spec_layout = mgr.spec_kv_layout = None
+            mgr.attn_tp_size = mgr.dcp_size = 1
+            mgr.is_mla_backend = mgr.is_hybrid_mla_backend = False
+            mgr.pp_size, mgr.pp_rank = pp_size, pp_size - 1
+            mgr.kv_args = decode_args
+            mgr._resolve_rank_mapping = lambda info: None
+            return SimpleNamespace(
+                kv_manager=mgr,
+                _max_ensure_retries=3,
+                _ensure_retry_interval=0.0,
+                _ensure_last_attempt_time={},
+            )
+
+        ensure = DecodePreallocQueue._ensure_prefill_info
+
+        def waiting(rid):
+            return DecodeRequest(
+                req=SimpleNamespace(rid=rid),
+                kv_receiver=MagicMock(),
+                awaiting_prefill_dp_rank=True,
+            )
+
+        def response(**fields):
+            body = {
+                "attn_tp_size": 1,
+                "attn_cp_size": 1,
+                "dp_size": 1,
+                "pp_size": 1,
+                "page_size": 16,
+                "kv_cache_dtype": "auto",
+                "follow_bootstrap_room": True,
+                "transfer_backend": "mooncake",
+                "header_vers": [1],
+                "transport_vers": [[1, 1]],
+                **fields,
+            }
+            return SimpleNamespace(status_code=200, headers={}, json=lambda: body)
+
+        good, bad = "127.0.0.1:11501", "127.0.0.1:11502"
+        route = "sglang.srt.disaggregation.common.conn.requests.get"
+        healthy = response(state_wire=good_wire)
+        identity = register(RealKvHashMode.NONE)
+        labels = state_wire(identity)
+        for case, incompatible, compatible in (
+            (
+                "3-to-2",
+                response(attn_tp_size=3, state_wire=labels),
+                response(attn_tp_size=4, state_wire=labels),
+            ),
+            (
+                "2-to-3",
+                response(attn_tp_size=2, state_wire=labels),
+                response(attn_tp_size=1, state_wire=labels),
+            ),
+            ("missing_labels", response(state_wire=missing_wire), healthy),
+            ("no_wire", response(), healthy),
+            ("mismatched_key", response(state_wire=wrong_wire), healthy),
+            (
+                "missing_stage",
+                response(pp_size=2, state_wires=[good_wire, []]),
+                response(pp_size=2, state_wires=[good_wire, good_wire]),
+            ),
+        ):
+            for order in ((bad, good), (good, bad)):
+                with self.subTest(case=case, order=order):
+                    queue = make_queue(compatible.json()["pp_size"])
+                    if case in ("3-to-2", "2-to-3"):
+                        queue.kv_manager.attn_tp_size = 2 if case == "3-to-2" else 3
+                        queue.kv_manager.kv_args = identity
+                    bad_reqs = [waiting("bad-1"), waiting("bad-2")]
+                    good_req = waiting("good")
+                    requests = {bad: bad_reqs, good: [good_req]}
+                    responses = {bad: incompatible, good: compatible}
+
+                    def get(url, timeout):
+                        return responses[url.split("/")[2]]
+
+                    with patch(route, side_effect=get):
+                        ready = ensure(queue, {addr: requests[addr] for addr in order})
+                        self.assertEqual(ready, {good: [good_req]})
+                        self.assertEqual(
+                            set(queue.kv_manager.prefill_info_table), {good}
+                        )
+                        self.assertNotIn(bad, queue._ensure_last_attempt_time)
+                        good_req.kv_receiver.abort.assert_not_called()
+                        for req in bad_reqs:
+                            req.kv_receiver.abort.assert_called_once()
+                            self.assertFalse(req.awaiting_prefill_dp_rank)
+                            self.assertEqual(req.prefill_info_attempts, 0)
+
+                        # A corrected peer must be usable on its next request.
+                        responses[bad] = compatible
+                        recovered = waiting("recovered")
+                        ready = ensure(queue, {bad: [recovered]})
+                        self.assertEqual(ready, {bad: [recovered]})
+                        recovered.kv_receiver.abort.assert_not_called()
+
+        for case, reply in (
+            ("http_500", SimpleNamespace(status_code=500, text="unavailable")),
+            (
+                "transport_mismatch",
+                response(state_wire=good_wire, transfer_backend="nixl"),
+            ),
+            (
+                "version_mismatch",
+                response(
+                    state_wire=good_wire, header_vers=[99], transport_vers=[[99, 99]]
+                ),
+            ),
+        ):
+            with self.subTest(case=case), patch(route, return_value=reply):
+                queue = make_queue()
+                req = waiting("retry")
+                self.assertEqual(ensure(queue, {bad: [req]}), {})
+                self.assertEqual(req.prefill_info_attempts, 1)
+                req.kv_receiver.abort.assert_not_called()
+
+        # Only peer incompatibility should be handled here.
+        for error in (RuntimeError, ValueError):
+            queue = make_queue()
+            queue.kv_manager.try_ensure_parallel_info = MagicMock(
+                side_effect=error("bug")
+            )
+            with self.assertRaisesRegex(error, "bug"):
+                ensure(queue, {bad: [waiting("err")]})
+
 
 class _GateReceiver:
     def __init__(self, poll):
@@ -389,6 +589,9 @@ class _HoldingStorage:
         self.network_waiter = waiter
 
     def record_network_transfer(self, req, *, pages, page_size, states, writes, peer):
+        assert not isinstance(pages, torch.Tensor), (
+            "record_network_transfer expects host page ids"
+        )
         self.recorded.append((req.rid, self.owner, list(np.asarray(pages))))
 
 
@@ -850,6 +1053,284 @@ class TestDeferredDestinationPublish(CustomTestCase):
         )
         self.assertEqual(self.storage.ended, [decode_req.req.rid])
         self.assertIsNone(decode_req.pending_receive)
+
+    def test_deferred_publish_nonblocking_swa_readback_avoids_host_sync(self):
+        """On CUDA under deferred publish with StateType.SWA, readback uses
+        non-blocking pinned copies gated on readback_ready rather than a
+        blocking .cpu() sync that would stall on an in-flight forward."""
+        if not torch.cuda.is_available():
+            self.skipTest("requires CUDA")
+        receiver = _PollingReceiver()
+        decode_req = _decode_req(receiver)
+        decode_req.req.bootstrap_host = "127.0.0.1"
+        queue = _deferring_queue([decode_req])
+        queue._device_module = torch.cuda
+        queue.scheduler.device_module = torch.cuda
+        queue._publish_stream = torch.cuda.Stream()
+        queue.req_to_token_pool.req_to_token = torch.arange(
+            32, device="cuda", dtype=torch.int32
+        ).reshape(4, 8)
+        queue.token_to_kv_pool_allocator.page_size = 2
+        queue.kv_manager.kv_args.state_types = [StateType.SWA]
+        queue.kv_manager.kv_args.state_sub_pools = ["window_2047"]
+        swa_units = torch.tensor([10, 11], device="cuda", dtype=torch.int64)
+        self.storage.resume_units = lambda sub_pool, req, **kw: SimpleNamespace(
+            unit_ids=swa_units
+        )
+        queue.scheduler.disagg_decode_prealloc_queue = queue
+
+        self.assertEqual(
+            queue.move_preallocated(queue.transfer_queue.queue), ([decode_req], [])
+        )
+        with _local_flags():
+            queue.publish_pending_destinations()
+
+        receiver.send_metadata.assert_not_called()
+        self.assertIsNotNone(decode_req.pending_metadata)
+        self.assertIsNotNone(decode_req.pending_receive)
+        self.assertEqual(self.storage.recorded, [])
+        self.assertEqual(self.storage.ended, ["deferred"])
+        self.assertIn("deferred", self.storage.holds)
+        event, args, kwargs = decode_req.pending_metadata
+        event.synchronize()
+        transfer = _transfer_queue(queue)
+        with _local_flags():
+            transfer.publish_pending_metadata()
+
+        receiver.send_metadata.assert_called_once()
+        pages, slot, states = receiver.send_metadata.call_args.args
+        self.assertEqual(pages.tolist(), [4, 5, 6])
+        self.assertEqual(pages.dtype, np.int32)
+        self.assertEqual(slot, 0)
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0].tolist(), [10, 11])
+        self.assertIsNone(decode_req.pending_metadata)
+        self.assertIsNone(decode_req.pending_receive)
+        self.assertEqual(self.storage.recorded, [("deferred", "full", [4, 5, 6])])
+        self.assertEqual(self.storage.holds, {})
+        self.assertEqual(self.storage.ended, ["deferred", "deferred"])
+
+    def test_deferred_nonblocking_publish_respects_transfer_page_indices_override(self):
+        """REGRESSION: non-blocking deferred publish must ask a subclass's
+        ``_transfer_page_indices`` override (e.g. compressed physical pages)
+        instead of sending raw ``kv_indices[::page_size] // page_size``."""
+
+        class _CudaLike(torch.Tensor):
+            @property
+            def is_cuda(self):
+                return True
+
+        class _RemappingQueue(DecodePreallocQueue):
+            def _transfer_page_indices(self, decode_req, kv_indices, page_size):
+                return np.array([40, 41, 50], dtype=np.int32)
+
+        receiver = _PollingReceiver()
+        decode_req = _decode_req(receiver)
+        decode_req.req.bootstrap_host = "127.0.0.1"
+        queue = _deferring_queue([decode_req])
+        queue.__class__ = _RemappingQueue
+        ready = MagicMock()
+        ready.query.return_value = True
+        queue.scheduler.device_module = SimpleNamespace(
+            Event=lambda: ready, current_stream=MagicMock()
+        )
+        queue.scheduler.disagg_decode_prealloc_queue = queue
+        queue.token_to_kv_pool_allocator.page_size = 2
+        queue.kv_manager.kv_args.state_types = [StateType.SWA]
+        queue.kv_manager.kv_args.state_sub_pools = ["window_2047"]
+        swa_units = torch.tensor([10, 11], dtype=torch.int64)
+        self.storage.resume_units = lambda sub_pool, req, **kw: SimpleNamespace(
+            unit_ids=swa_units
+        )
+        real_table = queue.req_to_token_pool.req_to_token
+        original_empty = torch.empty
+
+        def unpinned_empty(shape, *, dtype, pin_memory=False):
+            return original_empty(shape, dtype=dtype)
+
+        self.assertEqual(
+            queue.move_preallocated(queue.transfer_queue.queue), ([decode_req], [])
+        )
+        with (
+            _local_flags(),
+            patch(
+                "sglang.srt.disaggregation.decode.torch.empty",
+                side_effect=unpinned_empty,
+            ),
+        ):
+            queue.req_to_token_pool.req_to_token = real_table.as_subclass(_CudaLike)
+            try:
+                queue.publish_pending_destinations()
+            finally:
+                queue.req_to_token_pool.req_to_token = real_table
+
+        receiver.send_metadata.assert_not_called()
+        self.assertIsNotNone(decode_req.pending_metadata)
+        transfer = _transfer_queue(queue)
+        with _local_flags():
+            transfer.publish_pending_metadata()
+
+        receiver.send_metadata.assert_called_once()
+        pages, slot, states = receiver.send_metadata.call_args.args
+        self.assertIsInstance(pages, np.ndarray)
+        self.assertEqual(pages.tolist(), [40, 41, 50])
+        self.assertEqual(pages.dtype, np.int32)
+        self.assertEqual(slot, 0)
+        self.assertEqual(len(states), 1)
+        self.assertIsInstance(states[0], np.ndarray)
+        self.assertEqual(states[0].tolist(), [10, 11])
+        self.assertEqual(self.storage.recorded, [("deferred", "full", [40, 41, 50])])
+
+    def test_deferred_nonblocking_publish_holds_rows_and_refreshes_on_page_move(self):
+        """REGRESSION: non-blocking deferred publish keeps the receive hold
+        until ``publish_pending_metadata`` actually sends, so a unified-memory
+        page move in between does not wait on an unstarted transfer, and the
+        send refreshes both page and SWA state payloads on the host."""
+
+        class _CudaLike(torch.Tensor):
+            @property
+            def is_cuda(self):
+                return True
+
+        receiver = _PollingReceiver()
+        decode_req = _decode_req(receiver)
+        decode_req.req.bootstrap_host = "127.0.0.1"
+        queue = _deferring_queue([decode_req])
+        ready = MagicMock()
+        ready.query.return_value = True
+        queue.scheduler.device_module = SimpleNamespace(
+            Event=lambda: ready, current_stream=MagicMock()
+        )
+        queue.scheduler.disagg_decode_prealloc_queue = queue
+        queue.token_to_kv_pool_allocator.page_size = 2
+        queue.kv_manager.kv_args.state_types = [StateType.SWA]
+        queue.kv_manager.kv_args.state_sub_pools = ["window_2047"]
+        # Epoch 0 at allocation + publish_pending_destinations (2 reads:
+        # publish_pending_destinations's move_epoch check + _send_kv_metadata's
+        # _PendingReceive snapshot), then epoch 1 when publish_pending_metadata
+        # sends after a page move.
+        self.storage = _HoldingStorage(epochs=(0, 0, 0, 1))
+        swa_units = [torch.tensor([10, 11], dtype=torch.int64)]
+        self.storage.resume_units = lambda sub_pool, req, **kw: SimpleNamespace(
+            unit_ids=swa_units[0]
+        )
+        real_table = queue.req_to_token_pool.req_to_token
+        original_empty = torch.empty
+
+        def unpinned_empty(shape, *, dtype, pin_memory=False):
+            return original_empty(shape, dtype=dtype)
+
+        self.assertEqual(
+            queue.move_preallocated(queue.transfer_queue.queue), ([decode_req], [])
+        )
+        with (
+            _local_flags(),
+            patch(
+                "sglang.srt.disaggregation.decode.torch.empty",
+                side_effect=unpinned_empty,
+            ),
+        ):
+            queue.req_to_token_pool.req_to_token = real_table.as_subclass(_CudaLike)
+            try:
+                queue.publish_pending_destinations()
+            finally:
+                queue.req_to_token_pool.req_to_token = real_table
+
+        # Send is still pending: rows remain held, not recorded as the peer's.
+        receiver.send_metadata.assert_not_called()
+        self.assertIsNotNone(decode_req.pending_metadata)
+        self.assertIsNotNone(decode_req.pending_receive)
+        self.assertIn("deferred", self.storage.holds)
+        self.assertEqual(self.storage.recorded, [])
+        self.assertEqual(self.storage.ended, ["deferred"])
+
+        # Simulate a unified-memory page move before publish_pending_metadata().
+        queue.token_to_kv_pool_allocator.translate_kv_indices_for_transfer = (
+            lambda indices: indices + 200
+        )
+        swa_units[0] = torch.tensor([91, 92], dtype=torch.int64)
+
+        transfer = _transfer_queue(queue)
+        with _local_flags():
+            transfer.publish_pending_metadata()
+
+        receiver.send_metadata.assert_called_once()
+        pages, slot, states = receiver.send_metadata.call_args.args
+        self.assertIsInstance(pages, np.ndarray)
+        self.assertEqual(pages.tolist(), [104, 105, 106])
+        self.assertEqual(slot, 0)
+        self.assertEqual(len(states), 1)
+        self.assertIsInstance(states[0], np.ndarray)
+        self.assertEqual(states[0].tolist(), [91, 92])
+        self.assertIsNone(decode_req.pending_metadata)
+        self.assertIsNone(decode_req.pending_receive)
+        self.assertEqual(self.storage.recorded, [("deferred", "full", [104, 105, 106])])
+        self.assertEqual(self.storage.holds, {})
+        self.assertEqual(self.storage.ended, ["deferred", "deferred"])
+
+    def test_staging_nonblocking_readback_supports_swa_payload(self):
+        """Staging non-blocking readback also handles bare-tensor StateType.SWA
+        payloads identically to the blocking path."""
+        payloads = []
+        original_empty, original_copy = torch.empty, torch.Tensor.copy_
+        swa_units = torch.tensor([21, 22], dtype=torch.int64)
+        for master in (False, True):
+            receiver = _PollingReceiver()
+            receiver.require_staging = True
+            entry = _decode_req(receiver)
+            entry.req.bootstrap_room, entry.req.bootstrap_host = 19, "127.0.0.1"
+            queue = _deferring_queue([entry])
+            queue._defer_publish = False
+            forward_done, readback_done = MagicMock(), MagicMock()
+            forward_done.query.return_value = readback_done.query.return_value = False
+            events = iter((forward_done, readback_done))
+            queue.scheduler.device_module = SimpleNamespace(
+                Event=lambda: next(events), current_stream=MagicMock()
+            )
+            queue.scheduler.forward_stream = object()
+            queue.transfer_queue.enable_staging = True
+            queue.transfer_queue.staging_handler = MagicMock()
+            queue.token_to_kv_pool_allocator.page_size = 2
+            queue.kv_manager.kv_args.state_types = [StateType.SWA]
+            queue.kv_manager.kv_args.state_sub_pools = ["window_2047"]
+            self.storage.resume_units = lambda sub_pool, req, **kw: SimpleNamespace(
+                unit_ids=swa_units
+            )
+            queue.scheduler.disagg_decode_prealloc_queue = queue
+
+            def pinned_empty(shape, *, dtype, pin_memory):
+                return original_empty(shape, dtype=dtype)
+
+            def copy(host, device, *, non_blocking):
+                self.assertTrue(non_blocking)
+                return original_copy(host, device)
+
+            with (
+                envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(master),
+                patch(
+                    "sglang.srt.disaggregation.decode.torch.cuda.is_available",
+                    return_value=True,
+                ),
+                patch(
+                    "sglang.srt.disaggregation.decode.torch.empty",
+                    side_effect=pinned_empty,
+                ),
+                patch.object(torch.Tensor, "copy_", copy),
+            ):
+                queue.move_preallocated(queue.transfer_queue.queue)
+            if master:
+                wait_event = queue.scheduler.device_module.current_stream()
+                wait_event.wait_event.assert_called_once_with(forward_done)
+            transfer = _transfer_queue(queue)
+            with _local_flags():
+                forward_done.query.return_value = True
+                readback_done.query.return_value = True
+                transfer.publish_pending_metadata()
+            receiver.send_metadata.assert_called_once()
+            pages, slot, states = receiver.send_metadata.call_args.args
+            payloads.append((pages.tolist(), slot, [x.tolist() for x in states]))
+        self.assertEqual(payloads[0], payloads[1])
+        self.assertEqual(payloads[0], ([4, 5, 6], 0, [[21, 22]]))
 
     def test_deferred_destination_holds_its_rows_until_published(self):
         """A later allocation in the same pop must not move a deferred

@@ -479,6 +479,9 @@ class RotaryEmbedding(BaseFusedOp):
         as the query. The JIT kernel writes it directly for full-head rotary
         and leaves ``query`` untouched, as does the HIP fused KV-store kernel;
         every other path rotates ``query`` and casts it into ``q_out``."""
+        if offsets is not None:
+            positions = positions + offsets
+
         # q_out a kernel writes itself
         jit_q_out = None
         if not self.use_fallback_kernel:

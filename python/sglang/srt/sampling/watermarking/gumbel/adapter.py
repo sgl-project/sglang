@@ -379,7 +379,7 @@ class GumbelVerify(VerifyWatermark):
             custom_mask = self.state.chain_mask(draft_token_num)[:batch_size].reshape(
                 -1
             )
-        if logits.is_cuda:
+        if logits.device.type == "cuda":
             context_hashes, selected = self.state.force_speculative_from_tree(
                 logits=logits,
                 req_pool_indices=req_pool_indices,

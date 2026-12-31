@@ -68,6 +68,10 @@ inline at::vec::Vectorized<float> load_float_vec(const scalar_t* __restrict__ da
   return out;
 }
 
+// bias for conversion of fp8 to bf16 1/256 in float32
+#define kFP8_BIAS 0x3b800000
+constexpr float kFP8_BIAS_F = 1.0f / 256.0f;
+
 #if defined(CPU_CAPABILITY_AVX512)
 
 template <typename scalar_t>
@@ -190,10 +194,6 @@ inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16(__m256i a) {
   // _MM_TERNLOG_A | _MM_TERNLOG_B | _MM_TERNLOG_C: 0b11111110
   return (__m512bh)(_mm512_ternarylogic_epi32(vsign, mask2, vexp_and_mant, 0b11111110));
 }
-
-// bias for conversion of fp8 to bf16 1/256 in float32
-#define kFP8_BIAS 0x3b800000
-constexpr float kFP8_BIAS_F = 1.0f / 256.0f;
 
 // remove warning: ignoring attributes on template argument ‘__m512bh’ [-Wignored-attributes]
 #pragma GCC diagnostic push
@@ -718,6 +718,15 @@ inline __attribute__((always_inline)) __m512 _mm512_fexp_u20_ps(const __m512 val
   casted_integer = _mm512_mask_mov_epi32(casted_integer, max_mask, vec_infinity);
   // final interpretation to float
   return _mm512_castsi512_ps(casted_integer);
+}
+
+// Full-precision (23-bit) reciprocal via rcp14 + 1 Newton-Raphson step (~2x faster than vdivps).
+// Keeps plain rcp14 on non-finite/zero lanes where 2 - x * r would produce NaN (e.g. inf * 0).
+inline __attribute__((always_inline)) __m512 _mm512_rcp14_nr_ps(__m512 x) {
+  __m512 r = _mm512_rcp14_ps(x);
+  __m512 corr = _mm512_fnmadd_ps(x, r, _mm512_set1_ps(2.0f));
+  __mmask16 valid = _mm512_cmp_ps_mask(corr, _mm512_setzero_ps(), _CMP_GT_OQ);
+  return _mm512_mask_mul_ps(r, valid, r, corr);
 }
 
 // sigmoid(x) = 1 / (1 + exp(-x)); avoid vdivps via rcp14
