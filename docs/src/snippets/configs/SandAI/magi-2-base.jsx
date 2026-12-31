@@ -59,7 +59,7 @@ export const config = (() => {
       (s.hw === "h200" && [4, 8].includes(Number(s.gpus_per_node))));
 
   const residentLayersOf = (hw, n, profile) => {
-    if (hw === "ascend950") return profile === "mxfp8" ? 32 : 40;
+    if (hw === "ascend950") return profile === "mxfp8" ? 30 : 40;
     if (profile === "gptq_int4" || NVFP4_PROFILES.has(profile)) {
       return hw === "rtx5090" ? 0 : 40;
     }
@@ -271,7 +271,7 @@ export const config = (() => {
             id: "mxfp8",
             showWhen: (s) => s.hw === "ascend950",
             label: "MXFP8 streamed",
-            description: "Keep 32 of 40 DiT blocks resident and stream eight from host memory.",
+            description: "Keep 30 of 40 DiT blocks resident and stream ten from host memory.",
           },
           {
             id: "mixed",
@@ -423,14 +423,14 @@ export const config = (() => {
         title: "Cache-DiT",
         scope: "request",
         default: "off",
-        description: "Asymmetric video-skip / audio-compute caching (updates audio every step when KV memory permits). Preset overrides work per request.",
+        description: "Select a 16-step schedule per request. On Ascend, cached steps also skip the separate audio update by default.",
         learnMore: "#6-check-speed-and-quality",
         options: [
           { id: "off", label: "Off" },
           {
             id: "s5",
             label: "W8-S5 (five skips)",
-            description: "Skips video on steps 8, 10, 11, 13, 14. Audio runs every step if the KV cache fits.",
+            description: "Skips video on steps 8, 10, 11, 13 and 14. On NVIDIA and AMD, audio runs every step if the video KV cache fits.",
             disabled: (s) => s.quality === "exact",
             disableReason: "Cache-DiT is disabled for exact native parity requests.",
           },
@@ -631,7 +631,7 @@ export const config = (() => {
           errors.push('Quantized profiles require quality="high" (or Auto).');
         }
         const env = ascend
-          ? ["OMP_NUM_THREADS=64", "HCCL_ALGO=mesh", "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True"]
+          ? ["OMP_NUM_THREADS=64", "HCCL_ALGO=mesh", "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True", "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1"]
           : amd
             ? ["SGLANG_USE_AITER=1"]
             : ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"];
