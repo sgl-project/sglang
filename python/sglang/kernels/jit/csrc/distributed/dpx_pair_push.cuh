@@ -3,6 +3,8 @@
 // partition all-reduces its half with its peers on the other SoCs (a regular
 // 2shot_push), and the pair all-gathers the result. This file holds the pair
 // reduce-scatter / all-gather; it runs over a 2-rank push plane of its own.
+#pragma once
+
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -19,10 +21,6 @@
 #include <tvm/ffi/object.h>
 
 #include <cstdint>
-
-#ifdef USE_ROCM
-#define cudaGetDevice hipGetDevice
-#endif
 
 namespace sglang {
 
@@ -225,14 +223,10 @@ __global__ __launch_bounds__(kUnrolledThreads, 1)
 #endif
 
 // The smallest block that keeps the grid within one block per SM.
-inline auto choose_block_size(uint32_t num_threads) -> uint32_t {
-  static const uint32_t kNumSM = [] {
-    int device = 0;
-    CHECK_CUDA(cudaGetDevice(&device));
-    return host::runtime::get_sm_count(device);
-  }();
+inline auto choose_block_size(uint32_t num_threads, int device_id) -> uint32_t {
+  const auto num_sm = host::runtime::get_sm_count(device_id);
   for (const uint32_t block_size : {128u, 256u, 512u}) {
-    if (host::div_ceil(num_threads, block_size) <= kNumSM) return block_size;
+    if (host::div_ceil(num_threads, block_size) <= num_sm) return block_size;
   }
   return 1024u;
 }
@@ -255,14 +249,14 @@ struct DpxPairPushKernel {
     const auto nbytes = static_cast<int64_t>(num_elems * sizeof(T));
     CHECK_HOST(reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 && nbytes % 16 == 0);
     const auto in_vecs = static_cast<uint32_t>(nbytes / 16);
-    CHECK_HOST(int64_t{in_vecs} * 16 == nbytes) << nbytes;
     // both stages see the full tensor's vector count
     const auto full_vecs = all_gather ? 2 * in_vecs : in_vecs;
     CHECK_HOST(full_vecs % 2 == 0) << "a pair reduce-scatter needs an even vector count: " << full_vecs;
 
     const auto& push = comm.get_push_obj();
     const auto out_elems = all_gather ? 2 * num_elems : num_elems / 2;
-    Tensor out = ffi::empty({out_elems}, in.dtype(), in.device());
+    const auto device = in.device();
+    Tensor out = ffi::empty({out_elems}, in.dtype(), device);
     const auto chunk_bytes = int64_t{full_vecs / 2} * 16;
     const auto params = dpx_pair::Params{
         .input = in.data_ptr(),
@@ -271,7 +265,7 @@ struct DpxPairPushKernel {
         .rank = push.rank,
         .ws = push.get_workspace<2>(chunk_bytes),
     };
-    const auto stream = LaunchKernel::resolve_device(in.device());
+    const auto stream = LaunchKernel::resolve_device(device);
 #ifdef USE_ROCM
     if (chunk_bytes >= dpx_pair::kUnrolledMinChunkBytes) {
       const auto kernel = all_gather ? dpx_pair::pair_push_unrolled_kernel<T, true, kUsePDL>
@@ -283,7 +277,7 @@ struct DpxPairPushKernel {
 #endif
     const auto kernel =
         all_gather ? dpx_pair::pair_push_kernel<T, true, kUsePDL> : dpx_pair::pair_push_kernel<T, false, kUsePDL>;
-    LaunchKernel(push.default_blocks, dpx_pair::choose_block_size(full_vecs / 2), stream)  //
+    LaunchKernel(push.default_blocks, dpx_pair::choose_block_size(full_vecs / 2, device.device_id), stream)  //
         .enable_pdl(kUsePDL)(kernel, params);
     return out;
   }

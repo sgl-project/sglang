@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/utils.h>
 
@@ -43,7 +45,7 @@ inline decltype(&cuMemGetAddressRange) get_address_range_fn() {
 #else  // the ByVersion query is CUDA 12.5+; older headers only have the unversioned one
     CHECK_CUDA(cudaGetDriverEntryPoint("cuMemGetAddressRange", &sym, cudaEnableDefault, &status));
 #endif
-    RuntimeCheck(status == cudaDriverEntryPointSuccess && sym != nullptr, "cuMemGetAddressRange unavailable");
+    CHECK_HOST(status == cudaDriverEntryPointSuccess && sym != nullptr);
     return reinterpret_cast<decltype(&cuMemGetAddressRange)>(sym);
   }();
   return fn;
@@ -53,7 +55,7 @@ inline auto get_allocation_range(uintptr_t ptr) -> AllocationRange {
   CUdeviceptr base = 0;
   size_t size = 0;
   const CUresult res = get_address_range_fn()(&base, &size, ptr);
-  RuntimeCheck(res == CUDA_SUCCESS, "cuMemGetAddressRange failed: ", static_cast<int>(res));
+  CHECK_HOST(res == CUDA_SUCCESS) << static_cast<int>(res);
   const auto b = static_cast<uintptr_t>(base);
   return {.base = b, .size = size, .offset = ptr - b};
 }
@@ -78,18 +80,12 @@ struct IPCManager : public tvm::ffi::Object {
   using BatchGetInputs = tvm::ffi::Array<uintptr_t>;
 
   IPCManager() = default;
-  ~IPCManager() {
-    this->destroy();
+  ~IPCManager() noexcept {
+    close_all(/*throw_on_error=*/false);
   }
 
   void destroy() {
-    for (const auto& [handle, base_addr] : m_handle2ptr_cache) {
-      if (m_local_handles.count(handle)) continue;
-      RuntimeDeviceCheck(cudaIpcCloseMemHandle(reinterpret_cast<void*>(base_addr)));
-    }
-    m_handle2ptr_cache.clear();
-    m_ptr2handle_cache.clear();
-    m_local_handles.clear();
+    close_all(/*throw_on_error=*/true);
   }
 
   BatchGetInputs batch_open_handles(BatchGetResult handles) {
@@ -104,27 +100,40 @@ struct IPCManager : public tvm::ffi::Object {
   }
 
   BatchGetResult batch_get_handles(const BatchGetInputs& ptrs) {
-    RuntimeCheck(m_ptr2handle_cache.empty(), "Internal error: stale pointer cache");
-    BatchGetResult result;
-    result.reserve(ptrs.size());
-    using Tuple = tvm::ffi::Tuple<FFIHandle, size_t>;
-    for (const auto& ptr : ptrs) {
-      const auto [ipc_handle, offset] = get_handle(ptr);
-      result.emplace_back(Tuple{to_ffi_handle(ipc_handle), offset});
-    }
     // We intentionally do NOT cache by base address across calls. The caching
     // allocator (e.g. PyTorch) may free a CUDA allocation and later return a
     // new allocation whose virtual range overlaps with the freed one; a cache
     // keyed on base/size would then hand back a stale `cudaIpcMemHandle_t`
     // that no longer maps to live memory on the peer. Re-querying is cheap.
-    m_ptr2handle_cache.clear();
+    Ptr2HandleCache ptr2handle_cache;
+    BatchGetResult result;
+    result.reserve(ptrs.size());
+    using Tuple = tvm::ffi::Tuple<FFIHandle, size_t>;
+    for (const auto& ptr : ptrs) {
+      const auto [ipc_handle, offset] = get_handle(ptr, ptr2handle_cache);
+      result.emplace_back(Tuple{to_ffi_handle(ipc_handle), offset});
+    }
     return result;
   }
 
  private:
+  using Ptr2HandleCache = std::map<uintptr_t, std::pair<IPCHandle, size_t>>;
+
+  void close_all(bool throw_on_error) {
+    cudaError_t first_err = cudaSuccess;
+    for (const auto& [handle, base_addr] : m_handle2ptr_cache) {
+      if (m_local_handles.count(handle)) continue;
+      const auto err = cudaIpcCloseMemHandle(reinterpret_cast<void*>(base_addr));
+      if (first_err == cudaSuccess && err != cudaSuccess) first_err = err;
+    }
+    m_handle2ptr_cache.clear();
+    m_local_handles.clear();
+    if (throw_on_error) CHECK_CUDA(first_err);
+  }
+
   static IPCHandle to_ipc_handle(const FFIHandle& ffi_handle) {
     IPCHandle ipc_handle;
-    RuntimeCheck(ffi_handle.size() == sizeof(cudaIpcMemHandle_t), "Invalid IPC handle size: ", ffi_handle.size());
+    CHECK_HOST(ffi_handle.size() == sizeof(cudaIpcMemHandle_t)) << ffi_handle.size();
     for (size_t i = 0; i < sizeof(cudaIpcMemHandle_t); ++i) {
       ipc_handle[i] = static_cast<char>(ffi_handle[i]);
     }
@@ -146,9 +155,9 @@ struct IPCManager : public tvm::ffi::Object {
     return ffi_handle;
   }
 
-  std::pair<IPCHandle, size_t> get_handle(uintptr_t ptr) {
-    auto it = m_ptr2handle_cache.upper_bound(ptr);
-    if (it != m_ptr2handle_cache.begin()) {
+  std::pair<IPCHandle, size_t> get_handle(uintptr_t ptr, Ptr2HandleCache& ptr2handle_cache) {
+    auto it = ptr2handle_cache.upper_bound(ptr);
+    if (it != ptr2handle_cache.begin()) {
       --it;
       const auto& [cached_handle, cached_size] = it->second;
       const auto offset = ptr - it->first;
@@ -157,10 +166,10 @@ struct IPCManager : public tvm::ffi::Object {
     // Not found in cache, query CUDA and cache the result
     const auto range = get_allocation_range(ptr);
     cudaIpcMemHandle_t handle;
-    RuntimeDeviceCheck(cudaIpcGetMemHandle(&handle, reinterpret_cast<void*>(range.base)));
+    CHECK_CUDA(cudaIpcGetMemHandle(&handle, reinterpret_cast<void*>(range.base)));
     const auto ipc_handle = to_ipc_handle(handle);
-    const auto [_, success] = m_ptr2handle_cache.try_emplace(range.base, ipc_handle, range.size);
-    RuntimeCheck(success, "Internal error: base address already exists in cache");
+    const auto [_, success] = ptr2handle_cache.try_emplace(range.base, ipc_handle, range.size);
+    CHECK_HOST(success);
     m_handle2ptr_cache.try_emplace(ipc_handle, range.base);
     m_local_handles.insert(ipc_handle);
     return {ipc_handle, range.offset};
@@ -174,10 +183,10 @@ struct IPCManager : public tvm::ffi::Object {
     cudaIpcMemHandle_t cuda_handle;
     std::memcpy(&cuda_handle, handle.data(), sizeof(cudaIpcMemHandle_t));
     void* base_ptr = nullptr;
-    RuntimeDeviceCheck(cudaIpcOpenMemHandle(&base_ptr, cuda_handle, cudaIpcMemLazyEnablePeerAccess));
+    CHECK_CUDA(cudaIpcOpenMemHandle(&base_ptr, cuda_handle, cudaIpcMemLazyEnablePeerAccess));
     const auto base_addr = reinterpret_cast<uintptr_t>(base_ptr);
     const auto [_, success] = m_handle2ptr_cache.try_emplace(handle, base_addr);
-    RuntimeCheck(success, "Internal error: IPC handle already exists in cache");
+    CHECK_HOST(success);
     return base_addr;
   }
 
@@ -196,7 +205,6 @@ struct IPCManager : public tvm::ffi::Object {
 
   std::unordered_map<IPCHandle, uintptr_t, HashCUDAIPC, EqualCUDAIPC> m_handle2ptr_cache;
   std::unordered_set<IPCHandle, HashCUDAIPC, EqualCUDAIPC> m_local_handles;
-  std::map<uintptr_t, std::pair<IPCHandle, size_t>> m_ptr2handle_cache;
 };
 
 }  // namespace host::distributed
