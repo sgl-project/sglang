@@ -19,7 +19,6 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
     get_resources,
-    get_spec,
 )
 from sglang.srt.utils.device import is_npu
 
@@ -85,28 +84,6 @@ def _prepare_deepgemm_workspace(provider, device, is_draft):
     )
 
 
-def _draft_workspace_base(buffers, provider):
-    # DSPARK runs draft and verify in sequence. Each needs its own route views.
-    # The key isolates Combine modes that cannot share scratch storage.
-    target = buffers.get(provider.buffer_key(is_draft=False))
-    if target is None or get_spec().speculative_algorithm != "DSPARK":
-        return None
-    layout, base = target
-    draft = provider.geometry
-    # Narrower projections can require more ring blocks. Only shrink routing
-    # dimensions within a fixed projection layout.
-    if (
-        draft["hidden"] == layout["hidden"]
-        and draft["intermediate_hidden"] == layout["intermediate_hidden"]
-        and draft["num_shared_experts"] == layout["num_shared_experts"]
-        and draft["num_experts"] <= layout["num_experts"]
-        and draft["num_topk"] <= layout["num_topk"]
-        and draft["num_max_tokens_per_rank"] <= layout["num_max_tokens_per_rank"]
-    ):
-        return base
-    return None
-
-
 def _get_mega_moe_buffer(device, group, geometry, *, provider=None, is_draft=False):
     """Register each EP workspace once and validate its layout on reuse."""
     key = group if provider is None else provider.buffer_key(is_draft)
@@ -134,8 +111,7 @@ def _get_mega_moe_buffer(device, group, geometry, *, provider=None, is_draft=Fal
         _, allocate = _mega_moe_ops()
         buffer = allocate(group, **geometry)
     else:
-        base = _draft_workspace_base(buffers, provider) if is_draft else None
-        buffer = provider.ops.SymmBuffer(group, base=base, **geometry)
+        buffer = provider.ops.SymmBuffer(group, **geometry)
     buffers[key] = (geometry, buffer)
     return buffer
 
