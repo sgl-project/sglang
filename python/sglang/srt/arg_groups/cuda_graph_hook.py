@@ -23,6 +23,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     default_cuda_graph_config,
     with_phase,
 )
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
@@ -464,6 +465,16 @@ def apply_inkling_prefill_cuda_graph_default(server_args: Any):
         "InklingForConditionalGenerationMTP",
         *INKLING2_ARCHS,
     ):
+        # The ROCm Triton full-graph prefill has no deterministic mode;
+        # --rl-on-policy-target turns determinism on after this.
+        if get_platform().is_hip and (
+            cfg.enable_deterministic_inference or cfg.rl_on_policy_target is not None
+        ):
+            logger.warning(
+                "Not enabling the full prefill CUDA graph: ROCm has none under "
+                "deterministic inference."
+            )
+            return
         declare_resolution(
             server_args,
             "_apply_inkling_prefill_cuda_graph_default",
