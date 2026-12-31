@@ -884,7 +884,18 @@ class PrefillAdder:
         """The next chunk's length and the limit admission chose for it; None
         when it finds no room this pass. Past the first memory check it
         negotiates the prefill delayer."""
-        _rem_tokens = self.memory_budget.available_chunk_tokens(self.chunk_budget(req))
+        decode_projection = (
+            self._running_decode_projection()
+            if (
+                self._exact_length(req)
+                and self.memory_budget.projects_decodes
+                and not self.memory_budget.prices_by_demand
+            )
+            else None
+        )
+        _rem_tokens = self.memory_budget.available_chunk_tokens(
+            self.chunk_budget(req), decode_projection=decode_projection
+        )
         if _rem_tokens is None:
             return None
         if self.kv_shard_granule:
@@ -974,6 +985,22 @@ class PrefillAdder:
             upfront_tokens=self._estimated_tokens(running, running=True)
             + self._estimated_tokens(admitted, running=False),
             headroom=self._decode_headroom,
+            page_size=self.memory_budget.page_size,
+        )
+
+    def _running_decode_projection(self) -> DecodeProjection:
+        """Projection for a chunked continuation: excludes the continuing
+        request itself so a short-output prompt cannot credit freeing its KV
+        before prefill finishes, while reserving its one-page write overhead."""
+        running, admitted = self._running_reqs(), list(self.counted_reqs)
+        return DecodeProjection(
+            requests=self._decoding_requests([*running, *admitted]),
+            paged_input=self._counted_rests() + self.per_req_token_overhead,
+            reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
+            upfront_tokens=self._estimated_tokens(running, running=True)
+            + self._estimated_tokens(admitted, running=False),
+            headroom=self._decode_headroom,
+            page_size=self.memory_budget.page_size,
         )
 
     def _decode_bound(self, req: Req) -> DecodeProjection:
@@ -990,23 +1017,26 @@ class PrefillAdder:
             paged_input=self._paged_input(req),
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
             headroom=self._decode_headroom,
+            page_size=self.memory_budget.page_size,
+        )
+
+    def _counted_rests(self) -> int:
+        return sum(
+            self._storage_tokens(rest, prefix_tokens=r.extend_end)
+            for r in self.counted_reqs
+            if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
         )
 
     def _paged_input(self, req: Req) -> int:
         """Rows the admitted prompts still allocate: ``req``'s whole prompt,
         its overhead and slot reserve, and each admitted or skipped chunk's
         rest."""
-        rests = sum(
-            self._storage_tokens(rest, prefix_tokens=r.extend_end)
-            for r in self.counted_reqs
-            if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
-        )
         prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
         return (
             self._storage_tokens(prompt_tokens, prefix_tokens=0)
             + self.per_req_token_overhead
             + self.memory_budget.request_slot_reserve(req)
-            + rests
+            + self._counted_rests()
         )
 
     def _storage_tokens(self, tokens: int, *, prefix_tokens: int) -> int:
@@ -1040,7 +1070,11 @@ class PrefillAdder:
         """What the exact-length ``reqs`` decode to their ends, with the
         reserve of each."""
         tokens_left = (self._tokens_left(r) for r in reqs if self._exact_length(r))
-        return sum(t + IGNORE_EOS_RESERVE_TOKENS for t in tokens_left if t > 0)
+        return sum(
+            self.memory_budget.ceil_paged_tokens(t + IGNORE_EOS_RESERVE_TOKENS)
+            for t in tokens_left
+            if t > 0
+        )
 
     def _estimated_tokens(self, reqs: List[Req], *, running: bool) -> float:
         """What the other ``reqs`` may decode, as the total budget charges

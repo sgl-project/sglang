@@ -107,7 +107,9 @@ class UocrRingSWAPrefillBudget(SWAPrefillBudget):
             return False, None
         return True, chunk_limit
 
-    def available_chunk_tokens(self, chunk_limit: int) -> int | None:
+    def available_chunk_tokens(
+        self, chunk_limit: int, *, decode_projection=None
+    ) -> int | None:
         # The region is sized at admission; prefill chunks write into it.
         return chunk_limit if chunk_limit > 0 else None
 
