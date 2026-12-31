@@ -220,7 +220,14 @@ class ViTCudaGraphRunner:
                 )
         torch.cuda.synchronize()
 
-        with self._capture_context(), torch.cuda.graph(graph):
+        with (
+            self._capture_context(),
+            torch.cuda.graph(
+                graph,
+                # Captured while serving: background CUDA threads may run meanwhile.
+                capture_error_mode="thread_local",
+            ),
+        ):
             y = None
             deepstack_outs: List[torch.Tensor] = []
             deepstack_capture_idx = 0

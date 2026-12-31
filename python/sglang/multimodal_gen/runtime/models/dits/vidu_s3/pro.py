@@ -33,7 +33,7 @@ from sglang.multimodal_gen.runtime.loader.checkpoints.vidu_s3 import (
     load_weights,
     resolve_checkpoint,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
@@ -305,7 +305,7 @@ class MLP(nn.Module):
     def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
         if counts is not None:
             x = gather_sequence(x, counts, self.tp_group)
-        out = self.linear_fc2(F.gelu(self.linear_fc1(x)))
+        out = self.linear_fc2(self.linear_fc1(x), gelu=True)
         if self.tp_group is not None:
             if counts is not None:
                 return reduce_scatter_sequence(out, counts, self.tp_group)

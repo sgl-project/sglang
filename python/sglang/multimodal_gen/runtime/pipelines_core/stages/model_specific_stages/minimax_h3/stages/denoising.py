@@ -1545,7 +1545,7 @@ def _maybe_prepare_vsa_h3_step_metadata(
         _ref2va_vsa_segments(packed, latent_shape, patch_size) if is_ref2va else None
     )
 
-    from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+    from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
         VideoSparseAttentionH3MetadataBuilder,
     )
 

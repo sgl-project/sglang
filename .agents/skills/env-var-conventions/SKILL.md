@@ -1,6 +1,6 @@
 ---
 name: env-var-conventions
-description: Define, access, rename, consolidate or retire SGLang environment variables. Use for SGLANG_* keys, legacy SGL_* aliases, SRT descriptors in srt/environ.py, and preserving parser behavior in multimodal_gen/envs.py.
+description: Define, rename, or retire SGLANG_* env vars, SGL_* aliases, srt/environ.py, multimodal_gen/envs.py.
 ---
 
 # Environment Variables — Conventions
@@ -150,6 +150,8 @@ The second token signals intent. Pick the right verb up front — renames requir
 | `TEST_FOO` | Test-only hook | `SGLANG_TEST_RETRACT`, `SGLANG_TEST_MAX_RETRY` |
 | `DEBUG_FOO` | Debug-only instrumentation | `SGLANG_DEBUG_MEMORY_POOL`, `SGLANG_DEBUG_SYMM_MEM` |
 | `OPT_FOO` | Perf-optimization toggle (heavily used by DSV4 work) | `SGLANG_OPT_USE_FUSED_HASH_TOPK`, `SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2` |
+
+**Admission for `DEBUG_*` and `TRACE_*` entries:** Only register a debug or trace variable in `Envs` when it has ongoing CI or production diagnostic value. Never commit one-off model-bringup or hang-triage switches (such as per-stage `*_E2E` print/sync traces) into `environ.py` or runtime hot paths. Cache init-static debug flags at `__init__` or module load instead of calling `envs.*.get()` on every step or layer.
 
 Picking between `ENABLE_FOO` and `DISABLE_FOO`: both verbs are valid. The only forbidden combination is `DISABLE_FOO = EnvBool(True)`, because it produces a true double-negative at the call site (`if not envs.SGLANG_DISABLE_FOO.get():` reads as "if not disabled"). All other combinations are fine:
 

@@ -78,8 +78,7 @@ class RowState(enum.IntEnum):
     - FREE: on the free list.
     - ACTIVE: a request's, running or waiting; a PD decode node's
       preallocated receive row is one too.
-    - PARKED: a streaming session's between turns: no work runs on it, and it
-      comes back only when the session closes.
+    - PARKED: a streaming session keeps the row idle between turns.
     - HELD: bound to no request (beam search members, a retained document
       window); it comes back when its holder ends.
     """
@@ -158,6 +157,14 @@ class RequestTable:
                 self._num_rows, dtype=torch.int32, device=device
             )
             if tracking.extra_buffer:
+                # Read-only inputs for decode steps without a checkpoint. The
+                # graph still needs a fresh false mask after a tracking step.
+                self.empty_track_mask = torch.zeros(
+                    self._num_rows, dtype=torch.bool, device=device
+                )
+                self.empty_track_indices = torch.zeros(
+                    self._num_rows, dtype=torch.int64, device=device
+                )
                 # int64, as the slot tensors written into it.
                 self.req_index_to_mamba_ping_pong_track_buffer_mapping = torch.zeros(
                     (self._num_rows, tracking.track_slots),
@@ -218,8 +225,8 @@ class RequestTable:
         """Bind a row to each request that holds none; None when too few are
         free. A borrowed parked row stays parked until `unpark`."""
         reusing = [r for r in reqs if r.kv.holds_kv]
-        assert all(r.kv.kv_allocated_len > 0 for r in reusing), (
-            "a reused row must carry allocated KV"
+        assert all(r.kv.can_reuse_row for r in reusing), (
+            "a reused row must carry allocated KV or initialized recurrent state"
         )
         rows = self.alloc_rows(len(reqs) - len(reusing))
         if rows is None:
@@ -266,8 +273,7 @@ class RequestTable:
         req.kv.req_pool_idx = None
 
     def park(self, row: int) -> None:
-        """A streaming session keeps the row between turns (a retracted turn
-        parks it again)."""
+        """A streaming session keeps the row after a successful turn."""
         self._move(row, (RowState.ACTIVE, RowState.PARKED), RowState.PARKED)
 
     def unpark(self, row: int) -> None:

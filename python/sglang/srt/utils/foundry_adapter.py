@@ -218,7 +218,22 @@ class _FoundryAdapterReal(FoundryAdapter):
         self._guarded(self._api.before_parallel_init, device=device)
 
     def replay_saved_memory_pool_config(self):
-        return self._guarded(self._api.replay_saved_memory_pool_config)
+        if self._unsupported is not None:
+            return None
+        # Workaround for foundry-core 0.1.0 importing MemoryPoolConfig from the
+        # old path; drop once the foundry-core pin updates its import.
+        legacy = "sglang.srt.model_executor.pool_configurator"
+        pool_config = sys.modules.get(
+            "sglang.srt.mem_cache.kv_cache_configurator.pool_config"
+        )
+        installed = pool_config is not None and legacy not in sys.modules
+        if installed:
+            sys.modules[legacy] = pool_config
+        try:
+            return self._guarded(self._api.replay_saved_memory_pool_config)
+        finally:
+            if installed and sys.modules.get(legacy) is pool_config:
+                sys.modules.pop(legacy, None)
 
     def record_memory_pool_config(self, memory_pool_config):
         self._guarded(

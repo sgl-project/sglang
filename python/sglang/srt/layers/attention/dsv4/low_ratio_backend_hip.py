@@ -81,14 +81,13 @@ logger = logging.getLogger(__name__)
 
 @functools.lru_cache(maxsize=1)
 def _fp4_rowgroup_enabled() -> bool:
-    """SGLANG_HIP_FP4_INDEXER_ROWGROUP, off on gfx942 and when the installed AITER has no
-    row-group kernel (ROCm/aiter#6145). The row-group kernel has no gfx942 version."""
-    if not envs.SGLANG_HIP_FP4_INDEXER_ROWGROUP.get() or is_gfx942_supported():
+    """Use AITER's schedule-free FP4 MQA kernel where the build and GPU support it."""
+    if torch.version.hip is None or is_gfx942_supported():
         return False
     if not aiter_has_fp4_rowgroup():
         logger.warning(
-            "SGLANG_HIP_FP4_INDEXER_ROWGROUP is set but the installed AITER has no "
-            "row-group FP4 MQA logits kernel (#6145); keeping the schedule kernels."
+            "AITER has no row-group FP4 MQA logits kernel (#6145). "
+            "Keeping the schedule kernels."
         )
         return False
     return True
