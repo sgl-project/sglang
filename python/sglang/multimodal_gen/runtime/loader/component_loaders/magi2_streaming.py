@@ -193,8 +193,9 @@ class Magi2ExpertStream:
 
         weights = []
         for tasks, data, offset, shape in reads:
-            for task in tasks:
-                task.result()
+            # A failed future keeps its traceback, including this frame and the slot.
+            while tasks:
+                tasks.pop().result()
             start = data.data_ptr() - buffer.host.data_ptr()
             if start % 16:
                 # Keep BF16 GEMM alignment when a shard header ends on an 8-byte boundary.
@@ -213,7 +214,11 @@ class Magi2ExpertStream:
         expected, expected_head, slot, future, index = self._pending.popleft()
         if experts is not expected or head != expected_head:
             raise RuntimeError("Unexpected MAGI-2 expert execution order")
-        w13, w2 = future.result()
+        try:
+            w13, w2 = future.result()
+        finally:
+            # Break the same traceback cycle at the prefetch queue boundary.
+            del future
         compute = torch.cuda.current_stream(self._device)
         try:
             yield w13[index], w2[index]
