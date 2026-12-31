@@ -45,6 +45,15 @@ def log_dispatch_once(event, file, **details):
     if _SELECTED is None or event in _DISPATCH_EVENTS:
         return
     _DISPATCH_EVENTS.add(event)
+    # First graph capture can happen after profiling starts. Keep timed
+    # diagnostics to initialization and use the existing replay counters.
+    if "SGLANG_SIMULATE_ACC_LEN" in os.environ and event not in (
+        "topology",
+        "worker",
+        "draft_head",
+        "draft_packed_bound",
+    ):
+        return
     fields = " ".join(f"{key}={value}" for key, value in details.items())
     print(
         f"[agentx-sgl] event={event} profile={PROFILE} pid={os.getpid()} file={file} {fields}",
