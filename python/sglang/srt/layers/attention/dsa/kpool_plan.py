@@ -167,8 +167,8 @@ def _append_compress_rows(
     plan: _KPoolCpuPlan,
     kpool: int,
     batch_size: int,
+    extend_prefix_lens_cpu: List[int],
     extend_seq_lens_cpu: List[int],
-    seq_lens_cpu: List[int],
     req_pool_indices_cpu: List[int],
 ) -> None:
     q_offset = 0
@@ -176,9 +176,9 @@ def _append_compress_rows(
         q_len = extend_seq_lens_cpu[i]
         assert q_len > 0, f"extend_seq_lens_cpu[{i}] = {q_len}; expected > 0"
 
-        seq_len = seq_lens_cpu[i]
+        prefix_len = extend_prefix_lens_cpu[i]
         req = req_pool_indices_cpu[i]
-        d = _decompose_compress(seq_len - q_len, q_len, kpool)
+        d = _decompose_compress(prefix_len, q_len, kpool)
 
         if d.n_pool > 0:
             plan.pool_batch_idx.extend([i] * d.n_pool)
@@ -202,7 +202,7 @@ def _append_compress_rows(
         if d.tail_n_write > 0:
             consumed = q_len - d.tail_n_write
             plan.tail_req.append(req)
-            plan.tail_dst_logical_start.append(seq_len - q_len + consumed)
+            plan.tail_dst_logical_start.append(prefix_len + consumed)
             plan.tail_chunk_src.append(q_offset + consumed)
             plan.tail_n_write.append(d.tail_n_write)
 
@@ -245,7 +245,7 @@ def _kpool_cpu_plan(
     extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
     if isinstance(extend_seq_lens_cpu, torch.Tensor):
         extend_seq_lens_cpu = extend_seq_lens_cpu.tolist()
-    seq_lens_cpu = forward_batch.seq_lens_cpu.tolist()
+    extend_prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu
     req_pool_indices_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
     if req_pool_indices_cpu is None:
         req_pool_indices_cpu = forward_batch.req_pool_indices
@@ -255,15 +255,15 @@ def _kpool_cpu_plan(
         plan,
         kpool,
         forward_batch.batch_size,
+        extend_prefix_lens_cpu,
         extend_seq_lens_cpu,
-        seq_lens_cpu,
         req_pool_indices_cpu,
     )
 
     if build_ragged_metadata:
         if local_extend_seq_lens_cpu is None:
             local_extend_seq_lens_cpu = extend_seq_lens_cpu
-            local_seq_lens_cpu = seq_lens_cpu
+            local_seq_lens_cpu = forward_batch.seq_lens_cpu.tolist()
 
         _append_local_rows(
             plan,
@@ -577,7 +577,8 @@ def init_kpool_extend_metadata(
         not _is_kpool_layout_enabled(kpool, physical_page_size)
         or not is_extend_like
         or forward_batch.extend_seq_lens_cpu is None
-        or forward_batch.seq_lens_cpu is None
+        or forward_batch.extend_prefix_lens_cpu is None
+        or (build_ragged_metadata and forward_batch.seq_lens_cpu is None)
     ):
         return metadata
 

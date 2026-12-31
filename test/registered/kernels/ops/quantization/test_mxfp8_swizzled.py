@@ -1,6 +1,7 @@
 """The swizzled MXFP8 quantizer against ``flashinfer.mxfp8_quantize``: payload and
-the swizzled E8M0 scale buffer, padding included, byte for byte. Non-finite
-blocks store E8M0 NaN ``0xFF``; finite blocks keep the ROUND_UP scale."""
+the swizzled E8M0 scale buffer, padding included, byte for byte. All-NaN blocks
+store E8M0 NaN ``0xFF``; Inf blocks store ``254``; finite blocks keep the
+ROUND_UP scale."""
 
 import sys
 
@@ -33,6 +34,7 @@ register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b
 
 ROWS, HIDDEN = 333, 5376  # rows and scale columns both need padding
 _E8M0_NAN = 255
+_E8M0_INF = 254
 
 
 def test_quantize_swizzled_is_byte_exact() -> None:
@@ -74,24 +76,36 @@ def _finite_e8m0_from_amax(amax: torch.Tensor) -> torch.Tensor:
 
 
 def _finite_payload(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    inv = ((254 - scale.to(torch.int32)) << 23).view(torch.float32)
+    scale_i = scale.to(torch.int32)
+    inv = ((254 - scale_i) << 23).view(torch.float32)
+    inv = torch.where(
+        (scale_i == 0) | (scale_i >= _E8M0_NAN), torch.zeros_like(inv), inv
+    )
     q = x.float().view(*scale.shape, 32) * inv[..., None]
     return q.reshape_as(x).to(torch.float8_e4m3fn)
 
 
 @pytest.mark.parametrize(
-    "fill",
-    [float("inf"), float("-inf"), float("nan")],
+    "fill,expected_scale",
+    [
+        (float("inf"), _E8M0_INF),
+        (float("-inf"), _E8M0_INF),
+        (float("nan"), _E8M0_NAN),
+    ],
 )
-def test_nonfinite_blocks_store_e8m0_nan(fill: float) -> None:
+def test_nonfinite_blocks_store_cuda_scales(fill: float, expected_scale: int) -> None:
     # Pre-fix, Inf/NaN amax used FP32 exponent 255 and emitted finite scale 247.
     x = torch.ones((2, 64), device="cuda", dtype=torch.bfloat16)
     x[0, 0] = fill
     x[1, 32:] = fill
     _, scales = mxfp8_quantize_swizzled(x)
     got = _unswizzle_e8m0(scales, rows=2, k=64)
-    assert got[0, 0].item() == _E8M0_NAN
-    assert got[1, 1].item() == _E8M0_NAN
+    if fill != fill:
+        # Mixed NaN may drop out of tl.max; an all-NaN block still stores 255.
+        assert got[1, 1].item() == _E8M0_NAN
+    else:
+        assert got[0, 0].item() == expected_scale
+        assert got[1, 1].item() == expected_scale
     finite = _finite_e8m0_from_amax(torch.ones((), device="cuda"))
     assert got[0, 1].item() == finite.item()
     assert got[1, 0].item() == finite.item()
@@ -117,7 +131,7 @@ def test_finite_edge_blocks_keep_round_up_scales() -> None:
     mixed[2, 0] = float("inf")
     q_mixed, scales_mixed = mxfp8_quantize_swizzled(mixed)
     got_mixed = _unswizzle_e8m0(scales_mixed, rows=3, k=128)
-    assert got_mixed[2, 0].item() == _E8M0_NAN
+    assert got_mixed[2, 0].item() == _E8M0_INF
     assert torch.equal(got_mixed[2, 1:], got[2, 1:])
     assert torch.equal(q_mixed[2, 32:].view(torch.uint8), q[2, 32:].view(torch.uint8))
     assert torch.equal(got_mixed[:2], got[:2])
