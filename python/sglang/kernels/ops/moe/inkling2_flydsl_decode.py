@@ -26,8 +26,9 @@ token | (slot << 24), padding token_num | (topk << 24);
 sorted_expert_ids = local expert index per block; num_valid_ids = [blocks * 32, token_num]; the scale of sorted
 row r, column c sits at mx_scale_shuffle_idx(pad8(H / 32), r, c) (aiter csrc/include/mx_quant_utils.h).
 
-Vendored byte-for-byte from the Inkling-2 decode MoE package (inkling_moe_decode.py, sha256 29dffcb0), so
-pre-commit leaves it unformatted; inkling2_moe_aiter runs it under SGLANG_INKLING2_FLYDSL_DECODE.
+Vendored from the Inkling-2 decode MoE package (inkling_moe_decode.py, sha256 29dffcb0), changed only in the
+routing-weight normalization (_logsigmoid_renorm8); pre-commit leaves it unformatted; inkling2_moe_aiter runs it
+under SGLANG_INKLING2_FLYDSL_DECODE.
 """
 
 import functools
@@ -558,13 +559,29 @@ def _e8m0_fx(amax):
     return bump.select(e + fx.Int32(1), e)
 
 
+def _logsigmoid_renorm8(lg):
+    """Each lane's sigmoid(lg) over the sum of its 8-lane group's, max-shifted in log-sigmoid space as
+    inkling2_route's renorm, so that a token whose sigmoids all underflow FP32 keeps finite weights."""
+    zero = fx.Float32(0.0)
+    log_prob = (lg < zero).select(lg, zero) - fx.math.log1p(fx.math.exp(zero - fx.math.absf(lg)))
+    top = log_prob
+    for ctrl in (177, 78, 321):
+        other = _dpp(top.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
+        top = (other > top).select(other, top)
+    shifted = fx.math.exp(log_prob - top)
+    total = shifted
+    for ctrl in (177, 78, 321):
+        total = total + _dpp(total.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
+    return shifted / total
+
+
 @flyc.jit
 def _front_outputs(r_lds, tx_i32, nthreads, t_max, i32_tokens, i32_start, nact, a_partials, a_gscale,
                    f32_route_scale, groups, num_experts, num_local, model_dim, a_sorted_ids, a_sorted_w, a_sorted_e,
                    a_nvalid, a_out):  # fmt: skip
     """The front workgroup: AITER's sorted layout for stage 2 (sorted_ids, the renormalized sigmoid weights in
     sorted_w, sorted_expert_ids, num_valid_ids) and the zeroed output. Thread i holds token i // 8's slot i % 8, so
-    a token's 8 sigmoids sum over an 8-lane group."""
+    a token's 8 logits normalize over an 8-lane group."""
     gscale = fx.Float32(fx.generic_load(_gptr(a_gscale, fx.Float32), dtype=fx.Float32))
     for rr in range_constexpr((t_max * TOPK + nthreads - 1) // nthreads):
         i = fx.Int32(rr * nthreads) + tx_i32
@@ -578,11 +595,7 @@ def _front_outputs(r_lds, tx_i32, nthreads, t_max, i32_tokens, i32_start, nact, 
                 _gptr(fx.Int64(a_partials) + (fx.Int64(fx.Int32(g) * i32_tokens + t) * fx.Int64(num_experts)
                                               + fx.Int64(e)) * fx.Int64(4), fx.Float32), dtype=fx.Float32))  # fmt: skip
             lg = v if g == 0 else lg + v
-        sig = fx.Float32(1.0) / (fx.Float32(1.0) + fx.math.exp2(lg * fx.Float32(-_LOG2E)))
-        total = sig
-        for ctrl in (177, 78, 321):
-            total = total + _dpp(total.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
-        w = sig * ((fx.Float32(1.0) / total) * (f32_route_scale * gscale))
+        w = _logsigmoid_renorm8(lg) * (f32_route_scale * gscale)
         local = e - i32_start
         if ok & (fx.Uint32(local) < fx.Uint32(num_local)):
             mask = fx.Int32(fx.ptr_load(r_lds + (local + fx.Int32(R_MASK))))
@@ -622,7 +635,7 @@ def _front_fused(r_lds, tx_i32, nthreads, t_max, i32_tokens, i32_start, a_partia
     """The front workgroup of a launch with stage 2 inside: the output zeroed (written through), then per active
     block row its routing weight record (the renormalized sigmoid weight, as _front_outputs's sorted_w). A stage 2
     part that sees a weight record of this call adds to the zeroed output. Thread i holds token i // 8's slot i % 8,
-    so a token's 8 sigmoids sum over an 8-lane group."""
+    so a token's 8 logits normalize over an 8-lane group."""
     chunks = model_dim * 2 // 16
     out_rsrc = buffer_ops.create_buffer_resource_from_addr(a_out, num_records_bytes=i32_tokens * fx.Int32(model_dim * 2))
     for rr in range_constexpr((t_max * chunks + nthreads - 1) // nthreads):
@@ -643,11 +656,7 @@ def _front_fused(r_lds, tx_i32, nthreads, t_max, i32_tokens, i32_start, a_partia
                 _gptr(fx.Int64(a_partials) + (fx.Int64(fx.Int32(g) * i32_tokens + t) * fx.Int64(num_experts)
                                               + fx.Int64(e)) * fx.Int64(4), fx.Float32), dtype=fx.Float32))  # fmt: skip
             lg = v if g == 0 else lg + v
-        sig = fx.Float32(1.0) / (fx.Float32(1.0) + fx.math.exp2(lg * fx.Float32(-_LOG2E)))
-        total = sig
-        for ctrl in (177, 78, 321):
-            total = total + _dpp(total.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
-        w = sig * ((fx.Float32(1.0) / total) * (f32_route_scale * gscale))
+        w = _logsigmoid_renorm8(lg) * (f32_route_scale * gscale)
         local = e - i32_start
         live = ok & (fx.Uint32(local) < fx.Uint32(num_local))
         local = live.select(local, fx.Int32(0))
@@ -1977,12 +1986,8 @@ def _token_fused(ids_lds, lane, wave, waves, tx, k, mask, block_of, i32_tokens, 
                 _gptr(fx.Int64(a_partials) + (fx.Int64(fx.Int32(g) * i32_tokens + t) * fx.Int64(num_experts)
                                               + fx.Int64(e)) * fx.Int64(4), fx.Float32), dtype=fx.Float32))  # fmt: skip
             lg = v if g == 0 else lg + v
-        sig = fx.Float32(1.0) / (fx.Float32(1.0) + fx.math.exp2(lg * fx.Float32(-_LOG2E)))
-        total = sig
-        for ctrl in (177, 78, 321):
-            total = total + _dpp(total.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
         gscale = fx.Float32(fx.generic_load(_gptr(a_gscale, fx.Float32), dtype=fx.Float32))
-        w = sig * ((fx.Float32(1.0) / total) * (f32_route_scale * gscale))
+        w = _logsigmoid_renorm8(lg) * (f32_route_scale * gscale)
         local = e - i32_start
         lmask = fx.Int32(rocdl.ds_bpermute(T.i32, local << fx.Int32(2), mask))
         lblock = fx.Int32(rocdl.ds_bpermute(T.i32, local << fx.Int32(2), block_of))
@@ -2016,12 +2021,8 @@ def _token_outputs(ids_lds, lane, wave, waves, tx, k, mask, nact, block_of, i32_
                 _gptr(fx.Int64(a_partials) + (fx.Int64(fx.Int32(g) * i32_tokens + t) * fx.Int64(num_experts)
                                               + fx.Int64(e)) * fx.Int64(4), fx.Float32), dtype=fx.Float32))  # fmt: skip
             lg = v if g == 0 else lg + v
-        sig = fx.Float32(1.0) / (fx.Float32(1.0) + fx.math.exp2(lg * fx.Float32(-_LOG2E)))
-        total = sig
-        for ctrl in (177, 78, 321):
-            total = total + _dpp(total.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
         gscale = fx.Float32(fx.generic_load(_gptr(a_gscale, fx.Float32), dtype=fx.Float32))
-        w = sig * ((fx.Float32(1.0) / total) * (f32_route_scale * gscale))
+        w = _logsigmoid_renorm8(lg) * (f32_route_scale * gscale)
         local = e - i32_start
         lmask = fx.Int32(rocdl.ds_bpermute(T.i32, local << fx.Int32(2), mask))
         lblock = fx.Int32(rocdl.ds_bpermute(T.i32, local << fx.Int32(2), block_of))
