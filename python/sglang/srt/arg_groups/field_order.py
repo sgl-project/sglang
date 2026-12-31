@@ -647,5 +647,6 @@ POSITIONAL_FIELD_ORDER = (
     "hicache_mamba_dtype",
     "elastic_ep_live_scale",
     "model_forward_backend",
+    "hicache_mamba_size",
 )
 # fmt: on

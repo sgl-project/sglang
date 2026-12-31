@@ -294,7 +294,7 @@ from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     pyspy_dump_schedulers,
     trigger_cuda_user_coredump,
 )
-from sglang.srt.utils.flatten import is_prompt_column_name
+from sglang.srt.utils.flatten import PACKED_PROMPT_COLUMN_PREFIX, is_prompt_column_name
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (
@@ -499,7 +499,7 @@ class ReqState:
     # sent once at prefill completion, and their cached response fields.
     input_top_logprobs_weights: Optional[np.ndarray] = None
     input_top_logprobs_weights_fields: Optional[Dict[str, Any]] = None
-    input_logprob_columns: Optional[dict[str, list]] = None
+    input_logprob_columns: Optional[dict[str, Any]] = None
 
     # For detokenized logprobs
     input_token_logprobs: List[Any] = dataclasses.field(default_factory=list)
@@ -677,11 +677,24 @@ def _build_top_logprobs_weights_fields(
     return {"input_top_logprobs_weights_flat": weights.reshape(-1).tolist()}
 
 
-def input_logprob_column_fields(columns: dict[str, np.ndarray]) -> dict[str, list]:
-    """Aligned prompt columns: first row -1 for integer columns, null otherwise; log zero is null."""
+def input_logprob_column_fields(columns: dict[str, np.ndarray]) -> dict[str, Any]:
+    """Nested columns pad the first position with -1 for IDs and null for floats.
+    Nested log zero is null. Packed columns omit the padding and carry little-endian bytes."""
     fields = {}
-    for name, array in columns.items():
+    for key, array in columns.items():
+        name = key.removeprefix(PACKED_PROMPT_COLUMN_PREFIX)
         if not is_prompt_column_name(name):
+            continue
+        if name in fields:
+            raise ValueError(f"duplicate prompt column {name}")
+        if key != name:
+            data = np.ascontiguousarray(array, dtype=array.dtype.newbyteorder("<"))
+            fields[name] = {
+                "data_b64": pybase64.b64encode(data).decode("ascii"),
+                "dtype": data.dtype.name,
+                "shape": list(data.shape),
+                "null_prefix": 1,
+            }
             continue
         is_id = np.issubdtype(array.dtype, np.integer)
         first = -1 if is_id else None

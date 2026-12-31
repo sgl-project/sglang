@@ -72,6 +72,42 @@ from sglang.test.test_utils import CustomTestCase, enter_override
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
+@pytest.mark.parametrize("constrained", [False, True])
+def test_glm45_skipped_think_response_and_stream(constrained):
+    serving = make_serving()
+    serving.reasoning_parser = "glm45"
+    serving.tool_call_parser = None
+    serving.tokenizer_manager.model_config.hf_eos_token_id = {4}
+    request = ResponsesRequest(
+        model="x",
+        input="hi",
+        store=False,
+        text={"format": {"type": "json_object"}} if constrained else None,
+    )
+    request.to_sampling_params()
+    terminal = engine_chunk("answer", finish=True)
+    terminal["meta_info"]["finish_reason"] = {"type": "stop", "matched": 4}
+    output = serving._make_response_output_items(
+        request,
+        "answer",
+        require_reasoning=True,
+        finish_reason=terminal["meta_info"]["finish_reason"],
+    )
+    assert len(output) == 1
+    assert output[0].type == ("reasoning" if constrained else "message")
+    assert output[0].content[0].text == "answer"
+    request.stream = True
+    payloads = event_payloads(
+        StreamFixture(serving, request, require_reasoning=True).run(
+            [engine_chunk("ans"), terminal]
+        )
+    )
+    assert [(p["type"], p["delta"]) for p in payloads if "delta" in p] == [
+        ("response.reasoning_text.delta", "ans"),
+        ("response.reasoning_text.delta", "wer"),
+    ] + ([] if constrained else [("response.output_text.delta", "answer")])
+
+
 class RequestChatTemplateTrustTestCase(CustomTestCase):
     def test_request_chat_template_needs_trust(self):
         reset_context()
@@ -598,6 +634,36 @@ class InputMessageConstructionTestCase(CustomTestCase):
                 {"role": "assistant", "content": "done", "phase": "final_answer"},
             ],
         )
+
+    def test_ergo_stop_across_reasoning_and_content(self):
+        """A matched stop must disappear from both fields, even across chunks."""
+        from sglang.srt.tokenizer.ergo_tokenizer import ErgoControlProtocol
+
+        protocol = ErgoControlProtocol(
+            open_id=99,
+            close_id=100,
+            reasoning_open_id=1,
+            reasoning_close_id=2,
+            function_open_id=3,
+            function_close_id=4,
+        )
+        pieces = {5: "Done.", 6: "\n", 2: "", 7: "Answer", 8: ":"}
+        tok = SimpleNamespace(
+            control_protocol=protocol,
+            eos_token_id=101,
+            decode=lambda ids: "".join(pieces[i] for i in ids),
+        )
+        ids = [5, 6, protocol.reasoning_close_id, 7, 8]
+        stop = "\nAnswer:"
+        for split in range(len(ids)):
+            with self.subTest(split=split):
+                parser = serving_ergo.ErgoOutputParser(
+                    tok, starts_in_reasoning=True, parse_tool_calls=False, stop=[stop]
+                )
+                first = parser.feed(ids[:split])
+                last = parser.finish(ids[split:], {"type": "stop", "matched": stop})
+                self.assertEqual(first.reasoning + last.reasoning, "Done.")
+                self.assertEqual(first.content + last.content, "")
 
     def test_replay_preserves_post_tool_text_and_ergo_order(self):
         ks = "open close reasoning_open reasoning_close function_open function_close"
