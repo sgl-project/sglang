@@ -977,6 +977,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 running_batch=SimpleNamespace(reqs=[]),
                 waiting_queue=[],
                 last_batch=None,
+                disagg_decode_prebuilt_queue=None,
                 sliding_window_size=8 if hybrid_swa else None,
                 enable_hisparse=False,
                 enable_decode_hicache=False,
