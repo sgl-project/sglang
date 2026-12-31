@@ -44,6 +44,7 @@ from sglang.srt.weight_cache.snapshot_loader import (
 )
 from sglang.srt.weight_cache.sources import peer as peer_mod
 from sglang.srt.weight_cache.transport import WeightTransport
+from sglang.srt.weight_cache.transports import mooncake
 from sglang.srt.weight_cache.utils import resolve_load_group, shares_weights
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -119,10 +120,13 @@ class _TinyModel(nn.Module):
 
 
 class _ByteCopyEngine:
-    def __init__(self):
+    def __init__(self, *, registration_limit=None):
         self.registered = {}
+        self.registration_limit = registration_limit
 
     def register_memory(self, ptr, size):
+        if len(self.registered) == self.registration_limit:
+            return -1
         self.registered[ptr] = size
         return 0
 
@@ -596,19 +600,100 @@ class TestWeightSnapshotLoader(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "load_model"):
                 owner.publish_snapshot()
 
-    def test_peer_registered_snapshot_round_trip(self):
-        """Seed warmup must not change private bytes, and stale reads must fail."""
-        engine = _ByteCopyEngine()
-        cfg = _load_config(
+    def _peer_config(self, engine, session_id):
+        return _load_config(
             group=None,
             remote_instance_weight_loader_backend="transfer_engine",
             remote_instance_weight_loader_transfer_engine=engine,
-            remote_instance_weight_loader_transfer_engine_session_id="seed",
+            remote_instance_weight_loader_transfer_engine_session_id=session_id,
             remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
             remote_instance_weight_loader_seed_instance_service_port=30000,
         )
-        publisher = peer_mod.PeerPublisher(cfg)
-        source = peer_mod.PeerSource(cfg, required=True)
+
+    def _discover_peer(self, engine, spec):
+        source = peer_mod.PeerSource(self._peer_config(engine, "reader"), required=True)
+        with mock.patch.object(
+            peer_mod, "peer_snapshot_support", config.snapshot_support
+        ):
+            source.discover_publication(
+                model_config=_model_config(),
+                device_config=_CPU,
+                get_spec=lambda: spec,
+                collective=False,
+            )
+        return source
+
+    def test_peer_rejects_incompatible_mooncake_seed(self):
+        """Reject a different backend or unsafe remote ranges before transfer."""
+        engine = _ByteCopyEngine()
+        spec = _spec(tp_size=1)
+        tag = spec.digest()
+        manifest = _manifest(
+            spec_digest=tag, storages={"proj": StorageMeta(nbytes=4, device="cpu")}
+        )
+        with mock.patch.object(peer_mod, "_read") as read:
+            read.return_value = msgspec.msgpack.encode(("nccl", manifest.version))
+            with self.assertRaisesRegex(
+                ValueError, "Seed uses nccl, requested transfer_engine"
+            ):
+                self._discover_peer(engine, spec)
+
+            read.return_value = msgspec.msgpack.encode(
+                ("transfer_engine", manifest.version)
+            )
+            source = self._discover_peer(engine, spec)
+            for addresses in ({}, {"proj": 0}, {"proj": (1 << 64) - 1}):
+                with self.subTest(addresses=addresses):
+                    shard = msgspec.structs.replace(
+                        manifest, source={"session_id": "seed", "addresses": addresses}
+                    )
+                    read.return_value = msgspec.msgpack.encode(shard)
+                    with self.assertRaisesRegex(ValueError, "Mooncake region"):
+                        source.lookup(
+                            tag=tag, version=manifest.version, device_config=_CPU
+                        )
+                    self.assertFalse(engine.registered)
+
+    def test_mooncake_failure_registration_lifetime(self):
+        """Only a submitted read can leave DMA targeting registered buffers."""
+        manifest = msgspec.structs.replace(
+            _manifest(
+                spec_digest="rank",
+                storages={k: StorageMeta(nbytes=4, device="cpu") for k in ("a", "b")},
+            ),
+            source={"session_id": "seed", "addresses": {"a": 4096, "b": 8192}},
+        )
+        engine = _ByteCopyEngine(registration_limit=1)
+        reader = mooncake.MooncakeTransport(engine, check_version=lambda: None)
+        with contextlib.closing(reader):
+            with self.assertRaisesRegex(RuntimeError, "registration failed"):
+                reader.fetch(manifest=manifest, device=_CPU.device, storage=None)
+            self.assertEqual(len(engine.registered), 1)
+        self.assertFalse(engine.registered)
+
+        for failure in (-1, RuntimeError("read failed")):
+            engine = _ByteCopyEngine()
+            reader = mooncake.MooncakeTransport(engine, check_version=lambda: None)
+            with (
+                self.subTest(failure=failure),
+                mock.patch.object(mooncake, "_FAILED_READS", []) as retained,
+                mock.patch.object(
+                    engine, "batch_transfer_sync_read", side_effect=[failure]
+                ),
+            ):
+                with contextlib.closing(reader):
+                    with self.assertRaisesRegex(RuntimeError, "read failed"):
+                        reader.fetch(
+                            manifest=manifest, device=_CPU.device, storage=None
+                        )
+                reader.close()
+                self.assertIn(reader, retained)
+                self.assertEqual(len(engine.registered), 2)
+
+    def test_peer_registered_snapshot_round_trip(self):
+        """Seed warmup must not change private bytes, and stale reads must fail."""
+        engine = _ByteCopyEngine()
+        publisher = peer_mod.PeerPublisher(self._peer_config(engine, "seed"))
         spec = _spec(tp_size=1)
         tag = spec.digest()
         expected = {"proj": [1, 2, 3, 4], "buf": [10, 20]}
@@ -624,12 +709,11 @@ class TestWeightSnapshotLoader(CustomTestCase):
         with (
             contextlib.closing(publisher.get_export_transport()) as export,
             mock.patch.object(peer_mod, "_read", read),
-            mock.patch.object(
-                peer_mod, "peer_snapshot_support", config.snapshot_support
-            ),
         ):
             manifest = _manifest(spec_digest=tag, storages=metadata)
             regions = export.publish(storages=storages, storages_meta=metadata)
+            # Address order on the wire need not match manifest storage order.
+            regions["addresses"] = dict(reversed(regions["addresses"].items()))
             manifest = msgspec.structs.replace(manifest, source=regions)
             publisher.stage(tag=tag, manifest=manifest)
             publisher.commit(group_tag=tag, version=manifest.version)
@@ -637,12 +721,7 @@ class TestWeightSnapshotLoader(CustomTestCase):
             seed_regions = engine.registered.copy()
             storages["buf"].zero_()
 
-            source.discover_publication(
-                model_config=_model_config(),
-                device_config=_CPU,
-                get_spec=lambda: spec,
-                collective=False,
-            )
+            source = self._discover_peer(engine, spec)
             version = source.get_committed_version(group_tag=tag)
             self.assertIsNone(
                 source.lookup(tag="missing", version=version, device_config=_CPU)
