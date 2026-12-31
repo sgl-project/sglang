@@ -53,7 +53,9 @@ __global__ void silu_mul_mxfp8_kernel(
     PDLWaitPrimary<kUsePDL>();
 
     float vals[kVecElems];
-    float local_max = 0.0f;
+    // Start at NaN so fmaxf ignores a NaN alongside finite values (matching
+    // tl.max) but keeps an all-NaN group NaN, which maps to scale byte 255.
+    float local_max = __int_as_float(0x7FC00000);
     uint64_t row = 0;
     uint64_t vec_in_row = 0;
     if (valid) {
