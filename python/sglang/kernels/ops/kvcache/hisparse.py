@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import functools
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -222,9 +221,8 @@ def load_cache_to_device_buffer_spec_mla(
     )
 
 
-@functools.cache
+@cache_once
 def _jit_sparse_module(
-    item_size_bytes: int,
     block_size: int,
     num_top_k: int,
     hot_buffer_size: int,
@@ -250,23 +248,9 @@ def _jit_sparse_module(
         pass_through_device_locs,
         late_bound_host_base,
     )
-    cache_args = make_cpp_args(
-        item_size_bytes,
-        block_size,
-        num_top_k,
-        hot_buffer_size,
-        is_mla,
-        is_dsv4_layout,
-        top_k_block_size,
-        top_k_is_blocks,
-        record_miss_plan,
-        skip_io,
-        pass_through_device_locs,
-        late_bound_host_base,
-    )
     return load_jit(
         "sparse_cache",
-        *cache_args,
+        *template_args,
         cuda_files=["kvcacheio/hisparse.cuh"],
         cuda_wrappers=[
             (
@@ -277,7 +261,7 @@ def _jit_sparse_module(
     )
 
 
-@functools.cache
+@cache_once
 def _jit_copy_planned_module(
     block_size: int,
     is_mla: bool,
@@ -287,10 +271,7 @@ def _jit_copy_planned_module(
     template_args = make_cpp_args(block_size, is_mla, is_dsv4_layout, skip_io)
     return load_jit(
         "sparse_copy_planned",
-        block_size,
-        is_mla,
-        is_dsv4_layout,
-        skip_io,
+        *template_args,
         cuda_files=["kvcacheio/hisparse.cuh"],
         cuda_wrappers=[
             (
@@ -301,12 +282,12 @@ def _jit_copy_planned_module(
     )
 
 
-@functools.cache
+@cache_once
 def _jit_dsv4_transfer_module(block_size: int) -> Module:
     template_args = make_cpp_args(block_size)
     return load_jit(
         "sparse_cache_dsv4_transfer",
-        block_size,
+        *template_args,
         cuda_files=["kvcacheio/hisparse.cuh"],
         cuda_wrappers=[
             (
@@ -382,7 +363,6 @@ def _load_cache_to_device_buffer_mla(
     pass_through_device_locs = device_locs is not None
     late_bound_host_base = host_binding is not None
     module = _jit_sparse_module(
-        item_size_bytes,
         block_size,
         num_top_k,
         hot_buffer_size,
@@ -565,7 +545,6 @@ def load_blocks_to_device_buffer_mha(
     )
 
     module = _jit_sparse_module(
-        item_size_bytes,
         block_size,
         num_top_k_blocks,
         hot_buffer_size,
