@@ -8,7 +8,10 @@
 #include <sgl_kernel/tensor.h>  // TensorMatcher, SymbolicSize/Device
 #include <sgl_kernel/utils.h>   // RuntimeCheck, Panic
 
+#include <sgl_kernel/math.cuh>   // fast_mod_div_u32_t, math::abs/max
+#include <sgl_kernel/type.cuh>   // packed_t, cast
 #include <sgl_kernel/utils.cuh>  // LaunchKernel, fp8_e4m3_t, SGL_DEVICE, device::PDLWaitPrimary/TriggerSecondary
+#include <sgl_kernel/vec.cuh>    // AlignedVector
 #include <sgl_kernel/warp.cuh>   // device::warp::reduce_max
 
 #include <tvm/ffi/container/tensor.h>
@@ -372,6 +375,95 @@ __global__ void per_token_group_quant_8bit_v2_kernel(
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+// Blackwell 256-bit persistent path for dense 128-group FP8 column-major UE8M0 quantization:
+// - True 32-byte LDG.256 loads via AlignedVector<packed_t<T>, 8> + assume_global
+// - Packed 16-bit absmax reduction (8 lanes/group -> 4 groups/warp)
+// - Coalesced 32-bit uint32 scale stores (1 store per warp instead of 4 competing byte stores)
+// - Persistent grid-stride loop with fast_mod_div_u32_t (no 64-bit div, no 16K+ CTA overhead)
+template <typename T, bool kUsePDL, uint32_t kBlockThreads>
+__global__ void __launch_bounds__(kBlockThreads) per_token_group_quant_8bit_v2_sm100_kernel(
+    const T* __restrict__ input,
+    fp8_e4m3_t* __restrict__ output_q,
+    uint32_t* __restrict__ output_s,
+    const uint32_t total_groups,
+    const uint32_t hidden_dim_num_groups,
+    const device::math::fast_mod_div_u32_t hidden_groups_div,
+    const uint32_t scale_hidden_stride) {
+  using namespace device;
+  using T2 = packed_t<T>;
+  using InVec = AlignedVector<T2, 8>;  // 16 elements = 32 bytes (LDG.256)
+  using OutVec = AlignedVector<fp8x2_storage_t, 8>;
+  using dst_dtype_info = DtypeInfo<fp8_e4m3_t>;
+  constexpr uint32_t kThreadsPerGroup = 8u;  // 128 / 16
+  constexpr uint32_t kGroupsPerBlock = kBlockThreads / kThreadsPerGroup;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  const T* in_ptr = assume_global(input);
+  fp8_e4m3_t* out_q_ptr = assume_global(output_q);
+  const uint32_t lane_in_warp = threadIdx.x & 31u;
+  const uint32_t lane_id = lane_in_warp & 7u;
+  const uint32_t subwarp_in_block = threadIdx.x >> 3;
+  const uint32_t group_stride = gridDim.x * kGroupsPerBlock;
+  const uint32_t total_aligned = ((total_groups + kGroupsPerBlock - 1u) / kGroupsPerBlock) * kGroupsPerBlock;
+
+  for (uint32_t group_id = blockIdx.x * kGroupsPerBlock + subwarp_in_block; group_id < total_aligned;
+       group_id += group_stride) {
+    const bool valid = group_id < total_groups;
+    uint32_t token_idx = 0u;
+    uint32_t hidden_dim_group_idx = 0u;
+    InVec primary;
+    T2 amax2{};
+    if (valid) {
+      token_idx = group_id / hidden_groups_div;
+      hidden_dim_group_idx = group_id - token_idx * hidden_dim_num_groups;
+      const uint64_t vec_off = static_cast<uint64_t>(group_id) * 8ull + lane_id;
+      primary.load(in_ptr, vec_off);
+      const T2 a0 = math::max(math::abs(primary[0]), math::abs(primary[1]));
+      const T2 a1 = math::max(math::abs(primary[2]), math::abs(primary[3]));
+      const T2 a2 = math::max(math::abs(primary[4]), math::abs(primary[5]));
+      const T2 a3 = math::max(math::abs(primary[6]), math::abs(primary[7]));
+      amax2 = math::max(math::max(a0, a1), math::max(a2, a3));
+    }
+
+    const auto amax2_f = cast<fp32x2_t>(warp::reduce_max<kThreadsPerGroup>(amax2));
+    const float local_absmax = fmaxf(LOCAL_ABSMAX_ABS, fmaxf(amax2_f.x, amax2_f.y));
+    float y_scale, y_scale_inv;
+    calculate_fp8_scales<true, dst_dtype_info>(local_absmax, y_scale, y_scale_inv);
+    const uint32_t exp_byte = static_cast<uint32_t>(__float_as_uint(y_scale_inv) >> 23);
+
+    if (valid) {
+      const float2 y_scale_repeated = {y_scale, y_scale};
+      OutVec out_buf;
+#pragma unroll
+      for (uint32_t j = 0; j < 8; ++j) {
+        const auto inputx2 = cast<fp32x2_t>(primary[j]);
+        float2 outputx2 = fmul2_rn(inputx2, y_scale_repeated);
+        outputx2.x = fminf(outputx2.x, dst_dtype_info::MAX);
+        outputx2.y = fminf(outputx2.y, dst_dtype_info::MAX);
+        out_buf[j] = cvt_f32x2_to_fp8x2_e4m3(outputx2);
+      }
+      out_buf.store(out_q_ptr, static_cast<uint64_t>(group_id) * 8ull + lane_id);
+    }
+
+    // Because hidden_dim_num_groups % 4 == 0, all 4 groups in a warp belong to the same token
+    // and form one complete packed uint32 scale word in output_s.
+    const uint32_t b0 = __shfl_sync(0xffffffffu, exp_byte, 0);
+    const uint32_t b1 = __shfl_sync(0xffffffffu, exp_byte, 8);
+    const uint32_t b2 = __shfl_sync(0xffffffffu, exp_byte, 16);
+    const uint32_t b3 = __shfl_sync(0xffffffffu, exp_byte, 24);
+    if (valid && lane_in_warp == 0u) {
+      const uint32_t hidden_idx_packed = hidden_dim_group_idx >> 2;
+      output_s[static_cast<uint64_t>(hidden_idx_packed) * scale_hidden_stride + token_idx] =
+          b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+#endif
+
 // ----------------------------------------------------------------------------
 // Launcher (JIT). Shape-derived scalars are passed in from the Python wrapper;
 // the flat FP32 power-of-two scale path validates its buffers before dispatch.
@@ -494,10 +586,42 @@ struct PerTokenGroupQuant8bitV2Kernel {
       }
     };
     if (is_column_major) {
-      if (scale_ue8m0)
+      if (scale_ue8m0) {
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+        if constexpr (GROUP_SIZE == 128 && (std::is_same_v<T, bf16_t> || std::is_same_v<T, fp16_t>) &&
+                      std::is_same_v<DST_DTYPE, fp8_e4m3_t>) {
+          constexpr uint32_t kSm100Threads = 256u;
+          constexpr uint32_t kSm100GroupsPerBlock = kSm100Threads / 8u;
+          constexpr uint32_t kSm100MaxBlocks = 2368u;
+          constexpr int kSm100MinGroups = 16384;
+          const bool aligned_sm100 = ((reinterpret_cast<uintptr_t>(input) & 31u) == 0u) &&
+                                     ((reinterpret_cast<uintptr_t>(output_q) & 15u) == 0u) &&
+                                     ((reinterpret_cast<uintptr_t>(output_s) & 3u) == 0u);
+          if (!fuse_silu_and_mul && num_local_experts == 1 && num_groups >= kSm100MinGroups &&
+              hidden_dim_num_groups > 0 && (hidden_dim_num_groups & 3) == 0 && aligned_sm100) {
+            const uint32_t total_g = static_cast<uint32_t>(num_groups);
+            const uint32_t h_groups = static_cast<uint32_t>(hidden_dim_num_groups);
+            uint32_t grid_blocks = host::div_ceil(total_g, kSm100GroupsPerBlock);
+            if (grid_blocks > kSm100MaxBlocks) grid_blocks = kSm100MaxBlocks;
+            const auto h_div = device::math::fast_mod_div_u32_t(h_groups);
+            host::LaunchKernel(grid_blocks, kSm100Threads, device)
+                .enable_pdl(kUsePDL)(
+                    per_token_group_quant_8bit_v2_sm100_kernel<T, kUsePDL, kSm100Threads>,
+                    static_cast<const T*>(input),
+                    static_cast<fp8_e4m3_t*>(output_q),
+                    static_cast<uint32_t*>(output_s),
+                    total_g,
+                    h_groups,
+                    h_div,
+                    static_cast<uint32_t>(scale_hidden_stride));
+            return;
+          }
+        }
+#endif
         launch_dense(std::true_type{}, std::true_type{});
-      else
+      } else {
         launch_dense(std::true_type{}, std::false_type{});
+      }
     } else {
       if (scale_ue8m0)
         launch_dense(std::false_type{}, std::true_type{});
