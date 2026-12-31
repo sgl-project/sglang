@@ -71,6 +71,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 from sglang.srt.multimodal.processors.executor import run_media_batch
 from sglang.srt.multimodal.qwen_vl_media_processing import (
+    FPS,
     MAX_PIXELS,
     MIN_PIXELS,
     VIDEO_TOTAL_PIXELS,
@@ -1890,6 +1891,22 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if self.hf_config.model_type in _QWEN_TIMESTAMP_VIDEO_MODEL_TYPES:
                 processor_kwargs.update(
                     video_metadata=video_metadata,
+                    do_sample_frames=False,
+                )
+            elif self.model_type == "qwen2_5_vl" and video_metadata:
+                # The HF processor scales temporal positions by the sampled frame rate
+                # and assumes 24 fps without it. Bare frames get the configured fps.
+                processor_kwargs.update(
+                    video_metadata=[
+                        metadata
+                        or {
+                            "fps": self.video_config.get("fps", FPS),
+                            "total_num_frames": len(video),
+                            "frames_indices": list(range(len(video))),
+                        }
+                        for video, metadata in zip(base_output.videos, video_metadata)
+                        if not isinstance(video, dict)
+                    ],
                     do_sample_frames=False,
                 )
 
