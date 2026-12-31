@@ -77,10 +77,12 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "fp8_e5m2",
     "fp8_e4m3",
     "mxfp8",
+    "mxfp4",
     "mxfp4_dsv41",
     "bf16",
     "bfloat16",
     "int8",
+    "hif8",
     "nvfp4",
     "fp4_mx_block16",
     "fp4_e4m3_block16",
@@ -234,8 +236,8 @@ MOE_RUNNER_BACKEND_CHOICES = [
 ]
 
 MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
-    "cutlass",
     "deep_gemm",
+    "flashinfer_batch_invariant",
     "flashinfer_cutedsl",
     "flashinfer_megamoe",
     "flashinfer_prims_ts",
@@ -298,6 +300,7 @@ LINEAR_ATTN_KERNEL_BACKEND_CHOICES = [
     "ptx_kda",
     "helion",
     "intel_xpu",
+    "intel_amx",
 ]
 
 

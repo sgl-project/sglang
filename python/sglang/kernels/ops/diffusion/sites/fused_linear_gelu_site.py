@@ -34,8 +34,10 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.diffusion.common.platform import platform_key
-from sglang.kernels.ops.diffusion.sites.quality_gate import QualityGatedFusion
+from sglang.kernels.ops.diffusion.sites.quality_gate import (
+    LinearQualityGatedFusion,
+    is_unquantized_linear,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
 # ``torch._addmm_activation`` is the (private but stable) entry point to the
@@ -68,22 +70,6 @@ def fused_linear_gelu_tanh(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
-def _is_unquantized(linear: Any) -> bool:
-    """True iff ``linear`` carries plain, unquantized weights."""
-    # Quantized checkpoints can leave selected layers unquantized via their
-    # exclude list; keep every layer of a quantized model on the reference
-    # path (all-or-nothing would reject the model anyway).
-    if getattr(linear, "quant_config", None) is not None:
-        return False
-    quant_method = getattr(linear, "quant_method", None)
-    if quant_method is None:
-        # Plain nn.Linear has no quant_method.
-        return True
-    from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
-
-    return isinstance(quant_method, UnquantizedLinearMethod)
-
-
 def _static_reject_reason(linear: Any) -> str | None:
     """Why ``linear`` may never use the epilogue, or None if it may.
 
@@ -104,7 +90,7 @@ def _static_reject_reason(linear: Any) -> str | None:
         linear = linear.base_layer
     if not _HAS_ADDMM_ACTIVATION:
         return "torch._addmm_activation unavailable"
-    if not _is_unquantized(linear):
+    if not is_unquantized_linear(linear):
         return "quantized linear"
     if getattr(linear, "skip_bias_add", False):
         return "skip_bias_add (bias returned separately)"
@@ -199,27 +185,12 @@ def _site_reject_reason(site: nn.Module) -> str | None:
     return "missing linear" if linear is None else _static_reject_reason(linear)
 
 
-class _LinearGeluFusion(QualityGatedFusion):
-    def mark(self, module: nn.Module, metadata: Any = True) -> None:
-        # The cublasLt GELU epilogue is CUDA-only.
-        if platform_key() in ("npu", "musa"):
-            return
-        super().mark(module, metadata)
-
-    def mount(self, root: nn.Module) -> bool:
-        _VERDICTS.clear()
-        return super().mount(root)
-
-    def unmount(self, root: nn.Module) -> None:
-        _VERDICTS.clear()
-        super().unmount(root)
-
-
 # A site's marker metadata names its up-projection linear, whose output feeds
 # ``F.gelu(..., approximate="tanh")``.
-FUSED_LINEAR_GELU = _LinearGeluFusion(
+FUSED_LINEAR_GELU = LinearQualityGatedFusion(
     name="fused linear+GELU",
     marker_attr="_sgl_fused_gelu_linear_attr",
     enabled_attr="_sgl_fused_gelu_enabled",
+    verdicts=_VERDICTS,
     reject_reason=_site_reject_reason,
 )
