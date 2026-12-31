@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sglang-live-update"
+version = "0.3.0"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["msgspec", "requests"]
+
+[tool.setuptools]
+packages = ["sglang_live_update"]
+
+[project.scripts]
+sglang-dev = "sglang_live_update.__main__:main"

@@ -6,7 +6,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sglang.srt.live_update import recorder
+from sglang.srt.live_update import lifecycle
+from sglang.srt.live_update.lifecycle import (
+    LOAD_MODEL_UTILS,
+    LOADER,
+    SCHED,
+    STAGE_LEVEL,
+    Level,
+    ProcessRole,
+    Stage,
+)
 from sglang.srt.live_update.manager import (
     LiveUpdateReply,
     LiveUpdateStatus,
@@ -14,25 +23,18 @@ from sglang.srt.live_update.manager import (
     RankStep,
     RankStepReply,
 )
-from sglang.srt.live_update.plan import STAGE_LEVEL, FunctionPlan, Level, Plan
-from sglang.srt.live_update.recorder import (
-    LOAD_MODEL_UTILS,
-    LOADER,
-    SCHED,
-    ProcessRole,
-    Stage,
-    StageRecord,
-)
+from sglang.srt.live_update.plan import FunctionPlan, Plan
+from sglang.srt.live_update.recorder import StageRecord
 from sglang.srt.live_update.stage_checks import check_stage_markers
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-# How the sitecustomize shim loads the recorder: by path, before the engine.
-_LOAD_RECORDER_BY_PATH = """
+# Check the standalone contract without importing the engine.
+_LOAD_LIFECYCLE_BY_PATH = """
 import importlib.util, sys
-spec = importlib.util.spec_from_file_location("_live_update_recorder", sys.argv[1])
+spec = importlib.util.spec_from_file_location("_live_update_lifecycle", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
@@ -118,10 +120,10 @@ class TestLiveUpdateInterface(CustomTestCase):
             decoded = msgspec.convert(msgspec.to_builtins(obj), cls)
             self.assertEqual(decoded, obj)
 
-    def test_recorder_loads_without_importing_sglang(self):
-        """An sglang import in recorder.py runs engine code before recording starts."""
+    def test_lifecycle_loads_without_importing_sglang(self):
+        """Lifecycle declarations must be readable before engine startup."""
         out = subprocess.run(
-            [sys.executable, "-c", _LOAD_RECORDER_BY_PATH, recorder.__file__],
+            [sys.executable, "-c", _LOAD_LIFECYCLE_BY_PATH, lifecycle.__file__],
             capture_output=True,
             text=True,
             check=True,

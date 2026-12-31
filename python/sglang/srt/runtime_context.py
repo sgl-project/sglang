@@ -204,6 +204,11 @@ def attn_tp_size_of(cfg: Any):
     return parallel_widths_of(cfg)["attn_tp_size"]
 
 
+def live_update_enabled_of(cfg: Any) -> bool:
+    """Only explicit opt-in. Existing standalone workers may have a partial config."""
+    return getattr(cfg, "enable_live_update", False) is True
+
+
 def attn_dp_enabled_of(cfg: Any) -> bool:
     """`attn_dp_enabled`, computed at publish.
 
@@ -712,6 +717,7 @@ class Resources(_FlagGroupBase):
     # A peer kept this pool alive across a breakable backend's cleanup.
     graph_pool_had_bcg_cleanup: bool = False
     graph_pool_borrow: GraphPoolBorrowState | None = None
+    graph_tms_slot: int | None = None
     # EPLB: per-process recorder and the publish-once location metadata
     # (owning accessors live in sglang.srt.eplb).
     expert_distribution_recorder: Any = None
@@ -787,6 +793,8 @@ class ForwardFlags:
         "attn_inputs": None,
         # Set while PrefillCudaGraphRunner.execute replays a prefill graph.
         "prefill_graph_replay": False,
+        # Shorten repeated warmups only for the model currently being recaptured.
+        "recapturing_model": None,
         # Only set while capturing the paired DSpark target on Ascend.
         "npu_dspark_graph_pair": None,
         # Sticky across forwards: every ForwardBatch construction writes it;

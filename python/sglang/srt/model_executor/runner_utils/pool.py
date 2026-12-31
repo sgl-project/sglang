@@ -28,8 +28,9 @@ from typing import Any, Iterator, Optional, Protocol
 
 import torch
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_resources, get_stream
+from sglang.srt.runtime_context import get_forward, get_resources, get_stream
 from sglang.srt.utils import is_cuda, is_cuda_alike
 from sglang.srt.utils.cuda_vmm_utils import BumpArenaStub
 
@@ -189,6 +190,11 @@ def set_global_graph_memory_pool(val: Any) -> None:
     resources.graph_pool_had_bcg_cleanup = False
 
 
+def get_graph_memory_saver_tag() -> str:
+    slot = get_resources().graph_tms_slot
+    return GPU_MEMORY_TYPE_CUDA_GRAPH if slot is None else f"cuda_graph_slot_{slot}"
+
+
 def get_or_create_global_graph_memory_pool(
     device_module: Any, *, holder: Optional[object] = None
 ) -> Any:
@@ -223,6 +229,18 @@ def get_or_create_global_graph_capture_stream() -> Any:
     CUDA only — the NPU / XPU / CPU graph runners keep their own streams.
     """
     return get_stream(_CAPTURE_STREAM_NAME)
+
+
+def graph_warmup_steps(runner, *, ready: bool) -> int:
+    # Keep the two sizing passes for each new pool and the profiler's wait steps.
+    model = get_forward().recapturing_model
+    if not ready or model is None or getattr(runner, "model_runner", None) is not model:
+        return 2
+    return (
+        1
+        if is_cuda() and not getattr(runner, "enable_profile_cuda_graph", False)
+        else 2
+    )
 
 
 class GraphPoolPrecarve:
