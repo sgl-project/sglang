@@ -311,7 +311,7 @@ struct MhcPostCombineNormDecode {
       tvm::ffi::Optional<tvm::ffi::TensorView> moe_x,
       tvm::ffi::Optional<tvm::ffi::TensorView> moe_sf,
       tvm::ffi::Optional<tvm::ffi::TensorView> moe_shared_sf,
-      int64_t moe_shared_block_m) {
+      int32_t moe_shared_block_m) {
     using namespace host;
     auto m = SymbolicSize{"num_tokens"};
     auto dev = SymbolicDevice{};
@@ -324,8 +324,8 @@ struct MhcPostCombineNormDecode {
     const int64_t rows = m.unwrap();
     const int64_t padded_rows = (rows + 127) / 128 * 128;
     if (quant) {
-      TensorMatcher({m, 5120}).with_dtype<fp8_e4m3_t>().with_device(dev).verify(q);
-      TensorMatcher({padded_rows * 160}).with_dtype<uint8_t>().with_device(dev).verify(sf);
+      TensorMatcher({m, 5120}).with_dtype<fp8_e4m3_t>().with_device(dev).ensure_alignment(8).verify(q);
+      TensorMatcher({padded_rows * 160}).with_dtype<uint8_t>().with_device(dev).ensure_alignment(4).verify(sf);
     }
     for (const auto* ptr :
          {x.data_ptr(), residual.data_ptr(), weight.data_ptr(), residual_out.data_ptr(), output.data_ptr()}) {
@@ -353,20 +353,27 @@ struct MhcPostCombineNormDecode {
         0,
         0};
     LaunchKernel launch(Split > 1 ? dim3(Split, rows) : dim3(rows), Threads, dev.unwrap());
-    if (Split > 1) launch.enable_cluster(dim3(Split, 1, 1));
-    launch.enable_pdl(true);
+    if constexpr (Split > 1) launch.enable_cluster(dim3(Split, 1, 1));
+    if constexpr (SGL_ARCH_HOPPER_OR_GREATER) launch.enable_pdl(true);
     if (moe_x.has_value()) {
-      RuntimeCheck(!quant, "MegaMoE input and the swizzled MXFP8 output are exclusive");
-      RuntimeCheck(moe_sf.has_value() && moe_shared_sf.has_value(), "MegaMoE input needs both scale buffers");
+      CHECK_HOST(!quant);
+      CHECK_HOST(moe_sf.has_value() && moe_shared_sf.has_value());
       const auto mx = moe_x.value();
       const auto ms = moe_sf.value();
       const auto ss = moe_shared_sf.value();
-      RuntimeCheck(
-          mx.size(0) >= rows && mx.size(1) == 5120 && mx.stride(1) == 1 && mx.stride(0) == 5120,
-          "MegaMoE x must be [>= rows, 5120] row-major");
-      RuntimeCheck(ms.size(0) >= rows && ms.size(1) * 4 >= 160 && ms.stride(1) == 1, "MegaMoE x_sf layout");
-      RuntimeCheck((ms.stride(0) * 4) % 16 == 0, "MegaMoE x_sf row stride must be 16B-aligned");
-      RuntimeCheck(moe_shared_block_m > 0 && ss.stride(0) == 1, "MegaMoE shared scales are column-major");
+      TensorMatcher({-1, 5120}).with_dtype<fp8_e4m3_t>().with_device(dev).ensure_alignment(8).verify(mx);
+      TensorMatcher({-1, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(dev).verify(ms);
+      TensorMatcher({-1, -1}).with_strides({1, -1}).with_dtype<int32_t>().with_device(dev).verify(ss);
+      CHECK_HOST(mx.size(0) >= rows) << mx.size(0) << ' ' << rows;
+      CHECK_HOST(ms.size(0) >= rows && ms.size(1) >= 40) << ms.size(0) << ' ' << ms.size(1);
+      CHECK_HOST(ms.stride(0) >= ms.size(1) && ms.stride(0) % 4 == 0) << ms.stride(0) << ' ' << ms.size(1);
+      CHECK_HOST(moe_shared_block_m > 0) << moe_shared_block_m;
+      const auto required_shared_rows =
+          div_ceil(rows, moe_shared_block_m) * (div_ceil(moe_shared_block_m, int64_t{128}) * 128);
+      // MegaMoeInput slices shared_sf to [:num_tokens] while keeping column pitch stride(1) >= required_shared_rows.
+      CHECK_HOST(ss.size(0) >= rows && ss.size(1) >= 40) << ss.size(0) << ' ' << ss.size(1);
+      CHECK_HOST(ss.stride(1) >= required_shared_rows && ss.stride(1) >= ss.size(0))
+          << ss.stride(1) << ' ' << required_shared_rows;
       params.moe_x = static_cast<uint8_t*>(mx.data_ptr());
       params.moe_sf = static_cast<uint8_t*>(ms.data_ptr());
       params.moe_sf_stride_bytes = static_cast<uint64_t>(ms.stride(0)) * 4;

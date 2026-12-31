@@ -58,13 +58,15 @@ register_op(
 )
 
 register_op(
-    "layernorm.mhc_post_combine_norm_decode", KernelBackend.JIT, spec.CUDA_SM100_PLUS
+    "layernorm.mhc_post_combine_norm_decode",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
 )
 
 register_op(
     "layernorm.mhc_post_combine_norm_sm103",
     KernelBackend.JIT,
-    capabilities=spec.CUDA_SM103_ONLY,
+    capabilities=spec.CUDA_SM100_OR_SM103,
     target="sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103:mhc_post_combine_norm_decode_sm103",
 )
 

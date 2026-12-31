@@ -52,8 +52,7 @@ def _has_clusters(device_index: int) -> bool:
 
 @cache_once
 def _rows_per_wave(device_index: int, threads: int, quant: bool) -> int:
-    with torch.cuda.device(device_index):
-        ctas = int(_module(threads).max_active_ctas(quant))
+    ctas = _module(threads).max_active_ctas(quant)
     return _num_sms(device_index) * ctas
 
 
@@ -149,29 +148,7 @@ def mhc_post_combine_norm_decode(
         supports_early_pdl_mhc_post()
         and envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST.get()
         and not is_batch_invariant_mode_enabled()
-        and x.is_cuda
-        and x.ndim == 2
-        and x.dtype == torch.bfloat16
         and x.shape[0] <= 640
-        and x.shape[1] == 5120
-        and x.is_contiguous()
-        and residual.is_contiguous()
-        and weight.is_contiguous()
-        and post.is_contiguous()
-        and comb.is_contiguous()
-        and pre.is_contiguous()
-        and (
-            (
-                x.data_ptr()
-                | residual.data_ptr()
-                | weight.data_ptr()
-                | post.data_ptr()
-                | comb.data_ptr()
-                | pre.data_ptr()
-            )
-            & 15
-        )
-        == 0
     ):
         from sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103 import (
             mhc_post_combine_norm_decode_sm103,
