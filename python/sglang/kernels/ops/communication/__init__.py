@@ -121,6 +121,22 @@ for _fn in ("push_rows_to_peers", "push_cols_to_peers"):
     )
 del _fn
 
+for _fn in ("p2p_push_interleaved_q_to_cohort", "p2p_push_cohort_out_to_interleaved"):
+    register_op(
+        f"communication.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_SM90_PLUS,
+        module="ling_query_head",
+    )
+del _fn
+
+register_op(
+    "communication.ling_prefill_norm",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_PLUS,
+    module="ling_prefill_norm",
+)
+
 # Blackwell sequence-parallel GEMM collectives (tcgen05 CuTeDSL kernels).
 for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
     register_op(

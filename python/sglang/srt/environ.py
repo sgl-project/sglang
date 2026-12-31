@@ -1840,6 +1840,21 @@ class Envs:
     SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT = EnvBool(False)
     SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP = EnvBool(False)
 
+    # Ling-3.3-Flash on single-node SM90 TP8.
+    SGLANG_LING_CSA_WORKSPACE_MB = EnvInt(0)
+    SGLANG_ENABLE_LING_CSA_PREFILL_QUERY_HEAD_CP = EnvBool(False)
+    SGLANG_LING_CSA_PREFILL_CP_SYMM_P2P = EnvBool(False)
+    SGLANG_ENABLE_LING_CSA_VERIFY_QUERY_HEAD_CP = EnvBool(False)
+    SGLANG_ENABLE_LING_MOE_ROUTER_ROW_SPLIT = EnvBool(False)
+    SGLANG_ENABLE_LING_VERIFY_ROUTER_COLUMN_SPLIT = EnvBool(False)
+    # Unset preserves the platform defaults for GEMV and MoE tuning.
+    SGLANG_ENABLE_LING_SMALL_M_DECODE = EnvBool(None)
+    SGLANG_OPT_FP8_BLOCK_GEMM_FLASHINFER_MIN_M = EnvInt(0)
+    SGLANG_MOE_CONFIG_DIR = EnvStr(None)
+    SGLANG_ENABLE_LING_PREFILL_NVLS_NORM = EnvBool(False)
+    SGLANG_ENABLE_LING_DSPARK_PREFILL_ROW_SPLIT = EnvBool(False)
+    SGLANG_ENABLE_LING_DSPARK_VERIFY_TOPK_ROW_SPLIT = EnvBool(False)
+
     # ===================================================================
     # Cache directories
     # ===================================================================

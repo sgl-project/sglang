@@ -514,7 +514,13 @@ class KimiDeltaAttention(nn.Module):
         num_tokens = norm_gate.shape[0]
         o_norm = self.o_norm
         if not (
-            forward_batch.forward_mode.is_target_verify()
+            (
+                forward_batch.forward_mode.is_target_verify()
+                or (
+                    num_tokens > 16
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                )
+            )
             and self.head_dim == 128
             and self.head_v_dim == 128
             and core_attn_out.dtype == torch.bfloat16

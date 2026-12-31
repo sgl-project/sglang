@@ -6,6 +6,7 @@ import torch
 from sglang.srt.layers.attention import base_attn_backend as base
 from sglang.srt.layers.attention.ling.csa_ops import update_verify_pending
 from sglang.srt.layers.attention.ling.csa_pending import LingCSAPendingCache
+from sglang.srt.layers.attention.ling.csa_prefill_cp import QueryHeadCP
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_context import get_kv_layers
 from sglang.srt.runtime_context import get_spec
@@ -46,6 +47,7 @@ class LingCSABackend(base.AttentionBackend):
             raise RuntimeError("Ling CSA requires a request tail cache")
         if pool.page_size != 64 or runner.dtype != torch.bfloat16:
             raise ValueError("Ling CSA requires page_size=64 and BF16 activations")
+        self.query_head_cp = QueryHeadCP.create(runner)
         spec = get_spec()
         if spec.speculative_algorithm == "DSPARK":
             self.verify_window = window = spec.speculative_num_draft_tokens
@@ -106,6 +108,13 @@ class LingCSABackend(base.AttentionBackend):
             loc = KVWriteLoc.for_layer(forward_batch, layer)
             layers.layer(layer.layer_id).store_mla(layer, loc, k, k_rope)
         kv = layers.read(layer.layer_id).key()
+        cp = self.query_head_cp
+        mode = forward_batch.forward_mode
+        if cp is not None and (
+            cp.prefill(mode, len(q))
+            or (cp.verify and mode.is_target_verify() and 96 <= len(q) <= cp.max_rows)
+        ):
+            return cp.run(q, q_rope, kv, topk_indices, layer.scaling)
         return _flash_sparse(q, q_rope, kv, topk_indices, layer.scaling)
 
     forward_decode = forward_extend

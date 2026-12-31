@@ -71,6 +71,7 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
         self.is_bundled = is_namespaced_dspark_bundle(config)
         self.is_mrope_enabled = config.rope_parameters.get("mrope_section") is not None
         self.num_context_features = len(config.target_layer_ids)
+        self._split_prefill = envs.SGLANG_ENABLE_LING_DSPARK_PREFILL_ROW_SPLIT.get()
         self.block_size = self.gamma = int(config.block_size)
         self.sample_from_anchor = get_dspark_sample_from_anchor(config)
         self.draft_context_window_size = getattr(config, "swa_window_size", None)
@@ -163,7 +164,15 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
             raise ValueError(
                 "Ling DSpark KV token rows, positions and cache locations must match."
             )
-        context = self.project_target_hidden(target_hidden)
+        shard = None
+        if self._split_prefill and cache_loc_2d is None:
+            from sglang.srt.layers.ling_draft_prefill import draft_prefill_rows
+
+            shard = draft_prefill_rows(self, target_hidden)
+        local = shard.select(target_hidden) if shard is not None else target_hidden
+        context = self.project_target_hidden(local)
+        if shard is not None:
+            context = shard.gather(context)
         for layer in self.layers:
             attn = layer.attention
             if hasattr(attn, "fused_qkv_a_proj_with_mqa"):

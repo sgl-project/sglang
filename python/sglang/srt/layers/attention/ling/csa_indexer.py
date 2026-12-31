@@ -6,8 +6,10 @@ import torch.nn.functional as F
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.attention.ling.csa_topk import select_blocks_into
 from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import mqa_logits_utils as mqa
 from sglang.srt.layers.attention.dsa.dsa_indexer import rotate_activation
+from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.layers.attention.ling import csa_ops
 from sglang.srt.layers.attention.ling.csa_metadata import metadata_for_batch
 from sglang.srt.layers.layernorm import LayerNorm, RMSNorm
@@ -19,6 +21,9 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 def _mqa_row_step(rows, blocks, device_index, *, prefill):
     if prefill:
         budget = mqa.mqa_logits_budget_bytes(device_index=device_index, allow_sync=True)
+        limit = envs.SGLANG_LING_CSA_WORKSPACE_MB.get()
+        if limit > 0:
+            budget = min(budget, limit << 20)
         budget = max(1, budget - 132 * blocks)
         row_bytes = mqa.mqa_logits_row_bytes(blocks + 256)
     else:
@@ -206,34 +211,54 @@ class LingCSAIndexer(BaseFusedOp):
         weights = logits_head_gate_graph(
             x, self.weights_proj.weight, c.index_n_heads**-0.5, 128**-0.5, scale
         ).squeeze(-1)
-        out = x.new_full((len(x), c.index_width), -1, dtype=torch.int32)
+        cp = backend.query_head_cp
+        if cp is not None and (
+            paged
+            or not cp.prefill(forward_batch.forward_mode, len(x))
+            # RadixAttention crops the complete slot matrix to the real rows.
+            or padded_extend_real_tokens(len(x), forward_batch) is not None
+        ):
+            cp = None
+        # Only the query owner consumes these slots. KV writes above stay replicated.
+        if cp is not None:
+            query = query[cp.rank :: cp.size].contiguous()
+            weights = weights[cp.rank :: cp.size].contiguous()
+        out = x.new_full((len(query), c.index_width), -1, dtype=torch.int32)
         # Exclude FlashMLA padding when inferring the complete-block budget.
         active = out[:, : c.token_budget + c.compress_ratio - 1]
-        select = self._select_decode if paged else self._select_prefill
-        select(query, weights, meta, buffer, active)
+        if paged:
+            self._select_decode(query, weights, meta, buffer, active)
+        else:
+            self._select_prefill(query, weights, meta, buffer, active, cp)
         return out
 
-    def _select_prefill(self, query, weights, meta, buffer, out):
+    def _select_prefill(self, query, weights, meta, buffer, out, cp=None):
         ratio, table = self.config.compress_ratio, meta.real_page_table
-        row = 0
+        rank, size = (cp.rank, cp.size) if cp is not None else (0, 1)
+        visible_lengths = meta.visible_lengths[rank::size].contiguous()
+        request_indices = meta.query_request_indices[rank::size].contiguous()
+        end = row = 0
         for request, (prefix, length, active) in enumerate(meta.chunks):
-            lo, row = row, row + length
-            if not active or not length:
+            end += length
+            # Count owned rows in the cumulative prefix, even across request boundaries.
+            lo, row = row, (end + size - 1 - rank) // size
+            if not active or row == lo:
                 continue
             blocks = (prefix + length) // ratio
             if blocks == 0:
-                out[lo:row] = _all_visible_indices(meta, out.size(1), slice(lo, row))
+                chunk = slice(lo * size + rank, end, size)
+                out[lo:row] = _all_visible_indices(meta, out.size(1), chunk)
                 continue
-            step = _mqa_row_step(length, blocks, query.device.index, prefill=True)
+            step = _mqa_row_step(row - lo, blocks, query.device.index, prefill=True)
             key, scale = csa_ops.gather_csa_index_keys(buffer, blocks, table[request])
             for start in range(lo, row, step):
                 chunk = slice(start, min(row, start + step))
-                visible = meta.visible_lengths[chunk]
+                visible = visible_lengths[chunk]
                 counts = visible // ratio
                 q, w = query[chunk], weights[chunk]
                 starts = torch.zeros_like(counts)
                 logits = dense_mqa_logits(q, key, scale, w, starts, counts)
-                rows = meta.query_request_indices[chunk]
+                rows = request_indices[chunk]
                 target = out[chunk]
                 select_blocks_into(logits, counts, visible, target, ratio, table, rows)
                 del logits

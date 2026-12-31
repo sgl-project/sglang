@@ -84,6 +84,14 @@ ROUTER_GATE_MATVEC_NUM_WARPS = 8
 ROUTER_GATE_MATVEC_MAX_M = 8
 
 
+def _cuda_matvec_enabled(weight: torch.Tensor) -> bool:
+    if weight.shape == (512, 4096):
+        enabled = envs.SGLANG_ENABLE_LING_SMALL_M_DECODE.get()
+        if enabled is not None:
+            return enabled
+    return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()
+
+
 def router_gate_matvec(
     hidden_states: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
@@ -117,7 +125,7 @@ def router_gate_matvec(
     )
     if (
         _is_sm90
-        and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()
+        and _cuda_matvec_enabled(weight)
         and use_router_gate_matvec_cuda(hidden_states, weight)
     ):
         return router_gate_matvec_cuda(hidden_states, weight)

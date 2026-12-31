@@ -12,14 +12,13 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.gemm.router_gate_matvec import (
     ROUTER_GATE_MATVEC_MAX_M,
     router_gate_matvec,
 )
-from sglang.kernels.ops.quantization.fp8_kernel import (
-    block_quant_fp8,
-    is_fp8_fnuz,
-)
+from sglang.kernels.ops.quantization.fp8_kernel import block_quant_fp8, is_fp8_fnuz
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.bailing_hybrid import (
     YARN_SCALING_KEYS,
     is_bailing_multi_gate_enabled,
@@ -66,6 +65,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
+    is_tbo_enabled,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -80,11 +80,7 @@ from sglang.srt.layers.multi_gate import (
 )
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import (
-    Fp8Config,
-    Fp8LinearMethod,
-    Fp8MoEMethod,
-)
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     block_quant_dequant,
     block_quant_to_tensor_quant,
@@ -109,6 +105,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     is_partial_weight_update,
 )
@@ -122,9 +119,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_bat
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
-from sglang.srt.model_loader.weight_utils import (
-    default_weight_loader,
-)
+from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.bailing_moe_common import (
     init_bailing_attention,
     init_bailing_gate,
@@ -134,7 +129,9 @@ from sglang.srt.models.kimi_linear import KimiDeltaAttention
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
+    get_lora,
     get_parallel,
+    get_schedule,
     get_stream,
 )
 from sglang.srt.utils import (
@@ -1009,6 +1006,7 @@ class BailingMoE(nn.Module):
         super().__init__()
 
         self.layer_id = layer_id
+        self._verify_router = None
         if swiglu_limit_layer_id is None:
             swiglu_limit_layer_id = layer_id
         self.alt_stream = alt_stream
@@ -1167,23 +1165,44 @@ class BailingMoE(nn.Module):
 
         # Only replica TP ranks can route disjoint rows. Expert capture and
         # distribution recording need all rows locally.
+        tp8_row_split = (
+            self.tp_size == 8
+            and envs.SGLANG_ENABLE_LING_MOE_ROUTER_ROW_SPLIT.get()
+            and _is_cuda
+            and current_arch().is_sm(9, 0)
+            and self.num_fused_shared_experts in (0, 1)
+            and not self.topk.enable_waterfill
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not get_exec().moe.enable_eplb
+            and not get_exec().moe.ep_num_redundant_experts
+            and not get_lora().enable_lora
+            and not is_tbo_enabled()
+            and get_parallel().dwdp_size == 1
+            and get_parallel().nnodes == 1
+            and get_parallel().tp_group.get_available_pynccl_comm() is not None
+        )
         self.shard_prefill_router = (
-            self.tp_size == self.moe_tp_size == 4
+            (
+                tp8_row_split
+                or (
+                    self.tp_size == 4
+                    and self.num_fused_shared_experts == 1
+                    and _is_cuda
+                    and current_arch().is_sm(10, 3)
+                )
+            )
+            and self.tp_size == self.moe_tp_size == get_parallel().attn_tp_size
             and self.moe_ep_size == 1
             and get_parallel().moe_dp_size == 1
-            and get_parallel().attn_tp_size == 4
             and not self._enable_a2a_moe
             and not self.multi_gate
             and self.experts.runner_backend.is_triton()
             and self.top_k == 8
-            and self.num_fused_shared_experts == 1
             and self.gate.weight.shape == (512, 4096)
             and self.gate.weight.dtype == torch.float32
             and resolve_ling_sparse_config(config) is not None
             and not get_exec().features.enable_return_routed_experts
             and get_exec().moe.expert_distribution_recorder_mode is None
-            and _is_cuda
-            and current_arch().is_sm(10, 3)
         )
 
         # Whether to apply routed_scaling_factor at model layer.
@@ -1688,20 +1707,43 @@ class BailingMoE(nn.Module):
                 self.image_correction_bias,
                 self.audio_correction_bias,
             )
+        router = self._verify_router
+        if router is not None and router.supports(hidden_states, forward_batch):
+            return router.project(hidden_states, self.gate.weight), None
         return self.gate(hidden_states), None
+
+    def _can_shard_prefill_router(self, x: torch.Tensor, batch: ForwardBatch) -> bool:
+        if self.tp_size == 4:
+            # Only these full tiles preserve the TP4 FP32 reduction order.
+            return (
+                x.shape[0] in (4096, 8192)
+                and batch.forward_mode.is_extend_without_speculative()
+            )
+        return (
+            batch.forward_mode == ForwardMode.EXTEND
+            and x.shape[0] >= 2048
+            and x.dtype == torch.bfloat16
+            and not batch.can_run_tbo
+            and not torch.is_grad_enabled()
+            and not torch.is_autocast_enabled("cuda")
+            and not is_batch_invariant_mode_enabled()
+            and get_fused_op_backend() is None
+            and not self.gate._forward_hooks
+            and not self.gate._forward_pre_hooks
+            and not self.topk._forward_hooks
+            and not self.topk._forward_pre_hooks
+            and self.experts.dispatcher._original_dispatch_func is None
+        )
 
     def _forward_router_experts(
         self,
         hidden_states: torch.Tensor,
         forward_batch: Optional[ForwardBatch],
     ) -> torch.Tensor:
-        # FP32 GEMM reduction order depends on M. Only split the full
-        # prefill tiles verified to match the unsharded router bit for bit.
         shard = (
             self.shard_prefill_router
-            and hidden_states.shape[0] in (4096, 8192)
             and forward_batch is not None
-            and forward_batch.forward_mode.is_extend_without_speculative()
+            and self._can_shard_prefill_router(hidden_states, forward_batch)
         )
         rows = (
             hidden_states.chunk(self.tp_size)[self.tp_rank] if shard else hidden_states
@@ -1712,7 +1754,22 @@ class BailingMoE(nn.Module):
             router_logits,
             dynamic_expert_bias=dynamic_expert_bias,
         )
-        if shard:
+        if shard and self.tp_size == 8:
+            weights, ids, _ = topk_output
+            n = hidden_states.shape[0]
+            # Pad after routing. Equal-size gathers keep the short final
+            # shard on the same grouped NCCL path as the other ranks.
+            padding = -n % self.tp_size
+            if padding and self.tp_rank == self.tp_size - 1:
+                weights = F.pad(weights, (0, 0, 0, padding))
+                ids = F.pad(ids, (0, 0, 0, padding))
+            weights, ids = get_parallel().tp_group.all_gatherv(
+                [weights.contiguous(), ids.contiguous()]
+            )
+            topk_output = topk_output._replace(
+                topk_weights=weights[:n], topk_ids=ids[:n]
+            )
+        elif shard:
             # Only the eight routed slots vary by token. Gather IDs as raw
             # words beside the FP32 weights and restore the constant shared slot.
             weights, ids, _ = topk_output
@@ -2031,13 +2088,20 @@ class BailingMoELinearDecoderLayer(nn.Module, MlaPrefillGraphBreakLayer):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
         captured_last_layer_outputs: Optional[AuxHiddenStateList] = None,
+        prefill_norm=None,
+        flush_prefill=False,
         **kwargs,
     ) -> torch.Tensor:
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            capture_gathered=captured_last_layer_outputs,
-        )
+        if prefill_norm is None:
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states,
+                forward_batch,
+                capture_gathered=captured_last_layer_outputs,
+            )
+        else:
+            hidden_states = prefill_norm.prepare(
+                self, hidden_states, forward_batch, captured_last_layer_outputs
+            )
 
         if not forward_batch.forward_mode.is_idle():
             if self.attention_type == 0:
@@ -2067,8 +2131,13 @@ class BailingMoELinearDecoderLayer(nn.Module, MlaPrefillGraphBreakLayer):
                     forward_batch=forward_batch,
                 )
 
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        if prefill_norm is None:
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        else:
+            hidden_states = prefill_norm.normalize(
+                hidden_states, self.post_attention_layernorm
+            )
 
         if not (
             is_dense_ffn_fully_dp()
@@ -2079,6 +2148,12 @@ class BailingMoELinearDecoderLayer(nn.Module, MlaPrefillGraphBreakLayer):
                 hidden_states,
                 forward_batch=forward_batch,
             )
+        if prefill_norm is not None:
+            # The next sparse layer can consume the unreduced TP contribution.
+            # Taps and the stack exit need a complete residual and a normal exit.
+            if not flush_prefill:
+                return hidden_states
+            prefill_norm.flush(forward_batch, hidden_states.shape[0])
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
 
         return hidden_states
@@ -2232,7 +2307,93 @@ class BailingMoELinearModel(nn.Module):
         # aux list and returns ``(hidden_states, aux_hidden_states)``.
         self.layers_to_capture: Optional[List[int]] = None
         self.capture_aux_hidden_states = False
-        return
+        self._init_verify_router = (
+            envs.SGLANG_ENABLE_LING_VERIFY_ROUTER_COLUMN_SPLIT.get()
+        )
+        self._enable_prefill_norm = envs.SGLANG_ENABLE_LING_PREFILL_NVLS_NORM.get()
+        self._prefill_norm = None
+        if self._enable_prefill_norm:
+            chunk = get_schedule().chunked_prefill_size or 0
+            self._prefill_norm_rows = min(20480, max(4096, chunk))
+
+    def _get_prefill_norm(self, x, batch):
+        if (
+            batch.forward_mode != ForwardMode.EXTEND
+            or not 4096 <= x.shape[0] <= self._prefill_norm_rows
+            or x.dtype != torch.bfloat16
+            or x.shape[1] != 4096
+            or not x.is_cuda
+            or get_is_capture_mode()
+            or is_in_prefill_graph_scope()
+            or is_in_breakable_cuda_graph()
+            or torch.cuda.is_current_stream_capturing()
+            or get_attn_tp_context().input_scattered
+            or batch.can_run_tbo
+        ):
+            return None
+
+        from sglang.srt.layers.ling_prefill_norm import LingPrefillNorm, PrefillResidual
+
+        if self._prefill_norm is None:
+            p = get_parallel()
+            runtime = get_exec()
+            if (
+                self.num_layers != 72
+                or resolve_ling_sparse_config(self.config) is None
+                or torch.cuda.get_device_capability(x.device) != (9, 0)
+                or p.nnodes != 1
+                or p.tp_size != 8
+                or p.pp_size != 1
+                or p.moe_ep_size != 1
+                or p.moe_tp_size != 8
+                or p.attn_tp_size != 8
+                or p.attn_cp_size != 1
+                or p.dwdp_size != 1
+                or p.dcp_enabled
+                or is_dp_attention_enabled()
+                or is_dense_ffn_fully_dp()
+                or is_tbo_enabled()
+                or not p.tp_group.ranks == p.attn_tp_group.ranks == p.moe_tp_group.ranks
+                or not get_moe_a2a_backend().is_none()
+                or runtime.moe.moe_runner_backend not in ("auto", "triton")
+                or runtime.moe.enable_fused_moe_sum_all_reduce
+                or runtime.comm.enable_quant_communications
+                or runtime.deterministic.enable_deterministic_inference
+                or any(
+                    layer.is_layer_sparse != (i >= 4)
+                    or (
+                        layer.is_layer_sparse
+                        and (
+                            not isinstance(layer.mlp, BailingMoE)
+                            or layer.attn_boundary.uses_row_transport(batch)
+                            or layer.ffn_boundary.uses_row_transport(batch)
+                            or layer.input_layernorm.weight.dtype != torch.bfloat16
+                            or layer.post_attention_layernorm.weight.dtype
+                            != torch.bfloat16
+                        )
+                    )
+                    for i, layer in enumerate(self.layers)
+                )
+            ):
+                self._enable_prefill_norm = False
+                logger.warning("Ling NVLS norm disabled for unsupported layout")
+                return None
+            workspace = LingPrefillNorm(
+                p.tp_group.device_group,
+                p.tp_rank,
+                x.device,
+                max_rows=self._prefill_norm_rows,
+            )
+            if not workspace.available:
+                self._enable_prefill_norm = False
+                logger.warning("Ling NVLS norm requires multicast on all TP ranks")
+                return None
+            self._prefill_norm = workspace
+            logger.info(
+                "Ling prefill NVLS norm enabled on SM90 TP8, max_rows=%d",
+                self._prefill_norm_rows,
+            )
+        return PrefillResidual(self._prefill_norm)
 
     @property
     def supports_hybrid_prefill_graph(self) -> bool:
@@ -2258,6 +2419,16 @@ class BailingMoELinearModel(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
+        if self._init_verify_router and forward_batch.forward_mode.is_target_verify():
+            from sglang.srt.layers.moe.ling_verify_router import configure_verify_router
+
+            self._init_verify_router = False
+            configure_verify_router(self, hidden_states, forward_batch)
+        prefill_norm = (
+            self._get_prefill_norm(hidden_states, forward_batch)
+            if self._enable_prefill_norm
+            else None
+        )
         total_num_layers = self.end_layer - self.start_layer
         device = hidden_states.device
         zero_allocator = BumpAllocator(
@@ -2295,6 +2466,9 @@ class BailingMoELinearModel(nn.Module):
                     positions=positions,
                     forward_batch=forward_batch,
                     zero_allocator=zero_allocator,
+                    prefill_norm=prefill_norm if layer.is_layer_sparse else None,
+                    flush_prefill=i == self.end_layer - 1
+                    or (capture_aux and i in self.layers_to_capture),
                     # Capture on attention input rows: DeepEP may leave the
                     # previous FFN output scattered over attention TP.
                     captured_last_layer_outputs=dspark_aux_hidden_states

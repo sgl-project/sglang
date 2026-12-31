@@ -305,7 +305,15 @@ def _accept_sampling_core(
                     ),
                 )
             target_probs = target_probs.view(bs, verify_num_draft_tokens, -1)
-        else:
+        elif envs.SGLANG_ENABLE_LING_DSPARK_VERIFY_TOPK_ROW_SPLIT.get():
+            from sglang.srt.speculative.dspark_components.ling_verify_topk import (
+                try_ling_verify_topk,
+            )
+
+            target_probs = try_ling_verify_topk(
+                target_logits, sampling_info, draft_input, bs, verify_num_draft_tokens
+            )
+        if target_probs is None:
             target_probs = build_speculative_verify_target_probs(
                 next_token_logits=target_logits,
                 sampling_info=sampling_info,
