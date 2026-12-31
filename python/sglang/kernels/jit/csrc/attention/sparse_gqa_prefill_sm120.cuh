@@ -30,7 +30,6 @@
 
 #include <cstdint>
 #include <cuda_bf16.h>
-#include <limits>
 
 namespace sglang::sparse_gqa_prefill_sm120 {
 
@@ -324,40 +323,44 @@ run(tvm::ffi::TensorView q,
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView indices,
     tvm::ffi::TensorView cu_seqlens,
-    double scale,
+    float scale,
     int64_t max_seqlen) {
-  using host::RuntimeCheck;
   using host::TensorMatcher;
   host::SymbolicSize rows{"rows"};
   host::SymbolicDevice device;
   device.set_options<kDLCUDA>();
-  TensorMatcher({rows, kQueryHeads, kDim})
-      .with_dtype<__nv_bfloat16>()
+  TensorMatcher({rows, kQueryHeads, kDim})  //
+      .with_dtype<bf16_t>()
       .with_device(device)
       .ensure_alignment(4)
       .verify(q);
-  TensorMatcher({rows, kQueryHeads, kDim})
-      .with_dtype<__nv_bfloat16>()
+  TensorMatcher({rows, kQueryHeads, kDim})  //
+      .with_dtype<bf16_t>()
       .with_device(device)
-      .ensure_alignment(alignof(__nv_bfloat16))
       .verify(out);
-  TensorMatcher({rows, kKvHeads, kDim})
-      .with_dtype<__nv_bfloat16>()
+  TensorMatcher({rows, kKvHeads, kDim})  //
+      .with_dtype<bf16_t>()
       .with_device(device)
       .ensure_alignment(16)
       .verify(k)
       .verify(v);
-  TensorMatcher({rows, -1})
+  TensorMatcher({rows, -1})  //
       .with_dtype<int32_t>()
       .with_device(device)
-      .ensure_alignment(alignof(int32_t))
       .verify(indices);
-  TensorMatcher({-1}).with_dtype<int64_t>().with_device(device).ensure_alignment(alignof(int64_t)).verify(cu_seqlens);
-  const int64_t sequences = cu_seqlens.size(0) - 1;
-  if (rows.unwrap() == 0) return;
-  RuntimeCheck(sequences > 0 && sequences <= 65535 / kKvHeads, "Unsupported sparse GQA batch size");
-  RuntimeCheck(max_seqlen > 0 && max_seqlen <= (1 << 20), "Unsupported sparse GQA sequence length");
-  RuntimeCheck(indices.size(1) > 0 && indices.size(1) <= std::numeric_limits<int32_t>::max(), "Invalid topk");
+  TensorMatcher({-1})  //
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .verify(cu_seqlens);
+
+  const auto num_rows = rows.unwrap();
+  if (num_rows == 0) return;
+  const auto topk = indices.size(1);
+  const auto sequences = cu_seqlens.size(0) - 1;
+  CHECK_HOST(sequences > 0 && sequences <= 65535 / kKvHeads) << sequences;
+  CHECK_HOST(max_seqlen > 0 && max_seqlen <= (1 << 20)) << max_seqlen;
+  CHECK_HOST(topk > 0) << topk;
+
   const Params params{
       .q = static_cast<const __nv_bfloat16*>(q.data_ptr()),
       .k = static_cast<const uint8_t*>(k.data_ptr()),
@@ -365,14 +368,14 @@ run(tvm::ffi::TensorView q,
       .out = static_cast<__nv_bfloat16*>(out.data_ptr()),
       .indices = static_cast<const int32_t*>(indices.data_ptr()),
       .cu_seqlens = static_cast<const int64_t*>(cu_seqlens.data_ptr()),
-      .scale = static_cast<float>(scale),
-      .topk = static_cast<int32_t>(indices.size(1)),
-      .rows = rows.unwrap(),
+      .scale = scale,
+      .topk = static_cast<int32_t>(topk),
+      .rows = num_rows,
   };
   host::LaunchKernel(
       dim3(static_cast<unsigned>((max_seqlen + kWarps - 1) / kWarps), static_cast<unsigned>(sequences * kKvHeads)),
       dim3(32 * kWarps),
-      q.device())
+      device.unwrap())
       .enable_pdl(false)(sparse_gqa_prefill_kernel<kMinBlocks, kAhead, kCacheL1, kWarps>, params);
 }
 
