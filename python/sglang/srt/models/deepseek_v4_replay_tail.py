@@ -21,6 +21,7 @@ import torch
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.attention.dsv4.metadata import unpadded_batch
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     note_rank_barrier_in_prefill_graph,
@@ -746,38 +747,12 @@ class DecoderReplayTail:
         return state.residual, state.pre, aux
 
 
-def _unpadded_batch(forward_batch: ForwardBatch) -> ForwardBatch:
-    """The batch cut to its live requests and tokens (the graph pads both)."""
-    extend_lens = forward_batch.extend_seq_lens_cpu
-    if extend_lens is None:
-        return forward_batch
-    bs, num_tokens = len(extend_lens), int(sum(extend_lens))
-    view = copy.copy(forward_batch)
-    view.batch_size = bs
-    for name in (
-        "req_pool_indices",
-        "seq_lens",
-        "seq_lens_cpu",
-        "extend_seq_lens",
-        "extend_prefix_lens",
-        "extend_start_loc",
-    ):
-        value = getattr(forward_batch, name, None)
-        if value is not None:
-            setattr(view, name, value[:bs])
-    for name in ("positions", "out_cache_loc", "input_ids"):
-        value = getattr(forward_batch, name, None)
-        if value is not None:
-            setattr(view, name, value[:num_tokens])
-    return view
-
-
 def _enter_eager_tail_in_prefill_graph(
     backend, graph_batch: ForwardBatch, source_kv_layer_id: Optional[int]
 ) -> Tuple[tuple, ForwardBatch]:
     """Switches onto exact-row tail metadata; returns the exit state and the
     batch the tail runs on (the dummy batch during the graph warmup)."""
-    forward_batch = _unpadded_batch(backend.prefill_graph_replay_batch or graph_batch)
+    forward_batch = unpadded_batch(backend.prefill_graph_replay_batch or graph_batch)
     held = backend.tail_forward_metadata
     backend.tail_forward_metadata = backend._build_late_layer_tail_metadata(
         forward_batch

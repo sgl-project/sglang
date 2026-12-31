@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import copy
 import logging
 import warnings
 from dataclasses import dataclass, field, fields
-from typing import Any, Iterator, List, Optional
+from typing import TYPE_CHECKING, Any, Iterator, List, Optional
 
 import torch
 
@@ -23,6 +24,9 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 )
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.utils import is_hip, is_sm120_supported, is_xpu
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
 
@@ -460,3 +464,29 @@ def expand_index_page_table(
     offsets = torch.arange(blocks_per_page, device=page_table.device, dtype=torch.int64)
     expanded = base.unsqueeze(-1) + offsets  # [bs, n, blocks_per_page]
     return expanded.reshape(bs, n * blocks_per_page).to(torch.int32)
+
+
+def unpadded_batch(forward_batch: ForwardBatch) -> ForwardBatch:
+    """The batch cut to its live requests and tokens (the graph pads both)."""
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    if extend_lens is None:
+        return forward_batch
+    bs, num_tokens = len(extend_lens), int(sum(extend_lens))
+    view = copy.copy(forward_batch)
+    view.batch_size = bs
+    for name in (
+        "req_pool_indices",
+        "seq_lens",
+        "seq_lens_cpu",
+        "extend_seq_lens",
+        "extend_prefix_lens",
+        "extend_start_loc",
+    ):
+        value = getattr(forward_batch, name, None)
+        if value is not None:
+            setattr(view, name, value[:bs])
+    for name in ("positions", "out_cache_loc", "input_ids"):
+        value = getattr(forward_batch, name, None)
+        if value is not None:
+            setattr(view, name, value[:num_tokens])
+    return view
