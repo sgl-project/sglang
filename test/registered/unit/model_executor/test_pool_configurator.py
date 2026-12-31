@@ -7,8 +7,6 @@ from unittest.mock import Mock, patch
 
 import torch
 
-import torch
-
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.runtime_context import (
