@@ -17,7 +17,7 @@ capabilities: [moe, reasoning, tool-calling]
 IQuest-Q1 needs an SGLang build that includes IQuest-Q1 support. The nightly image carries it:
 
 ```bash Command
-docker pull lmsysorg/sglang:dev
+docker pull lmsysorg/sglang-nightly:dev
 ```
 
 For other methods, see the [official SGLang installation guide](../../../docs/get-started/install).
