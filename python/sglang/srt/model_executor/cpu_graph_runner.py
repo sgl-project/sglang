@@ -2089,6 +2089,7 @@ class CPUGraphRunner:
                     if output.hidden_states is not None
                     else None
                 ),
+                capture_hidden_mode=output.capture_hidden_mode,
                 last_hidden_states=(
                     output.last_hidden_states[: self.raw_num_token]
                     if output.last_hidden_states is not None

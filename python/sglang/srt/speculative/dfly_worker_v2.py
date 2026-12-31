@@ -172,6 +172,7 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         logits_output = result.logits_output
         self._save_prefill(batch, logits_output.hidden_states)
         logits_output.hidden_states = None
+        logits_output.capture_hidden_mode = CaptureHiddenMode.NULL
         result.next_draft_input = make_draft_input_v2(
             bonus_tokens=result.next_token_ids, new_seq_lens=batch.seq_lens
         )
@@ -300,6 +301,7 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
             batch, logits_output.hidden_states, source_rows, new_seq_lens
         )
         logits_output.hidden_states = None
+        logits_output.capture_hidden_mode = CaptureHiddenMode.NULL
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.tokens.reshape(-1),

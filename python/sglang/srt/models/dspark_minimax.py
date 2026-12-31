@@ -19,6 +19,7 @@ from sglang.srt.layers.linear import ColumnParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.models.dspark import DSparkDraftMixin
@@ -164,7 +165,9 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
             hidden_states, forward_batch, self.norm, skip_empty=True
         )
         return LogitsProcessorOutput(
-            next_token_logits=None, hidden_states=hidden_states
+            next_token_logits=None,
+            hidden_states=hidden_states,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
         )
 
     @property

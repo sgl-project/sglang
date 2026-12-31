@@ -252,6 +252,7 @@ class LogitsProcessorOutput:
     # Used by speculative decoding (EAGLE)
     # The last hidden layers
     hidden_states: Optional[torch.Tensor] = None
+    capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
@@ -1025,6 +1026,7 @@ class LogitsProcessor(nn.Module):
                         valid_vocab_size=self.valid_vocab_size,
                     ),
                     hidden_states=hidden_states_to_store,
+                    capture_hidden_mode=logits_metadata.capture_hidden_mode,
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
@@ -1059,6 +1061,7 @@ class LogitsProcessor(nn.Module):
                 next_token_logits=sampled_logits,
                 next_token_logits_layout=logits_layout,
                 hidden_states=hidden_states_to_store,
+                capture_hidden_mode=logits_metadata.capture_hidden_mode,
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
                 beam_normalizer=beam_normalizer,
@@ -1082,6 +1085,7 @@ class LogitsProcessor(nn.Module):
         logits_output = LogitsProcessorOutput(
             next_token_logits=sampled_logits,
             hidden_states=hidden_states_to_store,
+            capture_hidden_mode=logits_metadata.capture_hidden_mode,
             last_hidden_states=last_hidden_states_to_store,
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )
@@ -1150,6 +1154,7 @@ class LogitsProcessor(nn.Module):
                 valid_vocab_size=self.valid_vocab_size,
             ),
             hidden_states=hidden_states_to_store,
+            capture_hidden_mode=logits_metadata.capture_hidden_mode,
             last_hidden_states=last_hidden_states_to_store,
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )

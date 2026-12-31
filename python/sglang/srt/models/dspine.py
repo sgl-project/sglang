@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.models.dflash import (
     CandidateSelector,
     DFlashDecoderLayer,
@@ -292,7 +293,9 @@ class DSpineDraftModel(DFlashDraftModel):
         if input_ids.numel() == 0:
             self.last_write_stash = None
             return LogitsProcessorOutput(
-                next_token_logits=None, hidden_states=input_embeds
+                next_token_logits=None,
+                hidden_states=input_embeds,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
             )
         hidden, residual = input_embeds, None
         input_normed = False
@@ -315,7 +318,11 @@ class DSpineDraftModel(DFlashDraftModel):
                 input_normed = True
                 if index == len(self.layers) - 1:
                     self.last_write_stash = (raw, rms, packed[:, : bridge.rank])
-        return LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
+        return LogitsProcessorOutput(
+            next_token_logits=None,
+            hidden_states=hidden,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
 
     def _load_speculators_bridge(self, weights):
         bridge = self.selected_prefix_bridge

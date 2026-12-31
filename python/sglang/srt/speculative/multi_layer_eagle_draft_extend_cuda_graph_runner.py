@@ -1009,6 +1009,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
                 if out.hidden_states is not None
                 else None
             ),
+            capture_hidden_mode=out.capture_hidden_mode,
         )
         return (
             logits_output,

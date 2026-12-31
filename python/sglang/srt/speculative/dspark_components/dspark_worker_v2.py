@@ -1265,6 +1265,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._on_prefill_target_hidden(batch, logits_output.hidden_states)
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
+        logits_output.capture_hidden_mode = CaptureHiddenMode.NULL
         logits_output.hidden_states_token_indices = None
 
         batch_output.next_draft_input = make_next_draft_input(
@@ -1759,6 +1760,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     run_compact=run_compact,
                 )
         logits_output.hidden_states = None
+        logits_output.capture_hidden_mode = CaptureHiddenMode.NULL
 
         self._observers.observe_verify_step(
             forward_ct=int(batch.forward_iter),

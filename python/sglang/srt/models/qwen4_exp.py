@@ -100,7 +100,7 @@ from sglang.srt.model_executor.forward_context import (
     get_req_to_token_pool,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     is_partial_weight_update,
 )
@@ -2825,6 +2825,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
             if not self.capture_aux_hidden_states:
                 output.hidden_states = hc_hidden_states
+                output.capture_hidden_mode = CaptureHiddenMode.FULL
             elif self.capture_hc_with_aux and output.hidden_states is not None:
                 output.hidden_states = torch.cat(
                     (output.hidden_states, hc_hidden_states), dim=-1

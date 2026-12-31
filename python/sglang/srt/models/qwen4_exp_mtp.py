@@ -19,6 +19,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_parallel
@@ -177,23 +178,26 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
 
         # The EAGLE v2 future map holds one hidden state per request;
         # reduce a token-shaped draft-extend HC tensor to its last token per request.
+        capture_hidden_mode = CaptureHiddenMode.FULL
         if forward_batch.forward_mode.is_draft_extend_v2():
             # Mirror LogitsProcessor: the graph path selects rows via
             # spec_info.select_index and the worker no longer re-indexes them.
             select_index = forward_batch.spec_info.select_index
             if select_index is not None:
                 hc_hidden_states = hc_hidden_states[select_index]
-        elif (
-            forward_batch.extend_seq_lens is not None
-            and hc_hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]
-        ):
-            last_index = (
-                torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), dim=0) - 1
-            )
-            hc_hidden_states = hc_hidden_states[last_index]
+                capture_hidden_mode = CaptureHiddenMode.LAST
+        elif forward_batch.extend_seq_lens is not None:
+            if hc_hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]:
+                last_index = (
+                    torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), dim=0)
+                    - 1
+                )
+                hc_hidden_states = hc_hidden_states[last_index]
+            capture_hidden_mode = CaptureHiddenMode.LAST
 
         assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
         logits_output.hidden_states = hc_hidden_states
+        logits_output.capture_hidden_mode = capture_hidden_mode
 
     @torch.no_grad()
     def forward(

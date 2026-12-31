@@ -34,7 +34,7 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import (
     KvWeightVersionRecord,
     KvWeightVersionTracker,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
@@ -87,16 +87,12 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             still_in_batch=lambda req: True,
             prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
         )
-        for name, value in (
-            ("get_observability", SimpleNamespace(enable_metrics=False)),
-            ("get_server_return_hidden_states_mode", CaptureHiddenMode.NULL),
-        ):
-            patcher = patch(
-                f"sglang.srt.managers.scheduler_components.batch_result_processor.{name}",
-                return_value=value,
-            )
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch(
+            "sglang.srt.managers.scheduler_components.batch_result_processor.get_observability",
+            return_value=SimpleNamespace(enable_metrics=False),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         return processor
 
     def _batch(self) -> ScheduleBatch:

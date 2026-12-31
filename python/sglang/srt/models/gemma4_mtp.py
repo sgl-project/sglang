@@ -372,6 +372,7 @@ class Gemma4AssistantForCausalLM(Gemma4ForCausalLM):
         return LogitsProcessorOutput(
             next_token_logits=sampled_logits,
             hidden_states=hidden_states_to_store,
+            capture_hidden_mode=logits_metadata.capture_hidden_mode,
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )
 

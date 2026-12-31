@@ -509,7 +509,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 # The worker clones these indices after replay, before reuse.
                 self.buffers.vocab_shard_topk_index[:bs].copy_(topk_index)
                 return LogitsProcessorOutput(
-                    next_token_logits=None, hidden_states=out.hidden_states
+                    next_token_logits=None,
+                    hidden_states=out.hidden_states,
+                    capture_hidden_mode=out.capture_hidden_mode,
                 )
             topk_p = torch.ones_like(topk_index, dtype=torch.float32)
             logits = None
@@ -519,6 +521,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         return DraftExtendLogitsOutput(
             next_token_logits=logits,
             hidden_states=out.hidden_states,
+            capture_hidden_mode=out.capture_hidden_mode,
             topk_p=topk_p,
             topk_index=topk_index,
             # The selected positions' indexer top-k: the next draft's seed.
@@ -923,6 +926,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 if self.keep_hidden_in_place
                 else out.hidden_states[:raw_bs].clone()
             ),
+            capture_hidden_mode=out.capture_hidden_mode,
         )
         if isinstance(out, DraftExtendLogitsOutput):
             # Graph-owned rows (captures_top1), read or relayed before this graph's

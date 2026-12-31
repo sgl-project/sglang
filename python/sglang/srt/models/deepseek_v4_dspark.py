@@ -56,6 +56,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
@@ -1017,7 +1018,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 pre, x = x.pre, x.residual
         if self.hc_pre_from_prev_sublayer:
             x = mhc.combine_premix(x, pre)
-        return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
+        return LogitsProcessorOutput(
+            next_token_logits=None,
+            hidden_states=x,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
 
     def collapse_hc_head(self, x: torch.Tensor) -> torch.Tensor:
         if self.hc_pre_from_prev_sublayer:
