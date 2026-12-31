@@ -870,6 +870,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_config = parse_dflash_draft_config(
             draft_hf_config=self.draft_model_runner.model_config.hf_config
         )
+        if draft_config.is_dflare:
+            draft_config.validate_dflare_capture(
+                self.model_runner.spec_aux_config.dflash_target_layer_ids
+            )
         self._sampling_lm_head = _resolve_dflash_sampling_head(
             self.draft_model,
             target_worker.model_runner.model,
@@ -2874,7 +2878,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             raise RuntimeError("DFLASH missing target hidden context features.")
         if target_hidden.numel() == 0:
             return
-        if target_hidden.ndim != 2:
+        if target_hidden.ndim != 2 and not (
+            target_hidden.ndim == 3
+            and not projected
+            and self.draft_model.draft_config.is_dflare
+        ):
             raise ValueError(
                 "DFLASH target_hidden must be 2D, "
                 f"got shape={tuple(target_hidden.shape)}."
