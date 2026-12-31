@@ -53,6 +53,7 @@ from sglang.srt.mem_cache.pool_host.base import (
     host_memory_preflight,
 )
 from sglang.srt.mem_cache.pool_host.common import (
+    _CUDA_HOST_REGISTERED_RANGES_ATTR,
     ALLOC_MEMORY_FUNCS,
     _cuda_host_unregister,
     get_allocator_from_storage,
@@ -784,6 +785,9 @@ class MHATokenToKVPoolHost(HostKVCache):
                         staging_v=self.staging_v_buffer,
                         dst_k=self.k_buffer,
                         dst_v=self.v_buffer,
+                        registered_ranges=getattr(
+                            self.kv_buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None
+                        ),
                         page_size=self.page_size,
                     )
                 elif self.can_use_jit and not self.device_rows_packed:

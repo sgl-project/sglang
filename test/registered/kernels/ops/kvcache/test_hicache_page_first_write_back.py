@@ -8,6 +8,8 @@ suite so the ROCm/HIP build and execution of those kernels are validated on AMD
 hardware, not just CUDA.
 """
 
+import math
+import mmap
 import os
 import shutil
 import subprocess
@@ -19,6 +21,7 @@ import torch
 from sglang.kernels.ops.kvcache.hicache import (
     can_use_write_back_jit_kernel,
     transfer_hicache_all_layer_mla_staged_lf_page_unified,
+    transfer_hicache_all_layer_mla_staged_lf_pf,
     transfer_hicache_all_layer_staged_lf_page_unified,
 )
 from sglang.srt.utils import (
@@ -299,6 +302,48 @@ def _run_mla(element_dim: int, page_count: int) -> None:
             host_pages,
             load_pages,
         )
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA host registration")
+@pytest.mark.parametrize("page_size,row_bytes", [(64, 656), (1, 8448)])
+def test_staged_mla_write_across_registrations(page_size, row_bytes):
+    """A contiguous write crosses two registration boundaries and leaves both ends intact."""
+    layers = 11
+    page_bytes = page_size * layers * row_bytes
+    chunk = 2 * math.lcm(page_bytes, mmap.PAGESIZE)
+    total = 3 * chunk
+    tokens = total // (layers * row_bytes) - 2 * page_size
+    src = torch.randint(
+        256, (layers, tokens, row_bytes), dtype=torch.uint8, device=DEVICE
+    )
+    ptrs = torch.tensor([x.data_ptr() for x in src], dtype=torch.uint64, device=DEVICE)
+    staging = torch.empty((tokens, layers, row_bytes), dtype=torch.uint8, device=DEVICE)
+    cudart = torch.cuda.cudart()
+    with mmap.mmap(-1, total) as mapping:
+        dst = torch.frombuffer(mapping, dtype=torch.uint8).view(-1, layers, row_bytes)
+        ranges = []
+        try:
+            for offset in range(0, total, chunk):
+                ptr = dst.data_ptr() + offset
+                assert int(cudart.cudaHostRegister(ptr, chunk, 0)) == 0
+                ranges.append((ptr, chunk))
+            dst._sglang_cuda_host_registered_ranges = ranges
+            dst.fill_(33)
+            transfer_hicache_all_layer_mla_staged_lf_pf(
+                ptrs,
+                torch.arange(tokens, device=DEVICE),
+                torch.arange(page_size, page_size + tokens),
+                staging,
+                dst,
+                page_size=page_size,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(dst[page_size:-page_size], src.transpose(0, 1).cpu())
+            assert (dst[:page_size] == 33).all() and (dst[-page_size:] == 33).all()
+        finally:
+            for ptr, _ in reversed(ranges):
+                assert int(cudart.cudaHostUnregister(ptr)) == 0
+            del dst
 
 
 @pytest.mark.parametrize("element_dim", MHA_ELEMENT_DIMS)
