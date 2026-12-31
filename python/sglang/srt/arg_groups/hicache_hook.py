@@ -30,6 +30,13 @@ def handle_hicache(server_args: Any):
         parse_linker_load_options,
     )
 
+    if cfg.hicache_mamba_size is not None:
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+        from sglang.srt.configs.hybrid_arch import uses_ssm_state
+
+        if not uses_ssm_state(model_config_of(server_args)):
+            raise ValueError("--hicache-mamba-size requires a model with Mamba state.")
+
     config = cfg.unified_cache_external_linker_config
     _, _, _, backend_config = parse_linker_load_options(config)
     if cfg.unified_cache_external_linker_backend == "dynamic" and (
@@ -165,6 +172,17 @@ def handle_hicache_ratio_default(server_args: Any):
     """
     resolve_hicache_host_memory_mode(server_args)
     cfg = resolving_view(server_args)
+    if cfg.hicache_mamba_size is not None:
+        if cfg.hicache_mamba_size <= 0:
+            raise ValueError("--hicache-mamba-size must be positive.")
+        if not cfg.enable_hierarchical_cache:
+            raise ValueError(
+                "--hicache-mamba-size requires --enable-hierarchical-cache."
+            )
+        if cfg.enable_unified_memory:
+            raise ValueError(
+                "--hicache-mamba-size is incompatible with --enable-unified-memory."
+            )
     fraction = cfg.hicache_host_memory_fraction
     if fraction is not None and not 0 < fraction <= 1:
         raise ValueError("--hicache-host-memory-fraction must be in (0, 1].")

@@ -1108,7 +1108,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self._prepare_prefill_tracking()
         self.pending_state_init = take_pending_state_init(
-            reqs, previous=self.pending_state_init, cow_rows=cow_rows
+            reqs,
+            previous=self.pending_state_init,
+            cow_rows=cow_rows,
+            pool=self.req_to_token_pool,
+            allocator=self.token_to_kv_pool_allocator,
         )
 
         if self.model_config.is_encoder_decoder:
