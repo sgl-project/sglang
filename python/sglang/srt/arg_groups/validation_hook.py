@@ -44,6 +44,7 @@ from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     describe_kv_events_publisher,
     get_platform,
+    live_update_enabled_of,
     num_dp_ranks_of,
 )
 from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS
@@ -327,6 +328,17 @@ def validate_training_free_loop(server_args: Any) -> None:
         raise ValueError(
             "--training-free-loop is not supported with " + ", ".join(unsupported)
         )
+
+
+def validate_live_update(server_args: Any) -> None:
+    """Refuse --enable-live-update on configurations outside its first-version scope."""
+    cfg = resolving_view(server_args)
+    if not live_update_enabled_of(cfg):
+        return
+
+    from sglang_live_update.validation import validate_config
+
+    validate_config(cfg, platform=get_platform(), attention_dp=attn_dp_enabled_of(cfg))
 
 
 def check_pipeline_parallel_compat(cfg: Any) -> None:
