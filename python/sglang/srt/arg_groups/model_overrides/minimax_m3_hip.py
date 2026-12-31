@@ -1,12 +1,18 @@
 """ROCm part of the minimax_m3 override declarations: the gfx950 defaults of the M3.1
-NVFP4 and Quark checkpoints, the NVFP4 KV format and the TP guards. minimax_m3 calls it on
-HIP; it is pure Python and never imports aiter."""
+NVFP4 and Quark checkpoints, the Quark one's FP8 KV on 192 GB gfx942 GPUs, the NVFP4 KV
+format and the TP guards. minimax_m3 calls it on HIP; it is pure Python and never imports
+aiter."""
 
 import logging
 import os
 from typing import Any, Optional
 
-from sglang.srt.arg_groups.model_override_base import is_attention_backend_not_set
+import torch
+
+from sglang.srt.arg_groups.model_override_base import (
+    is_attention_backend_not_set,
+    local_worker_gpu_ids,
+)
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 
@@ -69,7 +75,8 @@ def nvfp4_overrides(cfg: Any, overrides: dict) -> dict:
 def rocm_overrides(
     cfg: Any, hf_config: Any, quantization: Optional[str], overrides: dict
 ) -> bool:
-    """The other MiniMax-M3 checkpoints on ROCm: the M3.1 Quark export's gfx950 defaults.
+    """The other MiniMax-M3 checkpoints on ROCm: the M3.1 Quark export's gfx950 defaults
+    and its FP8 KV at TP2 on 192 GB gfx942 GPUs.
     Returns whether custom all-reduce stays on: on gfx950, quark_mxfp4 and the M3.1 Quark
     export are measured faster with it at equal accuracy; MXFP8 is not. On gfx942 the
     M3.1 Quark export is measured faster with it too, at an attention TP within its KV
@@ -88,6 +95,8 @@ def rocm_overrides(
         and quantization == "quark"
         and is_m31_quark_export(hf_config)
     ):
+        if _m31_quark_tp2_needs_fp8_kv(cfg):
+            _m31_quark_fp8_kv(cfg, overrides)
         kv_heads = getattr(hf_config, "text_config", hf_config).num_key_value_heads
         keeps_custom_all_reduce = (
             derive_attn_tp_size(
@@ -129,12 +138,33 @@ def _m31_quark_gfx950_overrides(cfg: Any, overrides: dict) -> None:
     MXFP8 linears, same MXFP4 aiter experts."""
     # the aiter block-scale GEMMs: the Triton MXFP8 linear kernel measured slower on MI355X
     envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.set_if_unset(True)
+    _m31_quark_fp8_kv(cfg, overrides)
+    _m31_gfx950_all_reduce(cfg)
+
+
+def _m31_quark_tp2_needs_fp8_kv(cfg: Any) -> bool:
+    """gfx942: at TP2 the weights leave a 192 GB GPU room for few BF16 KV tokens. Only the
+    GPUs of this server's workers count, and only where no other server or node has to
+    resolve the same dtype from its own GPUs: a PD peer rejects a different KV dtype."""
+    if cfg.tp_size != 2 or cfg.nnodes != 1 or cfg.disaggregation_mode != "null":
+        return False
+    gpu_ids = local_worker_gpu_ids(cfg)
+    if not gpu_ids or gpu_ids[-1] >= torch.cuda.device_count():
+        return False
+    return (
+        min(torch.cuda.get_device_properties(i).total_memory for i in gpu_ids)
+        < 200 << 30
+    )
+
+
+def _m31_quark_fp8_kv(cfg: Any, overrides: dict) -> None:
+    """FP8 main KV unless the user chose a dtype; the DSpark draft's KV stays BF16."""
     if cfg.kv_cache_dtype == "auto":
         overrides["kv_cache_dtype"] = "fp8_e4m3"
     draft_kv = cfg.speculative_draft_kv_cache_dtype
-    if cfg.speculative_algorithm == "DSPARK" and draft_kv in (None, "auto"):
+    dspark = (cfg.speculative_algorithm or "").upper() == "DSPARK"
+    if dspark and draft_kv in (None, "auto"):
         overrides["speculative_draft_kv_cache_dtype"] = "bf16"
-    _m31_gfx950_all_reduce(cfg)
 
 
 def _m31_gfx950_all_reduce(cfg: Any) -> None:
