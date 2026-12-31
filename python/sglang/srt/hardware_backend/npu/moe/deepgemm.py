@@ -36,8 +36,8 @@ LOW_LATENCY_MAX_ROWS = 4096
 _COMBINE_MASK_BITS = 32
 
 
-def workspace_capacity(prefill: int, decode: int) -> int:
-    """Size one registered workspace for all phases this worker can run."""
+def workspace_capacity(prefill: int) -> int:
+    """Maximum token rows per rank across the phases this worker serves."""
     pd = get_disagg()
     role = None if pd.enable_pd_role_switch else pd.disaggregation_mode
     schedule = get_schedule()
@@ -49,10 +49,14 @@ def workspace_capacity(prefill: int, decode: int) -> int:
     if role == "prefill":
         return prefill
 
-    # The automatic request pool is capped at 4096 per worker in resolve_max_num_reqs.
     limit = schedule.max_running_requests
-    requests = 4096 if limit is None else max(1, limit // get_parallel().attn_dp_size)
-    return max(prefill, decode, requests * (max_speculative_num_draft_tokens() or 1))
+    if limit is None:
+        # KV sizing runs later. Match the per-worker cap in resolve_max_num_reqs.
+        requests_per_rank = 4096
+    else:
+        requests_per_rank = max(1, limit // get_parallel().attn_dp_size)
+    tokens_per_request = max_speculative_num_draft_tokens() or 1
+    return max(prefill, requests_per_rank * tokens_per_request)
 
 
 def should_scale_in_topk(top_k: int) -> bool:

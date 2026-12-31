@@ -189,7 +189,11 @@ class AscendOpsDispatcher(BaseDispatcher):
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
         self.fused_experts = None
-        self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        self._mc2_capacity = (
+            0
+            if self.moe_ascend_ops_config.uses_deepgemm
+            else envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        )
         self._mc2_mask = None
         if (
             self.moe_ascend_ops_config.decode == "low_latency"
@@ -242,6 +246,19 @@ class AscendOpsDispatcher(BaseDispatcher):
                 prefill_capacity if is_arch35 else min(prefill_capacity, 4096)
             )
             self._fused_full_prefill_capacity = self._fused_prefill_capacity
+
+        if self.moe_ascend_ops_config.uses_deepgemm:
+            from sglang.srt.hardware_backend.npu.moe.deepgemm import (
+                DeepGemmMegaMoE,
+                workspace_capacity,
+            )
+
+            self._fused_buffer_capacity = workspace_capacity(
+                self._fused_prefill_capacity
+            )
+            self.fused_experts = DeepGemmMegaMoE(config, self._fused_buffer_capacity)
+            return
+
         if self.moe_ascend_ops_config.decode == "fused_op":
             decode_capacity = self._mc2_capacity
             if decode_capacity <= 0 or (not is_arch35 and decode_capacity > 4096):
@@ -252,18 +269,7 @@ class AscendOpsDispatcher(BaseDispatcher):
                 )
             self._fused_decode_capacity = decode_capacity
 
-        if self.moe_ascend_ops_config.uses_deepgemm:
-            from sglang.srt.hardware_backend.npu.moe.deepgemm import (
-                DeepGemmMegaMoE,
-                workspace_capacity,
-            )
-
-            self._fused_buffer_capacity = workspace_capacity(
-                self._fused_prefill_capacity, self._fused_decode_capacity
-            )
-            self.fused_experts = DeepGemmMegaMoE(config, self._fused_buffer_capacity)
-        else:
-            self._update_fused_buffer_capacity()
+        self._update_fused_buffer_capacity()
 
     def _update_fused_buffer_capacity(self) -> None:
         self._fused_buffer_capacity = max(
