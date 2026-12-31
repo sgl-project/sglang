@@ -117,7 +117,8 @@ class TopkCaptureOutput:
         self.topk = fn(self.topk)
 
     def finalize(self):
-        self.host_cache.buffer[self.out_cache_loc] = self.topk
+        if self.host_cache is not None:
+            self.host_cache.buffer[self.out_cache_loc] = self.topk
 
 
 class BaseTopkCapturer:
@@ -226,10 +227,13 @@ class BaseTopkCapturer:
         forward_batch: ForwardBatch,
         can_run_graph: bool,
         cuda_graph_batch: Optional[int],
+        *,
+        keep_cpu_rows: bool = False,
     ) -> Optional[TopkCaptureOutput]:
         """If no_copy_to_cpu is True, return a TopkCaptureOutput holding GPU tensors so
         the overlap thread can do non-blocking D2H + finalize itself. Otherwise sync
-        D2H inline and return None (legacy non-overlap path).
+        D2H inline. keep_cpu_rows also returns the already finalized CPU
+        result for the scheduler to retain recomputed prefill routes.
         """
         if self.device_cache is None:
             return None
@@ -252,5 +256,8 @@ class BaseTopkCapturer:
                 host_cache=self.host_cache,
             )
         out_cache_loc_cpu = out_cache_loc.cpu()
-        self.host_cache.buffer[out_cache_loc_cpu] = slice_gpu.cpu()
+        topk = slice_gpu.cpu()
+        self.host_cache.buffer[out_cache_loc_cpu] = topk
+        if keep_cpu_rows:
+            return TopkCaptureOutput(out_cache_loc_cpu, topk, host_cache=None)
         return None
