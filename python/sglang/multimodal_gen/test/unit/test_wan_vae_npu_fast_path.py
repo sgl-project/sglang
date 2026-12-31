@@ -278,3 +278,36 @@ def test_qwen_image_vae_npu_exact_lossless_and_compile_fallback(
     with torch.no_grad(), use_vae_fast_path(vae, True):
         got_compile = vae.decode(z)
     assert torch.equal(got_compile, ref)
+
+
+def test_wrapper_fallback_reads_assigned_state_dict_params() -> None:
+    from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+        VaeFastPathGate,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.wan_vae_npu_opt import (
+        NpuFusedWanRMSNormSiLU,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanRMS_norm
+
+    torch.manual_seed(7)
+    norm = WanRMS_norm(16, channel_first=True, images=False, bias=True).eval()
+    gate = VaeFastPathGate()
+    gate.enabled = False
+    wrapped = NpuFusedWanRMSNormSiLU(norm, gate).eval()
+
+    x = torch.randn((1, 16, 2, 4, 4), dtype=torch.float32)
+    conv_bias = torch.randn((16,), dtype=torch.float32)
+
+    new_gamma = torch.randn_like(wrapped.gamma)
+    new_bias = torch.randn_like(wrapped.bias)
+    wrapped.load_state_dict({"gamma": new_gamma, "bias": new_bias}, assign=True)
+
+    ref = F.silu(
+        F.normalize(x + conv_bias.view(1, -1, 1, 1, 1), dim=1)
+        * float(norm.scale)
+        * new_gamma
+        + new_bias
+    )
+    with torch.no_grad():
+        got = wrapped(x, conv_bias)
+    assert torch.equal(got, ref)

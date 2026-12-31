@@ -81,7 +81,6 @@ class NpuFusedWanRMSNormSiLU(nn.Module):
 
     def __init__(self, norm: nn.Module, gate: VaeFastPathGate) -> None:
         super().__init__()
-        object.__setattr__(self, "_norm", norm)
         self.gamma = norm.gamma
         self.bias = norm.bias
         self.scale = float(norm.scale)
@@ -100,9 +99,9 @@ class NpuFusedWanRMSNormSiLU(nn.Module):
                     rms_scale=self.scale,
                     conv_bias=conv_bias,
                 )
-        if conv_bias is None:
-            return F.silu(self._norm(x))
-        return F.silu(self._norm(x, conv_bias))
+        if conv_bias is not None:
+            x = x + conv_bias.to(x.dtype).view(1, -1, 1, 1, 1)
+        return F.silu(F.normalize(x, dim=1) * self.scale * self.gamma + self.bias)
 
 
 class NpuWanUpsample2x(nn.Module):
