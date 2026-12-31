@@ -70,6 +70,7 @@ from sglang.srt.models.pixtral import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +107,7 @@ def quantize_mxfp8(
     weight: torch.Tensor, scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a BF16 weight and FP32 block-32 pow2 scales to E4M3 + UE8M0."""
-    device = torch.cuda.current_device()
+    device = torch.npu.current_device() if is_npu() else torch.cuda.current_device()
     weight = weight.to(device)
     scale = scale.to(device, torch.float32)
     rows, blocks = scale.shape

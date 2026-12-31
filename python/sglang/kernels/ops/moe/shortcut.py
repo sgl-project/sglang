@@ -74,7 +74,9 @@ def fused_sigmoid_bias_topk(
     weights = logits.new_empty((tokens, topk), dtype=torch.float32)
     ids = torch.empty_like(weights, dtype=torch.int32)
     if tokens:
-        bitonic = tokens <= 256
+        is_npu_dev = logits.device.type == "npu"
+        bitonic = (tokens <= 256) and not is_npu_dev
+        use_pdl = (logits.device.type == "cuda") and is_arch_support_pdl()
         _fused_sigmoid_bias_topk_kernel[(tokens,)](
             logits,
             bias,
@@ -90,7 +92,7 @@ def fused_sigmoid_bias_topk(
             triton.next_power_of_2(topk),
             bitonic,
             num_warps=4 if bitonic else 1,
-            **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
+            **({"USE_PDL": True, "launch_pdl": True} if use_pdl else {}),
         )
     return weights, ids
 
@@ -104,6 +106,7 @@ def _clamped_relu2_kernel(
     inv_clamp_limit,
     BLOCK_SIZE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    USE_CUDA_LIBDEVICE: tl.constexpr = True,
 ) -> None:
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -111,16 +114,24 @@ def _clamped_relu2_kernel(
     offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_elements
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    clamped = clamp_limit * tl.extra.cuda.libdevice.tanh(x * inv_clamp_limit)
-    relu = tl.maximum(
-        0.0, clamped.to(x_ptr.dtype.element_ty).to(tl.float32), tl.PropagateNan.ALL
-    )
+    scaled = x * inv_clamp_limit
+    if USE_CUDA_LIBDEVICE:
+        clamped = clamp_limit * tl.extra.cuda.libdevice.tanh(scaled)
+        relu = tl.maximum(
+            0.0, clamped.to(x_ptr.dtype.element_ty).to(tl.float32), tl.PropagateNan.ALL
+        )
+    else:
+        clamped = clamp_limit * (2.0 * tl.sigmoid(2.0 * scaled) - 1.0)
+        clamped_f = clamped.to(x_ptr.dtype.element_ty).to(tl.float32)
+        relu = tl.where(clamped_f <= 0.0, 0.0, clamped_f)
     tl.store(out_ptr + offsets, (relu * relu).to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def fused_clamped_relu2(x, limit):
     out = torch.empty_like(x)
     if x.numel():
+        is_npu_dev = x.device.type == "npu"
+        use_pdl = (x.device.type == "cuda") and is_arch_support_pdl()
         _clamped_relu2_kernel[(triton.cdiv(x.numel(), 1024),)](
             x,
             out,
@@ -128,6 +139,7 @@ def fused_clamped_relu2(x, limit):
             float(limit),
             1.0 / limit,
             1024,
-            **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
+            USE_CUDA_LIBDEVICE=not is_npu_dev,
+            **({"USE_PDL": True, "launch_pdl": True} if use_pdl else {}),
         )
     return out
