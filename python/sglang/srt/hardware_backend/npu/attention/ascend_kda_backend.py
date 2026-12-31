@@ -359,6 +359,8 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         # kernel; target verify is selected separately by the dispatcher.
         if is_npu_arch35():
             self.kernel_dispatcher.decode_kernel = _AscendKDADecodeKernel()
+            self.kernel_dispatcher.supports_packed_decode = False
+            self.kernel_dispatcher.supports_packed_decode_safe_gate = False
 
     def _get_conv_weights_t(
         self, layer: RadixLinearAttention, dtype: torch.dtype
