@@ -37,6 +37,7 @@ def _make_scheduler(
     scheduler.prefill_decode_interval = interval
     scheduler._prefill_decode_interval_remaining = 0
     scheduler.prefill_decode_interval_min_bs = min_bs
+    scheduler.prefill_decode_interval_adaptive = False
     scheduler.require_mlp_sync = require_mlp_sync
     return scheduler
 

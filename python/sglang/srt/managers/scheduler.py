@@ -378,6 +378,10 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
 )
+from sglang.srt.managers.scheduler_components.prefill_decode_interval import (
+    compute_prefill_decode_interval,
+    remaining_chunked_prefill_tokens,
+)
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
 )
@@ -1705,6 +1709,9 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_adaptive = (
+            get_schedule().prefill_decode_interval_adaptive
+        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1804,7 +1811,20 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
-            self._prefill_decode_interval_remaining = self.prefill_decode_interval
+            if self.prefill_decode_interval_adaptive:
+                self._prefill_decode_interval_remaining = (
+                    compute_prefill_decode_interval(
+                        base_interval=self.prefill_decode_interval,
+                        remaining_prefill_tokens=remaining_chunked_prefill_tokens(
+                            self.chunked_req
+                        ),
+                        chunked_prefill_size=self.chunked_prefill_size,
+                        waiting_queue_len=len(self.waiting_queue),
+                        attn_dp_enabled=self.attn_dp_enabled,
+                    )
+                )
+            else:
+                self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
