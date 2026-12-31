@@ -208,10 +208,14 @@ def available_cpu_count() -> int:
     return count if quota is None else max(1, min(count, math.ceil(quota)))
 
 
+_PROC_CGROUP = "/proc/self/cgroup"
+_PROC_MOUNTINFO = "/proc/self/mountinfo"
+
+
 def _cgroup_cpu_quota(
     *,
-    proc_cgroup: str = "/proc/self/cgroup",
-    mountinfo: str = "/proc/self/mountinfo",
+    proc_cgroup: str = _PROC_CGROUP,
+    mountinfo: str = _PROC_MOUNTINFO,
 ) -> Optional[float]:
     """The CPU quota, in CPUs, set on this process's own cgroup.
 
@@ -221,14 +225,18 @@ def _cgroup_cpu_quota(
     """
     try:
         with open(proc_cgroup) as f:
-            entries = f.read().splitlines()
+            entries = [
+                (controllers, path)
+                for _, controllers, path in (
+                    line.split(":", 2) for line in f.read().splitlines()
+                )
+            ]
         with open(mountinfo) as f:
             mounts = [_parse_mountinfo_line(line) for line in f.read().splitlines()]
     except (OSError, ValueError, IndexError):
         return None
     quotas = []
-    for entry in entries:
-        _, controllers, path = entry.split(":", 2)
+    for controllers, path in entries:
         if controllers == "":
             fstype, controller, read = "cgroup2", None, _read_cgroup2_quota
         elif "cpu" in controllers.split(","):

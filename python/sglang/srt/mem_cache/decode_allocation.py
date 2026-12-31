@@ -10,11 +10,14 @@ import torch
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import RetractionBackup, page_align_floor
+from sglang.srt.mem_cache.common import (
+    RetractionBackup,
+    decode_retraction_max_tokens,
+    page_align_floor,
+)
 from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator, pre_alloc_fill_len
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
-from sglang.srt.mem_cache.tree_cache_builder import decode_retraction_max_tokens
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.utils import ceil_align
 from sglang.srt.utils.device import async_h2d
