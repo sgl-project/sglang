@@ -196,6 +196,20 @@ class TestLoRAWeightLoading(CustomTestCase):
         heads = ["classifier", "score", "pre_classifier"]
         self.assertTrue(self._load(manager, weights, modules_to_save=heads).success)
 
+    def test_reject_fully_trained_tensors_the_config_omits(self):
+        """Tensors and config arrive separately, so a trained lm_head must be refused
+        by its tensor name too. A trained classification head still loads."""
+        model = torch.nn.Linear(8, 8)
+        model.config = SimpleNamespace(num_hidden_layers=1, vocab_size=8, hidden_size=8)
+        manager = self._manager(model, {"down_proj"})
+        key = "base_model.model.{}.modules_to_save.default.weight"
+        result = self._load(manager, {key.format("lm_head"): torch.ones(8, 8)})
+        self.assertFalse(result.success)
+        self.assertIn("modules_to_save=['lm_head']", result.error_message)
+        self.assertTrue(
+            self._load(manager, {key.format("score"): torch.ones(2, 8)}).success
+        )
+
     def test_fused_compressor_respects_partial_targets(self):
         from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Compressor
 
