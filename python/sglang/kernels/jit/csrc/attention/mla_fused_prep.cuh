@@ -1,4 +1,4 @@
-// Bit-exact fused MLA Q/KV preparation kernels for SM100 / SM103 (Blackwell):
+// Bit-exact fused MLA Q/KV preparation kernels for SM100+ (Blackwell):
 //   1. fused_mla_qka_rmsnorm_kernel: fuses q_a_layernorm(1024) + kv_a_layernorm(512) into 1 launch
 //      (2 warps/token, 4 tokens/CTA, 32B loads, mixed fma_f32_bf16 matching RMSNormKernel bit-for-bit).
 //   2. fused_mla_rope64_kv512_qpad_kernel: fuses non-NeoX RoPE(64) + set_mla_kv_buffer(512, 64) +
@@ -18,7 +18,6 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include "../elementwise/rope.cuh"
-#include <algorithm>
 #include <cstdint>
 
 namespace sglang {
@@ -261,6 +260,14 @@ __global__ __launch_bounds__(256) void fused_mla_rope64_kv512_qpad_kernel(
 
 template <bool kUsePDL>
 struct MlaFusedPrepKernel {
+  static constexpr int64_t kQNormDim = 1024;
+  static constexpr int64_t kKNormDim = 512;
+  static constexpr int64_t kNormAlignBytes = 32;  // AlignedVector<packed_t<bf16_t>, 8>
+  static constexpr int64_t kNopeDim = 512;
+  static constexpr int64_t kRopeDim = 64;
+  static constexpr int64_t kQOutDim = kNopeDim + kRopeDim;
+  static constexpr int64_t kRopeAlignBytes = 16;  // warp::load/store_bytes<1024, 16B> and AlignedVector<bf16x2/f32, 4>
+
   static void run_qka_norm(
       const tvm::ffi::TensorView q_in,
       const tvm::ffi::TensorView k_in,
@@ -271,7 +278,44 @@ struct MlaFusedPrepKernel {
       float q_eps,
       float k_eps) {
     using namespace host;
-    const auto num_tokens = static_cast<uint32_t>(q_in.size(0));
+    auto N = SymbolicSize{"num_tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+
+    TensorMatcher({N, kQNormDim})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kNormAlignBytes)
+        .verify(q_in);
+    TensorMatcher({N, kKNormDim})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kNormAlignBytes)
+        .verify(k_in);
+    TensorMatcher({kQNormDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kNormAlignBytes)
+        .verify(q_weight);
+    TensorMatcher({kKNormDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kNormAlignBytes)
+        .verify(k_weight);
+    TensorMatcher({N, kQNormDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kNormAlignBytes)
+        .verify(q_out);
+    TensorMatcher({N, kKNormDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kNormAlignBytes)
+        .verify(k_out);
+
+    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
     FusedMlaQKANormParams params{
         .q_in = static_cast<const bf16_t*>(q_in.data_ptr()),
@@ -286,7 +330,7 @@ struct MlaFusedPrepKernel {
         .q_eps = q_eps,
         .k_eps = k_eps,
     };
-    LaunchKernel(div_ceil(num_tokens, 4u), 256, q_in.device())
+    LaunchKernel(div_ceil(num_tokens, 4u), 256, device.unwrap())
         .enable_pdl(kUsePDL)(fused_mla_qka_rmsnorm_kernel<kUsePDL>, params);
   }
 
@@ -304,17 +348,79 @@ struct MlaFusedPrepKernel {
       int64_t row_stride,
       int64_t reserved_skip_index) {
     using namespace host;
-    const auto num_tokens = static_cast<uint32_t>(q_nope.size(0));
-    if (num_tokens == 0) return;
-    const auto num_q_heads = static_cast<uint32_t>(q_nope.size(1));
-    const int64_t dtype_size = sizeof(bf16_t);
-    const int64_t stride_kv_bytes = (page_size == 1 ? kv_buffer.stride(0) : row_stride) * dtype_size;
-    const int64_t stride_page_bytes = page_size == 1 ? 0 : kv_buffer.stride(0) * dtype_size;
-    const uint32_t pos_is_i32 = is_type<int32_t>(positions.dtype()) ? 1u : 0u;
-    const uint32_t loc_is_i32 = is_type<int32_t>(out_loc.dtype()) ? 1u : 0u;
+    auto N = SymbolicSize{"num_tokens"};
+    auto H = SymbolicSize{"num_q_heads"};
+    auto pos_dtype = SymbolicDType{};
+    auto loc_dtype = SymbolicDType{};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
 
-    const int64_t max_cos_sin_pos = cos_sin_cache.size(0);
-    const int64_t max_kv_slots = kv_buffer.size(0) * page_size;
+    TensorMatcher({N, H, kNopeDim})  //
+        .with_strides({-1, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kRopeAlignBytes)
+        .verify(q_nope);
+    TensorMatcher({N, H, kRopeDim})  //
+        .with_strides({-1, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kRopeAlignBytes)
+        .verify(q_pe);
+    TensorMatcher({N, kNopeDim})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kRopeAlignBytes)
+        .verify(k_nope);
+    TensorMatcher({N, kRopeDim})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kRopeAlignBytes)
+        .verify(k_pe);
+    TensorMatcher({-1, kRopeDim})  //
+        .with_dtype<float>()
+        .with_device(device)
+        .ensure_alignment(kRopeAlignBytes)
+        .verify(cos_sin_cache);
+    TensorMatcher({N})  //
+        .with_dtype<int32_t, int64_t>(pos_dtype)
+        .with_device(device)
+        .verify(positions);
+    TensorMatcher({N})  //
+        .with_dtype<int32_t, int64_t>(loc_dtype)
+        .with_device(device)
+        .verify(out_loc);
+    TensorMatcher({N, H, kQOutDim})  //
+        .with_strides({-1, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kRopeAlignBytes)
+        .verify(q_out);
+    TensorMatcher({-1, -1})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kRopeAlignBytes)
+        .verify(kv_buffer);
+
+    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
+    const auto num_q_heads = static_cast<uint32_t>(H.unwrap());
+    const auto max_cos_sin_pos = cos_sin_cache.size(0);
+    constexpr int64_t dtype_size = sizeof(bf16_t);
+
+    CHECK_HOST(max_cos_sin_pos > 0) << max_cos_sin_pos;
+    CHECK_HOST(kv_buffer.size(1) >= kQOutDim) << kv_buffer.size(1);
+    CHECK_HOST(page_size >= 1) << page_size;
+    CHECK_HOST(page_size == 1 || (row_stride * dtype_size) % kRopeAlignBytes == 0) << row_stride;
+
+    if (num_tokens == 0) return;
+    const auto stride_kv_bytes = (page_size == 1 ? kv_buffer.stride(0) : row_stride) * dtype_size;
+    const auto stride_page_bytes = page_size == 1 ? 0 : kv_buffer.stride(0) * dtype_size;
+    const auto pos_is_i32 = pos_dtype.is_type<int32_t>() ? 1u : 0u;
+    const auto loc_is_i32 = loc_dtype.is_type<int32_t>() ? 1u : 0u;
+    const auto max_kv_slots = kv_buffer.size(0) * page_size;
 
     FusedMlaRopeKVQPadParams params{
         .q_nope = static_cast<const bf16_t*>(q_nope.data_ptr()),
@@ -345,8 +451,8 @@ struct MlaFusedPrepKernel {
         .pos_is_i32 = pos_is_i32,
         .loc_is_i32 = loc_is_i32,
     };
-    const uint32_t total_warps = num_tokens * (num_q_heads + 1u);
-    LaunchKernel(div_ceil(total_warps, 8u), 256, q_nope.device())
+    const auto total_warps = num_tokens * (num_q_heads + 1u);
+    LaunchKernel(div_ceil(total_warps, 8u), 256, device.unwrap())
         .enable_pdl(kUsePDL)(fused_mla_rope64_kv512_qpad_kernel<kUsePDL>, params);
   }
 };
