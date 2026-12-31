@@ -979,6 +979,8 @@ __global__ void __launch_bounds__(160) sum_kernel(const SumP p) {
   load(early);
   device::PDLWaitPrimary<true>();  // the moe grid is complete: its NVLink stores into the owners' staging are performed
   const int64_t e = __ldcg(p.ep + 1);
+  // e0 of the previous call (a replay overtook route's store): the flags compared above were stale, and what was loaded
+  // may be torn. Nothing of it is used: with early = 0 every peer's partials are loaded again below, after its flag.
   if (!__all_sync(0xffffffffu, e0 == e)) early = 0;
   if (i == 0 && tid == 0) {
     __threadfence_system();
