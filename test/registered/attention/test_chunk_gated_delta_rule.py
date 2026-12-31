@@ -783,6 +783,26 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
         self.assertTrue(torch.equal(s_kda_opt, s_kda_ref))
         self.assertLess(peak_kda_opt, peak_kda_ref)
 
+        # Reproduce the old lifetime of the non-fused solve matrix across fwd_h.
+        retained = []
+
+        def keep_solve_matrix(**kwargs):
+            result = chunk_kda_fwd_intra(**kwargs)
+            retained.append(result[-1])
+            return result
+
+        state, values = s0.clone(), v.clone()
+        with patch.object(kda, "chunk_kda_fwd_intra", keep_solve_matrix):
+            peak_held, out = measure_peak(
+                lambda: kda.chunk_kda_fwd(
+                    q, k, values, gk, beta, scale, state, idx, cu_seqlens=cu
+                )
+            )
+        self.assertIsNotNone(retained[0])
+        self.assertTrue(torch.equal(out, o_kda_opt))
+        self.assertTrue(torch.equal(state, s_kda_opt))
+        self.assertLess(peak_kda_opt, peak_held)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1052,6 +1052,7 @@ def chunk_kda_fwd_intra(
         FUSE_RECOMPUTE=False,
         FUSE_DIAGONAL=fuse_diagonal,
     )
+    del Akkd
 
     from sglang.kernels.ops.attention.fla.kda import (
         recompute_w_u_fwd as kda_recompute_w_u_fwd,
