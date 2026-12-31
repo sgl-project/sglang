@@ -45,6 +45,7 @@ from sglang.srt.layers.dp_attention import (
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
@@ -283,6 +284,7 @@ class BaseRunner(ABC):
         with self.model_context():
             self._warmup()
 
+    @mark_stage(Stage.WORKER_STATE)
     def _warmup(self) -> None:
         """Run kernel warmup + autotune once, gated by mr._kernel_warmed_up."""
         mr = self.model_runner
@@ -645,6 +647,7 @@ class BaseRunner(ABC):
             allocate_pp_proxy_tensors=allocate_pp_proxy_tensors,
         )
 
+    @mark_stage(Stage.GRAPHS)
     def _dummy_run(
         self,
         batch_size: int,

@@ -148,6 +148,9 @@ class Magi2BaseArchConfig(DiTArchConfig):
     moe_expert_intermediate_size: int = 2048
     moe_shared_expert_intermediate_size: int = 2048
     moe_modality_expert_intermediate_size: int = 2048
+    param_names_mapping: dict = field(
+        default_factory=lambda: {r"^block\.layers\.": r"blocks."}
+    )
 
     @property
     def rope_bands(self) -> int:
@@ -169,4 +172,7 @@ class Magi2BaseArchConfig(DiTArchConfig):
 @dataclass
 class Magi2BaseConfig(DiTConfig):
     arch_config: Magi2BaseArchConfig = field(default_factory=Magi2BaseArchConfig)
+    npu_projection_prefetch: bool = False
+    npu_striped_prefetch: bool = False
+    npu_shared_expert_overlap: bool = False
     torch_compile_mode: str = "default"

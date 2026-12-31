@@ -165,6 +165,17 @@ def grouped_gemm_nt_bf16_masked(
         )
 
 
+def bf16_router_gemm_nt(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    m, k = lhs.shape
+    n = rhs.shape[0]
+    out = lhs.new_empty((m, n))
+    with compile_utils.deep_gemm_execution_hook(
+        m, n, k, 1, SailDeepGemmKernelType.GEMM_NT_BF16_ROUTER
+    ):
+        deep_gemm.bf16_gemm_nt(lhs, rhs, out)
+    return out
+
+
 # int8 implementation
 def gemm_nt_i8i8bf16(
     lhs: Tuple[torch.Tensor, torch.Tensor],

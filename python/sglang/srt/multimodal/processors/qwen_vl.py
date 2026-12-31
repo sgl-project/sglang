@@ -1,6 +1,9 @@
+import asyncio
 import logging
 import re
+import threading
 import time
+from collections.abc import Sequence
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -9,7 +12,12 @@ from typing import Any, List, Optional, Union
 
 import torch
 from PIL import Image
-from transformers import BaseImageProcessor, ProcessorMixin
+from transformers import (
+    BaseImageProcessor,
+    ProcessorMixin,
+    Qwen2VLVideoProcessor,
+    Qwen3VLVideoProcessor,
+)
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
@@ -49,6 +57,7 @@ from sglang.srt.multimodal.media_artifacts.base import (
 from sglang.srt.multimodal.media_budget import cpu_only_media_tasks, worker_result
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.mrope_rope_index import get_image_mrope_positions
+from sglang.srt.multimodal.multimodal_processor_mixin import _close_video_decoder
 from sglang.srt.multimodal.packed_pixels import (
     PACKED_PIXEL_PATCHES_KEY,
     build_channel_lut_from_processor,
@@ -64,17 +73,22 @@ from sglang.srt.multimodal.processors.executor import run_media_batch
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     MAX_PIXELS,
     MIN_PIXELS,
+    VIDEO_TOTAL_PIXELS,
     DeferredVideoRetry,
     _get_processor_video_config,
     is_qwen4_vl_processor,
     normalize_qwen_chat_messages,
     preprocess_video_sync,
+    qwen_video_frame_timestamps,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     smart_nframes as smart_nframes,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import smart_resize as smart_resize
-from sglang.srt.multimodal.serving_preprocessing import is_cuda_out_of_memory
+from sglang.srt.multimodal.serving_preprocessing import (
+    is_cuda_out_of_memory,
+    retry_on_cpu_after_gpu_oom,
+)
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
@@ -95,7 +109,7 @@ if envs.SGLANG_RESIZE_RESAMPLE.is_set() and RESIZE_RESAMPLE is None:
 
 @dataclass(frozen=True)
 class QwenVLImagePreprocessArtifact:
-    """Prompt-independent Qwen-VL processor output for one image."""
+    """Prompt-independent Qwen-VL processor output for one image or video."""
 
     content_digest: str
     artifact_key: str
@@ -105,6 +119,8 @@ class QwenVLImagePreprocessArtifact:
     # Host copy of a CUDA feature, made by the preprocessing worker for a
     # retained input; the request itself keeps the CUDA feature.
     cache_feature: Optional[torch.Tensor] = None
+    # Per-temporal-patch frame timestamps for Qwen3-VL family video expansion.
+    video_timestamps: Optional[tuple[float, ...]] = None
     # true when a GPU OOM retried this image on CPU; never retain in cache
     cpu_oom_fallback: bool = False
 
@@ -113,11 +129,13 @@ class QwenVLImagePreprocessArtifact:
         return self.feature is not None
 
     def cache_value(self) -> Optional["QwenVLImagePreprocessArtifact"]:
-        """Keep CPU processor outputs, never retain a CUDA tensor or OOM fallback."""
+        """Keep CPU processor outputs; never retain a CUDA tensor, OOM fallback, or oversized skip."""
         if self.cpu_oom_fallback:
             return None
         if self.feature is None or self.feature.device.type == "cpu":
             return self
+        if self.cache_feature is None:
+            return None
         return replace(self, feature=self.cache_feature, cache_feature=None)
 
     def cache_size_items(self) -> tuple:
@@ -127,6 +145,7 @@ class QwenVLImagePreprocessArtifact:
             self.feature_hash,
             self.feature,
             self.model_specific_data,
+            self.video_timestamps,
         )
 
 
@@ -335,6 +354,23 @@ def _direct_uint8_qwen2_vl_classes() -> tuple[type, ...]:
 
 
 _DIRECT_UINT8_QWEN2_VL_CLASSES = _direct_uint8_qwen2_vl_classes()
+_DIRECT_UINT8_QWEN_VIDEO_CLASSES = (Qwen2VLVideoProcessor, Qwen3VLVideoProcessor)
+_QWEN_TIMESTAMP_VIDEO_MODEL_TYPES = frozenset(
+    {
+        "qwen3_vl",
+        "qwen3_vl_moe",
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen4_exp",
+        "intern_s2_preview",
+        "interns2_mobius",
+        "cosmos3_omni",
+    }
+)
+_QWEN_CACHED_VIDEO_MODEL_TYPES = (_QWEN_TIMESTAMP_VIDEO_MODEL_TYPES - {"qwen4_exp"}) | {
+    "qwen2_vl",
+    "qwen2_5_vl",
+}
 
 
 def _is_uint8_rgb_media(media: Any) -> bool:
@@ -379,13 +415,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         self.model_type = hf_config.model_type
         # image-only requests expand placeholders directly in token-id space instead of
         # re-tokenizing repeated <|image_pad|> substrings through HF AutoProcessor
-        self.uses_media_artifacts_without_cache = self.model_type in (
-            "qwen2_vl",
-            "qwen2_5_vl",
-            "qwen3_vl",
-            "qwen3_vl_moe",
-            "qwen3_5",
-            "qwen3_5_moe",
+        self.uses_media_artifacts_without_cache = self.model_type not in (
+            "qwen3_omni_moe",
         )
         if self.model_type in (
             "qwen2_vl",
@@ -449,6 +480,27 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.audio_token_id,
         ).build(_processor)
         self._init_media_decode_slots()
+        # serialize video frame decoding across concurrent processor workers so
+        # multi-threaded torchcodec decoders do not oversubscribe CPU/NVDEC
+        self._video_decode_lock = threading.Lock()
+
+    def preprocess_fingerprint_payload(self) -> dict[str, Any]:
+        payload = super().preprocess_fingerprint_payload()
+        payload["video_total_pixels"] = VIDEO_TOTAL_PIXELS
+        return payload
+
+    async def _run_preprocess_and_build_artifact_batch(self, entries):
+        if not any(entry.modality == Modality.VIDEO for entry in entries):
+            return await super()._run_preprocess_and_build_artifact_batch(entries)
+        async with self.media_decode_slots:
+            if self.mm_processor_executor is not None:
+                return await self.mm_processor_executor.run(
+                    self._prepare_artifacts, entries
+                )
+            # offload single-worker video decode/preprocess onto the dedicated video pool
+            return await self.video_preprocess_executor.run_to_completion(
+                self._prepare_artifacts, entries
+            )
 
     def normalize_chat_messages(self, messages, template_kwargs):
         return normalize_qwen_chat_messages(self._processor, messages, template_kwargs)
@@ -697,16 +749,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 audio_seq_lens = (audio_seq_lens - 2) // 2 + 1
 
         if (
-            self.model_type
-            in [
-                "qwen3_vl",
-                "qwen3_vl_moe",
-                "qwen3_5",
-                "qwen3_5_moe",
-                "qwen4_exp",
-                "intern_s2_preview",
-                "cosmos3_omni",
-            ]
+            self.model_type in _QWEN_TIMESTAMP_VIDEO_MODEL_TYPES
             and video_timestamps is not None
         ):
             input_ids, offsets, modality_list = self.build_input_ids_with_timestamps(
@@ -978,13 +1021,19 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             return copy_to_host(features)
         return features
 
-    def _resolve_packed_image_plan(self, processor, entries, image_kwargs):
+    def _resolve_packed_image_plan(
+        self, processor, entries, image_kwargs, *, is_video: bool = False
+    ):
         """Return lossless uint8 packing parameters for single-frame images, or None."""
         if not (
             self.mm_preprocess_cache.enabled and self.supports_packed_image_artifacts
         ):
             return None
-        ip = getattr(processor, "image_processor", None)
+        ip = (
+            processor.video_processor
+            if is_video
+            else getattr(processor, "image_processor", None)
+        )
         if ip is None:
             return None
         patch_size = image_kwargs.get("patch_size", getattr(ip, "patch_size", None))
@@ -1013,10 +1062,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         image_std = image_kwargs.get("image_std", getattr(ip, "image_std", None))
         if do_normalize and (image_mean is None or image_std is None):
             return None
-        if temporal_patch_size == 1 and not do_rescale and not do_normalize:
+        # video patches lay out (C, T_patch, P, P), so temporal_repeat=1 packs every frame byte
+        temporal_repeat = 1 if is_video else temporal_patch_size
+        if temporal_repeat == 1 and not do_rescale and not do_normalize:
             return None
 
-        patch_elems = patch_size * patch_size
+        patch_elems = (temporal_patch_size if is_video else 1) * patch_size * patch_size
         try:
             lut_fp32, lut_target, spec = build_channel_lut_from_processor(
                 ip,
@@ -1026,7 +1077,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 image_mean=image_mean,
                 image_std=image_std,
                 channels=3,
-                temporal_repeat=temporal_patch_size,
+                temporal_repeat=temporal_repeat,
                 patch_elems=patch_elems,
                 target_dtype=self._pixel_values_dtype,
             )
@@ -1037,12 +1088,21 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
             return None
 
-        preprocess_fn = getattr(type(ip), "_preprocess", None)
-        direct_uint8 = (
-            type(ip) in _DIRECT_UINT8_QWEN2_VL_CLASSES
-            and getattr(preprocess_fn, "__name__", None) != "fast_preprocess_cpu"
-            and all(_is_uint8_rgb_media(entry.media) for entry in entries)
-        )
+        if is_video:
+            direct_uint8 = type(ip) in _DIRECT_UINT8_QWEN_VIDEO_CLASSES and all(
+                isinstance(f, torch.Tensor)
+                and f.dtype == torch.uint8
+                and f.ndim == 4
+                and f.shape[1] == 3
+                for f in entries
+            )
+        else:
+            preprocess_fn = getattr(type(ip), "_preprocess", None)
+            direct_uint8 = (
+                type(ip) in _DIRECT_UINT8_QWEN2_VL_CLASSES
+                and getattr(preprocess_fn, "__name__", None) != "fast_preprocess_cpu"
+                and all(_is_uint8_rgb_media(entry.media) for entry in entries)
+            )
         return _PackedImagePlan(
             direct_uint8=direct_uint8,
             lut_fp32=lut_fp32,
@@ -1055,17 +1115,18 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     @staticmethod
     def _coerce_direct_uint8_features(
         features: list[torch.Tensor],
-        image_grid_thw: torch.Tensor,
+        grid_thw: torch.Tensor,
         *,
         expected_width: int,
+        require_single_frame: bool = True,
     ) -> Optional[list[torch.Tensor]]:
         coerced: list[torch.Tensor] = []
-        for feature, grid in zip(features, image_grid_thw):
+        for feature, grid in zip(features, grid_thw):
             if (
                 not isinstance(feature, torch.Tensor)
                 or feature.ndim != 2
                 or feature.shape[1] != expected_width
-                or int(grid[0]) != 1
+                or (require_single_frame and int(grid[0]) != 1)
             ):
                 return None
             if feature.dtype == torch.uint8:
@@ -1077,6 +1138,147 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             else:
                 return None
         return coerced
+
+    def _run_video_processor(
+        self, processor, frames, vp_kwargs: dict[str, Any], device: Optional[str]
+    ):
+        def _call(dev):
+            kw = {**vp_kwargs, "device": dev} if dev is not None else vp_kwargs
+            with self._temporary_fast_processor_cuda_pool(dev):
+                return processor.video_processor(videos=[frames], **kw)
+
+        return retry_on_cpu_after_gpu_oom(
+            lambda: _call(device),
+            lambda: _call("cpu"),
+            device=device if self.retry_on_cpu_after_gpu_oom and device else None,
+            what="Qwen-VL video preprocessing",
+        )
+
+    def _prepare_video_artifact_batch(
+        self, entries: list[MediaArtifactInput], processor
+    ) -> list[QwenVLImagePreprocessArtifact]:
+        """preprocess video cache misses one clip at a time to bound peak memory"""
+        device = self._processor_call_device(processor, has_videos=True)
+        use_ts = self.model_type in _QWEN_TIMESTAMP_VIDEO_MODEL_TYPES
+        max_cache_bytes = self.max_artifact_cache_bytes(Modality.VIDEO)
+        cfg = self.video_config
+        vp = processor.video_processor
+        built = []
+
+        for entry in entries:
+            # 1. decode and resize one clip, releasing the decoder immediately
+            try:
+                with self._video_decode_lock:
+                    frames, raw_meta = preprocess_video_sync(
+                        entry.media,
+                        video_config=cfg,
+                        retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
+                    )
+            finally:
+                _close_video_decoder(entry.media)
+
+            proc_cfg = _get_processor_video_config(cfg, [raw_meta])
+            vp_kw = dict(proc_cfg if proc_cfg is not None else cfg)
+            if use_ts and raw_meta is not None:
+                vp_kw.update(video_metadata=[raw_meta], do_sample_frames=False)
+            vp_kw.update(return_tensors="pt", return_metadata=True)
+
+            # 2. patchify directly in uint8 when lossless, else fall back to verified packing
+            plan = self._resolve_packed_image_plan(
+                processor, [frames], vp_kw, is_video=True
+            )
+            feature, spec = None, None
+            if plan is not None and plan.direct_uint8:
+                res = self._run_video_processor(
+                    processor,
+                    frames,
+                    {**vp_kw, "do_rescale": False, "do_normalize": False},
+                    device,
+                )
+                grid_thw = torch.as_tensor(res["video_grid_thw"], dtype=torch.long)
+                coerced = self._coerce_direct_uint8_features(
+                    [res["pixel_values_videos"]],
+                    grid_thw,
+                    expected_width=3 * plan.patch_elems,
+                    require_single_frame=False,
+                )
+                if coerced is not None:
+                    feature, spec = coerced[0], plan.spec
+            if feature is None:
+                res = self._run_video_processor(processor, frames, vp_kw, device)
+                grid_thw = torch.as_tensor(res["video_grid_thw"], dtype=torch.long)
+                raw_feat = self._cast_pixel_values(res["pixel_values_videos"])
+                packed = (
+                    pack_affine_pixel_patches(
+                        raw_feat,
+                        lut_target=plan.lut_target,
+                        lut_fp32=plan.lut_fp32,
+                        channels=3,
+                        temporal_repeat=1,
+                        patch_elems=plan.patch_elems,
+                    )
+                    if plan is not None
+                    else None
+                )
+                feature, spec = (
+                    (packed, plan.spec) if packed is not None else (raw_feat, None)
+                )
+            del frames
+
+            # 3. collect model metadata and offload to host when using CPU transport
+            feature = self._maybe_offload_features(feature.contiguous())
+            vp_meta = res["video_metadata"][0]
+            spg = (
+                torch.tensor(
+                    [vp.temporal_patch_size / (vp_meta.sampled_fps or 2.0)],
+                    dtype=torch.float32,
+                )
+                if self.model_type == "qwen2_5_vl"
+                else None
+            )
+            ts = (
+                tuple(
+                    qwen_video_frame_timestamps(
+                        frame_indices=vp_meta.frames_indices,
+                        fps=24 if vp_meta.fps is None else vp_meta.fps,
+                        temporal_patch_size=vp.temporal_patch_size,
+                    )
+                )
+                if use_ts
+                else None
+            )
+            model_data: dict[str, Any] = {"video_grid_thw": grid_thw[0].unsqueeze(0)}
+            if spg is not None:
+                model_data["second_per_grid_ts"] = spg
+            if spec is not None:
+                model_data[PACKED_PIXEL_PATCHES_KEY] = spec
+            built.append((feature, grid_thw[0], ts, spg, model_data))
+
+        hashes = resolve_multimodal_item_hashes(
+            [
+                {"feature": (f, g, ts, spg), "namespace": e.artifact_key}
+                for e, (f, g, ts, spg, _) in zip(entries, built)
+            ],
+            preprocess_cache_enabled=self.mm_preprocess_cache.enabled,
+        )
+        return [
+            QwenVLImagePreprocessArtifact(
+                content_digest=e.content_digest,
+                artifact_key=e.artifact_key,
+                feature_hash=h,
+                feature=f,
+                model_specific_data=mdata,
+                cache_feature=(
+                    copy_to_host(f)
+                    if e.retain
+                    and f.device.type == "cuda"
+                    and f.nbytes <= max_cache_bytes
+                    else None
+                ),
+                video_timestamps=ts,
+            )
+            for e, (f, _, ts, _, mdata), h in zip(entries, built, hashes)
+        ]
 
     def _preprocess_image_features(
         self,
@@ -1224,11 +1426,13 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         *,
         processor=None,
     ) -> list[QwenVLImagePreprocessArtifact]:
-        """Preprocess image cache misses without retaining prompt-specific state."""
+        """Preprocess image or video cache misses without retaining prompt-specific state."""
         if not entries:
             return []
 
         processor, _ = self._resolve_processor(processor)
+        if entries[0].modality == Modality.VIDEO:
+            return self._prepare_video_artifact_batch(entries, processor)
         image_kwargs = dict(self.image_config or {})
         processor_device = None
         if (
@@ -1298,36 +1502,80 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         ]
         return artifacts
 
-    def compose_image_artifacts(
+    def _collect_artifact_grids(
+        self,
+        artifacts: Sequence[QwenVLImagePreprocessArtifact],
+        key: str,
+        name: str,
+    ) -> tuple[Optional[torch.Tensor], tuple[tuple[int, int, int], ...]]:
+        if not artifacts:
+            return None, ()
+        grids = []
+        for a in artifacts:
+            grid = self._as_grid_batch(a.model_specific_data.get(key))
+            if grid is None or grid.shape[0] != 1:
+                raise ValueError(
+                    f"Each Qwen-VL {name} artifact requires one {name} grid"
+                )
+            grids.append(grid)
+        cat = torch.cat(grids, dim=0)
+        return cat, tuple(tuple(int(v) for v in row.tolist()) for row in cat)
+
+    def compose_media_artifacts(
         self,
         prompt_ids: list[int],
-        artifacts: list[QwenVLImagePreprocessArtifact],
+        image_artifacts: Sequence[QwenVLImagePreprocessArtifact],
+        video_artifacts: Sequence[QwenVLImagePreprocessArtifact] = (),
     ) -> Optional[MultimodalProcessorOutput]:
-        """Compose prompt tokens and request-owned items from cached images.
+        """Compose prompt tokens and request-owned items from cached images and videos.
 
         Returns None when the prompt cannot be aligned with the prepared
         artifacts; the caller falls back to _process_mm_data_uncached.
         """
-        image_grids = []
-        for artifact in artifacts:
-            grid = self._as_grid_batch(
-                artifact.model_specific_data.get("image_grid_thw")
-            )
-            if grid is None or grid.shape[0] != 1:
-                raise ValueError("Each Qwen-VL image artifact requires one image grid")
-            image_grids.append(grid)
-        image_grid_thw = torch.cat(image_grids, dim=0)
-
-        grid_key = tuple(
-            tuple(int(value) for value in row.tolist()) for row in image_grid_thw
+        image_grid_thw, img_grid_key = self._collect_artifact_grids(
+            image_artifacts, "image_grid_thw", "image"
         )
+        video_grid_thw, vid_grid_key = self._collect_artifact_grids(
+            video_artifacts, "video_grid_thw", "video"
+        )
+        spg_parts = [
+            torch.as_tensor(a.model_specific_data["second_per_grid_ts"])
+            for a in video_artifacts
+            if "second_per_grid_ts" in a.model_specific_data
+        ]
+        second_per_grid_ts = torch.cat(spg_parts, dim=0) if spg_parts else None
+
         try:
-            (
-                input_ids_list,
-                offsets,
-                mrope_positions,
-                mrope_position_delta,
-            ) = self._build_image_prompt_template(prompt_ids, grid_key)
+            if not video_artifacts:
+                input_ids_list, image_offsets, mrope_positions, mrope_position_delta = (
+                    self._build_image_prompt_template(prompt_ids, img_grid_key)
+                )
+                video_offsets: list[list[tuple[int, int]]] = []
+            else:
+                input_ids_list, image_offsets, video_offsets = (
+                    self._expand_media_prompt_ids(
+                        prompt_ids,
+                        img_grid_key,
+                        vid_grid_key,
+                        tuple(a.video_timestamps for a in video_artifacts),
+                    )
+                )
+                mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index(
+                    spatial_merge_size=self._spatial_merge_size,
+                    image_token_id=self.mm_tokens.image_token_id,
+                    video_token_id=self.mm_tokens.video_token_id,
+                    vision_start_token_id=self.vision_start_token_id,
+                    model_type=self.model_type,
+                    tokens_per_second=self._tokens_per_second,
+                    input_ids=torch.tensor(input_ids_list, dtype=torch.long).unsqueeze(
+                        0
+                    ),
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=video_grid_thw,
+                    second_per_grid_ts=second_per_grid_ts,
+                )
+                if mrope_positions.ndim == 3:
+                    mrope_positions = mrope_positions.squeeze(1)
         except ValueError as exc:
             if "prompt placeholders" not in str(exc):
                 raise
@@ -1345,24 +1593,28 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             and should_skip_mm_content_hash(preprocess_cache_enabled=False)
         )
         mm_items = []
-        for artifact, offset in zip(artifacts, offsets):
-            item = MultimodalDataItem(
-                modality=Modality.IMAGE,
-                feature=artifact.feature,
-                offsets=[offset],
-                model_specific_data=(
-                    deepcopy(artifact.model_specific_data)
-                    if cache_enabled
-                    else dict(artifact.model_specific_data)
-                ),
-            )
-            if prebind_uncached:
-                item.processor_fingerprint = self.processor_fingerprint
-            if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
-                item.set_identity(next_uncached_identity())
-            else:
-                item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
-            mm_items.append(item)
+        for modality, artifacts_list, offsets_list in (
+            (Modality.IMAGE, image_artifacts, [[o] for o in image_offsets]),
+            (Modality.VIDEO, video_artifacts, video_offsets),
+        ):
+            for artifact, offsets in zip(artifacts_list, offsets_list):
+                item = MultimodalDataItem(
+                    modality=modality,
+                    feature=artifact.feature,
+                    offsets=offsets,
+                    model_specific_data=(
+                        deepcopy(artifact.model_specific_data)
+                        if cache_enabled
+                        else dict(artifact.model_specific_data)
+                    ),
+                )
+                if prebind_uncached and modality == Modality.IMAGE:
+                    item.processor_fingerprint = self.processor_fingerprint
+                if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+                    item.set_identity(next_uncached_identity())
+                else:
+                    item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+                mm_items.append(item)
 
         padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
             input_ids_list, mm_items
@@ -1394,7 +1646,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         super().finalize_cache_identities(output)
         output.causal_media_prefix &= derived_positions
 
-    def _normalize_prompt_for_fast_path(self, input_text, expected_image_count: int):
+    def _normalize_prompt_for_fast_path(
+        self,
+        input_text,
+        expected_image_count: int,
+        expected_video_count: int = 0,
+    ):
         # Non-string input (list of ints) is already in the pre-tokenized shape
         # build_input_ids expects; only string prompts need placeholder rewriting.
         if not isinstance(input_text, str):
@@ -1409,22 +1666,42 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 expected_image_count,
             )
             return None
+        if expected_video_count:
+            video_regex = self.mm_tokens.video_token_regex
+            video_count = (
+                len(video_regex.findall(normalized)) if video_regex is not None else 0
+            )
+            if video_count != expected_video_count:
+                logger.debug(
+                    "Qwen-VL fast path skipped: %d video placeholder(s) vs %d artifact(s)",
+                    video_count,
+                    expected_video_count,
+                )
+                return None
         return normalized
 
     def _tokenize_image_prompt(
-        self, input_text, *, image_count: int, add_special_tokens: Optional[bool]
+        self,
+        input_text,
+        *,
+        image_count: int,
+        video_count: int = 0,
+        add_special_tokens: Optional[bool],
     ) -> Optional[list[int]]:
         if (
             isinstance(input_text, list)
             and not envs.SGLANG_MM_AVOID_RETOKENIZE.get()
             and not self.mm_preprocess_cache.enabled
+            and not self._hf_processor_takes_input_ids
             and self.model_type not in ("qwen3_vl", "qwen3_vl_moe")
         ):
             # preserve legacy decode+retokenize drift for newly migrated uncached
             # models without bypassing artifact preparation or mm_content_hashes
             input_text = self._image_prompt_tokenizer.decode(input_text)
         normalized_text = self._normalize_prompt_for_fast_path(
-            input_text, expected_image_count=image_count
+            input_text,
+            expected_image_count=image_count,
+            expected_video_count=video_count,
         )
         if not isinstance(normalized_text, str):
             return normalized_text
@@ -1440,48 +1717,85 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             normalized_text, add_special_tokens=add_special_tokens
         )
 
+    def _expand_media_prompt_ids(
+        self,
+        prompt_ids: list[int],
+        image_grids: tuple[tuple[int, int, int], ...],
+        video_grids: tuple[tuple[int, int, int], ...],
+        video_timestamps: tuple[Optional[tuple[float, ...]], ...],
+    ) -> tuple[list[int], list[tuple[int, int]], list[list[tuple[int, int]]]]:
+        """expand image and video placeholders directly in token-id space"""
+        img_id, vid_id, aud_id = (
+            self.IM_TOKEN_ID,
+            self.VIDEO_TOKEN_ID,
+            self.audio_token_id,
+        )
+        vs_id, ve_id = self.vision_start_token_id, self.vision_end_token_id
+        merge_len = self._spatial_merge_size**2
+        input_ids: list[int] = []
+        image_offsets: list[tuple[int, int]] = []
+        video_offsets: list[list[tuple[int, int]]] = []
+        img_idx = vid_idx = cur = 0
+        mismatch = "Qwen-VL media artifacts do not match prompt placeholders"
+
+        for pos, token_id in enumerate(prompt_ids):
+            if token_id != img_id and token_id != vid_id:
+                if aud_id is not None and token_id == aud_id:
+                    raise ValueError(mismatch)
+                continue
+            if vs_id is not None and (pos == 0 or prompt_ids[pos - 1] != vs_id):
+                raise ValueError(mismatch)
+            input_ids.extend(prompt_ids[cur:pos])
+            if token_id == img_id:
+                if img_idx >= len(image_grids):
+                    raise ValueError(mismatch)
+                t, h, w = image_grids[img_idx]
+                start = len(input_ids)
+                input_ids.extend([img_id] * ((t * h * w) // merge_len))
+                image_offsets.append((start, len(input_ids) - 1))
+                img_idx += 1
+            else:
+                if vid_idx >= len(video_grids):
+                    raise ValueError(mismatch)
+                t, h, w = video_grids[vid_idx]
+                timestamps = video_timestamps[vid_idx]
+                if timestamps is None:
+                    start = len(input_ids)
+                    input_ids.extend([vid_id] * ((t * h * w) // merge_len))
+                    video_offsets.append([(start, len(input_ids) - 1)])
+                else:
+                    frame_len = (h * w) // merge_len
+                    frame_offsets: list[tuple[int, int]] = []
+                    for curr_time in timestamps:
+                        input_ids.extend(
+                            self._image_prompt_tokenizer.encode(
+                                f"<{curr_time:.1f} seconds>", add_special_tokens=False
+                            )
+                        )
+                        if vs_id is not None:
+                            input_ids.append(vs_id)
+                        frame_start = len(input_ids)
+                        input_ids.extend([vid_id] * frame_len)
+                        frame_offsets.append((frame_start, len(input_ids) - 1))
+                        if ve_id is not None:
+                            input_ids.append(ve_id)
+                    video_offsets.append(frame_offsets)
+                vid_idx += 1
+            cur = pos + 1
+
+        if img_idx != len(image_grids) or vid_idx != len(video_grids):
+            raise ValueError(mismatch)
+        input_ids.extend(prompt_ids[cur:])
+        return input_ids, image_offsets, video_offsets
+
     def _expand_image_prompt_ids(
         self, prompt_ids: list[int], grid_key: tuple
     ) -> tuple[list[int], list[tuple[int, int]]]:
         """Expand single image placeholders directly in token-id space."""
-        img_token_id = self.IM_TOKEN_ID
-        video_token_id = self.VIDEO_TOKEN_ID
-        audio_token_id = self.audio_token_id
-        vision_start_token_id = self.vision_start_token_id
-        merge_length = self._spatial_merge_size**2
-        counts = [(t * h * w) // merge_length for t, h, w in grid_key]
-
-        placeholder_positions = []
-        for idx, token_id in enumerate(prompt_ids):
-            if token_id == img_token_id:
-                if vision_start_token_id is not None and (
-                    idx == 0 or prompt_ids[idx - 1] != vision_start_token_id
-                ):
-                    raise ValueError(
-                        "Qwen-VL image artifacts do not match prompt placeholders"
-                    )
-                placeholder_positions.append(idx)
-            elif (video_token_id is not None and token_id == video_token_id) or (
-                audio_token_id is not None and token_id == audio_token_id
-            ):
-                raise ValueError(
-                    "Qwen-VL image artifacts do not match prompt placeholders"
-                )
-
-        if len(placeholder_positions) != len(counts):
-            raise ValueError("Qwen-VL image artifacts do not match prompt placeholders")
-
-        input_ids: list[int] = []
-        offsets: list[tuple[int, int]] = []
-        cur = 0
-        for pos, count in zip(placeholder_positions, counts):
-            input_ids.extend(prompt_ids[cur:pos])
-            start = len(input_ids)
-            input_ids.extend([img_token_id] * count)
-            offsets.append((start, len(input_ids) - 1))
-            cur = pos + 1
-        input_ids.extend(prompt_ids[cur:])
-        return input_ids, offsets
+        input_ids, image_offsets, _ = self._expand_media_prompt_ids(
+            prompt_ids, grid_key, (), ()
+        )
+        return input_ids, image_offsets
 
     def _build_image_prompt_template(self, prompt_ids: list[int], grid_key: tuple):
         input_ids_list, offsets = self._expand_image_prompt_ids(prompt_ids, grid_key)
@@ -1569,16 +1883,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 processor_kwargs["processor_video_config"] = processor_video_config
 
             # NOTE: for qwen3-vl, video_meta need to be passed in, since do_sample_frames is already done in preprocess_video
-            if self.hf_config.model_type in (
-                "qwen3_vl",
-                "qwen3_vl_moe",
-                "qwen3_5",
-                "qwen3_5_moe",
-                "qwen4_exp",
-                "intern_s2_preview",
-                "interns2_mobius",
-                "cosmos3_omni",
-            ):
+            if self.hf_config.model_type in _QWEN_TIMESTAMP_VIDEO_MODEL_TYPES:
                 processor_kwargs.update(
                     video_metadata=video_metadata,
                     do_sample_frames=False,
@@ -1730,15 +2035,26 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         *args,
         **kwargs,
     ):
+        video_data = request_obj.video_data
+        has_images = bool(image_data)
+        has_videos = bool(video_data)
+        cache_enabled = self.mm_preprocess_cache.enabled
+        use_video_artifacts = (
+            has_videos
+            and cache_enabled
+            and not self._hf_processor_takes_input_ids
+            and self.model_type in _QWEN_CACHED_VIDEO_MODEL_TYPES
+            and not any(self._is_preprocessed_input(item) for item in video_data)
+        )
         if (
-            not image_data
-            or request_obj.video_data
+            not (has_images or has_videos)
             or request_obj.audio_data
-            or any(self._is_preprocessed_input(item) for item in image_data)
+            or (has_videos and not use_video_artifacts)
             or (
-                not self.mm_preprocess_cache.enabled
-                and not self.uses_media_artifacts_without_cache
+                has_images
+                and any(self._is_preprocessed_input(item) for item in image_data)
             )
+            or (not cache_enabled and not self.uses_media_artifacts_without_cache)
         ):
             return await self._process_mm_data_uncached(
                 image_data, input_text, request_obj, *args, **kwargs
@@ -1746,16 +2062,17 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         prepare_artifacts = (
             self.prepare_media_artifacts
-            if self.mm_preprocess_cache.enabled
+            if cache_enabled
             else self.prepare_media_artifacts_without_cache
         )
         # A multi-turn prompt takes tens of milliseconds to tokenize;
-        # do it in a thread while the images are loaded and preprocessed.
+        # do it in a thread while media is loaded and preprocessed.
         with cpu_only_media_tasks():
             prompt_ids_future = self.io_executor.submit(
                 self._tokenize_image_prompt,
                 input_text,
-                image_count=len(image_data),
+                image_count=len(image_data) if has_images else 0,
+                video_count=len(video_data) if has_videos else 0,
                 add_special_tokens=(
                     request_obj.embedding_add_special_tokens
                     if isinstance(request_obj, EmbeddingReqInput)
@@ -1763,10 +2080,37 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 ),
             )
         try:
-            artifacts = await prepare_artifacts(
-                image_data,
-                content_hashes=getattr(request_obj, "mm_content_hashes", None),
-            )
+            if not has_videos:
+                image_artifacts = await prepare_artifacts(
+                    image_data,
+                    content_hashes=getattr(request_obj, "mm_content_hashes", None),
+                )
+                video_artifacts = []
+            elif not has_images:
+                image_artifacts = []
+                video_artifacts = await self.prepare_media_artifacts(
+                    video_data, modality=Modality.VIDEO
+                )
+            else:
+                img_task = asyncio.create_task(
+                    prepare_artifacts(
+                        image_data,
+                        content_hashes=getattr(request_obj, "mm_content_hashes", None),
+                    )
+                )
+                vid_task = asyncio.create_task(
+                    self.prepare_media_artifacts(video_data, modality=Modality.VIDEO)
+                )
+                try:
+                    image_artifacts, video_artifacts = await asyncio.gather(
+                        img_task, vid_task
+                    )
+                except BaseException:
+                    for task in (img_task, vid_task):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(img_task, vid_task, return_exceptions=True)
+                    raise
         except BaseException:
             # A failed or cancelled request must not keep its tokenization queued.
             prompt_ids_future.cancel()
@@ -1774,7 +2118,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         # avoid unconditional event-loop suspension when prompt tokenization already finished
         prompt_ids = await worker_result(prompt_ids_future)
         if prompt_ids is not None:
-            composed = self.compose_image_artifacts(prompt_ids, artifacts)
+            composed = self.compose_media_artifacts(
+                prompt_ids, image_artifacts, video_artifacts
+            )
             if composed is not None:
                 return composed
         return await self._process_mm_data_uncached(

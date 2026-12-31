@@ -73,9 +73,12 @@ class NomasPipelineConfig(PipelineConfig):
         sp_degree = server_args.sp_degree or 1
         if server_args.dp_size not in (None, 1):
             raise ValueError("Nomas does not support data parallelism")
-        if (server_args.ring_degree or 1) != 1:
+        if (server_args.ring_degree or 1) != 1 or (
+            sp_degree > 1 and (server_args.ulysses_degree or 1) != sp_degree
+        ):
             raise ValueError(
-                "Nomas supports Ulysses sequence parallelism only; set ring_degree=1"
+                "Nomas supports Ulysses sequence parallelism only; set "
+                "ring_degree=1 and ulysses_degree=sp_degree"
             )
         if server_args.enable_cfg_parallel:
             raise ValueError("Nomas does not support CFG parallelism")
