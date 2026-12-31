@@ -647,5 +647,24 @@ def test_hgcc_mixed_nvcc_flags_preserve_math_option_order():
     ]
 
 
+def test_mathdx_dependency_handles_missing_nvidia_namespace(monkeypatch):
+    """Without the nvidia namespace and MATHDX_HOME, mathdx must surface the
+    install hint instead of crashing on importlib's ModuleNotFoundError."""
+    from sglang.kernels.jit.utils import deps
+
+    monkeypatch.delenv("MATHDX_HOME", raising=False)
+    real_find_spec = importlib.util.find_spec
+
+    def find_spec(name, *args, **kwargs):
+        if name == "nvidia.mathdx":
+            raise ModuleNotFoundError("No module named 'nvidia'")
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    assert deps.get_mathdx_root() is None
+    with pytest.raises(RuntimeError, match="nvidia-mathdx"):
+        deps.get_mathdx_include_paths()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
