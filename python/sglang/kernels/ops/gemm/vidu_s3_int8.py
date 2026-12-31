@@ -20,6 +20,9 @@ import triton.language as tl
 from torch import Tensor
 from triton.language.extra.cuda import libdevice
 
+from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils import cache_once, load_jit
+
 # 1024 * 127 * 127 < 2**24: every partial sum of one group is an exact FP32 integer.
 MAX_EXACT_BF16_GROUP = 1024
 
@@ -605,36 +608,23 @@ def int8_linear_quantized(
     return output
 
 
-_SM90_MODULE = None
-
-
+@cache_once
 def _sm90_module():
-    """JIT-build the SM90 WGMMA kernel once; None if it cannot be built here."""
-    global _SM90_MODULE
-    if _SM90_MODULE is None:
-        try:
-            from sglang.kernels.jit.utils import load_jit
-
-            _SM90_MODULE = load_jit(
-                "vidu_s3_int8_sm90",
-                cuda_files=["gemm/vidu_s3_int8_sm90.cuh"],
-                cuda_wrappers=[("group_gemm", "vidu_s3_int8_group_gemm")],
-                extra_dependencies=["cutlass"],
-                extra_cuda_cflags=["-DNDEBUG", "--expt-relaxed-constexpr"],
-                cuda_arch_policy="specific",
-            )
-        except Exception:  # missing toolchain or headers: keep the Triton path
-            _SM90_MODULE = False
-    return _SM90_MODULE or None
+    if not current_arch().is_sm(9, 0):
+        raise RuntimeError("vidu_s3_int8_sm90 requires an NVIDIA SM90 GPU")
+    return load_jit(
+        "vidu_s3_int8_sm90",
+        cuda_files=["gemm/vidu_s3_int8_sm90.cuh"],
+        cuda_wrappers=[("group_gemm", "vidu_s3_int8_group_gemm")],
+        extra_dependencies=["cutlass"],
+        extra_cuda_cflags=["-DNDEBUG"],
+        cuda_arch_policy="specific",
+    )
 
 
 def sm90_gemm_available(device: torch.device) -> bool:
-    """The H200 TMA + WGMMA INT8 GEMM is built and serves this device."""
-    return (
-        device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == (9, 0)
-        and _sm90_module() is not None
-    )
+    """Whether this device runs the SM90 TMA + WGMMA INT8 GEMM."""
+    return torch.device(device).type == "cuda" and current_arch().is_sm(9, 0)
 
 
 def _transposed_weight_scale(weight_scale: Tensor) -> Tensor:
@@ -646,29 +636,28 @@ def _transposed_weight_scale(weight_scale: Tensor) -> Tensor:
     return cached[1]
 
 
+def _use_int8_linear_sm90(
+    output_dtype: torch.dtype, n: int, groups: int, group_size: int
+) -> bool:
+    return (
+        current_arch().is_sm(9, 0)
+        and output_dtype == torch.bfloat16
+        and group_size in (64, 128)
+        and groups % 2 == 0
+        and n % 8 == 0
+    )
+
+
 def _int8_linear_sm90(
     flat: Tensor, weight: Tensor, weight_scale: Tensor, output: Tensor
-) -> bool:
-    m, k = flat.shape
-    n, groups = weight_scale.shape
-    group_size = k // groups
-    if (
-        weight.dtype != torch.int8
-        or group_size not in (64, 128)
-        or k % 128
-        or groups % 2
-        or n % 8
-        or output.dtype != torch.bfloat16
-        or torch.cuda.get_device_capability(flat.device) != (9, 0)
-    ):
-        return False
+) -> None:
     module = _sm90_module()
-    if module is None:
-        return False
+    m, k = flat.shape
+    groups = weight_scale.shape[1]
+    group_size = k // groups
     quantized = torch.empty((m, k), device=flat.device, dtype=torch.int8)
     padded_m = (m + 3) // 4 * 4  # TMA needs 16-byte row strides for the scales
     scales = torch.empty((groups, padded_m), device=flat.device, dtype=torch.float32)
-    block_k = max(32, triton.next_power_of_2(group_size))
     quantize_groups[(triton.cdiv(m, 16), groups)](
         flat,
         quantized,
@@ -678,7 +667,7 @@ def _int8_linear_sm90(
         groups,
         group_size,
         16,
-        block_k,
+        group_size,
         SCALE_ROW_STRIDE=1,
         SCALE_GROUP_STRIDE=padded_m,
         num_warps=4,
@@ -692,7 +681,6 @@ def _int8_linear_sm90(
         _transposed_weight_scale(weight_scale),
         group_size,
     )
-    return True
 
 
 def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
@@ -707,24 +695,26 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
         raise ValueError("INT8 weights and scales must be two-dimensional")
     k = x.shape[-1]
     n, groups = weight_layout(weight, weight_scale, k, x.device)
+    group_size = k // groups
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with torch.cuda.device(x.device):
-            if use_by_group(flat, weight, k // groups):
+            if use_by_group(flat, weight, group_size):
                 quantized, scales = quantize_rows(
-                    flat, k // groups, scales_by_group=True
+                    flat, group_size, scales_by_group=True
                 )
                 by_group_matmul(quantized, scales, weight, weight_scale, output)
-                return output.reshape(*x.shape[:-1], n)
-            if weight.dtype == torch.bfloat16:
-                quantized, scales = quantize_rows(flat, k // groups, torch.bfloat16)
+            elif weight.dtype == torch.bfloat16:
+                quantized, scales = quantize_rows(flat, group_size, torch.bfloat16)
                 bf16_integer_matmul(quantized, scales, weight, weight_scale, output)
-            # H200: TMA + WGMMA kernel with the same INT32 group dots and FP32
-            # order as the Triton kernel, so the output is bit-identical.
-            elif not _int8_linear_sm90(flat, weight, weight_scale, output):
-                quantized, scales = quantize_rows(flat, k // groups)
+            elif _use_int8_linear_sm90(output.dtype, n, groups, group_size):
+                # H200: TMA + WGMMA kernel with the same INT32 group dots and FP32
+                # order as the Triton kernel, so the output is bit-identical.
+                _int8_linear_sm90(flat, weight, weight_scale, output)
+            else:
+                quantized, scales = quantize_rows(flat, group_size)
                 int8_matmul(quantized, scales, weight, weight_scale, output)
     return output.reshape(*x.shape[:-1], n)
 
