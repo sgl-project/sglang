@@ -65,6 +65,9 @@ from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
     TokenSpaceSGLangProcessor,
 )
 from sglang.srt.multimodal.transport import paired_shm_cache as psc
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+)
 from sglang.srt.multimodal.transport.paired_shm_cache import (
     FIELD_FEATURE,
     ShmFeatureReceiverCache,
@@ -1358,6 +1361,189 @@ class TestEntrypointAndEPDCacheSaltPropagation(unittest.IsolatedAsyncioTestCase)
                             base_stub, [b"x"], "hi", req_obj
                         )
             self.assertEqual(captured, [expected_salt, None], msg=cls_name)
+
+    async def test_qwen_vl_video_and_mixed_cache_salt_forwarding_and_paired_shm(self):
+        io_exec = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(io_exec.shutdown, wait=True)
+        calls: list[tuple[Modality | None, dict[str, object]]] = []
+
+        async def _record_prepare(media_data, *, modality=None, **kwargs):
+            calls.append((modality, dict(kwargs)))
+            return []
+
+        stub = SimpleNamespace(
+            _artifact_request_kwargs=MediaArtifactCacheMixin._artifact_request_kwargs,
+            prepare_media_artifacts=_record_prepare,
+            mm_preprocess_cache=SimpleNamespace(enabled=True),
+            uses_media_artifacts_without_cache=False,
+            _hf_processor_takes_input_ids=False,
+            model_type="qwen3_vl",
+            _is_preprocessed_input=lambda x: False,
+            io_executor=io_exec,
+            _tokenize_image_prompt=lambda *a, **kw: [1],
+            compose_media_artifacts=lambda prompt_ids, imgs, vids: (
+                MultimodalProcessorOutput(input_ids=prompt_ids, mm_items=[])
+            ),
+        )
+        # video-only salted, video-only unsalted, and mixed image+video salted
+        await QwenVLImageProcessor.process_mm_data_async(
+            stub,
+            [],
+            "<video>",
+            io_struct.GenerateReqInput(video_data=[b"v"], cache_salt="tenant-vid"),
+        )
+        await QwenVLImageProcessor.process_mm_data_async(
+            stub,
+            [],
+            "<video>",
+            io_struct.GenerateReqInput(video_data=[b"v"]),
+        )
+        await QwenVLImageProcessor.process_mm_data_async(
+            stub,
+            [b"img"],
+            "<image><video>",
+            io_struct.GenerateReqInput(
+                image_data=[b"img"],
+                video_data=[b"v"],
+                cache_salt="tenant-mix",
+            ),
+        )
+        self.assertEqual(calls[0], (Modality.VIDEO, {"cache_salt": "tenant-vid"}))
+        # unsalted video call omits cache_salt and content_hashes kwargs
+        self.assertEqual(calls[1], (Modality.VIDEO, {}))
+        mixed_by_mod = {mod: kw for mod, kw in calls[2:]}
+        self.assertEqual(
+            mixed_by_mod[None],
+            {"content_hashes": None, "cache_salt": "tenant-mix"},
+        )
+        self.assertEqual(
+            mixed_by_mod[Modality.VIDEO],
+            {"cache_salt": "tenant-mix"},
+        )
+
+        # paired /dev/shm video cache isolates tenants while reusing within one tenant
+        ident = (777).to_bytes(32, "big")
+
+        def make_video_req(val: float, salt: str | None, rid: str):
+            item = MultimodalDataItem(
+                modality=Modality.VIDEO,
+                feature=torch.full((32, 8), val, dtype=torch.float32),
+                offsets=[(0, 3)],
+            )
+            item.set_identity(ident)
+            return _make_tokenized_gen_req([item], rid=rid, cache_salt=salt)
+
+        with tempfile.TemporaryDirectory(prefix="sgl_vid_shm_salt_") as shm_dir:
+            rc = ShmFeatureReceiverCache(
+                max_bytes=4 << 20, max_entries=16, shm_dir=shm_dir, async_remove=False
+            )
+            with _shm_env(rc):
+                sender = ShmFeatureSenderCache(
+                    max_budget_bytes=4 << 20,
+                    max_entries=16,
+                    min_tensor_bytes=16,
+                    admission=ADMIT_ALL,
+                    shm_dir=shm_dir,
+                    async_remove=False,
+                )
+                try:
+                    req_a1 = make_video_req(5.0, "tenant-a", "va1")
+                    leases_a1 = []
+                    mm_utils.wrap_cached_shm_features(
+                        req_a1, shm_cache_sender=sender, shm_cache_leases=leases_a1
+                    )
+                    self.assertEqual(sender.promotions, 1)
+                    self.assertEqual(sender.hits, 0)
+
+                    req_a2 = make_video_req(5.0, "tenant-a", "va2")
+                    self.assertEqual(
+                        mm_utils.plan_shm_feature_bytes(
+                            req_a2, shm_cache_sender=sender
+                        ),
+                        0,
+                    )
+                    leases_a2 = []
+                    mm_utils.wrap_cached_shm_features(
+                        req_a2, shm_cache_sender=sender, shm_cache_leases=leases_a2
+                    )
+                    self.assertEqual(sender.hits, 1)
+
+                    req_b = make_video_req(9.0, "tenant-b", "vb1")
+                    self.assertGreater(
+                        mm_utils.plan_shm_feature_bytes(req_b, shm_cache_sender=sender),
+                        0,
+                    )
+                    leases_b = []
+                    mm_utils.wrap_cached_shm_features(
+                        req_b, shm_cache_sender=sender, shm_cache_leases=leases_b
+                    )
+                    self.assertEqual(sender.hits, 1)
+                    self.assertEqual(sender.promotions, 2)
+
+                    for lease in (*leases_a1, *leases_a2, *leases_b):
+                        lease.release()
+                finally:
+                    sender.shutdown()
+                    rc.clear()
+
+    def test_dsv41_deferred_ipc_dp_encoder_path_isolated_by_cache_salt(self):
+        mm_schedule.init_mm_embedding_cache(1 << 20)
+        self.addCleanup(mm_schedule.clear_mm_embedding_cache)
+
+        ident = (919).to_bytes(32, "big")
+        encoded_tags: list[float] = []
+
+        class _DeferredProxyModel:
+            def get_image_feature(self, items):
+                spans = []
+                for it in items:
+                    val = float(it.feature[0, 0].item())
+                    encoded_tags.append(val)
+                    spans.append(torch.full((4, 4), val, dtype=torch.float32))
+                return spans
+
+        def _make_deferred_mm_inputs(val: float):
+            item = _make_item(identity=ident, value=val, start=0, tokens=4)
+            item.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
+            return MultimodalInputs(mm_items=[item]), item.padding_sequence(4)
+
+        model = _DeferredProxyModel()
+        text_embed = torch.nn.Embedding(16, 4)
+
+        # same-batch tenant-a and tenant-b with identical cache_key must not deduplicate
+        mm_a1, pad_a1 = _make_deferred_mm_inputs(17.0)
+        mm_b1, pad_b1 = _make_deferred_mm_inputs(29.0)
+        embeds, _ = mm_utils.embed_mm_inputs(
+            mm_inputs_list=[mm_a1, mm_b1],
+            extend_prefix_lens=[0, 0],
+            extend_seq_lens=[4, 4],
+            input_ids=torch.tensor(pad_a1 + pad_b1, dtype=torch.long),
+            input_embedding=text_embed,
+            multimodal_model=model,
+            owner_rids=["ds-a1", "ds-b1"],
+            cache_salts=["tenant-a", "tenant-b"],
+        )
+        self.assertEqual(encoded_tags, [17.0, 29.0])
+        self.assertTrue(torch.equal(embeds[:4], torch.full((4, 4), 17.0)))
+        self.assertTrue(torch.equal(embeds[4:], torch.full((4, 4), 29.0)))
+
+        # turn 2: tenant-a hits cache (0 encodes), unsalted misses and encodes its own
+        encoded_tags.clear()
+        mm_a2, pad_a2 = _make_deferred_mm_inputs(99.0)
+        mm_u1, pad_u1 = _make_deferred_mm_inputs(41.0)
+        embeds2, _ = mm_utils.embed_mm_inputs(
+            mm_inputs_list=[mm_a2, mm_u1],
+            extend_prefix_lens=[0, 0],
+            extend_seq_lens=[4, 4],
+            input_ids=torch.tensor(pad_a2 + pad_u1, dtype=torch.long),
+            input_embedding=text_embed,
+            multimodal_model=model,
+            owner_rids=["ds-a2", "ds-u1"],
+            cache_salts=["tenant-a", None],
+        )
+        self.assertEqual(encoded_tags, [41.0])
+        self.assertTrue(torch.equal(embeds2[:4], torch.full((4, 4), 17.0)))
+        self.assertTrue(torch.equal(embeds2[4:], torch.full((4, 4), 41.0)))
 
 
 if __name__ == "__main__":

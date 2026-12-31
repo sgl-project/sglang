@@ -14,12 +14,14 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.overlap_utils import FutureMap
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative import eagle_disaggregation
 from sglang.srt.speculative.eagle_disaggregation import (
     build_eagle_disagg_draft_input,
     pd_first_draft_proposal,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -51,6 +53,7 @@ def _batch(tokens, *, seeds=None, hf_config=None):
         for i, (chain, seed) in enumerate(zip(chains, seed_list, strict=True))
     ]
     num_reqs = len(chains)
+    req_pool_indices = torch.arange(num_reqs, dtype=torch.int64)
     req_to_token = torch.arange(1, num_reqs * 4 + 1, dtype=torch.int32).reshape(
         num_reqs, 4
     )
@@ -59,7 +62,8 @@ def _batch(tokens, *, seeds=None, hf_config=None):
         reqs=reqs,
         device="cpu",
         req_to_token_pool=SimpleNamespace(req_to_token=req_to_token, row_width=4),
-        req_pool_indices=torch.arange(num_reqs, dtype=torch.int64),
+        req_pool_indices=req_pool_indices,
+        req_pool_indices_cpu=req_pool_indices,
         seq_lens=seq_lens,
         seq_lens_cpu=seq_lens.clone(),
         # Default to a model without DSA seed metadata: no MTP index sharing.
@@ -71,13 +75,24 @@ def _batch(tokens, *, seeds=None, hf_config=None):
 
 
 class TestPdEagleDraftProposal(CustomTestCase):
+    @staticmethod
+    def _make_future_map() -> FutureMap:
+        return FutureMap(
+            device="cpu",
+            spec_algo=SpeculativeAlgorithm.EAGLE,
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.zeros((8, 4), dtype=torch.int32)
+            ),
+        )
+
     def build(self, spec, tokens=(3, 7)):
+        future_map = self._make_future_map()
         with (
             patch.object(eagle_disaggregation, "get_spec", return_value=spec),
             get_context().override_server_args(disable_overlap_schedule=True),
         ):
             return build_eagle_disagg_draft_input(
-                _batch(tokens), torch.tensor([1, 2]), future_map=None
+                _batch(tokens), torch.tensor([1, 2]), future_map=future_map
             )
 
     def test_rejection_sampling_gets_one_hot_proposal_at_drafted_token(self):
@@ -234,7 +249,9 @@ class TestPdEagleDraftProposal(CustomTestCase):
                 ):
                     batch = _batch((3, 7), seeds=seeds, hf_config=dsa_hf_config)
                     out = build_eagle_disagg_draft_input(
-                        batch, torch.tensor([1, 2]), future_map=None
+                        batch,
+                        torch.tensor([1, 2]),
+                        future_map=self._make_future_map(),
                     )
                     self.assertIsNone(out.dsa_topk_indices)
                     self.assertEqual(out.cuda_graph_compatible, expect_compat)

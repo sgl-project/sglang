@@ -41,6 +41,9 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.multimodal.cache.digest import structured_digest, structured_digests
+from sglang.srt.multimodal.cache.preprocess_cache import (
+    VIDEO_CACHE_MAX_ENTRY_FRACTION,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
@@ -1954,11 +1957,11 @@ def _iter_shm_feature_candidates(
     include_model_data: bool = True,
     build_keys: bool = True,
     salt_digest: Optional[bytes] = None,
-) -> list[tuple[Optional[bytes], int]]:
-    """Return ``(cache_key_or_None, nbytes)`` for every CPU tensor ``wrap_shm_features`` writes."""
+) -> list[tuple[Optional[bytes], int, float]]:
+    """Return ``(cache_key_or_None, nbytes, max_entry_fraction)`` for every CPU tensor ``wrap_shm_features`` writes."""
     if not obj.mm_inputs or not _uses_shm_transport():
         return []
-    out: list[tuple[Optional[bytes], int]] = []
+    out: list[tuple[Optional[bytes], int, float]] = []
     wrap_md = include_model_data and _wraps_model_specific_data(obj.mm_inputs)
     if (
         build_keys
@@ -1968,6 +1971,7 @@ def _iter_shm_feature_candidates(
         salt_digest = hash_feature_cache_salt(obj.cache_salt)
     for item in _unique_mm_items(obj.mm_inputs):
         ident = item.identity
+        frac = VIDEO_CACHE_MAX_ENTRY_FRACTION if item.is_video() else 1.0
         for tag, val in (
             (FIELD_FEATURE, item.feature),
             (FIELD_PRECOMPUTED_EMBEDDINGS, item.precomputed_embeddings),
@@ -1985,11 +1989,11 @@ def _iter_shm_feature_candidates(
                     if build_keys and ident is not None
                     else None
                 )
-                out.append((key, t.numel() * t.element_size()))
+                out.append((key, t.numel() * t.element_size(), frac))
         if wrap_md:
             for _k, val, is_ph in _model_data_to_wrap(item):
                 if not is_ph:
-                    out.append((None, val.numel() * val.element_size()))
+                    out.append((None, val.numel() * val.element_size(), 1.0))
     return out
 
 
@@ -2007,7 +2011,7 @@ def plan_shm_feature_bytes(
     if not cands:
         return 0
     if not need_keys:
-        return sum(nb for _, nb in cands)
+        return sum(nb for _, nb, _ in cands)
     return shm_cache_sender.plan_bytes(
         cands,
         expected_generation=shm_cache_generation,
@@ -2046,12 +2050,17 @@ def wrap_cached_shm_features(
             obj, include_model_data=False, salt_digest=salt_digest
         )
         admit = shm_cache_sender.begin_request(
-            [k for k, _ in cands if k is not None],
+            [k for k, _, _ in cands if k is not None],
             expected_generation=shm_cache_generation,
         )
 
     def try_one(
-        ident: bytes, tag: int, t: torch.Tensor, h: Optional[int], idx: int = -1
+        ident: bytes,
+        tag: int,
+        t: torch.Tensor,
+        h: Optional[int],
+        max_entry_fraction: float,
+        idx: int = -1,
     ):
         key = make_feature_cache_key(
             ident, tag, t.shape, t.dtype, elem_index=idx, salt_digest=salt_digest
@@ -2065,19 +2074,21 @@ def wrap_cached_shm_features(
             expected_generation=shm_cache_generation,
             budget_lease=budget_lease,
             budget_handles=budget_handles,
+            max_entry_fraction=max_entry_fraction,
         )
         return t if ref is None else ref
 
     for item in _unique_mm_items(obj.mm_inputs):
         if item.identity is None:
             continue
+        frac = VIDEO_CACHE_MAX_ENTRY_FRACTION if item.is_video() else 1.0
         for tag in (FIELD_FEATURE, FIELD_PRECOMPUTED_EMBEDDINGS):
             val = item.feature if tag == FIELD_FEATURE else item.precomputed_embeddings
             if isinstance(val, torch.Tensor) and val.is_cpu:
-                w = try_one(item.identity, tag, val, item.hash)
+                w = try_one(item.identity, tag, val, item.hash, frac)
             elif isinstance(val, (list, tuple)):
                 seq = [
-                    try_one(item.identity, tag, e, None, i)
+                    try_one(item.identity, tag, e, None, frac, i)
                     if isinstance(e, torch.Tensor) and e.is_cpu
                     else e
                     for i, e in enumerate(val)
