@@ -266,7 +266,7 @@ class TestAcceptOnShard(CustomTestCase):
             candidates=torch.zeros(2, 4, dtype=torch.int64),
             target_logits=torch.zeros(8, WIDTH),
             draft_block=self._block(),
-            sampling_info=SimpleNamespace(facts=facts),
+            sampling_info=SimpleNamespace(facts=facts, temperatures=torch.ones(2, 1)),
             draft_input=None,
             gamma=3,
             verify_num_draft_tokens=4,

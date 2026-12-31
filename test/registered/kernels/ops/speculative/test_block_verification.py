@@ -743,7 +743,7 @@ def _run_ranks(world, run_rank):
 
 @pytest.mark.skipif(DEVICE == "cpu", reason="the bonus race needs libdevice")
 @pytest.mark.parametrize("world", [1, 2])
-@pytest.mark.parametrize("temperature", [1.0, 0.7])
+@pytest.mark.parametrize("temperature", [1.0, 0.7, 2e-6])
 def test_vocab_shards_take_the_whole_vocab_block_accept(world, temperature):
     """Block verification on TP vocab shards (accept_sampling_sharded) is the whole-vocab
     rule: on the same coins every rank takes the whole-vocab kernel's accepted length,
@@ -752,15 +752,21 @@ def test_vocab_shards_take_the_whole_vocab_block_accept(world, temperature):
     (fp32 against fp64) are left out."""
     batch, slots, vocab = 32, 8, 10240
     gamma, width = slots - 1, vocab // world
+    # The draft's temperature is floored at 1e-5, the target's is not; below the floor,
+    # logits of the temperature's size keep both softmaxes away from one-hot.
+    draft_temperature = max(temperature, 1e-5)
+    scale = temperature if temperature < draft_temperature else 1.0
     g = torch.Generator(device=DEVICE).manual_seed(world * 10 + int(temperature * 10))
     target_logits = 3 * torch.randn(batch * slots, vocab, device=DEVICE, generator=g)
+    target_logits *= scale
     # Drafts from close to far from the target, for every accepted length.
-    spread = torch.tensor([0.3, 1.0, 3.0], device=DEVICE).repeat(batch)[:batch]
+    spread = scale * torch.tensor([0.3, 1.0, 3.0], device=DEVICE).repeat(batch)[:batch]
     draft_logits = target_logits.view(batch, slots, vocab)[:, :gamma] + spread.view(
         -1, 1, 1
     ) * torch.randn(batch, gamma, vocab, device=DEVICE, generator=g)
+    draft_logits *= draft_temperature / temperature
     target = target_logits.view(batch, slots, vocab).double() / temperature
-    draft = draft_logits.double() / temperature
+    draft = draft_logits.double() / draft_temperature
     target64, draft64 = target.softmax(-1).cpu(), draft.softmax(-1).cpu()
     candidates = torch.zeros(batch, slots, dtype=torch.long, device=DEVICE)
     candidates[:, 1:] = torch.multinomial(
@@ -776,7 +782,8 @@ def test_vocab_shards_take_the_whole_vocab_block_accept(world, temperature):
         coins,
         torch.rand(batch, device=DEVICE, generator=g),
     )
-    temperatures = torch.full((batch,), temperature, device=DEVICE)
+    temperatures = torch.full((batch,), draft_temperature, device=DEVICE)
+    target_temperatures = torch.full((batch,), temperature, device=DEVICE)
 
     def accept(rank, gather_stacked):
         cols = slice(rank * width, (rank + 1) * width)
@@ -785,6 +792,7 @@ def test_vocab_shards_take_the_whole_vocab_block_accept(world, temperature):
             target_logits=target_logits[:, cols].contiguous(),
             draft_logits=draft_logits[:, :, cols].contiguous(),
             temperatures=temperatures,
+            target_temperatures=target_temperatures,
             vocab_start=rank * width,
             width=width,
             gather_stacked=gather_stacked,
@@ -885,6 +893,46 @@ def test_vocab_shards_scale_residual_at_last_accepted_prefix(world):
     assert (lengths[clear] == 1).sum() >= 4 and (lengths[clear] == 0).sum() >= 4
     assert (bonus[clear & (lengths == 1)] == b).all()
     assert (bonus[clear & (lengths == 0)] == c).all()
+
+
+@pytest.mark.skipif(DEVICE == "cpu", reason="the bonus race needs libdevice")
+@pytest.mark.parametrize("block", [False, True])
+@pytest.mark.parametrize("temperature", [1e-6, 2e-6, 2e-5])
+def test_vocab_shard_accept_takes_the_target_temperature(temperature, block):
+    """The target's softmax runs at the request's temperature, also below the draft's 1e-5 floor: after a
+    full chain the bonus is token 0 with P = 1 / (1 + exp(-8e-6 / T)), 0.982 at T = 2e-6, 0.690 at 1e-5."""
+    batch, vocab = 4096, 8
+    draft_logits = torch.full((batch, 1, vocab), -1e4, device=DEVICE)
+    draft_logits[:, 0, 5] = 0
+    target_logits = torch.full((batch, 2, vocab), -1e4, device=DEVICE)
+    target_logits[:, 0, 5] = 0
+    target_logits[:, 1, 0] = 0
+    target_logits[:, 1, 1] = -8e-6
+    correct_len, bonus, _ = accept_draft_tokens(
+        candidates=torch.tensor([[7, 5]], device=DEVICE).repeat(batch, 1),
+        target_logits=target_logits.view(batch * 2, vocab),
+        draft_block=DraftBlockResult(
+            draft_tokens=torch.tensor([[5]], device=DEVICE).repeat(batch, 1),
+            corrected_logits=draft_logits,
+            greedy_mask=torch.zeros(batch, dtype=torch.bool, device=DEVICE),
+            temperatures=torch.full((batch,), max(temperature, 1e-5), device=DEVICE),
+            greedy_draft=False,
+            vocab_shard=VocabShard(start=0, width=vocab, gather=LocalVocabGather()),
+            noise=DraftNoise(key=1, offset=torch.zeros(1, device=DEVICE).long()),
+        ),
+        sampling_info=SimpleNamespace(
+            facts=SamplingFacts(any_greedy=False),
+            temperatures=torch.full((batch, 1), temperature, device=DEVICE),
+        ),
+        draft_input=SimpleNamespace(max_top_k=1, uniform_top_k_value=None),
+        gamma=1,
+        verify_num_draft_tokens=2,
+        block_verification=block,
+        target_shard_align=1,
+    )
+    assert (correct_len == 1).all()
+    expected = 1 / (1 + math.exp(-8e-6 / temperature))
+    assert abs((bonus == 0).float().mean().item() - expected) < 0.03
 
 
 if __name__ == "__main__":

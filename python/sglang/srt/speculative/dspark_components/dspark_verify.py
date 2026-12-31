@@ -1729,6 +1729,7 @@ def accept_draft_tokens(
                 target_logits=target_logits,
                 draft_logits=draft_block.corrected_logits,
                 temperatures=draft_block.temperatures,
+                target_temperatures=sampling_info.temperatures.reshape(-1).contiguous(),
                 vocab_start=shard.start,
                 width=shard.width,
                 gather_stacked=shard.gather.gather_stacked,

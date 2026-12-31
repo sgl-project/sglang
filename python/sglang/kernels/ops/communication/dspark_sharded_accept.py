@@ -77,10 +77,21 @@ def _target_row(TARGET, row, TARGET_S, TARGET_OFF, T_ALIGN: tl.constexpr):
 
 
 @triton.jit
+def _inv_temperatures(TARGET_TEMP, TEMP, b):
+    """1 / T of request b's target and draft, 1 where T is 0; only the draft's T is floored."""
+    target, draft = tl.load(TARGET_TEMP + b), tl.load(TEMP + b)
+    return (
+        tl.where(target > 0.0, 1.0 / target, 1.0),
+        tl.where(draft > 0.0, 1.0 / tl.maximum(draft, 1e-5), 1.0),
+    )
+
+
+@triton.jit
 def _stats_kernel(
     TARGET,
     DRAFT,
     CAND,
+    TARGET_TEMP,
     TEMP,
     STATS,
     TARGET_S,
@@ -102,8 +113,7 @@ def _stats_kernel(
     r = tl.program_id(0)
     b, i = r // SLOTS, r % SLOTS
     has_x = i < SLOTS - 1
-    raw_t = tl.load(TEMP + b)
-    inv_t = tl.where(raw_t > 0.0, 1.0 / tl.maximum(raw_t, 1e-5), 1.0)
+    inv_t, inv_d = _inv_temperatures(TARGET_TEMP, TEMP, b)
     target = _target_row(TARGET, r, TARGET_S, TARGET_OFF, T_ALIGN)
     draft = DRAFT + (b * GAMMA + i).to(tl.int64) * PADDED
     t_m, t_s, d_m, d_s = -float("inf"), 0.0, -float("inf"), 0.0
@@ -112,7 +122,7 @@ def _stats_kernel(
         t = tl.load(target + j, j < WIDTH, -float("inf")).to(tl.float32)
         d = tl.load(draft + j, has_x & (j < WIDTH), -float("inf")).to(tl.float32)
         t_m, t_s = _fold(t_m, t_s, t * inv_t)
-        d_m, d_s = _fold(d_m, d_s, d * inv_t)
+        d_m, d_s = _fold(d_m, d_s, d * inv_d)
     x = tl.load(CAND + r + 1, has_x, -1) - START
     own = has_x & (x >= 0) & (x < WIDTH)
     out = STATS + r * 8
@@ -121,7 +131,7 @@ def _stats_kernel(
     tl.store(out + 2, tl.load(target + x, own, -float("inf")).to(tl.float32) * inv_t)
     tl.store(out + 3, d_m)
     tl.store(out + 4, d_s)
-    tl.store(out + 5, tl.load(draft + x, own, -float("inf")).to(tl.float32) * inv_t)
+    tl.store(out + 5, tl.load(draft + x, own, -float("inf")).to(tl.float32) * inv_d)
     tl.store(out + 6, 0.0)
     tl.store(out + 7, 0.0)
 
@@ -132,6 +142,7 @@ def _accept_kernel(
     TARGET,
     DRAFT,
     CAND,
+    TARGET_TEMP,
     TEMP,
     VERIFY_LENS,
     KEY,
@@ -213,8 +224,7 @@ def _accept_kernel(
     d_m, d_s = tl.sum(tl.where(at, d_m, 0.0), 0), tl.sum(tl.where(at, d_s, 0.0), 0)
     j = part * BLOCK + tl.arange(0, BLOCK)
     valid = j < WIDTH
-    raw_t = tl.load(TEMP + b)
-    inv_t = tl.where(raw_t > 0.0, 1.0 / tl.maximum(raw_t, 1e-5), 1.0)
+    inv_t, inv_d = _inv_temperatures(TARGET_TEMP, TEMP, b)
     t_row = _target_row(TARGET, b * SLOTS + accepted, TARGET_S, TARGET_OFF, T_ALIGN)
     t = tl.load(t_row + j, valid, -float("inf")).to(tl.float32)
     p = tl.where(
@@ -227,7 +237,7 @@ def _accept_kernel(
         d_row = DRAFT + (b * GAMMA + accepted).to(tl.int64) * PADDED
         d = tl.load(d_row + j, valid & residual, -float("inf")).to(tl.float32)
         q = tl.where(
-            d_s > 0.0, tl.exp(d * inv_t - d_m) / tl.where(d_s > 0.0, d_s, 1.0), 0.0
+            d_s > 0.0, tl.exp(d * inv_d - d_m) / tl.where(d_s > 0.0, d_s, 1.0), 0.0
         )
         mass = tl.where(residual, tl.maximum(p - q, 0.0), p)
     # Word k of a Philox call goes to token 4 * quad + k, keyed by global ids.
@@ -295,6 +305,7 @@ def _block_mass_kernel(
     STATS,
     TARGET,
     DRAFT,
+    TARGET_TEMP,
     TEMP,
     MASS,
     BS,
@@ -320,7 +331,7 @@ def _block_mass_kernel(
     wv = _block_weights(slot, p_x, q_x, SLOTS)
     j = part * BLOCK + tl.arange(0, BLOCK)
     valid = j < WIDTH
-    inv_t = 1.0 / tl.maximum(tl.load(TEMP + b), 1e-5)
+    inv_t, inv_d = _inv_temperatures(TARGET_TEMP, TEMP, b)
     out = MASS + b * (SLOTS * PARTS) + part
     tl.store(out, 0.0)
     tl.store(out + (SLOTS - 1) * PARTS, 0.0)
@@ -331,7 +342,7 @@ def _block_mass_kernel(
         d_row = DRAFT + (b * GAMMA + tau).to(tl.int64) * PADDED
         d = tl.load(d_row + j, valid, -float("inf")).to(tl.float32)
         p = tl.exp(t * inv_t - _pick(slot, t_m, tau)) / _pick(slot, t_s, tau)
-        q = tl.exp(d * inv_t - _pick(slot, d_m, tau)) / _pick(slot, d_s, tau)
+        q = tl.exp(d * inv_d - _pick(slot, d_m, tau)) / _pick(slot, d_s, tau)
         residual = tl.where(valid, tl.maximum(w * p - q, 0.0), 0.0)
         tl.store(out + tau * PARTS, tl.sum(residual, 0))
 
@@ -343,6 +354,7 @@ def _block_accept_kernel(
     TARGET,
     DRAFT,
     CAND,
+    TARGET_TEMP,
     TEMP,
     VERIFY_LENS,
     KEY,
@@ -407,13 +419,13 @@ def _block_accept_kernel(
     residual = num_correct < SLOTS - 1
     j = part * BLOCK + tl.arange(0, BLOCK)
     valid = j < WIDTH
-    inv_t = 1.0 / tl.maximum(tl.load(TEMP + b), 1e-5)
+    inv_t, inv_d = _inv_temperatures(TARGET_TEMP, TEMP, b)
     t_row = _target_row(TARGET, b * SLOTS + num_correct, TARGET_S, TARGET_OFF, T_ALIGN)
     t = tl.load(t_row + j, valid, -float("inf")).to(tl.float32)
     d_row = DRAFT + (b * GAMMA + num_correct).to(tl.int64) * PADDED
     d = tl.load(d_row + j, valid & residual, -float("inf")).to(tl.float32)
     p = tl.exp(t * inv_t - t_m) / t_s
-    q = tl.exp(d * inv_t - d_m) / d_s
+    q = tl.exp(d * inv_d - d_m) / d_s
     mass = tl.where(residual, tl.maximum(w * p - q, 0.0), p)
     quad = (part * BLOCK + START) // 4 + tl.arange(0, BLOCK // 4)
     w0, w1, w2, w3 = _philox(KEY, quad, b, _BONUS_STEP, OFFSET)
@@ -432,6 +444,7 @@ def _accept_block_sharded(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_logits: torch.Tensor,
+    target_temperatures: torch.Tensor,
     temperatures: torch.Tensor,
     vocab_start: int,
     width: int,
@@ -455,6 +468,7 @@ def _accept_block_sharded(
         stats,
         target_logits,
         draft_logits,
+        target_temperatures,
         temperatures,
         mass,
         bs,
@@ -484,6 +498,7 @@ def _accept_block_sharded(
         target_logits,
         draft_logits,
         candidates,
+        target_temperatures,
         temperatures,
         lens if verify_lens is None else verify_lens,  # unread without a cutoff
         key,
@@ -540,6 +555,7 @@ def accept_sampling_sharded(
     target_col_offset: Optional[int] = None,
     target_row_align: int = 1,
     block_verification: bool = False,
+    target_temperatures: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Returns (correct_len int32, bonus int64, cap_trim_lens int32), each [bs].
@@ -547,7 +563,8 @@ def accept_sampling_sharded(
     candidates     [bs, slots]
     target_logits  [bs * slots, vocab], or [bs * slots, >= width] for a vocab shard
     draft_logits   [bs, gamma, padded]
-    temperatures   [bs]
+    temperatures   [bs], the draft's
+    target_temperatures  [bs], the target's, which have no 1e-5 floor; default: temperatures
     key, offset    the draft's Philox key and its block counter
     target_col_offset  overrides the default column (0 for target_sharded, otherwise vocab_start)
     target_row_align   > 1: every target row offset is a multiple of it (_target_row)
@@ -570,6 +587,8 @@ def accept_sampling_sharded(
         and target_off % target_row_align == 0
     )
 
+    if target_temperatures is None:
+        target_temperatures = temperatures
     device = candidates.device
     parts = 2 * triton.cdiv(padded, 2 * _BLOCK)
 
@@ -580,6 +599,7 @@ def accept_sampling_sharded(
         target_logits,
         draft_logits,
         candidates,
+        target_temperatures,
         temperatures,
         stats,
         target_logits.stride(0),
@@ -600,6 +620,7 @@ def accept_sampling_sharded(
             candidates=candidates,
             target_logits=target_logits,
             draft_logits=draft_logits,
+            target_temperatures=target_temperatures,
             temperatures=temperatures,
             vocab_start=vocab_start,
             width=width,
@@ -630,6 +651,7 @@ def accept_sampling_sharded(
         target_logits,
         draft_logits,
         candidates,
+        target_temperatures,
         temperatures,
         lens if verify_lens is None else verify_lens,  # unread without a cutoff
         key,
