@@ -194,6 +194,31 @@ def msa_v1_qmul4_decode_capability() -> tuple[bool, str | None]:
     return True, None
 
 
+def msa_v1_qmul4_prefill_capability() -> tuple[bool, str | None]:
+    """Whether native Q8KV4 prefill attention can run.
+
+    Q8KV4 prefill needs the QMUL4 PTX itself (it has no FP16 dequant mode), while the
+    Q8KV4 decode kernels fall back to FP16 dequant when the selected NVCC rejects QMUL4
+    for the target (sm_107a). On such targets decode stays on Q8KV4 and prefill takes
+    the Q8KV8 path. Only SM107 is probed; on other targets this equals the decode
+    capability.
+    """
+    ok, reason = msa_v1_qmul4_decode_capability()
+    if not ok:
+        return ok, reason
+    try:
+        arch = _qmul4_target_arch()
+        if arch != "107a":
+            return True, None
+        from inference.msa_v1.attention.decode.q8kv4.jit import _dequant_mode
+
+        if _dequant_mode(arch) != "qmul4":
+            return False, f"selected NVCC does not accept QMUL4 PTX for sm_{arch}"
+    except Exception as error:
+        return False, str(error)
+    return True, None
+
+
 def _require_available(
     available: bool, component: str, error: Exception | None
 ) -> None:

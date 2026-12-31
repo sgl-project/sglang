@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Self
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
+from typing_extensions import Self
 
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 

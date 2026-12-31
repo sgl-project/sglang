@@ -103,6 +103,7 @@ def _resolve(**kwargs) -> dict:
 
 
 def _check(backend, **kwargs):
+    kwargs.setdefault("moe_a2a_backend", "none")
     check_lora_moe_runner_args(_args(backend, enable_lora=True, **kwargs))
 
 

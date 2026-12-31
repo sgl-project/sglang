@@ -32,6 +32,7 @@ class C_HiCacheController(BaseHook):
         original_storage_hit_query = target._storage_hit_query
         original_init = target.__init__
         original_append_host_mem_release = target.append_host_mem_release
+        original_start_loading = getattr(target, "start_loading", None)
 
         def wrapped_init(self, *args, **kwargs):
             self.sim_prefetch_buffer = Queue()
@@ -277,6 +278,18 @@ class C_HiCacheController(BaseHook):
         target.storage_hit_query = wrapped_storage_hit_query
         if hasattr(target, "_storage_hit_query"):
             target._storage_hit_query = wrapped_storage_hit_query
+        if original_start_loading is not None:
+
+            def wrapped_start_loading(self, *args, **kwargs):
+                result = original_start_loading(self, *args, **kwargs)
+                if (
+                    result != -1
+                    and getattr(self, "load_fence_stream", None) is not None
+                ):
+                    StateManager.mark_hicache_l2_load_fenced()
+                return result
+
+            target.start_loading = wrapped_start_loading
 
 
 class C_HybridCacheController(BaseHook):

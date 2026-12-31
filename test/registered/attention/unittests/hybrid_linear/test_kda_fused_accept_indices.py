@@ -1,15 +1,16 @@
 """Padding-safety invariants of the KDA fused-accept verify index builder.
 
-``build_fused_accept_indices`` produces the request-row-indexed ``[N, T]``
+``build_fused_accept_indices`` produces the scratch-row-indexed ``[N, T]``
 ``ssm_state_indices`` and the per-row ``num_accepted_tokens`` gather that
 flashinfer ``recurrent_kda`` consumes in fused-accept mode. The kernel's
 padding contract is: a row is inactive iff its raw index is negative. Padded
-sglang rows carry request row 0 (eager) or mamba slot ``-1`` (cuda graph), so
-EVERY derived index ``-1 * scratch_steps + step`` must stay negative for all
-``step < scratch_steps`` -- an arithmetic reorder (e.g. adding the step before
+sglang rows carry scratch row 0 (eager) or mamba slot ``-1`` (cuda graph), so
+EVERY derived index ``-1 * scratch_pitch + step`` must stay negative for all
+``step < draft_token_num <= scratch_pitch`` -- an arithmetic reorder (e.g. adding the step before
 the multiply) would silently activate padded rows and corrupt neighbor state.
 The nat gather must stay in-bounds and keep real rows' accept lengths intact;
-the kernel seeds from step ``nat - 1``, so nat is clamped to ``[1, T]``.
+the stored count is zero-based and the kernel seeds from step ``nat - 1``,
+so ``nat = count + 1`` is clamped to ``[1, T]``.
 
 CPU tensors only -- the invariants are pure index arithmetic.
 """
@@ -35,13 +36,13 @@ class TestBuildFusedAcceptIndices(CustomTestCase):
         for scratch_steps, draft_token_num in ((4, 4), (8, 4), (33, 33)):
             rows = torch.tensor([1, 3, 7], dtype=torch.int64)
             slots = torch.tensor([40, 12, 95], dtype=torch.int32)
-            pool = torch.tensor([1, 1, 2, 4, 1, 1, 1, 3], dtype=torch.int32)
+            pool = torch.tensor([0, 0, 1, 3, 0, 0, 0, 2], dtype=torch.int32)
             indices, nat = build_fused_accept_indices(
-                request_rows=rows,
+                scratch_rows=rows,
                 slots=slots,
-                scratch_steps=scratch_steps,
+                scratch_pitch=scratch_steps,
                 draft_token_num=draft_token_num,
-                accept_lens_pool=pool,
+                accept_count=pool,
             )
             self.assertEqual(indices.shape, (3, draft_token_num))
             self.assertEqual(indices.dtype, torch.int32)
@@ -61,11 +62,11 @@ class TestBuildFusedAcceptIndices(CustomTestCase):
             slots = torch.tensor([9, -1, 11, -1, 0], dtype=torch.int32)
             pool = torch.full((8,), 3, dtype=torch.int32)
             indices, nat = build_fused_accept_indices(
-                request_rows=rows,
+                scratch_rows=rows,
                 slots=slots,
-                scratch_steps=scratch_steps,
+                scratch_pitch=scratch_steps,
                 draft_token_num=draft_token_num,
-                accept_lens_pool=pool,
+                accept_count=pool,
             )
             padded = torch.tensor([False, True, False, True, True])
             self.assertTrue(
@@ -81,13 +82,13 @@ class TestBuildFusedAcceptIndices(CustomTestCase):
         stored count must not index outside it."""
         rows = torch.tensor([1, 2, 3, 0], dtype=torch.int64)
         slots = torch.tensor([1, 2, 3, 0], dtype=torch.int32)
-        pool = torch.tensor([-5, 0, 2, 99], dtype=torch.int32)
+        pool = torch.tensor([-5, -1, 1, 99], dtype=torch.int32)
         _, nat = build_fused_accept_indices(
-            request_rows=rows,
+            scratch_rows=rows,
             slots=slots,
-            scratch_steps=4,
+            scratch_pitch=4,
             draft_token_num=4,
-            accept_lens_pool=pool,
+            accept_count=pool,
         )
         self.assertEqual(nat.tolist(), [1, 2, 4, 1])
 
@@ -103,19 +104,17 @@ class TestFusedAcceptPerForwardCache(CustomTestCase):
     def _build(rows, pool_values, draft_token_num=4, scratch_steps=4):
         device = "cuda" if torch.cuda.is_available() else "cpu"
         return build_fused_accept_indices(
-            request_rows=torch.tensor(rows, dtype=torch.int64, device=device),
+            scratch_rows=torch.tensor(rows, dtype=torch.int64, device=device),
             slots=torch.tensor(rows, dtype=torch.int32, device=device),
-            scratch_steps=scratch_steps,
+            scratch_pitch=scratch_steps,
             draft_token_num=draft_token_num,
-            accept_lens_pool=torch.tensor(
-                pool_values, dtype=torch.int32, device=device
-            ),
+            accept_count=torch.tensor(pool_values, dtype=torch.int32, device=device),
         )
 
     def test_shared_build_matches_a_per_layer_build(self):
         """What every layer reuses must equal what it would have built itself."""
-        pool = [1] * 8
-        pool[3], pool[5] = 2, 4
+        pool = [0] * 8
+        pool[3], pool[5] = 1, 3
         first_idx, first_nat = self._build([3, 5], pool)
         second_idx, second_nat = self._build([3, 5], pool)
         self.assertTrue(torch.equal(first_idx, second_idx))
@@ -125,8 +124,8 @@ class TestFusedAcceptPerForwardCache(CustomTestCase):
         """Guards the staleness mode: reusing a previous forward's tensor would
         address the previous forward's rows, and the values must differ so the
         cache-reset is observable rather than accidentally correct."""
-        pool = [1] * 8
-        pool[3], pool[5], pool[6] = 2, 4, 3
+        pool = [0] * 8
+        pool[3], pool[5], pool[6] = 1, 3, 2
         idx_a, nat_a = self._build([3, 5], pool)
         idx_b, nat_b = self._build([6, 5], pool)
         self.assertFalse(torch.equal(idx_a, idx_b))
