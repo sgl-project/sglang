@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -229,9 +230,11 @@ class TestSynthIDEngine(CustomTestCase):
 
                 def step(extend_is_final, token_ids):
                     prefilling.extend_is_final = extend_is_final
-                    info = _info(2, watermark=rows)
-                    info.watermark_prefill = adapter.build_prefill(
-                        rows, [prefilling, decoding], 1, features=_features()
+                    info = msgspec.structs.replace(
+                        _info(2, watermark=rows),
+                        watermark_prefill=adapter.build_prefill(
+                            rows, [prefilling, decoding], 1, features=_features()
+                        ),
                     )
                     sample = engine.bind_sample(
                         SimpleNamespace(
@@ -267,8 +270,13 @@ class TestSynthIDEngine(CustomTestCase):
             watermark=rows,
         )
         req_pool_indices = torch.tensor([6, 1, 4, 2])
-        info.watermark_prefill = adapter.SynthIDPrefill(
-            seed_rows=torch.tensor([2]), replay_token_ids=[[3, 5]], commit_rows=None
+        info = msgspec.structs.replace(
+            info,
+            watermark_prefill=adapter.SynthIDPrefill(
+                seed_rows=torch.tensor([2]),
+                replay_token_ids=[[3, 5]],
+                commit_rows=None,
+            ),
         )
         forward_batch = SimpleNamespace(
             sampling_info=info, req_pool_indices=req_pool_indices
@@ -311,8 +319,10 @@ class TestSynthIDEngine(CustomTestCase):
         width = 2
         batch_size = 3
         base = torch.tensor([[0.9, 0.1]]).repeat(batch_size * width, 1)
-        info = _info(batch_size, top_ps=torch.tensor([1.0, 0.75, 0.75]))
-        info.temperatures = torch.ones(batch_size, 1)
+        info = msgspec.structs.replace(
+            _info(batch_size, top_ps=torch.tensor([1.0, 0.75, 0.75])),
+            temperatures=torch.ones(batch_size, 1),
+        )
 
         def renorm(probs, top_ps):
             # FlashInfer can discard a positive tail even when passed p=1.

@@ -258,7 +258,9 @@ class _MockTokenizerManager:
 
     def __init__(self):
         self.mm_processor = None
-        self.model_config = Mock(is_multimodal=False, vocab_size=32000)
+        self.model_config = Mock(
+            is_multimodal=False, vocab_size=32000, hf_eos_token_id=set()
+        )
         self.server_args = Mock(
             model_path="deepseek-ai/DeepSeek-V4-Flash",
             revision=None,
@@ -5137,6 +5139,29 @@ class ServingChatTestCase(CustomTestCase):
                         (*expected, []),
                     )
 
+    def test_glm45_skipped_think_finish_metadata(self):
+        self.chat.reasoning_parser = "glm45"
+        self.chat.tool_call_parser = None
+        self.template_manager.force_reasoning = True
+        self.tm.model_config.hf_eos_token_id = {4}
+        for stream, fields, expected in (
+            (False, {}, ("", "answer", [])),
+            (True, {}, ("answer", "answer", [])),
+            (False, {"stop_token_ids": [4]}, ("answer", "", [])),
+            (True, {"stop_token_ids": [4]}, ("answer", "", [])),
+            (False, {"response_format": {"type": "json_object"}}, ("answer", "", [])),
+            (True, {"response_format": {"type": "json_object"}}, ("answer", "", [])),
+        ):
+            with self.subTest(stream=stream, fields=fields):
+                self.assertEqual(
+                    self._served(
+                        self._stopped_on_token("answer", 4),
+                        stream,
+                        **fields,
+                    ),
+                    expected,
+                )
+
     # --- fallback path tests (config=None, uses reasoning_default) ---
 
     def _setup_fallback(self, parser_name):
@@ -5170,7 +5195,12 @@ class ServingChatTestCase(CustomTestCase):
         tm, tpl, act = self.tm, self.template_manager, Mock(return_value=[1, 3])
         tm.server_args.tool_call_parser = tm.server_args.reasoning_parser = "qwen4"
         tids = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
-        ns = {"chat_template": None, "bos_token_id": None, "apply_chat_template": act}
+        ns = {
+            "chat_template": None,
+            "bos_token_id": None,
+            "eos_token_id": 2,
+            "apply_chat_template": act,
+        }
         ns["convert_tokens_to_ids"] = lambda _, t: tids.get(t)
         tm.tokenizer, tpl.chat_template_name = type("Qwen4Tokenizer", (), ns)(), None
         chat, msg = OpenAIServingChat(tm, tpl), [{"role": "user", "content": "hi"}]
@@ -5202,6 +5232,75 @@ class ServingChatTestCase(CustomTestCase):
         got += (out[2].choices[0].finish_reason, out[3].status_code)
         self.assertEqual(chat._engine_prompt(mm, True), ("input_ids", [1]))
         self.assertEqual(got, (True, False, "low", True, q, "tool_calls", "stop", 500))
+
+    def test_qwen4_reasoning_gate_follows_the_prompt(self):
+        """A prompt that already closed its think block must not leave the scheduler
+        or the output parser waiting for </think>: the grammar would never apply, and
+        the answer would come back as reasoning."""
+        tids = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
+
+        class Qwen4Tokenizer:
+            chat_template = None
+            bos_token_id = None
+            eos_token_id = tids["<|im_end|>"]
+
+            def convert_tokens_to_ids(self, token):
+                return tids.get(token)
+
+            def apply_chat_template(self, *args, **kwargs):
+                return [1, 3]
+
+            def encode(self, text, **kwargs):
+                pieces = text.replace("</think>", " </think> ").split()
+                return [tids.get(piece, 9) for piece in pieces]
+
+        self.tm.server_args.reasoning_parser = "qwen4"
+        self.tm.tokenizer = Qwen4Tokenizer()
+        self.template_manager.chat_template_name = None
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        user = {"role": "user", "content": "hi"}
+
+        def continued(prefix):
+            return {
+                "messages": [user, {"role": "assistant", "content": prefix}],
+                "continue_final_message": True,
+            }
+
+        for name, expected, fields in (
+            ("new turn", True, {}),
+            ("continued reasoning", True, continued("Let me")),
+            ("continued answer", False, continued("Let me</think>Paris")),
+            ("closed input_ids", False, {"input_ids": [1, 3, 9, 4]}),
+            ("open input_ids", True, {"input_ids": [1, 3, 9]}),
+        ):
+            with self.subTest(name):
+                request = ChatCompletionRequest(
+                    model="m",
+                    **{"messages": [user], "regex": "[0-9]+", **fields},
+                )
+                adapted, _ = chat._convert_to_internal_request(request)
+                self.assertIs(adapted.require_reasoning, expected)
+
+                reasoning = "I think" if expected else ""
+                output = f"{reasoning}</think>42" if expected else "42"
+                ret = {
+                    "text": output,
+                    "meta_info": {
+                        "id": "chatcmpl-test",
+                        "prompt_tokens": 4,
+                        "completion_tokens": 2,
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": "default",
+                    },
+                }
+                response = chat._build_chat_response(request, [ret], 0)
+                message = response.choices[0].message
+                self.assertEqual(message.content, "42")
+                self.assertEqual(message.reasoning_content or "", reasoning)
+                streamed = chat._process_reasoning_stream(
+                    0, output, {}, {}, request, finish_reason_type="stop"
+                )
+                self.assertEqual((streamed[0] or "", streamed[1]), (reasoning, "42"))
 
 
 class TestProcessToolCallsWithRequiredToolChoice(unittest.TestCase):

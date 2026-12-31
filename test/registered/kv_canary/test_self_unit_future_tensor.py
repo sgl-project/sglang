@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from sglang.srt.kv_canary.runner.future_tensor import FutureTensors
+from sglang.srt.kv_canary.runner.future_tensor import DelayedHostInts, FutureTensors
 from sglang.srt.utils import create_device_stream, get_current_device_stream_fast
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -28,6 +28,21 @@ class _FakeEvent:
 
 
 class TestFutureTensors(CustomTestCase):
+    def test_status_reports_previous_values_on_the_producing_stream(self) -> None:
+        stream = create_device_stream(DEFAULT_DEVICE)
+        device_module = torch.get_device_module(DEFAULT_DEVICE)
+        with device_module.stream(stream):
+            source = torch.zeros(3, dtype=torch.int32, device=DEFAULT_DEVICE)
+            status = DelayedHostInts(source)
+            self.assertIsNone(status.step())
+            source[:2].fill_(7)
+            self.assertEqual(status.step(), [0, 0, 0])
+            source.fill_(13)
+            self.assertEqual(status.step(), [7, 7, 0])
+            self.assertEqual(status.drain(), [13] * 3)
+            self.assertIsNone(status.drain())
+        stream.synchronize()
+
     def test_device_stage_then_wait_returns_host_copy(self) -> None:
         """Verify staged device tensors are copied back on wait."""
         alt_stream = create_device_stream(DEFAULT_DEVICE)

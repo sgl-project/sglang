@@ -1,13 +1,14 @@
+"""PenaltyStatePool history, index reuse, stop-token bounds, and overlap build invariants."""
+
 import random
 import unittest
-from types import SimpleNamespace
+from array import array
 
 import torch
 
 from sglang.srt.sampling.penalties import PenaltyStatePool
-from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.sampling_test_utils import build_penalty_rows
+from sglang.test.sampling_test_utils import build_penalty_rows, make_sampling_req
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -18,14 +19,7 @@ DEVICE = "cpu"
 
 
 def _req(num, output_ids=(), **sampling_params):
-    return SimpleNamespace(
-        rid=f"r{num}",
-        penalty_index=None,
-        output_ids=list(output_ids),
-        sampling_params=SamplingParams(**sampling_params),
-        eos_token_ids=None,
-        tokenizer=SimpleNamespace(eos_token_id=None, additional_stop_token_ids=None),
-    )
+    return make_sampling_req(rid=f"r{num}", output_ids=output_ids, **sampling_params)
 
 
 def _pool():
@@ -141,8 +135,10 @@ class TestHistory(CustomTestCase):
 
         build_penalty_rows(reqs, pool).commit(torch.tensor([-1, VOCAB_SIZE]))
         build_penalty_rows(reqs, pool).commit(
-            torch.tensor([[3, VOCAB_SIZE, -1], [VOCAB_SIZE + 5, 2, 2]]),
-            accept_mask=torch.tensor([[True, True, False], [False, True, True]]),
+            torch.tensor([[3, VOCAB_SIZE, -1, 4], [VOCAB_SIZE + 5, 2, 2, 2]]),
+            accept_mask=torch.tensor(
+                [[True, True, True, False], [False, True, True, False]]
+            ),
         )
 
         additive, _ = build_penalty_rows(reqs[:1], pool).logit_penalties()
@@ -262,7 +258,7 @@ class TestFlush(CustomTestCase):
             _admit(pool, req)
         pool.live_tables()
 
-        a.output_ids = [3, 3, 9]
+        a.output_ids = array("q", [3, 3, 9])
         pool.reset_history([a])
         tables = pool.live_tables()
 

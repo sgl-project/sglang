@@ -5,67 +5,86 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.model_executor.forward_mode import ForwardMode
+
 if TYPE_CHECKING:
+    from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+
+def live_extend_token_count(forward_batch: ForwardBatch) -> int | None:
+    """DP can pad extend_num_tokens. Use attention's original count, even for
+    zero live tokens on an idle rank. Other modes retain their physical layout.
+    """
+    if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+        return None
+    live = forward_batch.global_num_token_non_padded_cpu
+    if live is None or live < 0:
+        raise ValueError(f"kv-canary: invalid live extend token count={live}")
+    return live
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PlanInput:
-    """Pre-staged input to launch_canary_plan_kernels for the per-forward path.
+    """One launch's inputs. Ordinary prefill and mixed token vectors exclude padding.
 
-    All tensors live on device.
-
-    Fields:
-        req_pool_indices: Per-row ReqToTokenPool row index, shape [bs_capacity], int64.
-            0 = padding sentinel.
-        prefix_lens: Per-req prefix length already written before this step, shape
-            [bs_capacity], int64. Extend → extend_prefix_lens; decode → seq_lens - 1.
-        extend_seq_lens: Per-req tokens being written this step, shape [bs_capacity], int64.
-            Extend length or all-ones for decode.
-        req_to_verify_expected_tokens_valid_lens: Per-req snapshot length on the verify-token pool,
-            shape [bs_capacity], int64. Equals
-            ``len(req.origin_input_ids) + len(req.output_ids)`` at the moment ``ForwardBatch``
-            was built. The plan kernel uses ``valid_lens[req_id]`` as the upper bound on
-            ``sot_pos`` when gathering the expected token; everything past the snapshot
-            (e.g. EAGLE draft / verify positions, or stale residue from a longer recycled
-            slot owner) returns the ``-1`` sentinel and the verify kernel skips the check.
-            Set only when ``CanaryConfig.enable_verify_token_assert`` is on.
-
-    Allocated fresh per forward by :class:`SingleForwardManager`. The boundary
-    ForwardBatch token/position/slot tensors must already be int64
-    contiguous (upstream phase-1 hook is responsible).
+    Save tokens and positions before the model can rewrite them in place.
+    The write destinations are borrowed until the per-band rows are saved.
     """
 
     req_pool_indices: torch.Tensor
     prefix_lens: torch.Tensor
     extend_seq_lens: torch.Tensor
-    req_to_verify_expected_tokens_valid_lens: torch.Tensor
-
-    @staticmethod
-    def allocation_bytes(bs_capacity: int) -> int:
-        return 4 * bs_capacity * torch.int64.itemsize
-
-    def zero_(self) -> None:
-        self.req_pool_indices.zero_()
-        self.prefix_lens.zero_()
-        self.extend_seq_lens.zero_()
-        self.req_to_verify_expected_tokens_valid_lens.zero_()
+    input_ids: torch.Tensor
+    positions: torch.Tensor
+    out_cache_loc: torch.Tensor
+    # A packed prefill must account for every row. Decode graphs can have spare rows.
+    require_exact_writes: bool = False
 
     @classmethod
-    def allocate(
-        cls,
-        *,
-        bs_capacity: int,
-        device: torch.device,
+    def snapshot(
+        cls, forward_batch: ForwardBatch, workspace: ForwardWorkspace
     ) -> PlanInput:
-        return cls(
-            req_pool_indices=torch.zeros(bs_capacity, dtype=torch.int64, device=device),
-            prefix_lens=torch.zeros(bs_capacity, dtype=torch.int64, device=device),
-            extend_seq_lens=torch.zeros(bs_capacity, dtype=torch.int64, device=device),
-            req_to_verify_expected_tokens_valid_lens=torch.zeros(
-                bs_capacity, dtype=torch.int64, device=device
-            ),
+        ids, pos, loc = (
+            forward_batch.input_ids,
+            forward_batch.positions,
+            forward_batch.out_cache_loc,
         )
+        live = live_extend_token_count(forward_batch)
+        for name, tensor in (
+            ("input_ids", ids),
+            ("positions", pos),
+            ("out_cache_loc", loc),
+        ):
+            if tensor.dtype not in (torch.int32, torch.int64):
+                raise TypeError(
+                    f"kv-canary: forward_batch.{name} must have dtype torch.int32 or torch.int64, got {tensor.dtype}"
+                )
+            if live is not None and live > tensor.numel():
+                raise ValueError(
+                    f"kv-canary: forward_batch.{name} has {tensor.numel()} elements, "
+                    f"fewer than live extend token count={live}"
+                )
+            required = live if live is not None else tensor.numel()
+            if required > workspace.saved_inputs.shape[1]:
+                raise ValueError(
+                    f"kv-canary: forward_batch.{name} exceeds the write capacity"
+                )
+        if live is not None:
+            ids, pos, loc = ids[:live], pos[:live], loc[:live]
+        plan = cls(
+            req_pool_indices=workspace.req_pool_indices,
+            prefix_lens=workspace.prefix_lens,
+            extend_seq_lens=workspace.extend_seq_lens,
+            input_ids=workspace.saved_inputs[0, : ids.numel()],
+            positions=workspace.saved_inputs[1, : pos.numel()],
+            out_cache_loc=loc.contiguous(),
+            require_exact_writes=live is not None,
+        )
+        plan.fill_from_forward_batch(forward_batch=forward_batch)
+        plan.input_ids.copy_(ids)
+        plan.positions.copy_(pos)
+        return plan
 
     def fill_from_forward_batch(self, *, forward_batch: ForwardBatch) -> None:
         req_pool_indices = forward_batch.req_pool_indices
@@ -77,7 +96,9 @@ class PlanInput:
                 "raise the buffer size in CanaryLaunchCapacities"
             )
 
-        self.zero_()
+        self.req_pool_indices.zero_()
+        self.prefix_lens.zero_()
+        self.extend_seq_lens.zero_()
         self.req_pool_indices[:bs].copy_(req_pool_indices)
 
         _extract_prefix_lens_and_extend_seq_lens(
@@ -86,12 +107,6 @@ class PlanInput:
             out_extend_seq_lens=self.extend_seq_lens[:bs],
             bs=bs,
         )
-
-        req_all_ids_lens = forward_batch.req_all_ids_lens
-        if req_all_ids_lens is not None:
-            self.req_to_verify_expected_tokens_valid_lens[:bs].copy_(
-                req_all_ids_lens.to(torch.int64), non_blocking=True
-            )
 
 
 def _extract_prefix_lens_and_extend_seq_lens(
@@ -106,13 +121,15 @@ def _extract_prefix_lens_and_extend_seq_lens(
     # unconditional copy.
     forward_mode = forward_batch.forward_mode
     spec_info = forward_batch.spec_info
-    if forward_mode.is_decode_or_idle():
-        # Anchor on ``positions`` (canonical write position) — eagle draft leaves seq_lens
-        # pre-bump so deriving prefix_lens from seq_lens is off-by-one. Padding tail (positions
-        # shorter than bs under cuda-graph padding) keeps whatever stale data it had; the offsets
-        # kernel masks those rows via ``is_active`` before using prefix_lens.
-        positions = forward_batch.positions
-        out_prefix_lens[: positions.shape[0]].copy_(positions.to(torch.int64))
+    if forward_mode.is_idle():
+        # Graph padding can provide many dummy positions for one idle lane.
+        # The caller has already zeroed both lengths.
+        return
+    if forward_mode.is_decode():
+        # Draft decode can leave seq_lens one step behind. Positions are
+        # authoritative. Graphs may pad either the token or request dimension.
+        n = min(bs, forward_batch.positions.numel())
+        out_prefix_lens[:n].copy_(forward_batch.positions[:n])
         out_extend_seq_lens.fill_(1)
     elif forward_mode.is_target_verify():
         # Evidence: EagleVerifyInputV2Mixin.prepare_for_verify assigns out_cache_loc in

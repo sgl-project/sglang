@@ -8,17 +8,20 @@ on the shared CommonKVManager.
 """
 
 import unittest
+from itertools import product
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
-from sglang.srt.disaggregation.base.conn import KVTransferMetric, StateType
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
+ROOM = 7
 KV_ITEM_LENS_SUM = 100
 # Two state components with different per-index sizes (7 and 2 bytes).
 STATE_ITEM_LENS = [[3, 4], [2]]
@@ -31,7 +34,9 @@ def _room(fan_out):
     barrier waits until that many arrive), so the resolver reads it off any one.
     """
     return {
-        f"sess{i}": SimpleNamespace(required_dst_info_num=fan_out)
+        f"sess{i}": SimpleNamespace(
+            required_dst_info_num=fan_out, is_dummy=False, decode_prefix_len=0
+        )
         for i in range(fan_out)
     }
 
@@ -40,6 +45,11 @@ def _make_kv_mgr(is_mla_backend):
     """CommonKVManager bypassing __init__, wiring only the fields the path reads."""
     mgr = CommonKVManager.__new__(CommonKVManager)
     mgr.is_mla_backend = is_mla_backend
+    mgr.is_dummy_cp_rank = False
+    mgr.request_status = {}
+    mgr._deferred_ack_targets = {}
+    mgr._deferred_ack_poisoned_rooms = set()
+    mgr._staging_outstanding = {}
     mgr.kv_item_lens_sum = KV_ITEM_LENS_SUM
     mgr.kv_args = SimpleNamespace(
         state_item_lens=STATE_ITEM_LENS, state_types=[StateType.SWA, StateType.MAMBA]
@@ -48,28 +58,12 @@ def _make_kv_mgr(is_mla_backend):
     return mgr
 
 
-class _ConcreteKVSender(CommonKVSender):
-    """CommonKVSender is abstract: `poll` and `failure_exception` are backend
-    duties, so it cannot be instantiated (not even via __new__, which enforces
-    ABC completeness). This stub supplies them so the shared metric path can be
-    exercised without pulling in a transfer backend.
-    """
-
-    def poll(self):
-        raise NotImplementedError
-
-    def failure_exception(self):
-        raise NotImplementedError
-
-
 def _make_sender(kv_mgr):
-    """CommonKVSender bypassing __init__, wiring only the fields the path reads."""
-    sender = _ConcreteKVSender.__new__(_ConcreteKVSender)
-    sender._transfer_metric = KVTransferMetric()
-    sender._transfer_num_kv_indices = 0
-    sender._transfer_state_bytes = 0
-    sender.kv_mgr = kv_mgr
-    return sender
+    with patch(
+        "sglang.srt.disaggregation.common.conn.get_parallel",
+        return_value=SimpleNamespace(num_dp_ranks=1),
+    ):
+        return CommonKVSender(kv_mgr, "127.0.0.1:9000", ROOM)
 
 
 class TestKVTransferReplicaMetric(CustomTestCase):
@@ -87,6 +81,45 @@ class TestKVTransferReplicaMetric(CustomTestCase):
                     sender.get_transfer_metric().transfer_total_bytes,
                     (2 * 256 + live * 32) * 2,
                 )
+
+    def test_canary_bytes_follow_writer_election_and_room_fanout(self):
+        """Label bytes must survive even when decode opens the room first."""
+        for mla, info_first in product((False, True), repeat=2):
+            for src, dst, rank, copies in ((1, 2, 0, 2), (2, 1, 0, 1), (2, 1, 1, 0)):
+                with self.subTest(
+                    mla=mla, info_first=info_first, src=src, dst=dst, rank=rank
+                ):
+                    mgr = _make_kv_mgr(is_mla_backend=mla)
+                    mgr.attn_tp_size, mgr.kv_args.engine_rank = src, rank
+                    mgr.kv_args.state_types = [
+                        StateType.KV_CANARY,
+                        StateType.KV_CANARY_SWA,
+                    ]
+                    mgr.kv_args.state_item_lens = [[512], [256]]
+                    mgr._has_canary_labels = True
+                    infos = _room(max(1, dst // src))
+                    mgr.req_to_decode_prefix_len = {}
+                    mgr.transfer_infos = {}
+                    mgr.decode_kv_args_table = {
+                        key: SimpleNamespace(dst_attn_tp_size=dst)
+                        if mla
+                        else SimpleNamespace(decode_tp_size=dst)
+                        for key in infos
+                    }
+
+                    if not info_first:
+                        sender = _make_sender(mgr)
+                    for key, info in infos.items():
+                        mgr._record_transfer_info(ROOM, key, info, len(infos))
+                    if info_first:
+                        sender = _make_sender(mgr)
+                    mgr.transfer_infos.clear()
+                    sender._record_transfer_indices([1], [[1], [2]])
+                    self.assertEqual(
+                        sender.get_transfer_metric().transfer_total_bytes,
+                        KV_ITEM_LENS_SUM * (len(infos) if mla else 1)
+                        + copies * (512 + 256),
+                    )
 
     def test_mla_scales_kv_and_state_bytes_by_fan_out(self):
         # CP rank 0 replicates to 4 decode TP ranks; both kv and state scale.

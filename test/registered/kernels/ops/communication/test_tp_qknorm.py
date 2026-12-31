@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import atexit
 import itertools
-import logging
 import multiprocessing
 import os
 from multiprocessing.context import SpawnProcess
@@ -13,7 +11,6 @@ import torch
 import torch.distributed as dist
 import triton
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication.all_reduce import (
     fused_parallel_qknorm,
@@ -24,8 +21,8 @@ from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_nccl_group_once, init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 register_cuda_ci(
@@ -83,42 +80,8 @@ def _precompile_kernels(num_gpus: List[int]) -> None:
 
 
 @cache_once
-def _init_cpu_group_once() -> dist.ProcessGroup:
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)),
-        local_rank=local_rank,
-        backend="nccl",
-    )
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
-    cpu_group = coord.cpu_group
-    assert isinstance(cpu_group, dist.ProcessGroup)
-    logging.disable(logging.INFO)
-    torch.cuda.set_stream(torch.cuda.Stream())
-    return cpu_group
-
-
-@cache_once
-def _init_nccl_group_once() -> dist.ProcessGroup:
-    # Reference NCCL group allocated independently of the parallel_state
-    # world group, so the test does not couple to framework internals.
-    _init_cpu_group_once()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    device_group = dist.new_group(
-        backend="nccl",
-        device_id=torch.device(f"cuda:{local_rank}"),
-    )
-    assert isinstance(device_group, dist.ProcessGroup)
-    return device_group
-
-
-@cache_once
 def _init_comm_once() -> CustomAllReduceV2:
-    cpu_group = _init_cpu_group_once()
+    cpu_group = init_world_group_once().cpu_group
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     max_pull_size = 0
     max_push_size = 8 * max(BATCH_SIZES)
@@ -162,7 +125,7 @@ def test_tp_qknorm(
     batch_size: int,
     dtype: torch.dtype,
 ) -> None:
-    nccl_group = _init_nccl_group_once()
+    nccl_group = init_nccl_group_once()
     comm = _init_comm_once()
     rank = dist.get_rank(group=nccl_group)
     world_size = dist.get_world_size(group=nccl_group)

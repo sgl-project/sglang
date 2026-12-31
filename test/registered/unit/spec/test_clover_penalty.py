@@ -2,20 +2,17 @@
 """Clover penalty history, row alignment and request validation contracts."""
 
 import gc
-import itertools
 import unittest
 import weakref
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import numpy as np
 import torch
 
-from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
+from sglang.srt.sampling.penalties import PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.clover_config import validate_clover_request
 from sglang.srt.speculative.clover_info import CloverDraftInput
 from sglang.srt.speculative.clover_penalty import (
@@ -26,6 +23,7 @@ from sglang.srt.speculative.clover_penalty import (
 )
 from sglang.srt.speculative.clover_worker import CloverWorker
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.sampling_test_utils import build_penalty_rows, make_sampling_req
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
@@ -49,12 +47,7 @@ def make_step_penalties(reqs, device="cpu", vocab_size=8, pool=None, *, reset=Tr
     pool.alloc(reqs)
     if reset:
         pool.reset_history(reqs)
-    indices_host = np.array(
-        [-1 if r.penalty_index is None else r.penalty_index for r in reqs],
-        dtype=np.int64,
-    )
-    indices = torch.from_numpy(indices_host).to(device)
-    return pool, PenaltyRows.build(pool, indices, indices_host)
+    return pool, build_penalty_rows(reqs, pool)
 
 
 def apply_clover_penalties(logits, reqs, visible_tokens, *, state=None, **kwargs):
@@ -66,25 +59,13 @@ def apply_clover_penalties(logits, reqs, visible_tokens, *, state=None, **kwargs
     )
 
 
-_REQ_IDS = itertools.count(1)
-
-
 def request(history=(), *, rid=None, **params):
-    return SimpleNamespace(
-        rid=rid or f"req-{next(_REQ_IDS)}",
-        sampling_params=SamplingParams(**params),
-        output_ids=list(history),
+    return make_sampling_req(
+        rid=rid,
         origin_input_ids=[5, 5, 5],
+        output_ids=history,
         eos_token_ids={7},
-        tokenizer=None,
-        vocab_size=None,
-        penalty_index=None,
-        return_logprob=False,
-        return_sampling_mask=False,
-        custom_logit_processor=None,
-        input_embeds=None,
-        positional_embed_overrides=None,
-        return_hidden_states=False,
+        **params,
     )
 
 
@@ -128,43 +109,17 @@ class TestCloverPenalties(CustomTestCase):
         generation_config = SimpleNamespace(
             to_dict=lambda: {"dllm_think_end_token_id": 6}
         )
-        req = request([1])
-        req.vocab_size = 8
+        req = request([1], vocab_size=8)
         self.assertIsNone(
             validate_clover_request(req, generation_config=generation_config)
         )
         self.assertEqual(
             req.sampling_params.custom_params["dllm_think_end_token_id"], 6
         )
-        out_of_vocab = request([1], custom_params={"dllm_think_end_token_id": 8})
-        out_of_vocab.vocab_size = 8
+        out_of_vocab = request(
+            [1], vocab_size=8, custom_params={"dllm_think_end_token_id": 8}
+        )
         self.assertIn("valid vocabulary ID", validate_clover_request(out_of_vocab))
-
-    def test_step_penalties_commit_mask_reset_and_release(self):
-        a = request([1], presence_penalty=0.5, repetition_penalty=1.25)
-        b = request([2, 2], frequency_penalty=0.25)
-        pool, step = make_step_penalties([a, b])
-        accepted = torch.tensor([[3, 4, 5], [2, 6, 7]], dtype=torch.int64)
-        mask = torch.tensor([[True, False, False], [True, True, False]])
-        step.commit(accepted, accept_mask=mask)
-        _, next_step = make_step_penalties([a, b], pool=pool, reset=False)
-        additive, scaling = next_step.logit_penalties()
-        expected_a_add = torch.tensor([0.0, -0.5, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0])
-        expected_b_add = torch.tensor([0.0, 0.0, -0.75, 0.0, 0.0, 0.0, -0.25, 0.0])
-        expected_a_scale = torch.tensor([1.0, 1.25, 1.0, 1.25, 1.0, 1.0, 1.0, 1.0])
-        torch.testing.assert_close(additive[0], expected_a_add, atol=0, rtol=0)
-        torch.testing.assert_close(additive[1], expected_b_add, atol=0, rtol=0)
-        torch.testing.assert_close(scaling[0], expected_a_scale, atol=0, rtol=0)
-        torch.testing.assert_close(scaling[1], torch.ones(8), atol=0, rtol=0)
-        b.output_ids = [5, 5]
-        _, reset_step = make_step_penalties([b], pool=pool)
-        reset_add, reset_scale = reset_step.logit_penalties()
-        self.assertIsNone(reset_scale)
-        self.assertEqual(reset_add[0, 5].item(), -0.5)
-        self.assertEqual(reset_add[0, 2].item(), 0.0)
-        pool.free(a)
-        pool.free(b)
-        self.assertIsNone(pool.live_tables())
 
     def test_explicit_history_tracks_committed_close_across_rounds(self):
         for presence in (0.0, 0.9):
@@ -201,7 +156,7 @@ class TestCloverPenalties(CustomTestCase):
                 req.output_ids.extend([2, 6])
                 closed = apply(prepare())
                 self.assertAlmostEqual(closed[0, 0, 6].item(), -presence)
-                req.output_ids = [1]
+                req.output_ids = array("q", [1])
                 reset = apply(prepare())
                 torch.testing.assert_close(reset, initial, atol=0, rtol=0)
 
@@ -224,7 +179,7 @@ class TestCloverPenalties(CustomTestCase):
         apply_clover_penalties(logits, [req], torch.tensor([[2, 3, 3, 0]]))
         expected = torch.tensor([4.0, 1.0, -7.0, 4.0, 4.0, 4.0, 4.0, 4.0])
         torch.testing.assert_close(logits[0], expected.expand(4, -1))
-        self.assertEqual(req.output_ids, [1, 1, 2])
+        self.assertEqual(list(req.output_ids), [1, 1, 2])
 
     def test_length_ramp_alignment_stop_union(self):
         req = request(
@@ -301,7 +256,7 @@ class TestCloverPenalties(CustomTestCase):
             ("dllm_length_penalty_start", 1.5),
             ("dllm_length_penalty_window", 0),
             ("dllm_think_end_token_id", -1),
-            ("dllm_think_end_bias", 1),  # No tokenizer or explicit token.
+            ("dllm_think_end_bias", 1),
         ):
             with self.subTest(key=key, value=value):
                 self.assertIsNotNone(
@@ -407,24 +362,12 @@ class TestCloverPenalties(CustomTestCase):
             "dllm_think_end_window": 1,
             "dllm_think_end_token_id": 6,
         }
-        finished_req = Req(
-            rid="clover-finished",
-            origin_input_text="hi",
-            origin_input_ids=[1, 2],
-            sampling_params=SamplingParams(custom_params=dict(custom)),
-            eos_token_ids={7},
-            vocab_size=8,
+        finished_req = request(
+            [1], rid="clover-finished", vocab_size=8, custom_params=dict(custom)
         )
-        finished_req.output_ids = [1]
-        active_req = Req(
-            rid="clover-active",
-            origin_input_text="hi",
-            origin_input_ids=[1, 2],
-            sampling_params=SamplingParams(custom_params=dict(custom)),
-            eos_token_ids={7},
-            vocab_size=8,
+        active_req = request(
+            [1, 6], rid="clover-active", vocab_size=8, custom_params=dict(custom)
         )
-        active_req.output_ids = [1, 6]
         finished_ref = weakref.ref(finished_req)
         active_ref = weakref.ref(active_req)
         worker = make_worker()

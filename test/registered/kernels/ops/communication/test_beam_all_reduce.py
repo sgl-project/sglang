@@ -6,7 +6,6 @@ import unittest
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.ops.communication import fused_all_reduce
 from sglang.kernels.ops.communication.all_reduce import (
     AllReduceAlgo,
@@ -21,6 +20,7 @@ from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.test_utils import CustomTestCase
 
@@ -59,11 +59,12 @@ class TestBeamAllReduce(CustomTestCase):
         rank = int(os.environ["RANK"])
         local = int(os.environ["LOCAL_RANK"])
         world = int(os.environ["WORLD_SIZE"])
-        torch.cuda.set_device(local)
-        dist.init_process_group(backend="gloo")
-        ps._WORLD = coord = ps.init_world_group(list(range(world)), local, "nccl")
+        coord = init_world_group_once(
+            non_default_stream=False,
+            silence_logging=False,
+            register_atexit=False,
+        )
         get_parallel().override_permanently(
-            world_group=coord,
             tp_group=coord,
             attn_tp_group=coord,
             tp_size=world,

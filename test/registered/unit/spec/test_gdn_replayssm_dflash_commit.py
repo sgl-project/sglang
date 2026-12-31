@@ -192,6 +192,29 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
         self.assertEqual(kwargs["accept_lens"].tolist(), [4, 1, 7])
 
 
+class TestGDNReplaySSMRingFlushRule(CustomTestCase):
+    def test_fixed_draft_of_half_the_ring_flushes_every_commit(self):
+        """The cursor rule flushes when new_wp + 2 * draft > ring; with at least one
+        accepted token that holds on every commit once 2 * draft >= ring."""
+        from sglang.srt.speculative import spec_utils
+
+        ring = 16
+        state = SimpleNamespace(replayssm_d=torch.zeros(1, 1, 1, ring, 1))
+
+        def flushes(num_draft, adaptive=False):
+            spec = SimpleNamespace(
+                speculative_num_draft_tokens=num_draft, speculative_adaptive=adaptive
+            )
+            with patch.object(spec_utils, "get_spec", return_value=spec):
+                return spec_utils._gdn_ring_flushes_every_commit(state)
+
+        self.assertTrue(flushes(ring // 2))
+        self.assertFalse(flushes(ring // 2 - 1))
+        # An adaptive width can drop below half the ring between steps.
+        self.assertFalse(flushes(ring // 2, adaptive=True))
+        self.assertFalse(flushes(None))
+
+
 class TestGDNRaggedVerifyRefusal(CustomTestCase):
     @staticmethod
     def _runner(ragged_verify=True, is_draft_worker=False):

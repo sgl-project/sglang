@@ -31,7 +31,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMHAAttnBackend,
     TRTLLMMHAMetadata,
 )
-from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.layout.mha import MHAView
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -92,7 +92,9 @@ def _draft_pool(*, hnd=False):
     )
 
 
-def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
+def _construct_backend(
+    runner, *, configured=0, xqa=False, native_fp4=False, max_draft_tokens=1
+):
     """Build a TRTLLMHAAttnBackend on CPU; returns it and the mocked
     ``_init_full_attn_kv_splits``."""
     access = (
@@ -167,6 +169,13 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
                 ),
             )
         )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "max_speculative_num_draft_tokens",
+                return_value=max_draft_tokens,
+            )
+        )
         if native_fp4:
             stack.enter_context(
                 patch.object(
@@ -180,13 +189,6 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
                     trtllm_mha_backend,
                     "max_prefill_buffer_tokens",
                     return_value=64,
-                )
-            )
-            stack.enter_context(
-                patch.object(
-                    trtllm_mha_backend,
-                    "max_speculative_num_draft_tokens",
-                    return_value=1,
                 )
             )
             stack.enter_context(
@@ -553,6 +555,28 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
                     model=model,
                 )
                 backend, _ = _construct_backend(runner, xqa=xqa, native_fp4=native_fp4)
+                self.assertEqual(backend.expand_encoder_only_verify, expected)
+
+    def test_folded_gqa_limit(self):
+        def layer(layer_id, attn_type, kv_heads):
+            return RadixAttention(
+                num_heads=32,
+                num_kv_heads=kv_heads,
+                head_dim=8,
+                scaling=8**-0.5,
+                layer_id=layer_id,
+                attn_type=attn_type,
+            )
+
+        # Only the encoder layer folds. Its local ratio is 16, so 8 tokens fit exactly.
+        model = torch.nn.Sequential(
+            layer(0, AttentionType.DECODER, 1),
+            layer(1, AttentionType.ENCODER_ONLY, 2),
+        )
+        runner = _fake_runner(req_to_token_row_width=64, model=model)
+        for window, expected in ((8, False), (9, True)):
+            with self.subTest(window=window):
+                backend, _ = _construct_backend(runner, max_draft_tokens=window)
                 self.assertEqual(backend.expand_encoder_only_verify, expected)
 
     def test_folded_path_skips_expanded_metadata_buffers(self):

@@ -66,7 +66,8 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
                     mm_inputs=None,
                     forward_mode=ForwardMode.EXTEND,
                 )
-                actual = runner._execute_body_capture(live, static, 4, 3, None)
+                tail = runner._eager_tail_batch(live, static)
+                actual = runner._execute_body_capture(tail, static, 4, 3, None)
                 torch.testing.assert_close(actual, torch.tensor([7, image_id, 9, 0]))
                 self.assertEqual(scheduler_ids[1].item(), dsv4.MM_PAD_SHIFT_VALUE + 1)
 

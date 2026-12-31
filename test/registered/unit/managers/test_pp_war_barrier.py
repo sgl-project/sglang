@@ -50,6 +50,7 @@ class _PPStage:
 
         s = Scheduler.__new__(Scheduler)
         s._war_barrier_enabled = True
+        s._canary_managers = ()
         s.token_to_kv_pool_allocator = None  # not unified memory
         s.schedule_stream = schedule_stream
         s.forward_stream = forward_stream

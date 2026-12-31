@@ -1,8 +1,6 @@
 """What small real models hand their attention and linear layers at construction."""
 
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 from transformers import Gemma2Config, GPT2Config
@@ -12,11 +10,8 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.models.gemma2 import Gemma2Model
 from sglang.srt.models.gpt2 import GPT2Attention
-from sglang.srt.runtime_context import get_parallel, reset_context
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.parallel_groups import parallel_scope, publish
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.parallel_groups import ModelContextTestCase, parallel_scope
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -58,24 +53,7 @@ class _PrefixRecorder(QuantizationConfig):
         return None
 
 
-class _ContextTestCase(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        reset_context()
-        self.addCleanup(reset_context)
-        # CPU CI does not enable the CPU engine; keep RoPE on the native path.
-        self.enterContext(
-            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True)
-        )
-        publish(ServerArgs(model_path="dummy", device="cuda", tp_size=1), role="test")
-        get_parallel().override_permanently(
-            pp_group=SimpleNamespace(
-                is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
-            )
-        )
-
-
-class TestGemma2LayerPrefix(_ContextTestCase):
+class TestGemma2LayerPrefix(ModelContextTestCase):
     def test_linears_are_named_under_their_layer(self):
         """Quantization configs match per-module targets and ignore lists
         against the checkpoint name, so each layer's linears carry
@@ -114,7 +92,7 @@ class TestGemma2LayerPrefix(_ContextTestCase):
         )
 
 
-class TestGpt2KvHeadsUnderTp(_ContextTestCase):
+class TestGpt2KvHeadsUnderTp(ModelContextTestCase):
     def test_kv_heads_follow_the_rank_share_of_c_attn(self):
         """Each TP rank's c_attn emits its share of the K/V heads; the
         attention layer splits K and V by the same per-rank count."""
