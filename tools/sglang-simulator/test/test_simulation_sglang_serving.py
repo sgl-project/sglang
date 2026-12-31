@@ -29,6 +29,7 @@ class SGLangServingRunner:
         *,
         engine_args=("--disable-overlap-schedule",),
         nnodes=1,
+        module: str = "sglang_simulator.simulation.sglang.launch_server",
     ):
         from sglang.srt.utils.network import (
             get_free_port,
@@ -50,7 +51,7 @@ class SGLangServingRunner:
         cmd = [
             sys.executable,
             "-m",
-            "sglang_simulator.simulation.sglang.launch_server",
+            module,
             "--model-path",
             str(ASSETS / "qwen3-8b"),
             "--sim-config-path",
@@ -231,6 +232,32 @@ def test_blocking_attention_dp_benchmark(tmp_path, monkeypatch):
             "--enable-dp-attention-local-control-broadcast",
         ),
         nnodes=2,
+    )
+    try:
+        metrics = runner.benchmark(tmp_path / "benchmark.json")
+    finally:
+        runner.shutdown()
+
+    assert_decode_metrics(metrics)
+
+
+def test_offline_serving_accepts_native_gpu_execution_flags(tmp_path):
+    runner = SGLangServingRunner(
+        REPLAY_CONFIG,
+        tmp_path,
+        mode="offline",
+        module="sglang_simulator",
+        engine_args=(
+            "--disable-overlap-schedule",
+            "--attention-backend",
+            "fa3",
+            "--sampling-backend",
+            "flashinfer",
+            "--kv-cache-dtype",
+            "fp8_e4m3",
+            "--moe-runner-backend",
+            "triton",
+        ),
     )
     try:
         metrics = runner.benchmark(tmp_path / "benchmark.json")

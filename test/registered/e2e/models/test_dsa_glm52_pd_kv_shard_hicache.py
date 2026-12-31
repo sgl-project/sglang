@@ -39,7 +39,7 @@ FILLER = "The grass is green. The sky is blue. Here we go, there and back again.
 # requires exportable KV buffers from Mooncake's NVLink allocator.
 MOONCAKE_ENV = {
     "MC_FORCE_MNNVL": "true",
-    "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "NVLINK",
+    "SGLANG_CUSTOM_MEM_POOL": "NVLINK",
     "SGLANG_DISAGG_STAGING_BUFFER": "0",
 }
 COMMON_ARGS = [
@@ -50,7 +50,7 @@ COMMON_ARGS = [
     "--max-running-requests",
     "1",
     "--mem-fraction-static",
-    "0.85",
+    "0.88",
     "--kv-cache-dtype",
     "fp8_e4m3",
     "--dsa-prefill-backend",
@@ -228,7 +228,7 @@ ACCURACY_COMMON_ARGS = [
     "--max-running-requests",
     "48",
     "--mem-fraction-static",
-    "0.85",
+    "0.88",
     "--kv-cache-dtype",
     "fp8_e4m3",
     "--dsa-prefill-backend",

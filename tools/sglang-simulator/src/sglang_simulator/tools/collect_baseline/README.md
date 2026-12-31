@@ -48,7 +48,10 @@ is preferred as the normalized arrival timestamp.
 
 Step timing synchronizes the device before and after `Scheduler.run_batch`.
 Attention-DP schedule records include the native forward `step_id`, `attn_dp_size`
-and `attn_dp_rank`, including idle batches. Pipeline-parallel (`--pp-size > 1`)
+and `attn_dp_rank`, including idle batches. To model [CUDA Graph padding](../train_ml_time_predictor/README.md#cuda-graph-buckets),
+read the relevant buckets from `/server_info` before stopping the GPU server.
+
+Pipeline-parallel (`--pp-size > 1`)
 schedule records include `pp_rank` and `pp_size` and write one file per stage
 (for example `TP0-PP0.schedule_batch.jsonl` and `TP0-PP1.schedule_batch.jsonl`).
 All schedule records also include `prefill_count` (matching the simulator's

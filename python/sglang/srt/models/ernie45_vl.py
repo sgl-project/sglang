@@ -15,7 +15,7 @@
 import logging
 from array import array
 from functools import partial
-from typing import Iterable, List, Optional, Tuple, Type
+from typing import Iterable, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -24,14 +24,15 @@ import torch.nn.functional as F
 from einops import rearrange
 from transformers import PretrainedConfig
 
-from sglang.srt.layers.activation import QuickGELU
+from sglang.media_input.vision_grid import vision_position_ids
 from sglang.srt.layers.attention.vision import (
-    VisionAttention,
     VisionAttentionMetadata,
+    VisionEncoderBlockBase,
+    VisionEncoderMLP,
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
+from sglang.srt.layers.linear import ColumnParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -53,71 +54,12 @@ logger = logging.getLogger(__name__)
 # === Vision Encoder === #
 
 
-class Ernie4_5_VisionMLP(nn.Module):
-    def __init__(
-        self,
-        in_features: int,
-        hidden_features: int = None,
-        act_layer: Type[nn.Module] = QuickGELU,
-        quant_config: Optional[QuantizationConfig] = None,
-        prefix: str = "",
-    ):
-        super().__init__()
-        self.fc1 = ColumnParallelLinear(
-            in_features,
-            hidden_features,
-            quant_config=quant_config,
-            prefix=add_prefix("fc1", prefix),
-        )
-        self.act = act_layer()
-        self.fc2 = RowParallelLinear(
-            hidden_features,
-            in_features,
-            quant_config=quant_config,
-            prefix=add_prefix("fc2", prefix),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_parallel, _ = self.fc1(x)
-        x_parallel = self.act(x_parallel)
-        x, _ = self.fc2(x_parallel)
-        return x
+class Ernie4_5_VisionMLP(VisionEncoderMLP):
+    pass
 
 
-class Ernie4_5_VisionBlock(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        num_heads: int,
-        mlp_ratio: float,
-        act_layer: Type[nn.Module] = QuickGELU,
-        norm_layer: Type[nn.Module] = None,
-        quant_config: Optional[QuantizationConfig] = None,
-        prefix: str = "",
-    ) -> None:
-        super().__init__()
-        if norm_layer is None:
-            norm_layer = partial(nn.LayerNorm, eps=1e-6)
-        self.norm1 = norm_layer(dim)
-        self.norm2 = norm_layer(dim)
-        mlp_hidden_dim = int(dim * mlp_ratio)
-
-        self.attn = VisionAttention(
-            embed_dim=dim,
-            num_heads=num_heads,
-            projection_size=dim,
-            use_qkv_parallel=True,
-            flatten_batch=True,
-            quant_config=quant_config,
-            prefix=add_prefix("attn", prefix),
-        )
-        self.mlp = Ernie4_5_VisionMLP(
-            dim,
-            mlp_hidden_dim,
-            act_layer=act_layer,
-            quant_config=quant_config,
-            prefix=add_prefix("mlp", prefix),
-        )
+class Ernie4_5_VisionBlock(VisionEncoderBlockBase):
+    mlp_cls = Ernie4_5_VisionMLP
 
     def forward(
         self,
@@ -393,33 +335,9 @@ class Ernie4_5_VisionTransformer(nn.Module):
     def rot_pos_emb(
         self, grid_thw: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        pos_ids = []
-        for i in range(grid_thw.size(0)):
-            t, h, w = grid_thw[i].tolist()
-            hpos_ids = torch.arange(h).unsqueeze(1).expand(-1, w)
-            wpos_ids = torch.arange(w).unsqueeze(0).expand(h, -1)
-            hpos_ids = (
-                hpos_ids.reshape(
-                    h // self.spatial_merge_size,
-                    self.spatial_merge_size,
-                    w // self.spatial_merge_size,
-                    self.spatial_merge_size,
-                )
-                .permute(0, 2, 1, 3)
-                .flatten()
-            )
-            wpos_ids = (
-                wpos_ids.reshape(
-                    h // self.spatial_merge_size,
-                    self.spatial_merge_size,
-                    w // self.spatial_merge_size,
-                    self.spatial_merge_size,
-                )
-                .permute(0, 2, 1, 3)
-                .flatten()
-            )
-            pos_ids.append(torch.stack([hpos_ids, wpos_ids], dim=-1).repeat(t, 1))
-        pos_ids = torch.cat(pos_ids, dim=0).to(self.device, non_blocking=True)
+        pos_ids = vision_position_ids(grid_thw, self.spatial_merge_size).to(
+            self.device, non_blocking=True
+        )
         max_grid_size = grid_thw[:, 1:].max()
 
         # Use pre-computed cos_sin_cache from RotaryEmbedding

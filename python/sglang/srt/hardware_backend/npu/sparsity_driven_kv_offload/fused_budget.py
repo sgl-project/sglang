@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_MXFP4, QUANT_MODE_MXFP8
 from sglang.srt.utils.common import ceil_div
 
 if TYPE_CHECKING:
@@ -78,12 +79,14 @@ class BudgetPlan:
         prefill_workspace_tokens: int = 0,
         resident_rows: int | None = None,
         uses_fp8_kv: bool = False,
+        shared_decode_pool: bool = False,
     ) -> None:
         resident_rows = request_rows if resident_rows is None else resident_rows
         if not 1 <= resident_rows <= request_rows:
             raise ValueError("Resident rows must be between 1 and request rows.")
         self.request_rows = request_rows
         self.resident_rows = resident_rows
+        self.shared_decode_pool = shared_decode_pool
         self.uses_fp8_kv = uses_fp8_kv
         self.context_len = context_len
         self.num_layers = num_layers
@@ -259,6 +262,20 @@ class BudgetPlan:
         )
         if not indexer_layer_ids:
             raise ValueError("Native LIM requires at least one indexer K layer.")
+        if self.uses_fp8_kv:
+            # The fused FP8 LIM kernel ships with the token-wise recipe:
+            # query/key descales are per-token FP32. The MX recipes
+            # (block-32 E8M0 scales) are untested against it, so refuse them
+            # at startup instead of running mismatched scale layouts.
+            resolved = getattr(index_k_pool, "indexer_quant_mode", None)
+            if resolved in (QUANT_MODE_MXFP8, QUANT_MODE_MXFP4):
+                raise ValueError(
+                    "Fused FP8 sparse KV offload (LIM/CopySFA) supports only "
+                    "the token-wise indexer recipe, but the pool resolved "
+                    f"indexer quant mode {resolved} (mxfp8/fp4_e2m1). Relaunch "
+                    "with --indexer-kv-cache-dtype=fp8_e4m3 or disable "
+                    "SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD."
+                )
         if self.uses_fp8_kv and index_k_pool.kv_cache_dim != self.kv_bytes_per_token:
             raise ValueError("Packed FP8 KV row width does not match the budget plan.")
         key = index_k_pool.get_index_k_buffer(indexer_layer_ids[0])
@@ -301,6 +318,7 @@ def resolve_sparse_kv_budget(
     max_query_width: int = 1,
     prefill_workspace_tokens: int = 0,
     resident_rows: int | None = None,
+    shared_decode_pool: bool = False,
 ) -> BudgetPlan:
     """Resolve and validate native persistent allocations before pool sizing."""
     kv_lora_rank = model_config.kv_lora_rank
@@ -320,12 +338,10 @@ def resolve_sparse_kv_budget(
             index_head_dim=index_head_dim,
             page_size=page_size,
         )
-        if (
-            top_k != 2048
-            or context_len > 262144
-            or copy_sfa_query_heads not in (8, 16, 32, 64, 128)
-        ):
-            raise ValueError("Invalid FP8 KV geometry on arch35.")
+        if top_k != 2048 or copy_sfa_query_heads not in (8, 16, 32, 64, 128):
+            raise ValueError(
+                f"Invalid FP8 KV geometry on arch35: {top_k=}, {copy_sfa_query_heads=}."
+            )
     elif (
         kv_dtype != torch.bfloat16
         or kv_bytes_per_token
@@ -361,6 +377,7 @@ def resolve_sparse_kv_budget(
         index_head_dim=index_head_dim,
         prefill_workspace_tokens=prefill_workspace_tokens,
         uses_fp8_kv=uses_fp8_kv,
+        shared_decode_pool=shared_decode_pool,
     )
 
 

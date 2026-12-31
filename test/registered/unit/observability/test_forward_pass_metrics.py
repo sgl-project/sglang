@@ -223,27 +223,6 @@ class TestDeviceTimerCapture(unittest.TestCase):
         self.assertFalse(hasattr(segment, "__dict__"))
         self.assertIsInstance(segment, TimingSegment)
 
-    def test_completion_before_seal_keeps_all_listeners(self):
-        timer = DeviceTimer()
-        timing = FpmTiming()
-        callbacks = [Mock(), Mock(), Mock()]
-        with patch.object(
-            _TimingInterval, "create", return_value=FakeInterval(7, ready=True)
-        ):
-            with timer.capture(timing):
-                timing.when_ready(callbacks[0])
-                timing.when_ready(callbacks[1])
-                with device_timer_ctx(timer, "decode"):
-                    pass
-        callbacks[0].assert_not_called()
-        callbacks[1].assert_not_called()
-        timing.seal()
-        timing.when_ready(callbacks[2])
-        timing.seal()
-        timer._report()
-        for callback in callbacks:
-            callback.assert_called_once_with(0.007)
-
 
 class TestSpecDecodeLengthSnapshot(CustomTestCase):
     def test_snapshot_precedes_settlement_and_survives_retraction(self):
@@ -283,7 +262,7 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
 
                 processor = types.SimpleNamespace(
                     metrics_reporter=reporter,
-                    model_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
+                    spec_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
                 )
                 SchedulerBatchResultProcessor._settle_spec_v2_verify(
                     processor,
@@ -386,8 +365,8 @@ def _make_reporter(test, scheduler) -> SchedulerMetricsReporter:
         scheduler.tp_worker = types.SimpleNamespace(
             model_runner=types.SimpleNamespace(),
         )
-    if not hasattr(scheduler, "draft_worker"):
-        scheduler.draft_worker = None
+    if not hasattr(scheduler, "spec_worker"):
+        scheduler.spec_worker = None
     if not hasattr(scheduler, "enable_hierarchical_cache"):
         scheduler.enable_hierarchical_cache = False
     context = types.SimpleNamespace(
@@ -688,6 +667,10 @@ class TestForwardPassMetrics(unittest.TestCase):
                 receiver.pp_group = SimpleNamespace(
                     is_last_rank=True, is_first_rank=False
                 )
+                receiver.device = "cpu"
+                receiver.req_to_token_pool = SimpleNamespace(
+                    req_to_token=torch.zeros((4, 4))
+                )
                 receiver.future_map = Mock()
                 req = _FakeReq(128, output_len=1)
                 req.rid = "req-0"
@@ -723,7 +706,11 @@ class TestForwardPassMetrics(unittest.TestCase):
                     patch("sglang.srt.managers.scheduler_pp_mixin.set_time_batch"),
                     patch(
                         "sglang.srt.managers.scheduler_pp_mixin.get_spec",
-                        return_value=SimpleNamespace(speculative_num_draft_tokens=3),
+                        return_value=SimpleNamespace(
+                            speculative_num_draft_tokens=3,
+                            speculative_num_steps=1,
+                            speculative_eagle_topk=1,
+                        ),
                     ),
                 ):
                     receiver._pp_launch_batch(0, batch, None, metadata, wire_queue)

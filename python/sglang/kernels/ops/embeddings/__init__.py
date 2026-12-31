@@ -35,3 +35,24 @@ register_op(
     spec.CUDA_ONLY,
     module="qwen4_ngram",
 )
+register_op(
+    "embeddings.packed_mean_pool",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="mean_pool",
+)
+register_op(
+    "embeddings.weighted_position_embedding", KernelBackend.TRITON, spec.CUDA_ONLY
+)
+register_op(
+    "embeddings.nvfp4_embedding_lookup",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="nvfp4_embedding",
+)
+register_op(
+    "embeddings.nvfp4_embedding_gather_pinned",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="nvfp4_embedding",
+)
