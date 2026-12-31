@@ -1483,6 +1483,17 @@ class Magi2ModalityLinear(nn.Module):
             and (self.weight.numel() == 0 or request_allows("high"))
         )
 
+    def _can_run_npu_mxfp8(self, x: torch.Tensor) -> bool:
+        return (
+            self._npu_quant_scheme == "mxfp8"
+            and len(self._npu_quant_linears) == self.num_modality
+            and x.device.type == "npu"
+            and x.ndim == 2
+            and x.shape[0] > 0
+            and x.dtype == torch.bfloat16
+            and not torch.is_grad_enabled()
+        )
+
     def _scaled_mm_block(
         self,
         x_q_2d: torch.Tensor,
@@ -1785,6 +1796,39 @@ class Magi2ModalityLinear(nn.Module):
             return out.sigmoid() if apply_sigmoid else out
         out = self.forward(x.float(), modality_ids)
         return out.sigmoid() if apply_sigmoid else out
+
+    def forward_prequant_npu_mxfp8(
+        self,
+        qx: torch.Tensor,
+        xs: torch.Tensor,
+        modality_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        lead = qx.shape[:-1]
+        rows = math.prod(lead)
+        self._validate_linear_inputs(rows, qx.shape[-1], modality_ids)
+        if not rows:
+            return qx.new_empty((*lead, self.out_features), dtype=torch.bfloat16)
+        qx_2d = qx.reshape(-1, self.in_features)
+        xs_2d = xs.reshape(qx_2d.shape[0], -1, 2)
+        if self.num_modality == 1 or modality_ids.numel() == 1:
+            modality = (
+                0
+                if self.num_modality == 1 or modality_ids is None
+                else int(modality_ids[0])
+            )
+            return self._npu_quant_linears[modality]((qx_2d, xs_2d)).view(
+                *lead, self.out_features
+            )
+        out = torch.empty(
+            (qx_2d.shape[0], self.out_features),
+            dtype=torch.bfloat16,
+            device=qx.device,
+        )
+        for start, count, modality in modality_runs(modality_ids):
+            out[start : start + count] = self._npu_quant_linears[modality](
+                (qx_2d.narrow(0, start, count), xs_2d.narrow(0, start, count))
+            )
+        return out.view(*lead, self.out_features)
 
     def forward(
         self, x: torch.Tensor, modality_ids: torch.Tensor | None = None

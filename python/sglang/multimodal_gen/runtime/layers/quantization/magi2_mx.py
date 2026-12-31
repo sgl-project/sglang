@@ -133,7 +133,24 @@ class Magi2NpuQuantLinear(nn.Module):
             weight_scale_inv=_pair(scale).transpose(0, 1),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        if isinstance(x, tuple):
+            qx, xs = x
+            if qx.numel() == 0:
+                return qx.new_empty(
+                    (*qx.shape[:-1], self.out_features), dtype=torch.bfloat16
+                )
+            layer = self
+            if self.dense_tables:
+                layer = self._kernel_layer(qx.device)
+            elif self.scheme == "mxfp8":
+                layer = SimpleNamespace(
+                    weight=self.weight.transpose(0, 1),
+                    weight_scale_inv=self.weight_scale_inv.transpose(0, 1),
+                )
+            return self.quant_method.apply(layer, (qx, xs), None)
         if x.numel() == 0:
             return x.new_empty((*x.shape[:-1], self.out_features))
         layer = self
@@ -207,6 +224,9 @@ class Magi2NpuSrtMoE(nn.Module):
             tables is not None or projection_schemes is not None or self.mh_w4a4
         )
         self.chunk_rows = 4096
+        self.offload = offload
+        self._mh_w8a8_prepacked = False
+        self._mh_w13_scales: tuple[torch.Tensor, torch.Tensor] | None = None
         self.mx_activation = self.projection_schemes[1] == _MXFP8
         self.hidden_size = w13.shape[-1]
         self.intermediate_size = w2.shape[-1]
@@ -309,15 +329,49 @@ class Magi2NpuSrtMoE(nn.Module):
         if self.mh_w4a4 or self.mh_packed:
             from sglang.multimodal_gen.runtime.models.dits.magi2_npu import try_mhmoe
 
-            result = try_mhmoe(
-                tokens,
-                ids,
-                topk_weights,
-                self.w13_weight,
-                self.w2_weight,
-                (self.w13_weight_scale, self.w2_weight_scale),
-                kind="w4a4" if self.mh_w4a4 else "w8a8",
-            )
+            if not self.mh_w4a4 and self._mh_w8a8_prepacked:
+                result = try_mhmoe(
+                    tokens,
+                    ids,
+                    topk_weights,
+                    self.w13_weight,
+                    self.w2_weight,
+                    (self._mh_w13_scales, self.w2_weight_scale),
+                    kind="w8a8",
+                    prepacked=True,
+                )
+            else:
+                result = try_mhmoe(
+                    tokens,
+                    ids,
+                    topk_weights,
+                    self.w13_weight,
+                    self.w2_weight,
+                    (self.w13_weight_scale, self.w2_weight_scale),
+                    kind="w4a4" if self.mh_w4a4 else "w8a8",
+                )
+                if (
+                    result is not None
+                    and not self.mh_w4a4
+                    and self.mh_packed
+                    and not self.offload
+                    and not self.host_layout
+                    and not self.dense_tables
+                    and self.w2_weight.device.type == "npu"
+                ):
+                    self.w2_weight.data = (
+                        self.w2_weight.data.transpose(1, 2)
+                        .contiguous()
+                        .view(torch.uint8)
+                    )
+                    self.w2_weight_scale.data = (
+                        self.w2_weight_scale.data.transpose(1, 2)
+                        .flatten(-2)
+                        .contiguous()
+                        .view(torch.uint8)
+                    )
+                    self._mh_w13_scales = self.w13_weight_scale.flatten(-2).unbind(0)
+                    self._mh_w8a8_prepacked = True
             if result is not None:
                 return result
 

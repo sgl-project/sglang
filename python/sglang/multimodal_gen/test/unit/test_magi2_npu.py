@@ -171,3 +171,75 @@ def test_ascend_request_options_are_rejected_elsewhere(monkeypatch, is_npu):
             resolve_cache_dit_request_overrides(raw)
     Magi2BaseSamplingParams(magi2_chunk_count=1)
     resolve_cache_dit_request_overrides({"enable_adaptive_rdt": False})
+
+
+def test_try_mhmoe_prepacked_matches_unpacked_arguments(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits import magi2_npu
+
+    seen = []
+
+    def fake_check(*args):
+        return True
+
+    def fake_execute(*args):
+        seen.append(args)
+        return args[0], None
+
+    monkeypatch.setattr(magi2_npu, "_mh_ops", lambda kind: (fake_check, fake_execute))
+    tokens = torch.randn(4, 512, dtype=torch.bfloat16)
+    ids = torch.zeros(4, 8, dtype=torch.int32)
+    probs = torch.ones(4, 8, dtype=torch.float32) / 8.0
+    w13 = torch.randint(0, 127, (2, 256, 2048, 4), dtype=torch.uint8)
+    w13_s = torch.randint(0, 127, (2, 256, 2048, 2, 2), dtype=torch.uint8)
+    w2 = torch.randint(0, 127, (256, 8, 4), dtype=torch.uint8)
+    w2_s = torch.randint(0, 127, (256, 8, 2, 2), dtype=torch.uint8)
+
+    out_unpacked = magi2_npu.try_mhmoe(tokens, ids, probs, w13, w2, (w13_s, w2_s))
+    w13_scales_pre = w13_s.flatten(-2).unbind(0)
+    w2_pre = w2.transpose(1, 2).contiguous().view(torch.uint8)
+    w2_s_pre = w2_s.transpose(1, 2).flatten(-2).contiguous().view(torch.uint8)
+    out_prepacked = magi2_npu.try_mhmoe(
+        tokens, ids, probs, w13, w2_pre, (w13_scales_pre, w2_s_pre), prepacked=True
+    )
+    assert out_unpacked is not None and out_prepacked is not None
+    assert len(seen) == 2
+    for a, b in zip(seen[0][4:], seen[1][4:]):
+        assert torch.equal(a, b)
+
+
+def test_modality_linear_forward_prequant_npu_mxfp8_slices_runs():
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        Magi2ModalityLinear,
+    )
+
+    layer = Magi2ModalityLinear(in_features=64, out_features=16, num_modality=3)
+    calls = []
+
+    class _RecordLinear(nn.Module):
+        def __init__(self, mod_idx: int):
+            super().__init__()
+            self.mod_idx = mod_idx
+
+        def forward(self, pair):
+            qx, xs = pair
+            calls.append((self.mod_idx, qx.shape, xs.shape))
+            return torch.full(
+                (qx.shape[0], 16), float(self.mod_idx + 1), dtype=torch.bfloat16
+            )
+
+    layer._npu_quant_scheme = "mxfp8"
+    layer._npu_quant_linears.extend(_RecordLinear(i) for i in range(3))
+
+    qx = torch.zeros(5, 64, dtype=torch.uint8)
+    xs = torch.zeros(5, 2, dtype=torch.uint8)
+    ids = torch.tensor([0, 0, 2, 2, 1], dtype=torch.int64)
+    out = layer.forward_prequant_npu_mxfp8(qx, xs, ids)
+    assert out.shape == (5, 16)
+    assert calls == [
+        (0, (2, 64), (2, 1, 2)),
+        (2, (2, 64), (2, 1, 2)),
+        (1, (1, 64), (1, 1, 2)),
+    ]
+    assert torch.equal(out[:2], torch.full((2, 16), 1.0, dtype=torch.bfloat16))
+    assert torch.equal(out[2:4], torch.full((2, 16), 3.0, dtype=torch.bfloat16))
+    assert torch.equal(out[4:], torch.full((1, 16), 2.0, dtype=torch.bfloat16))

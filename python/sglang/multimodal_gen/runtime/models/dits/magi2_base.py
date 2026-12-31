@@ -4165,10 +4165,23 @@ class _MoE(nn.Module):
             and self.shared_gate_up_proj._can_run_fp8(x)
             and self.modality_gate_up_proj._can_run_fp8(x)
         )
+        share_npu_mxfp8 = (
+            not share_fp8
+            and self.split_linear._can_run_npu_mxfp8(x)
+            and self.shared_gate_up_proj._can_run_npu_mxfp8(x)
+            and self.modality_gate_up_proj._can_run_npu_mxfp8(x)
+        )
         x_in = x if x.dtype == torch.bfloat16 else x.bfloat16()
         if share_fp8:
             x_q, x_s = quantize_activation_fp8(x_in)
             split = self.split_linear.forward_prequant_fp8(x_q, x_s, ids, x_bf16=x_in)
+        elif share_npu_mxfp8:
+            from sgl_kernel_npu.operators import quant as npu_quant_ops
+
+            x_q, x_s = npu_quant_ops.dynamic_mx_quant(
+                x_in.contiguous(), dst_type=torch.float8_e4m3fn
+            )
+            split = self.split_linear.forward_prequant_npu_mxfp8(x_q, x_s, ids)
         else:
             split = self.split_linear(x, ids)
         # Preserve the reference expert GEMM shapes and accumulation order.
@@ -4192,6 +4205,10 @@ class _MoE(nn.Module):
                 sh_up = self.shared_gate_up_proj.forward_prequant_fp8(
                     x_q, x_s, ids, x_bf16=x_in
                 )
+            elif share_npu_mxfp8:
+                sh_up = self.shared_gate_up_proj.forward_prequant_npu_mxfp8(
+                    x_q, x_s, ids
+                )
             else:
                 sh_up = self.shared_gate_up_proj(x, ids)
             return _swiglu_linear(self.shared_down_proj, sh_up, ids)
@@ -4200,6 +4217,10 @@ class _MoE(nn.Module):
             if share_fp8:
                 mod_up = self.modality_gate_up_proj.forward_prequant_fp8(
                     x_q, x_s, ids, x_bf16=x_in
+                )
+            elif share_npu_mxfp8:
+                mod_up = self.modality_gate_up_proj.forward_prequant_npu_mxfp8(
+                    x_q, x_s, ids
                 )
             else:
                 mod_up = self.modality_gate_up_proj(x, ids)
