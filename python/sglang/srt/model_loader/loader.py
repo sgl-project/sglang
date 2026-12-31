@@ -469,6 +469,18 @@ def post_load_weights(model: nn.Module) -> None:
     clear_vision_geometry_caches(model)
 
 
+def _check_processed_tensor(name: str, tensor: torch.Tensor, param: torch.Tensor):
+    """Refuse a processed tensor of another layout. Copying packed bytes into a float
+    parameter converts the byte values and, once narrowed, leaves the rest unset."""
+    if tensor.is_floating_point() != param.is_floating_point():
+        raise ValueError(
+            f"Processed tensor '{name}' was saved as {tensor.dtype} "
+            f"{tuple(tensor.shape)}, but this server uses {param.dtype} "
+            f"{tuple(param.shape)}. It was saved for another weight layout, for "
+            "example on another GPU architecture; save the weights again on this one."
+        )
+
+
 def _modules_with_quant_method(model: nn.Module):
     from sglang.srt.lora.layers import BaseLayerWithLoRA
 
@@ -2110,6 +2122,7 @@ class ShardedStateLoader(BaseModelLoader):
                         )
                         state_dict.pop(key)
                         continue
+                    _check_processed_tensor(key, tensor, state_dict[key])
                     # If loading with LoRA enabled, additional padding may
                     # be added to certain parameters. We only load into a
                     # narrowed view of the parameter data.
@@ -2430,6 +2443,13 @@ class PreshardedModelLoader(DefaultModelLoader):
                     (name, tuple(t.shape), str(t.dtype))
                     for name, t in state_dict.items()
                 )
+                # Files hold processed weights; add layouts these shapes do not show.
+                for name, module in meta_model.named_modules():
+                    quant_method = getattr(module, "quant_method", None)
+                    if isinstance(quant_method, QuantizeMethodBase):
+                        layout = quant_method.processed_weight_layout(module)
+                        if layout is not None:
+                            sig_input.append((name, (), layout))
             del meta_model
             return self._hash_structural_signature(sig_input)
         except Exception as e:
@@ -2969,6 +2989,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                 continue
             if r["name"] not in state_dict:
                 continue
+            _check_processed_tensor(r["name"], tensor, state_dict[r["name"]])
             param_data = state_dict[r["name"]].data
             param_shape = state_dict[r["name"]].shape
             for dim, size in enumerate(tensor.shape):
@@ -3765,6 +3786,15 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
             bind_swizzled_blockscales_on_receiver(model)
 
+        if load_config.remote_instance_weight_loader_backend in (
+            RemoteInstanceWeightLoaderBackend.NCCL,
+            RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE,
+        ):
+            # ModelExpress is left out: it may load the raw checkpoint instead.
+            for module, quant_method in _modules_with_quant_method(model):
+                if isinstance(quant_method, QuantizeMethodBase):
+                    quant_method.bind_receiver_layout(module)
+
         if (
             load_config.remote_instance_weight_loader_backend
             == RemoteInstanceWeightLoaderBackend.NCCL
@@ -4051,6 +4081,7 @@ class RemoteModelLoader(BaseModelLoader):
         for key, tensor in weights_iterator:
             if skipped_vision_prefixes and key.startswith(skipped_vision_prefixes):
                 continue
+            _check_processed_tensor(key, tensor, state_dict[key])
             # If loading with LoRA enabled, additional padding may
             # be added to certain parameters. We only load into a
             # narrowed view of the parameter data.

@@ -112,19 +112,31 @@ def _asm_fp4_prequantized_input(
     return x_q.view(torch.float4_e2m1fn_x2), _shuffle_asm_fp4_act_scale(x_scales)
 
 
-# On GPUs that lack the fp4-activation WMMA scale instruction
-# (V_WMMA_SCALE_F32_32X16X128_F4, e.g. gfx1250) the a4w4 (fp4 x fp4) linear GEMM
-# cannot run. aiter.fused_moe runs the MoE as a8w4 there (AITER_FORCE_A8W4, which
-# startup sets on gfx1250); there is currently no working dense a8w4 GEMM for
-# plain nn.Linear on this arch, so the (few) MXFP4-quantized linear layers
-# dequantize their FP4 weights to bf16 once at load and run a plain bf16 GEMM.
-# This trades a little memory for correctness on hardware that cannot execute
-# the fp4 kernel at all.
-# gfx942 (CDNA3, MI300X / MI325X) likewise has no FP4 instances -- the aiter
-# a4w4 triton GEMM asserts "MXFP4 is not available on your device" -- so it uses
-# the same bf16-dequant dense path. (The MoE already runs W4A16 there; see the
-# _use_triton_w4a16 gfx942 gate in quark_w4a4_mxfp4_moe.py.)
-_dequant_linear_to_bf16 = is_gfx1250_supported() or is_gfx942_supported()
+def _dequantizes_linear(device: torch.device) -> bool:
+    """Whether dense MXFP4 linears run as a bf16 GEMM on the GPU that serves them.
+
+    gfx1250 lacks the fp4-activation WMMA scale instruction
+    (V_WMMA_SCALE_F32_32X16X128_F4) and gfx942 (MI300X / MI325X) has no FP4
+    instructions, so neither can run AITER's a4w4 GEMM, and there is no dense a8w4 or
+    a16w4 GEMM to use instead. The few MXFP4 linears are dequantized once at load. (The
+    MoE has its own fallbacks: a8w4 on gfx1250, W4A16 on gfx942.)
+
+    A node may mix architectures, so ask the GPU that holds the weight. A meta or CPU
+    weight belongs to this worker's current GPU.
+    """
+    if not _is_hip:
+        return False
+    index = device.index if device.type == "cuda" else None
+    if index is None:
+        index = torch.cuda.current_device()
+    return is_gfx942_supported(index) or is_gfx1250_supported(index)
+
+
+_DEQUANT_ONLINE_UPDATE_ERROR = (
+    "Online weight updates are not supported while dense Quark MXFP4 linears are "
+    "dequantized for a GPU without an FP4 GEMM: their packed weights are gone after "
+    "loading. Restart the server to serve a new checkpoint."
+)
 
 # MXFP4 (OCP MX FP4 / e2m1) decode table, indexed by the 4-bit code.
 _MXFP4_VALUES = [
@@ -422,14 +434,9 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
             assert layer.weight.dtype == torch.uint8
             assert layer.weight_scale.dtype == torch.uint8
 
-        if _dequant_linear_to_bf16:
+        if _dequantizes_linear(layer.weight.device):
             w = _dequant_mxfp4_to_bf16(layer.weight.data, layer.weight_scale.data)
-            # Store in the activation dtype (bf16 by default) so F.linear matches
-            # x.dtype -- a no-op for bf16, and keeps FP16-activation models working.
-            layer.weight = torch.nn.Parameter(w.to(self.out_dtype), requires_grad=False)
-            # FP4 block scales are folded into the bf16 weight; drop them.
-            layer.weight_scale = None
-            layer.dequantized_bf16 = True
+            self._bind_dequantized_weight(layer, w.to(self.out_dtype))
             return
 
         layer.use_aiter_asm_fp4_gemm = False
@@ -465,6 +472,31 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
             requires_grad=False,
         )
         layer.use_aiter_asm_fp4_gemm = True
+
+    @staticmethod
+    def _bind_dequantized_weight(layer: torch.nn.Module, weight: torch.Tensor) -> None:
+        layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+        # The block scales are folded into the weight.
+        layer.weight_scale = None
+        layer.dequantized_bf16 = True
+        # The updater refuses online updates with this before it writes anything.
+        layer._derived_weight_cache_error = _DEQUANT_ONLINE_UPDATE_ERROR
+
+    def processed_weight_layout(self, layer: torch.nn.Module) -> Optional[str]:
+        if _dequantizes_linear(layer.weight.device):
+            return "quark_mxfp4_dense_dequantized_v1"
+        return None
+
+    def bind_receiver_layout(self, layer: torch.nn.Module) -> None:
+        if not _dequantizes_linear(layer.weight.device):
+            return
+        rows, packed_cols = layer.weight.shape
+        self._bind_dequantized_weight(
+            layer,
+            torch.empty(
+                rows, packed_cols * 2, dtype=self.out_dtype, device=layer.weight.device
+            ),
+        )
 
     def create_weights(
         self,
@@ -882,7 +914,11 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
         if getattr(layer, "dequantized_bf16", False):
             if isinstance(x, tuple):
                 x = x[0]
-            return torch.nn.functional.linear(x, layer.weight, bias)
+            # The activation need not have the model's dtype: DeepSeek's absorbed V
+            # comes out as bf16 in an fp16 model too.
+            return torch.nn.functional.linear(
+                x.to(layer.weight.dtype), layer.weight, bias
+            )
 
         if getattr(layer, "use_aiter_asm_fp4_gemm", False):
             output_shape = None

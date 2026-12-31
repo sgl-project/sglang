@@ -53,6 +53,23 @@ class QuantizeMethodBase(ABC):
         """
         return
 
+    def processed_weight_layout(self, layer: nn.Module) -> Optional[str]:
+        """Name of the layout `process_weights_after_loading` will give this layer.
+
+        Presharded checkpoints store processed weights, but their cache key sees only
+        the parameters `create_weights` made. Return a name when the processed layout
+        also depends on something else, such as the GPU; it becomes part of the key.
+        """
+        return None
+
+    def bind_receiver_layout(self, layer: nn.Module) -> None:
+        """Give a remote-instance receiver's empty parameters the seed's processed layout.
+
+        The receiver copies the seed's processed parameters by name and never runs
+        `process_weights_after_loading`.
+        """
+        return
+
 
 class LinearMethodBase(QuantizeMethodBase):
     """Base class for different (maybe quantized) linear methods."""

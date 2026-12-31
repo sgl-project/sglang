@@ -60,6 +60,14 @@ class QuarkLinearScheme(BaseLinearScheme):
         """
         raise NotImplementedError
 
+    def processed_weight_layout(self, layer: torch.nn.Module) -> Optional[str]:
+        """See ``QuantizeMethodBase.processed_weight_layout``."""
+        return None
+
+    def bind_receiver_layout(self, layer: torch.nn.Module) -> None:
+        """See ``QuantizeMethodBase.bind_receiver_layout``."""
+        return
+
 
 class QuarkMoEScheme(BaseMoEScheme):
     """

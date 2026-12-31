@@ -1368,6 +1368,12 @@ class QuarkLinearMethod(SchemeLinearMethodMixin, LinearMethodBase):
         self.quantization_config = quantization_config
         self.quant_config = quantization_config
 
+    def processed_weight_layout(self, layer: torch.nn.Module) -> Optional[str]:
+        return layer.scheme.processed_weight_layout(layer)
+
+    def bind_receiver_layout(self, layer: torch.nn.Module) -> None:
+        layer.scheme.bind_receiver_layout(layer)
+
 
 class QuarkFusedMoEMethod(FusedMoEMethodBase):
     def __init__(self, quantization_config: QuarkConfig):
