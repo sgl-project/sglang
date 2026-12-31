@@ -467,7 +467,11 @@
     },
     {
       "source": "/diffusion/performance/ring_sp_performance.html",
-      "destination": "/docs/sglang-diffusion/ring_sp_performance"
+      "destination": "/docs/sglang-diffusion/sequence_parallelism"
+    },
+    {
+      "source": "/docs/sglang-diffusion/ring_sp_performance",
+      "destination": "/docs/sglang-diffusion/sequence_parallelism"
     },
     {
       "source": "/diffusion/performance/encoder_parallel.html",
@@ -1062,6 +1066,7 @@
               "docs/advanced_features/llm-d",
               "docs/advanced_features/deterministic_inference",
               "docs/advanced_features/observability",
+              "docs/advanced_features/kv_canary",
               "docs/advanced_features/activation_monitors",
               "docs/advanced_features/model_loading",
               "docs/advanced_features/object_storage",
@@ -1930,7 +1935,7 @@
                   "docs/sglang-diffusion/attention_backends",
                   "docs/sglang-diffusion/fused_kernels",
                   "docs/sglang-diffusion/parallelism",
-                  "docs/sglang-diffusion/ring_sp_performance",
+                  "docs/sglang-diffusion/sequence_parallelism",
                   "docs/sglang-diffusion/encoder_parallel",
                   "docs/sglang-diffusion/dynamic_batching",
                   {

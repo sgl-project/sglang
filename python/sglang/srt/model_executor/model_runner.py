@@ -117,6 +117,10 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     install_megakernel,
 )
 from sglang.srt.kv_canary.api import install_canary
+from sglang.srt.kv_canary.gate import (
+    check_canary_backends,
+    decode_graph_recapture_refusal,
+)
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager, context_tuple
 from sglang.srt.kv_canary.token_oracle.install import install_token_oracle_from_env
 from sglang.srt.layers import deep_gemm_wrapper, model_parallel
@@ -145,6 +149,7 @@ from sglang.srt.layers.offloader import (
     set_offloader,
 )
 from sglang.srt.layers.sampler import create_sampler
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.req_types import sanity_check_mm_pad_shift_value
@@ -159,6 +164,7 @@ from sglang.srt.mem_cache.kv_cache_configurator import (
     logical_token_capacity,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
+from sglang.srt.mem_cache.l2_transfer import register_l2_transfer_side_stream_sms
 from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -408,6 +414,7 @@ class ModelRunner:
     watermark: Optional[WatermarkEngine] = None
     # Set by __init__; a runner is the target's unless built as a draft.
     is_draft_worker: bool = False
+    execution_config: Optional[ModelExecutionConfig] = None
     canary_manager: Optional[CanaryManager] = None
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
@@ -471,6 +478,7 @@ class ModelRunner:
         draft_model_idx: Optional[int] = None,
         draft_attention_backend: Optional[str] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+        execution_config: Optional[ModelExecutionConfig] = None,
     ):
         # Parse args
         self.mem_fraction_static = mem_fraction_static
@@ -484,6 +492,11 @@ class ModelRunner:
         self.dist_port = nccl_port
         self.server_args = server_args
         self.is_draft_worker = is_draft_worker
+        self.execution_config = (
+            execution_config
+            if execution_config is not None
+            else model_execution_config(self.model_role)
+        )
         # The process entry published; a draft runner is not one (it must not
         # clobber the target's config), so only the target checks.
         if not is_draft_worker:
@@ -500,6 +513,12 @@ class ModelRunner:
         # the remote-instance transfer engine is initialized at the top of
         # initialize(), long before the weights are loaded.
         self.draft_load_format = self._resolve_draft_load_format()
+        if self.is_draft_worker:
+            from sglang.srt.arg_groups.mega_moe_hook import (
+                validate_mega_moe_token_budget_for_model,
+            )
+
+            validate_mega_moe_token_budget_for_model(server_args, draft_runner=self)
         self.is_generation = model_config.is_generation
         self.device_timer = None
         self.is_multimodal = model_config.is_multimodal
@@ -946,11 +965,9 @@ class ModelRunner:
             hf_config=self.model_config.hf_config,
             capture_tail_hooks=self.capture_tail_hooks,
             is_draft=self.is_draft_worker,
-            launch_provider=getattr(
-                self.server_args, "_nvidia_megakernel_provider", None
-            ),
+            server_args=self.server_args,
         )
-        allocate_mega_moe_buffers(self.model)
+        allocate_mega_moe_buffers(self.model, forward_stream=self.forward_stream)
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1245,6 +1262,8 @@ class ModelRunner:
         self.init_sampling_pipeline()
 
         self.maybe_init_hisparse_coordinator()
+        if not self.is_draft_worker:
+            register_l2_transfer_side_stream_sms()
 
         self.init_routed_experts_capturer()
         self.init_indexer_capturer()
@@ -1444,6 +1463,7 @@ class ModelRunner:
         self.attn_backend = backends.attn_backend
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
         check_verify_scratch_writers(self)
+        check_canary_backends(self)
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
@@ -1729,7 +1749,7 @@ class ModelRunner:
 
         sync_before_load(model_config=self.model_config, load_config=self.load_config)
 
-        if model_execution_config(self.model_role) is None:
+        if self.execution_config is None:
             from sglang.srt.model_loader.loader import resolve_model_shared_experts
 
             moe_backends = build_moe_backends(self.model_role)
@@ -1737,7 +1757,7 @@ class ModelRunner:
                 shared_experts = resolve_model_shared_experts(
                     self.model_config, self.load_config
                 )
-            self._unresolved_role_config = ModelExecutionConfig(
+            self.execution_config = ModelExecutionConfig(
                 moe_backends=moe_backends,
                 shared_experts=shared_experts,
                 quantization=self.model_config.quantization,
@@ -1855,10 +1875,12 @@ class ModelRunner:
         # Pre-expand RoPE cache before CUDA Graph capture
         reserve_rope_cache_for_long_sequences(self.model, self.model_config)
 
+    @mark_stage(Stage.WEIGHTS)
     def start_startup_weight_load(self) -> None:
         assert self.startup_weight_load is not None
         self.startup_weight_load.start_prefetch()
 
+    @mark_stage(Stage.WEIGHTS)
     def finalize_startup_weight_load(self) -> None:
         """Report readiness only after replacing and validating the sentinels."""
         assert self.startup_weight_load is not None
@@ -1881,9 +1903,9 @@ class ModelRunner:
             return
         if get_parallel().dwdp_size <= 1:
             return
-        from sglang.srt.layers.moe.dwdp import DwdpManager
 
-        manager = DwdpManager(self.server_args)
+        manager_cls = current_platform.get_dwdp_manager_cls()
+        manager = manager_cls(self.server_args)
         set_global_dwdp_manager(manager)
         manager.setup(self.model)
 
@@ -1980,19 +2002,11 @@ class ModelRunner:
 
     def model_context(self):
         """Select this runner's resolved entry and restore prior values on exit, even on error."""
-        return get_model().override(**entry_leaf_values(self._execution_config()))
+        return get_model().override(**entry_leaf_values(self.execution_config))
 
     def weight_update_scope(self):
         """Select this runner's model values for weight restore, loading, and post-processing."""
         return self.model_context()
-
-    # Resolved here, once, only for a runner whose process installed no table
-    # (tools and tests that build a runner without a scheduler).
-    _unresolved_role_config: Optional[ModelExecutionConfig] = None
-
-    def _execution_config(self) -> Optional[ModelExecutionConfig]:
-        entry = model_execution_config(self.model_role)
-        return entry if entry is not None else self._unresolved_role_config
 
     def _load_format_scope(self, load_format: Optional[str]):
         """Make this runner's load format the published one while it loads.
@@ -2080,31 +2094,45 @@ class ModelRunner:
         """Return the model layers used by prefill CUDA graph execution."""
         return compute_attention_and_moe_layers(layer_model)
 
+    def owns_no_decode_graph(self) -> bool:
+        return (
+            self.decode_cuda_graph_runner is None
+            or self.decode_cuda_graph_runner is self.eager_runner
+        )
+
+    def _canary_capture_guard(self, refusal: Optional[str]):
+        if refusal is not None:
+            raise RuntimeError(refusal)
+        if self.canary_manager is None:
+            return contextlib.nullcontext()
+        return self.canary_manager.suspend_checks_for_graph_capture()
+
     @_in_model_scope
+    @mark_stage(Stage.GRAPHS)
     def init_decode_cuda_graph(self):
-        release_decode_cuda_graph(
-            decode_runner=self.decode_cuda_graph_runner, eager_runner=self.eager_runner
-        )
-        self.decode_cuda_graph_runner = None
-        self.decode_cuda_graph_runner = capture_decode_graph(model_runner=self)
-        # Bookkeeping for the PD role switch: mark the graphs as captured (makes
-        # the on-flip capture idempotent) and record the captured bs so it can be
-        # queried via /server_info.
-        self.decode_cuda_graph_captured = self.decode_cuda_graph_runner is not None
-        self.decode_cuda_graph_capture_bs = list(
-            getattr(self.decode_cuda_graph_runner, "capture_bs", []) or []
-        )
+        with self._canary_capture_guard(decode_graph_recapture_refusal(self)):
+            release_decode_cuda_graph(
+                decode_runner=self.decode_cuda_graph_runner,
+                eager_runner=self.eager_runner,
+            )
+            self.decode_cuda_graph_runner = None
+            self.decode_cuda_graph_captured = False
+            self.decode_cuda_graph_capture_bs = []
+            self.decode_cuda_graph_runner = capture_decode_graph(model_runner=self)
+            # Bookkeeping for the PD role switch: mark the graphs as captured (makes
+            # the on-flip capture idempotent) and record the captured bs so it can be
+            # queried via /server_info.
+            self.decode_cuda_graph_captured = self.decode_cuda_graph_runner is not None
+            self.decode_cuda_graph_capture_bs = list(
+                getattr(self.decode_cuda_graph_runner, "capture_bs", []) or []
+            )
 
     def recapture_decode_cuda_graph(self):
         # A spec worker that captures its draft's graphs inside the draft
         # placement scopes leaves the draft runner holding its eager runner in
         # place of a decode graph. Recapturing here runs outside those scopes,
         # and for a draft the capture raises after clearing the eager runner.
-        owns_no_decode_graph = (
-            self.decode_cuda_graph_runner is None
-            or self.decode_cuda_graph_runner is self.eager_runner
-        )
-        if self.is_draft_worker and owns_no_decode_graph:
+        if self.is_draft_worker and self.owns_no_decode_graph():
             return
         self.init_decode_cuda_graph()
 
@@ -2147,6 +2175,7 @@ class ModelRunner:
         self.init_decode_cuda_graph()
 
     @_in_model_scope
+    @mark_stage(Stage.GRAPHS)
     def init_prefill_cuda_graph(self, force_for_draft_worker: bool = False):
         self.prefill_cuda_graph_runner = None
         self.prefill_cuda_graph_runner = capture_prefill_graph(
@@ -2243,6 +2272,7 @@ class ModelRunner:
             kwargs["get_embedding"] = True
         return kwargs
 
+    @mark_stage(Stage.FWD)
     def forward(
         self,
         forward_batch: ForwardBatch,

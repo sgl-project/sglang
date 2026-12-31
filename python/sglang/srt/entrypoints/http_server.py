@@ -654,7 +654,7 @@ def _chat_route_error_response(
 
 
 @app.exception_handler(HTTPException)
-async def validation_exception_handler(request: Request, exc: HTTPException):
+async def http_exception_handler(request: Request, exc: HTTPException):
     """Enrich HTTP exception with status code and other details.
 
     For /v1/responses, emit OpenAI-style nested error envelope:
@@ -2933,7 +2933,7 @@ def _wait_and_warmup(
         delete_directory(get_model().model_path)
 
     if get_observability().debug_tensor_dump_input_file:
-        kill_process_tree(os.getpid())
+        kill_process_tree(os.getpid(), self_exit_code=0)
 
     if launch_callback is not None:
         launch_callback()
