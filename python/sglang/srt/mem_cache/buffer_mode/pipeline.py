@@ -685,6 +685,10 @@ class BufferModePipeline:
             tail = self._swa_tail_pages(pool)
             if tail and len(keys) > tail:
                 pool_keys[pool] = keys[-tail:]
+        if self._cache.backup_skips_swa(snapshot.node_id):
+            # A device-only interior resume point: Full KV only.
+            for component in self._swa_components():
+                pool_keys.pop(component.pool_name, None)
         for spec in self._cache.sidecar_pool_specs:
             source = pool_keys.get(spec.indices_from_pool)
             if source:
@@ -1027,7 +1031,7 @@ class BufferModePipeline:
             # The pool may have become covered since admission (an earlier
             # launch this round, a sibling's ack): nothing left to write
             # retires the intent, not a drop.
-            if launch is None or self._backup_covered(intent, launch[1]):
+            if launch is None or self._backup_covered(launch[1]):
                 self._drop_queue_head(intent_tokens, dropped=False)
                 continue
             device_value, keys_by_pool, transfers = launch
@@ -1067,7 +1071,7 @@ class BufferModePipeline:
         # Do not leave prepared copies deferred across scheduler admission.
         cc.start_writing()
 
-    def _backup_covered(self, intent, keys_by_pool) -> bool:
+    def _backup_covered(self, keys_by_pool) -> bool:
         return all(
             self._pool_covered(pool, keys) for pool, keys in keys_by_pool.items()
         )
@@ -1748,7 +1752,7 @@ class BufferModePipeline:
             )
             self._refetch_staged(f)
             return False
-        self._set_request_device_prefix(req, key, matched_len, node_id)
+        self._set_request_device_prefix(req, matched_len, node_id)
         plan = self._build_staged_prefetch_plan(f, key, matched_len)
         if plan is None:
             self._resolve_device_covered(req)
@@ -1803,7 +1807,7 @@ class BufferModePipeline:
         return head_end
 
     def _set_request_device_prefix(
-        self, req: Req, key: RadixKey, matched_len: int, node_id: NodeId
+        self, req: Req, matched_len: int, node_id: NodeId
     ) -> None:
         req.prefix_len = matched_len
         req.last_node = node_id
@@ -2202,7 +2206,7 @@ class BufferModePipeline:
             # Logical-page KV sharding: the loaded prefix keeps its slots' owners.
             shard_kwargs["rotation_base"] = rotation_base
         insert_result = self._insert_loaded_prefix(
-            state, req, plan, prefix_indices=prefix_indices, **shard_kwargs
+            state, plan, prefix_indices=prefix_indices, **shard_kwargs
         )
         self.ongoing_buffer_load_back[load_back_id] = state
         match = cache.match_prefix(MatchPrefixParams(key=key))
@@ -2321,7 +2325,6 @@ class BufferModePipeline:
     def _insert_loaded_prefix(
         self,
         state: _OngoingBufferLoadBack,
-        req: Req,
         plan: StagedPrefetchPlan,
         *,
         prefix_indices: torch.Tensor,

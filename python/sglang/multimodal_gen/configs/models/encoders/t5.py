@@ -46,8 +46,6 @@ class T5ArchConfig(TextEncoderArchConfig):
             (".qkv_proj", ".q", "q"),
             (".qkv_proj", ".k", "k"),
             (".qkv_proj", ".v", "v"),
-            (".gate_up_proj", ".wi_0", 0),
-            (".gate_up_proj", ".wi_1", 1),
         ]
     )
     _fsdp_shard_conditions: list = field(

@@ -274,6 +274,16 @@ def _masked_standard_layout_choice(
         )
     if mode != "auto":
         return mode == "masked"
+    if (
+        quant_info.is_fp4_experts
+        and runner_config.num_local_experts is not None
+        and runner_config.num_local_experts >= 128
+        and num_rows <= 256
+    ):
+        # High-expert-count W4A8 (e.g. 512E top-10) wastes most of the
+        # [E_local, m_max=256, *] masked slab at small M; compact wins 1.5-4.3x
+        # for M <= 256 while masked wins for large prefill (M > 256).
+        return False
     if _masked_standard_layout_memory_budget_bytes is None or (
         require_all_rank_budget and not _masked_standard_layout_budget_is_all_rank
     ):
@@ -520,10 +530,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         hidden_states_device = running_state["hidden_states_device"]
         hidden_states_shape = running_state["hidden_states_shape"]
         m_indices = runner_input.m_indices
-        trace_deepep_v2_contig = (
-            envs.SGLANG_DEEPEP_V2_TRACE_CONTIG.get()
-            and running_state.get("deepep_v2_expanded", False)
-        )
 
         N = quant_info.w13_weight.size(1)
         K = hidden_states_shape[1]
@@ -532,8 +538,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             scale_block_size = quant_info.w2_block_shape[1]
 
         if all_tokens == 0:
-            if trace_deepep_v2_contig:
-                logger.warning("DeepEP v2 expanded contig runner empty return")
             dispose_tensor(hidden_states)
             dispose_tensor(hidden_states_scale)
             return torch.empty(
@@ -568,9 +572,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             recipe_a=recipe_a,
             recipe_b=recipe_b,
         )
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig gateup GEMM returned")
 
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
@@ -589,13 +590,15 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             and _is_fused_activation_quant_shape(all_tokens, N // 2)
         )
         if not self.config.is_gated:
-            from sglang.kernels.ops.quantization import fp8_kernel as _fk
+            from sglang.kernels.ops.moe.ep_moe_kernels import relu2_contig_post_quant
 
-            relu2(gateup_output, gateup_output, fast_math=False)
             u = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
-            kw = dict(column_major_scales=u, scale_tma_aligned=u, scale_ue8m0=u)
-            down_input_fp8, down_input_scale = _fk.sglang_per_token_group_quant_fp8(
-                gateup_output, scale_block_size, **kw
+            down_input_fp8, down_input_scale = relu2_contig_post_quant(
+                gateup_output,
+                m_indices=m_indices,
+                group_size=scale_block_size,
+                scale_tma_aligned=u,
+                scale_ue8m0=u,
             )
             del gateup_output
         elif fused_bf16_quant:
@@ -793,9 +796,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 )
                 del down_input
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig activation returned")
 
         deepep_v2_expanded = running_state.get("deepep_v2_expanded", False)
         # Folding the row weight into down_input_scale needs a non-power-of-two
@@ -843,9 +843,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             recipe_a=recipe_a_down,
             recipe_b=recipe_b_down,
         )
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig down GEMM returned")
 
         return down_output
 
@@ -968,22 +965,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         w2_scale = quant_info.w2_scale
 
         hidden_states_device = running_state["hidden_states_device"]
-        trace_deepep_v2_masked = envs.SGLANG_DEEPEP_V2_TRACE_MASKED.get()
-        if trace_deepep_v2_masked:
-            logger.warning(
-                "DeepEP v2 masked runner enter: hidden=%s hidden_stride=%s "
-                "scale=%s scale_stride=%s masked_m=%s expected_m=%s",
-                tuple(hidden_states.shape),
-                hidden_states.stride(),
-                (
-                    None
-                    if hidden_states_scale is None
-                    else tuple(hidden_states_scale.shape)
-                ),
-                None if hidden_states_scale is None else hidden_states_scale.stride(),
-                masked_m.detach().cpu().tolist(),
-                expected_m,
-            )
 
         use_mxfp8 = quant_info.use_mxfp8
         scale_block_size = quant_info.block_shape[1] if quant_info.block_shape else 128
@@ -1036,9 +1017,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             recipe_a=recipe_a,
             recipe_b=recipe_b,
         )
-        if trace_deepep_v2_masked:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 masked runner gateup GEMM returned")
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
 
@@ -1089,9 +1067,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 num_real_tokens=num_real_tokens,
                 silu_mul_keep_fp32=self.config.silu_mul_keep_fp32,
             )
-        if trace_deepep_v2_masked:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 masked runner activation returned")
         del gateup_output
 
         # GroupGemm-1
@@ -1148,9 +1123,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             recipe_b=recipe_b_down,
             **gemm_overlap_args_dict,
         )
-        if trace_deepep_v2_masked:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 masked runner down GEMM returned")
         meta_overlap_args = running_state.get("meta_overlap_args", None)
         # Returns (block_m, threshold) only with down-gemm overlap, else None;
         # meta_overlap_args may be set without overlap, so guard the unpack.
@@ -1429,6 +1401,15 @@ def pre_permute_standard_to_deep_gemm(
     )
     m_indices = torch.empty(all_tokens, device=hidden_states_device, dtype=torch.int32)
     src2dst = torch.empty_like(topk_ids, dtype=torch.int32)
+    # Amortize extra CTAs only on large standard EP batches. Use static
+    # shapes: reading the actual padding would synchronize during capture.
+    split_tail = (
+        _is_cuda
+        and num_assignments >= 8192
+        and runner_config.num_experts is not None
+        and runner_config.num_experts > num_experts
+        and get_moe_a2a_backend().is_none()
+    )
     ep_scatter(
         packed_input_source,
         packed_input_source_scale,
@@ -1444,6 +1425,7 @@ def pre_permute_standard_to_deep_gemm(
         quant_block_size=(quant_info.block_shape[1] if quant_info.block_shape else 128),
         expert_alignment=block_e,
         expert_start=expert_start,
+        tail_splits=32 if split_tail else 1,
     )
     # A prequantized input is borrowed: a separate shared expert may still read it.
     if pre_quant is None and packed_input_source is not hidden_states:

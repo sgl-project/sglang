@@ -4,6 +4,7 @@
 
 import inspect
 import logging
+import threading
 from enum import Enum
 from functools import cached_property
 from typing import Dict, List, Optional, Tuple
@@ -93,6 +94,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cpu,
     is_hip,
+    is_mlu,
     is_npu,
     is_sail,
     round_up,
@@ -104,18 +106,28 @@ _is_hip = is_hip()
 _is_sail = is_sail()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+_is_mlu = is_mlu()
 _use_aiter = use_aiter()
+
+if _is_mlu:
+    from sglang.srt.layers.moe.token_dispatcher.mlu import MLUEPDispatcher
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the
 # full message) would otherwise fire once per distinct quant method.
 _deferred_finalize_info_logged = False
 
+_PENDING_FP8_SHARED_LOCK = threading.Lock()
+
 
 def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
     # The LoRA MoE runner applies routed scaling in its own finalize.
     if runner_backend is not None and runner_backend.is_lora():
         return False
+    # KT runs the wrapped method's runner for its GPU experts, so the wrapped
+    # method decides where the scale goes.
+    if isinstance(quant_method, KTEPWrapperMethod):
+        quant_method = quant_method.gpu_method
     return (
         getattr(quant_method, "fuse_routed_scaling_factor_in_topk", False)
         or (
@@ -141,9 +153,15 @@ def _validate_gluon_quant_method(layer, quant_method) -> None:
     if not get_moe_runner_backend().is_gluon():
         return
 
-    from sglang.srt.layers.moe.glm_mxfp4_gluon import (
-        validate_gluon_quant_method,
-    )
+    # Biased experts are GPT-OSS; route non-FP8 ones there too for a message that fits.
+    if isinstance(quant_method, Fp8MoEMethod) or layer.with_bias:
+        from sglang.srt.layers.moe.gpt_oss_fp8_gluon import (
+            validate_gluon_quant_method,
+        )
+    else:
+        from sglang.srt.layers.moe.glm_mxfp4_gluon import (
+            validate_gluon_quant_method,
+        )
 
     validate_gluon_quant_method(layer, quant_method)
 
@@ -175,30 +193,32 @@ def _shard_gguf_expert_weight(
     *,
     loaded_weight: torch.Tensor,
     shard_id: str,
-    w2_weight_type: Optional[int],
+    w2_weight_type: int,
     tp_size: int,
     tp_rank: int,
+    allow_uneven_blocks: bool,
 ) -> torch.Tensor:
-    # A GGUF expert is [out_features, packed in_features bytes]. Gate/up are
-    # column-parallel and shard rows; down is row-parallel and shards the packed axis.
-    if shard_id == "w2":
-        from gguf import GGML_QUANT_SIZES
+    from gguf import GGML_QUANT_SIZES
 
-        shard_dim = 1
-        block_size, type_size = GGML_QUANT_SIZES[w2_weight_type]
-        # Quantized tensors arrive as raw bytes, F16 as elements.
-        align = type_size if loaded_weight.dtype == torch.uint8 else block_size
+    # Gate/up rows and packed down columns must cover the same input channels.
+    block_size, block_bytes = GGML_QUANT_SIZES[w2_weight_type]
+    if shard_id == "w2":
+        if block_bytes % loaded_weight.element_size():
+            raise ValueError(
+                f"Invalid packed dtype {loaded_weight.dtype} for GGUF down projection"
+            )
+        shard_dim, align = 1, block_bytes // loaded_weight.element_size()
     else:
-        shard_dim = 0
-        align = 1
-    full_size = loaded_weight.size(shard_dim)
-    if full_size % (tp_size * align) != 0:
+        shard_dim, align = 0, block_size if allow_uneven_blocks else 1
+    blocks, remainder = divmod(loaded_weight.size(shard_dim), align)
+    if remainder or (not allow_uneven_blocks and blocks % tp_size):
         raise ValueError(
             f"GGUF expert {shard_id} with shape {tuple(loaded_weight.shape)} cannot "
             f"be split into {tp_size} TP shards of whole quant blocks."
         )
-    shard_size = full_size // tp_size
-    return loaded_weight.narrow(shard_dim, tp_rank * shard_size, shard_size).clone()
+    first = blocks * tp_rank // tp_size
+    last = blocks * (tp_rank + 1) // tp_size
+    return loaded_weight.narrow(shard_dim, first * align, (last - first) * align)
 
 
 def _weight_layout_method(layer):
@@ -304,7 +324,9 @@ def create_moe_dispatcher(
             use_fp8_dispatch=output_dtype is DispatcherOutputDtype.FP8,
             activation_scale_block_size=(
                 32
-                if isinstance(quant_method, Fp8MoEMethod) and quant_method.use_mxfp8
+                if isinstance(quant_method, Fp8MoEMethod)
+                and quant_method.use_mxfp8
+                and not quant_method.convert_mxfp8_to_block
                 else 128
             ),
         )
@@ -330,6 +352,8 @@ def create_moe_dispatcher(
             mode=get_mscclpp_mode(),
             output_layout=get_mscclpp_ep_layout(),
         )
+    elif a2a_backend.is_mlu():
+        return MLUEPDispatcher(moe_runner_config)
     else:
         raise NotImplementedError(f"Unsupported a2a backend: {a2a_backend}")
 
@@ -658,9 +682,7 @@ class FusedMoE(torch.nn.Module):
             self.moe_runner_config.silu_mul_keep_fp32 = model_requires_fp32_silu_mul(
                 process_model_config().hf_config
             )
-        nvfp4_deferred = envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get() and isinstance(
-            self.quant_method, ModelOptNvFp4FusedMoEMethod
-        )
+        nvfp4_deferred = isinstance(self.quant_method, ModelOptNvFp4FusedMoEMethod)
         qwen35_fp8_deferred = (
             enable_qwen35_fp8_deferred_finalize
             and isinstance(self.quant_method, Fp8MoEMethod)
@@ -1098,10 +1120,18 @@ class FusedMoE(torch.nn.Module):
             shard_size = expert_data.shape[shard_dim]
 
         if not load_full:
+            if is_bias and not _is_cpu and self.moe_tp_rank != 0:
+                # w2 is row-parallel: the bias is added once after the all-reduce, so only
+                # TP rank 0 keeps it; enforced here rather than trusting each caller.
+                loaded_weight = torch.zeros_like(loaded_weight)
             if self.use_padded_loading:
-                if _is_cpu and is_bias:
-                    shard_dim = 1
+                if is_bias:
+                    # w2 bias is [experts, hidden]: narrow its last dim, not the weight's shard_dim.
+                    shard_dim = expert_data.dim() - 1
                 weight_start = shard_size * self.moe_tp_rank
+                # The w2 bias is not TP-sharded on GPU, so every rank reads it from offset 0.
+                if is_bias and not _is_cpu:
+                    weight_start = 0
                 # Pre-sharded CPU weights are rank-local; do not apply the TP offset again.
                 if _is_cpu and self.use_presharded_weights:
                     weight_start = 0
@@ -1250,18 +1280,20 @@ class FusedMoE(torch.nn.Module):
             return False
 
         key = (expert_id, shard_id)
-        if is_weight:
-            fp8_weight = loaded_weight
-            fp8_scale = self._pending_fp8_shared_scales.pop(key, None)
-            if fp8_scale is None:
-                self._pending_fp8_shared_weights[key] = loaded_weight
-                return True
-        else:
-            fp8_weight = self._pending_fp8_shared_weights.pop(key, None)
-            fp8_scale = loaded_weight
-            if fp8_weight is None:
-                self._pending_fp8_shared_scales[key] = loaded_weight
-                return True
+        # Two loader threads can bring the weight and the scale at the same time.
+        with _PENDING_FP8_SHARED_LOCK:
+            if is_weight:
+                fp8_weight = loaded_weight
+                fp8_scale = self._pending_fp8_shared_scales.pop(key, None)
+                if fp8_scale is None:
+                    self._pending_fp8_shared_weights[key] = loaded_weight
+                    return True
+            else:
+                fp8_weight = self._pending_fp8_shared_weights.pop(key, None)
+                fp8_scale = loaded_weight
+                if fp8_weight is None:
+                    self._pending_fp8_shared_scales[key] = loaded_weight
+                    return True
 
         logging.getLogger(__name__).warning_once(
             "Loading FP8 shared expert weights into FP4 fused MoE weights. "
@@ -1467,29 +1499,55 @@ class FusedMoE(torch.nn.Module):
         is_gguf_weight_type = getattr(param, "is_gguf_weight_type", False)
 
         if is_gguf_weight_type:
-            # Store weight type for this expert
-            param.weight_type = loaded_weight.item()
+            weight_type = loaded_weight.item()
+            if not _is_npu and weight_type != param.weight_type:
+                qweight = self.w2_qweight if shard_id == "w2" else self.w13_qweight
+                if not isinstance(qweight, UninitializedParameter):
+                    raise ValueError(
+                        "Cannot change a materialized GGUF expert's quantization type"
+                    )
+            param.weight_type = weight_type
             return True
 
         if is_gguf_weight:
-            if self.moe_tp_size > 1 and shard_id in ("w1", "w3", "w2"):
-                loaded_weight = _shard_gguf_expert_weight(
-                    loaded_weight=loaded_weight,
-                    shard_id=shard_id,
-                    w2_weight_type=(
-                        self.w2_qweight_type.weight_type if shard_id == "w2" else None
-                    ),
-                    tp_size=self.moe_tp_size,
-                    tp_rank=self.moe_tp_rank,
+            # Validate the incoming shard before TP slicing. Two different global
+            # widths can give the same number of blocks on just one rank.
+            shard_spec = (loaded_weight.shape, loaded_weight.dtype)
+            expected_spec = getattr(param, "gguf_shard_spec", shard_spec)
+            if shard_spec != expected_spec:
+                raise ValueError(
+                    f"GGUF expert {expert_id} {shard_id}: expected {expected_spec}, got {shard_spec}"
                 )
+            if self.moe_tp_size > 1 and shard_id in ("w1", "w3", "w2"):
+                if _is_npu:
+                    # Ascend gathers the hidden dimension during finalization.
+                    shard_size = loaded_weight.size(0) // self.moe_tp_size
+                    loaded_weight = loaded_weight.narrow(
+                        0, self.moe_tp_rank * shard_size, shard_size
+                    ).clone()
+                elif not self.use_presharded_weights:
+                    loaded_weight = _shard_gguf_expert_weight(
+                        loaded_weight=loaded_weight,
+                        shard_id=shard_id,
+                        w2_weight_type=self.w2_qweight_type.weight_type,
+                        tp_size=self.moe_tp_size,
+                        tp_rank=self.moe_tp_rank,
+                        allow_uneven_blocks=param.device.type in ("cuda", "musa"),
+                    )
+                    if isinstance(param, UninitializedParameter):
+                        loaded_weight = loaded_weight.clone()
 
-            # Store in data_container with expert/shard info
-            if not hasattr(param, "expert_data_map"):
-                param.expert_data_map = {}
-
-            key = (expert_id, shard_id)
-            param.expert_data_map[key] = loaded_weight
-            param.data_container.append(loaded_weight)
+            if isinstance(param, UninitializedParameter):
+                if not hasattr(param, "expert_data_map"):
+                    param.expert_data_map = {}
+                param.expert_data_map[expert_id, shard_id] = loaded_weight
+                param.data_container.append(loaded_weight)
+                param.gguf_shard_spec = shard_spec
+            else:
+                target = param.data[expert_id]
+                if shard_id != "w2":
+                    target = target.chunk(2, dim=0)[0 if shard_id == "w1" else 1]
+                target.copy_(loaded_weight)
             return True
 
         return False
@@ -1524,11 +1582,12 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+        if isinstance(method, FusedMoEMethodBase):
             method.maybe_restore_flashinfer_bi_w13_for_load(
                 layer=self,
                 param=param,
             )
-        elif isinstance(method, Fp8MoEMethod) and (self.use_flashinfer_trtllm_moe):
+        if isinstance(method, Fp8MoEMethod) and self.use_flashinfer_trtllm_moe:
             # Drop the GPU mxfp8 shuffle-index cache on every reload for mxfp8 trtllm, trtllm_routed
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 clear_mxfp8_shuffle_index_cache,
@@ -1870,6 +1929,7 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+        if isinstance(method, FusedMoEMethodBase):
             method.maybe_restore_flashinfer_bi_w13_for_load(
                 layer=self,
                 param=param,
@@ -1939,6 +1999,19 @@ class FusedMoE(torch.nn.Module):
             if not is_transposed
             else SHARD_ID_TO_SHARDED_DIM_TRANSPOSE[shard_id]
         )
+
+        # Fused checkpoints (gpt-oss HF format) hold every global expert in one tensor;
+        # under EP keep only the experts stored on this rank.
+        if (
+            self.moe_ep_size > 1
+            and loaded_weight.shape[0] == self._num_global_routed
+            and expert_data.shape[0] == self._num_local_routed
+        ):
+            loaded_weight = loaded_weight.narrow(
+                0,
+                self._expert_storage_rank * self._num_local_routed,
+                self._num_local_routed,
+            )
 
         # Case model weights
         if "weight" in weight_name:
@@ -2234,51 +2307,31 @@ class FusedMoE(torch.nn.Module):
         for name, param in list(self.named_parameters()):
             is_gguf_weight = getattr(param, "is_gguf_weight", False)
 
-            if is_gguf_weight and isinstance(param, UninitializedParameter):
+            if is_gguf_weight:
                 data_container = getattr(param, "data_container", [])
                 expert_data_map = getattr(param, "expert_data_map", {})
                 tensor_shape = getattr(param, "tensor_shape", None)
 
                 if data_container and tensor_shape:
-                    # Determine the structure from expert_data_map
-                    num_experts = tensor_shape[0]
-
-                    # Collect weights by expert
-                    expert_weights = {}
-                    for (expert_id, shard_id), weight in expert_data_map.items():
-                        if expert_id not in expert_weights:
-                            expert_weights[expert_id] = {}
-                        expert_weights[expert_id][shard_id] = weight
-
-                    # Build the full tensor
+                    # Index by local expert ID so a missing shard cannot shift
+                    # the weights addressed by inference or a later update.
+                    experts = range(tensor_shape[0])
                     if "w13" in name:
-                        # w13 is gate+up fused
                         weight_list = []
-                        for e in range(num_experts):
-                            if e in expert_weights:
-                                w1 = expert_weights[e].get("w1")
-                                w3 = expert_weights[e].get("w3")
-
-                                if w1 is not None and w3 is not None:
-                                    fused = torch.cat([w1, w3], dim=0)
-                                    weight_list.append(fused)
-
-                        if weight_list:
-                            stacked = torch.stack(weight_list, dim=0)
-                            param.materialize(stacked.shape, dtype=stacked.dtype)
-                            param.data.copy_(stacked)
+                        for e in experts:
+                            gate = expert_data_map[e, "w1"]
+                            up = expert_data_map[e, "w3"]
+                            weight_list.append(torch.cat((gate, up), dim=0))
                     elif "w2" in name:
-                        # w2 is down projection
-                        weight_list = []
-                        for e in range(num_experts):
-                            if e in expert_weights and "w2" in expert_weights[e]:
-                                w2_weight = expert_weights[e]["w2"]
-                                weight_list.append(w2_weight)
-
-                        if weight_list:
-                            stacked = torch.stack(weight_list, dim=0)
-                            param.materialize(stacked.shape, dtype=stacked.dtype)
-                            param.data.copy_(stacked)
+                        weight_list = [expert_data_map[e, "w2"] for e in experts]
+                    else:
+                        continue
+                    stacked = torch.stack(weight_list, dim=0)
+                    if isinstance(param, UninitializedParameter):
+                        param.materialize(stacked.shape, dtype=stacked.dtype)
+                    param.data.copy_(stacked)
+                    data_container.clear()
+                    expert_data_map.clear()
 
 
 @register_custom_op(out_shape="hidden_states")
