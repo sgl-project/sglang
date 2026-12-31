@@ -357,7 +357,7 @@ jobs:
     with:
       ref: ${{ inputs.ref || '' }}
       use_image_sglang: ${{ inputs.use_image_sglang || false }}
-      runner: linux-aarch64-a3-2-
+      runner: linux-aarch64-a3-800i-sglang-karc-fed-2
       test_type: 'accuracy'
       test_suite: nightly-acc-test-2-npu-a3
       is_nightly_pipeline_job: true
