@@ -344,8 +344,8 @@ def _one_real_kv_source(
     return RealKvSource(
         tensor=tensor,
         page_size=1,
-        num_bytes_per_token=num_bytes,
-        read_bytes=read_bytes,
+        token_stride_bytes=num_bytes,
+        read_bytes_per_segment=read_bytes,
     )
 
 
