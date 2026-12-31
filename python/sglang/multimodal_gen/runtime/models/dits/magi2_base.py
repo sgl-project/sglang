@@ -3585,6 +3585,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
     projection_pipeline = None
     _expert_prefetch = None
+    expert_stream = None
     _prefetched_cache_step = None
 
     def configure_projection_prefetch(self):
@@ -3605,11 +3606,15 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         return self.projection_pipeline is None or ".moe_mlp.experts." in name
 
     def validate_weight_update_source(self, *, weights_path):
+        if self.expert_stream is not None:
+            raise ValueError("Restart MAGI-2 to replace streamed expert weights")
         if self.projection_pipeline is not None:
             raise ValueError("Restart MAGI-2 to replace packed projection shards")
         super().validate_weight_update_source(weights_path=weights_path)
 
     def validate_lora_layers(self, layer_names):
+        if self.expert_stream is not None:
+            raise ValueError("Disable MAGI-2 expert streaming to apply LoRA")
         if self.projection_pipeline is not None:
             raise ValueError(
                 "Restart MAGI-2 with projection prefetch disabled to apply LoRA"
@@ -4489,15 +4494,17 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 rope_fn=_rope,
             )
         try:
-            prefetch = self._expert_prefetch
-            with (
-                prefetch.run(x.device)
-                if prefetch is not None
-                and x.is_cuda
-                and not torch.compiler.is_compiling()
-                and not _is_graph_mode()
-                else nullcontext()
+            prefetch = self._expert_prefetch or self.expert_stream
+            if prefetch is not None and (
+                not x.is_cuda or torch.compiler.is_compiling() or _is_graph_mode()
             ):
+                # Streamed BF16 experts have no resident fallback.
+                if self.expert_stream is not None:
+                    raise RuntimeError(
+                        "MAGI-2 BF16 expert streaming requires eager CUDA"
+                    )
+                prefetch = None
+            with prefetch.run(x.device) if prefetch is not None else nullcontext():
                 blocks = self.blocks
                 if self._prefetched_cache_step is not None:
                     # Cache-DiT wraps the whole stack in one block during forward.

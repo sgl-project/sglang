@@ -8,6 +8,7 @@ import os
 import pickle
 import queue
 import re
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -1732,6 +1733,35 @@ def _split_expert_plan(model, plan, state):
     return other, items
 
 
+def _stream_expert_plan(model, plan, *, device, direct_io, heads_per_slot, num_slots):
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_streaming import (
+        Magi2ExpertStream,
+    )
+
+    resident, items = _split_expert_plan(model, plan, model.state_dict())
+    tables = defaultdict(dict)
+    for item in items:
+        tables[item.experts][item.name] = item
+    # Execution order differs from file order, and a head can span two shards.
+    pairs = []
+    for index in sorted(model.config.moe_layers):
+        experts = model.blocks[index].mlp.moe_mlp.experts
+        pair = tables[experts]
+        pairs.append((pair["w13_weight"], pair["w2"]))
+    stream = Magi2ExpertStream(
+        pairs,
+        device=device,
+        direct_io=direct_io,
+        heads_per_slot=heads_per_slot,
+        num_slots=num_slots,
+    )
+    model.expert_stream = stream
+    for experts in tables:
+        experts._maybe_release_bf16_weights(True)
+        experts.expert_stream = stream
+    return resident
+
+
 def _load_cpu_packed_plan(
     model: Magi2BaseDiT,
     plan: dict[str, list[_BaseTensorReadSpec]],
@@ -2262,6 +2292,17 @@ def _gptq_placement(model, budget: int) -> tuple[bool, bool]:
     return dense > budget, dense + packed > budget
 
 
+def _stream_bf16_experts(prefetch: bool, tier: Magi2BaseTierSpec | None) -> bool:
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    return (
+        prefetch
+        and (tier is None or not tier.quantizes_weights)
+        and current_platform.is_cuda()
+        and current_platform.device_shares_host_memory()
+    )
+
+
 def load_magi2_base_dit(
     *,
     component_path: str,
@@ -2273,6 +2314,8 @@ def load_magi2_base_dit(
     tier_spec: Magi2BaseTierSpec | None = None,
     auto_gptq_offload: bool = False,
     expert_prefetch: bool = False,
+    expert_heads_per_slot: int | None = None,
+    expert_slots: int | None = None,
     pin_cpu_memory: bool = True,
     dense_dir: str | None = None,
     quantization: str | None = None,
@@ -2330,11 +2373,31 @@ def load_magi2_base_dit(
                 "ModelSlim uses the checkpoint recipe. Remove the online quantization override."
             )
     arch = config.arch_config
+    stream_experts = _stream_bf16_experts(expert_prefetch, resolved_tier)
+    if not stream_experts and (
+        expert_heads_per_slot is not None or expert_slots is not None
+    ):
+        raise ValueError(
+            "MAGI-2 expert slots require --layerwise-prefetch-size experts=1 "
+            "with BF16 weights on a shared-memory CUDA device"
+        )
     shard = Magi2ExpertShard.from_group(
         ep_group=ep_group,
         num_heads=arch.moe_num_heads,
         num_experts=arch.moe_num_experts,
     )
+    if stream_experts and (
+        device.type != "cuda"
+        or sys.platform != "linux"
+        or shard.ep_size != 1
+        or pack_experts
+        or quantizer is not None
+        or (resolved_tier is not None and resolved_tier.name != "bf16_lossless")
+    ):
+        raise ValueError(
+            "MAGI-2 expert streaming requires unpacked lossless BF16 and a single "
+            "CUDA GPU with shared host memory on Linux"
+        )
     projection_prefetch = (
         current_platform.is_npu() and envs.SGLANG_MAGI2_PROJECTION_PREFETCH
     )
@@ -2673,10 +2736,19 @@ def load_magi2_base_dit(
         )
         return model.eval().requires_grad_(False)
 
+    if stream_experts:
+        plan = _stream_expert_plan(
+            model,
+            plan,
+            device=device,
+            direct_io=direct_io,
+            heads_per_slot=expert_heads_per_slot,
+            num_slots=expert_slots,
+        )
     model.to_empty(device=device)
     model.post_load_weights()
     state = model.state_dict()
-    num_tensors = len(state)
+    num_tensors = sum(map(len, plan.values())) if stream_experts else len(state)
     if tp is not None:
         # Every rank must finish its local slices before EP broadcasts start.
         with checkpoint_metadata_check(vote_device, vote_group):
@@ -3220,6 +3292,24 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             raise ValueError("MAGI-2 DiT TP currently supports BF16 only")
         from sglang.multimodal_gen.runtime.platforms import current_platform
 
+        # Streamed experts have separate buffers from the layerwise DiT weights.
+        prefetch, *_ = server_args.layerwise_tuning_for("experts", dit_group=False)
+        if prefetch not in (0, 1):
+            raise ValueError(
+                "MAGI-2 supports --layerwise-prefetch-size experts=0 or experts=1"
+            )
+        if _stream_bf16_experts(bool(prefetch), tier):
+            if server_args.num_gpus != 1 or server_args.use_fsdp_inference:
+                raise ValueError(
+                    "MAGI-2 BF16 expert streaming requires one GPU without FSDP"
+                )
+            if server_args.enable_torch_compile or server_args.lora_paths:
+                raise ValueError(
+                    "Disable torch.compile and LoRA for MAGI-2 expert streaming"
+                )
+            server_args.require_component_resident(
+                component_name, feature_name="MAGI-2 expert streaming"
+            )
         layerwise = server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
         gptq = tier is not None and tier.expert_fmt == "gptq_int4"
         auto_gptq = gptq and server_args.explicit_residency_mode(component_name) is None
@@ -3283,15 +3373,11 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         if hybrid is not None and quantization == "mxfp8":
             # A whole-model CPU move would undo the permanent block placement.
             self._native_load_manages_placement = True
-        # Streamed experts have separate buffers from the layerwise DiT weights.
-        prefetch, *_ = server_args.layerwise_tuning_for("experts", dit_group=False)
-        if prefetch not in (0, 1):
-            raise ValueError(
-                "MAGI-2 supports --layerwise-prefetch-size experts=0 or experts=1"
-            )
         model = load_magi2_base_dit(
             auto_gptq_offload=auto_gptq,
             expert_prefetch=bool(prefetch),
+            expert_heads_per_slot=server_args.pipeline_config.magi2_expert_heads_per_slot,
+            expert_slots=server_args.pipeline_config.magi2_expert_slots,
             pin_cpu_memory=server_args.pin_cpu_memory,
             dense_dir=server_args.component_paths.get("dense"),
             hybrid_residency=hybrid,

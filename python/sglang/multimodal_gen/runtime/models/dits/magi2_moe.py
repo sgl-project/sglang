@@ -792,6 +792,7 @@ class Magi2MultiHeadExperts(nn.Module):
     ) -> None:
         super().__init__()
         self._npu_srt_moe = None
+        self.expert_stream = None
         self.fp32_combine = fp32_combine
         self.num_heads = num_heads
         self.num_experts_per_head = num_experts_per_head
@@ -1031,6 +1032,17 @@ class Magi2MultiHeadExperts(nn.Module):
             (stop - start) * per_head,
         )
 
+    @contextmanager
+    def _unfused_head_weights(self, head: int):
+        if self.expert_stream is None:
+            w13, w2 = self.head_weights(head)
+            yield w13[:, ::2], w13[:, 1::2], w2
+        else:
+            # Checkpoints store contiguous gate and up halves per expert.
+            with self.expert_stream.acquire(self, head) as (w13, w2):
+                gates, ups = w13.chunk(2, dim=1)
+                yield gates, ups, w2
+
     def _unfused(self, tokens, ids, weights):
         """Preserve the base model's rounding through each expert and the reduction."""
         n = self.num_heads
@@ -1043,22 +1055,25 @@ class Magi2MultiHeadExperts(nn.Module):
             inputs = tokens[head::n].index_select(0, rows)
             values = torch.empty_like(inputs)
             counts = torch.bincount(local, minlength=self.num_experts_per_head).tolist()
-            w13, w2 = self.head_weights(head)
-            start = 0
-            for expert, count in enumerate(counts):
-                if not count:
-                    continue
-                part = slice(start, start + count)
-                w = w13[expert]
-                gate = F.linear(inputs[part], w[::2]).float().clamp(max=SWIGLU7_LIMIT)
-                up = (
-                    F.linear(inputs[part], w[1::2])
-                    .float()
-                    .clamp(-SWIGLU7_LIMIT, SWIGLU7_LIMIT)
-                )
-                activation = gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1)
-                values[part] = F.linear(activation.to(tokens.dtype), w2[expert])
-                start += count
+            with self._unfused_head_weights(head) as (gates, ups, down):
+                start = 0
+                for expert, count in enumerate(counts):
+                    if not count:
+                        continue
+                    part = slice(start, start + count)
+                    gate = (
+                        F.linear(inputs[part], gates[expert])
+                        .float()
+                        .clamp(max=SWIGLU7_LIMIT)
+                    )
+                    up = (
+                        F.linear(inputs[part], ups[expert])
+                        .float()
+                        .clamp(-SWIGLU7_LIMIT, SWIGLU7_LIMIT)
+                    )
+                    activation = gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1)
+                    values[part] = F.linear(activation.to(tokens.dtype), down[expert])
+                    start += count
             probs = weights[head::n].flatten()[order]
             # Invert the expert-major permutation. Sorting each token's positions
             # gives expert ID order without competing CUDA index_add_ updates.
@@ -1081,8 +1096,12 @@ class Magi2MultiHeadExperts(nn.Module):
         # Explicit online MX conversion has already released the BF16 tables.
         if self._npu_srt_moe is not None:
             return self._npu_srt_moe(tokens, topk_ids, topk_weights)
-        if self.fp32_combine and not (
-            (tokens.is_cuda or tokens.device.type == "npu") and request_allows("high")
+        if self.expert_stream is not None or (
+            self.fp32_combine
+            and not (
+                (tokens.is_cuda or tokens.device.type == "npu")
+                and request_allows("high")
+            )
         ):
             return self._unfused(tokens, topk_ids, topk_weights)
         heads_per_call = 1 if tokens.device.type == "npu" else self.heads_per_call
@@ -2510,6 +2529,8 @@ class Magi2MultiHeadMoE(nn.Module):
         """Fused routing and grouped expert GEMMs, or None for the unfused path.
         Same math in bf16 with fp32 accumulation, but not the summation order of
         ``fused_experts``, so only requests that allow lossless run it."""
+        if self.experts.expert_stream is not None:
+            return None
         fp4 = self.experts._blackwell_fp4
         if fp4 is not None:
             if not request_allows("high"):
