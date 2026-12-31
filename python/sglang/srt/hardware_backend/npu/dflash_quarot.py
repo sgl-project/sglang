@@ -20,12 +20,13 @@ import json
 import logging
 import os
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+import msgspec
 import torch
 from safetensors import safe_open
 
@@ -46,8 +47,7 @@ _CHECKPOINT_WEIGHT_INDEX_SUFFIXES = (
 )
 
 
-@dataclass(frozen=True)
-class DFlashQuaRotConfig:
+class DFlashQuaRotConfig(msgspec.Struct, frozen=True):
     rotation_path: str
     hidden_size: int
     target_model_path: str
@@ -289,6 +289,61 @@ def _extract_explicit_global_rotation_relpath(description: dict) -> Optional[str
     return None
 
 
+def _extract_inline_modelslim_description(
+    draft_model_config,
+    *,
+    draft_path: Optional[Path] = None,
+) -> Optional[dict]:
+    """Return populated inline ModelSlim quantization metadata if present.
+
+    Matches ``model_loader/weight_utils.py``: when ``hf_config`` (or
+    ``config.json``) carries populated inline ModelSlim quantization metadata
+    (keys beyond ``quant_method``), the production loader uses it directly
+    without requiring a ``quant_model_description.json`` sidecar.
+    """
+    from sglang.srt.model_loader.checkpoint_quantization import (
+        resolve_checkpoint_quant_spec,
+    )
+
+    draft_quant_method = getattr(draft_model_config, "quantization", None)
+    candidates = []
+    for attr in ("hf_config", "hf_text_config"):
+        cfg = getattr(draft_model_config, attr, None)
+        if cfg is not None:
+            candidates.append(cfg)
+    if not candidates and draft_path is not None:
+        config_json = draft_path / "config.json"
+        if config_json.is_file():
+            loaded = _read_json_dict(config_json)
+            if loaded is not None:
+                candidates.append(loaded)
+
+    for candidate in candidates:
+        declared_method = None
+        inline_cfg = None
+        try:
+            spec = resolve_checkpoint_quant_spec(candidate)
+            if spec is not None:
+                declared_method = spec.declared_method
+                inline_cfg = spec.config
+        except TypeError:
+            raw_quant = getattr(candidate, "quantization_config", None)
+            if isinstance(raw_quant, Mapping):
+                inline_cfg = dict(raw_quant)
+                method = inline_cfg.get("quant_method")
+                declared_method = method if isinstance(method, str) else None
+        if not isinstance(inline_cfg, dict):
+            continue
+        is_modelslim = (
+            declared_method == "modelslim"
+            or draft_quant_method == "modelslim"
+            or "is_rot_used" in inline_cfg
+        )
+        if is_modelslim and bool(inline_cfg.keys() - {"quant_method"}):
+            return inline_cfg
+    return None
+
+
 def _inspect_draft_quarot_state(
     draft_model_config,
     *,
@@ -306,57 +361,70 @@ def _inspect_draft_quarot_state(
     if draft_model_config is None:
         return "unrotated"
     model_path_str = getattr(draft_model_config, "model_path", None)
-    if not isinstance(model_path_str, str) or not model_path_str:
-        return "unrotated"
+    has_model_path = isinstance(model_path_str, str) and bool(model_path_str)
 
-    raw_path = Path(model_path_str)
-    is_local_dir = raw_path.is_dir()
+    raw_path = Path(model_path_str) if has_model_path else None
+    is_local_dir = raw_path is not None and raw_path.is_dir()
     revision = getattr(draft_model_config, "revision", None)
     draft_path = (
         raw_path.resolve(strict=True)
         if is_local_dir
-        else _resolve_local_model_dir(
-            draft_model_config, download_dir=download_dir
+        else (
+            _resolve_local_model_dir(
+                draft_model_config, download_dir=download_dir
+            )
+            if has_model_path
+            else None
         )
     )
 
-    desc_path = (
-        draft_path / "quant_model_description.json"
-        if draft_path is not None
-        else None
+    inline_desc = _extract_inline_modelslim_description(
+        draft_model_config, draft_path=draft_path
     )
-    if desc_path is not None and desc_path.is_file():
-        desc = _read_json_dict(desc_path)
-        if desc is None:
-            return "unverified"
-    elif is_local_dir:
-        return "unrotated"
+    if inline_desc is not None:
+        desc = inline_desc
     else:
-        fetched_desc, desc_status = _try_fetch_hf_repo_file(
-            repo_id=model_path_str,
-            filename="quant_model_description.json",
-            revision=revision,
-            download_dir=download_dir,
+        if not has_model_path:
+            return "unrotated"
+        desc_path = (
+            draft_path / "quant_model_description.json"
+            if draft_path is not None
+            else None
         )
-        if desc_status == "found" and fetched_desc is not None:
-            desc = _read_json_dict(fetched_desc)
+        if desc_path is not None and desc_path.is_file():
+            desc = _read_json_dict(desc_path)
             if desc is None:
                 return "unverified"
-            draft_path = fetched_desc.parent.resolve(strict=True)
-        elif desc_status == "not_found":
+        elif is_local_dir:
             return "unrotated"
         else:
-            # Offline, read-only cache, or Hub error: only infer unrotated when
-            # a complete local weight snapshot exists without a QuaRot artifact.
-            if (
-                _snapshot_has_checkpoint_weights(draft_path)
-                and not (draft_path / _DEFAULT_QUAROT_RELPATH).is_file()
-            ):
+            fetched_desc, desc_status = _try_fetch_hf_repo_file(
+                repo_id=model_path_str,
+                filename="quant_model_description.json",
+                revision=revision,
+                download_dir=download_dir,
+            )
+            if desc_status == "found" and fetched_desc is not None:
+                desc = _read_json_dict(fetched_desc)
+                if desc is None:
+                    return "unverified"
+                draft_path = fetched_desc.parent.resolve(strict=True)
+            elif desc_status == "not_found":
                 return "unrotated"
-            return "unverified"
+            else:
+                # Offline, read-only cache, or Hub error: only infer unrotated when
+                # a complete local weight snapshot exists without a QuaRot artifact.
+                if (
+                    _snapshot_has_checkpoint_weights(draft_path)
+                    and not (draft_path / _DEFAULT_QUAROT_RELPATH).is_file()
+                ):
+                    return "unrotated"
+                return "unverified"
 
     if desc.get("is_rot_used") is not True:
         return "unrotated"
+    if not has_model_path:
+        return "unverified"
 
     explicit_rel = _extract_explicit_global_rotation_relpath(desc)
     draft_rot_path: Optional[Path] = None

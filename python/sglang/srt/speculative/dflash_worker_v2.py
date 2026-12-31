@@ -228,6 +228,66 @@ def _unit_scale_on_hip(scale):
     return 1.0 if scale is None and is_hip() else scale
 
 
+def rotate_hidden_for_eager_sampling_head(
+    draft_model,
+    *,
+    hidden_states: torch.Tensor,
+    lm_head,
+    sampling_lm_head,
+) -> torch.Tensor:
+    """Rotate hidden states only when eager sampling borrows the target head."""
+    draft_config = getattr(draft_model, "draft_config", None)
+    if (
+        not getattr(draft_config, "has_own_lm_head", False)
+        and lm_head is sampling_lm_head
+        and hasattr(draft_model, "rotate_hidden_for_target_lm_head")
+    ):
+        return draft_model.rotate_hidden_for_target_lm_head(hidden_states)
+    return hidden_states
+
+
+def build_draft_noise_embedding(
+    *,
+    draft_model,
+    full_embed_gpu: Optional[torch.Tensor],
+    noise_embed_scale: float,
+    block_ids: torch.Tensor,
+    draft_block_size: int,
+    embed_module,
+) -> torch.Tensor:
+    """Assemble draft noise embeddings while keeping standalone masks in target space under QuaRot."""
+    bs = int(block_ids.shape[0])
+    draft_ids = block_ids[:, :draft_block_size]
+    draft_mask_embedding = getattr(draft_model, "mask_embedding", None)
+    if draft_mask_embedding is not None:
+        anchor_ids = block_ids[:, :1]
+        if full_embed_gpu is not None:
+            anchor_embed = torch.nn.functional.embedding(anchor_ids, full_embed_gpu)
+        else:
+            anchor_embed = embed_module(anchor_ids)
+        if noise_embed_scale != 1.0:
+            anchor_embed = anchor_embed * noise_embed_scale
+        mask_vec = draft_mask_embedding.to(anchor_embed.dtype)
+        if getattr(draft_model, "embed_tokens", None) is None and hasattr(
+            draft_model, "rotate_hidden_for_target_lm_head"
+        ):
+            mask_vec = draft_model.rotate_hidden_for_target_lm_head(
+                mask_vec.unsqueeze(0)
+            )
+        mask_embeds = mask_vec.view(1, 1, -1).expand(bs, draft_block_size - 1, -1)
+        return torch.cat((anchor_embed, mask_embeds), dim=1)
+
+    if full_embed_gpu is not None:
+        # A borrowed embedding may use target-wide collectives, while
+        # other DP replicas are idle or looking up different token IDs.
+        noise_embedding = torch.nn.functional.embedding(draft_ids, full_embed_gpu)
+    else:
+        noise_embedding = embed_module(draft_ids)
+    if noise_embed_scale != 1.0:
+        noise_embedding = noise_embedding * noise_embed_scale
+    return noise_embedding
+
+
 class _DflashDraftSampler:
     """Capture-safe greedy argmax over a dense LM head, run inside the draft
     cuda graph so draft sampling is captured and counted in fwd_occupancy.
@@ -2706,15 +2766,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         if hidden_states.numel() == 0:
             return torch.empty((0,), dtype=torch.long, device=hidden_states.device)
 
-        draft_config = getattr(self.draft_model, "draft_config", None)
-        if (
-            not getattr(draft_config, "has_own_lm_head", False)
-            and lm_head is self._sampling_lm_head
-            and hasattr(self.draft_model, "rotate_hidden_for_target_lm_head")
-        ):
-            hidden_states = self.draft_model.rotate_hidden_for_target_lm_head(
-                hidden_states
-            )
+        hidden_states = rotate_hidden_for_eager_sampling_head(
+            self.draft_model,
+            hidden_states=hidden_states,
+            lm_head=lm_head,
+            sampling_lm_head=self._sampling_lm_head,
+        )
 
         if not is_dense_head_weight(getattr(lm_head, "weight", None)):
             return self._greedy_sample_from_quantized_head(
@@ -4881,43 +4938,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_block_size: int,
         embed_module,
     ) -> torch.Tensor:
-        bs = int(block_ids.shape[0])
-        draft_ids = block_ids[:, :draft_block_size]
-        draft_mask_embedding = getattr(self.draft_model, "mask_embedding", None)
-        if draft_mask_embedding is not None:
-            anchor_ids = block_ids[:, :1]
-            if self._full_embed_gpu is not None:
-                anchor_embed = torch.nn.functional.embedding(
-                    anchor_ids, self._full_embed_gpu
-                )
-            else:
-                anchor_embed = embed_module(anchor_ids)
-            if self._noise_embed_scale != 1.0:
-                anchor_embed = anchor_embed * self._noise_embed_scale
-            mask_vec = draft_mask_embedding.to(anchor_embed.dtype)
-            if (
-                getattr(self.draft_model, "embed_tokens", None) is None
-                and hasattr(self.draft_model, "rotate_hidden_for_target_lm_head")
-            ):
-                mask_vec = self.draft_model.rotate_hidden_for_target_lm_head(
-                    mask_vec.unsqueeze(0)
-                )
-            mask_embeds = mask_vec.view(1, 1, -1).expand(
-                bs, draft_block_size - 1, -1
-            )
-            return torch.cat((anchor_embed, mask_embeds), dim=1)
-
-        if self._full_embed_gpu is not None:
-            # A borrowed embedding may use target-wide collectives, while
-            # other DP replicas are idle or looking up different token IDs.
-            noise_embedding = torch.nn.functional.embedding(
-                draft_ids, self._full_embed_gpu
-            )
-        else:
-            noise_embedding = embed_module(draft_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
-        return noise_embedding
+        return build_draft_noise_embedding(
+            draft_model=self.draft_model,
+            full_embed_gpu=self._full_embed_gpu,
+            noise_embed_scale=self._noise_embed_scale,
+            block_ids=block_ids,
+            draft_block_size=draft_block_size,
+            embed_module=embed_module,
+        )
 
     def _fill_draft_block(self, batch: ScheduleBatch, block_ids: torch.Tensor) -> None:
         pass
