@@ -57,7 +57,9 @@ Enable `--reasoning-parser` so responses separate `reasoning_content` from the f
 - With strict thinking enabled and no budget set, behavior is unchanged except that model-specific excluded tokens (for Qwen3, `<tool_call>`, `</tool_call>`, `<|im_end|>`, `<|endoftext|>`) are blocked during the thinking phase.
 - To set a server-wide default, use `SGLANG_MAX_THINK_TOKENS` (default `-1`, no cap).
 
-Some tool calls bypass the strict thinking filter. For example, the `glm47` tool parser can use a single grammar for the entire assistant response, including reasoning. Neither `SGLANG_MAX_THINK_TOKENS` nor `custom_params.thinking_budget` limits reasoning in that case. On chat completions, `max_completion_tokens` still limits the whole response, so the model can run out of tokens before it emits a tool call.
+By default, the `glm47` and `flint` tool parsers use one grammar for the entire chat response when you offer tools, none of the functions are strict, and `tool_choice` is `auto`, `required`, or a named function. This grammar bypasses both `SGLANG_MAX_THINK_TOKENS` and `custom_params.thinking_budget`, even when `auto` produces no tool call. `max_completion_tokens` still limits the whole response.
+
+To keep the thinking cap with `--enable-strict-thinking`, set `SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT=0` before starting the server. Setting `"strict": true` in at least one tool's `function` object also restores the cap for that request.
 
 ### Native `/generate` API
 
