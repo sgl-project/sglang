@@ -60,7 +60,6 @@ def _assert_parity(o_fp8, o_s, w_fp8, w_sf, w_sf_t, y, y_sf, *, use_pdl: bool):
     import deep_gemm
 
     m = o_fp8.shape[0]
-    assert wo.can_use_wo_a_einsum_sm103(o_fp8, o_s, w_fp8, w_sf_t, y, y_sf)
     ref = torch.empty((m, wo.GROUPS, wo.RANK), device="cuda", dtype=torch.bfloat16)
     deep_gemm.fp8_einsum(
         "bhr,hdr->bhd", (o_fp8, o_s), (w_fp8, w_sf), ref, recipe=(1, 1, 32)

@@ -38,17 +38,11 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
     fused_rope_wo_a_bf16,
 )
 from sglang.kernels.ops.attention.flash_mla_sm120 import SM120_DECODE_MAX_TOKENS
+from sglang.kernels.ops.gemm import dsv4_wo_a_einsum_sm103 as _wo_a_sm103
 from sglang.kernels.ops.gemm.dsv4_wo_a import (
     wo_a_bf16_gemv,
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
-)
-from sglang.kernels.ops.gemm.dsv4_wo_a_einsum_sm103 import (
-    can_use_wo_a_einsum_sm103,
-    is_wo_a_einsum_sm103_supported,
-    precompile_wo_a_einsum_sm103,
-    pretranspose_wo_a_weight_scales,
-    wo_a_einsum_mxfp8_sm103,
 )
 from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
     sglang_per_token_group_quant_fp8_dsv4_wo_a,
@@ -1671,12 +1665,6 @@ class MQALayer(MqaAttentionBase):
             self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
         self.mega_wo_a = None
         self.mega_wo_a_sf_t: Optional[torch.Tensor] = None
-        self.use_sm103_wo_a_einsum = (
-            self.use_mega_attention
-            and envs.SGLANG_OPT_DSV41_SM103_WO_A_EINSUM.get()
-            and not batch_invariant_or_deterministic()
-            and is_wo_a_einsum_sm103_supported()
-        )
         self.mega_wq_b_permuted = False
         if self.use_mega_attention:
             self.wo_b.deepgemm_mxfp8_input = (
@@ -1684,6 +1672,17 @@ class MQALayer(MqaAttentionBase):
             )
             if self.fuse_wqa_wkv:
                 self.wqkv_a.deepgemm_mxfp8_input = True
+        self.use_sm103_wo_a_einsum = (
+            self.use_mega_attention
+            and self.wo_b.deepgemm_mxfp8_input
+            and envs.SGLANG_OPT_DSV41_SM103_WO_A_EINSUM.get()
+            and not batch_invariant_or_deterministic()
+            and self.n_local_groups == _wo_a_sm103.GROUPS
+            and self.o_lora_rank == _wo_a_sm103.RANK
+            and self.wo_a.weight.shape
+            == (_wo_a_sm103.GROUPS * _wo_a_sm103.RANK, _wo_a_sm103.GROUP_K)
+            and _wo_a_sm103.is_wo_a_einsum_sm103_supported()
+        )
 
         self.use_fused_qk_norm_rope = _is_hip and _hip.use_fused_qk_norm_rope(self)
         # Static eligibility; token count and wo_b's output format are checked
@@ -1756,15 +1755,11 @@ class MQALayer(MqaAttentionBase):
                 method.weight_block_size = [16, block_k]
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
-        if (
-            self.use_sm103_wo_a_einsum
-            and self.mega_wo_a[0].shape == (8, 1024, 4096)
-            and self.mega_wo_a[1].shape == (8, 1024, 32)
-            and self.mega_wo_a[1].dtype == torch.int32
-        ):
-            self.use_sm103_wo_a_einsum = precompile_wo_a_einsum_sm103()
-            if self.use_sm103_wo_a_einsum:
-                self.mega_wo_a_sf_t = pretranspose_wo_a_weight_scales(self.mega_wo_a[1])
+        if self.use_sm103_wo_a_einsum:
+            _wo_a_sm103.precompile_wo_a_einsum_sm103()
+            self.mega_wo_a_sf_t = _wo_a_sm103.pretranspose_wo_a_weight_scales(
+                self.mega_wo_a[1]
+            )
 
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
@@ -1855,10 +1850,8 @@ class MQALayer(MqaAttentionBase):
             )
         if isinstance(out, tuple):
             y, y_sf = out
-            if self.use_sm103_wo_a_einsum and can_use_wo_a_einsum_sm103(
-                o_fp8, o_s, self.mega_wo_a[0], self.mega_wo_a_sf_t, y, y_sf
-            ):
-                wo_a_einsum_mxfp8_sm103(
+            if self.use_sm103_wo_a_einsum and 1 <= rows <= _wo_a_sm103.MAX_M:
+                _wo_a_sm103.wo_a_einsum_mxfp8_sm103(
                     o_fp8,
                     o_s,
                     self.mega_wo_a[0],
