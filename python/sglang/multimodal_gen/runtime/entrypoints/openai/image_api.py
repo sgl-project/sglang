@@ -27,6 +27,11 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     generate_request_id,
 )
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
+    merge_image_input_list,
+    sanitize_upload_filename,
+    save_image_to_path,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
@@ -42,15 +47,15 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     build_sampling_params,
     choose_output_image_ext,
     form_model_kwargs,
-    merge_image_input_list,
+    get_declared_request_extra_fields,
     output_variant_index,
     process_generation_batch,
+    reject_unknown_form_fields,
+    reject_unknown_request_fields,
     request_extra_value,
     request_field_value,
     request_model_kwargs,
     resolve_sampling_params_cls,
-    sanitize_upload_filename,
-    save_image_to_path,
     select_output_variant,
     temp_dir_if_disabled,
 )
@@ -244,6 +249,27 @@ def _build_request_sampling_params(request_id: str, **kwargs):
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+_IMAGE_SHARED_EXTRA_FIELDS = (
+    "attention_backend_override",
+    "cache_dit_params",
+    "cfg_gate_step",
+    "enable_cache_dit",
+    "skip_softmax_params",
+    "step_precision",
+    "ulysses_comm_quantization",
+    "vae_decoder",
+)
+
+_IMAGE_EDITS_FORM_FIELDS = (
+    *ImageGenerationsRequest.model_fields,
+    *_IMAGE_SHARED_EXTRA_FIELDS,
+    "image",
+    "url",
+    "mask",
+    "num_frames",
+)
+
+
 @router.post("/generations", response_model=ImageResponse)
 async def generations(
     request: ImageGenerationsRequest,
@@ -252,6 +278,14 @@ async def generations(
     request_id = generate_request_id()
     server_args = get_global_server_args()
     sampling_params_cls = resolve_sampling_params_cls(server_args)
+    reject_unknown_request_fields(
+        request,
+        allowed_fields=(
+            *ImageGenerationsRequest.model_fields,
+            *_IMAGE_SHARED_EXTRA_FIELDS,
+            *get_declared_request_extra_fields(sampling_params_cls, "image"),
+        ),
+    )
     model_kwargs = request_model_kwargs(request, sampling_params_cls, "image")
     output_format = _resolve_image_output_format(
         request.output_format, sampling_params_cls
@@ -457,9 +491,16 @@ async def edits(
     request_id = generate_request_id()
     server_args = get_global_server_args()
     sampling_params_cls = resolve_sampling_params_cls(server_args)
-    model_kwargs = form_model_kwargs(
-        await raw_request.form(), sampling_params_cls, "image"
+    raw_form = await raw_request.form()
+    declared_image_fields = get_declared_request_extra_fields(
+        sampling_params_cls, "image"
     )
+    reject_unknown_form_fields(
+        raw_form,
+        allowed_fields=(*_IMAGE_EDITS_FORM_FIELDS, *declared_image_fields),
+        bracket_fields=("image", "url", *declared_image_fields),
+    )
+    model_kwargs = form_model_kwargs(raw_form, sampling_params_cls, "image")
     output_format = _resolve_image_output_format(output_format, sampling_params_cls)
     resp_format = (response_format or "b64_json").lower()
     _raise_if_url_response_undeliverable(

@@ -17,12 +17,13 @@ A request that already holds its req_to_token row passes its prefix as an int32
 view of that row marked in place. The writer (the Triton kernel, or the
 per-request fallback) leaves that prefix as it is and writes only the extend
 tokens. Row contents, returned indices and paged `last_loc` must equal the
-copy-based path."""
+copy-based path. A step that fails after the token take gives the taken slots back."""
 
 import unittest
 from array import array
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -545,6 +546,53 @@ class TestGetExtendIds(CustomTestCase):
             self.assertEqual(
                 Req.get_extend_ids(req), Req.get_fill_ids(req)[prefix_len:]
             )
+
+
+class _RecordingAllocator(_FakeAllocator):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.freed = []
+
+    def free(self, ids):
+        self.freed.append(ids.clone())
+
+
+class TestAllocForExtendFailureReturnsSlots(CustomTestCase):
+    """A step of `alloc_for_extend` that fails after the token take, before the row
+    lengths record the slots, gives every taken slot back before the error surfaces;
+    a caller that recovers (the PP chunk-size probe) would leak them otherwise."""
+
+    def test_failure_after_the_take_frees_the_taken_slots(self):
+        for step in ("write_cache_indices", "alloc_aux_to_lengths"):
+            for page_size in (1, 4):
+                with (
+                    self.subTest(step=step, page_size=page_size),
+                    _attention_backend("torch_native"),
+                ):
+                    pool = _pool("cpu")
+                    reqs = [
+                        _new_req("new", [], "cpu"),
+                        _new_req("tree", [20, 21], "cpu"),
+                    ]
+                    allocator = _RecordingAllocator(
+                        "cpu", base=700, page_size=page_size
+                    )
+                    error = torch.OutOfMemoryError("synthetic out of memory")
+                    if step == "write_cache_indices":
+                        failing = patch(
+                            "sglang.srt.mem_cache.allocation.write_cache_indices",
+                            side_effect=error,
+                        )
+                    else:
+                        failing = patch.object(
+                            pool, "alloc_aux_to_lengths", side_effect=error
+                        )
+                    with failing, self.assertRaises(torch.OutOfMemoryError):
+                        alloc_for_extend(_batch(pool, allocator, reqs, [3, 4]))
+
+                    (freed,) = allocator.freed
+                    self.assertEqual(freed.tolist(), list(range(700, 707)))
+                    self.assertEqual([r.kv.kv_allocated_len for r in reqs], [0, 0])
 
 
 if __name__ == "__main__":
