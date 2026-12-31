@@ -31,6 +31,7 @@ def _make_kernel_without_flashinfer() -> FlashInferGDNKernel:
     # Match the SM100 path used by the CPU-only fake prefill and verify tests.
     # Real instances initialize these from the detected SM architecture in __init__.
     kernel._prefill_needs_fp32_state = False
+    kernel._prefill_supports_inplace_state_indices = False
     kernel._aligned_input_buffers = {}
     kernel._aligned_parameter_cache = {}
     kernel._verify_intermediate_buffers = {}

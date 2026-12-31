@@ -5,6 +5,7 @@ Both SM90 and SM100 use the same pool layout: [pool, HV, V, K] (K-last).
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
@@ -307,10 +308,23 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         if self._decode_fn is None:
             raise RuntimeError("FlashInfer GDN decode kernel is unavailable.")
 
-        sm_major = torch.cuda.get_device_capability()[0]
-        # extend() runs prefill on a gathered copy of each state: float32 on SM90
-        # and SM120 (the SM120 kernel only accepts float32), the pool dtype on SM100.
+        sm_major, sm_minor = torch.cuda.get_device_capability()
+        # SM90 and SM120 require fp32 prefill state.
         self._prefill_needs_fp32_state = sm_major < 10 or sm_major >= 12
+        prefill_params = (
+            inspect.signature(self._prefill_fn).parameters
+            if self._prefill_fn is not None
+            else {}
+        )
+        # Restrict in-place indexed prefill to validated SM100/SM103 so SM110
+        # keeps FlashInfer's length-dependent automatic CP policy.
+        self._prefill_supports_inplace_state_indices = (
+            "state_indices" in prefill_params
+            and "output_state_indices" in prefill_params
+            and (sm_major, sm_minor) in ((10, 0), (10, 3))
+            and not self._prefill_needs_fp32_state
+        )
+        self._cp_seq_counts_cache: dict[tuple[int, int], frozenset[int]] = {}
         self.supports_target_verify = flashinfer_gdn_verify_supported(
             torch.cuda.get_device_capability()
         )
@@ -588,9 +602,48 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             if not output_fi.is_contiguous():
                 raise ValueError("FlashInfer GDN prefill output must be contiguous")
 
-        # g (alpha) and beta: [1, seq, HV] -> [seq, HV], float32 for FlashInfer
+        # FlashInfer expects materialized gates even for indexed state.
         alpha_fi = torch.exp(g[0].to(torch.float32))
         beta_fi = beta[0].to(torch.float32)
+
+        cu_seqlens = query_start_loc.to(torch.int64)
+        num_seqs = int(cu_seqlens.shape[0]) - 1
+        num_heads_for_cp = max(q_fi.shape[1], num_v_heads)
+        # Indexed state requires non-CP prefill. Keep CP for long sequences.
+        can_use_inplace = (
+            self._prefill_supports_inplace_state_indices
+            and num_state_checkpoints == 0
+            and ssm_states.is_contiguous()
+            and cache_indices.is_contiguous()
+            and ssm_states.data_ptr() % _FLASHINFER_GDN_ALIGNMENT == 0
+            and (
+                not self._uses_cp_for_extend(num_seqs, num_heads_for_cp, q_fi.device)
+                or total_seq_len <= 2048
+            )
+        )
+        if can_use_inplace:
+            # Slot 0 is the padding sink; map <= 0 to -1 so FlashInfer skips it.
+            slot_idx = torch.where(cache_indices > 0, cache_indices, -1)
+            result = self._prefill_fn(
+                q=q_fi,
+                k=k_fi,
+                v=v_fi,
+                g=alpha_fi,
+                beta=beta_fi,
+                scale=None,
+                initial_state=ssm_states,
+                state_indices=slot_idx,
+                output_state=ssm_states,
+                output_state_indices=slot_idx,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=False,
+                output=output_fi,
+                use_cp=False,
+            )
+            output_fi = result[0] if isinstance(result, tuple) else result
+            core_attn_out = output_fi.view(1, total_seq_len, num_v_heads, head_v_dim)
+            return core_attn_out, None, None
 
         ssm_cache_indices, live_rows, initial_state_fi = gather_pool_states(
             ssm_states, cache_indices
@@ -598,7 +651,6 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         initial_state_fi = initial_state_fi.to(
             self._prefill_state_dtype(initial_state_fi.dtype)
         )
-        cu_seqlens = query_start_loc.to(torch.int64)
 
         # Keep final state and checkpoints in the same kernel state dtype.
         state_checkpoints = (
@@ -631,6 +683,19 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # Match Triton's [1, checkpoints, H, V, K] intermediate-state layout.
         h = state_checkpoints.unsqueeze(0) if state_checkpoints is not None else None
         return core_attn_out, None, h
+
+    def _uses_cp_for_extend(
+        self, num_seqs: int, num_heads: int, device: torch.device
+    ) -> bool:
+        dev_idx = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        key = (num_heads, dev_idx)
+        cp_counts = self._cp_seq_counts_cache.get(key)
+        if cp_counts is None:
+            cp_counts = frozenset(_context_parallel_sequence_counts(num_heads, device))
+            self._cp_seq_counts_cache[key] = cp_counts
+        return num_seqs in cp_counts
 
     def _prefill_state_dtype(self, pool_state_dtype: torch.dtype) -> torch.dtype:
         if self._prefill_needs_fp32_state:
@@ -753,6 +818,33 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 **inputs,
                 **checkpoints,
                 checkpoint_every_n_tokens=every_n_tokens,
+                use_cp=False,
+            )
+            num_runs += 1
+        if self._prefill_supports_inplace_state_indices:
+            # Warm the indexed in-place SM100/SM103 variant alongside packed state
+            # so serving does not stall on FlashInfer's separate compile key.
+            slot_pool = torch.zeros(
+                (2, num_v_heads, head_v_dim, head_k_dim),
+                dtype=pool_state_dtype,
+                device=device,
+            )
+            slot_idx = torch.tensor([1], dtype=torch.int32, device=device)
+            self._prefill_fn(
+                q=inputs["q"],
+                k=inputs["k"],
+                v=inputs["v"],
+                g=inputs["alpha"],
+                beta=inputs["beta"],
+                scale=None,
+                initial_state=slot_pool,
+                state_indices=slot_idx,
+                output_state=slot_pool,
+                output_state_indices=slot_idx,
+                output_final_state=True,
+                cu_seqlens=inputs["cu_seqlens"],
+                use_qk_l2norm_in_kernel=False,
+                output=None,
                 use_cp=False,
             )
             num_runs += 1
