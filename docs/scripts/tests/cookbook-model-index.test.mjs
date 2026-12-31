@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
-import { buildIndex, parseFrontmatter, withTagRow } from "../gen_cookbook_model_index.mjs";
+import { buildIndex, parseFrontmatter, recencyFromLog, withTagRow } from "../gen_cookbook_model_index.mjs";
 
 test("model families start collapsed under Overview and Browse Models stays last", () => {
   const docs = JSON.parse(readFileSync(new URL("../../docs.json", import.meta.url), "utf8"));
@@ -28,6 +28,28 @@ test("the committed index matches the page tags", () => {
   assert.equal(committed, source, "run node docs/scripts/gen_cookbook_model_index.mjs");
 });
 
+test("recipe dates come from the committed file and skip site-wide commits", () => {
+  const { source, models } = buildIndex();
+  assert.doesNotMatch(buildIndex.toString(), /execFileSync/);
+  assert.ok(source.includes('"updated":"'));
+  for (const model of models) {
+    if (model.updated) assert.match(model.updated, /^\d{4}-\d{2}-\d{2}$/, model.href);
+  }
+
+  const sweep = Array.from({ length: 11 }, (_, i) => `M\tdocs/cookbook/${i}.mdx`);
+  const log = [
+    ["2026-12-20", ...sweep],
+    ["2026-12-10", "R100\tdocs/cookbook/old.mdx\tdocs/cookbook/1.mdx", "M\tdocs/cookbook/2.mdx"],
+    ["2026-12-05", "D\tdocs/cookbook/gone.mdx", "M\tdocs/cookbook/old.mdx", "M\tdocs/cookbook/logo.png"],
+    ["2026-11-01", "A\tdocs/cookbook/2.mdx", "A\tdocs/cookbook/old.mdx"],
+  ].map((commit) => `\0${commit.join("\n")}\n`).join("");
+  const dates = recencyFromLog(log);
+  assert.equal(dates["docs/cookbook/1.mdx"], "2026-12-05", "edits before a rename count, the rename does not");
+  assert.equal(dates["docs/cookbook/2.mdx"], "2026-12-10");
+  assert.equal(dates["docs/cookbook/3.mdx"], "2026-12-20", "a page with only sweeps keeps its first date");
+  assert.equal(dates["docs/cookbook/gone.mdx"], undefined);
+});
+
 test("every provider on a section overview has a mark that ships with the docs", () => {
   const load = (path, name) => {
     const source = readFileSync(new URL(`../../src/snippets/${path}`, import.meta.url), "utf8");
@@ -49,6 +71,24 @@ test("every provider on a section overview has a mark that ships with the docs",
       assert.doesNotMatch(svg, /<(?:script|foreignObject|image|text)\b|\son\w+\s*=/i, `${vendor}: ${path}`);
     }
   }
+});
+
+test("providers with the same artwork share one file and one mark size", () => {
+  const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url));
+  const marks = Function(`${read("src/snippets/cookbook/provider-marks.jsx").toString().replace(/^export const/m, "const")}\nreturn providerMarks`)();
+  assert.equal(marks["Tongyi-MAI"].light, marks.Wan.light);
+  const files = [...new Set(Object.values(marks).flatMap(({ light, dark }) => [light, dark].filter(Boolean)))];
+  const byContent = new Map();
+  for (const path of files) {
+    const key = read(path.slice(1)).toString("base64");
+    if (!byContent.has(key)) byContent.set(key, []);
+    byContent.get(key).push(path);
+  }
+  assert.deepEqual([...byContent.values()].filter((paths) => paths.length > 1), []);
+
+  // A mark covers height squared times its ratio, so this scale gives every ratio from 1 to 4 the same area.
+  assert.match(read("src/snippets/_model_directory.jsx").toString(), /"--sgc-mark-scale": Number\(\(1 \/ Math\.sqrt\(mark\.ratio\)\)\.toFixed\(3\)\)/);
+  for (const [vendor, { ratio }] of Object.entries(marks)) assert.ok(ratio > 0, vendor);
 });
 
 test("frontmatter lists parse in flow and block form", () => {
@@ -202,11 +242,11 @@ test("all diffusion recipes have searchable capabilities, including action polic
 test("capabilities preserve model roles and overlapping document tasks", () => {
   const { models } = buildIndex();
   const page = (name) => models.find((m) => m.title === name);
-  for (const name of ["Pi0.5", "LingBot-VLA-2.0"]) assert.ok(page(name).capabilities.includes("vla"));
-  assert.deepEqual(page("LingBot World").capabilities, ["i2v", "world-model"]);
+  for (const name of ["Pi0.5", "LingBot-VLA 2.0"]) assert.ok(page(name).capabilities.includes("vla"));
+  assert.deepEqual(page("LingBot-World 1.0").capabilities, ["i2v", "world-model"]);
   assert.deepEqual(page("FLUX 3 Action").capabilities, ["wam"]);
   assert.ok(page("Kandinsky6 SR").capabilities.includes("upscaling"));
-  assert.ok(!page("LingBot World").capabilities.includes("upscaling"));
+  assert.ok(!page("LingBot-World 1.0").capabilities.includes("upscaling"));
   assert.deepEqual(page("PaddleOCR-VL").capabilities, ["vlm", "mllm", "text-recognition", "document-parsing"]);
   assert.deepEqual(page("ModernBERT-base").use_cases, ["embeddings"]);
   assert.deepEqual(page("Jina-reranker-m0").use_cases, ["reranking"]);

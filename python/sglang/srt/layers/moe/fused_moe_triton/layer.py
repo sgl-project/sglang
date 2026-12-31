@@ -4,6 +4,7 @@
 
 import inspect
 import logging
+import threading
 from enum import Enum
 from functools import cached_property
 from typing import Dict, List, Optional, Tuple
@@ -61,6 +62,7 @@ from sglang.srt.layers.moe.utils import (
     is_draft_moe_model,
     is_w4a4_mxfp4_megamoe_enabled,
     uses_per_rank_fused_shared_slots,
+    uses_striped_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -93,6 +95,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cpu,
     is_hip,
+    is_mlu,
     is_npu,
     is_sail,
     round_up,
@@ -104,18 +107,28 @@ _is_hip = is_hip()
 _is_sail = is_sail()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+_is_mlu = is_mlu()
 _use_aiter = use_aiter()
+
+if _is_mlu:
+    from sglang.srt.layers.moe.token_dispatcher.mlu import MLUEPDispatcher
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the
 # full message) would otherwise fire once per distinct quant method.
 _deferred_finalize_info_logged = False
 
+_PENDING_FP8_SHARED_LOCK = threading.Lock()
+
 
 def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
     # The LoRA MoE runner applies routed scaling in its own finalize.
     if runner_backend is not None and runner_backend.is_lora():
         return False
+    # KT runs the wrapped method's runner for its GPU experts, so the wrapped
+    # method decides where the scale goes.
+    if isinstance(quant_method, KTEPWrapperMethod):
+        quant_method = quant_method.gpu_method
     return (
         getattr(quant_method, "fuse_routed_scaling_factor_in_topk", False)
         or (
@@ -312,7 +325,9 @@ def create_moe_dispatcher(
             use_fp8_dispatch=output_dtype is DispatcherOutputDtype.FP8,
             activation_scale_block_size=(
                 32
-                if isinstance(quant_method, Fp8MoEMethod) and quant_method.use_mxfp8
+                if isinstance(quant_method, Fp8MoEMethod)
+                and quant_method.use_mxfp8
+                and not quant_method.convert_mxfp8_to_block
                 else 128
             ),
         )
@@ -338,6 +353,8 @@ def create_moe_dispatcher(
             mode=get_mscclpp_mode(),
             output_layout=get_mscclpp_ep_layout(),
         )
+    elif a2a_backend.is_mlu():
+        return MLUEPDispatcher(moe_runner_config)
     else:
         raise NotImplementedError(f"Unsupported a2a backend: {a2a_backend}")
 
@@ -513,7 +530,14 @@ class FusedMoE(torch.nn.Module):
         # per-rank physical shared slots, while other backends keep fused
         # shared experts as global shared slots. When fusion is disabled,
         # num_fused_shared_experts is 0 and no shared slots are added here.
-        if has_per_rank_fused_shared_slots(num_fused_shared_experts):
+        # Striped slots (GLM-5.x on aiter under EP) are per-rank shared ids as well.
+        self._striped_shared_slots = uses_striped_fused_shared_slots(
+            num_fused_shared_experts
+        )
+        if (
+            has_per_rank_fused_shared_slots(num_fused_shared_experts)
+            or self._striped_shared_slots
+        ):
             num_shared_slots = num_fused_shared_experts * self.moe_ep_size
         else:
             num_shared_slots = num_fused_shared_experts
@@ -582,6 +606,7 @@ class FusedMoE(torch.nn.Module):
             layer_id=layer_id,
             top_k=top_k,
             num_fused_shared_experts=num_fused_shared_experts,
+            striped_shared_slots=self._striped_shared_slots,
             params_dtype=params_dtype,
             activation=activation,
             apply_router_weight_on_input=apply_router_weight_on_input,
@@ -1264,18 +1289,20 @@ class FusedMoE(torch.nn.Module):
             return False
 
         key = (expert_id, shard_id)
-        if is_weight:
-            fp8_weight = loaded_weight
-            fp8_scale = self._pending_fp8_shared_scales.pop(key, None)
-            if fp8_scale is None:
-                self._pending_fp8_shared_weights[key] = loaded_weight
-                return True
-        else:
-            fp8_weight = self._pending_fp8_shared_weights.pop(key, None)
-            fp8_scale = loaded_weight
-            if fp8_weight is None:
-                self._pending_fp8_shared_scales[key] = loaded_weight
-                return True
+        # Two loader threads can bring the weight and the scale at the same time.
+        with _PENDING_FP8_SHARED_LOCK:
+            if is_weight:
+                fp8_weight = loaded_weight
+                fp8_scale = self._pending_fp8_shared_scales.pop(key, None)
+                if fp8_scale is None:
+                    self._pending_fp8_shared_weights[key] = loaded_weight
+                    return True
+            else:
+                fp8_weight = self._pending_fp8_shared_weights.pop(key, None)
+                fp8_scale = loaded_weight
+                if fp8_weight is None:
+                    self._pending_fp8_shared_scales[key] = loaded_weight
+                    return True
 
         logging.getLogger(__name__).warning_once(
             "Loading FP8 shared expert weights into FP4 fused MoE weights. "
@@ -1564,11 +1591,12 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+        if isinstance(method, FusedMoEMethodBase):
             method.maybe_restore_flashinfer_bi_w13_for_load(
                 layer=self,
                 param=param,
             )
-        elif isinstance(method, Fp8MoEMethod) and (self.use_flashinfer_trtllm_moe):
+        if isinstance(method, Fp8MoEMethod) and self.use_flashinfer_trtllm_moe:
             # Drop the GPU mxfp8 shuffle-index cache on every reload for mxfp8 trtllm, trtllm_routed
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 clear_mxfp8_shuffle_index_cache,
@@ -1910,6 +1938,7 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+        if isinstance(method, FusedMoEMethodBase):
             method.maybe_restore_flashinfer_bi_w13_for_load(
                 layer=self,
                 param=param,

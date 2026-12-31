@@ -310,6 +310,7 @@ class TestDecodeAttention(CustomTestCase):
             (1, 16, 16, 576, 512),
             (1, 22, 1, 576, 512),
             (1, 40, 8, 128, 128),
+            (1, 16, 8, 256, 256),
         ]
 
         for B, H_Q, H_KV, D, D_V in configs:
@@ -359,6 +360,64 @@ class TestDecodeAttention(CustomTestCase):
 
     def test_grouped_decode_attention(self):
         self._test_grouped_decode_attention("cpu")
+
+    def test_grouped_decode_short_and_empty_kv(self):
+        # Covers actual_splits == 1 (short KV and empty KV) with NaN-filled attn_logits.
+        B, H_Q, H_KV, D = 2, 16, 8, 256
+        dtype = torch.bfloat16
+        max_ctx = 32
+        sm_scale = 1.0 / (D**0.5)
+
+        q = torch.randn(B, H_Q, D, dtype=dtype)
+        k_buffer = torch.randn(B * max_ctx, H_KV, D, dtype=dtype)
+        v_buffer = torch.randn(B * max_ctx, H_KV, D, dtype=dtype)
+        loc = torch.zeros(B, dtype=torch.int64)
+        req_to_token = torch.arange(B * max_ctx, dtype=torch.int32).reshape(B, max_ctx)
+        b_req_idx = torch.arange(B, dtype=torch.int64)
+
+        for seq_len in [16, 0]:
+            b_seq_len = torch.full((B,), seq_len, dtype=torch.int64)
+            attn_logits = torch.full(
+                (B, H_Q, 8, D + 1), float("nan"), dtype=torch.float32
+            )
+            o = torch.full((B, H_Q, D), float("nan"), dtype=dtype)
+            torch.ops.sgl_kernel.decode_attention_cpu(
+                q,
+                k_buffer,
+                v_buffer,
+                1.0,
+                1.0,
+                o,
+                None,
+                None,
+                loc,
+                attn_logits,
+                req_to_token,
+                b_req_idx,
+                b_seq_len,
+                sm_scale,
+                0.0,
+                False,
+                0,
+                None,
+                None,
+            )
+            if seq_len == 0:
+                torch.testing.assert_close(o, torch.zeros_like(o))
+            else:
+                o_ref = torch.zeros_like(o)
+                self._run_sdpa_forward_decode(
+                    q,
+                    o_ref,
+                    k_buffer,
+                    v_buffer,
+                    req_to_token,
+                    b_req_idx,
+                    b_seq_len,
+                    scaling=sm_scale,
+                    enable_gqa=True,
+                )
+                torch.testing.assert_close(o, o_ref, atol=3e-2, rtol=1e-6)
 
 
 if __name__ == "__main__":
