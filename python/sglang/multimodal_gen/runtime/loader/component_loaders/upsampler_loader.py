@@ -74,16 +74,17 @@ def _find_safetensors_file(path: str) -> str:
 
     try:
         maybe_downloaded = maybe_download_model(path)
-        if os.path.isdir(maybe_downloaded):
-            files = _list_safetensors_files(maybe_downloaded)
-            if len(files) == 1:
-                return files[0]
-            elif len(files) > 1:
-                raise ValueError(
-                    f"Found {len(files)} safetensors files in {maybe_downloaded}, expected 1"
-                )
     except Exception:
-        pass
+        maybe_downloaded = None
+
+    if maybe_downloaded is not None and os.path.isdir(maybe_downloaded):
+        files = _list_safetensors_files(maybe_downloaded)
+        if len(files) == 1:
+            return files[0]
+        elif len(files) > 1:
+            raise ValueError(
+                f"Found {len(files)} safetensors files in {maybe_downloaded}, expected 1"
+            )
 
     raise FileNotFoundError(
         f"No safetensors file found at {path}. "
