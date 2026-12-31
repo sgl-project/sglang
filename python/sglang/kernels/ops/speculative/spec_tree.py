@@ -33,10 +33,14 @@ if _is_cuda or _is_hip:
     from sglang.kernels.ops.speculative.tree import (
         build_tree_kernel_efficient as sgl_build_tree_kernel_efficient,
     )
+    from sglang.kernels.ops.speculative.tree import (
+        verify_tree_greedy as sgl_verify_tree_greedy,
+    )
 elif _is_musa:
     from sgl_kernel import (
         build_tree_kernel_efficient as sgl_build_tree_kernel_efficient,
     )
+    from sgl_kernel import verify_tree_greedy as sgl_verify_tree_greedy
 elif _is_cpu:
     from sgl_kernel import (
         build_tree_kernel_efficient_cpu as sgl_build_tree_kernel_efficient_cpu,
@@ -493,12 +497,7 @@ def verify_tree_greedy_func(
     is_ngram: bool = False,
 ):
     if _is_cuda or _is_hip or _is_musa:
-        if _is_cuda or _is_hip:
-            from sglang.kernels.ops.speculative.tree import verify_tree_greedy
-        else:
-            from sgl_kernel import verify_tree_greedy
-
-        verify_tree_greedy(
+        sgl_verify_tree_greedy(
             predicts=predicts,  # mutable
             accept_index=accept_index,  # mutable
             accept_token_num=accept_token_num,  # mutable
