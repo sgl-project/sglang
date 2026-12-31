@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC
 from enum import Enum
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
 import torch
 
@@ -127,6 +127,10 @@ class AttentionBackend(ABC):
         """The full-attention backend that serves a forward in this mode."""
         return self
 
+    # Optional device-side state commit for the resolved target-verify backend.
+    # Called after acceptance with req_pool_indices, prefix_lens and commit_lens.
+    commit_verify_state: Callable[..., None] | None = None
+
     # Whether target verify runs correctly under decode context parallelism:
     # each rank reads its shard of the DCP-widened pages with the global causal
     # bound and returns its LSE for the cross-rank merge.
@@ -167,6 +171,24 @@ class AttentionBackend(ABC):
         self, layer: RadixAttention, forward_batch: ForwardBatch
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """Return token-major K/V buffers and physical slots for a fused writer."""
+        return None
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        """Borrow the named pool’s rows through the last reader, or return None.
+
+        IDs must index the persistent pool, even if a kernel uses scratch. Never
+        return scheduler storage or infer the layout from the model name.
+        """
+        return None
+
+    def canary_physical_rows_refusal(
+        self,
+        forward_mode: ForwardMode,
+        *,
+        sub_pool: str = IdSpaceKind.FULL,
+    ) -> Optional[str]:
+        """Return why ``physical_rows`` cannot cover every reachable execution
+        of ``forward_mode`` for ``sub_pool`` on this backend, or None."""
         return None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

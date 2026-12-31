@@ -95,13 +95,7 @@ def can_use_fused_qk_neox_rope(
     sin: torch.Tensor,
 ) -> bool:
     """whether inputs satisfy the fused NeoX vision RoPE Triton kernel contract"""
-    if not (
-        q.is_cuda
-        and k.is_cuda
-        and cos.is_cuda
-        and sin.is_cuda
-        and q.device == k.device == cos.device == sin.device
-    ):
+    if not (q.is_cuda and q.device == k.device == cos.device == sin.device):
         return False
     if not (q.ndim == 3 and k.ndim == 3 and cos.ndim == 2 and sin.ndim == 2):
         return False
@@ -211,7 +205,7 @@ def _fused_qk_complex_rope_kernel(
     freq_stride_complex: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
-    pair_offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    pair_offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = pair_offsets < n_pairs
     pairs_per_row = head_dim // 2
     row = pair_offsets // pairs_per_row

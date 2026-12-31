@@ -227,13 +227,28 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
         self.assertEqual(out.shape, self.hidden_states.shape)
         self.assertTrue(torch.equal(out, torch.zeros_like(out)))
 
-    def test_clamped_swiglu_config_is_rejected(self):
-        # A clamp with no alpha is not the SwiGLU-OAI variant; it must raise
-        # rather than silently apply the (up + 1) OAI bias.
-        clamped = MoeRunnerConfig(activation="silu", gemm1_clamp_limit=7.0)
+    def test_swiglu_limit_without_alpha_is_the_clamped_silu(self):
+        # GLM-5.3-Flash sets swiglu_limit and no alpha: no + 1 as in SwiGLU-OAI, so
+        # a limit no value reaches gives the plain SiLU, and one they reach does not.
+        def run(hidden_states, **config):
+            runner_config = MoeRunnerConfig(activation="silu", **config)
+            rank = _build_rank(self.weights, slice(None), runner_config)
+            return _run(*rank, hidden_states, self.topk_weights, self.topk_ids).float()
 
+        plain = run(self.hidden_states)
+        unreached = run(self.hidden_states, swiglu_limit=1e4)
+        torch.testing.assert_close(unreached, plain, rtol=2e-2, atol=2e-2)
+
+        large = self.hidden_states * 100
+        plain = run(large)
+        clamped = run(large, swiglu_limit=10.0)
+        self.assertGreater(float((clamped - plain).norm() / plain.norm()), 0.1)
+
+    def test_gemm1_clamp_limit_without_alpha_is_rejected(self):
+        # It clamps after the SiLU (Ling-3), which this path does not implement.
+        clamp_after_silu = MoeRunnerConfig(activation="silu", gemm1_clamp_limit=4.0)
         with self.assertRaises(NotImplementedError):
-            _build_rank(self.weights, slice(None), clamped)
+            _build_rank(self.weights, slice(None), clamp_after_silu)
 
     def test_clamped_swiglu_oai_config_is_supported(self):
         # The OpenAI variant (alpha + clamp, e.g. MiniMax-M3 / gpt-oss) is the
@@ -462,6 +477,11 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
         # and is not batch invariant: its sums follow the batch's routing.
         for name, config, deterministic in (
             ("no clamp", dict(gemm1_alpha=None, gemm1_clamp_limit=None), False),
+            (
+                "clamp without alpha",
+                dict(gemm1_alpha=None, gemm1_clamp_limit=None, swiglu_limit=7.0),
+                False,
+            ),
             ("fused shared experts", dict(num_fused_shared_experts=1), False),
             ("deterministic inference", {}, True),
         ):
