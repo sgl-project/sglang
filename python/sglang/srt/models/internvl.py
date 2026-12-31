@@ -506,6 +506,10 @@ class InternVisionModel(PreTrainedModel):
 
 
 class InternVLChatModel(nn.Module):
+    # InternVisionModel shards concatenated tiles evenly via
+    # run_dp_sharded_vision_model rather than whole images via LB assignment.
+    dp_encoder_shards_tiles = True
+
     def __init__(
         self,
         config: PretrainedConfig,

@@ -9,6 +9,11 @@ of the combined tensor pins the whole concatenated buffer).
 CPU-only: exercises mm_schedule internals directly, no engine or GPU.
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
@@ -26,6 +31,7 @@ from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    DP_ENCODER_RANK_KEY,
 )
 from sglang.srt.runtime_context import get_context, get_mm, get_parallel
 from sglang.srt.session.session_controller import SessionController
@@ -748,8 +754,6 @@ def test_multimodal_mask_matches_broadcast_compare(n_ids, n_placeholders, ids_dt
 
 
 if __name__ == "__main__":
-    import sys
-
     sys.exit(pytest.main([__file__, "-v"]))
 
 
@@ -1662,12 +1666,422 @@ def test_image_vit_chunking_enforces_dp_encoder_per_rank_load_and_oversized_imag
         (1, 2),
     ]
 
-    # Empty DP loads expose an unexpected assignment instead of silently returning 0.
+    # Empty DP loads expose an unexpected assignment instead of silently returning True.
     monkeypatch.setattr(
         mm_schedule, "get_dp_encoder_lb_assignment", lambda *_a, **_kw: ([], [], [])
     )
     with pytest.raises(ValueError):
-        mm_schedule._dp_chunk_peak_rank_load([8192], None, 2)
+        mm_schedule._dp_chunk_fits_per_rank([8192], None, 16384, 2)
+
+
+def test_dp_encoder_oversized_images_preserve_dp_parallelism():
+    """Indivisible oversized images (patches > cap) still batch in parallel across
+    distinct DP ranks without stacking >=2 items on an overloaded rank."""
+    grid_8208 = torch.tensor([[1, 72, 114]], dtype=torch.long)  # 8,208 > cap=8192
+    grid_4000 = torch.tensor([[1, 50, 80]], dtype=torch.long)  # 4,000
+    grid_5000 = torch.tensor([[1, 50, 100]], dtype=torch.long)  # 5,000
+    grid_1000 = torch.tensor([[1, 25, 40]], dtype=torch.long)  # 1,000
+
+    # 6 and 8 oversized images on DP8 stay in a single parallel ViT call.
+    six_over = [_sized_image(300 + i, i * 4, 3, grid=grid_8208) for i in range(6)]
+    assert mm_schedule._partition_image_miss_chunks(
+        six_over, [3] * 6, 8192, dp_shards=8
+    ) == [(0, 6)]
+
+    eight_over = [_sized_image(310 + i, i * 4, 3, grid=grid_8208) for i in range(8)]
+    assert mm_schedule._partition_image_miss_chunks(
+        eight_over, [3] * 8, 8192, dp_shards=8
+    ) == [(0, 8)]
+
+    # 10 oversized images on DP8 split cleanly into [8, 2].
+    ten_over = [_sized_image(320 + i, i * 4, 3, grid=grid_8208) for i in range(10)]
+    assert mm_schedule._partition_image_miss_chunks(
+        ten_over, [3] * 10, 8192, dp_shards=8
+    ) == [(0, 8), (8, 10)]
+
+    # 2 oversized images pinned to the same rank must split [1, 1].
+    pinned_same = [_sized_image(330 + i, i * 4, 3, grid=grid_8208) for i in range(2)]
+    for item in pinned_same:
+        item.model_specific_data[DP_ENCODER_RANK_KEY] = 0
+    assert mm_schedule._partition_image_miss_chunks(
+        pinned_same, [3, 3], 8192, dp_shards=8
+    ) == [(0, 1), (1, 2)]
+
+    # 2 oversized images pinned to distinct ranks run together in 1 parallel call.
+    pinned_distinct = [
+        _sized_image(340 + i, i * 4, 3, grid=grid_8208) for i in range(2)
+    ]
+    pinned_distinct[0].model_specific_data[DP_ENCODER_RANK_KEY] = 0
+    pinned_distinct[1].model_specific_data[DP_ENCODER_RANK_KEY] = 1
+    assert mm_schedule._partition_image_miss_chunks(
+        pinned_distinct, [3, 3], 8192, dp_shards=8
+    ) == [(0, 2)]
+
+    # Oversized + small on DP2: small lands on rank 1 (<= 8192) -> 1 call.
+    mixed_fit = [
+        _sized_image(350, 0, 3, grid=grid_8208),
+        _sized_image(351, 4, 3, grid=grid_4000),
+    ]
+    assert mm_schedule._partition_image_miss_chunks(
+        mixed_fit, [3, 3], 8192, dp_shards=2
+    ) == [(0, 2)]
+
+    # Oversized + 2 small totaling 9000 > (2-1)*8192 -> splits [2, 1].
+    mixed_split = [
+        _sized_image(360, 0, 3, grid=grid_8208),
+        _sized_image(361, 4, 3, grid=grid_4000),
+        _sized_image(362, 8, 3, grid=grid_5000),
+    ]
+    assert mm_schedule._partition_image_miss_chunks(
+        mixed_split, [3, 3, 3], 8192, dp_shards=2
+    ) == [(0, 2), (2, 3)]
+
+    # Oversized + small both pinned to rank 0 -> count=2, load=9208 -> splits [1, 1].
+    mixed_pinned_same = [
+        _sized_image(370, 0, 3, grid=grid_8208),
+        _sized_image(371, 4, 3, grid=grid_1000),
+    ]
+    for item in mixed_pinned_same:
+        item.model_specific_data[DP_ENCODER_RANK_KEY] = 0
+    assert mm_schedule._partition_image_miss_chunks(
+        mixed_pinned_same, [3, 3], 8192, dp_shards=2
+    ) == [(0, 1), (1, 2)]
+
+    # Tile-sharded DP encoders (e.g. InternVLChatModel) split concatenated tiles
+    # across ranks rather than whole images via LB: [5120, 9216] under cap=6144
+    # on DP2 would place 7 tiles (7168 > 6144) on rank 0 if combined, so
+    # allow_oversized_parallel=False must keep them split [(0, 1), (1, 2)].
+    class _TileShardedEncoder:
+        use_data_parallel = True
+        dp_encoder_shards_tiles = True
+
+        def get_image_feature(self, chunk):
+            return [item.feature for item in chunk]
+
+    tile_encoder = _TileShardedEncoder()
+    assert not mm_schedule._image_vit_dp_allows_oversized_parallel(
+        tile_encoder.get_image_feature
+    )
+    tile_items = [
+        _sized_image(380, 0, 1280, grid_key=None),  # 5 tiles * 1024 = 5,120 patches
+        _sized_image(381, 4, 2304, grid_key=None),  # 9 tiles * 1024 = 9,216 patches
+    ]
+    # Verify the real InternVLChatModel class sets dp_encoder_shards_tiles = True.
+    from sglang.srt.models.internvl import InternVLChatModel
+
+    assert InternVLChatModel.dp_encoder_shards_tiles is True
+
+    assert mm_schedule._partition_image_miss_chunks(
+        tile_items,
+        [1280, 2304],
+        6144,
+        dp_shards=2,
+        allow_oversized_parallel=mm_schedule._image_vit_dp_allows_oversized_parallel(
+            tile_encoder.get_image_feature
+        ),
+    ) == [(0, 1), (1, 2)]
+    assert mm_schedule._partition_image_miss_chunks(
+        tile_items, [1280, 2304], 6144, dp_shards=2, allow_oversized_parallel=True
+    ) == [(0, 2)]
+
+    # DeepSeek-V4.1 uses n_vit_h * n_vit_w (3x3 downsample, not 2x2 fallback):
+    # [93x93=8649, 54x54=2916, 54x54=2916] under cap=3072 on DP2 must split
+    # [(0, 2), (2, 3)] (rank 0=8649 [1 item], rank 1=2916 <= 3072; then [2916])
+    # rather than putting both 2916 images (5832 > 3072) on rank 1 in [(0, 3)].
+    dsv41_items = []
+    for idx, (h, w, tok_count) in enumerate(
+        [(93, 93, 994), (54, 54, 344), (54, 54, 344)]
+    ):
+        item = _sized_image(390 + idx, idx * 4, 3, grid_key=None)
+        item.model_specific_data = {"n_vit_h": h, "n_vit_w": w}
+        assert mm_schedule._item_vision_patches(item, tok_count) == h * w
+        dsv41_items.append(item)
+    assert mm_schedule._partition_image_miss_chunks(
+        dsv41_items, [994, 344, 344], 3072, dp_shards=2
+    ) == [(0, 2), (2, 3)]
+
+
+def test_dp_chunk_partition_avoids_quadratic_lb_and_handles_fragmentation(monkeypatch):
+    """Mixed-resolution and fragmented batches stay within regression probe
+    budgets, and repeated overflow chunks avoid quadratic suffix scans."""
+    lb_calls = 0
+    lb_items = 0
+    real_lb = mm_schedule.get_dp_encoder_lb_assignment
+
+    def counting_lb(costs, *args, **kwargs):
+        nonlocal lb_calls, lb_items
+        lb_calls += 1
+        lb_items += len(costs)
+        return real_lb(costs, *args, **kwargs)
+
+    monkeypatch.setattr(mm_schedule, "get_dp_encoder_lb_assignment", counting_lb)
+
+    # Case 1: Mixed-resolution [3072] + [64]*337 under cap=3072, dp_shards=8.
+    patches_mixed = [3072] + [64] * 337
+    chunks = mm_schedule._partition_dp_image_miss_chunks(
+        patches_mixed, None, sum(patches_mixed), max_patches_per_rank=3072, dp_shards=8
+    )
+    assert lb_calls <= 8, f"Mixed-resolution regression budget exceeded: {lb_calls}"
+    assert lb_items <= 2 * len(patches_mixed), (
+        f"Mixed-resolution cumulative LB item budget exceeded: {lb_items}"
+    )
+    assert chunks[0][0] == 0 and chunks[-1][1] == len(patches_mixed)
+    for idx in range(len(chunks) - 1):
+        assert chunks[idx][1] == chunks[idx + 1][0]
+    for start, end in chunks:
+        assert mm_schedule._dp_chunk_fits_per_rank(
+            patches_mixed[start:end], None, 3072, 8
+        )
+
+    # Case 2: Packing fragmentation where aggregate upper_end fails greedy LPT LB,
+    # exercising binary search on [start + 1, upper_end - 1].
+    lb_calls = 0
+    lb_items = 0
+    patches_frag = [600, 600, 600] + [10] * 100
+    chunks_frag = mm_schedule._partition_dp_image_miss_chunks(
+        patches_frag, None, sum(patches_frag), max_patches_per_rank=1000, dp_shards=2
+    )
+    assert lb_calls <= 16, f"Fragmented batch LB probe budget exceeded: {lb_calls}"
+    assert lb_items <= 2 * len(patches_frag), (
+        f"Fragmented batch cumulative LB item budget exceeded: {lb_items}"
+    )
+    assert chunks_frag == [(0, 2), (2, 103)]
+    for start, end in chunks_frag:
+        assert mm_schedule._dp_chunk_fits_per_rank(
+            patches_frag[start:end], None, 1000, 2
+        )
+
+    # Case 3: Pinned fragmentation (rank-0 pinned pairs split via binary search).
+    lb_calls = 0
+    patches_pinned = [600] * 8
+    pinned_ranks = [0, 0, 1, 1, 0, 1, 0, 0]
+    chunks_pinned = mm_schedule._partition_dp_image_miss_chunks(
+        patches_pinned,
+        pinned_ranks,
+        sum(patches_pinned),
+        max_patches_per_rank=1000,
+        dp_shards=2,
+    )
+    assert chunks_pinned[0][0] == 0 and chunks_pinned[-1][1] == len(patches_pinned)
+    for start, end in chunks_pinned:
+        assert mm_schedule._dp_chunk_fits_per_rank(
+            patches_pinned[start:end], pinned_ranks[start:end], 1000, 2
+        )
+
+    # Case 4: Repeated overflow chunks ([8192]*128, cap=8192, DP2) produce 64
+    # chunks cleanly without scanning suffixes when aggregate bounds already fail.
+    lb_calls = 0
+    uniform_128 = [8192] * 128
+    chunks_128 = mm_schedule._partition_dp_image_miss_chunks(
+        uniform_128, None, sum(uniform_128), max_patches_per_rank=8192, dp_shards=2
+    )
+    assert chunks_128 == [(i, i + 2) for i in range(0, 128, 2)]
+    assert lb_calls <= 64
+
+
+@pytest.mark.parametrize("returns_list", [False, True])
+def test_image_vit_chunking_clones_reused_workspace_across_chunks(returns_list):
+    """Encoders that reuse an internal output workspace across ViT calls must not
+    overwrite earlier or final chunks in returned embeddings or embedding_cache."""
+    mm_schedule.init_mm_embedding_cache(1 << 20)
+    grid_8k = torch.tensor([[1, 64, 128]], dtype=torch.long)
+    img0 = _sized_image(501, 0, 3, grid=grid_8k)
+    img1 = _sized_image(502, 4, 3, grid=grid_8k)
+    expected0 = img0.feature.clone()
+    expected1 = img1.feature.clone()
+    assert not torch.equal(expected0, expected1)
+
+    shared_workspace = torch.empty_like(expected0)
+    call_sizes: list[int] = []
+
+    def workspace_reusing_encoder(chunk_items):
+        call_sizes.append(len(chunk_items))
+        assert len(chunk_items) == 1
+        shared_workspace.copy_(chunk_items[0].feature)
+        return [shared_workspace] if returns_list else shared_workspace
+
+    req_info = mm_schedule.PerImageRequestInfo(
+        req_idx=0,
+        items=[img0, img1],
+        items_offset=[img0.offsets[0], img1.offsets[0]],
+        extend_prefix_len=0,
+        extend_seq_len=10,
+        owner="r0",
+    )
+    with mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(8192):
+        hash_to_emb = mm_schedule._batch_encode_per_image_misses(
+            workspace_reusing_encoder, [req_info], _CPU
+        )
+
+    # Mutate shared_workspace after encoding completes to verify even the final
+    # chunk was cloned and neither returned nor cached tensors alias it.
+    shared_workspace.fill_(-999.0)
+
+    assert call_sizes == [1, 1]
+    torch.testing.assert_close(
+        hash_to_emb[(img0.cache_key, 3)], expected0, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        hash_to_emb[(img1.cache_key, 3)], expected1, rtol=0, atol=0
+    )
+    cached0 = mm_schedule.embedding_cache.get_single(img0.cache_key)
+    cached1 = mm_schedule.embedding_cache.get_single(img1.cache_key)
+    assert cached0 is not None and cached1 is not None
+    torch.testing.assert_close(cached0.embedding, expected0, rtol=0, atol=0)
+    torch.testing.assert_close(cached1.embedding, expected1, rtol=0, atol=0)
+
+
+def test_per_item_embedding_count_mismatch_raises_and_skips_cache_under_opt():
+    """Wrong-length list returns must raise AssertionError even under python -O
+    and must not pollute embedding_cache."""
+    mm_schedule.init_mm_embedding_cache(1 << 20)
+    grid_4k = torch.tensor([[1, 64, 64]], dtype=torch.long)
+    img0 = _sized_image(601, 0, 3, grid=grid_4k)
+    img1 = _sized_image(602, 4, 3, grid=grid_4k)
+
+    def bad_encoder(chunk_items):
+        return [chunk_items[0].feature]
+
+    req_info = mm_schedule.PerImageRequestInfo(
+        req_idx=0,
+        items=[img0, img1],
+        items_offset=[img0.offsets[0], img1.offsets[0]],
+        extend_prefix_len=0,
+        extend_seq_len=10,
+        owner="r0",
+    )
+    with mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(16384):
+        with pytest.raises(AssertionError, match="per-item embedding count"):
+            mm_schedule._batch_encode_per_image_misses(bad_encoder, [req_info], _CPU)
+
+    assert mm_schedule.embedding_cache.get_single(img0.cache_key) is None
+    assert mm_schedule.embedding_cache.get_single(img1.cache_key) is None
+
+    # Verify the same guard holds when Python runs with -O (__debug__ is False).
+    py_root = str(Path(mm_schedule.__file__).resolve().parents[3])
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{py_root}{os.pathsep}{existing_pp}" if existing_pp else py_root
+    )
+    probe = (
+        "import torch\n"
+        "from sglang.srt.managers import mm_schedule\n"
+        "from sglang.srt.managers.req_types import MultimodalDataItem\n"
+        "from sglang.srt.multimodal.modality import Modality\n"
+        "if __debug__:\n"
+        "    raise RuntimeError('expected -O')\n"
+        "mm_schedule.init_mm_embedding_cache(1 << 20)\n"
+        "g = torch.tensor([[1, 64, 64]], dtype=torch.long)\n"
+        "i0 = MultimodalDataItem(modality=Modality.IMAGE, hash=9601, "
+        "feature=torch.ones(3, 8), offsets=[(0, 2)], "
+        "model_specific_data={'image_grid_thw': g})\n"
+        "i1 = MultimodalDataItem(modality=Modality.IMAGE, hash=9602, "
+        "feature=torch.ones(3, 8), offsets=[(4, 6)], "
+        "model_specific_data={'image_grid_thw': g})\n"
+        "req = mm_schedule.PerImageRequestInfo(req_idx=0, items=[i0, i1], "
+        "items_offset=[(0, 2), (4, 6)], extend_prefix_len=0, "
+        "extend_seq_len=10, owner='r0')\n"
+        "raised = False\n"
+        "with mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(16384):\n"
+        "    try:\n"
+        "        mm_schedule._batch_encode_per_image_misses("
+        "lambda xs: [xs[0].feature], [req], torch.device('cpu'))\n"
+        "    except AssertionError as exc:\n"
+        "        raised = 'per-item embedding count' in str(exc)\n"
+        "if not raised:\n"
+        "    raise RuntimeError('AssertionError not raised under -O')\n"
+        "if (mm_schedule.embedding_cache.get_single(i0.cache_key) is not None "
+        "or mm_schedule.embedding_cache.get_single(i1.cache_key) is not None):\n"
+        "    raise RuntimeError('embedding_cache polluted under -O')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"-O subprocess failed: {proc.stderr}"
+
+
+@pytest.mark.parametrize("per_request", [False, True])
+def test_vision_dp_group_override_chunks_on_resolved_world_size(
+    monkeypatch, per_request
+):
+    """Encoders exposing _resolve_vision_dp_group() chunk using that group's
+    world_size even when attn_tp_size=1 (e.g. context-parallel prefill), and
+    fall back to attn_tp_size on None, non-positive, or non-int/bool world_size."""
+    monkeypatch.setattr(mm_schedule, "_is_hip", per_request)
+    mm_schedule.init_mm_embedding_cache(1 << 20)
+
+    # 9 images x 8,192 patches under cap=8,192: only dp_shards=8 yields [8, 1]
+    # (dp_shards=1/2/4 would split into [1]*9, [2,2,2,2,1], or [4,4,1]).
+    grid_8k = torch.tensor([[1, 64, 128]], dtype=torch.long)
+    items = [_sized_image(400 + i, i * 4, 3, grid=grid_8k) for i in range(9)]
+    offsets = [item.offsets[0] for item in items]
+    total_len = 40
+    input_ids = torch.zeros(total_len, dtype=torch.long)
+    call_sizes: list[int] = []
+
+    class _CpVisionEncoder:
+        use_data_parallel = True
+
+        @staticmethod
+        def _resolve_vision_dp_group():
+            return SimpleNamespace(world_size=8)
+
+        def get_image_feature(self, chunk):
+            call_sizes.append(len(chunk))
+            return torch.cat([item.feature for item in chunk], dim=0)
+
+    class _FallbackVisionEncoder:
+        use_data_parallel = True
+
+        def __init__(self, group):
+            self._group = group
+
+        def _resolve_vision_dp_group(self):
+            return self._group
+
+        def get_image_feature(self, chunk):
+            return [item.feature for item in chunk]
+
+    encoder_owner = _CpVisionEncoder()
+    with (
+        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(8192),
+        get_mm().override(mm_enable_dp_encoder=True),
+        _ranks(1),
+    ):
+        assert mm_schedule._image_vit_dp_shards(encoder_owner.get_image_feature) == 8
+        out, _ = mm_schedule._get_chunked_prefill_embedding(
+            encoder_owner.get_image_feature,
+            items,
+            [0, len(items)],
+            [0],
+            [total_len],
+            [offsets],
+            input_ids,
+            owner_rids=["r0"],
+        )
+
+    assert call_sizes == [8, 1], f"Expected [8, 1] for DP8, got {call_sizes}"
+    expected = torch.cat([item.feature for item in items], dim=0)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    with get_mm().override(mm_enable_dp_encoder=True), _ranks(4):
+        for bad_group in (
+            None,
+            SimpleNamespace(world_size=True),
+            SimpleNamespace(world_size=0),
+            SimpleNamespace(world_size=-2),
+            SimpleNamespace(world_size="8"),
+        ):
+            fallback_owner = _FallbackVisionEncoder(bad_group)
+            assert (
+                mm_schedule._image_vit_dp_shards(fallback_owner.get_image_feature) == 4
+            )
 
 
 def test_non_image_and_single_miss_skip_image_patch_planner(monkeypatch):

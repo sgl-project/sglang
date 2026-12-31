@@ -616,7 +616,25 @@ def _image_vit_dp_shards(data_embedding_func: DataEmbeddingFunc) -> int:
         or not bool(getattr(owner, "use_data_parallel", False))
     ):
         return 1
+    resolve_dp_group = getattr(owner, "_resolve_vision_dp_group", None)
+    if callable(resolve_dp_group):
+        dp_group = resolve_dp_group()
+        world_size = getattr(dp_group, "world_size", None)
+        if (
+            isinstance(world_size, int)
+            and not isinstance(world_size, bool)
+            and world_size > 0
+        ):
+            return world_size
     return max(1, get_parallel().attn_tp_size)
+
+
+def _image_vit_dp_allows_oversized_parallel(
+    data_embedding_func: DataEmbeddingFunc,
+) -> bool:
+    """Return True when DP encoder shards whole images (not tiles across ranks)."""
+    owner = getattr(data_embedding_func, "__self__", None)
+    return not bool(getattr(owner, "dp_encoder_shards_tiles", False))
 
 
 def _grid_patch_count(grid: Any) -> Optional[int]:
@@ -665,20 +683,54 @@ def _item_vision_patches(
             count = _grid_patch_count(grid)
             if count is not None:
                 return count
-    # Non-grid vision models (e.g. InternVL, Gemma, DeepSeek-V4.1, MuseSpark):
+        n_vit_h = data.get("n_vit_h")
+        n_vit_w = data.get("n_vit_w")
+        if (
+            isinstance(n_vit_h, (int, np.integer))
+            and not isinstance(n_vit_h, bool)
+            and isinstance(n_vit_w, (int, np.integer))
+            and not isinstance(n_vit_w, bool)
+            and n_vit_h > 0
+            and n_vit_w > 0
+        ):
+            return int(n_vit_h) * int(n_vit_w)
+    # Non-grid vision models (e.g. InternVL, Gemma, MuseSpark):
     # assume standard 2x2 spatial merge when only placeholder count is known.
     return max(1, expected_token_count * 4)
 
 
-def _dp_chunk_peak_rank_load(
+def _dp_chunk_fits_per_rank(
     costs: List[int],
     pinned_ranks: Optional[List[Optional[int]]],
+    max_patches_per_rank: int,
     dp_shards: int,
-) -> int:
-    _, _, loads_per_gpu = get_dp_encoder_lb_assignment(
+    *,
+    allow_oversized_parallel: bool = True,
+) -> bool:
+    """Return True if every DP rank stays within cap (or holds 1 indivisible image).
+
+    For whole-image DP encoders (``allow_oversized_parallel=True``), an
+    indivisible oversized image (``patches > max_patches_per_rank``) cannot be
+    split further, so placing at most one such image on a rank (``count <= 1``,
+    never co-scheduled with additional items on that rank) preserves DP
+    parallelism without raising that rank's local ViT patch load above a single
+    image (note: post-ViT all-gather still pads across ranks for skewed shapes).
+    Tile-sharded encoders (``allow_oversized_parallel=False``) split tiles
+    across ranks and therefore enforce strict per-rank cap compliance.
+    """
+    _, sample_counts, loads_per_gpu = get_dp_encoder_lb_assignment(
         costs, dp_shards, pinned_ranks=pinned_ranks
     )
-    return max(loads_per_gpu)
+    if not loads_per_gpu or len(sample_counts) != len(loads_per_gpu):
+        raise ValueError(
+            "get_dp_encoder_lb_assignment returned empty or mismatched rank loads"
+        )
+    if allow_oversized_parallel:
+        return all(
+            load <= max_patches_per_rank or count <= 1
+            for load, count in zip(loads_per_gpu, sample_counts)
+        )
+    return all(load <= max_patches_per_rank for load in loads_per_gpu)
 
 
 def _dp_unpinned_fits_without_lb(
@@ -699,57 +751,125 @@ def _partition_dp_image_miss_chunks(
     total_patches: int,
     max_patches_per_rank: int,
     dp_shards: int,
+    *,
+    allow_oversized_parallel: bool = True,
 ) -> List[Tuple[int, int]]:
     """Partition image patches across DP encoder shards with per-rank load checks."""
     n = len(patches)
-    max_aggregate = max_patches_per_rank * dp_shards
     chunks: List[Tuple[int, int]] = []
     start = 0
     remaining_patches = total_patches
+    rem_over_count = sum(1 for p in patches if p > max_patches_per_rank)
+    rem_over_sum = sum(p for p in patches if p > max_patches_per_rank)
 
-    def _slice_fits(end_idx: int, slice_sum: int, slice_max: int) -> bool:
+    def _bounds_ok(slice_sum: int, over_count: int, over_sum: int) -> bool:
+        if not allow_oversized_parallel:
+            return over_count == 0 and slice_sum <= dp_shards * max_patches_per_rank
+        return (
+            over_count <= dp_shards
+            and (slice_sum - over_sum)
+            <= (dp_shards - over_count) * max_patches_per_rank
+        )
+
+    def _slice_fits(
+        end_idx: int,
+        slice_sum: int,
+        slice_max: Optional[int],
+        over_count: int,
+        over_sum: int,
+    ) -> bool:
         if slice_sum <= max_patches_per_rank:
             return True
-        if slice_sum > max_aggregate:
+        if not _bounds_ok(slice_sum, over_count, over_sum):
             return False
-        if pinned is None and _dp_unpinned_fits_without_lb(
-            slice_sum, slice_max, max_patches_per_rank, dp_shards
-        ):
-            return True
+        if pinned is None and over_count == 0:
+            resolved_max = (
+                max(patches[start:end_idx]) if slice_max is None else slice_max
+            )
+            if _dp_unpinned_fits_without_lb(
+                slice_sum, resolved_max, max_patches_per_rank, dp_shards
+            ):
+                return True
         cand_pinned = pinned[start:end_idx] if pinned is not None else None
-        return (
-            _dp_chunk_peak_rank_load(patches[start:end_idx], cand_pinned, dp_shards)
-            <= max_patches_per_rank
+        return _dp_chunk_fits_per_rank(
+            patches[start:end_idx],
+            cand_pinned,
+            max_patches_per_rank,
+            dp_shards,
+            allow_oversized_parallel=allow_oversized_parallel,
         )
 
     while start < n:
         if start == n - 1 or remaining_patches <= max_patches_per_rank:
             chunks.append((start, n))
             break
-        if remaining_patches <= max_aggregate and _slice_fits(
-            n, remaining_patches, max(patches[start:n]) if pinned is None else 0
+        if _slice_fits(
+            n,
+            remaining_patches,
+            None,
+            rem_over_count,
+            rem_over_sum,
         ):
             chunks.append((start, n))
             break
 
-        # Full remaining suffix exceeds the per-rank cap: advance to the longest
-        # prefix [start:end] (end < n) whose peak rank load stays within cap.
-        end = start + 1
-        prefix_sum = patches[start]
-        prefix_max = patches[start]
-        while end < n - 1:
-            next_end = end + 1
-            cost = patches[end]
-            next_sum = prefix_sum + cost
-            next_max = cost if cost > prefix_max else prefix_max
-            if _slice_fits(next_end, next_sum, next_max):
-                end = next_end
-                prefix_sum = next_sum
-                prefix_max = next_max
-            else:
+        # Full remaining suffix exceeds the per-rank cap: first scan once in O(K)
+        # integer arithmetic to find the longest prefix upper_end < n passing
+        # exact aggregate necessary bounds, then test upper_end first and fall
+        # back to binary search on [start + 1, upper_end - 1] (O(log K) LB calls).
+        first = patches[start]
+        is_first_over = first > max_patches_per_rank
+        prefix_sums = [first]
+        prefix_maxes = [first]
+        prefix_over_counts = [1 if is_first_over else 0]
+        prefix_over_sums = [first if is_first_over else 0]
+
+        upper_end = start + 1
+        while upper_end < n - 1:
+            cost = patches[upper_end]
+            next_sum = prefix_sums[-1] + cost
+            next_over_count = prefix_over_counts[-1] + (
+                1 if cost > max_patches_per_rank else 0
+            )
+            next_over_sum = prefix_over_sums[-1] + (
+                cost if cost > max_patches_per_rank else 0
+            )
+            if not _bounds_ok(next_sum, next_over_count, next_over_sum):
                 break
+            prefix_sums.append(next_sum)
+            prefix_maxes.append(cost if cost > prefix_maxes[-1] else prefix_maxes[-1])
+            prefix_over_counts.append(next_over_count)
+            prefix_over_sums.append(next_over_sum)
+            upper_end += 1
+
+        def _prefix_fits(end_idx: int) -> bool:
+            idx = end_idx - start - 1
+            return _slice_fits(
+                end_idx,
+                prefix_sums[idx],
+                prefix_maxes[idx],
+                prefix_over_counts[idx],
+                prefix_over_sums[idx],
+            )
+
+        if upper_end == start + 1 or _prefix_fits(upper_end):
+            end = upper_end
+        else:
+            lo = start + 1
+            hi = upper_end - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _prefix_fits(mid):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            end = lo
+
+        chosen = end - start - 1
         chunks.append((start, end))
-        remaining_patches -= prefix_sum
+        remaining_patches -= prefix_sums[chosen]
+        rem_over_count -= prefix_over_counts[chosen]
+        rem_over_sum -= prefix_over_sums[chosen]
         start = end
     return chunks
 
@@ -760,6 +880,7 @@ def _partition_image_miss_chunks(
     max_patches_per_rank: Optional[int],
     *,
     dp_shards: int = 1,
+    allow_oversized_parallel: bool = True,
 ) -> List[Tuple[int, int]]:
     """Return contiguous (start, end) slices whose per-rank image patches stay within cap."""
     n = len(miss_items)
@@ -784,6 +905,7 @@ def _partition_image_miss_chunks(
             total_patches,
             max_patches_per_rank,
             dp_shards,
+            allow_oversized_parallel=allow_oversized_parallel,
         )
 
     chunks: List[Tuple[int, int]] = []
@@ -814,10 +936,11 @@ def _encode_miss_chunk(
         # Per-item embeddings: no split needed, and each cache entry owns
         # its storage (a torch.split view would pin the whole concatenated
         # buffer for as long as any single item stays cached).
-        assert len(chunk_embedding) == len(chunk_items), (
-            f"per-item embedding count {len(chunk_embedding)} != "
-            f"cache-miss item count {len(chunk_items)}"
-        )
+        if len(chunk_embedding) != len(chunk_items):
+            raise AssertionError(
+                f"per-item embedding count {len(chunk_embedding)} != "
+                f"cache-miss item count {len(chunk_items)}"
+            )
         return [emb.reshape(-1, emb.shape[-1]) for emb in chunk_embedding]
 
     chunk_embedding = chunk_embedding.reshape(-1, chunk_embedding.shape[-1])
@@ -841,20 +964,26 @@ def _encode_image_misses_in_chunks(
         token_counts,
         _image_vit_max_patches_per_rank(),
         dp_shards=_image_vit_dp_shards(data_embedding_func),
+        allow_oversized_parallel=_image_vit_dp_allows_oversized_parallel(
+            data_embedding_func
+        ),
     )
     if len(chunks) == 1:
         return _encode_miss_chunk(data_embedding_func, miss_items, token_counts, device)
 
     split_embeddings: List[torch.Tensor] = []
     for start, end in chunks:
-        split_embeddings.extend(
-            _encode_miss_chunk(
-                data_embedding_func,
-                miss_items[start:end],
-                token_counts[start:end],
-                device,
-            )
+        # Clone chunk outputs before invoking the next chunk so encoders that
+        # reuse an internal output workspace cannot overwrite earlier chunks,
+        # and release original chunk storage immediately before the next call.
+        chunk_embs = _encode_miss_chunk(
+            data_embedding_func,
+            miss_items[start:end],
+            token_counts[start:end],
+            device,
         )
+        split_embeddings.extend(emb.clone() for emb in chunk_embs)
+        del chunk_embs
     return split_embeddings
 
 
