@@ -586,23 +586,23 @@ def _swiglu_linear(
     return linear(_swiglu(gate_up), ids)
 
 
-def _ordered_cuda(x, *, single_rank_qkv=False):
+def _supports_ordered_cuda(device, *, allow_sm120):
+    if torch.version.cuda is None:
+        return False
+    cap = torch.cuda.get_device_capability(device)
+    return cap[0] in (9, 10) or (allow_sm120 and cap == (12, 0))
+
+
+def _ordered_cuda(x, *, allow_sm120=True):
     return (
         x.is_cuda
-        and torch.version.cuda is not None
         and x.dtype == torch.bfloat16
         and x.size(0) >= 16
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
         and request_allows("lossless")
         and not request_allows("high")
-        and (
-            torch.cuda.get_device_capability(x.device)[0] in (9, 10)
-            or (
-                single_rank_qkv
-                and torch.cuda.get_device_capability(x.device) == (12, 0)
-            )
-        )
+        and _supports_ordered_cuda(x.device, allow_sm120=allow_sm120)
     )
 
 
@@ -949,8 +949,9 @@ class _HyperConnection(nn.Module):
                 and streams.shape[2] == 6144
                 and streams.dtype == torch.bfloat16
                 and streams.size(0) >= 16
-                and torch.version.cuda is not None
-                and torch.cuda.get_device_capability(streams.device)[0] in (9, 10)
+                and _supports_ordered_cuda(
+                    streams.device, allow_sm120=not request_allows("high")
+                )
                 and (
                     pre_norm.num_modality == 1
                     or (
@@ -2899,9 +2900,11 @@ class _Attention(nn.Module):
             self.dim == 128
             and self.num_heads * self.tp_size == 64
             and self.num_kv_heads * self.tp_size == 8
-            # Keep SM120 on the tested unpacked QKV layout. The other ordered
-            # reductions and Ulysses packing have separate numerical contracts.
-            and _ordered_cuda(x, single_rank_qkv=self.size == 1)
+            and _ordered_cuda(
+                x,
+                allow_sm120=self.size == 1
+                or (self.tp_size == 1 and not torch.is_autocast_enabled("cuda")),
+            )
         )
         fuse_qkv = can_fuse and (
             ordered
