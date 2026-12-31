@@ -62,7 +62,7 @@ docker run \
 
 **Ascend NPUs** — Run the following commands in Bash on a full node with the [Ascend driver](/docs/hardware-platforms/ascend-npus/getting-started/installation) installed. These containers use privileged mode and host networking.
 
-Select your hardware and model in the panel below. Save the generated Python command's environment variables in `ascend.env`, one `KEY=VALUE` per line without trailing backslashes. Replace `<use args below>` with the flags after `python3 -m sglang.launch_server`.
+Select your hardware and model in the panel below. Save the generated Python command's environment variables in `ascend.env`, one `KEY=VALUE` per line without trailing backslashes. Replace `<use args below>` with the flags after `sglang serve`.
 
 Replace `/path/to/model` with the absolute path to the checkpoint directory on the host. Set the model path under **Env** to `/model` inside the container.
 
@@ -345,6 +345,7 @@ sglang serve <High-Throughput flags> --enable-cache-report
 - `SGLANG_VLM_CACHE_SIZE_MB=1000` sizes the per-GPU cache of image embeddings. A 1708x961 screenshot is 9.45 MiB of embeddings, so the 100 MB default holds about ten. A request whose cached prefix ends before its last screenshots re-encodes every screenshot after that point that is no longer in this cache. On h_cua_perf replay (5 screenshots per prompt, 32 concurrent sessions, 3 alternating pairs) 1000 MB raised requests/s by 8% (7.2–9.2%), cut TTFT p50 by 15% and p90 by 31%, and cut images encoded per request from 1.70 to 0.53. The cache is reserved out of the KV pool, so it costs 900 MB of KV per GPU more than the default; on B300 the pool holds 69.8M tokens, and the peak use under these workloads was 7%.
 - `--enable-cache-report` returns the cached prompt tokens in `usage` (`prompt_tokens_details.cached_tokens`, or `cache_read_input_tokens` on Messages), which is how to check the client guidance below.
 - `SGLANG_TIMEOUT_KEEP_ALIVE` must be longer than the idle timeout of the client's connection pool. Otherwise the server closes idle connections the client still holds, and the next step fails with a broken pipe or `Server disconnected`. aiperf 0.13 keeps idle connections for 300 s, so benchmark with `SGLANG_TIMEOUT_KEEP_ALIVE=900`, as the agentic recipes above do.
+- `--mm-preprocess-cache-size-mb` caches decoded and patchified history screenshots in host memory (~4.7 MiB packed `uint8` per 1708x961 screenshot) so resent history skips redundant CPU decoding, patchification, and scheduler hashing. See [VLM Serving & Performance Tuning](/docs/advanced_features/vlm_performance_tuning#computer-use-agents-cua) for cache sizing and full CUA benchmarks.
 
 **Sampling and thinking.** Use `temperature=1.0` and `top_p=1.0`, as the Flash-1214 model card recommends. Turn thinking on in every request: `reasoning_effort` on Chat Completions, `"thinking": {"type": "enabled"}` with `output_config.effort` on Messages. The measurements above used `"thinking": {"type": "enabled"}` with effort `high` on Messages. `SGLANG_DEFAULT_THINKING=true` makes thinking the default for Chat Completions requests that do not set it (see [Reasoning](#3-1-reasoning)).
 
