@@ -23,6 +23,7 @@ from sglang.srt.platforms.device_mixin import (
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
 from sglang.srt.platforms.sail import SailSRTPlatform
+from sglang.srt.utils import device as device_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -720,6 +721,29 @@ class TestCurrentPlatformLazyInit(CustomTestCase):
 
         with self.assertRaises(AttributeError):
             _ = plat_mod.nonexistent_attribute
+
+
+class TestOutOfTreePlatformDevice(CustomTestCase):
+    def test_get_device_returns_a_string(self):
+        """Callers split and compare the device by name, so a platform's torch.device must not leak out."""
+
+        class OutOfTreePlatform(SRTPlatform):
+            _enum = PlatformEnum.OOT
+            device_name = "custom"
+            device_type = "privateuseone"
+
+            def get_device(self, device_id=0):
+                return torch.device("privateuseone", device_id)
+
+        device_utils.get_device.cache_clear()
+        self.addCleanup(device_utils.get_device.cache_clear)
+        with (
+            patch.object(device_utils, "current_platform", OutOfTreePlatform()),
+            patch.object(device_utils, "is_mps", return_value=False),
+            patch.object(torch.cuda, "is_available", return_value=False),
+        ):
+            self.assertEqual(device_utils.get_device(), "privateuseone")
+            self.assertEqual(device_utils.get_device(1), "privateuseone:1")
 
 
 if __name__ == "__main__":
