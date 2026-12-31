@@ -1,6 +1,6 @@
 export const config = {
   modelName: "river-decider-v0",
-  supportedHardware: ["h200", "gb300", "rtxpro6000", "dgx-spark"],
+  supportedHardware: ["b300", "h200", "gb300", "rtxpro6000", "dgx-spark"],
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
   ],
@@ -10,7 +10,10 @@ export const config = {
   nodesOptions: [{ id: "single", label: "Single Node" }],
 
   modelNames: { "default|bf16": "riverai-org/river-decider-v0" },
-  dockerImages: { "default|bf16": "lmsysorg/sglang-nightly:dev" },
+  dockerImages: {
+    "b300|default|bf16": "lmsysorg/sglang-nightly:nightly-dev-20261231-53c6433b",
+    "default|bf16": "lmsysorg/sglang-nightly:dev",
+  },
   github: { cookbookModel: "riverai-org/river-decider-v0" },
 
   placeholders: {
@@ -68,15 +71,26 @@ export const config = {
     ],
   },
 
-  // Adapted from the Qwen3.8-27B BF16 recipes. River uses the default KV precision.
   cells: [
     {
-      match: { hw: "h200", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
+      match: { hw: "b300", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
         "--mem-fraction-static 0.85",
-        "--attention-backend flashinfer",
+        "--chunked-prefill-size 2048",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "h200", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verificationStatus: "in-progress",
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--mem-fraction-static 0.85",
         "--chunked-prefill-size 32768",
         "--max-prefill-tokens 32768",
         "--host {{HOST_IP}}",
@@ -85,6 +99,7 @@ export const config = {
     },
     {
       match: { hw: "gb300", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -96,11 +111,11 @@ export const config = {
     },
     {
       match: { hw: "rtxpro6000", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
         "--mem-fraction-static 0.85",
-        "--attention-backend flashinfer",
         "--chunked-prefill-size 2048",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -108,11 +123,11 @@ export const config = {
     },
     {
       match: { hw: "dgx-spark", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
         "--mem-fraction-static 0.80",
-        "--attention-backend flashinfer",
         "--chunked-prefill-size 2048",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",

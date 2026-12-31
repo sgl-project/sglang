@@ -10,7 +10,9 @@ use_cases: [decision-making]
 
 ## Deployment
 
-These single-GPU recipes adapt the Hopper and Blackwell settings from the [Qwen3.8-27B cookbook](/cookbook/autoregressive/Qwen/Qwen3.8-27B) for River's BF16 checkpoint. They have not been tested with River.
+All five single-GPU BF16 recipes let SGLang choose the attention backend. On one NVIDIA B300, SGLang [`53c6433b0`](https://github.com/sgl-project/sglang/commit/53c6433b0412b5fca7e63bb97c88b408ba8b4bb3) selected `trtllm_mha`. In a five-question smoke test, every chat response contained one token and matched the highest-scoring option from `/v1/score`.
+
+Verification is in progress for H200, GB300, RTX PRO 6000 Blackwell, and DGX Spark.
 
 <a id="install" />
 
@@ -28,7 +30,11 @@ uv pip install --prerelease=allow sglang
 </Tab>
 <Tab title="Docker">
 
-```bash Command
+```bash B300
+docker pull lmsysorg/sglang-nightly:nightly-dev-20261231-53c6433b
+```
+
+```bash Other GPUs
 docker pull lmsysorg/sglang-nightly:dev
 ```
 
@@ -136,6 +142,12 @@ The local `--check` run prints the token IDs at the answer position.
 
 ```text Output
 {'A': 32, 'B': 33, 'C': 34}
+```
+
+The B300 run of `python3 river_score.py` returned these probabilities for the duplicate charge.
+
+```text Output
+{'billing': 0.9698264836166939, 'shipping': 0.01567578511939837, 'returns': 0.014497731263907828}
 ```
 
 </Accordion>
