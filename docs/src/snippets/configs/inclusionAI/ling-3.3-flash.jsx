@@ -23,10 +23,10 @@ export const config = {
 
   modelNames: { default: "inclusionAI/Ling-3.3-flash" },
   dockerImages: {
-    gb300: "lmsysorg/sglang:ling-3.3-flash",
-    b300: "lmsysorg/sglang:ling-3.3-flash",
-    b200: "lmsysorg/sglang:ling-3.3-flash",
-    h200: "lmsysorg/sglang:ling-3.3-flash",
+    gb300: "lmsysorg/sglang-nightly:dev",
+    b300: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
   },
   dockerHostNetworkWhen: (_sel, { flags }) =>
     flags.includes("--hicache-storage-backend mooncake"),

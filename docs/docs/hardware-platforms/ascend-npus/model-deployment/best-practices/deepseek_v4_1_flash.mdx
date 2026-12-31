@@ -508,6 +508,7 @@ python -m sglang.benchmark.serving \
     --backend sglang \
     --host 127.0.0.1 \
     --port 6688 \
+    --warmup-requests 16 \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 4096 \
     --gsp-system-prompt-len 117964 \
@@ -628,7 +629,6 @@ P_IP="<your prefill ip>"
 MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017
 export MC_TENT_CONF=/path/to/memfabric_tent.json
 
-export SGLANG_ADMIN_API_KEY=${SGLANG_ADMIN_API_KEY:-sglang-admin}
 export SGLANG_HOST_IP="$P_IP"
 export MOONCAKE_LOCAL_HOSTNAME="$P_IP"
 ulimit -c 0
@@ -781,7 +781,6 @@ D_IP="<your decode ip>"
 MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017
 export MC_TENT_CONF=/path/to/memfabric_tent.json
 
-export SGLANG_ADMIN_API_KEY=${SGLANG_ADMIN_API_KEY:-sglang-admin}
 export SGLANG_HOST_IP="$D_IP"
 export MOONCAKE_LOCAL_HOSTNAME="$D_IP"
 ulimit -c 0
@@ -929,6 +928,7 @@ python -m sglang.benchmark.serving \
     --backend sglang \
     --host 127.0.0.1 \
     --port 6688 \
+    --warmup-requests 16 \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 480 \
     --gsp-system-prompt-len 117964 \

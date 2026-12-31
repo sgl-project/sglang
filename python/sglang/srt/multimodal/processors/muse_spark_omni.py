@@ -19,10 +19,15 @@ import torch
 from PIL import Image
 from transformers.utils.hub import cached_file
 
+from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.common import resolve_runai_obj_uri
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.muse_spark_omni import MuseSparkForConditionalGeneration
-from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
+from sglang.srt.multimodal.cache import (
+    derive_artifact_feature_hash,
+    resolve_multimodal_item_hash,
+)
+from sglang.srt.multimodal.cache.identity import next_uncached_identity
 from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
 from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactCacheMixin,
@@ -745,13 +750,26 @@ class MuseSpark1xOmniMultimodalProcessor(
                 keep_device = self.keep_mm_features_on_device and feature.is_cuda
                 # A device-kept feature needs a host copy only for the cache.
                 cpu_feature = feature.cpu() if entry.retain or not keep_device else None
+                if entry.artifact_key_binds_content:
+                    feature_hash = derive_artifact_feature_hash(
+                        entry.artifact_key,
+                        modality=entry.modality.name.lower(),
+                        metadata=(
+                            token_count,
+                            str(feature.dtype),
+                            tuple(feature.shape),
+                        ),
+                        variant=feature.device.type,
+                    )
+                else:
+                    feature_hash = resolve_multimodal_item_hash(
+                        feature=(feature, token_count), namespace=entry.artifact_key
+                    )
                 artifacts.append(
                     MuseImagePreprocessArtifact(
                         content_digest=entry.content_digest,
                         artifact_key=entry.artifact_key,
-                        feature_hash=resolve_multimodal_item_hash(
-                            feature=(feature, token_count), namespace=entry.artifact_key
-                        ),
+                        feature_hash=feature_hash,
                         feature=feature if keep_device else cpu_feature,
                         token_count=token_count,
                         cpu_feature=cpu_feature if keep_device else None,
@@ -797,7 +815,10 @@ class MuseSpark1xOmniMultimodalProcessor(
             input_ids = self._expand_mm_placeholders(input_ids, images, [], [])
         output = self._build_output(input_ids, images, [], [], transport=False)
         for item, artifact in zip(output.mm_items, artifacts):
-            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+            if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+                item.set_identity(next_uncached_identity())
+            else:
+                item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
         if self.preprocess_config.use_gpu_preprocess:
             output.mm_items = self._prepare_mm_items_for_transport(output.mm_items)
         return output

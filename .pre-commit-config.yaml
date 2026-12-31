@@ -161,7 +161,7 @@ repos:
         name: reject new test anti-patterns (__new__ bypasses, mock-only tests, AST/source scans)
         entry: python3 scripts/lint/check_test_anti_patterns.py
         language: system
-        files: ^(test/registered/.*\.py|python/sglang/test/.*\.py|scripts/lint/check_test_anti_patterns\.py)$
+        files: ^(test/registered/.*\.py|python/sglang/test/.*\.py|scripts/lint/(check_test_anti_patterns|_diff_ratchet)\.py)$
         pass_filenames: false
       - id: check-no-registered-tests-in-package
         name: reject CI-registered tests inside the sglang package
@@ -184,6 +184,12 @@ repos:
         entry: python3 scripts/lint/check_srt_utils_imports.py
         language: system
         files: ^(python/sglang/(srt|kernels)/.*\.py|scripts/lint/check_srt_utils_imports\.py)$
+        pass_filenames: false
+      - id: check-no-runtime-prints
+        name: reject new bare print() calls in sglang.srt runtime code
+        entry: python3 scripts/lint/check_no_runtime_prints.py
+        language: system
+        files: ^(python/sglang/srt/.*\.py|scripts/lint/(check_no_runtime_prints|check_no_bare_pytest_main|_diff_ratchet)\.py)$
         pass_filenames: false
       - id: rustfmt-sgl-router
         name: rustfmt sgl-router

@@ -9,7 +9,11 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
-from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
+from sglang.srt.multimodal.cache import (
+    derive_artifact_feature_hash,
+    resolve_multimodal_item_hash,
+)
+from sglang.srt.multimodal.cache.identity import next_uncached_identity
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
@@ -229,13 +233,24 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 if entry.retain:
                     cache_feature = feature
                 feature = feature.to(device)
+            # omit feature dtype so packed uint8 and unpacked bf16 share one identity
+            feature_hash = (
+                derive_artifact_feature_hash(
+                    entry.artifact_key,
+                    modality=entry.modality.name.lower(),
+                    metadata=(h, w, lh, lw),
+                )
+                if entry.artifact_key_binds_content
+                else resolve_multimodal_item_hash(
+                    feature=(feature, h, w, lh, lw),
+                    namespace=entry.artifact_key,
+                )
+            )
             artifacts.append(
                 DeepseekV41ImageArtifact(
                     content_digest=entry.content_digest,
                     artifact_key=entry.artifact_key,
-                    feature_hash=resolve_multimodal_item_hash(
-                        namespace=entry.artifact_key
-                    ),
+                    feature_hash=feature_hash,
                     feature=feature,
                     n_vit_h=h,
                     n_vit_w=w,
@@ -285,7 +300,10 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 offsets=[(start, start + count - 1)],
                 model_specific_data=metadata,
             )
-            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+            if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+                item.set_identity(next_uncached_identity())
+            else:
+                item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
             items.append(item)
         return MultimodalProcessorOutput(
             input_ids=tokens,
