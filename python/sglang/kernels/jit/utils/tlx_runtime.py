@@ -164,6 +164,20 @@ def tpmoe_mxfp4_supported_runtime(build) -> bool:
 
 
 @functools.cache
+def load_utlx_plugin() -> None:
+    """Load uTLX now where it is installed, before kernels are built.
+
+    PyTorch loads it when ``torch.compile`` first generates Triton code. From then on the
+    plugin's stages are part of the key of every Triton build, in the process and on
+    disk, so a kernel launched before is built again at its next launch.
+    """
+    try:
+        import triton.language.extra.tlx  # noqa: F401
+    except ImportError:
+        pass
+
+
+@functools.cache
 def add_missing_triton_knobs() -> None:
     """Define fbtriton-only instrumentation knobs as False on stock Triton; a no-op on fbtriton.
 
