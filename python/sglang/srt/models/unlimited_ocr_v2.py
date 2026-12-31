@@ -433,6 +433,11 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         images_spatial_crop = torch.cat(
             [item.images_spatial_crop for item in mm_items], dim=0
         ).type(torch.long)
+        # On NPU the processor exposes the page axis for the generic item
+        # splitter, which leaves one [1, 2] row per page. Restore the page axis
+        # expected by the shared image-input loop.
+        if images_spatial_crop.dim() == 2:
+            images_spatial_crop = images_spatial_crop.unsqueeze(1)
         return images_crop, images_spatial_crop
 
     def _encode_ocr1_features(self, images: torch.Tensor) -> torch.Tensor:
