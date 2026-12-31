@@ -29,7 +29,11 @@ from transformers import PretrainedConfig
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateAccumulator
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStateAccumulator,
+    RelaysDFlashCaptures,
+    pp_relayed_aux_hidden_size,
+)
 from sglang.srt.layers.layer_boundary import (
     append_stages,
     declare_attn,
@@ -973,7 +977,7 @@ class Qwen3MoeModel(Qwen2MoeModel):
             setattr(self.layers[layer_id], "_is_layer_to_capture", True)
 
 
-class Qwen3MoeForCausalLM(nn.Module):
+class Qwen3MoeForCausalLM(nn.Module, RelaysDFlashCaptures):
     fall_back_to_pt_during_load = False
 
     # Mapping from fused module names to their component weight names.
@@ -1086,16 +1090,20 @@ class Qwen3MoeForCausalLM(nn.Module):
             self.model.set_eagle3_layers_to_capture([val + 1 for val in layer_ids])
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
-        if not self.pp_group.is_last_rank:
-            return
-
         if layer_ids is None:
             raise ValueError(
                 "DFLASH requires explicit layer_ids for aux hidden capture."
             )
 
-        self.capture_aux_hidden_states = True
+        # Every pipeline stage captures its own layers and relays them on; the
+        # last stage hands the whole set to the draft.
+        self.capture_aux_hidden_states = self.pp_group.is_last_rank
         self.model.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
+        self.pp_proxy_dspark_hidden_size = pp_relayed_aux_hidden_size(
+            self.config.hidden_size,
+            self.model.layers_to_capture,
+            self.model.start_layer,
+        )
 
     @staticmethod
     def _is_unused_checkpoint_weight(name: str, is_mtp: bool) -> bool:
