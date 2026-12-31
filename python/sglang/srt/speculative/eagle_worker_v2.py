@@ -859,23 +859,19 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # every subsequent column. Other topk=1 paths retain the token list and
         # assemble it with one final cat instead of launching a copy per step.
         draft_tokens_topk1 = None
-        if (
-            topk1_chain_fits
-            and (_is_cuda or _is_hip)
-            and self.hot_token_id is None
-            and not needs_draft_probs
-        ):
+        if topk1_chain_fits and (_is_cuda or _is_hip) and not needs_draft_probs:
             draft_tokens_topk1 = torch.empty(
                 (topk_index.shape[0], self.speculative_num_steps),
-                dtype=topk_index.dtype,
+                dtype=torch.long,
                 device=topk_index.device,
             )
             draft_tokens_topk1[:, :1].copy_(topk_index)
 
-        # A megakernel's top-1 fold, on a greedy chain without logprobs.
+        # A megakernel's top-1 fold, on a greedy chain without logprobs or token map.
         captured_fold = fold = forward_batch.draft_step_fold
         if (
             draft_tokens_topk1 is None
+            or self.hot_token_id is not None
             or forward_batch.mm_input_embeds is not None
             or forward_batch.return_logprob
         ):
@@ -940,6 +936,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
+                hot_token_mapped = False
                 layout = logits_output.next_token_logits_layout
                 if layout is not None:
                     # vocab_shard_draft: the pair exchange runs inside this graph.
@@ -948,6 +945,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     )
                     topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                     forward_batch.positions.add_(1)
+                    if self.hot_token_id is not None:
+                        topk_index = self.hot_token_id[topk_index]
+                        hot_token_mapped = True
                     if draft_tokens_topk1 is not None:
                         draft_tokens_topk1[:, i + 1 : i + 2].copy_(topk_index)
                 elif needs_draft_probs:
@@ -977,7 +977,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                             forward_batch.positions,
                             draft_tokens_topk1,
                             i + 1,
+                            hot_token_id=self.hot_token_id,
                         )
+                        hot_token_mapped = self.hot_token_id is not None
                     else:
                         topk_index = torch.argmax(
                             logits_output.next_token_logits, dim=-1, keepdim=True
@@ -995,9 +997,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
                 vocab_bound = (
-                    logits_output.next_token_logits.shape[-1]
-                    if layout is None
-                    else layout.vocab.vocab_size
+                    self.target_vocab_size
+                    if hot_token_mapped
+                    else (
+                        logits_output.next_token_logits.shape[-1]
+                        if layout is None
+                        else layout.vocab.vocab_size
+                    )
                 )
                 maybe_detect_oob(
                     topk_index,
@@ -1005,7 +1011,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     vocab_bound,
                     f"draft_forward step {i}: topk_index OOB vs vocab_size={vocab_bound}",
                 )
-                if self.hot_token_id is not None:
+                if self.hot_token_id is not None and not hot_token_mapped:
                     topk_index = self.hot_token_id[topk_index]
                 hidden_states = logits_output.hidden_states
         forward_batch.draft_step_fold = captured_fold
