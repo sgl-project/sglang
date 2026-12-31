@@ -46,6 +46,7 @@ async fn two_independent_subscribers_converge_to_same_tree_state() {
         replay_port_base: None,
         is_bigram: false,
         rank_endpoints: None,
+        dp_rank_hosts: Vec::new(),
     };
 
     // 2. Two independent router-process surrogates, each with its own
@@ -183,6 +184,7 @@ async fn two_subscribers_merge_events_from_two_publishers() {
         replay_port_base: None,
         is_bigram: false,
         rank_endpoints: None,
+        dp_rank_hosts: Vec::new(),
     };
     let cfg_y = EventConfig {
         host: "127.0.0.1".into(),
@@ -195,6 +197,7 @@ async fn two_subscribers_merge_events_from_two_publishers() {
         replay_port_base: None,
         is_bigram: false,
         rank_endpoints: None,
+        dp_rank_hosts: Vec::new(),
     };
 
     // Both routers subscribe to BOTH workers — the production fan-out.

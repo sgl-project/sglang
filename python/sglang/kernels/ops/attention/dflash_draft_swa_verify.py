@@ -6,6 +6,10 @@ also runs the causal block-block part). Masking matches ``extend_attention_fwd``
 with ``SLIDING_WINDOW_SIZE = W`` and ``IS_CAUSAL``: query row l of a request
 with P window keys sees prefix key n iff ``P + l <= n + W``, block key j iff
 ``j <= l`` and ``l <= j + W``. Results equal it up to fp32 summation order.
+
+An absorbed MLA draft (q and k 576 wide, v 512 wide, one KV head) also fits:
+the dot is padded to the next power of two, a wide value tiles fewer q heads
+per program, and an fp8 cache is dequantized with the layer's k/v scale.
 """
 
 from __future__ import annotations
@@ -14,13 +18,16 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import is_gfx1250_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 _IS_HIP = is_hip()
+_IS_GFX95 = _IS_HIP and is_gfx95_supported()
 # gfx1250 keeps softmax weights in fp32 for P.V in extend_attention_fwd; this
 # kernel's P.V is bf16, so that arch stays on the extend kernel.
 _IS_GFX1250 = _IS_HIP and is_gfx1250_supported()
 _AMD_KW = {"waves_per_eu": 2, "matrix_instr_nonkdim": 16} if _IS_HIP else {}
+_FP8 = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+_MLA_DIMS = (576, 512)  # (kv_lora_rank + qk_rope_head_dim, kv_lora_rank)
 
 
 @triton.jit
@@ -40,6 +47,8 @@ def _draft_swa_stage1(
     Att_Out,  # [BS, Hq, N_SPLITS, L_PAD, Dv] fp32
     Att_Lse,  # [BS, Hq, N_SPLITS, L_PAD] fp32
     sm_scale,
+    k_scale,
+    v_scale,
     stride_qt,
     stride_qh,
     stride_kbs,
@@ -55,27 +64,34 @@ def _draft_swa_stage1(
     stride_ls,
     SLIDING_WINDOW: tl.constexpr,
     G: tl.constexpr,
+    BLOCK_H: tl.constexpr,
     L_PAD: tl.constexpr,
     N_SPLITS: tl.constexpr,
     D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     LB: tl.constexpr,
+    CACHE_FP8: tl.constexpr,
 ):
     b = tl.program_id(0)
     kvh = tl.program_id(1)
-    s = tl.program_id(2)
-    R: tl.constexpr = G * L_PAD
+    # Axis 2 packs (q head tile, split): BLOCK_H of the G heads per program.
+    s = tl.program_id(2) % (N_SPLITS + 1)
+    head_base = tl.program_id(2) // (N_SPLITS + 1) * BLOCK_H
+    R: tl.constexpr = BLOCK_H * L_PAD
 
     offs_r = tl.arange(0, R)
     row_l = offs_r % L_PAD
-    row_h = kvh * G + offs_r // L_PAD
-    offs_d = tl.arange(0, D)
+    local_h = head_base + offs_r // L_PAD
+    row_h = kvh * G + local_h
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_d = offs_d < D
     offs_dv = tl.arange(0, DV)
 
     q_start = tl.load(qo_indptr + b)
     l_ext = tl.load(qo_indptr + b + 1) - q_start
-    mask_r = row_l < l_ext
+    mask_r = (row_l < l_ext) & (local_h < G)
     kv_start = tl.load(kv_indptr + b)
     P = tl.load(kv_indptr + b + 1) - kv_start
 
@@ -99,7 +115,7 @@ def _draft_swa_stage1(
             + (q_start + row_l)[:, None] * stride_qt
             + row_h[:, None] * stride_qh
             + offs_d[None, :],
-            mask=mask_r[:, None],
+            mask=mask_r[:, None] & mask_d[None, :],
             other=0.0,
         )
         offs_j = tl.arange(0, LB)
@@ -109,7 +125,7 @@ def _draft_swa_stage1(
             + (q_start + offs_j)[None, :] * stride_kt
             + kvh * stride_kht
             + offs_d[:, None],
-            mask=mask_j[None, :],
+            mask=mask_j[None, :] & mask_d[:, None],
             other=0.0,
         )
         qk = tl.dot(q, ke.to(q.dtype)) * sm_scale  # [R, L_PAD]
@@ -136,10 +152,11 @@ def _draft_swa_stage1(
             + (q_start + row_l)[:, None] * stride_qt
             + row_h[:, None] * stride_qh
             + offs_d[None, :],
-            mask=mask_r[:, None],
+            mask=mask_r[:, None] & mask_d[None, :],
             other=0.0,
         )
-        q = q.to(K_Buffer.dtype.element_ty)
+        if not CACHE_FP8:
+            q = q.to(K_Buffer.dtype.element_ty)
         for start_n in tl.range(n_lo, n_hi, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
             mask_n = offs_n < n_hi
@@ -149,9 +166,11 @@ def _draft_swa_stage1(
                 + loc[None, :] * stride_kbs
                 + kvh * stride_kh
                 + offs_d[:, None],
-                mask=mask_n[None, :],
+                mask=mask_n[None, :] & mask_d[:, None],
                 other=0.0,
             )
+            if CACHE_FP8:
+                k = (k.to(tl.float32) * k_scale).to(q.dtype)
             qk = tl.dot(q, k) * sm_scale  # [R, BLOCK_N]
             vis = mask_n[None, :] & mask_r[:, None]
             if SLIDING_WINDOW > 0:
@@ -165,6 +184,8 @@ def _draft_swa_stage1(
                 mask=mask_n[:, None],
                 other=0.0,
             )
+            if CACHE_FP8:
+                v = (v.to(tl.float32) * v_scale).to(q.dtype)
             m_new = tl.maximum(m_i, tl.max(qk, 1))
             m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
             alpha = tl.exp(m_i - m_safe)
@@ -265,6 +286,15 @@ def _draft_swa_stage2(
 # Rows of the GQA-packed tile (G q heads x L_PAD block tokens): tl.arange needs
 # a power of two and tl.dot at least 16; 128 bounds the per-program tile.
 _MIN_ROWS, _MAX_ROWS = 16, 128
+# With a 512-wide value, 64-row tiles are slower on MI355X and 128 rows exceed
+# shared memory, so the q heads are split into 32-row tiles.
+_WIDE_V_ROWS = 32
+
+
+def _heads_per_tile(g, l_pad, dv):
+    if dv < 512:
+        return g
+    return min(triton.next_power_of_2(g), max(1, _WIDE_V_ROWS // l_pad))
 
 
 def can_handle(
@@ -281,6 +311,8 @@ def can_handle(
     logit_cap,
     xai_temperature_len,
     score_mod,
+    k_scale=1.0,
+    v_scale=1.0,
 ) -> bool:
     if _IS_GFX1250:
         return False
@@ -299,13 +331,22 @@ def can_handle(
         return False
     if k_buffer.shape[1] != hkv or v_buffer.shape[1] != hkv:
         return False
-    if d not in (64, 128, 256) or dv not in (64, 128, 256):
+    is_mla = (d, dv) == _MLA_DIMS
+    if is_mla and not _IS_GFX95:
+        return False  # its 128 KiB K tile exceeds gfx942's 64 KiB of LDS
+    if not is_mla and (d not in (64, 128, 256) or dv not in (64, 128, 256)):
         return False
     if q.stride(-1) != 1 or k.stride(-1) != 1 or v.stride(-1) != 1:
         return False
     if k_buffer.stride(-1) != 1 or v_buffer.stride(-1) != 1:
         return False
-    if k_buffer.dtype not in (torch.bfloat16, torch.float16):
+    if k_buffer.dtype != v_buffer.dtype:
+        return False
+    if k_buffer.dtype not in (torch.bfloat16, torch.float16) and not (
+        is_mla and k_buffer.dtype in _FP8 and q.dtype == torch.bfloat16
+    ):
+        return False
+    if (k_scale != 1.0 or v_scale != 1.0) and k_buffer.dtype not in _FP8:
         return False
     try:
         mle = int(max_len_extend)
@@ -314,7 +355,8 @@ def can_handle(
     bs = qo_indptr.shape[0] - 1
     if bs < 1 or mle < 1 or mle > 16 or q.shape[0] != bs * mle:
         return False
-    rows = hq // hkv * triton.next_power_of_2(mle)
+    l_pad = triton.next_power_of_2(mle)
+    rows = _heads_per_tile(hq // hkv, l_pad, dv) * l_pad
     return _MIN_ROWS <= rows <= _MAX_ROWS and rows & (rows - 1) == 0
 
 
@@ -334,14 +376,20 @@ def draft_swa_verify_fwd(
     n_splits=None,
     block_n=64,
     num_warps=4,
+    k_scale=1.0,
+    v_scale=1.0,
+    heads_per_tile=None,
 ):
     """q: [T, Hq, D]; k/v: [T, Hkv, D] (may be strided column slices);
     o: [T, Hq, Dv] output. kv_indptr/kv_indices describe the (window) prefix.
+    k_scale/v_scale dequantize an fp8 cache.
     """
     bs = qo_indptr.shape[0] - 1
     hq, hkv, d, dv = q.shape[1], k.shape[1], q.shape[2], v.shape[2]
     g = hq // hkv
     l_pad = triton.next_power_of_2(int(max_len_extend))
+    if heads_per_tile is None:
+        heads_per_tile = _heads_per_tile(g, l_pad, dv)
     if n_splits is None:
         n_splits = 16 if bs <= 8 else 8
     att_lse = torch.empty(
@@ -353,7 +401,8 @@ def draft_swa_verify_fwd(
         if sliding_window_size and sliding_window_size > 0
         else 0
     )
-    _draft_swa_stage1[(bs, hkv, n_splits + 1)](
+    n_tiles = triton.cdiv(g, heads_per_tile)
+    _draft_swa_stage1[(bs, hkv, n_tiles * (n_splits + 1))](
         q,
         k,
         v,
@@ -369,6 +418,8 @@ def draft_swa_verify_fwd(
         att_out,
         att_lse,
         sm_scale,
+        float(k_scale),
+        float(v_scale),
         q.stride(0),
         q.stride(1),
         k_buffer.stride(0),
@@ -384,12 +435,15 @@ def draft_swa_verify_fwd(
         att_lse.stride(2),
         SLIDING_WINDOW=sw,
         G=g,
+        BLOCK_H=heads_per_tile,
         L_PAD=l_pad,
         N_SPLITS=n_splits,
         D=d,
+        BLOCK_D=triton.next_power_of_2(d),
         DV=dv,
         BLOCK_N=block_n,
         LB=max(16, l_pad),
+        CACHE_FP8=k_buffer.dtype in _FP8,
         num_warps=num_warps,
         num_stages=1,
         **_AMD_KW,

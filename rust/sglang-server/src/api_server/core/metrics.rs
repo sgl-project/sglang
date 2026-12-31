@@ -319,6 +319,84 @@ impl ExtensionHistogram {
     }
 }
 
+/// Every [`ExtensionGauge`] registered in this process.
+static EXTENSION_GAUGES: RwLock<Vec<&'static ExtensionGauge>> = RwLock::new(Vec::new());
+
+/// A gauge family set by code that holds no [`FrontendMetrics`], written
+/// with the frontend's own families (see [`ExtensionCounter`]) as a
+/// prometheus_client `livemin` gauge: `/metrics` shows each series' least
+/// value over processes, as suits a deadline such as a certificate's expiry.
+pub(crate) struct ExtensionGauge {
+    name: &'static str,
+    help: &'static str,
+    /// Each series' value, as `f64` bits.
+    series: Series<AtomicU64>,
+}
+
+impl ExtensionGauge {
+    /// Register a family. A name registered again returns the first
+    /// registration (and its help). The family lives for the rest of the
+    /// process.
+    pub(crate) fn register(name: &'static str, help: &'static str) -> &'static Self {
+        let find =
+            |gauges: &[&'static Self]| gauges.iter().find(|gauge| gauge.name == name).copied();
+        if let Some(gauge) = find(
+            &EXTENSION_GAUGES
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        ) {
+            return gauge;
+        }
+        let mut gauges = EXTENSION_GAUGES
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(gauge) = find(&gauges) {
+            return gauge;
+        }
+        let gauge: &'static Self = Box::leak(Box::new(Self {
+            name,
+            help,
+            series: RwLock::default(),
+        }));
+        gauges.push(gauge);
+        gauge
+    }
+
+    /// Set the series with these labels to `value`.
+    pub(crate) fn set(&self, labels: &[(&str, &str)], value: f64) {
+        series_or_insert(
+            &self.series,
+            |l| same_labels(l, labels),
+            || owned_labels(labels),
+            AtomicU64::default,
+        )
+        .store(value.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The value of the series with these labels; `None` when there is no
+    /// such series.
+    #[cfg(test)]
+    pub(crate) fn value(&self, labels: &[(&str, &str)]) -> Option<f64> {
+        existing_series(&self.series, labels)
+            .map(|value| f64::from_bits(value.load(Ordering::Relaxed)))
+    }
+
+    fn entries(&self, out: &mut Vec<Entry>) {
+        for (labels, value) in self
+            .series
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            out.push(Entry {
+                key: prometheus::mmap_key(self.name, self.name, labels, self.help),
+                value: f64::from_bits(value.load(Ordering::Relaxed)),
+                timestamp: 0.0,
+            });
+        }
+    }
+}
+
 /// An extension's labels as a series key: sorted by name, as the written key
 /// sorts them, so one label set in any order is one series.
 fn owned_labels(labels: &[(&str, &str)]) -> Labels {
@@ -533,6 +611,8 @@ pub(crate) struct FrontendMetrics {
     counter_file: String,
     histogram_file: String,
     gauge_file: String,
+    /// The [`ExtensionGauge`]s' file.
+    min_gauge_file: String,
     /// The bytes last written per file; an unchanged file is not rewritten.
     written: Mutex<BTreeMap<String, Vec<u8>>>,
     /// When [`Self::flush_or_warn`] last logged a failure.
@@ -646,6 +726,7 @@ impl FrontendMetrics {
             counter_file: format!("counter_rust-{pid}.db"),
             histogram_file: format!("histogram_rust-{pid}.db"),
             gauge_file: format!("gauge_livesum_rust-{pid}.db"),
+            min_gauge_file: format!("gauge_livemin_rust-{pid}.db"),
             written: Mutex::new(BTreeMap::new()),
             last_flush_warning: Mutex::new(None),
         };
@@ -834,10 +915,19 @@ impl FrontendMetrics {
         self.queue_full.entries(&mut counters);
         self.fetch_slot_wait.entries(&mut histograms);
         let gauges = self.gauge_entries();
+        let mut min_gauges = Vec::new();
+        for gauge in EXTENSION_GAUGES
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            gauge.entries(&mut min_gauges);
+        }
         for (file, entries) in [
             (&self.counter_file, counters),
             (&self.histogram_file, histograms),
             (&self.gauge_file, gauges),
+            (&self.min_gauge_file, min_gauges),
         ] {
             if entries.is_empty() {
                 continue;
@@ -1715,8 +1805,9 @@ mod tests {
     }
 
     /// Registered extension families are written with the frontend's own: a
-    /// counter series created before its first increment reads zero, and a
-    /// histogram keeps its own buckets.
+    /// counter series created before its first increment reads zero, a
+    /// histogram keeps its own buckets, and a gauge shows its last value with
+    /// no `pid` label (merged by its least value over processes).
     #[test]
     fn extension_families_are_exported() {
         let dir = temp_dir("extension");
@@ -1758,6 +1849,16 @@ mod tests {
             ExtensionHistogram::register("sglang:test_unsorted_seconds", "Unsorted.", &[2.0, 1.0])
                 .is_err()
         );
+        let gauge = ExtensionGauge::register(
+            "sglang:test_extension_deadline_seconds",
+            "A deadline set by a test extension.",
+        );
+        gauge.set(&[("what", "a")], 2.5);
+        gauge.set(&[("what", "a")], 4.0);
+        assert_eq!(gauge.value(&[("what", "a")]), Some(4.0));
+        assert_eq!(gauge.value(&[("what", "b")]), None);
+        let again = ExtensionGauge::register("sglang:test_extension_deadline_seconds", "Other.");
+        assert!(std::ptr::eq(again, gauge));
 
         let text = rendered(&metrics, &dir);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1799,6 +1900,18 @@ mod tests {
                 r#"sglang:test_extension_seconds_count{phase="load"}"#
             ),
             Some(3.0)
+        );
+        assert!(
+            text.contains("# TYPE sglang:test_extension_deadline_seconds gauge"),
+            "{text}"
+        );
+        assert_eq!(
+            sample(
+                &text,
+                r#"sglang:test_extension_deadline_seconds{what="a"} "#
+            ),
+            Some(4.0),
+            "{text}"
         );
     }
 
