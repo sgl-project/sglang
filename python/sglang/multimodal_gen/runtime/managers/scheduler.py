@@ -280,8 +280,8 @@ class Scheduler(
         self._max_consecutive_errors = 3
         self._consecutive_error_count = 0
 
-        self._async_output_save = server_args.async_output_save and isinstance(
-            self.worker, GPUWorker
+        self._async_output_save = isinstance(self.worker, GPUWorker) and (
+            server_args.async_output_save or self.worker.overlap_image_encoding
         )
         self._finalize_executor: ThreadPoolExecutor | None = None
         self._inflight_finalizes: deque[Future] = deque()
@@ -636,13 +636,10 @@ class Scheduler(
     def _sampling_param_signature_items(self, req: Req) -> list[tuple[str, Any]] | None:
         """Return per-field sampling-param signature items, skipping batch_sig_exclude fields."""
         sp = req.sampling_params
-        if sp is None:
+        if sp is None or not dataclasses.is_dataclass(sp) or isinstance(sp, type):
             return None
 
-        try:
-            sp_fields = dataclasses.fields(sp)
-        except Exception:
-            return None
+        sp_fields = dataclasses.fields(sp)
 
         exclude_num_outputs = (
             self.server_args.pipeline_config.supports_sequential_dit_inference()
