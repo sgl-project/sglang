@@ -2,6 +2,9 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
+from typing import Sequence
+
+import numpy as np
 import torch
 import triton
 
@@ -93,3 +96,27 @@ def prepare_chunk_offsets(
     return torch.cat(
         [cu_seqlens.new_tensor([0]), triton.cdiv(prepare_lens(cu_seqlens), chunk_size)]
     ).cumsum(-1)
+
+
+def chunk_tables_from_lens(
+    seq_lens: Sequence[int], *, chunk_size: int, cu_seqlens: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``prepare_chunk_indices`` and ``prepare_chunk_offsets`` of ``cu_seqlens`` from the
+    host's lengths: one asynchronous copy, where those two read the device and so wait
+    for everything launched before."""
+    lens = np.asarray(seq_lens, dtype=np.int64)
+    offsets = np.zeros(lens.size + 1, dtype=np.int64)
+    np.cumsum(-(-lens // chunk_size), out=offsets[1:])
+    counts = np.diff(offsets)
+    chunk_indices = np.empty((offsets[-1], 2), dtype=np.int64)
+    chunk_indices[:, 0] = np.repeat(np.arange(lens.size), counts)
+    chunk_indices[:, 1] = np.arange(offsets[-1]) - np.repeat(offsets[:-1], counts)
+    # A pinned block of the caching host allocator is not reused before the copy completes.
+    packed = (
+        torch.from_numpy(np.concatenate((chunk_indices.ravel(), offsets)))
+        .to(cu_seqlens.dtype)
+        .pin_memory()
+        .to(cu_seqlens.device, non_blocking=True)
+    )
+    indices, chunk_offsets = packed.split((chunk_indices.size, offsets.size))
+    return indices.view(-1, 2), chunk_offsets

@@ -18,9 +18,10 @@ from sglang.kernels.ops.attention.fla.index import (
 from sglang.kernels.ops.attention.fla.op import exp, exp2, safe_exp
 from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
+    gfx1250_kernels,
     is_nvidia_hopper,
 )
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx1250_supported, is_hip
 
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 CHUNK_SIZE = 64
@@ -146,6 +147,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     NT_BUCKET: tl.constexpr,
     USE_EXP2: tl.constexpr,
     TRACK_STATE: tl.constexpr,
+    LOAD_AHEAD: tl.constexpr = False,
 ):
     # Sequence-heads on grid axis 0: axis 1 stops at 65535.
     i_nh, i_v = tl.program_id(0), tl.program_id(1)
@@ -273,13 +275,28 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                     p_t4 = p_track_base + o_v[:, None] * K + o_k4[None, :]
                     tl.store(p_t4, b_h4, mask=m_h4)
 
+        m_tv = m_t[:, None] & m_v[None, :]
+        p_v = v + o_t[:, None] * stride_v + o_v[None, :]
         p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
-        b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
-        b_v = tl.dot(b_w, tl.trans(b_h1).to(b_w.dtype))
+        b_w1 = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
+        if LOAD_AHEAD:
+            # The chunk's w, v and k do not depend on the state. Loading them together
+            # makes each step of the recurrence wait for memory once, not three times.
+            if K > 64:
+                p_w = w + o_t[:, None] * stride_w + o_k2[None, :]
+                b_w2 = tl.load(p_w, mask=m_t[:, None] & m_k2[None, :], other=0.0)
+            b_u = tl.load(p_v, mask=m_tv, other=0.0)
+            p_k = k + o_k1[:, None] + o_t[None, :] * stride_k
+            b_k1 = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+            if K > 64:
+                p_k = k + o_k2[:, None] + o_t[None, :] * stride_k
+                b_k2 = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
+        b_v = tl.dot(b_w1, tl.trans(b_h1).to(b_w1.dtype))
         if K > 64:
-            p_w = w + o_t[:, None] * stride_w + o_k2[None, :]
-            b_w = tl.load(p_w, mask=m_t[:, None] & m_k2[None, :], other=0.0)
-            b_v += tl.dot(b_w, tl.trans(b_h2).to(b_w.dtype))
+            if not LOAD_AHEAD:
+                p_w = w + o_t[:, None] * stride_w + o_k2[None, :]
+                b_w2 = tl.load(p_w, mask=m_t[:, None] & m_k2[None, :], other=0.0)
+            b_v += tl.dot(b_w2, tl.trans(b_h2).to(b_w2.dtype))
         if K > 128:
             p_w = w + o_t[:, None] * stride_w + o_k3[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & m_k3[None, :], other=0.0)
@@ -288,9 +305,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_w = w + o_t[:, None] * stride_w + o_k4[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & m_k4[None, :], other=0.0)
             b_v += tl.dot(b_w, tl.trans(b_h4).to(b_w.dtype))
-        m_tv = m_t[:, None] & m_v[None, :]
-        p_v = v + o_t[:, None] * stride_v + o_v[None, :]
-        b_v = tl.load(p_v, mask=m_tv, other=0.0) - b_v
+        if not LOAD_AHEAD:
+            b_u = tl.load(p_v, mask=m_tv, other=0.0)
+        b_v = b_u - b_v
 
         if SAVE_NEW_VALUE:
             p_v = v_new + o_t[:, None] * stride_v + o_v[None, :]
@@ -357,13 +374,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                     b_h4 *= exp(b_gk_last4)[None, :]
         b_v = b_v.to(k.dtype.element_ty)
 
-        p_k = k + o_k1[:, None] + o_t[None, :] * stride_k
-        b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
-        b_h1 += tl.trans(tl.dot(b_k, b_v))
+        if not LOAD_AHEAD:
+            p_k = k + o_k1[:, None] + o_t[None, :] * stride_k
+            b_k1 = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_h1 += tl.trans(tl.dot(b_k1, b_v))
         if K > 64:
-            p_k = k + o_k2[:, None] + o_t[None, :] * stride_k
-            b_k = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
-            b_h2 += tl.trans(tl.dot(b_k, b_v))
+            if not LOAD_AHEAD:
+                p_k = k + o_k2[:, None] + o_t[None, :] * stride_k
+                b_k2 = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
+            b_h2 += tl.trans(tl.dot(b_k2, b_v))
         if K > 128:
             p_k = k + o_k3[:, None] + o_t[None, :] * stride_k
             b_k = tl.load(p_k, mask=m_k3[:, None] & m_t[None, :], other=0.0)
@@ -446,6 +465,34 @@ def chunk_gated_delta_rule_fwd_h(
     else:
         v_new = None
 
+    gluon = gfx1250_kernels("chunk_delta_h_gfx1250") if v_new is not None else None
+    if gluon is not None and gluon.supports(
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        gk=gk,
+        initial_state=initial_state,
+        cu_seqlens=cu_seqlens,
+    ):
+        gluon.launch(
+            k=k,
+            w=w,
+            u=u,
+            v_new=v_new,
+            g=g,
+            h=h,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            chunk_offsets=chunk_offsets,
+            track_state=track_state,
+            track_chunk_idx=track_chunk_idx,
+            inplace_update=inplace_update,
+            chunk_size=BT,
+        )
+        return h, v_new
+
     if is_hip() and g is not None:
         BV, num_warps, num_stages = _select_chunk_h_config(
             N, H, V, NT, cu_seqlens is not None, k.device.index
@@ -491,6 +538,7 @@ def chunk_gated_delta_rule_fwd_h(
         NT_BUCKET=_chunk_count_bucket(NT),
         USE_EXP2=use_exp2,
         TRACK_STATE=track_state is not None,
+        LOAD_AHEAD=is_gfx1250_supported(),
         **launch_kwargs,
     )
     return h, v_new

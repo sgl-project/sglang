@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_device_sm,
@@ -841,6 +842,49 @@ def fused_sigmoid_gating_delta_rule_update(
         assert scale > 0, "scale must be positive"
 
     o = q.new_empty(NK, *v.shape)
+
+    is_chain_verify = (
+        intermediate_states_buffer is not None
+        and disable_state_update
+        and use_qk_l2norm_in_kernel
+        and retrieve_parent_token is None
+        and not (is_kda or cache_ring or round_beta_to_input_dtype)
+        and u_states_buffer is None
+        and lower_bound is None
+        and not torch.compiler.is_compiling()
+    )
+    gluon = (
+        gfx1250_kernels("fused_sigmoid_gating_gfx1250", "attention.linear")
+        if is_chain_verify
+        else None
+    )
+    if gluon is not None and gluon.supports(
+        q=q,
+        v=v,
+        a=a,
+        states=initial_state_source,
+        snapshots=intermediate_states_buffer,
+        cu_seqlens=cu_seqlens,
+        softplus_beta=softplus_beta,
+        softplus_threshold=softplus_threshold,
+    ):
+        gluon.launch(
+            A_log=A_log,
+            dt_bias=dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            out=o,
+            states=initial_state_source,
+            state_indices=initial_state_indices,
+            snapshots=intermediate_states_buffer,
+            snapshot_indices=intermediate_state_indices,
+            cu_seqlens=cu_seqlens,
+            scale=scale,
+        )
+        return o.squeeze(0)
 
     # Prepare retrieve_parent_token strides
     if retrieve_parent_token is not None:

@@ -22,6 +22,7 @@ from sglang.kernels.ops.attention.fla.utils import (
     input_guard,
     is_intel,
 )
+from sglang.srt.utils import is_gfx1250_supported
 
 if is_intel:
     from sglang.srt.hardware_backend.xpu.kernels.fla.chunk_delta_h import (
@@ -110,11 +111,24 @@ def chunk_gated_delta_rule_fwd(
         return g, o, A, w, h, v_new
 
 
+def _strided_token_rows(x: torch.Tensor) -> bool:
+    """Whether l2norm_fwd and recompute_w_u_fwd read this [1, T, H, D] view in
+    place: contiguous rows of any token and head stride. Verified on gfx1250."""
+    return (
+        is_gfx1250_supported()
+        and x.ndim == 4
+        and x.shape[0] == 1
+        and x.shape[-1] <= 512
+        and x.stride(-1) == 1
+    )
+
+
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
     @staticmethod
     # The kernels step initial_state's slots by its stride(0), so a strided
     # pool is read and updated in place; chunk_gated_delta_rule packs each slot.
-    @input_guard(keep_strides=("initial_state",))
+    # q, k and v may be views of one packed row per token (_strided_token_rows).
+    @input_guard(keep_strides=("q", "k", "v", "initial_state"))
     @autocast_custom_fwd
     def forward(
         ctx,
@@ -136,6 +150,13 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         track_state: Optional[torch.Tensor] = None,
         track_chunk_idx: Optional[torch.Tensor] = None,
     ):
+        if not (use_qk_l2norm_in_kernel and _strided_token_rows(q)):
+            q = q.contiguous()
+        if not (use_qk_l2norm_in_kernel and _strided_token_rows(k)):
+            k = k.contiguous()
+        if not _strided_token_rows(v):
+            v = v.contiguous()
+
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
             k = l2norm_fwd(k)
