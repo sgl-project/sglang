@@ -699,7 +699,6 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 checkpoint_load_device.type == "cuda"
                 and not component_starts_on_cpu
                 and not use_fsdp
-                and component_server_args.tp_size == 1
                 and not any(
                     config.quantize_weights_on_load
                     for config in quant_sub_configs(quant_spec.runtime_quant_config)

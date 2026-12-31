@@ -269,9 +269,8 @@ Native text encoders (`text_encoder`, `text_encoder_2`, ...) accept the same
 selector for unquantized checkpoints: the loader reads each tensor on the GPU
 and copies it into its allocated parameter, so only the tensors in flight are
 held twice. Without the selector, or with `SGLANG_DIFFUSION_PARALLEL_SAFETENSORS=1`,
-most tensors of a large encoder are read straight into their parameter. An encoder
-that is split across GPUs keeps loading through host memory, because each GPU then
-reads only its own part.
+most tensors of a large encoder are read straight into their parameter. Each GPU of
+an encoder that is split across GPUs reads only its own part of them.
 
 Component overrides accept a local component directory, a standalone Hub
 repository, or a Hub component subfolder written as `owner/repo/subfolder`.

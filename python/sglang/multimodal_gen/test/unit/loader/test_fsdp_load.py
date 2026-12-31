@@ -343,6 +343,7 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
                 self.subTest(model=model_cls.__name__, reason=reason),
                 patch.object(fsdp_load.dist, "is_initialized", return_value=True),
                 patch.object(fsdp_load.dist, "get_world_size", return_value=2),
+                patch.object(fsdp_load, "get_tp_world_size", return_value=1),
                 patch.object(fsdp_load.current_platform, "is_mps", return_value=False),
                 patch.object(
                     fsdp_load, "reason_for_default_reader", return_value=reason

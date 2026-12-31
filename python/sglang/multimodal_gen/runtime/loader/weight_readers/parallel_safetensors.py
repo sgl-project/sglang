@@ -6,7 +6,8 @@ default reader yields them and in the dtypes the model uses. A pool of threads r
 stream with os.preadv into small pinned buffers, with O_DIRECT when a file is not cached.
 The GPU copies or converts each piece straight out of the pinned buffer.
 
-A rank that reads alone fills its tensors directly. In a load group the stream moves
+A rank that reads alone fills its tensors directly, or only the parts of them that its
+parameters take (read_parts). In a load group the stream moves
 through two windows on every GPU: each rank fills 1/N of a window, the shares are
 all-gathered in place over the device fabric (xGMI / NVLink), and the window is copied into
 the tensors, so a replicated component is read from storage once per node. The last tensors
@@ -17,6 +18,7 @@ import ctypes
 import errno
 import functools
 import io
+import itertools
 import json
 import math
 import mmap
@@ -30,8 +32,8 @@ import zlib
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Generator, Iterator
-from contextlib import ExitStack, contextmanager, suppress
-from itertools import pairwise
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from types import SimpleNamespace
 from typing import ClassVar, Literal, NamedTuple
 
@@ -55,6 +57,7 @@ MAX_CHUNK_BYTES = 8 << 20
 BOOKKEEPING_BYTES = 512 << 10
 TENSOR_BYTES = 1 << 10
 THREAD_BYTES = 1 << 17
+LEAST_PINNED_BYTES = MIN_THREADS * (MIN_CHUNK_BYTES + THREAD_BYTES)
 # A thread takes this much of the stream at once and moves it in pinned chunks.
 REQUEST_BYTES = 16 << 20
 # Memory is allocated this far ahead of the tensors already yielded. A loader that merges
@@ -62,6 +65,9 @@ REQUEST_BYTES = 16 << 20
 ALLOCATE_AHEAD_BYTES = 128 << 20
 # The kernel may cut a longer request to the read-ahead of the disk, 128 KiB by default.
 READ_AHEAD_BYTES = 128 << 10
+# The kernel adds pages to the cache of one file at about 10 GB/s, however many threads
+# read it. A fast disk needs several files at once.
+FILES_FILLED_AT_ONCE = 4
 # The staging windows of a load group. One is read while another one is copied.
 WINDOW_BYTES = 64 << 20
 WINDOW_COUNT = 2
@@ -217,6 +223,29 @@ def plan_reads(
     return reads
 
 
+class WeightPart(NamedTuple):
+    """The part of a checkpoint tensor that one parameter takes, and where it goes.
+
+    Each row of the target is contiguous in the file. The first one starts at
+    file_offset, and `stride` elements lie between the starts of two rows.
+    """
+
+    file_index: int
+    file_offset: int
+    file_dtype: torch.dtype
+    stride: int
+    target: torch.Tensor
+
+    @property
+    def row_bytes(self) -> int:
+        """The bytes of the file from one row to the next."""
+        return self.stride * self.file_dtype.itemsize
+
+    @property
+    def gap_bytes(self) -> int:
+        return self.row_bytes - self.target.shape[1] * self.file_dtype.itemsize
+
+
 class PinnedPool(NamedTuple):
     """Reader threads and the pinned memory of each."""
 
@@ -224,30 +253,44 @@ class PinnedPool(NamedTuple):
     chunk_bytes: int
 
 
-def pinned_bytes_to_spare(
-    tensors: list[StreamTensor], ranges: list[FileRange], keeps_all: bool, ranks: int
-) -> int:
-    """Pinned memory with which a load needs as much host memory as the default reader,
-    which maps the files and converts a tensor in host memory.
+def bytes_to_spare(mapped_bytes: int, copied_bytes: int, count: int) -> int:
+    """Pinned memory with which a load of `count` tensors needs as much host memory as
+    the default reader, which maps files and has a copy of one tensor in host memory.
 
-    A mapping takes 8 bytes of page tables per page. It covers all files when the caller
-    keeps every tensor, and one file at a time otherwise. `ranks` share the pages and
-    convert on the GPU.
+    A mapping takes 8 bytes of page tables per page.
     """
-    file_bytes: Counter[int] = Counter()
-    for item in ranges:
-        file_bytes[item.file_index] += item.length
-    mapped_bytes = (
-        file_bytes.total() if keeps_all else max(file_bytes.values(), default=0)
-    )
+    page_table_bytes = mapped_bytes // mmap.PAGESIZE * 8
+    return page_table_bytes + copied_bytes - BOOKKEEPING_BYTES - count * TENSOR_BYTES
+
+
+def pinned_bytes_to_spare(
+    tensors: list[StreamTensor], ranges: list[FileRange], ranks: int
+) -> int:
+    """`bytes_to_spare` for a caller that keeps every tensor, and with them the mapping
+    of every file. `ranks` share the pages and convert on the GPU."""
     converted_bytes = 0
     if ranks == 1:
         converted_bytes = max(
             (t.end - t.begin for t in tensors if t.is_cast), default=0
         )
-    page_table_bytes = mapped_bytes // ranks // mmap.PAGESIZE * 8
-    bookkeeping_bytes = BOOKKEEPING_BYTES + len(tensors) * TENSOR_BYTES
-    return page_table_bytes + converted_bytes - bookkeeping_bytes
+    mapped_bytes = sum(item.length for item in ranges) // ranks
+    return bytes_to_spare(mapped_bytes, converted_bytes, len(tensors))
+
+
+def pinned_bytes_for_parts(parts: dict[str, list[WeightPart]]) -> int:
+    """`bytes_to_spare` for a caller that drops each tensor, and with the last one of a
+    file its mapping. A copy from separate rows or to another dtype starts with a copy in
+    host memory."""
+    file_bytes: Counter[int] = Counter()
+    copied_bytes = 0
+    for part in itertools.chain.from_iterable(parts.values()):
+        # a gap of a page or more stays out of the page tables
+        read_bytes = part.row_bytes - max(part.gap_bytes - mmap.PAGESIZE, 0)
+        file_bytes[part.file_index] += len(part.target) * read_bytes
+        if part.gap_bytes or part.file_dtype != part.target.dtype:
+            copied_bytes = max(copied_bytes, part.target.nbytes)
+    mapped_bytes = max(file_bytes.values(), default=0)
+    return bytes_to_spare(mapped_bytes, copied_bytes, len(parts))
 
 
 def plan_pinned_pool(room: int) -> PinnedPool:
@@ -399,6 +442,14 @@ class ReadRequest(NamedTuple):
     pending: PendingReads
 
 
+class RowsRequest(NamedTuple):
+    # the rows of the target and what lies between them in the file
+    source: FileRange
+    stride: int
+    target: torch.Tensor
+    pending: PendingReads
+
+
 class PinnedChunk:
     """Page-locked host memory for one piece of a file."""
 
@@ -431,6 +482,12 @@ class PinnedChunk:
         return self.elements[key]
 
 
+def rows_per_chunk(chunk_bytes: int, row_bytes: int) -> int:
+    # O_DIRECT needs a block for what is in front of the first row, and a pinned chunk
+    # may lose one to its own alignment.
+    return (chunk_bytes - 2 * DIRECT_IO_ALIGN) // row_bytes
+
+
 def split_targets(
     targets: list[tuple[torch.Tensor, int]], source: FileRange, pieces: list[FileRange]
 ) -> Iterator[tuple[int, int, torch.Tensor]]:
@@ -445,7 +502,7 @@ def split_targets(
         end = begin + target.numel()
         inside = ends[bisect_right(ends, begin) : bisect_left(ends, end)]
         cuts = [begin, *inside, end]
-        counts = [(b - a) // source.dtype.itemsize for a, b in pairwise(cuts)]
+        counts = [(b - a) // source.dtype.itemsize for a, b in itertools.pairwise(cuts)]
         yield from zip(cuts, counts, target.view(source.dtype).split(counts))
 
 
@@ -469,9 +526,12 @@ class StreamReader:
         self.stream = torch.cuda.current_stream(device)
         self.pool = pool
         self.files = files
-        self.requests: queue.SimpleQueue[ReadRequest | None] = queue.SimpleQueue()
+        self.requests: queue.SimpleQueue[ReadRequest | RowsRequest | None] = (
+            queue.SimpleQueue()
+        )
         self.errors: list[BaseException] = []
         self.closing = False
+        self.file_reached = 0
         self.threads: list[threading.Thread] = []
         try:
             for _ in range(pool.num_threads):
@@ -494,7 +554,11 @@ class StreamReader:
         while (request := self.requests.get()) is not None:
             try:
                 if not self.closing and not self.errors:
-                    self._transfer(request, chunk, copied)
+                    self.file_reached = request.source.file_index
+                    if isinstance(request, RowsRequest):
+                        self._transfer_rows(request, chunk, copied)
+                    else:
+                        self._transfer(request, chunk, copied)
             except BaseException as error:  # re-raised by the consumer
                 self.errors.append(error)
             pending = request.pending
@@ -515,25 +579,39 @@ class StreamReader:
         parts = None
         for piece in pieces:
             copied.synchronize()
-            lead_bytes = self._read(piece, chunk.view)
+            lead = self._read(piece, chunk.view)
             if parts is None:
                 request.targets_free.wait()
                 parts = deque(split_targets(request.targets, source, pieces))
-            if lead_bytes % file_dtype.itemsize:
-                in_file = chunk.view[lead_bytes : lead_bytes + piece.length]
-                chunk.view[: piece.length] = in_file
-                lead_bytes = 0
             while parts and parts[0][0] < piece.end:
                 part_begin, count, part = parts.popleft()
                 if count == chunk_count:
                     part.copy_(whole_chunk, non_blocking=True)
                 else:
-                    first = (
-                        lead_bytes // file_dtype.itemsize
-                        + (part_begin - piece.begin) // itemsize
-                    )
+                    first = lead + (part_begin - piece.begin) // itemsize
                     part.copy_(whole_chunk[first : first + count], non_blocking=True)
             copied.record()
+
+    def _transfer_rows(
+        self, request: RowsRequest, chunk: PinnedChunk, copied: torch.Event
+    ) -> None:
+        source, stride = request.source, request.stride
+        # The GPU gathers the rows, so the host needs no second buffer.
+        whole_chunk = chunk.as_elements(source.file_dtype, on_device=True)
+        itemsize = source.file_dtype.itemsize
+        begin = 0
+        for part in request.target.split(rows_per_chunk(chunk.size, stride * itemsize)):
+            count, width = part.shape
+            end = begin + ((count - 1) * stride + width) * itemsize
+            piece = source._replace(
+                file_offset=source.file_offset + begin, begin=begin, end=end
+            )
+            copied.synchronize()
+            lead = self._read(piece, chunk.view)
+            rows = whole_chunk.as_strided((count, width), (stride, 1), lead)
+            part.copy_(rows, non_blocking=True)
+            copied.record()
+            begin += count * stride * itemsize
 
     def _read(self, piece: FileRange, view: memoryview) -> int:
         fd, is_direct = self.files[piece.file_index]
@@ -545,9 +623,13 @@ class StreamReader:
         got = pread_into(fd, view[:stop], begin, wanted, is_direct=is_direct)
         if got < wanted:
             raise OSError(f"short read at byte {begin}: got {got} < {wanted}")
-        return lead_bytes
+        lead, unaligned_bytes = divmod(lead_bytes, piece.file_dtype.itemsize)
+        if unaligned_bytes:
+            view[: piece.length] = view[lead_bytes:wanted]
+            return 0
+        return lead  # elements in front of the piece
 
-    def submit(self, request: ReadRequest) -> None:
+    def submit(self, request: ReadRequest | RowsRequest) -> None:
         request.pending.add()
         self.requests.put(request)
 
@@ -571,15 +653,9 @@ class StreamReader:
 class StreamDestinations:
     """The tensors of the stream, allocated and completed in stream order."""
 
-    def __init__(
-        self,
-        tensors: list[StreamTensor],
-        device: torch.device,
-        destination: Callable[[str], torch.Tensor | None] | None = None,
-    ):
+    def __init__(self, tensors: list[StreamTensor], device: torch.device):
         self.tensors = tensors
         self.device = device
-        self.destination = destination
         self.allocated_count = 0
         # allocated, with bytes that no read or window has covered yet
         self.uncovered: deque[tuple[StreamTensor, torch.Tensor]] = deque()
@@ -591,27 +667,11 @@ class StreamDestinations:
             return math.inf
         return self.tensors[self.allocated_count].begin
 
-    def _known(self, tensor: StreamTensor) -> torch.Tensor | None:
-        weight = self.destination(tensor.name) if self.destination else None
-        return weight if weight is not None and weight.dtype == tensor.dtype else None
-
-    @property
-    def next_is_known(self) -> bool:
-        """Whether the next tensor needs no memory of its own."""
-        return (
-            self.allocated_count < len(self.tensors)
-            and self._known(self.tensors[self.allocated_count]) is not None
-        )
-
     def allocate_next(self) -> tuple[StreamTensor, torch.Tensor]:
         tensor = self.tensors[self.allocated_count]
-        weight = self._known(tensor)
-        if weight is not None:
-            weight = weight.view(-1).view(torch.uint8)
-        else:
-            weight = torch.empty(
-                tensor.end - tensor.begin, dtype=torch.uint8, device=self.device
-            )
+        weight = torch.empty(
+            tensor.end - tensor.begin, dtype=torch.uint8, device=self.device
+        )
         self.allocated_count += 1
         if weight.numel():
             self.uncovered.append((tensor, weight))
@@ -639,6 +699,15 @@ class StreamDestinations:
         return pieces
 
 
+def load_conversions(
+    dtypes: set[tuple[torch.dtype, torch.dtype]], device: torch.device
+) -> None:
+    """The first conversion loads its GPU kernel through host memory. That is over
+    before the pinned memory exists."""
+    for file_dtype, dtype in dtypes:
+        torch.empty(1, dtype=file_dtype, device=device).to(dtype)
+
+
 def as_weight(tensor: StreamTensor, data: torch.Tensor) -> tuple[str, torch.Tensor]:
     return tensor.name, data.view(tensor.dtype).view(tensor.shape)
 
@@ -647,18 +716,15 @@ def read_into_tensors(
     tensors: list[StreamTensor],
     ranges: list[FileRange],
     reader: StreamReader,
-    destination: Callable[[str], torch.Tensor | None] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Read the stream from the first of the tensors on straight into them, without a
     staging buffer on the GPU."""
-    destinations = StreamDestinations(tensors, reader.device, destination)
+    destinations = StreamDestinations(tensors, reader.device)
     begin, end = (tensors[0].begin, tensors[-1].end) if tensors else (0, 0)
     reads = deque(plan_reads(ranges, begin, end, REQUEST_BYTES))
     queued: deque[ReadRequest] = deque()
     without_targets: deque[ReadRequest] = deque()
     allocated: deque[tuple[StreamTensor, torch.Tensor]] = deque()
-    # With destinations, only the tensors that the caller changes need memory here.
-    allocate_ahead = 0 if destination else ALLOCATE_AHEAD_BYTES
     try:
         while reads or queued:
             # Every thread has a next request.
@@ -671,10 +737,7 @@ def read_into_tensors(
                 without_targets.append(request)
             request = queued.popleft()
             position = request.source.end
-            while (
-                destinations.next_begin < position + allocate_ahead
-                or destinations.next_is_known
-            ):
+            while destinations.next_begin < position + ALLOCATE_AHEAD_BYTES:
                 allocated.append(destinations.allocate_next())
             while (
                 without_targets
@@ -697,6 +760,98 @@ def read_into_tensors(
     finally:
         for request in without_targets:
             request.targets_free.set()
+
+
+def requests_for_parts(
+    parts: list[WeightPart], chunk_bytes: int, pending: PendingReads
+) -> Iterator[ReadRequest | RowsRequest]:
+    """Cut the parts, which are in the order of the files, into requests."""
+    targets_free = threading.Event()
+    targets_free.set()
+    for part in parts:
+        offset = part.file_offset
+        # Skipping less than the disk reads ahead saves nothing.
+        if (
+            len(part.target) > 1
+            and part.gap_bytes < READ_AHEAD_BYTES
+            and rows_per_chunk(chunk_bytes, part.row_bytes)
+        ):
+            dtypes = (part.file_dtype, part.file_dtype)
+            for target in part.target.split(max(REQUEST_BYTES // part.row_bytes, 1)):
+                rows_bytes = len(target) * part.row_bytes
+                source = FileRange(
+                    part.file_index, offset, 0, rows_bytes - part.gap_bytes, *dtypes
+                )
+                yield RowsRequest(source, part.stride, target, pending)
+                offset += rows_bytes
+            continue
+        is_cast = part.file_dtype != part.target.dtype
+        dtypes = (part.file_dtype, part.target.dtype) if is_cast else ()
+        for row in part.target:
+            target = row.view(torch.uint8)
+            source = FileRange(part.file_index, offset, 0, len(target), *dtypes)
+            for piece in plan_reads([source], 0, source.end, REQUEST_BYTES):
+                targets = [(target[piece.begin : piece.end], 0)]
+                yield ReadRequest(piece, targets, targets_free, pending)
+            offset += part.row_bytes
+
+
+def read_parts(
+    files: list[str],
+    parts: dict[str, list[WeightPart]],
+    group: dist.ProcessGroup | None,
+    direct_io: DirectIoMode,
+) -> None:
+    """Read the parts of each named tensor straight into their targets.
+
+    The ranks of the group read their parts of the same tensors at the same time.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    start = time.perf_counter()
+    in_order = sorted(
+        itertools.chain.from_iterable(parts.values()),
+        key=lambda part: (part.file_index, part.file_offset),
+    )
+    opened: list[tuple[int, bool]] = []
+    reader = None
+
+    def ranges_to_fill() -> list[FileRange]:
+        headers = [read_safetensors_header(path) for path in files]
+        _, ranges = plan_stream(headers, parts.__contains__)
+        return [item for item in ranges if not opened[item.file_index][1]]
+
+    try:
+        for path in files:
+            use_direct_io = direct_io == "always" or (
+                direct_io == "auto" and not page_cache_is_hot(path)
+            )
+            opened.append(open_for_read(path, use_direct_io))
+        load_conversions({(p.file_dtype, p.target.dtype) for p in in_order}, device)
+        pool = plan_pinned_pool(pinned_bytes_for_parts(parts))
+        reader = StreamReader(device, pool, opened)
+        pending = PendingReads()
+        with filling_page_cache(
+            files, ranges_to_fill, group, lambda: reader.file_reached
+        ):
+            for request in requests_for_parts(in_order, pool.chunk_bytes, pending):
+                reader.submit(request)
+            pending.wait_until_read()
+        reader.raise_errors()
+    finally:
+        if reader is not None:
+            reader.close()
+        for fd, _ in opened:
+            os.close(fd)
+    logger.info(
+        "parallel_safetensors: %.1f GB in place in %.1fs, %d/%d files with O_DIRECT, "
+        "%d threads with %d KiB each",
+        sum(part.target.nbytes for part in in_order) / 1e9,
+        time.perf_counter() - start,
+        sum(is_direct for _, is_direct in opened),
+        len(opened),
+        pool.num_threads,
+        pool.chunk_bytes >> 10,
+    )
 
 
 def allocated_bytes(tensor: StreamTensor) -> int:
@@ -939,48 +1094,46 @@ def read_safetensors_header(path: str) -> tuple[int, dict[str, dict]]:
 @contextmanager
 def filling_page_cache(
     files: list[str],
-    key_filter: Callable[[str], bool] | None,
-    target_dtype: Callable[[str], torch.dtype | None] | None,
+    plan: Callable[[], list[FileRange]],
     group: dist.ProcessGroup | None,
+    file_reached: Callable[[], int] = lambda: -1,
 ) -> Iterator[None]:
-    """Until the block ends, load what this rank of the group will read into the page
-    cache.
+    """Until the block ends, load the next files of the plan into the page cache.
 
-    For the first operation of a group, which creates its communicator. That takes as
-    long as several GB from an NVMe disk.
+    The ranks of the group divide the files. `file_reached` is the file that is being
+    read, -1 for none. It is left to its readers, which a second source of pages would
+    slow down. No file far behind it is started, so that a host with little memory still
+    has the pages when they are read.
     """
-    if group is None:
-        yield
-        return
-    rank, ranks = dist.get_rank(group), dist.get_world_size(group)
+    rank, ranks = (
+        (dist.get_rank(group), dist.get_world_size(group)) if group else (0, 1)
+    )
     ended = threading.Event()
 
-    def fill() -> None:
-        paths = sorted(files)
-        # The load itself reports a file that cannot be read.
-        with suppress(Exception), ExitStack() as opened:
-            cold = {
-                index: opened.enter_context(open(path, "rb", 0)).fileno()
-                for index, path in enumerate(paths)
-                if not page_cache_is_hot(path)
-            }
-            if not cold:
+    def fill_file(index: int, ranges: list[FileRange]) -> None:
+        while index > file_reached() + FILES_FILLED_AT_ONCE:
+            if ended.wait(0.001):
                 return
-            headers = [read_safetensors_header(path) for path in paths]
-            _, ranges = plan_stream(headers, key_filter, target_dtype)
-            stream_bytes = ranges[-1].end if ranges else 0
-            for window_index in range(-(-stream_bytes // WINDOW_BYTES)):
-                begin, end = plan_share(stream_bytes, window_index, rank, ranks)
-                for item in plan_reads(ranges, begin, end, READ_AHEAD_BYTES):
+        if index <= file_reached() or page_cache_is_hot(files[index]):
+            return
+        with open(files[index], "rb", 0) as file:
+            for item in ranges:
+                end = item.file_offset + item.length
+                for begin in range(item.file_offset, end, READ_AHEAD_BYTES):
                     if ended.is_set():
                         return
-                    if item.file_index in cold:
-                        os.posix_fadvise(
-                            cold[item.file_index],
-                            item.file_offset,
-                            item.length,
-                            os.POSIX_FADV_WILLNEED,
-                        )
+                    length = min(READ_AHEAD_BYTES, end - begin)
+                    os.posix_fadvise(
+                        file.fileno(), begin, length, os.POSIX_FADV_WILLNEED
+                    )
+
+    def fill() -> None:
+        # The load itself reports a file that cannot be read.
+        with suppress(Exception), ThreadPoolExecutor(FILES_FILLED_AT_ONCE) as pool:
+            by_file = itertools.groupby(plan(), key=lambda item: item.file_index)
+            kept = [(index, list(ranges)) for index, ranges in by_file]
+            for index, ranges in kept[rank::ranks]:
+                pool.submit(fill_file, index, ranges)
 
     thread = threading.Thread(target=fill, daemon=True)
     thread.start()
@@ -996,7 +1149,6 @@ def reason_for_default_reader(
     *,
     key_filter: Callable[[str], bool] | None,
     target_dtype: Callable[[str], torch.dtype | None] | None,
-    keeps_all: bool,
     ranks: int,
     model_bytes: int | None = None,
     is_quantized: bool = False,
@@ -1026,8 +1178,8 @@ def reason_for_default_reader(
         tensor.end - tensor.begin for tensor in tensors
     ):
         return "its files hold more bytes than the model"
-    room = pinned_bytes_to_spare(tensors, ranges, keeps_all, ranks)
-    if room < MIN_THREADS * (MIN_CHUNK_BYTES + THREAD_BYTES):
+    room = pinned_bytes_to_spare(tensors, ranges, ranks)
+    if room < LEAST_PINNED_BYTES:
         return "it is too small to read in parallel without extra host memory"
     return None
 
@@ -1038,7 +1190,6 @@ def stage_safetensors_on_gpu(
     *,
     key_filter: Callable[[str], bool] | None = None,
     target_dtype: Callable[[str], torch.dtype | None] | None = None,
-    destination: Callable[[str], torch.Tensor | None] | None = None,
     direct_io: DirectIoMode = "auto",
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Yield (name, GPU tensor) for every kept tensor, in the default reader's order.
@@ -1056,12 +1207,6 @@ def stage_safetensors_on_gpu(
     try:
         with checkpoint_metadata_check(device, group):
             headers = [read_safetensors_header(path) for path in hf_weights_files]
-            if destination is not None:
-
-                def target_dtype(name: str) -> torch.dtype | None:
-                    tensor = destination(name)
-                    return None if tensor is None else tensor.dtype
-
             tensors, ranges = plan_stream(headers, key_filter, target_dtype)
             for path in hf_weights_files:
                 use_direct_io = direct_io == "always" or (
@@ -1090,18 +1235,20 @@ def stage_safetensors_on_gpu(
                 )
                 group = None
         with checkpoint_metadata_check(device, group):
-            # The first conversion loads its GPU kernel through host memory. That is
-            # over before the pinned memory exists.
-            for file_dtype, dtype in {(r.file_dtype, r.dtype) for r in ranges}:
-                torch.empty(1, dtype=file_dtype, device=device).to(dtype)
-            pool = plan_pinned_pool(
-                pinned_bytes_to_spare(tensors, ranges, destination is None, ranks)
-            )
+            load_conversions({(r.file_dtype, r.dtype) for r in ranges}, device)
+            pool = plan_pinned_pool(pinned_bytes_to_spare(tensors, ranges, ranks))
             reader = StreamReader(device, pool, files)
-        if group is not None:
-            yield from read_together(tensors, ranges, reader, staging_bytes, group)
-        else:
-            yield from read_into_tensors(tensors, ranges, reader, destination)
+        cached_ranges = [item for item in ranges if not files[item.file_index][1]]
+        with filling_page_cache(
+            hf_weights_files,
+            lambda: cached_ranges,
+            group,
+            lambda: reader.file_reached,
+        ):
+            if group is not None:
+                yield from read_together(tensors, ranges, reader, staging_bytes, group)
+            else:
+                yield from read_into_tensors(tensors, ranges, reader)
     finally:
         if reader is not None:
             reader.close()
@@ -1144,7 +1291,6 @@ class ParallelSafetensorsReader:
         show_progress: bool = True,
         load_group: dist.ProcessGroup | None = None,
         target_dtype: Callable[[str], torch.dtype | None] | None = None,
-        destination: Callable[[str], torch.Tensor | None] | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         if to_cpu or torch.device(device).type != "cuda":
             raise ValueError(f"{self.name} stages on the GPU; got device {device}")
@@ -1153,7 +1299,6 @@ class ParallelSafetensorsReader:
             load_group,
             key_filter=key_filter,
             target_dtype=target_dtype,
-            destination=destination,
             # A load that nobody asked to bypass the page cache leaves the files cached
             # for the next start, as the default reader does.
             direct_io=(

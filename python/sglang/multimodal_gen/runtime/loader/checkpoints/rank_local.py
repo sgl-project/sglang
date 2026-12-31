@@ -20,6 +20,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
+from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    read_safetensors_header,
+)
 from sglang.multimodal_gen.runtime.loader.weight_utils import _scan_safetensors_files
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -465,6 +468,16 @@ def read_tp_local_tensor(
             segments[0] if len(segments) == 1 else torch.cat(segments, dim=shard_dim)
         )
     return local_parts[0] if len(local_parts) == 1 else torch.cat(local_parts, dim=0)
+
+
+def has_quantized_weights(model: torch.nn.Module, weight_files: list[str]) -> bool:
+    return any(
+        tensor.dtype in QUANTIZED_DTYPES for tensor in model.state_dict().values()
+    ) or any(
+        entry["dtype"] in _QUANTIZED_SAFETENSORS_DTYPES
+        for path in weight_files
+        for entry in read_safetensors_header(path)[1].values()
+    )
 
 
 def try_load_rank_local_tp_state_dict(

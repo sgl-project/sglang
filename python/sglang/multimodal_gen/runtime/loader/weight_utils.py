@@ -52,8 +52,6 @@ def checkpoint_weights_iterator(
     to_cpu: bool = True,
     key_filter: Callable[[str], bool] | None = None,
     index_file: str = _DEFAULT_SAFETENSORS_INDEX,
-    destination: Callable[[str], torch.Tensor | None] | None = None,
-    weight_load_plan: WeightLoadPlan | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Read a materialized component checkpoint, preferring indexed safetensors."""
     files = _list_safetensors_files(
@@ -61,11 +59,7 @@ def checkpoint_weights_iterator(
     )
     if files:
         yield from safetensors_weights_iterator(
-            files,
-            to_cpu=to_cpu,
-            key_filter=key_filter,
-            destination=destination,
-            weight_load_plan=weight_load_plan,
+            files, to_cpu=to_cpu, key_filter=key_filter
         )
         return
     if os.path.isfile(model_path):
@@ -237,6 +231,20 @@ def load_safetensors_file(
     return tensors
 
 
+def check_safetensors_files(files: list[str]) -> None:
+    # validation must not modify checkpoints or shared cache blobs
+    unreadable_files, duplicate_files_by_key = _scan_safetensors_files(files)
+    if unreadable_files:
+        raise RuntimeError(
+            f"Cannot read {len(unreadable_files)} safetensors file(s): "
+            f"{[os.path.basename(f) for f in unreadable_files]}. "
+            "Files were not modified. Check permissions and checkpoint integrity; "
+            "repair or re-download the checkpoint if needed."
+        )
+
+    _raise_if_duplicate_safetensors_keys(duplicate_files_by_key)
+
+
 def safetensors_weights_iterator(
     hf_weights_files: list[str],
     to_cpu: bool = True,
@@ -246,14 +254,12 @@ def safetensors_weights_iterator(
     weight_load_plan: WeightLoadPlan | None = None,
     load_group: torch.distributed.ProcessGroup | None = None,
     target_dtype: Callable[[str], torch.dtype | None] | None = None,
-    destination: Callable[[str], torch.Tensor | None] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
     `load_group` names ranks that all load these files now; a reader may split the
     reads across them. `target_dtype` maps a checkpoint name to the dtype its
-    parameter has. A reader may convert to it while loading. `destination` maps it to
-    the memory it is copied to. A reader may write the tensor there.
+    parameter has. A reader may convert to it while loading.
     """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
@@ -286,24 +292,12 @@ def safetensors_weights_iterator(
         requested=requested, needs_key_filter=key_filter is not None
     )
 
-    # validation must not modify checkpoints or shared cache blobs
     with (
         checkpoint_metadata_check(torch.device(device), load_group)
         if isinstance(backend, ParallelSafetensorsReader) and load_group is not None
         else nullcontext()
     ):
-        unreadable_files, duplicate_files_by_key = _scan_safetensors_files(
-            hf_weights_files
-        )
-        if unreadable_files:
-            raise RuntimeError(
-                f"Cannot read {len(unreadable_files)} safetensors file(s): "
-                f"{[os.path.basename(f) for f in unreadable_files]}. "
-                "Files were not modified. Check permissions and checkpoint integrity; "
-                "repair or re-download the checkpoint if needed."
-            )
-
-        _raise_if_duplicate_safetensors_keys(duplicate_files_by_key)
+        check_safetensors_files(hf_weights_files)
 
     yield from backend.iter_weights(
         hf_weights_files,
@@ -314,7 +308,6 @@ def safetensors_weights_iterator(
         show_progress=enable_tqdm,
         load_group=load_group,
         target_dtype=target_dtype,
-        destination=destination,
     )
 
 

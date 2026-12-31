@@ -2,6 +2,7 @@
 """Checkpoint slicing must match the ordinary loader, before any device copy."""
 
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -13,6 +14,8 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTArc
 from sglang.multimodal_gen.runtime.layers import linear
 from sglang.multimodal_gen.runtime.loader import fsdp_load
 from sglang.multimodal_gen.runtime.loader.checkpoints import rank_local as local
+from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weight_readers import parallel_safetensors
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3Attention
 
 
@@ -110,6 +113,74 @@ def test_rank_local_matches_ordinary_loader(tmp_path, size, rank):
         assert torch.equal(actual, tensor), name
     assert model.fp32_buffer.dtype == torch.float32
     assert model.grouped.qkv_proj.weight.dtype == torch.bfloat16
+
+
+class PreprocessedModel(TinyModel):
+    param_names_mapping = {}
+    _fsdp_forward_methods = ()
+
+    def preprocess_loaded_state_dict(self, weights):
+        weights = dict(weights)
+        row = [weights.pop("row.left"), weights.pop("row.right")]
+        yield "row.weight", torch.cat(row, dim=1)
+        bias = [-weights.pop("bias.negated"), weights.pop("bias.rest")]
+        yield "col.bias", torch.cat(bias)
+        yield from weights.items()
+
+    def post_load_weights(self):
+        pass
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("size,rank", [(2, 0), (4, 1), (4, 3)])
+def test_a_rank_reads_its_parts_in_parallel(tmp_path, monkeypatch, size, rank):
+    """The model's preprocessing and weight loaders decide which parts a rank reads, also
+    where they join tensors. Only what they compute with goes through host memory."""
+    weights = checkpoint()
+    with tp_context(size, rank), torch.device("meta"):
+        reference = TinyModel(size)
+    with tp_context(size, rank):
+        materialize(reference, weights)
+    row, bias = weights.pop("row.weight"), weights.pop("col.bias")
+    weights |= {"row.left": row[:, :5].clone(), "row.right": row[:, 5:].clone()}
+    weights |= {"bias.negated": -bias[:6], "bias.rest": bias[6:].clone()}
+    file = str(tmp_path / "model.safetensors")
+    save_file(weights, file)
+    through_host = []
+    default_reader = fsdp_load.safetensors_weights_iterator
+
+    def read_through_host(files, key_filter):
+        through_host.extend(filter(key_filter, weights))
+        return default_reader(files, key_filter=key_filter)
+
+    monkeypatch.setattr(parallel_safetensors, "BOOKKEEPING_BYTES", -(64 << 20))
+    monkeypatch.setattr(fsdp_load, "safetensors_weights_iterator", read_through_host)
+    monkeypatch.setattr(fsdp_load, "get_tp_world_size", lambda: size)
+    monkeypatch.setattr(
+        fsdp_load, "get_tp_group", lambda: SimpleNamespace(device_group=None)
+    )
+    with tp_context(size, rank):
+        model = fsdp_load.maybe_load_fsdp_model(
+            model_cls=PreprocessedModel,
+            init_params={"size": size},
+            weight_dir_list=[file],
+            device=torch.device("cuda"),
+            hsdp_replicate_dim=1,
+            hsdp_shard_dim=1,
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            weight_load_plan=WeightLoadPlan(
+                checkpoint_load_device=torch.device("cuda"), may_read_in_parallel=True
+            ),
+        )
+    # The parts of the last rank do not reach into the negated piece.
+    computed = {"bias.negated", "bias.rest"} if rank < size - 1 else set()
+    assert set(through_host) == {"scalar"} | computed
+    for name, tensor in reference.state_dict().items():
+        actual = model.state_dict()[name]
+        assert actual.device.type == "cuda"
+        expected = tensor.to(actual.dtype)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("rank", [0, 1])

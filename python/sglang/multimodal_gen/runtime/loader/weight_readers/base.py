@@ -46,7 +46,6 @@ class WeightReader(Protocol):
         show_progress: bool = True,
         load_group: dist.ProcessGroup | None = None,
         target_dtype: Callable[[str], torch.dtype | None] | None = None,
-        destination: Callable[[str], torch.Tensor | None] | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Iterate the weights, in whatever order the reader finds them.
 
@@ -55,7 +54,4 @@ class WeightReader(Protocol):
 
         `target_dtype` names the dtype a tensor will be used in. A reader may convert
         floating-point tensors to it while loading, or keep the file's dtype.
-
-        `destination` names contiguous memory that a tensor fills in the end. A reader
-        may write the tensor there and yield that memory.
         """

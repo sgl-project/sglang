@@ -8,7 +8,8 @@
 
 import contextlib
 from collections import Counter, defaultdict
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
+from dataclasses import replace
 from functools import partial
 from types import MethodType
 from typing import Any
@@ -30,6 +31,11 @@ from torch.nn.modules.module import _IncompatibleKeys
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
+from sglang.multimodal_gen.runtime.distributed import (
+    get_tp_group,
+    get_tp_world_size,
+    get_world_group,
+)
 from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
     owned_by_other_stage,
     prune_pipeline_stage,
@@ -72,6 +78,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     initialize_model,
     iter_hf_to_custom_state_dict,
 )
+from sglang.multimodal_gen.runtime.loader.weight_destinations import ReadInPlace
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_preprocessing import (
     Rehearsal,
@@ -79,8 +86,11 @@ from sglang.multimodal_gen.runtime.loader.weight_preprocessing import (
 )
 from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
     ALLOCATE_AHEAD_BYTES,
+    FileRange,
     checkpoint_metadata_check,
     filling_page_cache,
+    plan_stream,
+    read_safetensors_header,
     reason_for_default_reader,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
@@ -358,15 +368,25 @@ def _reason_for_default_reader(
 ) -> str | None:
     ranks = dist.get_world_size(group) if group is not None else 1
     model_bytes = _bytes_to_load(model)
+
+    def ranges_to_read() -> list[FileRange]:
+        headers = [read_safetensors_header(path) for path in sorted(files)]
+        return plan_stream(headers, key_filter, target_dtype)[1]
+
+    # The first operation of a group creates its communicator, which takes as long as
+    # several GB from an NVMe disk.
     with (
-        filling_page_cache(files, key_filter, target_dtype, group),
+        (
+            filling_page_cache(sorted(files), ranges_to_read, group)
+            if group is not None
+            else contextlib.nullcontext()
+        ),
         checkpoint_metadata_check(device, group),
     ):
         reason = reason_for_default_reader(
             files,
             key_filter=key_filter,
             target_dtype=target_dtype,
-            keeps_all=True,
             ranks=ranks,
             model_bytes=model_bytes + (rehearsal.freed_bytes if rehearsal else 0),
             is_quantized=is_quantized,
@@ -395,6 +415,81 @@ def _reserve_device_memory(model: nn.Module, device: torch.device) -> None:
         torch.empty(
             max(model_bytes - cached_bytes, 0), dtype=torch.uint8, device=device
         )
+
+
+def _read_tp_shards(
+    model: nn.Module,
+    files: list[str],
+    key_filter: Callable[[str], bool] | None,
+    preprocess: Callable[..., Iterable[tuple[str, torch.Tensor]]] | None,
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    param_dtype: torch.dtype,
+    device: torch.device,
+    group: dist.ProcessGroup | None,
+) -> (
+    tuple[
+        dict[str, rank_local_checkpoint.LocalTPShard],
+        dict[str, tuple[str, Any, Any]],
+    ]
+    | None
+):
+    # The model's own preprocessing and weight loaders decide which parts of the weights
+    # this rank reads. None if it, or another rank of the group, needs the default reader.
+    meta_sd = model.state_dict()
+    param_dict = dict(model.named_parameters())
+    shards: dict[str, torch.Tensor] = {}
+    source_names: dict[str, tuple[str, Any, Any]] = {}
+
+    def load_weights(weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        full_sd, new_source_names = hf_to_custom_state_dict(
+            weights if preprocess is None else preprocess(weights),
+            param_names_mapping,
+            valid_target_names=set(meta_sd),
+        )
+        source_names.update(new_source_names)
+        for name, full_tensor in full_sd.items():
+            if name not in shards:
+                shards[name] = torch.empty_like(meta_sd[name], device=device)
+            param = rank_local_checkpoint.get_param_for_weight_loading(
+                model, param_dict, name
+            )
+            weight_loader = (
+                None if param is None else param.__dict__.get("weight_loader")
+            )
+            if weight_loader is not None:
+                target = _make_param_like(param, shards[name])
+                weight_loader(target, full_tensor)
+                shards[name] = target.data
+            elif full_tensor.shape == shards[name].shape:
+                shards[name].copy_(full_tensor)
+            else:
+                raise ValueError(f"{name} has shape {tuple(full_tensor.shape)}")
+
+    in_place = ReadInPlace(group or get_tp_group().device_group)
+    load = in_place.read(
+        load_weights, files, key_filter or (lambda name: True), param_dtype
+    )
+    can_read = torch.tensor(int(bool(load.parts)))
+    if group is not None:
+        # The ranks of the group run the default reader together.
+        dist.all_reduce(
+            can_read, op=dist.ReduceOp.MIN, group=get_world_group().cpu_group
+        )
+    if not can_read.item():
+        return None
+    with in_place, torch.no_grad():
+        load_weights(
+            load.weights(
+                lambda names: safetensors_weights_iterator(files, key_filter=names)
+            )
+        )
+    return (
+        {
+            name: rank_local_checkpoint.LocalTPShard(shard)
+            for name, shard in shards.items()
+        },
+        source_names,
+    )
 
 
 # TODO(PY): add compile option
@@ -557,6 +652,24 @@ def maybe_load_fsdp_model(
     loaded_keys_filter = _loaded_keys_filter(
         model, param_names_mapping_fn, checkpoint_key_filter
     )
+    preconverted_state_dict = None
+    if weight_load_plan.may_read_in_parallel and get_tp_world_size() > 1:
+        if (
+            weights_iterator is None
+            and init_params.get("quant_config") is None
+            and not rank_local_checkpoint.has_quantized_weights(model, weight_dir_list)
+        ):
+            preconverted_state_dict = _read_tp_shards(
+                model,
+                weight_dir_list,
+                loaded_keys_filter,
+                preprocess_loaded_state_dict,
+                param_names_mapping_fn,
+                default_torch_dtype,
+                weight_load_plan.checkpoint_load_device,
+                replicated_group,
+            )
+        weight_load_plan = replace(weight_load_plan, may_read_in_parallel=False)
     rehearsal = None
     if (
         weight_load_plan.load_full_state_dict_on_device
@@ -600,7 +713,6 @@ def maybe_load_fsdp_model(
                 "Reading %s through host memory: %s", model_cls.__name__, reason
             )
     bnb_quant_states = None
-    preconverted_state_dict = None
     if (
         not weight_load_plan.load_full_state_dict_on_device
         and use_fsdp
@@ -618,7 +730,8 @@ def maybe_load_fsdp_model(
             )
         )
     elif (
-        not weight_load_plan.load_full_state_dict_on_device
+        preconverted_state_dict is None
+        and not weight_load_plan.load_full_state_dict_on_device
         and not use_fsdp
         and weight_dir_list
         and weights_iterator is None
