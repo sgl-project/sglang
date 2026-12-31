@@ -123,9 +123,14 @@ def _kernels_take_flashinfer_tactics(
 ) -> bool:
     mr = model_runner
     if for_speculative_draft:
-        from sglang.srt.configs.model_execution import draft_moe_backend_names
+        entry = mr.execution_config if mr.is_draft_worker else None
+        if entry is not None and entry.moe_backends is not None:
+            backend_str = entry.moe_backends.runner_backend.value
+            a2a_backend_str = entry.moe_backends.a2a_backend.value
+        else:
+            from sglang.srt.configs.model_execution import draft_moe_backend_names
 
-        backend_str, a2a_backend_str = draft_moe_backend_names()
+            backend_str, a2a_backend_str = draft_moe_backend_names()
     else:
         backend_str = get_exec().moe.moe_runner_backend
         a2a_backend_str = get_exec().moe.moe_a2a_backend
