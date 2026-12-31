@@ -179,12 +179,10 @@ __global__ void qk_norm_rope_store_kernel(const __grid_constant__ QKNormRopeStor
       store_as<Storage>(q_dst, v, lane);
     } else {
       const uint32_t k_head = head - params.num_q_heads;
-      if constexpr (!kStoreKV) {
-        auto* __restrict__ k_out = assume_global(static_cast<T*>(params.k_out));
-        T* k_dst =
-            k_out + (token * static_cast<int64_t>(params.num_kv_heads) + static_cast<int64_t>(k_head)) * kHeadDim;
-        store_as<Storage>(k_dst, v, lane);
-      } else {
+      auto* __restrict__ k_out = assume_global(static_cast<T*>(params.k_out));
+      T* k_dst = k_out + (token * static_cast<int64_t>(params.num_kv_heads) + static_cast<int64_t>(k_head)) * kHeadDim;
+      store_as<Storage>(k_dst, v, lane);
+      if constexpr (kStoreKV) {
         const auto* __restrict__ cache_loc = assume_global(static_cast<const SlotType*>(params.cache_loc));
         // Slot 0 is CUDA-graph padding; negative slots are SWA skip sentinels.
         const int64_t slot = static_cast<int64_t>(cache_loc[token]);
@@ -221,7 +219,7 @@ struct QKNormRopeStoreKernel {
   static_assert(kRowsPerBlock % 2 == 0);
 
   static void run_norm(tvm::ffi::TensorView qkv, tvm::ffi::TensorView q_out, tvm::ffi::TensorView k_out, float eps) {
-    invoke<RopeStyle::NONE, false>(qkv, q_out, &k_out, nullptr, nullptr, nullptr, nullptr, nullptr, eps);
+    invoke<RopeStyle::NONE, false>(qkv, q_out, k_out, nullptr, nullptr, nullptr, nullptr, nullptr, eps);
   }
 
   static void run_norm_rope(
@@ -231,7 +229,7 @@ struct QKNormRopeStoreKernel {
       tvm::ffi::TensorView positions,
       tvm::ffi::TensorView cos_sin_cache,
       float eps) {
-    invoke<RopeStyle::GPTJ, false>(qkv, q_out, &k_out, &positions, &cos_sin_cache, nullptr, nullptr, nullptr, eps);
+    invoke<RopeStyle::GPTJ, false>(qkv, q_out, k_out, &positions, &cos_sin_cache, nullptr, nullptr, nullptr, eps);
   }
 
   static void run_norm_rope_neox(
@@ -241,41 +239,44 @@ struct QKNormRopeStoreKernel {
       tvm::ffi::TensorView positions,
       tvm::ffi::TensorView cos_sin_cache,
       float eps) {
-    invoke<RopeStyle::NEOX, false>(qkv, q_out, &k_out, &positions, &cos_sin_cache, nullptr, nullptr, nullptr, eps);
+    invoke<RopeStyle::NEOX, false>(qkv, q_out, k_out, &positions, &cos_sin_cache, nullptr, nullptr, nullptr, eps);
   }
 
   static void run_norm_store(
       tvm::ffi::TensorView qkv,
       tvm::ffi::TensorView q_out,
+      tvm::ffi::TensorView k_out,
       tvm::ffi::TensorView k_cache,
       tvm::ffi::TensorView v_cache,
       tvm::ffi::TensorView cache_loc,
       float eps) {
-    invoke<RopeStyle::NONE, true>(qkv, q_out, nullptr, nullptr, nullptr, &k_cache, &v_cache, &cache_loc, eps);
+    invoke<RopeStyle::NONE, true>(qkv, q_out, k_out, nullptr, nullptr, &k_cache, &v_cache, &cache_loc, eps);
   }
 
   static void run_norm_rope_store(
       tvm::ffi::TensorView qkv,
       tvm::ffi::TensorView q_out,
+      tvm::ffi::TensorView k_out,
       tvm::ffi::TensorView positions,
       tvm::ffi::TensorView cos_sin_cache,
       tvm::ffi::TensorView k_cache,
       tvm::ffi::TensorView v_cache,
       tvm::ffi::TensorView cache_loc,
       float eps) {
-    invoke<RopeStyle::GPTJ, true>(qkv, q_out, nullptr, &positions, &cos_sin_cache, &k_cache, &v_cache, &cache_loc, eps);
+    invoke<RopeStyle::GPTJ, true>(qkv, q_out, k_out, &positions, &cos_sin_cache, &k_cache, &v_cache, &cache_loc, eps);
   }
 
   static void run_norm_rope_neox_store(
       tvm::ffi::TensorView qkv,
       tvm::ffi::TensorView q_out,
+      tvm::ffi::TensorView k_out,
       tvm::ffi::TensorView positions,
       tvm::ffi::TensorView cos_sin_cache,
       tvm::ffi::TensorView k_cache,
       tvm::ffi::TensorView v_cache,
       tvm::ffi::TensorView cache_loc,
       float eps) {
-    invoke<RopeStyle::NEOX, true>(qkv, q_out, nullptr, &positions, &cos_sin_cache, &k_cache, &v_cache, &cache_loc, eps);
+    invoke<RopeStyle::NEOX, true>(qkv, q_out, k_out, &positions, &cos_sin_cache, &k_cache, &v_cache, &cache_loc, eps);
   }
 
  private:
@@ -283,7 +284,7 @@ struct QKNormRopeStoreKernel {
   static void invoke(
       tvm::ffi::TensorView qkv,
       tvm::ffi::TensorView q_out,
-      const tvm::ffi::TensorView* k_out,
+      tvm::ffi::TensorView k_out,
       const tvm::ffi::TensorView* positions,
       const tvm::ffi::TensorView* cos_sin_cache,
       const tvm::ffi::TensorView* k_cache,
@@ -307,15 +308,15 @@ struct QKNormRopeStoreKernel {
         .ensure_alignment(kAlignBytes)
         .verify(q_out);
 
+    TensorMatcher({N, KVWidth})  //
+        .with_dtype<T>()
+        .with_device(device_sym)
+        .ensure_alignment(kAlignBytes)
+        .verify(k_out);
+
     int64_t num_slots = 0;
     int64_t kv_stride = 0;
-    if constexpr (!kStoreKV) {
-      TensorMatcher({N, KVWidth})  //
-          .with_dtype<T>()
-          .with_device(device_sym)
-          .ensure_alignment(kAlignBytes)
-          .verify(*k_out);
-    } else {
+    if constexpr (kStoreKV) {
       auto Slots = SymbolicSize{"num_slots"};
       auto KVStride = SymbolicSize{"kv_stride"};
       TensorMatcher({Slots, KVWidth})  //
@@ -386,7 +387,7 @@ struct QKNormRopeStoreKernel {
     const auto params = QKNormRopeStoreParams{
         .qkv = qkv.data_ptr(),
         .q_out = q_out.data_ptr(),
-        .k_out = kStoreKV ? nullptr : k_out->data_ptr(),
+        .k_out = k_out.data_ptr(),
         .positions = kHasRope ? positions->data_ptr() : nullptr,
         .cos_sin_cache = kHasRope ? static_cast<const float*>(cos_sin_cache->data_ptr()) : nullptr,
         .k_cache = kStoreKV ? k_cache->data_ptr() : nullptr,

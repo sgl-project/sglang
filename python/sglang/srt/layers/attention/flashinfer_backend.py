@@ -357,12 +357,12 @@ def fast_prefill_plan(
 
 
 def _dflash_verify_host_seq_lens(
-    seq_lens_cpu: Optional[torch.Tensor],
+    seq_lens_cpu: torch.Tensor | None,
     bs: int,
-    spec_info: Optional[SpecInput],
+    spec_info: SpecInput | None,
     forward_batch: ForwardBatch,
     in_capture: bool,
-) -> Optional[torch.Tensor]:
+) -> torch.Tensor | None:
     if seq_lens_cpu is None:
         return None
     host_seq_lens = seq_lens_cpu[:bs]

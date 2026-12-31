@@ -92,7 +92,7 @@ def flash_attn_varlen_func(
     rel_bias_prep_cache: Optional[dict] = None,
     return_softmax_lse: bool = False,
     out: Optional[torch.Tensor] = None,
-    output_gate: Optional[torch.Tensor] = None,
+    output_gate: torch.Tensor | None = None,
     **_: object,
 ):
     if _flash_attn_varlen_func is None:  # pragma: no cover
@@ -226,7 +226,7 @@ def flash_attn_with_kvcache(
     return_softmax_lse: bool = False,
     out: Optional[torch.Tensor] = None,
     max_seqlen_k: Optional[int] = None,
-    output_gate: Optional[torch.Tensor] = None,
+    output_gate: torch.Tensor | None = None,
     **_: object,
 ):
     _validate_out_contract(out)

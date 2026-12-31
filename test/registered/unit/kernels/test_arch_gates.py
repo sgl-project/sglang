@@ -15,6 +15,10 @@ from sglang.kernels.ops.attention import (
     inkling2_decode_attention_sm90,
     inkling2_rel_verify_mxfp8_sm120,
 )
+from sglang.kernels.ops.attention.fa4_sm120.policy import (
+    LOW_HD_VERIFY_MAX_SEQLEN_Q,
+    use_direct_uniform_batch,
+)
 from sglang.kernels.ops.gemm import bf16_fp32, hopper_bf16_gemv
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -176,6 +180,27 @@ def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected
     if not expected:
         with pytest.raises(RuntimeError, match="SM120 or SM121"):
             inkling2_rel_verify_mxfp8_sm120._require_sm12x()
+
+
+def test_sm120_direct_uniform_batch_qualification_bounds():
+    base = dict(
+        batch_size=4,
+        paged_kv=True,
+        has_cu_seqlens_q=True,
+        has_seqused_q=False,
+        num_m_blocks=4,
+    )
+    assert use_direct_uniform_batch(
+        total_q=4 * LOW_HD_VERIFY_MAX_SEQLEN_Q,
+        max_seqlen_q=LOW_HD_VERIFY_MAX_SEQLEN_Q,
+        **base,
+    )
+    assert not use_direct_uniform_batch(
+        total_q=4 * (LOW_HD_VERIFY_MAX_SEQLEN_Q + 1),
+        max_seqlen_q=LOW_HD_VERIFY_MAX_SEQLEN_Q + 1,
+        **base,
+    )
+    assert not use_direct_uniform_batch(total_q=48, max_seqlen_q=16, **base)
 
 
 if __name__ == "__main__":

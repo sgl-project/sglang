@@ -7,7 +7,6 @@ import pytest
 import torch
 
 from sglang.kernels.ops.attention.fa4_sm120.policy import (
-    LOW_HD_VERIFY_MAX_SEQLEN_Q,
     low_hd_paged_decode_tile_m,
     visible_decode_seqlen_k,
 )
@@ -2403,30 +2402,6 @@ def test_sm120_paged_decode_graph_pdl_is_correct_and_eager_reusable(
     assert all(plan.launch_split_combine_early for plan in captured_plans)
     assert all(plan.transpose_qk_pv is expected_transpose for plan in captured_plans)
     assert all(plan.split_qk_n is expected_split_qk for plan in captured_plans)
-
-
-def test_sm120_direct_uniform_batch_qualification_bounds():
-    """Uniform short-verify batches qualify up to LOW_HD_VERIFY_MAX_SEQLEN_Q; ragged/long batches do not."""
-    base = dict(
-        batch_size=4,
-        paged_kv=True,
-        has_cu_seqlens_q=True,
-        has_seqused_q=False,
-        num_m_blocks=4,
-    )
-    assert Sm120ForwardHost.use_direct_uniform_batch(
-        total_q=4 * LOW_HD_VERIFY_MAX_SEQLEN_Q,
-        max_seqlen_q=LOW_HD_VERIFY_MAX_SEQLEN_Q,
-        **base,
-    )
-    assert not Sm120ForwardHost.use_direct_uniform_batch(
-        total_q=4 * (LOW_HD_VERIFY_MAX_SEQLEN_Q + 1),
-        max_seqlen_q=LOW_HD_VERIFY_MAX_SEQLEN_Q + 1,
-        **base,
-    )
-    assert not Sm120ForwardHost.use_direct_uniform_batch(
-        total_q=48, max_seqlen_q=16, **base
-    )
 
 
 @pytest.mark.parametrize(
