@@ -30,6 +30,7 @@ from sglang.kernels.ops.attention.fa4_sm120.policy import (
     LOW_HD_DECODE_MAX_SPLITS,
     LOW_HD_DECODE_SHAPES,
     is_low_hd_paged_decode_tile,
+    low_hd_verify_target_ctas,
     visible_decode_seqlen_k,
 )
 from sglang.kernels.ops.attention.flash_attn.cute import fa_logging
@@ -376,8 +377,7 @@ def _select_low_hd_verify_num_splits(
 ) -> int:
     if num_n_blocks <= 4 or total_mblocks <= 0:
         return 1
-    target_ctas = (2 * num_sms + 2) // 3
-    wave_splits = target_ctas // total_mblocks
+    wave_splits = low_hd_verify_target_ctas(num_sms) // total_mblocks
     if wave_splits <= 1:
         return 1
     return _normalize_num_splits(

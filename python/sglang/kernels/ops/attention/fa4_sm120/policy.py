@@ -11,6 +11,21 @@ LOW_HD_DECODE_MAX_SPLITS = 8
 LOW_HD_DECODE_SHORT_MIN_TILES_PER_CTA = 2
 LOW_HD_DECODE_LONG_MIN_TILES_PER_CTA = 8
 LOW_HD_VERIFY_MAX_SEQLEN_Q = 32
+LOW_HD_VERIFY_MAX_TILE_M = 64
+
+
+def low_hd_verify_target_ctas(num_sms: int) -> int:
+    return (2 * num_sms + 2) // 3
+
+
+def low_hd_verify_split_batch_limit(
+    *, num_sms: int, num_q_heads: int, num_kv_heads: int, query_len: int
+) -> int:
+    packed_rows = query_len * (num_q_heads // num_kv_heads)
+    blocks_per_head = (
+        packed_rows + LOW_HD_VERIFY_MAX_TILE_M - 1
+    ) // LOW_HD_VERIFY_MAX_TILE_M
+    return low_hd_verify_target_ctas(num_sms) // (2 * num_kv_heads * blocks_per_head)
 
 
 def is_low_hd_small_paged_query(
@@ -118,4 +133,4 @@ def is_low_hd_paged_decode_tile(
         return False
     if seqlen_q == 1:
         return tile_m in (16, 32)
-    return tile_m in (16, 32, 64)
+    return tile_m in (16, 32, LOW_HD_VERIFY_MAX_TILE_M)
