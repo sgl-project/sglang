@@ -197,9 +197,14 @@ def _int_exact_attn_kernel(
                     mask=kmask[:, None],
                     other=0,
                 )
-                block = tl.dot(w_hi.to(tl.int8), v8, out_dtype=tl.int32) * 128
-                block += tl.dot(w_lo.to(tl.int8), v8, out_dtype=tl.int32)
-                num += block.to(tl.int64)
+                # One product over both planes: twice the rows, the hi plane first.
+                planes = tl.join(w_hi.to(tl.int8), w_lo.to(tl.int8))
+                planes = tl.reshape(tl.permute(planes, [2, 0, 1]), [2 * BT * GP, BS])
+                block = tl.reshape(
+                    tl.dot(planes, v8, out_dtype=tl.int32), [2, BT * GP, D]
+                )
+                unit = tl.where(tl.arange(0, 2) == 0, 128, 1)
+                num += tl.sum(block * unit[:, None, None], 0).to(tl.int64)
     if PASS == 0:
         if ZERO_SUMS:  # pass 1 is a later launch: this call's sums start at zero
             if sp == 0:
@@ -350,8 +355,10 @@ def int_exact_paged_attention(
         )
         return o
     # Prefill pass 1 (exp, roundings, a second product) is fastest with 64-row tiles and
-    # 16-key blocks; the passes meet only through per-row maxima, so each takes its tile.
-    BT1, BS1 = (BT, BS) if decode else (max(1, 64 // GP), 16)
+    # 64-key blocks; the passes meet only through per-row maxima, so each takes its tile.
+    # Any tile must give the same bits, but some compiled ones do not on gfx950 (e.g. 64 x 64
+    # with one product per plane): check a new tile with test_long_prefill_equals_decode.
+    BT1, BS1 = (BT, BS) if decode else (max(1, 64 // GP), 64)
     _int_exact_attn_kernel[(triton.cdiv(max_qlen, BT1), B * KV, NS)](
         *args, *rest, BT=BT1, BS=BS1, PASS=1, **kw
     )

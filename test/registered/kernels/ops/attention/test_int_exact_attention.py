@@ -218,6 +218,35 @@ class TestIntExactAttention(CustomTestCase):
                 )
             )
 
+    def test_long_prefill_equals_decode(self):
+        """Long prefills and decode run differently compiled tiles; every row must agree, on
+        every launch. Some prefill tiles compile to wrong sums on gfx950 at this size."""
+        T = 4096
+        for H, KV, D in ((32, 8, 128), (40, 10, 128), (16, 8, 64)):
+            cache, r2t, _, _ = self._setup(H, KV, D, [T])
+            q = torch.randn(T, H * D, device="cuda").bfloat16()
+            rows = torch.arange(0, T, 8, device="cuda")
+            n = len(rows)
+            decoded = _attend(
+                cache,
+                q[rows],
+                r2t,
+                [0] * n,
+                (rows + 1).tolist(),
+                [1] * n,
+                H,
+                KV,
+                D,
+                D**-0.5,
+                0,
+            )
+            for _ in range(3):
+                out = _attend(cache, q, r2t, [0], [T], [T], H, KV, D, D**-0.5, 0)
+                self.assertTrue(
+                    torch.equal(out[rows].view(torch.int16), decoded.view(torch.int16)),
+                    f"H={H} KV={KV} D={D}",
+                )
+
     def test_sums_over_many_keys_do_not_overflow(self):
         """Uniform attention over equal values returns the value, at a length whose value
         sum exceeds int32 (16383 * 127 per key: from 1,033 keys on)."""
