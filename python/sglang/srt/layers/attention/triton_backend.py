@@ -212,7 +212,6 @@ class TritonAttnBackend(AttentionBackend):
     draft_bf16_dot: bool = False
     # Set for the monokernel's DFLASH MLA draft by triton_draft_hip.init_draft_backend.
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
-    runs_decode: bool = True
     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
     # A ROCm GQA DSpark draft's KV ring; None reads the window from pool slots.
     gqa_draft_kv_ring_hip: Optional[DFlashDraftKVRing] = None
@@ -532,6 +531,10 @@ class TritonAttnBackend(AttentionBackend):
         self._verify_mask = None
         # Tree-mask scratch is fetched from the target backend only.
         self.is_draft_runner = model_runner.is_draft_worker
+        # DFLASH and DSPARK drafts run TARGET_VERIFY, never forward_decode.
+        self.runs_decode = not (
+            self.is_draft_runner and model_runner.spec_algorithm.is_dflash_family()
+        )
 
         # Auto-detect BLOCK_M that extend_attention kernel will use for this model.
         # This is used by the scheduler's tile-budget admission logic to match
