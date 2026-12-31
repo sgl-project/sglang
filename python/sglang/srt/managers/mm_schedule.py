@@ -488,8 +488,9 @@ def _get_chunked_embedding_full(
     owner: Optional[str] = None,
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
     """
-    Fallback: encode all items at once, cache combined result, extract chunk.
-    Used for non-bundled items or EVS results.
+    Fallback: encode the items a chunk still needs in one call, cache the
+    combined result, extract the chunk. Used for non-bundled items or EVS
+    results. Leading items the KV prefix already covers are skipped on a miss.
     """
     item_hashes = [item.cache_key for item in embedding_items_per_req]
     embedding_items_hash = MultiModalStaticCache.combine_hashes(item_hashes)
@@ -520,9 +521,29 @@ def _get_chunked_embedding_full(
             )
             embedding_per_req = None
 
+    first_row = rows.first_row if rows is not None else 0
+    cache_hash = embedding_items_hash
     if embedding_per_req is None:
-        _move_items_to_device(embedding_items_per_req, device, data_embedding_func)
-        embedding = data_embedding_func(embedding_items_per_req)
+        # The KV prefix already covers the leading items whose spans end before
+        # the chunk start; re-encoding them is wasted work whenever a new item is
+        # appended to a growing chat. Skip that covered prefix and batch the
+        # remaining items in one call. The retained-rows key stays the full
+        # request key (stable across chunks), and first_row records the skipped
+        # visual rows so the full-request offsets still slice the trimmed result
+        # even though timestamp tokens leave gaps between spans.
+        covered = 0
+        skipped_rows = 0
+        for item in embedding_items_per_req:
+            if item.offsets[-1][1] >= extend_prefix_len:
+                break
+            covered += 1
+            skipped_rows += sum(end - start + 1 for start, end in item.offsets)
+        encode_items = embedding_items_per_req[covered:]
+        cache_hash = MultiModalStaticCache.combine_hashes(
+            [item.cache_key for item in encode_items]
+        )
+        _move_items_to_device(encode_items, device, data_embedding_func)
+        embedding = data_embedding_func(encode_items)
         if isinstance(embedding, list):
             # This path caches the combined per-request embedding, so the
             # per-item form is flattened here.
@@ -532,16 +553,17 @@ def _get_chunked_embedding_full(
             if isinstance(embedding, torch.Tensor)
             else embedding
         )
-        if embedding_cache.set(embedding_items_hash, embedding_per_req):
-            cached = embedding_cache.peek(embedding_items_hash)
+        if embedding_cache.set(cache_hash, embedding_per_req):
+            cached = embedding_cache.peek(cache_hash)
             # Reuse the cache clone to avoid a second copy.
             if cached.embedding.shape == embedding_per_req.embedding.shape:
                 embedding_per_req = cached
+        first_row = skipped_rows
 
     # cache hits keep raw-input leases until request cleanup for eviction/re-prefill
 
     if rows is None:
-        rows = _PrefillRows(result=embedding_per_req)
+        rows = _PrefillRows(result=embedding_per_req, first_row=first_row)
 
     if isinstance(embedding_per_req, EVSEmbeddingResult):
         item = embedding_items_per_req[0]
@@ -568,7 +590,7 @@ def _get_chunked_embedding_full(
         end_row=end_row,
         chunk_end=extend_prefix_len + extend_seq_len,
         last_token=max(end for _, end in items_offset),
-        cache_hash=embedding_items_hash,
+        cache_hash=cache_hash,
     )
     return embedding_per_req_chunk, input_ids
 
@@ -1648,32 +1670,10 @@ def _get_chunked_prefill_embedding(
                 req_info,
                 owner_rid=req_info.owner,
             )
-            if frame_group_request is not None:
-                frame_group_requests.append(frame_group_request)
-                continue
-            last_item = embedding_items_per_req[-1]
-            prefix_covered = len(embedding_items_per_req) > 1 and all(
-                item.offsets[-1][1] < extend_prefix_len
-                for item in embedding_items_per_req[:-1]
-            )
-            # Prefix-covered items need no encoding, and the last item must
-            # not straddle the chunk start: the by-item path holds no rows
-            # before it. Otherwise the combined-key full path re-encodes the
-            # covered items whenever a new item is appended to the chat.
-            if prefix_covered and all(
-                start >= extend_prefix_len for start, _ in last_item.offsets
-            ):
-                chunk_slices = _get_chunked_embedding_by_item(
-                    data_embedding_func,
-                    [last_item],
-                    extend_prefix_len,
-                    extend_seq_len,
-                    device,
-                    owner=req_info.owner,
-                )
-                all_chunks.extend((i, chunk) for chunk in chunk_slices)
-            else:
+            if frame_group_request is None:
                 full_path_requests.append(req_info)
+            else:
+                frame_group_requests.append(frame_group_request)
 
     # Phase 1: batch encode all per-image cache misses in ONE ViT call
     hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor] = {}
