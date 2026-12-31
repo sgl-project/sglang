@@ -1,11 +1,8 @@
 name: Nightly Test (GB200 72GPU)
 
-# NOTE: Nightly (schedule) runs require no approval.
-# Manual (workflow_dispatch) runs are gated by the gb200-ci environment
-# to prevent individuals from queuing arbitrary jobs on the shared GB200 cluster.
+# Keep this manual until the shared GB200 cluster has an available runner.
+# The gb200-ci environment gates access to the cluster.
 on:
-  schedule:
-    - cron: '0 2 * * *'  # 2 AM UTC daily (offset from other nightly runs)
   workflow_dispatch:  # allow manual trigger; gated by gb200-ci environment
     inputs:
       image:
@@ -78,7 +75,6 @@ jobs:
   # ---------------------------------------------------------------------------
   setup:
     needs: validate-inputs
-    # Run if validate-inputs succeeded (dispatch) or was skipped (cron).
     if: |
       always() && github.repository == 'sgl-project/sglang'
       && (needs.validate-inputs.result == 'success' || needs.validate-inputs.result == 'skipped')
@@ -118,8 +114,7 @@ jobs:
   # from that ref and push it to Docker Hub under lmsysorg/sglang-staging.
   # Uses refs/pull/<N>/head for PRs so fork PRs work without cross-repo auth.
   # Old staging tags are pruned by `cleanup-image` at the end of the run.
-  # Skipped on nightly (cron) runs and manual runs with neither pr_number nor
-  # sglang_branch.
+  # Skipped when neither pr_number nor sglang_branch is provided.
   # ---------------------------------------------------------------------------
   build-image:
     needs: [validate-inputs, setup]
