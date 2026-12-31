@@ -11,6 +11,9 @@ from sglang.kernels.arch._cuda import CudaArch
 from sglang.kernels.arch._hip import HipArch
 from sglang.kernels.arch.base import DeviceArch
 from sglang.srt.environ import envs
+from sglang.srt.layers.linear import LinearBase
+from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding import factory
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -229,6 +232,90 @@ def test_prefill_fallbacks(runtime, excluded):
     actual = layer.forward_prepare_native(positions, x, batch)
     assert_same_qkv(actual, separate(layer, positions, x, batch))
     assert not actual[0].is_contiguous()
+
+
+class _StubQuantConfig(QuantizationConfig):
+    """Minimal non-None quant_config whose linear layers run unquantized."""
+
+    def get_name(self):
+        return "stub_quant"
+
+    def get_supported_act_dtypes(self):
+        return [torch.bfloat16, torch.float16, torch.float32]
+
+    @classmethod
+    def get_min_capability(cls):
+        return 0
+
+    @staticmethod
+    def get_config_filenames():
+        return []
+
+    @classmethod
+    def from_config(cls, config):
+        return cls()
+
+    def get_scaled_act_names(self):
+        return []
+
+    def get_quant_method(self, layer, prefix):
+        if isinstance(layer, LinearBase):
+            return UnquantizedLinearMethod()
+        return None
+
+
+@pytest.mark.parametrize("d", [128, 256])
+@pytest.mark.parametrize("attn_tp_size", [1, 2, 4])
+@pytest.mark.parametrize("use_quant_config", [False, True])
+def test_prefill_head_dim_tp_and_quant_dispatch(d, attn_tp_size, use_quant_config):
+    quant_config = _StubQuantConfig() if use_quant_config else None
+    with (
+        get_parallel().override(
+            tp_size=attn_tp_size,
+            moe_tp_size=attn_tp_size,
+            attn_tp_size=attn_tp_size,
+            attn_tp_rank=0,
+            attn_tp_group=None,
+            tp_group=None,
+        ),
+        patch.object(qwen3, "current_arch", return_value=cuda_arch(9, 0)),
+    ):
+        layer = make_layer(d=d, quant_config=quant_config)
+        assert layer.use_prefill_qk_norm_rope
+        if torch.cuda.get_device_capability()[0] == 9:
+            x = torch.randn(4, layer.hidden_size, device="cuda", dtype=torch.bfloat16)
+            positions = torch.arange(4, device="cuda") + 7
+            batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+            expected = separate(layer, positions, x, batch)
+            with patch.object(
+                qwen3, "qk_norm_rope", wraps=qwen3.qk_norm_rope
+            ) as prefill:
+                actual = layer.forward_prepare_native(positions, x, batch)
+            prefill.assert_called_once()
+            assert actual[0].is_contiguous()
+            assert_same_qkv(actual, expected)
+
+
+def test_prefill_quant_runtime_qkv_dtype_guard():
+    """Weight-quantized layers still fall back when runtime qkv dtype is not FP16/BF16."""
+    with patch.object(qwen3, "current_arch", return_value=cuda_arch(9, 0)):
+        layer = make_layer(d=128, dtype=torch.float32, quant_config=_StubQuantConfig())
+    assert layer.use_prefill_qk_norm_rope
+    x = torch.randn(4, layer.hidden_size, device="cuda", dtype=torch.float32)
+    positions = torch.arange(4, device="cuda")
+    batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+    with (
+        patch.object(qwen3, "qk_norm_rope", wraps=qwen3.qk_norm_rope) as prefill,
+        patch.object(
+            qwen3, "apply_qk_norm_rope", side_effect=lambda q, k, **kw: (q, k)
+        ) as fallback,
+    ):
+        q, k, v = layer.forward_prepare_native(positions, x, batch)
+    prefill.assert_not_called()
+    fallback.assert_called_once()
+    assert q.dtype == k.dtype == v.dtype == torch.float32
+    assert q.shape == (4, layer.q_size)
+    assert k.shape == v.shape == (4, layer.kv_size)
 
 
 @pytest.mark.parametrize(

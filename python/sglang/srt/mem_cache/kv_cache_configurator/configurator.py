@@ -2502,7 +2502,17 @@ class KVCacheConfigurator:
         return enable_page_major
 
     def _resolve_kv_pool_class(self, *, kind: KVPoolKind, default: type) -> type:
-        pool_cls = current_platform.get_kv_pool_cls(kind=kind)
+        # Native MLU MHA stores HND pages. A Triton draft on a native DSA
+        # target reads token-major rows in its own pool.
+        if (
+            kind == "mha"
+            and self.is_draft_worker
+            and get_platform().is_mlu
+            and get_spec().speculative_draft_attention_backend == "triton"
+        ):
+            pool_cls = None
+        else:
+            pool_cls = current_platform.get_kv_pool_cls(kind=kind)
         if pool_cls is None:
             if registered_kv_cache_storage_dtype(self.kv_cache_dtype_str) is None:
                 return default
@@ -3332,6 +3342,7 @@ class KVCacheConfigurator:
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
         from sglang.srt.configs.nemotron_shortcut import (
+            sdsa_index_dtype,
             sdsa_index_head_dim,
             uses_sparse_mqa,
         )
@@ -3349,6 +3360,9 @@ class KVCacheConfigurator:
 
             pool_class = SdsaTokenToKVPool
             extra_args["sdsa_index_head_dim"] = sdsa_head_dim
+            extra_args["sdsa_index_dtype"] = sdsa_index_dtype(
+                self.model_config.hf_config
+            )
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend

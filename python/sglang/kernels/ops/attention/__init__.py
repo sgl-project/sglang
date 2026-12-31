@@ -548,6 +548,12 @@ register_op(
     frozenset({CapabilityRequirement.MLU}),
     module="topk_page_table_mlu",
 )
+register_op(
+    "attention.remap_dsa_seed_",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="topk_page_table_mlu",
+)
 # DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The optional
 # HALOps wheel serves the same ops for shapes the in-repo kernels do not take.
 for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):

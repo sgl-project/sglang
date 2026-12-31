@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """MAGI-2 Ascend helpers for MindIE-SD attention, local MoE and projection prefetch."""
 
 import logging
@@ -11,7 +12,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 _BLOCK_SIZE = 128
@@ -39,6 +40,139 @@ def _try(name, call):
     return result
 
 
+# Adapted from the Apache-2.0 vLLM-Omni MAGI-2 Ascend operators.
+def _nd(x, *others):
+    import torch_npu
+
+    return all(
+        t.device == x.device
+        and t.layout == torch.strided
+        and t.is_contiguous()
+        and torch_npu.get_npu_format(t) == 2
+        for t in (x, *others)
+    )
+
+
+def is_npu_tensor(x: torch.Tensor) -> bool:
+    return current_platform.is_npu() and current_platform.tensor_on_device(x)
+
+
+def _eligible(x):
+    from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+    return (
+        is_npu_tensor(x)
+        and x.dtype == torch.bfloat16
+        and not torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+        and not torch.are_deterministic_algorithms_enabled()
+        and is_ascend_950()
+    )
+
+
+def mhc_ops(streams):
+    if not (
+        streams.shape[1:] == (4, 6144)
+        and 0 < len(streams) <= 65535
+        and _eligible(streams)
+        and _nd(streams)
+    ):
+        return None
+    import torch_npu
+
+    return torch_npu if callable(getattr(torch_npu, "npu_mhc_sinkhorn", None)) else None
+
+
+def try_mhc_projection(ops, streams, weight, bias):
+    if (
+        weight.shape != (24, 24576)
+        or bias.shape != (24,)
+        or weight.dtype != torch.float32
+        or bias.dtype != torch.float32
+        or not callable(getattr(ops, "npu_mhc_pre", None))
+        or not _nd(weight, bias)
+        or weight.device != streams.device
+    ):
+        return None
+    # The fused output mixes before BF16 gate rounding. Reuse only the gates
+    # and logits so the existing Triton readout can fuse the branch RMSNorm.
+    _, post, residual, _, _, read = ops.npu_mhc_pre(
+        streams,
+        weight,
+        bias.new_ones(3),
+        bias,
+        gamma=None,
+        norm_eps=1e-6,
+        hc_eps=0.0,
+        out_flag=1,
+    )
+    return read.reshape(-1, 4).bfloat16(), post.reshape(-1, 4).bfloat16(), residual
+
+
+def mhc_sinkhorn(ops, residual):
+    matrix = ops.npu_mhc_sinkhorn(
+        residual.reshape(-1, 4, 4).contiguous(), eps=1e-12, num_iters=20, out_flag=0
+    )
+    if isinstance(matrix, (tuple, list)):
+        matrix = matrix[0]
+    # CANN ends on a column normalization. Base ends on a row normalization.
+    return matrix / (matrix.sum(-1, keepdim=True) + 1e-12)
+
+
+@lru_cache(maxsize=1)
+def _eagle_norm_rope():
+    # Some releases expose V2 but reject FP32 gamma on the packed input.
+    try:
+        from mindiesd.fused_ops import eagle_split_norm_rope_concat_v2
+
+        qkv = torch.empty(1, 80, 128, device="meta", dtype=torch.bfloat16)
+        gamma = torch.empty(128, device="meta", dtype=torch.float32)
+        phase = torch.empty(1, 48, device="meta", dtype=torch.float32)
+        _eagle_call(eagle_split_norm_rope_concat_v2, qkv, gamma, gamma, phase, phase)
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+    return eagle_split_norm_rope_concat_v2
+
+
+def _eagle_call(op, qkv, wq, wk, cos, sin):
+    return op(
+        qkv,
+        wq,
+        wk,
+        cos,
+        sin,
+        split_sizes=[64, 8, 8],
+        norm_type=3,
+        rope_mode=1,
+        rotary_dim=[96],
+        epsilon=1e-6,
+        output_bnsd=False,
+        norm_out_fp32=True,
+    )
+
+
+def try_norm_rope(qkv, q_norm, k_norm, rope):
+    cos, sin = rope
+    wq, wk = q_norm.weight, k_norm.weight
+    if not (
+        qkv.shape[1:] == (80 * 128,)
+        and 0 < qkv.numel() <= torch.iinfo(torch.int32).max
+        and wq.shape == wk.shape == (128,)
+        and q_norm.eps == k_norm.eps == 1e-6
+        and cos.shape == sin.shape == (len(qkv), 48)
+        and wq.dtype == wk.dtype == cos.dtype == sin.dtype == torch.float32
+        and _eligible(qkv)
+        and _nd(qkv, wq, wk, cos, sin)
+    ):
+        return None
+    op = _eagle_norm_rope()
+    if op is None:
+        return None
+    return tuple(
+        t.unsqueeze(0) for t in _eagle_call(op, qkv.view(-1, 80, 128), wq, wk, cos, sin)
+    )
+
+
 @lru_cache(maxsize=1)
 def _mindiesd_available():
     def load():
@@ -51,43 +185,29 @@ def _mindiesd_available():
 
 @lru_cache(maxsize=1)
 def preflight_mixed_attention() -> bool:
-    """Check the installed MindIE-SD once and return whether MIX can run.
+    """Prefer the native QMode1 sink when both bindings support it."""
+    from inspect import signature
 
-    ``--attention-backend ascend_sparse_attn`` is an explicit request, so an
-    installation that cannot honour it is an error rather than a silent
-    fallback to the BF16 kernel. Returns True for a native ``learnable_sink``
-    and False when the sink has to be applied from the softmax LSE.
-    """
     try:
-        if not _mindiesd_available():
-            raise RuntimeError("MindIE-SD import failed")
-        from inspect import signature
-
         from mindiesd.layers._custom_ops import eagle_quant_block_sparse_attention
 
         schema = torch.ops.mindiesd.eagle_quant_block_sparse_attention.default._schema
         params = signature(eagle_quant_block_sparse_attention).parameters
         args = {arg.name for arg in schema.arguments}
-        # A newer wrapper may expose learnable_sink with an older plugin.
-        # MindIE-SD omits the keyword when its default is None.
-        sink_param = params.get("learnable_sink")
-        if "learnable_sink" not in args and sink_param is not None:
-            if sink_param.default is not None:
-                raise RuntimeError("MindIE-SD wrapper requires an unsupported sink")
-            logger.warning(
-                "[magi2] EQBSA plugin lacks learnable_sink, using softmax LSE"
-            )
-        if "learnable_sink" not in args or sink_param is None:
-            if "softmax_lse_flag" not in args or "softmax_lse_flag" not in params:
-                raise RuntimeError("MindIE-SD MIX lacks both sink and LSE support")
-            logger.info("[magi2] using external MIX sink correction")
-            return False
     except (ImportError, AttributeError, RuntimeError, ValueError) as exc:
-        raise RuntimeError(
-            "--attention-backend ascend_sparse_attn needs MindIE-SD with "
-            "eagle_quant_block_sparse_attention"
-        ) from exc
-    return True
+        raise RuntimeError("MAGI-2 MIX requires MindIE-SD EagleQBSA") from exc
+    sink = params.get("learnable_sink")
+    if sink is not None and "learnable_sink" in args:
+        logger.info("[magi2] using native EQBSA learnable_sink")
+        return True
+    if sink is not None and sink.default is not None:
+        raise RuntimeError("MindIE-SD wrapper requires an unsupported learnable_sink")
+    if "softmax_lse_flag" not in args or "softmax_lse_flag" not in params:
+        raise RuntimeError("MindIE-SD MIX lacks both sink and LSE support")
+    logger.warning(
+        "[magi2] native EQBSA sink unavailable, using external LSE correction"
+    )
+    return False
 
 
 @lru_cache(maxsize=1)
@@ -177,6 +297,8 @@ def _mix_attention(q, k, v, sink, *, sparsity):
         scale_value=dim**-0.5,
     )
     sink = sink.to(device=q.device, dtype=torch.float32).reshape(heads).contiguous()
+    if native_sink:
+        kwargs["learnable_sink"] = sink
     import torch_npu
     from mindiesd.layers._custom_ops import eagle_quant_block_sparse_attention
     from mindiesd.layers.flash_attn.sparse_flash_attn_rf_v3 import (
@@ -185,8 +307,6 @@ def _mix_attention(q, k, v, sink, *, sparsity):
 
     # The helper accepts BSND and returns BNSD with per-block INT8 Q/K
     # and per-channel FP8 V.
-    if native_sink:
-        kwargs["learnable_sink"] = sink
     x, y, z, xs, ys, zs = eagle_qbsa_quant_qkv(q, k, v, layout="BSND")
     out, lse = eagle_quant_block_sparse_attention(
         x,
@@ -203,21 +323,21 @@ def _mix_attention(q, k, v, sink, *, sparsity):
         inner_precise=4,
         softmax_lse_flag=0 if native_sink else 1,
     )
+    del x, y, z, xs, ys, zs, kwargs, mask
     if not native_sink:
         if lse is None or lse.shape != (1, heads, length, 1):
-            raise ValueError(f"Unexpected MIX LSE shape {getattr(lse, 'shape', None)}")
-        if "EagleQBSA mix" not in _used and not torch.isfinite(lse).all():
-            raise ValueError("Nonfinite MIX LSE")
-        _apply_sink(out[0].transpose(0, 1), lse[0].transpose(0, 1), sink)
+            raise RuntimeError(
+                "Expected EQBSA softmax LSE shaped [1, heads, tokens, 1]"
+            )
+        # A zero-value sink changes only the softmax denominator.
+        for start in range(0, length, 4096):
+            rows = slice(start, start + 4096)
+            scale = torch.sigmoid(lse[0, :, rows].float() - sink[:, None, None])
+            part = out[0, :, rows]
+            part.copy_(part.float() * scale)
+        del part, scale
+    del lse
     return out.transpose(1, 2).contiguous()
-
-
-def _apply_sink(out, lse, sink):
-    scale = torch.sigmoid(lse.float() - sink.view(1, -1, 1))
-    # Bound FP32 scratch for long videos.
-    for start in range(0, out.shape[0], 4096):
-        rows = slice(start, start + 4096)
-        out[rows].copy_(out[rows].float() * scale[rows])
 
 
 def full_attention(q, k, v, sink, *, sparsity=0.0):
@@ -246,22 +366,14 @@ def full_attention(q, k, v, sink, *, sparsity=0.0):
     return out
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def _mh_ops(kind):
     # The optional local expert operator requires a matching device plugin.
-    mode = envs.SGLANG_MAGI2_MHMOE
-    if mode == "auto":
-        from sglang.multimodal_gen.runtime.platforms import current_platform
-
-        if not current_platform.is_npu():
-            return None
-        from sglang.srt.hardware_backend.npu.utils import is_ascend_950
-
-        if not is_ascend_950():
-            return None
-    elif mode != "1":
+    if not current_platform.is_npu():
         return None
-    if not _mindiesd_available():
+    from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+    if not is_ascend_950() or not _mindiesd_available():
         return None
 
     def load():
@@ -273,21 +385,44 @@ def _mh_ops(kind):
         try:
             from mindiesd.layers.mhmoe.mhmoe_common import is_op_backend_available
         except ImportError:
-            if mode == "auto":
-                return None
-        else:
-            symbol = (
-                "aclnnLocalMoeFfnW8a8D512"
-                if kind == "w8a8"
-                else "aclnnLocalMoeFfnBf16D512"
-            )
-            if not is_op_backend_available(name, symbol):
-                if mode == "auto":
-                    return None
-                raise RuntimeError(f"missing {symbol} or {name} schema")
+            return None
+        symbol = {
+            "bf16": "aclnnLocalMoeFfnBf16D512",
+            "w8a8": "aclnnLocalMoeFfnW8a8D512",
+            "w4a4": "aclnnLocalMoeFfnW4a4D512",
+        }[kind]
+        if not is_op_backend_available(name, symbol):
+            return None
         return getattr(mhmoe, f"is_{name}_supported"), getattr(mhmoe, name)
 
     return _try(f"mhMoE {kind} bindings", load)
+
+
+def try_mhmoe_route(router, tokens):
+    if not _eligible(tokens) or not _mindiesd_available():
+        return None
+
+    def run():
+        from mindiesd.layers.mhmoe import MHMoEConfig
+        from mindiesd.layers.mhmoe.routing import route_heads_fused
+
+        config = MHMoEConfig(
+            num_heads=router.num_heads,
+            head_dim=router.head_dim,
+            num_experts=router.num_experts,
+            top_k=router.top_k,
+            intermediate_size=2048,
+            hidden_size=6144,
+            score_func=router.score_func,
+            route_norm=router.route_norm,
+            route_scale=router.route_scale,
+        )
+        probs, ids = route_heads_fused(
+            tokens, router.gate, config=config, expert_bias=router.expert_bias
+        )
+        return ids, probs
+
+    return _try("MHMoE routing", run)
 
 
 def pack_w13(tensor):
@@ -300,8 +435,9 @@ def unpack_w13(packed, dtype):
     return packed.movedim(0, 2).contiguous().flatten(1, 2).view(dtype).transpose(1, 2)
 
 
-def try_mhmoe(tokens, ids, probs, w13, down, scales=None):
-    kind = "bf16" if scales is None else "w8a8"
+def try_mhmoe(tokens, ids, probs, w13, down, scales=None, *, kind="w8a8"):
+    if scales is None:
+        kind = "bf16"
     if (
         tokens.ndim != 2
         or tokens.shape[-1] != 512
@@ -322,6 +458,8 @@ def try_mhmoe(tokens, ids, probs, w13, down, scales=None):
                 w13[:, 1::2].transpose(1, 2).contiguous(),
                 down.transpose(1, 2).contiguous(),
             )
+        elif kind == "w4a4":
+            weights = (w13[0], scales[0][0], w13[1], scales[0][1], down, scales[1])
         else:
             gate_scale, up_scale = scales[0].flatten(-2).unbind(0)
             weights = (
