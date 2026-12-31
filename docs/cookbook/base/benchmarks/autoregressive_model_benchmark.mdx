@@ -285,6 +285,6 @@ Designed for trace replay.
 After running the benchmark, the tool generally reports:
 
 - `E2E` (End-to-End Latency): The total time from sending the request to receiving the final token.
-- `TTFT` (Time To First Token): The time between sending the request and seeing the first word appear. This represents the Prefill time (processing the image and text prompt).
-- `TPOT` (Time per Output Token): The average time it takes to generate one token (excluding the first one). This is calculated per request.
-- `ITL` (Inter-Token Latency): The time gap between two distinct streaming packets. While TPOT is an average, ITL measures the "jitter" or smoothness of the stream.
+- `TTFT` (Time To First Token): Client-side time from sending a request to receiving its first output. It includes queueing, prompt processing and communication, not just Prefill compute time.
+- `TPOT` (Time per Output Token): For each successful request with more than one output token, `(E2E - TTFT) / (output tokens - 1)`.
+- `ITL` (Inter-Token Latency): Estimated time between output tokens from streaming responses. A chunk can contain several tokens. For example, the native SGLang backend divides the interval by the number of new tokens when the server provides cumulative token counts. ITL reflects the timing visible to the client, not individual GPU decode-step times.
