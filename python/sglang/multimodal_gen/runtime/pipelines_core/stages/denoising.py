@@ -1828,6 +1828,11 @@ class DenoisingStage(PipelineStage):
 
         # 4. Run the model prediction path, including CFG when enabled.
         with maybe_nvtx_range("predict_noise", use_nvtx):
+            # Model-specific CFG overrides keep their own signatures.
+            modulations = ctx.extra.get("_precomputed_modulations")
+            prediction_kwargs = {}
+            if modulations is not None and step.current_model is self.transformer:
+                prediction_kwargs["precomputed_mod_step"] = modulations[step.step_index]
             noise_pred = self._predict_noise_with_cfg(
                 current_model=step.current_model,
                 latent_model_input=latent_model_input,
@@ -1842,11 +1847,7 @@ class DenoisingStage(PipelineStage):
                 server_args=server_args,
                 guidance=ctx.guidance,
                 latents=ctx.latents,
-                precomputed_mod_step=(
-                    ctx.extra["_precomputed_modulations"][step.step_index]
-                    if ctx.extra.get("_precomputed_modulations") is not None
-                    else None
-                ),
+                **prediction_kwargs,
             )
         if server_args.comfyui_mode:
             batch.noise_pred = noise_pred
@@ -2306,7 +2307,6 @@ class DenoisingStage(PipelineStage):
             maybe_nvtx_range("denoising_loop", use_nvtx),
             self._step_precision_scope(),
         ):
-            precomputed_mods = None
             transformer = self.transformer
             if (
                 self.transformer_2 is None
@@ -2320,10 +2320,11 @@ class DenoisingStage(PipelineStage):
                     for b in ctx.cfg_policy.branches
                 )
             ):
-                precomputed_mods = transformer.precompute_timestep_modulations(
-                    ctx.timesteps, dtype=ctx.target_dtype
+                ctx.extra["_precomputed_modulations"] = (
+                    transformer.precompute_timestep_modulations(
+                        ctx.timesteps, dtype=ctx.target_dtype
+                    )
                 )
-            ctx.extra["_precomputed_modulations"] = precomputed_mods
             with self.progress_bar(
                 total=ctx.num_inference_steps, batch=batch
             ) as progress_bar:
@@ -2550,10 +2551,7 @@ class DenoisingStage(PipelineStage):
                 quality=batch.sampling_params.quality,
             ):
                 step_kwargs = branch.kwargs
-                if (
-                    precomputed_mod_step is not None
-                    and current_model is self.transformer
-                ):
+                if precomputed_mod_step is not None:
                     step_kwargs = dict(
                         step_kwargs, precomputed_modulations=precomputed_mod_step
                     )
