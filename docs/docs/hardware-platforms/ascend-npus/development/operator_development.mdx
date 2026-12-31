@@ -11,8 +11,7 @@ two types of operator implementations:
 
 1. **Ascend C operators**: High-performance C++ kernels written in Ascend C,
    built as CANN operator packages, with a Torch adapter compiled into
-   `libsgl_kernel_npu.so` that binds them to PyTorch. In the legacy flow, the
-   kernels are compiled directly into that shared library. Operators are
+   `libsgl_kernel_npu.so` that binds them to PyTorch. Operators are
    registered through PyTorch's custom operator mechanism
    (`TORCH_LIBRARY_FRAGMENT`) and called in SGLang via `torch.ops.npu.<op_name>()`.
 2. **Python operators**: Python implementations adapted for Ascend NPU,
@@ -33,15 +32,11 @@ sgl-kernel-npu/
 ├── csrc/                          # Ascend C operator C++ sources
 │   ├── CMakeLists.txt             # Build configuration
 │   ├── cmake/                     # sgl_register_operator() declarations and domains
-│   ├── pytorch_extensions.cpp     # Legacy PyTorch op registration
-│   ├── <domain>/<op_name>/        # One declared operator directory (e.g. examples/elu)
-│   │   ├── CMakeLists.txt         # sgl_register_operator() declaration
-│   │   ├── torch_adapter.cpp      # torch.ops.npu schema and binding
-│   │   ├── op_host/               # Host-side code (OpDef, inference, tiling)
-│   │   └── op_kernel/             # Device-side code (Ascend C kernel on AI Core)
-│   └── <op_name>/                 # Not-yet-migrated legacy operator directories
-├── include/
-│   └── sgl_kenel_npu_ops.h        # C++ interface declarations (legacy flow)
+│   └── <domain>/<op_name>/        # One declared operator directory (e.g. examples/elu)
+│       ├── CMakeLists.txt         # sgl_register_operator() declaration
+│       ├── torch_adapter.cpp      # torch.ops.npu schema and binding
+│       ├── op_host/               # Host-side code (OpDef, inference, tiling)
+│       └── op_kernel/             # Device-side code (Ascend C kernel on AI Core)
 ├── python/
 │   └── sgl_kernel_npu/
 │       └── sgl_kernel_npu/
@@ -55,27 +50,17 @@ sgl-kernel-npu/
 │           │   ├── sample/
 │           │   ├── speculative/
 │           │   └── ...
-│           ├── implementation/    # Backend implementations
-│           │   ├── triton/        # Triton kernels by domain
-│           │   ├── torch_native/  # Independent PyTorch references
-│           │   ├── cannbot-dsl/   # Vendored CANNBot-DSL kernels
-│           │   └── ...
-│           └── ...                # Legacy top-level modules (deprecated)
+│           └── implementation/    # Backend implementations
+│               ├── triton/        # Triton kernels by domain
+│               ├── torch_native/  # Independent PyTorch references
+│               ├── cannbot-dsl/   # Vendored CANNBot-DSL kernels
+│               └── ...
 ├── tests/
 │   └── python/operators/          # <domain>/test_<op_name>.py
-├── setup.py                       # Build script for new operators (requires --arch-version)
-├── build.sh                       # Legacy packaging (-a kernels); other targets remain active
+├── setup.py                       # Build script for sgl_kernel_npu operators (requires --arch-version)
+├── build.sh                       # Standalone wheel packaging (deepep, memory-saver)
 └── CMakeLists.txt                 # Root CMake configuration
 ```
-
-<Note>
-Not all operators have been migrated to the `csrc/<domain>/<op_name>/` layout yet:
-many older operators are still flat under `csrc/<op_name>/` and use the legacy flow
-(`EXEC_KERNEL_CMD` in `op_host`, declarations in `include/sgl_kenel_npu_ops.h`,
-registration in `csrc/pytorch_extensions.cpp`, and the legacy
-`bash build.sh -a kernels` build). Do not follow that flow for new operators; it is
-kept only for compatibility.
-</Note>
 
 ## Developing Ascend C Operators
 
@@ -380,20 +365,11 @@ sgl_register_operator(
   supply architecture-specific kernel sources.
 - `TORCH_ADAPTER` points to the file that declares and binds the
   `torch.ops.npu.<op_name>` schema with `TORCH_LIBRARY_FRAGMENT` /
-  `TORCH_LIBRARY_IMPL`; no shared `csrc/pytorch_extensions.cpp` edit is required.
+  `TORCH_LIBRARY_IMPL`.
 - The domain directory must be registered in `csrc/cmake/domains.cmake`. For
   AICORE operators, use a CANN domain such as `examples`, `activation`,
   `attention`, `sampler`, `mamba`, `speculative`, or `mem_cache`; `norm` and
   `data_move` are HOST domains.
-
-<Note>
-The legacy `no_workspace_kernel` / `workspace_kernel` targets and the `OP_SRCS`
-list live in `cmake/legacy_kernels.cmake`. They are built by
-`bash build.sh -a kernels` and also by `bash build.sh` with no arguments (the
-`all` target) on arch 2201; `csrc/CMakeLists.txt` includes that file only when
-`csrc` is built as part of the repository-root CMake project. Do not add new
-operators there.
-</Note>
 
 ### Step 6: Expose the Python API
 
@@ -502,11 +478,8 @@ python -m pytest tests/python/operators/examples/test_elu.py --skip-acc-check=fa
 ```
 
 <Note>
-`bash build.sh -a kernels` builds the deprecated legacy kernel wheel. Running
-`bash build.sh` without arguments selects `all`, which includes that wheel on
-arch 2201; `all` is unsupported on arch 3510. The `deepep`, `memory-saver`, and
-`attentions` targets remain current for those components. Use `setup.py` for new
-operators, not `build.sh`.
+Use `setup.py` to build `sgl_kernel_npu` operators. `build.sh` is only for the
+standalone `deepep` and `memory-saver` wheels.
 </Note>
 
 ## Developing Python Operators
@@ -525,12 +498,11 @@ python/sgl_kernel_npu/sgl_kernel_npu/
 │   ├── sample/             # Sampling (top_k_renorm_prob, ...)
 │   ├── speculative/        # Speculative decoding (build_tree, verify_tree_greedy, ...)
 │   └── ...
-├── implementation/         # Backend implementations
-│   ├── triton/             # Triton kernels, organized by domain
-│   ├── torch_native/       # Independent PyTorch reference implementations
-│   ├── cannbot-dsl/        # Vendored CANNBot-DSL kernels
-│   └── ...
-└── ...                     # Legacy top-level modules (deprecated)
+└── implementation/         # Backend implementations
+    ├── triton/             # Triton kernels, organized by domain
+    ├── torch_native/       # Independent PyTorch reference implementations
+    ├── cannbot-dsl/        # Vendored CANNBot-DSL kernels
+    └── ...
 ```
 
 **Development steps:**
@@ -547,11 +519,8 @@ python/sgl_kernel_npu/sgl_kernel_npu/
 (e.g., comments in `implementation/triton/...` note the original source). Pay
 special attention to differences between NPU and GPU when adapting.
 
-New operators must be exposed as public APIs under `sgl_kernel_npu.operators`;
-SGLang imports operators from `sgl_kernel_npu.operators.<domain>`. The only
-remaining production imports of legacy top-level modules use
-`sgl_kernel_npu.sparsity_driven_kv_offload` (`fused_manager.py` and
-`fp8_kv_manager.py`). Do not add new legacy imports.
+All operators must be exposed as public APIs under `sgl_kernel_npu.operators`;
+SGLang imports operators from `sgl_kernel_npu.operators.<domain>`.
 
 ## Integrating Operators into SGLang
 
@@ -623,11 +592,8 @@ from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 
 Tree-based speculative decoding operators such as `build_tree` and
 `verify_tree_greedy` are exposed publicly under
-`sgl_kernel_npu.operators.speculative`. Import them from that package instead of
-using the legacy `build_tree_efficient_native` / `verify_tree_greedy_native` in
-top-level `speculative.py` or `verify_tree_greedy` in `sample/verify_tree_greedy.py`.
-Speculative sampling helpers such as
-`markov_sample_step_triton` are still available from
+`sgl_kernel_npu.operators.speculative`. Speculative sampling helpers such as
+`markov_sample_step_triton` are available from
 `sgl_kernel_npu.operators.sample`.
 
 ### sgl-kernel-npu Wheel Update Process
@@ -696,9 +662,7 @@ submitting a PR.
 - Use `TORCH_CHECK` for error checking in Torch adapters.
 - Keep the operator's OpDef, inference, tiling, kernel, and Torch adapter in its
   own `csrc/<domain>/<op_name>/` directory; do not edit shared framework files.
-- The legacy `sglang::npu_kernel` namespace and the legacy guidance to avoid GE
-  `OP_ADD()` macros apply only to the `pytorch_extensions.cpp` flow. Declarative
-  operators register their OpDef with `OP_ADD()` in `op_host`.
+- Declarative operators register their OpDef with `OP_ADD()` in `op_host`.
 
 ### Python Code Style
 

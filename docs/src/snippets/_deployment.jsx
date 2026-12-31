@@ -62,9 +62,8 @@
 //                      banner ALONE — no command, header, or copy buttons — for
 //                      cells that only point somewhere else.
 //                      `verified` is the boolean badge baseline.
-//                      `verificationStatus` overrides it with a third state —
-//                      "verified" | "in-progress" | "unverified" — for a recipe
-//                      whose verification round is open rather than absent. It
+//                      `verificationStatus` can also distinguish "in-progress"
+//                      and "offline" (inference tested outside a server). It
 //                      may also be a function of the selection, for a cell whose
 //                      verification depends on an overlay pick (e.g. one
 //                      speculative option still being validated).
@@ -194,64 +193,64 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     ],
   };
 
-  // ==== 2. Style helper (dark-mode-aware) ====
-  const makeStyles = (isDark) => ({
+  // ==== 2. Styles. Colors, radii, and type sizes come from the --sg-* tokens in custom.css ====
+  const s = {
     container: { maxWidth: "900px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "3px" },
     card: {
       padding: "8px 12px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderRadius: "4px",
-      display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px",
-      background: isDark ? "#242424" : "#fff",
+      border: "1px solid var(--sg-line)",
+      borderRadius: "var(--sg-radius-card)",
+      display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px var(--sg-label-gap)",
+      background: "var(--sg-surface)",
     },
     cardColumn: {
       padding: "8px 12px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderRadius: "4px",
+      border: "1px solid var(--sg-line)",
+      borderRadius: "var(--sg-radius-card)",
       display: "flex", flexDirection: "column", gap: "8px",
-      background: isDark ? "#242424" : "#fff",
+      background: "var(--sg-surface)",
     },
-    title: { fontSize: "12px", fontWeight: "600", minWidth: "108px", flexShrink: 0, color: isDark ? "#ededed" : "#171717" },
-    vendorRow: { display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px 10px" },
+    title: { fontSize: "var(--sg-text-md)", fontWeight: "600", minWidth: "var(--sg-label-col)", flexShrink: 0, color: "var(--sg-ink)" },
+    vendorRow: { display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px var(--sg-label-gap)" },
     vendorRowSeparated: {
-      display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px 10px",
+      display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px var(--sg-label-gap)",
       paddingTop: "8px",
-      borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
+      borderTop: "1px solid var(--sg-hairline)",
     },
-    selectorRow: { display: "flex", alignItems: "flex-start", gap: "6px 10px", flexWrap: "wrap" },
+    selectorRow: { display: "flex", alignItems: "flex-start", gap: "6px var(--sg-label-gap)", flexWrap: "wrap" },
     selectorRowSeparated: {
-      display: "flex", alignItems: "flex-start", gap: "6px 10px", flexWrap: "wrap",
+      display: "flex", alignItems: "flex-start", gap: "6px var(--sg-label-gap)", flexWrap: "wrap",
       paddingTop: "8px",
-      borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
+      borderTop: "1px solid var(--sg-hairline)",
     },
     selectorRowLabel: {
       display: "flex", alignItems: "center",
-      fontSize: "11.5px", fontWeight: 600, lineHeight: "14px",
-      width: "108px", minHeight: "28px", flexShrink: 0,
+      fontSize: "var(--sg-text-md)", fontWeight: 500, lineHeight: "16px",
+      width: "var(--sg-label-col)", minHeight: "28px", flexShrink: 0,
       textWrap: "balance",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
     },
     fixedChoicePill: {
       display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "4px 6px",
       maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
-      padding: "5px 10px", borderRadius: "6px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      background: isDark ? "#181818" : "#f5f5f5",
-      color: isDark ? "#ededed" : "#171717",
-      fontSize: "12px", fontWeight: 500, lineHeight: "16px",
+      padding: "5px 10px", borderRadius: "var(--sg-radius-control)",
+      border: "1px solid var(--sg-line)",
+      background: "var(--sg-well)",
+      color: "var(--sg-ink)",
+      fontSize: "var(--sg-text-md)", fontWeight: 500, lineHeight: "16px",
     },
     fixedChoiceDot: {
       width: "6px", height: "6px", borderRadius: "50%",
-      background: isDark ? "#E85D4D" : "#D45D44",
+      background: "var(--sg-dot)",
       alignSelf: "center", flexShrink: 0,
     },
     // Fixed width so every row's chips start at the same x regardless of the
     // group name ("BLACKWELL" is the widest).
     vendorLabel: {
       display: "flex", alignItems: "center",
-      fontSize: "10px", fontWeight: "600", lineHeight: "16px",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
-      width: "108px", minHeight: "28px", flexShrink: 0,
+      fontSize: "var(--sg-text-xs)", fontWeight: "600", lineHeight: "16px",
+      color: "var(--sg-muted)",
+      width: "var(--sg-label-col)", minHeight: "28px", flexShrink: 0,
       textTransform: "uppercase", letterSpacing: "0.05em",
     },
     hwItemsRow: {
@@ -261,102 +260,101 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       padding: "5px 10px",
       maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px", cursor: "pointer",
+      borderRadius: "var(--sg-radius-control)", cursor: "pointer",
       display: "inline-flex", flexDirection: "row", flexWrap: "wrap",
       alignItems: "center", justifyContent: "flex-start", gap: "2px 6px",
-      fontWeight: "500", fontSize: "12px", lineHeight: "16px",
+      fontWeight: "500", fontSize: "var(--sg-text-md)", lineHeight: "16px",
       userSelect: "none", textAlign: "left",
     },
     multiChipBase: {
       padding: "5px 10px",
       maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px", cursor: "pointer",
+      borderRadius: "var(--sg-radius-control)", cursor: "pointer",
       display: "inline-flex", flexDirection: "row", flexWrap: "wrap",
       alignItems: "center", justifyContent: "flex-start", gap: "2px 5px",
-      fontWeight: "500", fontSize: "12px", lineHeight: "16px",
+      fontWeight: "500", fontSize: "var(--sg-text-md)", lineHeight: "16px",
       userSelect: "none", textAlign: "left",
     },
     inlineTextInput: {
       width: "100%", maxWidth: "420px", height: "28px",
       padding: "4px 10px", boxSizing: "border-box",
-      borderRadius: "6px", fontSize: "12.5px", lineHeight: "18px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      background: isDark ? "#181818" : "#fff",
-      color: isDark ? "#ededed" : "#171717",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
+      borderRadius: "var(--sg-radius-control)", fontSize: "var(--sg-text-sm)", lineHeight: "18px",
+      fontFamily: "var(--sg-mono)",
+      background: "var(--sg-field)",
+      color: "var(--sg-ink)",
+      border: "1px solid var(--sg-ctrl-line)",
     },
     rowCaption: {
       flexBasis: "100%", margin: "2px 0 0",
-      fontSize: "12px", lineHeight: "1.5",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-sm)", lineHeight: "1.5",
+      color: "var(--sg-muted)",
     },
     cardNote: {
       display: "flex", alignItems: "flex-start", gap: "7px",
       paddingTop: "8px",
-      borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
-      fontSize: "12px", lineHeight: "1.5",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      borderTop: "1px solid var(--sg-hairline)",
+      fontSize: "var(--sg-text-sm)", lineHeight: "1.5",
+      color: "var(--sg-muted)",
     },
     commandFormatLabel: {
-      fontSize: "11px", fontWeight: 600, letterSpacing: "0.02em",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", fontWeight: 600, letterSpacing: "0.02em",
+      color: "var(--sg-muted)",
       padding: "2px 2px",
     },
     stackedChoiceBase: {
       padding: "6px 10px",
       maxWidth: "100%", boxSizing: "border-box",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px", cursor: "pointer",
+      borderRadius: "var(--sg-radius-control)", cursor: "pointer",
       display: "inline-flex", flexDirection: "column",
-      alignItems: "flex-start", justifyContent: "center", gap: "2px",
-      fontWeight: "500", fontSize: "12px", lineHeight: "1.3",
+      alignItems: "flex-start", justifyContent: "flex-start", gap: "2px",
+      fontWeight: "500", fontSize: "var(--sg-text-md)", lineHeight: "1.3",
       userSelect: "none", textAlign: "left",
     },
     checked: { background: "#C54E36", color: "white", borderColor: "#C54E36" },
-    disabled: { cursor: "not-allowed", opacity: isDark ? 0.42 : 0.52 },
+    disabled: { cursor: "not-allowed", opacity: "var(--sg-disabled-opacity)" },
     hwSubtitle: {
-      fontSize: "10.5px", fontWeight: 400, lineHeight: "1.25",
-      fontVariantNumeric: "tabular-nums",
+      fontSize: "var(--sg-text-xs)", fontWeight: 400, lineHeight: "1.25",
       whiteSpace: "normal", overflowWrap: "anywhere", flexShrink: 1, minWidth: 0,
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
     },
     commandWrap: {
       position: "relative", flex: "1 1 240px", minWidth: 0, maxWidth: "100%", boxSizing: "border-box",
-      background: isDark ? "#181818" : "#f5f5f5",
-      borderRadius: "6px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      background: "var(--sg-well)",
+      borderRadius: "var(--sg-radius-inner)",
+      border: "1px solid var(--sg-line)",
       overflow: "hidden",
     },
     commandHeader: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "6px 10px",
       padding: "6px 10px",
-      borderBottom: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      background: isDark ? "#242424" : "#fafafa",
+      borderBottom: "1px solid var(--sg-line)",
+      background: "var(--sg-bar)",
     },
     commandFooter: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "6px 12px",
       padding: "6px 10px",
-      borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      background: isDark ? "#242424" : "#fafafa",
-      fontSize: "12px",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      borderTop: "1px solid var(--sg-line)",
+      background: "var(--sg-bar)",
+      fontSize: "var(--sg-text-sm)",
+      color: "var(--sg-muted)",
     },
     ratingGroup: {
       display: "inline-grid",
       gridTemplateColumns: "minmax(50px, 1fr) 1px minmax(50px, 1fr)",
       alignItems: "center",
       borderRadius: "9999px",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
-      background: isDark ? "#181818" : "#fff",
+      border: "1px solid var(--sg-ctrl-line)",
+      background: "var(--sg-field)",
     },
     ratingDivider: {
       width: "1px",
       height: "14px",
       alignSelf: "center",
-      background: isDark ? "#3f3f3f" : "#d4d4d4",
+      background: "var(--sg-ctrl-line)",
     },
     ratingButton: (vote, active, busy) => ({
       display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
@@ -367,24 +365,23 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       ...(active
         ? {
             background: vote === "up"
-              ? (isDark ? "#0f2e22" : "#d1fae5")
-              : (isDark ? "#431c10" : "#ffedd5"),
+              ? "var(--sg-ok-bg)"
+              : "var(--sg-down-bg)",
             color: vote === "up"
-              ? (isDark ? "#6ee7b7" : "#065f46")
-              : (isDark ? "#fdba74" : "#9a3412"),
+              ? "var(--sg-ok-ink)"
+              : "var(--sg-down-ink)",
           }
         : {}),
-      fontSize: "12px", fontWeight: active ? 600 : 500,
-      fontVariantNumeric: "tabular-nums",
+      fontSize: "var(--sg-text-sm)", fontWeight: active ? 600 : 500,
       lineHeight: "1",
       cursor: busy ? "not-allowed" : "pointer",
       opacity: busy ? 0.6 : 1,
     }),
     commandPre: {
       padding: "12px 16px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      fontSize: "12px", lineHeight: "1.5",
-      color: isDark ? "#ededed" : "#262626",
+      fontFamily: "var(--sg-mono)",
+      fontSize: "var(--sg-text-sm)", lineHeight: "1.5",
+      color: "var(--sg-ink)",
       whiteSpace: "pre-wrap", overflowX: "auto", margin: 0,
     },
     // Hanging indent: wrapped rows start at the flag column.
@@ -393,47 +390,29 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     // is on but --max-running-requests isn't set (SGLang then caps it at 48).
     mtpWarn: {
       display: "flex", alignItems: "flex-start", gap: "8px",
-      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "8px",
-      fontSize: "12px", lineHeight: "1.65",
-      background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
-      color: isDark ? "#fde68a" : "#92400e",
-      border: `1px solid ${isDark ? "rgba(245, 158, 11, 0.28)" : "#fcd34d"}`,
+      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "var(--sg-radius-inner)",
+      fontSize: "var(--sg-text-sm)", lineHeight: "18px",
+      background: "var(--sg-warn-bg)",
+      color: "var(--sg-warn-ink)",
+      border: "1px solid var(--sg-warn-border)",
+    },
+    mtpError: {
+      display: "flex", alignItems: "flex-start", gap: "8px",
+      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "var(--sg-radius-inner)",
+      fontSize: "var(--sg-text-sm)", lineHeight: "18px",
+      background: "var(--sg-err-bg)",
+      color: "var(--sg-err-ink)",
+      border: "1px solid var(--sg-err-border)",
     },
     mtpWarnIcon: {
-      display: "inline-flex", flexShrink: 0, marginTop: "2px",
+      display: "inline-flex", flexShrink: 0, marginTop: "1px", color: "var(--sg-warn-icon)",
     },
-    // Takes either a boolean (legacy `cell.verified`) or a status id — see
-    // VERIFY_LABEL / verifyStatusOf in section 3.
-    badge: (status) => ({
-      display: "inline-flex", alignItems: "center", gap: "6px",
-      minHeight: "22px", boxSizing: "border-box",
-      padding: "3px 8px", borderRadius: "10px",
-      background: {
-        verified:      isDark ? "#0f2e22" : "#d1fae5",
-        "in-progress": isDark ? "#1e3a8a" : "#dbeafe",
-        unverified:    isDark ? "#431c10" : "#fef3c7",
-      }[verifyStatusOf(status)],
-      color: {
-        verified:      isDark ? "#6ee7b7" : "#065f46",
-        "in-progress": isDark ? "#bfdbfe" : "#1e40af",
-        unverified:    isDark ? "#fde68a" : "#92400e",
-      }[verifyStatusOf(status)],
-      // The in-progress label is long; keep the pill on one line and let the
-      // header row wrap around it instead of breaking the text mid-badge.
-      fontSize: "11px", fontWeight: 600, lineHeight: "16px", whiteSpace: "nowrap",
-    }),
-    badgeDot: (status) => ({
-      width: "8px", height: "8px", borderRadius: "50%",
-      background: { verified: "#10b981", "in-progress": "#3b82f6", unverified: "#f59e0b" }[
-        verifyStatusOf(status)
-      ],
-    }),
     iconButton: {
-      padding: "3px 10px",
+      minHeight: "26px", padding: "0 10px", boxSizing: "border-box",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px",
-      fontSize: "11px", fontWeight: 500, lineHeight: "16px", cursor: "pointer",
-      display: "inline-flex", alignItems: "center", gap: "5px",
+      borderRadius: "var(--sg-radius-control)",
+      fontSize: "var(--sg-text-sm)", fontWeight: 500, lineHeight: "16px", cursor: "pointer",
+      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
     },
     copyLabelStack: {
       display: "inline-grid", alignItems: "center", justifyItems: "center",
@@ -441,13 +420,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     copyLabelItem: {
       gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px",
     },
-    iconRow: { display: "inline-flex", flexWrap: "wrap", gap: "6px" },
+    iconRow: {
+      display: "inline-grid",
+      gridAutoFlow: "column",
+      gridAutoColumns: "1fr",
+      gap: "6px",
+    },
     runModeWrap: {
       display: "inline-flex", alignItems: "center",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
-      borderRadius: "6px",
-      background: isDark ? "#181818" : "#f4f4f5",
-      fontSize: "11px",
+      border: "1px solid var(--sg-ctrl-line)",
+      borderRadius: "var(--sg-radius-control)",
+      background: "var(--sg-well)",
+      fontSize: "var(--sg-text-sm)",
       fontWeight: 600,
       userSelect: "none",
     },
@@ -455,8 +439,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       display: "inline-flex",
       alignItems: "center",
       justifyContent: "center",
-      height: "20px",
-      padding: "0 10px",
+      height: "24px",
+      padding: "0 8px",
       boxSizing: "border-box",
       border: "none",
       borderRadius: count === 1
@@ -467,17 +451,17 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             ? "0 5px 5px 0"
             : "0",
       ...(index < count - 1
-        ? { borderRight: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}` }
+        ? { borderRight: "1px solid var(--sg-ctrl-line)" }
         : {}),
       cursor: "pointer",
       lineHeight: "1",
-      fontSize: "11px",
+      fontSize: "var(--sg-text-sm)",
       fontWeight: 600,
       ...(active
         ? {
-            background: isDark ? "#333333" : "#ffffff",
-            color: isDark ? "#f5f5f5" : "#171717",
-            boxShadow: isDark ? "none" : "0 1px 2px rgba(0,0,0,0.06)",
+            background: "var(--sg-raised)",
+            color: "var(--sg-ink)",
+            boxShadow: "var(--sg-raised-shadow)",
           }
         : {}),
     }),
@@ -489,25 +473,26 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       zIndex: 9999,
     },
     modalBox: {
-      background: isDark ? "#242424" : "#fff",
-      color: isDark ? "#ededed" : "#171717",
-      borderRadius: "8px", padding: "20px",
+      background: "var(--sg-surface)",
+      color: "var(--sg-ink)",
+      borderRadius: "var(--sg-radius-surface)", padding: "20px",
       maxWidth: "720px", width: "92%", maxHeight: "min(85dvh, calc(100% - 24px))", overflowY: "auto",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      border: "1px solid var(--sg-line)",
       boxShadow: "0 10px 25px rgba(0,0,0,0.25)",
+      outline: "none",
     },
     modalHeader: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", marginBottom: "14px" },
-    modalTitle: { fontSize: "15px", fontWeight: 600, lineHeight: "1.3" },
+    modalTitle: { fontSize: "var(--sg-text-lg)", fontWeight: 600, lineHeight: "1.3" },
     modalSubtitle: {
-      fontSize: "11px", marginTop: "3px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", marginTop: "3px",
+      fontFamily: "var(--sg-mono)",
+      color: "var(--sg-muted)",
       wordBreak: "break-all",
     },
     modalCloseBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
       width: "28px", height: "28px", padding: 0, boxSizing: "border-box", lineHeight: 0,
-      borderWidth: "1px", borderStyle: "solid", borderRadius: "6px", cursor: "pointer", flexShrink: 0,
+      borderWidth: "1px", borderStyle: "solid", borderRadius: "var(--sg-radius-control)", cursor: "pointer", flexShrink: 0,
     },
     formGrid: {
       display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
@@ -516,58 +501,58 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     formField: { display: "flex", flexDirection: "column", justifyContent: "flex-start", gap: "5px" },
     formLabel: {
       display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
-      fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
+      fontSize: "var(--sg-text-sm)", fontWeight: 500, lineHeight: "1.4", color: "var(--sg-ink)",
     },
     formKeyBadge: {
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      fontSize: "10.5px", fontWeight: 400,
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontFamily: "var(--sg-mono)",
+      fontSize: "var(--sg-text-xs)", fontWeight: 400,
+      color: "var(--sg-muted)",
     },
     formInput: {
-      height: "34px", padding: "0 10px", boxSizing: "border-box", fontSize: "13px", lineHeight: "normal",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
-      borderRadius: "6px",
-      background: isDark ? "#181818" : "#fff",
-      color: isDark ? "#ededed" : "#171717",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      height: "34px", padding: "0 10px", boxSizing: "border-box", fontSize: "var(--sg-text-md)", lineHeight: "normal",
+      border: "1px solid var(--sg-ctrl-line)",
+      borderRadius: "var(--sg-radius-control)",
+      background: "var(--sg-field)",
+      color: "var(--sg-ink)",
+      fontFamily: "var(--sg-mono)",
     },
     sectionHeading: {
-      fontSize: "11px", fontWeight: 600, textTransform: "uppercase",
+      fontSize: "var(--sg-text-xs)", fontWeight: 600, textTransform: "uppercase",
       letterSpacing: "0.05em",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
       margin: "14px 0 8px 0",
     },
     modalFooter: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "10px", marginTop: "16px", paddingTop: "12px",
-      borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      borderTop: "1px solid var(--sg-line)",
     },
     modalFooterCode: {
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      fontSize: "11px", fontWeight: 500,
-      color: isDark ? "#d4d4d4" : "#262626",
+      fontFamily: "var(--sg-mono)",
+      fontSize: "var(--sg-text-xs)", fontWeight: 500,
+      color: "var(--sg-ink)",
     },
     modalFooterNote: {
-      fontSize: "11px", lineHeight: "1.4", color: isDark ? "#a1a1a1" : "#6b6b6b", margin: 0,
+      fontSize: "var(--sg-text-xs)", lineHeight: "1.4", color: "var(--sg-muted)", margin: 0,
     },
     modalActionGrid: {
       display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
     },
     modalActionBtn: {
-      minHeight: "28px", padding: "0 14px", boxSizing: "border-box", fontSize: "13px", lineHeight: "1", justifyContent: "center",
+      minHeight: "28px", padding: "0 14px", boxSizing: "border-box", fontSize: "var(--sg-text-sm)", lineHeight: "1", justifyContent: "center",
     },
     primaryBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
       minHeight: "28px", padding: "0 14px", boxSizing: "border-box", background: "#C54E36", color: "white",
-      border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
-      fontSize: "13px", fontWeight: 500, lineHeight: "1",
+      border: "1px solid #C54E36", borderRadius: "var(--sg-radius-control)", cursor: "pointer",
+      fontSize: "var(--sg-text-sm)", fontWeight: 500, lineHeight: "1",
     },
 
     benchCard: {
       padding: "8px 12px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderRadius: "4px",
-      background: isDark ? "#242424" : "#fff",
+      border: "1px solid var(--sg-line)",
+      borderRadius: "var(--sg-radius-card)",
+      background: "var(--sg-surface)",
       display: "flex", flexDirection: "column", gap: "8px",
       minWidth: 0, maxWidth: "100%", boxSizing: "border-box",
     },
@@ -576,13 +561,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       gap: "6px 12px", minWidth: 0,
     },
     benchTitle: {
-      fontSize: "13px", fontWeight: 600, lineHeight: "1.2",
-      color: isDark ? "#ededed" : "#171717",
+      fontSize: "var(--sg-text-md)", fontWeight: 600, lineHeight: "1.2",
+      color: "var(--sg-ink)",
     },
     benchVersion: {
       display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: "5px",
-      fontSize: "11px", lineHeight: "1.2",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", lineHeight: "1.2",
+      color: "var(--sg-muted)",
       minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere",
     },
     benchHeaderRight: {
@@ -595,54 +580,51 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     },
     benchChip: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      height: "24px", padding: "1px 9px 0", boxSizing: "border-box",
-      fontSize: "12px", lineHeight: 1, cursor: "pointer",
+      height: "28px", padding: "0 10px", boxSizing: "border-box",
+      fontSize: "var(--sg-text-md)", fontWeight: 500, lineHeight: 1, cursor: "pointer",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      borderRadius: "var(--sg-radius-control)",
     },
     benchChipActive: { background: "#C54E36", color: "white", borderColor: "#C54E36" },
     benchBlock: {
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderRadius: "6px",
+      border: "1px solid var(--sg-line)",
+      borderRadius: "var(--sg-radius-inner)",
       padding: "8px 10px",
-      background: isDark ? "#181818" : "#fafafa",
+      background: "var(--sg-well)",
     },
     benchBlockTitle: {
-      fontSize: "11px", fontWeight: 600, textTransform: "uppercase",
+      fontSize: "var(--sg-text-xs)", fontWeight: 600, textTransform: "uppercase",
       letterSpacing: "0.04em",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
       marginBottom: "4px",
     },
     benchWorkload: {
-      fontSize: "11px", fontStyle: "italic",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", fontStyle: "italic",
+      color: "var(--sg-muted)",
       marginBottom: "6px",
       lineHeight: "1.3",
     },
     benchRow: {
       display: "flex", justifyContent: "space-between",
-      fontSize: "12px", padding: "2px 0",
+      fontSize: "var(--sg-text-sm)", padding: "2px 0",
     },
-    benchKey: { color: isDark ? "#a1a1a1" : "#6b6b6b" },
+    benchKey: { color: "var(--sg-muted)" },
     benchVal: {
-      color: isDark ? "#ededed" : "#171717",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      color: "var(--sg-ink)",
       fontWeight: 500,
     },
     benchNotes: {
-      fontSize: "11px", fontStyle: "italic",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", fontStyle: "italic",
+      color: "var(--sg-muted)",
     },
     benchLegend: {
-      fontSize: "11px", fontStyle: "italic",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", fontStyle: "italic",
+      color: "var(--sg-muted)",
       marginTop: "6px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     },
     benchEmpty: {
-      fontSize: "12px", fontStyle: "italic",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-sm)", fontStyle: "italic",
+      color: "var(--sg-muted)",
     },
 
     // grid (not <table>) — Mintlify wraps <table> with scroll wrappers.
@@ -677,8 +659,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     },
     benchTableHead: {
       textAlign: "right",
-      fontWeight: 500, fontSize: "11px",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontWeight: 500, fontSize: "var(--sg-text-xs)",
+      color: "var(--sg-muted)",
       whiteSpace: "nowrap",
     },
     benchTableCornerHead: {
@@ -686,7 +668,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       // benchBlock's so scrolled-under values do not show through.
       position: "sticky",
       left: 0,
-      background: isDark ? "#181818" : "#fafafa",
+      background: "var(--sg-well)",
       zIndex: 1,
       alignSelf: "stretch",
     },
@@ -694,32 +676,31 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     benchTableSeparator: {
       gridColumn: "1 / -1",
       height: "1px",
-      background: isDark ? "#323232" : "#e5e5e5",
+      background: "var(--sg-line)",
       marginTop: "-3px", // negate the rowGap so it hugs the header row
     },
     benchTableLabel: {
-      textAlign: "left", fontSize: "12px",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      textAlign: "left", fontSize: "var(--sg-text-sm)",
+      color: "var(--sg-muted)",
       whiteSpace: "nowrap",
       // The table scrolls horizontally, so this column has to stay put:
       // scrolled to the right end the rows are otherwise four unlabeled
       // numbers in four different units. Inert when nothing overflows.
       position: "sticky",
       left: 0,
-      background: isDark ? "#181818" : "#fafafa",
+      background: "var(--sg-well)",
       zIndex: 1,
     },
     benchTableValue: {
-      textAlign: "right", fontSize: "12px",
-      color: isDark ? "#ededed" : "#171717",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      textAlign: "right", fontSize: "var(--sg-text-sm)", fontVariantNumeric: "tabular-nums",
+      color: "var(--sg-ink)",
       fontWeight: 500,
       whiteSpace: "nowrap",
     },
     benchTableValueMissing: {
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
     },
-  });
+  };
 
   // ==== 3. Pure helpers (no React state) ====
   // Verification badge state. A cell's boolean `verified` is the baseline;
@@ -729,7 +710,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const VERIFY_LABEL = {
     verified: "Verified",
     "in-progress": "Verifying",
+    offline: "Offline tested",
     unverified: "Not Verified",
+    error: "Invalid",
   };
   // Booleans keep their historical meaning; an unrecognized status id falls
   // back to "unverified" rather than to truthiness (a typo must never read as
@@ -1349,10 +1332,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     cmd = interpolate(cmd, envValues, modelName);
     if (multinode) {
-      const header =
-        `# Multi-node (${nnodes} nodes). Run the same command on every node with:\n` +
-        `#   <node-rank> = 0 on the head node, 1..${nnodes - 1} on the others\n` +
-        `#   <node0-ip>  = IP of the head node (reachable from all others)`;
+      const rankRange = nnodes === 2 ? "1 on the worker node" : `1..${nnodes - 1} on the worker nodes`;
+      const header = commandBuilder
+        ? `# Multi-node (${nnodes} nodes). Run on every node, setting --node-rank to 0 on the head node and ${rankRange}.`
+        : `# Multi-node (${nnodes} nodes). Run the same command on every node with:\n` +
+          `#   <node-rank> = 0 on the head node, 1..${nnodes - 1} on the others\n` +
+          `#   <node0-ip>  = IP of the head node (reachable from all others)`;
       cmd = `${header}\n${cmd}`;
     }
     return cmd;
@@ -1589,6 +1574,1060 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     );
   };
 
+  const renderDiffusionBenchmarkCard = (activeHwLabel, activeTopology) => {
+    if (!benchmarks || benchmarks.kind !== "diffusion") return null;
+    const entries = Array.isArray(benchmarks.entries) ? benchmarks.entries : [];
+    const qualitySamples = Array.isArray(benchmarks.qualitySamples) ? benchmarks.qualitySamples : [];
+    const hasAudio = benchmarks.hasAudio !== false;
+    const refShortLabel = benchmarks.referenceShortLabel || "Reference";
+    const refBadgeLabel = benchmarks.referenceBadgeLabel || "Baseline";
+
+    const effectiveSel = activeTopology
+      ? {
+          ...sel,
+          tp_size: activeTopology.tp_size ?? sel.tp_size,
+          ulysses_degree: activeTopology.ulysses_degree ?? sel.ulysses_degree,
+          ring_degree: activeTopology.ring_degree ?? sel.ring_degree,
+        }
+      : sel;
+
+    const matchesPartial = (state, spec) => {
+      if (!spec || typeof spec !== "object") return false;
+      return Object.entries(spec).every(([k, expected]) => {
+        const actual = String(state[k]);
+        if (Array.isArray(expected)) return expected.some((v) => String(v) === actual);
+        return actual === String(expected);
+      });
+    };
+
+    const exactEntry = entries.find((e) => e && matchesPartial(effectiveSel, e.match)) || null;
+    const sglangVersion = exactEntry?.sglang_version ?? benchmarks.sglang_version;
+    const weightsRevision = exactEntry?.weights_revision ?? benchmarks.weights_revision;
+    const sameHwGpu = entries.filter(
+      (e) =>
+        e && e.match &&
+        String(e.match.hw) === String(sel.hw) &&
+        String(e.match.gpus_per_node) === String(sel.gpus_per_node) &&
+        (e.match.nodes == null || String(e.match.nodes) === String(sel.nodes)),
+    );
+    const sameHwSecondary = sameHwGpu.filter((e) => {
+      const primaryDim = Array.isArray(benchmarks.summaryDims) ? benchmarks.summaryDims[0] : null;
+      return primaryDim && e.match[primaryDim] != null && String(e.match[primaryDim]) === String(sel[primaryDim]);
+    });
+    const sameHwOnly = entries.filter(
+      (e) => e && e.match && String(e.match.hw) === String(sel.hw),
+    );
+    const nearbyEntries = (
+      sameHwSecondary.length > 0
+        ? sameHwSecondary
+        : sameHwGpu.length > 0
+          ? sameHwGpu
+          : sameHwOnly
+    ).slice(0, 3);
+
+    const applyPartialSelection = (patch) => {
+      if (!patch || typeof patch !== "object") return;
+      const scalarPatch = {};
+      for (const [k, v] of Object.entries(patch)) {
+        scalarPatch[k] = Array.isArray(v) ? v[0] : v;
+      }
+      const resetsTopology =
+        ("hw" in scalarPatch || "gpus_per_node" in scalarPatch || "nodes" in scalarPatch || "tp_size" in scalarPatch) &&
+        !("topology_mode" in scalarPatch);
+      if (resetsTopology) {
+        scalarPatch.topology_mode = "auto";
+        if (!("ulysses_degree" in scalarPatch)) scalarPatch.ulysses_degree = 1;
+        if (!("ring_degree" in scalarPatch)) scalarPatch.ring_degree = 1;
+      }
+      setSel((prev) =>
+        reseatHiddenPicks(
+          normalizeBuilderSelection({ ...prev, ...scalarPatch }),
+        ),
+      );
+    };
+
+    const workloadDimIds = Array.isArray(benchmarks.workloadDims) ? benchmarks.workloadDims : [];
+    const workloadDims = workloadDimIds
+      .map((id) => overlayDimSpecs.find((d) => d.id === id))
+      .filter((d) => d && rowVisible(d, sel));
+
+    const shortOptionLabels = benchmarks.shortOptionLabels || {};
+    const shortDimOptLabel = (dimId, optId, fallbackLabel) =>
+      (shortOptionLabels[dimId] && shortOptionLabels[dimId][optId]) || String(fallbackLabel || optId || "");
+
+    const humanOptLabel = (dimId) => {
+      const dim = overlayDimSpecs.find((d) => d.id === dimId);
+      const opt = dim && (dim.options || []).find((o) => String(o.id) === String(sel[dimId]));
+      const text = opt ? shortDimOptLabel(dimId, opt.id, opt.label) : String(sel[dimId] || "");
+      const prefix = benchmarks.summaryPrefixes && benchmarks.summaryPrefixes[dimId];
+      return prefix && text ? `${prefix} ${text}` : text;
+    };
+
+    const summaryDimIds = Array.isArray(benchmarks.summaryDims) ? benchmarks.summaryDims : workloadDimIds;
+    const omitSummary = benchmarks.omitSummaryValues || {};
+    const hwCountPrefix = Number(sel.nodes) > 1
+      ? `${sel.nodes}×${sel.gpus_per_node} ${activeHwLabel || sel.hw}`
+      : `${sel.gpus_per_node}× ${activeHwLabel || sel.hw}`;
+    const selectionHumanSummary = [
+      hwCountPrefix,
+      ...summaryDimIds
+        .filter((dimId) => sel[dimId] != null && String(sel[dimId]) !== String(omitSummary[dimId]))
+        .map((dimId) => humanOptLabel(dimId)),
+    ].filter(Boolean).join(" · ");
+
+    const isBaselineSelection = benchmarks.referenceMatch
+      ? matchesPartial(effectiveSel, benchmarks.referenceMatch)
+      : Boolean(exactEntry && exactEntry.is_reference);
+
+    const matchedQualitySample = (() => {
+      if (qualitySamples.length === 0) return null;
+      if (isBaselineSelection) {
+        return qualitySamples.find((qs) => qs.id === diffSamplePick) || qualitySamples[0];
+      }
+      let best = null;
+      let bestPrio = -Infinity;
+      for (const qs of qualitySamples) {
+        const preds = Array.isArray(qs.matchAny) ? qs.matchAny : [];
+        if (preds.some((pred) => matchesPartial(effectiveSel, pred))) {
+          const prio = typeof qs.priority === "number" ? qs.priority : 0;
+          if (prio > bestPrio) {
+            best = qs;
+            bestPrio = prio;
+          }
+        }
+      }
+      return best || qualitySamples[0];
+    })();
+
+    const activeComparison = (() => {
+      if (matchedQualitySample && matchedQualitySample.comparison && matchedQualitySample.comparison.candVideo) {
+        return {
+          kind: isBaselineSelection ? "showcase" : "representative",
+          badge: isBaselineSelection
+            ? `Preview quality vs ${refShortLabel}`
+            : "Representative sample · consistent across clip lengths",
+          cmp: matchedQualitySample.comparison,
+          speedup: matchedQualitySample.speedupHint || null,
+          metrics: matchedQualitySample.sampleMetrics || null,
+          note: matchedQualitySample.scopeNote || null,
+          sampleId: matchedQualitySample.id,
+          sample: matchedQualitySample,
+        };
+      }
+      return null;
+    })();
+
+    const fmtSec = (sec) => {
+      const safe = Number.isFinite(sec) && sec >= 0 ? sec : 0;
+      const mins = Math.floor(safe / 60);
+      const rem = safe - mins * 60;
+      const whole = Math.floor(rem);
+      const tenths = Math.floor((rem - whole) * 10);
+      return `${mins}:${String(whole).padStart(2, "0")}.${tenths}`;
+    };
+
+    const cmp = activeComparison ? activeComparison.cmp : null;
+    diffRenderedMediaRef.current = cmp
+      ? { refVideo: cmp.refVideo || null, candVideo: cmp.candVideo || null }
+      : { refVideo: null, candVideo: null };
+    const activeAudio = hasAudio ? diffAudioSource : "none";
+
+    const syncVideoAudio = (source) => {
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      if (refEl) refEl.muted = !hasAudio || source !== "ref";
+      if (candEl) candEl.muted = !hasAudio || source !== "cand";
+    };
+
+    const selectDiffAudio = (source) => {
+      if (!hasAudio) return;
+      setDiffAudioSource(source);
+      syncVideoAudio(source);
+    };
+
+    const clampTargetTime = (el, target) => {
+      const safe = Number.isFinite(target) && target > 0 ? target : 0;
+      if (el && Number.isFinite(el.duration) && el.duration > 0) {
+        return Math.min(safe, Math.max(0, el.duration - 0.04));
+      }
+      return safe;
+    };
+
+    const onSyncFrameReady = () => {
+      if (diffWantPlayRef.current || diffTargetTimeRef.current == null) return;
+      const target = diffTargetTimeRef.current;
+      const refReady = syncDiffVideoEl(diffRefVideoRef.current, "ref", target);
+      const candReady = syncDiffVideoEl(diffCandVideoRef.current, "cand", target);
+      if (refReady && candReady) {
+        diffTargetTimeRef.current = null;
+        setDiffLoading(false);
+      }
+    };
+
+    const onVideoLoadedMetadata = (el, isRef) => {
+      if (isRef && el && Number.isFinite(el.duration) && el.duration > 0) {
+        diffDurationRef.current = el.duration;
+        setDiffDuration(el.duration);
+      }
+      const target = diffTargetTimeRef.current;
+      if (target == null) return;
+      if (diffWantPlayRef.current) {
+        const refEl = diffRefVideoRef.current;
+        const candEl = diffCandVideoRef.current;
+        syncDiffVideoEl(refEl, "ref", target);
+        syncDiffVideoEl(candEl, "cand", target);
+        if (refEl && refEl.readyState >= 1 && (!candEl || candEl.readyState >= 1)) {
+          diffTargetTimeRef.current = null;
+        }
+        return;
+      }
+      syncDiffVideoEl(el, isRef ? "ref" : "cand", target);
+      onSyncFrameReady();
+    };
+
+    const startSyncedPlay = (refEl, candEl) => {
+      if (!refEl) return;
+      const token = ++diffPlayTokenRef.current;
+      const seekSeqAtStart = diffSeekSeqRef.current;
+      const pendingTarget = diffTargetTimeRef.current;
+      diffTargetTimeRef.current = null;
+      diffWantPlayRef.current = true;
+      diffStartingPlayRef.current = true;
+      diffMediaRequestedRef.current = true;
+      setDiffError(null);
+      setDiffMediaRequested(true);
+      if (refEl.preload !== "auto") refEl.preload = "auto";
+      if (candEl && candEl.preload !== "auto") candEl.preload = "auto";
+      if (refEl.error || refEl.networkState === 3) {
+        try { refEl.load(); } catch {}
+      }
+      if (candEl && (candEl.error || candEl.networkState === 3)) {
+        try { candEl.load(); } catch {}
+      }
+      const needBuffer = refEl.readyState < 3 || (candEl && candEl.readyState < 3);
+      if (needBuffer) setDiffLoading(true);
+      syncVideoAudio(activeAudio);
+      const resumeTarget = pendingTarget != null
+        ? pendingTarget
+        : (refEl.currentTime || diffTimeRef.current || 0);
+      if (refEl.readyState >= 1 && Math.abs((refEl.currentTime || 0) - resumeTarget) > 0.04) {
+        try { refEl.currentTime = clampTargetTime(refEl, resumeTarget); } catch {}
+      }
+      if (candEl && candEl.readyState >= 1 && Math.abs((candEl.currentTime || 0) - resumeTarget) > 0.04) {
+        try { candEl.currentTime = clampTargetTime(candEl, resumeTarget); } catch {}
+      }
+
+      // Invoke .play() synchronously inside the click gesture so Safari/iOS/Chrome
+      // unlock unmuted audio playback before network buffering completes.
+      const safePlay = (el) => {
+        if (!el) return Promise.resolve();
+        try {
+          const p = el.play();
+          return p && typeof p.then === "function" ? p : Promise.resolve();
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      };
+
+      const startedNearZero = resumeTarget < 0.08;
+      // Hold whichever clip becomes ready first until both reach readyState >= 3.
+      const p1 = safePlay(refEl).then(() => {
+        if (candEl && candEl.readyState < 3 && !refEl.paused) refEl.pause();
+      });
+      const p2 = safePlay(candEl).then(() => {
+        if (candEl && refEl.readyState < 3 && !candEl.paused) candEl.pause();
+      });
+      Promise.all([p1, p2]).then(
+        () => {
+          diffStartingPlayRef.current = false;
+          if (diffPlayTokenRef.current !== token || !diffWantPlayRef.current) {
+            refEl.pause();
+            if (candEl) candEl.pause();
+            return;
+          }
+          const userSeeked = diffSeekSeqRef.current !== seekSeqAtStart;
+          const postStartupTarget = userSeeked
+            ? diffTargetTimeRef.current
+            : pendingTarget;
+          if (postStartupTarget != null) {
+            const clampedRef = clampTargetTime(refEl, postStartupTarget);
+            if (Math.abs((refEl.currentTime || 0) - clampedRef) > 0.04) {
+              try { refEl.currentTime = clampedRef; } catch {}
+            }
+            if (candEl) {
+              const clampedCand = clampTargetTime(candEl, postStartupTarget);
+              if (Math.abs((candEl.currentTime || 0) - clampedCand) > 0.04) {
+                try { candEl.currentTime = clampedCand; } catch {}
+              }
+            }
+            diffTargetTimeRef.current = null;
+          } else if (!userSeeked && startedNearZero && refEl.currentTime > 0.15) {
+            try { refEl.currentTime = 0; } catch {}
+            if (candEl) {
+              try { candEl.currentTime = 0; } catch {}
+            }
+          } else if (candEl && Math.abs(candEl.currentTime - refEl.currentTime) > 0.04) {
+            try { candEl.currentTime = refEl.currentTime; } catch {}
+          }
+          if (refEl.paused) void safePlay(refEl).catch(() => {});
+          if (candEl && candEl.paused) void safePlay(candEl).catch(() => {});
+          setDiffLoading(false);
+          setDiffPlaying(true);
+        },
+        (err) => {
+          diffStartingPlayRef.current = false;
+          if (diffPlayTokenRef.current !== token) return;
+          if (err && err.name === "AbortError") {
+            setDiffLoading(false);
+            return;
+          }
+          // Fallback: if browser autoplay policy blocked unmuted playback, retry muted.
+          if (err && err.name === "NotAllowedError" && hasAudio) {
+            refEl.muted = true;
+            if (candEl) candEl.muted = true;
+            diffStartingPlayRef.current = true;
+            Promise.all([safePlay(refEl), safePlay(candEl)]).then(
+              () => {
+                diffStartingPlayRef.current = false;
+                if (diffPlayTokenRef.current !== token || !diffWantPlayRef.current) return;
+                setDiffLoading(false);
+                setDiffPlaying(true);
+                setDiffError("Started muted due to browser autoplay policy — click an Audio button to unmute.");
+              },
+              () => {
+                diffStartingPlayRef.current = false;
+                if (diffPlayTokenRef.current !== token) return;
+                diffWantPlayRef.current = false;
+                refEl.pause();
+                if (candEl) candEl.pause();
+                setDiffLoading(false);
+                setDiffPlaying(false);
+                setDiffError("Could not start playback. Check network access and try again.");
+              },
+            );
+            return;
+          }
+          diffWantPlayRef.current = false;
+          refEl.pause();
+          if (candEl) candEl.pause();
+          setDiffLoading(false);
+          setDiffPlaying(false);
+          setDiffError("Could not load comparison video — check network access and click Play to retry.");
+        },
+      );
+    };
+
+    const onPeerWaiting = (waitingEl) => {
+      if (!diffWantPlayRef.current || diffStartingPlayRef.current) return;
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      const otherEl = waitingEl === refEl ? candEl : refEl;
+      if (otherEl && !otherEl.paused) otherEl.pause();
+      setDiffLoading(true);
+    };
+
+    const onPeerCanPlay = () => {
+      if (!diffWantPlayRef.current) {
+        onSyncFrameReady();
+        return;
+      }
+      if (diffStartingPlayRef.current) return;
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      if (!refEl || refEl.readyState < 3 || (candEl && candEl.readyState < 3)) return;
+      if (candEl && Math.abs(candEl.currentTime - refEl.currentTime) > 0.05) {
+        try { candEl.currentTime = refEl.currentTime; } catch {}
+      }
+      if (refEl.paused) void refEl.play().catch(() => {});
+      if (candEl && candEl.paused) void candEl.play().catch(() => {});
+      setDiffLoading(false);
+    };
+
+    const onVideoError = () => {
+      diffPlayTokenRef.current += 1;
+      diffWantPlayRef.current = false;
+      diffStartingPlayRef.current = false;
+      diffTargetTimeRef.current = null;
+      if (diffRefVideoRef.current) diffRefVideoRef.current.pause();
+      if (diffCandVideoRef.current) diffCandVideoRef.current.pause();
+      setDiffLoading(false);
+      setDiffPlaying(false);
+      setDiffError("Could not load comparison video — check network access and click Play to retry.");
+    };
+
+    const toggleDiffPlay = () => {
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      if (!refEl) return;
+      if (diffPlaying || (diffLoading && diffWantPlayRef.current)) {
+        diffPlayTokenRef.current += 1;
+        diffWantPlayRef.current = false;
+        diffStartingPlayRef.current = false;
+        diffTargetTimeRef.current = null;
+        refEl.pause();
+        if (candEl) candEl.pause();
+        const pausedAt = refEl.currentTime || 0;
+        diffTimeRef.current = pausedAt;
+        setDiffTime(pausedAt);
+        setDiffPlaying(false);
+        setDiffLoading(false);
+        return;
+      }
+      startSyncedPlay(refEl, candEl);
+    };
+
+    const seekDiffVideos = (nextTime) => {
+      const t = Number(nextTime);
+      if (!Number.isFinite(t)) return;
+      diffSeekSeqRef.current += 1;
+      diffTimeRef.current = t;
+      diffMediaRequestedRef.current = true;
+      diffSeekAppliedRef.current = { ref: null, cand: null };
+      setDiffMediaRequested(true);
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      const refReady = syncDiffVideoEl(refEl, "ref", t);
+      const candReady = syncDiffVideoEl(candEl, "cand", t);
+      if (diffWantPlayRef.current) {
+        const bothHaveMeta = Boolean(refEl && refEl.readyState >= 1 && (!candEl || candEl.readyState >= 1));
+        diffTargetTimeRef.current = bothHaveMeta ? null : t;
+      } else if (refReady && candReady) {
+        diffTargetTimeRef.current = null;
+        setDiffLoading(false);
+      } else {
+        diffTargetTimeRef.current = t;
+        setDiffLoading(true);
+      }
+      setDiffTime(t);
+    };
+
+    const onRefTimeUpdate = () => {
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      if (!refEl) return;
+      if (diffTargetTimeRef.current != null && !diffWantPlayRef.current) return;
+      const t = refEl.currentTime || 0;
+      diffTimeRef.current = t;
+      setDiffTime(t);
+      if (Number.isFinite(refEl.duration) && refEl.duration > 0) {
+        diffDurationRef.current = refEl.duration;
+        setDiffDuration(refEl.duration);
+      }
+      if (candEl && !refEl.paused && Math.abs(candEl.currentTime - t) > 0.08) {
+        try { candEl.currentTime = t; } catch {}
+      }
+    };
+
+    const onRefEnded = () => {
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      if (diffLoop) {
+        seekDiffVideos(0);
+        startSyncedPlay(refEl, candEl);
+      } else {
+        diffWantPlayRef.current = false;
+        diffStartingPlayRef.current = false;
+        if (candEl) candEl.pause();
+        setDiffPlaying(false);
+        setDiffLoading(false);
+      }
+    };
+
+    const updateSliderFromClientX = (clientX) => {
+      const stage = diffStageRef.current;
+      if (!stage) return;
+      const rect = stage.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      const pct = ((clientX - rect.left) / rect.width) * 100;
+      setDiffSliderPct(Math.max(2, Math.min(98, pct)));
+    };
+
+    const q = exactEntry && exactEntry.quality ? exactEntry.quality : null;
+    const pcmVal = q && typeof q.pcm_cos === "number" ? q.pcm_cos : null;
+    const stftVal = q && typeof q.audio_stft_cos === "number" ? q.audio_stft_cos : null;
+    const audioWarn = Boolean((q && q.audio_warn) || (pcmVal !== null && pcmVal < 0.9));
+    const audioGood = Boolean(!audioWarn && pcmVal !== null && pcmVal >= 0.95);
+
+    const sampleQ = activeComparison && activeComparison.metrics ? activeComparison.metrics : null;
+    const samplePcm = sampleQ && typeof sampleQ.pcm_cos === "number" ? sampleQ.pcm_cos : null;
+    const sampleStft = sampleQ && typeof sampleQ.audio_stft_cos === "number" ? sampleQ.audio_stft_cos : null;
+    const sampleAudioWarn = Boolean((sampleQ && sampleQ.audio_warn) || (samplePcm !== null && samplePcm < 0.9));
+
+    const playBtnLabel = diffLoading ? "Loading…" : diffPlaying ? "Pause" : "Play synced";
+
+    return (
+      <div style={s.benchCard} className="sg-bench-card sgd-bench-card">
+        <div style={s.benchHeader} className="sg-bench-head">
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", minWidth: 0, flexWrap: "wrap" }}>
+            <div style={s.benchTitle} className="sg-bench-title">Benchmark &amp; Quality</div>
+            {exactEntry && exactEntry.is_reference && (
+              <span className="sgd-bench-pill sgd-bench-pill--ref">{refBadgeLabel}</span>
+            )}
+            {exactEntry && !exactEntry.is_reference && exactEntry.speedup && (
+              <span className="sgd-bench-pill sgd-bench-pill--fast">{exactEntry.speedup} faster</span>
+            )}
+          </div>
+          <div style={s.benchHeaderRight} className="sg-bench-right">
+            {sglangVersion && (
+              <div style={s.benchVersion} className="sg-bench-ver">
+                <span>Measured on</span>
+                <code>{sglangVersion}</code>
+              </div>
+            )}
+            {weightsRevision && (
+              <div style={s.benchVersion} className="sg-bench-ver">
+                <code>{weightsRevision}</code>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {workloadDims.length > 0 && (
+          <div className="sgd-bench-workload-bar" role="region" aria-label="Measured request workload">
+            {workloadDims.map((dim) => (
+              <div key={dim.id} className="sgd-bench-wl-group">
+                <span className="sgd-bench-wl-label">{dim.title}</span>
+                <div className="sgd-bench-wl-pills" role="radiogroup" aria-label={dim.title}>
+                  {visibleOptions(dim, sel).map((opt) => {
+                    const active = String(sel[dim.id]) === String(opt.id);
+                    const disabled = !isEnabled(dim.id, opt.id);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        disabled={disabled}
+                        className="sgd-bench-wl-btn"
+                        data-active={active ? "true" : "false"}
+                        title={disabled ? (opt.disableReason || "Unavailable for this server profile") : opt.description || opt.label}
+                        onClick={() => {
+                          if (!disabled) handleSelect(dim.id, opt.id);
+                        }}
+                      >
+                        {shortDimOptLabel(dim.id, opt.id, opt.label)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {exactEntry ? (
+          <>
+            <div className={hasAudio ? "sgd-bench-metrics-grid" : "sgd-bench-metrics-grid sgd-bench-metrics-grid--3col"}>
+              <div className="sgd-bench-metric">
+                <span className="sgd-bench-metric-label">Generation time</span>
+                <div className="sgd-bench-metric-val-row">
+                  <strong className="sgd-bench-metric-val">
+                    {exactEntry.latency_s != null ? `${exactEntry.latency_s.toFixed(2)} s` : "—"}
+                  </strong>
+                  {exactEntry.speedup && !exactEntry.is_reference && (
+                    <span className="sgd-bench-metric-delta">{exactEntry.speedup}</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="sgd-bench-metric">
+                <span className="sgd-bench-metric-label">Peak VRAM / device</span>
+                <div className="sgd-bench-metric-val-row">
+                  <strong className="sgd-bench-metric-val">
+                    {exactEntry.peak_vram_gib != null ? `${exactEntry.peak_vram_gib.toFixed(1)} GiB` : "—"}
+                  </strong>
+                </div>
+              </div>
+
+              <div className="sgd-bench-metric">
+                <span className="sgd-bench-metric-label">{`Video vs ${refShortLabel}`}</span>
+                <div className="sgd-bench-metric-val-row">
+                  {exactEntry.is_reference ? (
+                    <strong className="sgd-bench-metric-val sgd-bench-val--good">Reference</strong>
+                  ) : q && (q.psnr_db != null || q.lpips != null || q.clip_score != null) ? (
+                    <strong className="sgd-bench-metric-val">
+                      {q.psnr_db != null ? `${q.psnr_db.toFixed(2)} dB` : "—"}
+                      {q.lpips != null ? <span className="sgd-bench-metric-sub">{` · LPIPS ${q.lpips.toFixed(3)}`}</span> : null}
+                      {q.clip_score != null ? <span className="sgd-bench-metric-sub">{` · CLIP ${q.clip_score.toFixed(3)}`}</span> : null}
+                    </strong>
+                  ) : (
+                    <strong className="sgd-bench-metric-val sgd-bench-val--muted">Pending</strong>
+                  )}
+                </div>
+              </div>
+
+              {hasAudio && (
+                <div className="sgd-bench-metric">
+                  <span className="sgd-bench-metric-label">Audio PCM cos ↑</span>
+                  <div className="sgd-bench-metric-val-row">
+                    {exactEntry.is_reference ? (
+                      <strong className="sgd-bench-metric-val sgd-bench-val--good">1.000 (Ref)</strong>
+                    ) : pcmVal !== null ? (
+                      <strong
+                        className={
+                          audioWarn
+                            ? "sgd-bench-metric-val sgd-bench-val--warn"
+                            : audioGood
+                              ? "sgd-bench-metric-val sgd-bench-val--good"
+                              : "sgd-bench-metric-val"
+                        }
+                      >
+                        {pcmVal.toFixed(4)}
+                        {stftVal !== null ? <span className="sgd-bench-metric-sub">{` · STFT ${stftVal.toFixed(3)}`}</span> : null}
+                        {audioWarn && <span className="sgd-bench-metric-sub"> · listen</span>}
+                      </strong>
+                    ) : (
+                      <strong className="sgd-bench-metric-val sgd-bench-val--muted">Pending</strong>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+            {(exactEntry.notes || benchmarks.methodologyNote) && (
+              <div className="sgd-bench-note-text">
+                {exactEntry.notes || benchmarks.methodologyNote}
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="sgd-bench-empty-callout" role="status">
+            <div className="sgd-bench-empty-head">
+              <span className="sgd-bench-empty-icon" aria-hidden="true">{renderUiIcon("info", 14)}</span>
+              <div className="sgd-bench-empty-copy">
+                <strong className="sgd-bench-empty-title">No latency benchmark recorded for this combination</strong>
+                <div className="sgd-bench-empty-selection">{selectionHumanSummary}</div>
+              </div>
+            </div>
+            {nearbyEntries.length > 0 && (
+              <div className="sgd-bench-nearby-inline">
+                <span className="sgd-bench-nearby-label">Measured nearby:</span>
+                {nearbyEntries.map((ne, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    className="sgd-bench-nearby-link"
+                    onClick={() => applyPartialSelection(ne.match)}
+                  >
+                    <span>{ne.label}</span>
+                    {ne.latency_s != null && <span className="sgd-bench-nearby-time">{`(${ne.latency_s.toFixed(1)}s)`}</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeComparison && cmp && (
+          <div className="sgd-quality-section" role="region" aria-label="Perceptual quality comparison">
+            <div className="sgd-quality-header">
+              <div className="sgd-quality-title-group">
+                <span className="sgd-quality-title">Quality Comparison</span>
+                <span className="sgd-quality-scope-badge">
+                  {activeComparison.badge}
+                </span>
+                {sampleQ && (
+                  <span className="sgd-quality-sample-metrics">
+                    {sampleQ.psnr_db != null ? `PSNR ${sampleQ.psnr_db.toFixed(1)} dB` : ""}
+                    {sampleQ.lpips != null ? ` · LPIPS ${sampleQ.lpips.toFixed(3)}` : ""}
+                    {sampleQ.clip_score != null ? ` · CLIP ${sampleQ.clip_score.toFixed(3)}` : ""}
+                    {hasAudio && samplePcm != null ? (
+                      <span className={sampleAudioWarn ? "sgd-bench-val--warn" : ""}>
+                        {` · PCM ${samplePcm.toFixed(3)}${sampleStft != null ? ` · STFT ${sampleStft.toFixed(3)}` : ""}${sampleAudioWarn ? " (listen)" : ""}`}
+                      </span>
+                    ) : null}
+                  </span>
+                )}
+              </div>
+
+              <div className="sgd-quality-header-actions">
+                {diffCompareOpen && (
+                  <div className="sgd-view-switch" role="group" aria-label="Comparison view layout">
+                    <button
+                      type="button"
+                      className="sgd-view-switch-btn"
+                      aria-pressed={diffCompareLayout === "slider"}
+                      data-active={diffCompareLayout === "slider" ? "true" : "false"}
+                      onClick={() => setDiffCompareLayout("slider")}
+                    >
+                      Split Slider
+                    </button>
+                    <button
+                      type="button"
+                      className="sgd-view-switch-btn"
+                      aria-pressed={diffCompareLayout === "sbs"}
+                      data-active={diffCompareLayout === "sbs" ? "true" : "false"}
+                      onClick={() => setDiffCompareLayout("sbs")}
+                    >
+                      Side-by-Side
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="sgd-quality-collapse-btn"
+                  aria-expanded={diffCompareOpen}
+                  onClick={() => setDiffCompareOpen((open) => !open)}
+                >
+                  <span>{diffCompareOpen ? "Hide" : "Show video"}</span>
+                  <span
+                    className="sg-dep-disclosure-chevron"
+                    style={{
+                      display: "inline-flex",
+                      transform: diffCompareOpen ? "rotate(180deg)" : "rotate(0deg)",
+                      transition: "transform 160ms ease",
+                    }}
+                    aria-hidden="true"
+                  >
+                    {renderUiIcon("chevron")}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {diffCompareOpen && (
+              <div className="sgd-sbs-drawer">
+                {activeComparison.kind === "showcase" && qualitySamples.length > 1 && (
+                  <div className="sgd-showcase-bar">
+                    <span className="sgd-showcase-label">{`Compare ${refShortLabel} vs`}</span>
+                    <div className="sgd-showcase-tabs">
+                      {qualitySamples.map((qs) => {
+                        const isCur = qs.id === activeComparison.sampleId;
+                        return (
+                          <button
+                            key={qs.id}
+                            type="button"
+                            className="sgd-showcase-tab"
+                            aria-pressed={isCur}
+                            data-active={isCur ? "true" : "false"}
+                            onClick={() => setDiffSamplePick(qs.id)}
+                          >
+                            <span>{qs.tabLabel}</span>
+                            {qs.speedupHint && <span className="sgd-showcase-speed">{qs.speedupHint}</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Placed above the video stage so floating page widgets never obscure the scrubber */}
+                <div className="sgd-sbs-controls">
+                  <button
+                    type="button"
+                    className="sgd-sbs-play-btn"
+                    onClick={toggleDiffPlay}
+                    aria-label={diffLoading ? "Loading comparison" : diffPlaying ? "Pause comparison" : "Play synchronized comparison"}
+                  >
+                    {diffLoading && <span className="sgd-spinner" aria-hidden="true" />}
+                    <span>{playBtnLabel}</span>
+                  </button>
+
+                  <div className="sgd-sbs-scrubber-wrap">
+                    <input
+                      type="range"
+                      min={0}
+                      max={diffDuration > 0 ? diffDuration : 5}
+                      step={0.04}
+                      value={Math.min(diffTime, diffDuration > 0 ? diffDuration : 5)}
+                      aria-label="Synchronized video position"
+                      className="sgd-sbs-scrubber"
+                      onChange={(e) => seekDiffVideos(e.target.value)}
+                    />
+                    <span className="sgd-sbs-timecode">
+                      {`${fmtSec(diffTime)} / ${fmtSec(diffDuration > 0 ? diffDuration : 5.0)}`}
+                    </span>
+                  </div>
+
+                  {hasAudio && (
+                    <div className="sgd-sbs-audio-switch" role="group" aria-label="Active audio track">
+                      <span className="sgd-sbs-audio-label">Audio</span>
+                      <button
+                        type="button"
+                        aria-pressed={activeAudio === "ref"}
+                        className="sgd-sbs-audio-seg"
+                        data-active={activeAudio === "ref" ? "true" : "false"}
+                        onClick={() => selectDiffAudio("ref")}
+                      >
+                        {`${refShortLabel} Ref`}
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={activeAudio === "cand"}
+                        className="sgd-sbs-audio-seg"
+                        data-active={activeAudio === "cand" ? "true" : "false"}
+                        onClick={() => selectDiffAudio("cand")}
+                      >
+                        Selected
+                      </button>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="sgd-sbs-loop-btn"
+                    aria-pressed={diffLoop}
+                    data-active={diffLoop ? "true" : "false"}
+                    onClick={() => setDiffLoop((v) => !v)}
+                  >
+                    Loop
+                  </button>
+                </div>
+
+                {diffCompareLayout === "slider" ? (
+                  <div className="sgd-slider-shell">
+                    <div
+                      ref={diffStageRef}
+                      className="sgd-slider-stage"
+                      onPointerDown={(e) => {
+                        if (e.target.closest("button")) return;
+                        diffDraggingRef.current = true;
+                        try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
+                        updateSliderFromClientX(e.clientX);
+                      }}
+                      onPointerMove={(e) => {
+                        if (!diffDraggingRef.current) return;
+                        updateSliderFromClientX(e.clientX);
+                      }}
+                      onPointerUp={(e) => {
+                        if (!diffDraggingRef.current) return;
+                        diffDraggingRef.current = false;
+                        try { e.currentTarget.releasePointerCapture(e.pointerId); } catch {}
+                      }}
+                      onPointerCancel={() => { diffDraggingRef.current = false; }}
+                    >
+                      <video
+                        key={`slider-cand-${cmp.candVideo}`}
+                        ref={diffCandVideoRef}
+                        src={cmp.candVideo}
+                        poster={cmp.candPoster}
+                        preload={diffMediaRequested ? "auto" : "none"}
+                        playsInline
+                        muted={!hasAudio || activeAudio !== "cand"}
+                        onLoadedMetadata={(e) => onVideoLoadedMetadata(e.currentTarget, false)}
+                        onLoadedData={onSyncFrameReady}
+                        onSeeked={onSyncFrameReady}
+                        onWaiting={(e) => onPeerWaiting(e.currentTarget)}
+                        onCanPlay={onPeerCanPlay}
+                        onError={onVideoError}
+                        className="sgd-slider-video"
+                      />
+                      <video
+                        key={`slider-ref-${cmp.refVideo}`}
+                        ref={diffRefVideoRef}
+                        src={cmp.refVideo}
+                        poster={cmp.refPoster}
+                        preload={diffMediaRequested ? "auto" : "none"}
+                        playsInline
+                        muted={!hasAudio || activeAudio !== "ref"}
+                        onTimeUpdate={onRefTimeUpdate}
+                        onLoadedMetadata={(e) => onVideoLoadedMetadata(e.currentTarget, true)}
+                        onLoadedData={onSyncFrameReady}
+                        onSeeked={onSyncFrameReady}
+                        onWaiting={(e) => onPeerWaiting(e.currentTarget)}
+                        onCanPlay={onPeerCanPlay}
+                        onError={onVideoError}
+                        onEnded={onRefEnded}
+                        className="sgd-slider-video sgd-slider-video--ref"
+                        style={{ clipPath: `inset(0 ${100 - diffSliderPct}% 0 0)` }}
+                      />
+
+                      <button
+                        type="button"
+                        className="sgd-slider-corner sgd-slider-corner--left"
+                        data-audio-active={hasAudio && activeAudio === "ref" ? "true" : "false"}
+                        onClick={() => selectDiffAudio("ref")}
+                        title={hasAudio ? `Click to listen to ${cmp.refLabel || refShortLabel} audio` : undefined}
+                      >
+                        {hasAudio && <span className="sgd-slider-audio-dot" aria-hidden="true" />}
+                        <span>{cmp.refLabel || `${refShortLabel} Reference`}</span>
+                        {hasAudio && <span className="sgd-slider-corner-sub">{activeAudio === "ref" ? "Audio" : "Muted"}</span>}
+                      </button>
+
+                      <button
+                        type="button"
+                        className="sgd-slider-corner sgd-slider-corner--right"
+                        data-audio-active={hasAudio && activeAudio === "cand" ? "true" : "false"}
+                        onClick={() => selectDiffAudio("cand")}
+                        title={hasAudio ? "Click to listen to Selected profile audio" : undefined}
+                      >
+                        {hasAudio && <span className="sgd-slider-audio-dot" aria-hidden="true" />}
+                        <span>{cmp.candLabel || "Selected"}</span>
+                        {activeComparison.speedup && (
+                          <span className="sgd-slider-corner-speed">{activeComparison.speedup}</span>
+                        )}
+                        {hasAudio && <span className="sgd-slider-corner-sub">{activeAudio === "cand" ? "Audio" : "Muted"}</span>}
+                      </button>
+
+                      <div
+                        className="sgd-slider-divider"
+                        style={{ left: `${diffSliderPct}%` }}
+                        role="slider"
+                        tabIndex={0}
+                        aria-label={`Drag to compare ${cmp.refLabel || refShortLabel} and ${cmp.candLabel || "Selected"}`}
+                        aria-valuemin={2}
+                        aria-valuemax={98}
+                        aria-valuenow={Math.round(diffSliderPct)}
+                        onKeyDown={(e) => {
+                          if (e.key === "ArrowLeft") {
+                            e.preventDefault();
+                            setDiffSliderPct((p) => Math.max(2, p - 4));
+                          } else if (e.key === "ArrowRight") {
+                            e.preventDefault();
+                            setDiffSliderPct((p) => Math.min(98, p + 4));
+                          } else if (e.key === "Home") {
+                            e.preventDefault();
+                            setDiffSliderPct(2);
+                          } else if (e.key === "End") {
+                            e.preventDefault();
+                            setDiffSliderPct(98);
+                          }
+                        }}
+                      >
+                        <div className="sgd-slider-handle" aria-hidden="true">
+                          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M5.5 4.5 2 8l3.5 3.5" />
+                            <path d="M10.5 4.5 14 8l-3.5 3.5" />
+                          </svg>
+                        </div>
+                      </div>
+
+                      {diffLoading && (
+                        <div className="sgd-stage-loading" role="status" aria-live="polite">
+                          <span className="sgd-spinner" aria-hidden="true" />
+                          <span>Loading synced clips…</span>
+                        </div>
+                      )}
+
+                      {!diffPlaying && !diffLoading && diffTime < 0.05 && (
+                        <button
+                          type="button"
+                          className="sgd-slider-play-overlay"
+                          onClick={toggleDiffPlay}
+                          aria-label="Play synchronized video comparison"
+                        >
+                          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                            <path d="M4 2.8v10.4L13.2 8 4 2.8Z" />
+                          </svg>
+                          <span>Play synced · drag divider to inspect</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="sgd-sbs-grid">
+                    <div
+                      className="sgd-sbs-pane"
+                      data-audio-active={hasAudio && activeAudio === "ref" ? "true" : "false"}
+                    >
+                      <div className="sgd-sbs-pane-head">
+                        <span className="sgd-sbs-pane-title">{cmp.refLabel || `${refShortLabel} Reference`}</span>
+                        {hasAudio && (
+                          <button
+                            type="button"
+                            className="sgd-sbs-audio-chip"
+                            data-active={activeAudio === "ref" ? "true" : "false"}
+                            onClick={() => selectDiffAudio("ref")}
+                          >
+                            {activeAudio === "ref" ? "Audio on" : "Listen"}
+                          </button>
+                        )}
+                      </div>
+                      <div className="sgd-sbs-video-wrap" onClick={toggleDiffPlay}>
+                        <video
+                          key={`sbs-ref-${cmp.refVideo}`}
+                          ref={diffRefVideoRef}
+                          src={cmp.refVideo}
+                          poster={cmp.refPoster}
+                          preload={diffMediaRequested ? "auto" : "none"}
+                          playsInline
+                          muted={!hasAudio || activeAudio !== "ref"}
+                          onTimeUpdate={onRefTimeUpdate}
+                          onLoadedMetadata={(e) => onVideoLoadedMetadata(e.currentTarget, true)}
+                          onLoadedData={onSyncFrameReady}
+                          onSeeked={onSyncFrameReady}
+                          onWaiting={(e) => onPeerWaiting(e.currentTarget)}
+                          onCanPlay={onPeerCanPlay}
+                          onError={onVideoError}
+                          onEnded={onRefEnded}
+                          className="sgd-sbs-video"
+                        />
+                        {diffLoading && (
+                          <div className="sgd-stage-loading" role="status" aria-live="polite">
+                            <span className="sgd-spinner" aria-hidden="true" />
+                            <span>Loading…</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div
+                      className="sgd-sbs-pane"
+                      data-audio-active={hasAudio && activeAudio === "cand" ? "true" : "false"}
+                    >
+                      <div className="sgd-sbs-pane-head">
+                        <span className="sgd-sbs-pane-title">
+                          <span>{cmp.candLabel || "Selected"}</span>
+                          {activeComparison.speedup ? (
+                            <span className="sgd-sbs-pane-badge">{activeComparison.speedup}</span>
+                          ) : null}
+                        </span>
+                        {hasAudio && (
+                          <button
+                            type="button"
+                            className="sgd-sbs-audio-chip"
+                            data-active={activeAudio === "cand" ? "true" : "false"}
+                            onClick={() => selectDiffAudio("cand")}
+                          >
+                            {activeAudio === "cand" ? "Audio on" : "Listen"}
+                          </button>
+                        )}
+                      </div>
+                      <div className="sgd-sbs-video-wrap" onClick={toggleDiffPlay}>
+                        <video
+                          key={`sbs-cand-${cmp.candVideo}`}
+                          ref={diffCandVideoRef}
+                          src={cmp.candVideo}
+                          poster={cmp.candPoster}
+                          preload={diffMediaRequested ? "auto" : "none"}
+                          playsInline
+                          muted={!hasAudio || activeAudio !== "cand"}
+                          onLoadedMetadata={(e) => onVideoLoadedMetadata(e.currentTarget, false)}
+                          onLoadedData={onSyncFrameReady}
+                          onSeeked={onSyncFrameReady}
+                          onWaiting={(e) => onPeerWaiting(e.currentTarget)}
+                          onCanPlay={onPeerCanPlay}
+                          onError={onVideoError}
+                          className="sgd-sbs-video"
+                        />
+                        {diffLoading && (
+                          <div className="sgd-stage-loading" role="status" aria-live="polite">
+                            <span className="sgd-spinner" aria-hidden="true" />
+                            <span>Loading…</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {diffError && (
+                  <div className="sgd-sbs-error" role="status">
+                    <span>{diffError}</span>
+                  </div>
+                )}
+
+                <div className="sgd-sbs-meta">
+                  {activeComparison.note && <div>{activeComparison.note}</div>}
+                  {cmp.prompt && <div><strong>Sample:</strong> {cmp.prompt}</div>}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   // Build "Reproduce" modal data (raw templates + fill metadata). The {{...}}
   // interpolation happens in the modal where `env` is in scope. Returns null
   // when nothing is renderable (caller hides the button).
@@ -1675,8 +2714,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       }
       return groups;
     }
+    const VENDOR_ORDER = [
+      "blackwell", "hopper", "rubin", "ada", "ampere", "nvidia",
+      "consumer", "amd", "intel", "npu", "tpu", "ppu", "apple", "cpu",
+    ];
+    const orderedVendors = Object.keys(catalog).sort((a, b) => {
+      const ia = VENDOR_ORDER.indexOf(a);
+      const ib = VENDOR_ORDER.indexOf(b);
+      return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib) || a.localeCompare(b);
+    });
     const groups = [];
-    for (const [vendor, list] of Object.entries(catalog)) {
+    for (const vendor of orderedVendors) {
+      const list = catalog[vendor];
       const items = list.filter((hw) => supported.has(hw.id))
         .map((hw) => ({ id: hw.id, label: hw.label, subtitle: hw.vram, description: hw.description, disabled: hw.disabled, disableReason: hw.disableReason }));
       if (items.length) groups.push({ label: vendor.toUpperCase(), items });
@@ -1763,24 +2812,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   };
 
   // ==== 4. React state + effects ====
-  const [isDark, setIsDark] = useState(false);
-  useEffect(() => {
-    const check = () => {
-      const html = document.documentElement;
-      setIsDark(
-        html.classList.contains("dark") ||
-          html.getAttribute("data-theme") === "dark" ||
-          html.style.colorScheme === "dark"
-      );
-    };
-    check();
-    const observer = new MutationObserver(check);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class", "data-theme", "style"],
-    });
-    return () => observer.disconnect();
-  }, []);
 
   const STORAGE_KEY = "sglang-deploy-env";
   const [env, setEnv] = useState(() => placeholderDefaults(config.placeholders));
@@ -1936,28 +2967,163 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   }, [sel, selectionHydrated, syncHash]);
 
   const [modal, setModal] = useState(null); // 'curl' | 'env' | 'bench' | null
+  // Diffusion benchmark & quality comparison state (used only when benchmarks.kind === "diffusion").
+  const [diffCompareOpen, setDiffCompareOpen] = useState(true);
+  const [diffCompareLayout, setDiffCompareLayout] = useState("slider"); // 'slider' | 'sbs'
+  const [diffSamplePick, setDiffSamplePick] = useState(null);
+  const [diffAudioSource, setDiffAudioSource] = useState("cand"); // 'ref' | 'cand'
+  const [diffPlaying, setDiffPlaying] = useState(false);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffMediaRequested, setDiffMediaRequested] = useState(false);
+  const [diffError, setDiffError] = useState(null);
+  const [diffLoop, setDiffLoop] = useState(true);
+  const [diffTime, setDiffTime] = useState(0);
+  const [diffDuration, setDiffDuration] = useState(0);
+  const [diffSliderPct, setDiffSliderPct] = useState(50);
+  const diffRefVideoRef = useRef(null);
+  const diffCandVideoRef = useRef(null);
+  const diffStageRef = useRef(null);
+  const diffDraggingRef = useRef(false);
+  const diffPlayTokenRef = useRef(0);
+  const diffSeekSeqRef = useRef(0);
+  const diffWantPlayRef = useRef(false);
+  const diffStartingPlayRef = useRef(false);
+  const diffTimeRef = useRef(0);
+  const diffDurationRef = useRef(0);
+  const diffTargetTimeRef = useRef(null);
+  const diffSeekAppliedRef = useRef({ ref: null, cand: null });
+  const diffMediaRequestedRef = useRef(false);
+  const diffRenderedMediaRef = useRef({ refVideo: null, candVideo: null });
+  const diffLastMediaStateRef = useRef(null);
+
+  const syncDiffVideoEl = (el, slotKey, target) => {
+    if (!el) return true;
+    if (el.preload !== "auto") el.preload = "auto";
+    if (el.error || el.networkState === 3 || el.networkState === 0) {
+      try { el.load(); } catch {}
+      return false;
+    }
+    if (el.readyState < 1) return false;
+    const safe = Number.isFinite(target) && target > 0 ? target : 0;
+    const clamped = Number.isFinite(el.duration) && el.duration > 0
+      ? Math.min(safe, Math.max(0, el.duration - 0.04))
+      : safe;
+    const appliedKey = `${el.currentSrc || el.src || ""}@${clamped.toFixed(3)}`;
+    if (Math.abs((el.currentTime || 0) - clamped) > 0.015 && diffSeekAppliedRef.current[slotKey] !== appliedKey) {
+      diffSeekAppliedRef.current[slotKey] = appliedKey;
+      try { el.currentTime = clamped; } catch {}
+      return false;
+    }
+    return el.readyState >= 2 && !el.seeking;
+  };
+
+  useEffect(() => {
+    const cur = diffRenderedMediaRef.current;
+    const prev = diffLastMediaStateRef.current;
+    diffLastMediaStateRef.current = {
+      refVideo: cur.refVideo,
+      candVideo: cur.candVideo,
+      layout: diffCompareLayout,
+      open: diffCompareOpen,
+    };
+
+    if (
+      prev &&
+      prev.refVideo === cur.refVideo &&
+      prev.candVideo === cur.candVideo &&
+      prev.layout === diffCompareLayout &&
+      prev.open === diffCompareOpen
+    ) {
+      return;
+    }
+
+    diffPlayTokenRef.current += 1;
+    diffWantPlayRef.current = false;
+    diffStartingPlayRef.current = false;
+    diffSeekAppliedRef.current = { ref: null, cand: null };
+    const refEl = diffRefVideoRef.current;
+    const candEl = diffCandVideoRef.current;
+    if (refEl) refEl.pause();
+    if (candEl) candEl.pause();
+    setDiffPlaying(false);
+    setDiffError(null);
+
+    if (!diffCompareOpen || !cur.refVideo) {
+      diffTargetTimeRef.current = null;
+      setDiffLoading(false);
+      return;
+    }
+
+    const sameRef = Boolean(prev && prev.refVideo && prev.refVideo === cur.refVideo);
+    if (!sameRef) {
+      diffTimeRef.current = 0;
+      diffDurationRef.current = 0;
+      diffTargetTimeRef.current = null;
+      diffMediaRequestedRef.current = false;
+      if (refEl) { try { refEl.currentTime = 0; } catch {} }
+      if (candEl) { try { candEl.currentTime = 0; } catch {} }
+      setDiffMediaRequested(false);
+      setDiffLoading(false);
+      setDiffTime(0);
+      setDiffDuration(0);
+      return;
+    }
+
+    const savedTime = (refEl && prev.layout === diffCompareLayout && prev.open && refEl.readyState >= 1)
+      ? (refEl.currentTime || 0)
+      : (diffTimeRef.current || 0);
+    diffTimeRef.current = savedTime;
+    if (savedTime <= 0.01 && !diffMediaRequestedRef.current) {
+      diffTargetTimeRef.current = null;
+      setDiffLoading(false);
+      return;
+    }
+
+    diffTargetTimeRef.current = savedTime;
+    diffMediaRequestedRef.current = true;
+    setDiffMediaRequested(true);
+    setDiffTime(savedTime);
+    if (diffDurationRef.current > 0) setDiffDuration(diffDurationRef.current);
+
+    const refReady = syncDiffVideoEl(refEl, "ref", savedTime);
+    const candReady = syncDiffVideoEl(candEl, "cand", savedTime);
+    if (refReady && candReady) {
+      diffTargetTimeRef.current = null;
+      setDiffLoading(false);
+    } else {
+      setDiffLoading(true);
+    }
+  }, [sel, diffCompareLayout, diffSamplePick, diffCompareOpen]);
   const modalBoxRef = useRef(null);
   const modalTriggerRef = useRef(null);
   const [modalSwap, setModalSwap] = useState(false);
   // Plays the CSS exit on `el`, then commits the state change that unmounts it.
-  const closeWithExit = (el, ms, commit) => {
+  const closeWithExit = (el, commit) => {
     if (!el || !el.isConnected || scrollBehavior() === "instant") {
       commit();
       return;
     }
     if (el.dataset.closing) return;
-    el.dataset.closing = "true";
-    // Counts from the first painted frame, so a slow page still shows the exit.
-    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(commit, ms)));
+    const token = String(performance.now());
+    el.dataset.closing = token;
+    Promise.allSettled(el.getAnimations().map((a) => a.finished)).then(() => {
+      if (el.dataset.closing === token) commit();
+    });
+  };
+  const cancelExit = (el) => {
+    if (!el || !el.dataset.closing) return false;
+    delete el.dataset.closing;
+    return true;
   };
   const closeModal = () => {
-    closeWithExit(modalBoxRef.current, 150, () => setModal((cur) => (cur === modal ? null : cur)));
+    closeWithExit(modalBoxRef.current, () => setModal((cur) => (cur === modal ? null : cur)));
   };
   // The backdrop opens in the browser's top layer, above the header and outside page stacking.
   const [showInTopLayer] = useState(() => (el) => {
     if (el && typeof el.showPopover === "function" && !el.matches(":popover-open")) el.showPopover();
   });
   const openModal = (next, triggerEl) => {
+    if (modal === next && cancelExit(modalBoxRef.current)) return;
     setModalSwap(modal !== null);
     if (modal === null) {
       modalTriggerRef.current = triggerEl
@@ -1967,6 +3133,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     setModal(next);
   };
+  const isCoarsePointer = () =>
+    typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
   useEffect(() => {
     if (modal === null) {
       const trigger = modalTriggerRef.current;
@@ -1977,10 +3145,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       return;
     }
     if (modalBoxRef.current && !modalBoxRef.current.contains(document.activeElement)) {
-      const initialTarget = modalBoxRef.current.querySelector(
-        "input.sg-command-input, .sg-modal-close-btn, button:not(:disabled)"
-      );
-      if (initialTarget) initialTarget.focus();
+      const initialTarget = isCoarsePointer() || modal !== "env"
+        ? modalBoxRef.current
+        : (modalBoxRef.current.querySelector(
+            "input.sg-command-input, .sg-modal-close-btn, button:not(:disabled)"
+          ) || modalBoxRef.current);
+      if (initialTarget) initialTarget.focus({ preventScroll: true });
     }
     const onKey = (e) => {
       if (e.key === "Escape") {
@@ -2027,15 +3197,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     : config.runModes;
   const runModes = configuredRunModes || (isDynamic ? ["python"] : ["python", "docker"]);
   const [runMode, setRunMode] = useState(runModes[0]); // "python" | "docker"
-  const [builderScope, setBuilderScope] = useState("base");
+  const [builderServerOpen, setBuilderServerOpen] = useState(false);
   const [builderAdvanced, setBuilderAdvanced] = useState(false);
   const [openTopologySelect, setOpenTopologySelect] = useState(null);
   const [topologyActiveIdx, setTopologyActiveIdx] = useState(0);
-  const [topologyAlignEnd, setTopologyAlignEnd] = useState(false);
+  const [topologyAlignEnd, setTopologyAlignEnd] = useState(true);
   const [topologyPlaceTop, setTopologyPlaceTop] = useState(false);
   const [topologyMenuMaxH, setTopologyMenuMaxH] = useState(220);
   const topologyFieldRefs = useRef({});
   const topologyTriggerRefs = useRef({});
+  const rollIntentRef = useRef(null);
   const overflowObserversRef = useRef(new Map());
   const syncOverflowAttr = (el) => {
     if (!el || !el.parentElement) return;
@@ -2077,13 +3248,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const copyTimerRef = useRef(null);
   const curlCopyTimerRef = useRef(null);
   const benchCopyTimerRef = useRef(null);
-  const [serveExpanded, setServeExpanded] = useState(false);
-  const [requestExpanded, setRequestExpanded] = useState(false);
   const [builderHeadAddress, setBuilderHeadAddress] = useState("<head-node-ip>");
   const [builderNodeRank, setBuilderNodeRank] = useState(0);
   useEffect(() => {
-    if (!builderAdvanced || builderScope !== "base") setOpenTopologySelect(null);
-  }, [builderAdvanced, builderScope]);
+    if (!builderAdvanced) setOpenTopologySelect(null);
+  }, [builderAdvanced]);
   useEffect(() => {
     if (!openTopologySelect) return;
     const menuId = `${DEPLOYMENT_COMPONENT_ID}-topo-menu-${openTopologySelect}`;
@@ -2102,13 +3271,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const closeTopologySelect = () => {
     const key = openTopologySelect;
     const menu = document.getElementById(`${DEPLOYMENT_COMPONENT_ID}-topo-menu-${key}`);
-    closeWithExit(menu, 110, () => setOpenTopologySelect((cur) => (cur === key ? null : cur)));
+    closeWithExit(menu, () => setOpenTopologySelect((cur) => (cur === key ? null : cur)));
   };
   const syncTopologyMenuLayout = (key, optionCount) => {
     const trig = topologyTriggerRefs.current[key];
     if (!trig || typeof window === "undefined") return;
     const r = trig.getBoundingClientRect();
-    setTopologyAlignEnd(r.left + 220 > window.innerWidth - 16);
+    setTopologyAlignEnd(r.right >= 220 + 16);
     const nav = typeof document !== "undefined" ? document.getElementById("navbar") : null;
     const topSafe = Math.max(12, Math.ceil(nav ? Math.max(0, nav.getBoundingClientRect().bottom) : 0) + 8);
     // Menus stop above the floating assistant bar while it is on screen.
@@ -2157,14 +3326,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
   }, [openTopologySelect]);
   // Tapping a disabled option surfaces its reason under the row — hover-only
-  // tooltips never reach touch readers. {dim, reason}; each note clears only
-  // itself, so a newer note is never cut short by an older timer.
+  // tooltips never reach touch readers. Kept until the next valid selection so
+  // the layout never jumps back unexpectedly mid-read.
   const [blockedNote, setBlockedNote] = useState(null);
   const flashBlockedNote = (dim, reason) => {
-    const note = { dim, reason };
-    setBlockedNote(note);
-    setTimeout(() => setBlockedNote((cur) => (cur === note ? null : cur)), 4000);
+    setBlockedNote({ dim, reason });
   };
+  useEffect(() => {
+    setBlockedNote(null);
+  }, [sel]);
   useEffect(() => {
     if (builderNodeRank >= Number(sel.nodes || 1)) setBuilderNodeRank(0);
   }, [sel.nodes, builderNodeRank]);
@@ -2190,7 +3360,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   }, []);
 
   // ==== 5. Derived values ====
-  const s = makeStyles(isDark);
   const cell = commandBuilder
     ? commandBuilder.resolveDeployment(sel)
     : findCell(config.cells, sel);
@@ -2304,9 +3473,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       // Clicking the active thumb again withdraws the vote.
       const next = currentRating && currentRating.mine === vote ? "none" : vote;
       const startRev = refs.rev.current[votedId] || 0;
+      const expected = currentRating && {
+        ...currentRating,
+        mine: next === "none" ? null : next,
+        up: currentRating.up + (next === "up" ? 1 : 0) - (currentRating.mine === "up" ? 1 : 0),
+        down: currentRating.down + (next === "down" ? 1 : 0) - (currentRating.mine === "down" ? 1 : 0),
+      };
       refs.postInFlight.current[votedId] = true;
       setRatings((prev) => ({
         ...prev,
+        ...(expected ? { cache: { ...prev.cache, [votedId]: expected } } : {}),
         busyById: { ...prev.busyById, [votedId]: true },
         errorById: { ...prev.errorById, [votedId]: null },
       }));
@@ -2328,6 +3504,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         } else {
           setRatings((prev) => ({
             ...prev,
+            ...(currentRating ? { cache: { ...prev.cache, [votedId]: currentRating } } : {}),
             errorById: { ...prev.errorById, [votedId]: "Could not save vote." },
           }));
         }
@@ -2387,18 +3564,17 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     fetchRecipeRating(recipeId, true);
   }, [recipeId]);
   const renderUiIcon = (name, size) => {
-    const dimNum = size || 14;
-    const dim = String(dimNum);
-    const sw = name === "check"
-      ? (dimNum <= 13 ? "1.45" : "1.3")
-      : (dimNum <= 12 ? "1.35" : dimNum <= 13 ? "1.25" : "1.15");
+    const defaultSizes = { warning: 16, info: 16, book: 13, minus: 13, plus: 13, chevron: 13, "chevrons-up-down": 13, "chevrons-down-up": 13 };
+    const dim = size || defaultSizes[name] || 14;
+    const box = name === "up" || name === "down" ? 18 : 16;
     const svgProps = {
       width: dim,
       height: dim,
-      viewBox: "0 0 16 16",
+      viewBox: `0 0 ${box} ${box}`,
       fill: "none",
       stroke: "currentColor",
-      strokeWidth: sw,
+      // A 1.25px line at every size.
+      strokeWidth: Number(((1.25 * box) / dim).toFixed(3)),
       strokeLinecap: "round",
       strokeLinejoin: "round",
       style: { display: "block", flexShrink: 0 },
@@ -2406,7 +3582,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
     if (name === "up") {
       return (
-        <svg {...svgProps} viewBox="0 0 18 18" strokeWidth="1.5">
+        <svg {...svgProps}>
           <path d="M5.25 8.244C5.25 7.764 5.423 7.3 5.736 6.937L10 2C10.854 2.427 11.25 3.428 10.92 4.324L9.75 7.5H14.152C15.465 7.5 16.421 8.743 16.085 10.012L14.894 14.512C14.662 15.389 13.868 16 12.961 16H7.25C6.145 16 5.25 15.105 5.25 14" />
           <path d="M4.25 7.5H2.75C2.19772 7.5 1.75 7.94772 1.75 8.5V15C1.75 15.5523 2.19772 16 2.75 16H4.25C4.80228 16 5.25 15.5523 5.25 15V8.5C5.25 7.94772 4.80228 7.5 4.25 7.5Z" />
         </svg>
@@ -2414,7 +3590,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     if (name === "down") {
       return (
-        <svg {...svgProps} viewBox="0 0 18 18" strokeWidth="1.5">
+        <svg {...svgProps}>
           <path d="M5.25 9.756C5.25 10.236 5.423 10.7 5.736 11.063L10 16C10.854 15.573 11.25 14.572 10.92 13.676L9.75 10.5H14.152C15.465 10.5 16.421 9.257 16.085 7.988L14.894 3.488C14.662 2.611 13.868 2 12.961 2H7.25C6.145 2 5.25 2.895 5.25 4" />
           <path d="M4.25 2H2.75C2.19772 2 1.75 2.44772 1.75 3V9.5C1.75 10.0523 2.19772 10.5 2.75 10.5H4.25C4.80228 10.5 5.25 10.0523 5.25 9.5V3C5.25 2.44772 4.80228 2 4.25 2Z" />
         </svg>
@@ -2453,17 +3629,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     if (name === "close") {
       return (
-        <svg {...svgProps} width="14" height="14" strokeWidth="1.25">
+        <svg {...svgProps}>
           <path d="M4.25 4.25 11.75 11.75" />
           <path d="M11.75 4.25 4.25 11.75" />
         </svg>
       );
     }
     if (name === "warning") {
-      const wNum = size || 16;
-      const wSize = String(wNum);
       return (
-        <svg {...svgProps} width={wSize} height={wSize} strokeWidth={wNum <= 13 ? "1.25" : "1.15"}>
+        <svg {...svgProps}>
           <path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
           <path d="M8 6.55v2.75" />
           <circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" />
@@ -2471,10 +3645,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       );
     }
     if (name === "info") {
-      const iNum = size || 16;
-      const iSize = String(iNum);
       return (
-        <svg {...svgProps} width={iSize} height={iSize} strokeWidth={iNum <= 13 ? "1.25" : "1.15"}>
+        <svg {...svgProps}>
           <circle cx="8" cy="8" r="5.25" />
           <path d="M8 7.55v3" />
           <circle cx="8" cy="5.5" r="0.68" fill="currentColor" stroke="none" />
@@ -2482,20 +3654,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       );
     }
     if (name === "book") {
-      const bNum = size || 13;
-      const bSize = String(bNum);
       return (
-        <svg {...svgProps} width={bSize} height={bSize} strokeWidth={bNum <= 12 ? "1.35" : "1.2"}>
+        <svg {...svgProps}>
           <path d="M3.25 12.25A1.5 1.5 0 0 1 4.75 10.75h8" />
           <path d="M4.75 2.5h8v11h-8a1.5 1.5 0 0 1-1.5-1.5v-8a1.5 1.5 0 0 1 1.5-1.5Z" />
         </svg>
       );
     }
     if (name === "arrow-right") {
-      const aNum = size || 14;
-      const aSize = String(aNum);
       return (
-        <svg {...svgProps} width={aSize} height={aSize} strokeWidth={aNum <= 12 ? "1.35" : aNum <= 13 ? "1.25" : "1.15"}>
+        <svg {...svgProps}>
           <path d="M2.75 8h10.5" />
           <path d="M9.5 4.25 13.25 8 9.5 11.75" />
         </svg>
@@ -2510,49 +3678,39 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       );
     }
     if (name === "minus") {
-      const mNum = size || 13;
-      const mSize = String(mNum);
       return (
-        <svg {...svgProps} width={mSize} height={mSize} strokeWidth={mNum <= 12 ? "1.45" : "1.3"}>
+        <svg {...svgProps}>
           <path d="M3.5 8h9" />
         </svg>
       );
     }
     if (name === "plus") {
-      const pNum = size || 13;
-      const pSize = String(pNum);
       return (
-        <svg {...svgProps} width={pSize} height={pSize} strokeWidth={pNum <= 12 ? "1.45" : "1.3"}>
+        <svg {...svgProps}>
           <path d="M8 3.5v9" />
           <path d="M3.5 8h9" />
         </svg>
       );
     }
     if (name === "chevrons-up-down") {
-      const cNum = size || 13;
-      const cSize = String(cNum);
       return (
-        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+        <svg {...svgProps}>
           <path d="M5.2 5.75 8 2.95l2.8 2.8" />
           <path d="M5.2 10.25 8 13.05l2.8-2.8" />
         </svg>
       );
     }
     if (name === "chevrons-down-up") {
-      const cNum = size || 13;
-      const cSize = String(cNum);
       return (
-        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+        <svg {...svgProps}>
           <path d="M5.2 3.15 8 6.15l2.8-3" />
           <path d="M5.2 12.85 8 9.85l2.8 3" />
         </svg>
       );
     }
     if (name === "chevron") {
-      const cNum = size || 13;
-      const cSize = String(cNum);
       return (
-        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+        <svg {...svgProps}>
           <path d="M4.5 6.25 8 9.75l3.5-3.5" />
         </svg>
       );
@@ -2591,7 +3749,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           <span>Copied</span>
         </span>
         {isFailed && (
-          <span style={{ ...s.copyLabelItem, color: isDark ? "#fca5a5" : "#b91c1c" }}>
+          <span style={{ ...s.copyLabelItem, color: "var(--sg-err-ink)" }}>
             {renderUiIcon("warning", 14)}
             <span>Failed</span>
           </span>
@@ -2601,6 +3759,33 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   };
 
   const castVote = (vote) => ratingActions.castVote(recipeId, vote, rating, ratingBusy, recipeFingerprint);
+  // This card owns rating state and requests. The Playground mirrors the row
+  // from this broadcast and sends its votes back here, so both cards agree.
+  const playgroundVoteRef = useRef(null);
+  playgroundVoteRef.current = (id, vote) => (id && id === recipeId ? castVote(vote) : null);
+  useEffect(() => {
+    const onVote = (e) => {
+      const { recipeId: id, vote } = (e && e.detail) || {};
+      if (vote === "up" || vote === "down") playgroundVoteRef.current(id, vote);
+    };
+    window.addEventListener("sglang-recipe-rating-vote", onVote);
+    return () => {
+      window.removeEventListener("sglang-recipe-rating-vote", onVote);
+      window.__sglangRecipeRating = null;
+    };
+  }, []);
+  useEffect(() => {
+    const detail = {
+      recipeId,
+      recipeFingerprint,
+      rating,
+      available: ratingAvailable,
+      busy: ratingBusy,
+      error: ratingError,
+    };
+    window.__sglangRecipeRating = detail;
+    window.dispatchEvent(new CustomEvent("sglang-recipe-rating-updated", { detail }));
+  }, [recipeId, recipeFingerprint, rating, ratingAvailable, ratingBusy, ratingError]);
 
   // Pin the calculator-computed ratio into the rendered command (before the
   // host/port tail); cells themselves stay ratio-free. Cells sizing the pool
@@ -2684,9 +3869,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   // Anchor links render as scrollIntoView buttons so the selection hash is preserved.
   const renderWarn = (text) => {
     const out = [];
-    const re = /\[([^\]]+)\]\((#[^)]+|https:\/\/[^)]+)\)|`([^`]+)`/g;
+    const re = /\[([^\]]+)\]\((#[^)]+|https:\/\/[^)]+)\)|\x60([^\x60]+)\x60/g;
     const linkStyle = {
-      color: isDark ? "#FDBA74" : "#C2410C",
+      color: "var(--sg-link)",
       fontWeight: 600,
       textDecoration: "underline",
       textUnderlineOffset: "0.34em",
@@ -2743,7 +3928,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const curlText = interpolate(curlTemplate || "",
     cell && cell.pd && cell.router ? { ...env, CURL_PORT: String(cell.router.port) } : env, modelName);
   const hwGroups = buildHardwareGroups();
-  const benchEntry = benchmarks ? findBenchmark(benchmarks, sel) : null;
+  const benchEntry = benchmarks && !benchmarks.kind ? findBenchmark(benchmarks, sel) : null;
 
   // Overlay dims have no cells to constrain them, so an option is selectable
   // unless it says otherwise; only match dims get the grey-out scan.
@@ -2965,9 +4150,73 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     if (value !== Number(currentValue)) commit(value);
   };
 
-  const renderBuilderNumberInput = ({ identity, value, min, max, label, disabled, onCommit }) => (
+  // Draws a rolling copy of a number over its input. Only a pointer press on
+  // plus or minus arms it; typing, keyboard activation, and resets stay instant.
+  const armRoll = (event, identity, trend) => {
+    rollIntentRef.current = event.detail > 0 ? { identity, trend } : null;
+  };
+  const paintRoll = (el, identity, value) => {
+    if (!el) return;
+    const next = String(value);
+    const prev = el.dataset.value;
+    const intent = rollIntentRef.current;
+    const trend = intent && intent.identity === identity ? intent.trend : 0;
+    if (trend) rollIntentRef.current = null;
+    if (prev === next) return;
+    el.dataset.value = next;
+    const host = el.parentElement;
+    const stop = () => {
+      el.replaceChildren();
+      if (host) delete host.dataset.rolling;
+    };
+    if (prev === undefined || !trend || scrollBehavior() === "instant") {
+      stop();
+      return;
+    }
+    const cell = (strip, slot, digit) => {
+      const node = [...strip.children].find((c) => c.dataset.slot === String(slot))
+        || strip.appendChild(document.createElement("span"));
+      node.dataset.slot = String(slot);
+      node.style.top = `${slot * 100}%`;
+      node.textContent = digit;
+    };
+    const place = (digit) => {
+      const strip = document.createElement("span");
+      strip.dataset.slot = "0";
+      cell(strip, 0, digit);
+      const wrap = document.createElement("span");
+      wrap.append(strip);
+      return wrap;
+    };
+    if (!el.childElementCount) el.append(...[...prev].map(place));
+    while (el.childElementCount < next.length) el.prepend(place(""));
+    if (host) host.dataset.rolling = "true";
+    // Reading layout gives a new strip a starting frame before transitioning.
+    el.getBoundingClientRect();
+    const digits = next.padStart(el.childElementCount, " ");
+    [...el.children].forEach((wrap, index) => {
+      const strip = wrap.firstElementChild;
+      const slot = Number(strip.dataset.slot);
+      const digit = digits[index].trim();
+      const shown = [...strip.children].find((c) => c.dataset.slot === String(slot));
+      if (shown && shown.textContent === digit) return;
+      cell(strip, slot + trend, digit);
+      strip.dataset.slot = String(slot + trend);
+    });
+    requestAnimationFrame(() => {
+      for (const { firstElementChild: strip } of el.children) {
+        strip.style.transform = `translateY(${Number(strip.dataset.slot) * -100}%)`;
+      }
+      Promise.allSettled(el.getAnimations({ subtree: true }).map((a) => a.finished)).then(() => {
+        if (!el.getAnimations({ subtree: true }).length) stop();
+      });
+    });
+  };
+
+  const renderBuilderNumberInput = ({ identity, value, min, max, label, disabled, className, onCommit }) => (
     <input
       key={identity}
+      className={className}
       ref={(el) => {
         if (!el) return;
         const canonical = `${value}|${min}|${max}|${disabled ? 1 : 0}`;
@@ -2987,6 +4236,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       defaultValue={value}
       aria-label={label}
       onFocus={(event) => event.currentTarget.select()}
+      onMouseUp={(event) => event.preventDefault()}
       onBlur={(event) => commitBuilderNumber(
         event,
         value,
@@ -3005,20 +4255,45 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     />
   );
 
+  const validResourceValues = (key, selection) => {
+    if (!commandBuilder) return [];
+    const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 1 };
+    if (typeof bounds.disabledWhen === "function" && bounds.disabledWhen(selection)) {
+      return [Number(bounds.disabledValue ?? selection[key] ?? bounds.min ?? 1)];
+    }
+    const declared = typeof bounds.allowedValues === "function"
+      ? bounds.allowedValues(selection)
+      : (bounds.allowedValues || []);
+    const candidates = declared.length
+      ? declared
+      : Array.from(
+          { length: Math.max(0, Number(bounds.max) - Number(bounds.min) + 1) },
+          (_, i) => Number(bounds.min) + i,
+        );
+    const valid = candidates.filter((v) => {
+      const next = normalizeBuilderSelection({ ...selection, [key]: v, topology_mode: "auto" });
+      return !(commandBuilder.resolveDeployment(next)?.builder?.errors || []).length;
+    });
+    return valid.length ? valid : candidates;
+  };
+
   const updateBuilderResource = (key, delta) => {
     if (!commandBuilder) return;
     const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 8 };
     setSel((prev) => {
       if (typeof bounds.disabledWhen === "function" && bounds.disabledWhen(prev)) return prev;
-      const values = typeof bounds.allowedValues === "function"
-        ? bounds.allowedValues(prev)
-        : (bounds.allowedValues || []);
+      const values = validResourceValues(key, prev);
       const current = Number(prev[key]);
-      const value = values.length
-        ? values[Math.max(0, Math.min(values.length - 1,
-            values.findIndex((candidate) => candidate === current) + delta))]
-        : Math.min(bounds.max, Math.max(bounds.min, current + delta));
-      return normalizeBuilderSelection({ ...prev, [key]: value, topology_mode: "auto" });
+      let idx = values.indexOf(current);
+      if (idx < 0) {
+        idx = delta > 0
+          ? values.findIndex((v) => v > current)
+          : values.findLastIndex((v) => v < current);
+        const value = idx >= 0 ? values[idx] : (delta > 0 ? values[values.length - 1] : values[0]);
+        return normalizeBuilderSelection({ ...prev, [key]: value, topology_mode: "auto" });
+      }
+      const nextIdx = Math.max(0, Math.min(values.length - 1, idx + delta));
+      return normalizeBuilderSelection({ ...prev, [key]: values[nextIdx], topology_mode: "auto" });
     });
   };
 
@@ -3029,18 +4304,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 8 };
     setSel((prev) => {
       if (typeof bounds.disabledWhen === "function" && bounds.disabledWhen(prev)) return prev;
-      const values = typeof bounds.allowedValues === "function"
-        ? bounds.allowedValues(prev)
-        : (bounds.allowedValues || []);
+      const values = validResourceValues(key, prev);
       const bounded = Math.min(bounds.max, Math.max(bounds.min, value));
       return normalizeBuilderSelection({
-      ...prev,
-      [key]: values.length
-        ? values.reduce((closest, candidate) =>
-            Math.abs(candidate - bounded) < Math.abs(closest - bounded) ? candidate : closest,
-          values[0])
-        : bounded,
-      topology_mode: "auto",
+        ...prev,
+        [key]: values.length
+          ? values.reduce((closest, candidate) =>
+              Math.abs(candidate - bounded) < Math.abs(closest - bounded) ? candidate : closest,
+            values[0])
+          : bounded,
+        topology_mode: "auto",
       });
     });
   };
@@ -3146,7 +4419,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const describeCurlFooter = (template, text, routedPort) => {
     const raw = String(template || "");
     const usesHost = /\{\{CURL_HOST\}\}/.test(raw);
-    const portVarMatch = raw.match(/\{\{(CURL_DECODE_PORT|CURL_PORT)\}\}/);
+    const portVarMatch = raw.match(/\{\{(CURL_DECODE_PORT|CURL_PORT|ASCEND_1214_PORT)\}\}/);
     const portVar = portVarMatch ? portVarMatch[1] : null;
     if (usesHost && portVar && (routedPort == null || portVar !== "CURL_PORT")) {
       return { kind: "host-and-port", portVar };
@@ -3315,7 +4588,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       ];
 
   if (commandBuilder) {
-    const scopeLabel = { base: "Setup", serve: "Server", request: "Request" };
     const scopedDims = (scope) => overlayDimSpecs.filter((dim) => {
       if ((dim.scope || "base") !== scope) return false;
       if (dim.kind === "number") {
@@ -3334,8 +4606,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const verification = builderMeta.verification || {};
     const scopeIsVerified = (scope) => scopedDims(scope).every((dim) => {
       const option = (dim.options || []).find((entry) => entry.id === sel[dim.id]);
-      // A pick whose `soft` predicate is active is by definition outside the
-      // verified matrix — the scope badge must not keep reading Verified.
+      // A pick whose soft predicate is active is outside the verified matrix,
+      // so the scope badge must not keep reading Verified.
       if (option && optionSoft(option, sel)) return false;
       const predicate = option?.verifiedWhen ?? dim.verifiedWhen;
       return typeof predicate === "function" ? !!predicate(sel) : predicate !== false;
@@ -3346,15 +4618,10 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const requestStatus = invalid
       ? "error"
       : (scopeIsVerified("request") ? (verification.request || verifyStatus) : "unverified");
-    const statusText = (status) => ({
-      verified: "Verified",
-      unverified: "Unverified",
-      "in-progress": "Verification in progress",
-      error: "Invalid configuration",
-    }[status] || "Unverified");
     const selectedOption = (dim) => (dim.options || []).find((option) => option.id === sel[dim.id]);
     const hardwareLabel = hwGroups.flatMap((group) => group.items)
       .find((hardware) => hardware.id === sel.hw)?.label || sel.hw.toUpperCase();
+    const selectedHwDesc = hwGroups.flatMap((g) => g.items).find((item) => item.id === sel.hw)?.description || "";
     const recommendedRecipe = recommendedBuilderRecipe(sel.hw, sel);
     const recommendedIsVerified = !!recommendedRecipe && !recommendedRecipe.unverified
       && (typeof recommendedRecipe.verifiedWhen !== "function" || recommendedRecipe.verifiedWhen(sel));
@@ -3370,6 +4637,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           || String(sel[dim.id]) === String(expected)
           || (sel[dim.id] === "auto" && (dim.id === "placement" || dim.default === "auto"));
       });
+    const recGpus = recommendedRecipe
+      ? Number(recommendedRecipe.nodes) * Number(recommendedRecipe.gpus_per_node)
+      : 0;
 
     const restoreRecommendedRecipe = () => {
       if (!recommendedRecipe) return;
@@ -3391,374 +4661,167 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
     const cleanBuilderText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
 
-    const renderBuilderChoice = (item, dim) => {
-      const checked = sel[dim.id] === item.id;
-      const disabled = !isEnabled(dim.id, item.id);
-      const soft = !disabled && optionSoft(item, sel);
-      const reason = disabled
-        ? item.disableReason || "Not available for this configuration"
-        : soft
-          ? item.softReason || "Runs, but this combination is not a verified recipe yet."
-          : "";
-      // aria-disabled instead of the disabled attribute: the control stays
-      // focusable and hoverable, so the reason is reachable by tooltip, by
-      // keyboard, and by the tap-feedback note below the row.
-      return (
-        <button
-          key={item.id}
-          type="button"
-          className="sgd-builder-choice"
-          data-selected={checked ? "true" : "false"}
-          data-blocked={disabled ? "true" : undefined}
-          data-soft={soft ? "true" : undefined}
-          aria-disabled={disabled}
-          aria-pressed={checked}
-          title={reason}
-          onClick={() => {
-            if (disabled) { flashBlockedNote(dim.id, reason); return; }
-            handleSelect(dim.id, item.id);
-          }}
-        >
-          <span className="sgd-builder-choice-dot" aria-hidden="true" />
-          <span>{cleanBuilderText(item.label)}</span>
-          {item.subtitle && <small>{renderAutoParenthetical(cleanBuilderText(item.subtitle))}</small>}
-        </button>
-      );
-    };
+    const validNodes = validResourceValues("nodes", sel);
+    const validGpus = validResourceValues("gpus_per_node", sel);
+    const showNodesStepper = validNodes.length > 1;
+    const showGpusStepper = validGpus.length > 1;
+    const hasResourceControls = showNodesStepper || showGpusStepper;
+    const activeFactors = [
+      Number(topology.tp_size) > 1 && `TP ${topology.tp_size}`,
+      Number(topology.ulysses_degree) > 1 && `Ulysses ${topology.ulysses_degree}`,
+      Number(topology.ring_degree) > 1 && `Ring ${topology.ring_degree}`,
+    ].filter(Boolean);
+    const activeTopoText = activeFactors.join(", ");
+    const deviceLabel = config.hardware?.find((hw) => hw.id === sel.hw)?.vendor === "npu" ? "NPU" : "GPU";
+    const fixedResourceLabel = [
+      `${totalGpus} ${deviceLabel}${totalGpus === 1 ? "" : "s"}`,
+      ...activeFactors,
+    ].join(", ");
+    const showTopologyToggle = hasResourceControls || totalGpus > 1;
+    const topoPanelId = `${DEPLOYMENT_COMPONENT_ID}-topo-panel`;
+    const serverPanelId = `${DEPLOYMENT_COMPONENT_ID}-server-options`;
 
-    const renderBuilderDimension = (dim) => {
-      const currentOption = selectedOption(dim);
-      const dimDesc = cleanBuilderText(dim.description);
-      const optionDesc = cleanBuilderText(currentOption?.description);
-      const showOptionDesc = Boolean(optionDesc && optionDesc !== dimDesc);
-      const isCurrentSoft = Boolean(currentOption && optionSoft(currentOption, sel));
-      const softNoteText = isCurrentSoft
-        ? (cleanBuilderText(
-            typeof currentOption.softReason === "function"
-              ? currentOption.softReason(sel)
-              : currentOption.softReason
-          ) || "Not verified yet for this hardware configuration.")
-        : "";
-      return (
-        <section className="sgd-builder-section sgd-builder-row-section" key={dim.id}>
-          <div className="sgd-builder-section-heading">
-            <span>{dim.title}</span>
-          </div>
-          <div className="sgd-builder-row-body">
-            <div
-              className="sgd-builder-choice-grid"
-              data-has-subtitles={visibleOptions(dim, sel).some((option) => Boolean(option.subtitle)) ? "true" : "false"}
-            >
-              {visibleOptions(dim, sel).map((option) => renderBuilderChoice(option, dim))}
-            </div>
-            {blockedNote && blockedNote.dim === dim.id && (
-              <p className="sgd-builder-blocked-note" role="status">
-                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
-                <span>{blockedNote.reason}</span>
-              </p>
-            )}
-            {(isCurrentSoft || dimDesc || showOptionDesc || dim.learnMore || dim.docsHref) && (
-              <div className="sgd-builder-row-note">
-                {isCurrentSoft && <p className="sgd-builder-soft-note">{softNoteText}</p>}
-                {dimDesc && <p>{dimDesc}</p>}
-                {showOptionDesc && <p>{optionDesc}</p>}
-                {(dim.learnMore || dim.docsHref) && (
-                  <div className="sgd-builder-row-links">
-                    {dim.learnMore && (
-                      <a href={dim.learnMore}>
-                        {renderUiIcon("info", 12)}
-                        Learn more
-                      </a>
-                    )}
-                    {dim.docsHref && (
-                      <a href={dim.docsHref}>
-                        {renderUiIcon("book", 12)}
-                        SGLang docs
-                      </a>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </section>
-      );
-    };
-
-    const renderStepper = (key, label, detail) => {
+    const renderResourceStepper = (key, label, validValues) => {
       const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 8 };
       const disabled = typeof bounds.disabledWhen === "function" && bounds.disabledWhen(sel);
+      const current = Number(sel[key]);
+      const minValid = validValues.length ? validValues[0] : bounds.min;
+      const maxValid = validValues.length ? validValues[validValues.length - 1] : bounds.max;
+      const identity = `resource-${key}`;
       return (
-        <div className="sgd-builder-stepper-field">
-          <div>
-            <span>{label}</span>
-            {detail && <small>{detail}</small>}
-          </div>
-          <div className="sgd-builder-stepper" aria-label={label}>
+        <div className="sg-dep-stepper-field">
+          <span className="sg-dep-stepper-label">{label}</span>
+          <div className="sg-dep-stepper" role="group" aria-label={label}>
             <button
               type="button"
               aria-label={`Decrease ${label}`}
-              disabled={disabled || Number(sel[key]) <= bounds.min}
-              onClick={() => updateBuilderResource(key, -1)}
-            >{renderUiIcon("minus", 12)}</button>
+              disabled={disabled || current <= minValid}
+              onClick={(event) => {
+                armRoll(event, identity, -1);
+                updateBuilderResource(key, -1);
+              }}
+            >{renderUiIcon("minus", 11)}</button>
             {renderBuilderNumberInput({
-              identity: `resource-${key}`,
+              identity,
               value: sel[key],
-              min: bounds.min,
-              max: bounds.max,
+              min: minValid,
+              max: maxValid,
               label,
               disabled,
               onCommit: (value) => setBuilderResource(key, value),
             })}
+            <i
+              className="sg-num-roll"
+              aria-hidden="true"
+              ref={(el) => paintRoll(el, identity, sel[key])}
+            />
             <button
               type="button"
               aria-label={`Increase ${label}`}
-              disabled={disabled || Number(sel[key]) >= bounds.max}
-              onClick={() => updateBuilderResource(key, 1)}
-            >{renderUiIcon("plus", 12)}</button>
+              disabled={disabled || current >= maxValid}
+              onClick={(event) => {
+                armRoll(event, identity, 1);
+                updateBuilderResource(key, 1);
+              }}
+            >{renderUiIcon("plus", 11)}</button>
           </div>
         </div>
       );
     };
 
-    const renderBaseScope = () => (
-      <div className="sgd-builder-scope-panel" data-scope="base">
-        <section className="sgd-builder-section sgd-builder-row-section">
-          <div className="sgd-builder-section-heading"><span>Hardware</span></div>
-          <div className="sgd-builder-row-body">
-            <div className="sgd-builder-hardware-grid">
-              {hwGroups.flatMap((group) => group.items).map((item) => {
-                const selected = sel.hw === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className="sgd-builder-hardware"
-                    data-selected={selected ? "true" : "false"}
-                    aria-pressed={selected}
-                    onClick={() => handleSelect("hw", item.id)}
-                  >
-                    <span className="sgd-builder-choice-dot" aria-hidden="true" />
-                    <span className="sgd-builder-hw-line">
-                      <strong>{cleanBuilderText(item.label)}</strong>
-                      {cleanBuilderText(item.subtitle) ? <small>{cleanBuilderText(item.subtitle)}</small> : null}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </section>
-        {recommendedRecipe && (
-          <section className="sgd-builder-recipe">
-            <div>
-              {/* Derived marks an estimated hardware recipe; an untested
-                  request does not turn a measured server into an estimate. */}
-              <span>{recommendedRecipe.unverified ? "Derived recipe" : "Recommended recipe"} / {hardwareLabel}</span>
-              <strong>
-                {[
-                  `${recommendedRecipe.nodes * recommendedRecipe.gpus_per_node} GPU${recommendedRecipe.nodes * recommendedRecipe.gpus_per_node === 1 ? "" : "s"}`,
-                  recommendedRecipe.tp_size > 1 && `TP ${recommendedRecipe.tp_size}`,
-                  `Ulysses ${recommendedRecipe.ulysses_degree}`,
-                  recommendedRecipe.ring_degree > 1 && `Ring ${recommendedRecipe.ring_degree}`,
-                  overlayDimSpecs.find((dim) => dim.id === "placement")?.options
-                    ?.find((option) => option.id === recommendedRecipe.placement)?.label
-                    || { resident: "Resident", fsdp: "FSDP", offload: "Offload" }[recommendedRecipe.placement],
-                ].filter(Boolean).join(", ")}
-              </strong>
-            </div>
-            <div>
-              {recommendedInUse
-                ? renderStatus(recommendedIsVerified ? "verified" : "unverified")
-                : <button type="button" className="sgd-builder-text-action" onClick={restoreRecommendedRecipe}>{renderUiIcon("check", 14)}<span>{recommendedIsVerified ? "Use verified recipe" : "Apply recipe"}</span></button>}
-            </div>
-          </section>
-        )}
-
-        <section className="sgd-builder-section sgd-builder-row-section">
-          <div className="sgd-builder-section-heading">
-            <span>Resources</span>
-            <small>{cleanBuilderText(builderMeta.topologySummary || "No valid topology")}</small>
-          </div>
-          <div className="sgd-builder-row-body">
-            <div className="sgd-builder-resource-grid">
-              {renderStepper("nodes", "Nodes")}
-              {renderStepper("gpus_per_node", "GPUs / node")}
-            </div>
-            {Number(sel.nodes) > 1 && (
-              <p className="sgd-builder-resource-summary">
-                {sel.nodes} nodes × {sel.gpus_per_node} {hardwareLabel} = {totalGpus} GPUs
-              </p>
+    const renderBuilderOption = (item, dim, stacked = false) => {
+      const checked = sel[dim.id] === item.id;
+      const disabled = !isEnabled(dim.id, item.id);
+      const soft = !disabled && optionSoft(item, sel);
+      const rawReason = item.disableReason ?? item.disabledReason;
+      const reason = disabled
+        ? ((typeof rawReason === "function" ? rawReason(sel) : rawReason) || "Not available for this configuration")
+        : soft
+          ? ((typeof item.softReason === "function" ? item.softReason(sel) : item.softReason)
+            || "Runs, but this combination is not a verified recipe yet.")
+          : "";
+      const baseStyle = stacked ? s.stackedChoiceBase : s.hwChoiceBase;
+      return (
+        <label
+          key={item.id}
+          className="sg-command-visualizer-choice"
+          role="radio"
+          aria-checked={checked}
+          aria-disabled={disabled}
+          data-soft={soft ? "true" : undefined}
+          tabIndex={disabled ? -1 : (checked ? 0 : -1)}
+          style={{
+            ...baseStyle,
+            ...(checked ? s.checked : {}),
+            ...(disabled ? (checked ? { cursor: "default" } : s.disabled) : {}),
+          }}
+          title={reason}
+          onClick={(e) => {
+            if (disabled) {
+              e.preventDefault();
+              if (!checked && reason) flashBlockedNote(dim.id, reason);
+              return;
+            }
+            handleSelect(dim.id, item.id);
+          }}
+          onKeyDown={(e) => {
+            if (disabled) return;
+            if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowUp") {
+              const scope = e.currentTarget.closest('[role="radiogroup"]');
+              if (!scope) return;
+              const radios = [...scope.querySelectorAll('[role="radio"][aria-disabled="false"]')];
+              const pos = radios.indexOf(e.currentTarget);
+              if (pos < 0 || radios.length < 2) return;
+              e.preventDefault();
+              const delta = (e.key === "ArrowRight" || e.key === "ArrowDown") ? 1 : -1;
+              const target = radios[(pos + delta + radios.length) % radios.length];
+              if (target) {
+                target.focus();
+                target.click();
+              }
+              return;
+            }
+            if (e.key !== "Enter" && e.key !== " ") return;
+            e.preventDefault();
+            handleSelect(dim.id, item.id);
+          }}
+        >
+          <input type="radio" checked={checked} disabled={disabled} readOnly style={{ display: "none" }} />
+          <span style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
+            {soft && (
+              <span
+                className="sg-dep-soft-dot"
+                aria-hidden="true"
+                style={{
+                  width: "6px",
+                  height: "6px",
+                  borderRadius: "50%",
+                  flexShrink: 0,
+                  background: checked ? "rgba(255,255,255,0.85)" : "#f59e0b",
+                }}
+              />
             )}
-            <button
-              type="button"
-              className="sgd-builder-text-action sgd-builder-topology-toggle"
-              aria-expanded={builderAdvanced}
-              onClick={() => setBuilderAdvanced((open) => !open)}
-            >
-              <span>Advanced topology</span>
-              <span className="sgd-builder-topology-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
-            </button>
-            {builderAdvanced && (
-              <div className="sgd-builder-advanced">
-                <p>Auto uses an exact verified recipe when one exists. Manual values are allowed when the model constraints remain valid.</p>
-                <div className="sgd-builder-topology-inputs">
-                  {[
-                    ["tp_size", "Tensor parallel", [1, 2, 4, 8]],
-                    ["ulysses_degree", "Ulysses", [1, 2, 4, 8, 16]],
-                    ["ring_degree", "Ring", [1, 2, 4, 8]],
-                  ].map(([key, label, values]) => {
-                    const currentVal = Number(sel.topology_mode === "manual" ? sel[key] : (topology[key] || 1));
-                    const isOpen = openTopologySelect === key;
-                    const labelId = `${DEPLOYMENT_COMPONENT_ID}-topo-label-${key}`;
-                    const menuId = `${DEPLOYMENT_COMPONENT_ID}-topo-menu-${key}`;
-                    const selectedIdx = Math.max(0, values.indexOf(currentVal));
-                    const openMenu = (startIdx) => {
-                      syncTopologyMenuLayout(key, values.length);
-                      setTopologyActiveIdx(Math.max(0, startIdx));
-                      setOpenTopologySelect(key);
-                    };
-                    const chooseValue = (value) => {
-                      editBuilderTopology(key, value);
-                      closeTopologySelect();
-                      const trigger = topologyTriggerRefs.current[key];
-                      if (trigger && typeof trigger.focus === "function") trigger.focus();
-                    };
-                    return (
-                      <div
-                        key={key}
-                        className="sgd-builder-topology-field"
-                        data-open={isOpen ? "true" : "false"}
-                        ref={(el) => { topologyFieldRefs.current[key] = el; }}
-                      >
-                        <span
-                          id={labelId}
-                          className="sgd-builder-topology-label"
-                          onClick={() => {
-                            const trigger = topologyTriggerRefs.current[key];
-                            if (trigger) trigger.focus();
-                            if (isOpen) closeTopologySelect();
-                            else openMenu(selectedIdx);
-                          }}
-                        >{label}</span>
-                        <div className="sgd-builder-select-wrap">
-                          <button
-                            type="button"
-                            ref={(el) => { topologyTriggerRefs.current[key] = el; }}
-                            className="sgd-builder-select-trigger"
-                            role="combobox"
-                            aria-haspopup="listbox"
-                            aria-expanded={isOpen}
-                            aria-controls={isOpen ? menuId : undefined}
-                            aria-labelledby={labelId}
-                            aria-activedescendant={isOpen ? `${menuId}-opt-${topologyActiveIdx}` : undefined}
-                            onClick={() => {
-                              if (isOpen) closeTopologySelect();
-                              else openMenu(selectedIdx);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                                e.preventDefault();
-                                if (!isOpen) {
-                                  openMenu(selectedIdx);
-                                } else {
-                                  const delta = e.key === "ArrowDown" ? 1 : -1;
-                                  setTopologyActiveIdx((idx) => (idx + delta + values.length) % values.length);
-                                }
-                              } else if (e.key === "Home" && isOpen) {
-                                e.preventDefault();
-                                setTopologyActiveIdx(0);
-                              } else if (e.key === "End" && isOpen) {
-                                e.preventDefault();
-                                setTopologyActiveIdx(values.length - 1);
-                              } else if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                if (!isOpen) openMenu(selectedIdx);
-                                else chooseValue(values[topologyActiveIdx] ?? currentVal);
-                              } else if (e.key === "Tab" && isOpen) {
-                                setOpenTopologySelect(null);
-                              }
-                            }}
-                          >
-                            <span className="sgd-builder-select-value">{currentVal}</span>
-                            <span className="sgd-builder-select-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
-                          </button>
-                          {isOpen && (
-                            <div
-                              id={menuId}
-                              role="listbox"
-                              aria-labelledby={labelId}
-                              className="sgd-builder-select-menu"
-                              data-align={topologyAlignEnd ? "end" : "start"}
-                              data-placement={topologyPlaceTop ? "top" : "bottom"}
-                              style={{ maxHeight: `${topologyMenuMaxH}px` }}
-                            >
-                              {values.map((value, idx) => {
-                                const active = value === currentVal;
-                                const highlighted = idx === topologyActiveIdx;
-                                return (
-                                  <button
-                                    key={value}
-                                    id={`${menuId}-opt-${idx}`}
-                                    type="button"
-                                    role="option"
-                                    tabIndex={-1}
-                                    aria-selected={active}
-                                    data-highlighted={highlighted ? "true" : "false"}
-                                    className="sgd-builder-select-option"
-                                    onMouseEnter={() => setTopologyActiveIdx(idx)}
-                                    onMouseDown={(e) => e.preventDefault()}
-                                    onClick={() => chooseValue(value)}
-                                  >
-                                    <span>{value}</span>
-                                    {active && <span className="sgd-builder-select-check" aria-hidden="true">{renderUiIcon("check")}</span>}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-                <button
-                  type="button"
-                  className="sgd-builder-text-action"
-                  disabled={sel.topology_mode === "auto"}
-                  onClick={() => setSel((prev) => normalizeBuilderSelection({ ...prev, topology_mode: "auto" }))}
-                >{renderUiIcon("reset", 14)}<span>Use automatic topology</span></button>
-              </div>
-            )}
-            {(errors.length > 0 || warnings.length > 0) && (
-              <div className="sgd-builder-messages" data-state={errors.length ? "error" : "warning"}>
-                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
-                <div className="sgd-builder-messages-body">
-                  {(errors.length ? errors : warnings).map((message, index) => <p key={index}>{message}</p>)}
-                </div>
-              </div>
-            )}
-          </div>
-        </section>
+            <span>{cleanBuilderText(item.label)}</span>
+          </span>
+          {item.subtitle && (
+            <small style={{ ...s.hwSubtitle, ...(checked ? { color: "#ffffff" } : {}) }}>
+              {renderAutoParenthetical(cleanBuilderText(item.subtitle))}
+            </small>
+          )}
+        </label>
+      );
+    };
 
-        {baseDims.map(renderBuilderDimension)}
-      </div>
-    );
-
-    const renderUnifiedRow = (dim) => {
+    const renderBuilderRow = (dim, separated = true) => {
       if (!dim) return null;
-      const options = visibleOptions(dim, sel);
+      const options = dim.kind === "number" ? [] : visibleOptions(dim, sel);
       const currentOption = selectedOption(dim);
-      const recommended = typeof currentOption?.recommendedWhen === "function"
-        ? currentOption.recommendedWhen(sel)
-        : !!currentOption?.recommended;
-      const hasSubtitles = options.some((option) => Boolean(option.subtitle));
       const resolvedValue = cleanBuilderText(builderMeta.resolvedSettings?.[dim.id]);
       const currentLabel = cleanBuilderText(currentOption?.label);
       const showResolved = Boolean(resolvedValue && resolvedValue !== currentLabel);
       const dimDesc = cleanBuilderText(dim.description);
       const optionDesc = cleanBuilderText(currentOption?.description);
-      const showOptionDesc = Boolean(optionDesc && optionDesc !== dimDesc);
+      const singleCaption = optionDesc || dimDesc || "";
       const isCurrentSoft = Boolean(currentOption && optionSoft(currentOption, sel));
       const softNoteText = isCurrentSoft
         ? (cleanBuilderText(
@@ -3767,344 +4830,786 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               : currentOption.softReason
           ) || "Not verified yet for this hardware configuration.")
         : "";
-      const showRecTag = recommended && !/^recommended$/i.test(String(currentLabel || "").trim());
+      const isSingle = dim.kind !== "number" && options.length === 1;
+      const stackRow = dim.kind !== "number" && options.some((o) => o.subtitle && (
+        String(o.subtitle).length > 14
+        || (String(o.label || "").length + String(o.subtitle).length) > 28
+      ));
       return (
-        <section className="sgd-builder-section sgd-builder-row-section" key={dim.id}>
-          <div className="sgd-builder-section-heading">
+        <div
+          key={dim.id}
+          className="sg-dep-row"
+          style={{
+            ...(separated ? s.selectorRowSeparated : s.selectorRow),
+            ...(isSingle && stackRow ? { alignItems: "center" } : {}),
+          }}
+        >
+          <div
+            className="sg-dep-row-label"
+            style={{
+              ...s.selectorRowLabel,
+              flexDirection: "column",
+              alignItems: "flex-start",
+              justifyContent: "center",
+              gap: "2px",
+              ...(stackRow && !isSingle ? { minHeight: "44px" } : {}),
+            }}
+          >
             <span>{dim.title}</span>
-            {(showResolved || showRecTag || (!recommended && dim.quality)) && (
-              <div className="sgd-builder-section-meta">
-                {showResolved && <small className="sgd-builder-resolved-val">{resolvedValue}</small>}
-                {showRecTag && <small className="sgd-builder-rec-tag">Recommended</small>}
-                {!recommended && dim.quality && <small>{cleanBuilderText(dim.quality)}</small>}
-              </div>
+            {showResolved && (
+              <small className="sg-dep-resolved-val">{resolvedValue}</small>
             )}
           </div>
-          <div className="sgd-builder-row-body">
+          <div
+            className="sg-sel-choices"
+            role={dim.kind === "number" || isSingle ? undefined : "radiogroup"}
+            aria-label={dim.kind === "number" || isSingle ? undefined : dim.title}
+            data-stacked={stackRow && !isSingle ? "true" : undefined}
+            style={s.hwItemsRow}
+          >
             {dim.kind === "number" ? (() => {
               const unitText = dim.unit ?? "outputs";
-              const wideStepper = Number(dim.max) >= 10000;
+              const wideNumber = Number(dim.max) >= 10000;
+              const identity = `dim-${dim.id}`;
+              if (wideNumber) {
+                return (
+                  <div className="sg-dep-stepper-field">
+                    {renderBuilderNumberInput({
+                      identity,
+                      value: sel[dim.id],
+                      min: dim.min,
+                      max: dim.max,
+                      label: dim.title,
+                      className: "sg-command-input sg-dep-wide-num-input",
+                      onCommit: (value) => setSel((prev) => ({ ...prev, [dim.id]: value })),
+                    })}
+                    {unitText && <span className="sg-dep-stepper-unit">{unitText}</span>}
+                  </div>
+                );
+              }
               return (
-                <div
-                  className="sgd-builder-stepper-field sgd-builder-stepper-field--inline"
-                  data-has-unit={unitText ? "true" : "false"}
-                >
-                  {unitText && (
-                    <div>
-                      <span>{unitText}</span>
-                    </div>
-                  )}
-                  <div className="sgd-builder-stepper" data-wide={wideStepper ? "true" : undefined} aria-label={dim.title}>
+                <div className="sg-dep-stepper-field">
+                  <div
+                    className="sg-dep-stepper"
+                    role="group"
+                    aria-label={dim.title}
+                  >
                     <button
                       type="button"
                       aria-label={`Decrease ${dim.title}`}
                       disabled={Number(sel[dim.id]) <= dim.min}
-                      onClick={() => setSel((prev) => ({
-                        ...prev,
-                        [dim.id]: Math.max(dim.min, Number(prev[dim.id]) - 1),
-                      }))}
-                    >{renderUiIcon("minus", 12)}</button>
+                      onClick={(event) => {
+                        armRoll(event, identity, -1);
+                        setSel((prev) => ({
+                          ...prev,
+                          [dim.id]: Math.max(dim.min, Number(prev[dim.id]) - 1),
+                        }));
+                      }}
+                    >{renderUiIcon("minus", 11)}</button>
                     {renderBuilderNumberInput({
-                      identity: `dim-${dim.id}`,
+                      identity,
                       value: sel[dim.id],
                       min: dim.min,
                       max: dim.max,
                       label: dim.title,
                       onCommit: (value) => setSel((prev) => ({ ...prev, [dim.id]: value })),
                     })}
+                    <i
+                      className="sg-num-roll"
+                      aria-hidden="true"
+                      ref={(el) => paintRoll(el, identity, sel[dim.id])}
+                    />
                     <button
                       type="button"
                       aria-label={`Increase ${dim.title}`}
                       disabled={Number(sel[dim.id]) >= dim.max}
-                      onClick={() => setSel((prev) => ({
-                        ...prev,
-                        [dim.id]: Math.min(dim.max, Number(prev[dim.id]) + 1),
-                      }))}
-                    >{renderUiIcon("plus", 12)}</button>
+                      onClick={(event) => {
+                        armRoll(event, identity, 1);
+                        setSel((prev) => ({
+                          ...prev,
+                          [dim.id]: Math.min(dim.max, Number(prev[dim.id]) + 1),
+                        }));
+                      }}
+                    >{renderUiIcon("plus", 11)}</button>
                   </div>
+                  {unitText && <span className="sg-dep-stepper-unit">{unitText}</span>}
                 </div>
               );
-            })() : (
-              <div className="sgd-builder-choice-grid" data-has-subtitles={hasSubtitles ? "true" : "false"}>
-                {options.map((option) => renderBuilderChoice(option, dim))}
-              </div>
+            })() : isSingle ? (
+              <span
+                style={{
+                  ...s.fixedChoicePill,
+                  ...(stackRow ? { flexDirection: "column", alignItems: "flex-start", gap: "2px" } : {}),
+                }}
+                data-fixed="true"
+              >
+                {stackRow ? (
+                  <>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                      <span style={s.fixedChoiceDot} aria-hidden="true" />
+                      <span>{cleanBuilderText(options[0].label)}</span>
+                    </span>
+                    {options[0].subtitle && <small style={s.hwSubtitle}>{renderAutoParenthetical(cleanBuilderText(options[0].subtitle))}</small>}
+                  </>
+                ) : (
+                  <>
+                    <span style={s.fixedChoiceDot} aria-hidden="true" />
+                    <span>{cleanBuilderText(options[0].label)}</span>
+                    {options[0].subtitle && <small style={s.hwSubtitle}>{renderAutoParenthetical(cleanBuilderText(options[0].subtitle))}</small>}
+                  </>
+                )}
+              </span>
+            ) : (
+              options.map((option) => renderBuilderOption(option, dim, stackRow))
             )}
             {blockedNote && blockedNote.dim === dim.id && (
-              <p className="sgd-builder-blocked-note" role="status">
-                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
+              <p className="sg-dep-blocked-note" role="status" style={{ flexBasis: "100%", margin: "2px 0 0" }}>
+                <span aria-hidden="true">{renderUiIcon("warning")}</span>
                 <span>{blockedNote.reason}</span>
               </p>
             )}
-            {(isCurrentSoft || dimDesc || showOptionDesc || dim.learnMore || dim.docsHref) && (
-              <div className="sgd-builder-row-note">
-                {isCurrentSoft && <p className="sgd-builder-soft-note">{softNoteText}</p>}
-                {dimDesc && <p>{dimDesc}</p>}
-                {showOptionDesc && <p>{optionDesc}</p>}
-                {(dim.learnMore || dim.docsHref) && (
-                  <div className="sgd-builder-row-links">
-                    {dim.learnMore && (
-                      <a href={dim.learnMore}>
-                        {renderUiIcon("info", 12)}
-                        Learn more
-                      </a>
+            {isCurrentSoft ? (
+              <p style={{ ...s.rowCaption, color: "var(--sg-warn-icon)" }}>{softNoteText}</p>
+            ) : singleCaption ? (
+              <p style={s.rowCaption}>{singleCaption}</p>
+            ) : null}
+          </div>
+        </div>
+      );
+    };
+
+    const summarizeOverrides = (dims) => {
+      const changed = [];
+      for (const dim of dims) {
+        if (String(sel[dim.id]) === String(dim.default)) continue;
+        if (dim.kind === "number") {
+          changed.push(`${dim.title}: ${sel[dim.id]}`);
+        } else {
+          const opt = selectedOption(dim);
+          if (opt) changed.push(`${dim.title}: ${cleanBuilderText(opt.label)}`);
+        }
+      }
+      return changed.slice(0, 3).join(", ") + (changed.length > 3 ? ` +${changed.length - 3}` : "");
+    };
+
+    const collapseServeDims = serveDims.length >= 3;
+    const isServerOpen = collapseServeDims ? builderServerOpen : true;
+    const showCurlBtn = Boolean(config.curl);
+    const showEnvBtn = Object.keys(config.placeholders || {}).length > 0;
+    const serveOverrideSummary = collapseServeDims ? summarizeOverrides(serveDims) : "";
+    const serverGuideHref = serveDims.find((d) => d.learnMore)?.learnMore || serveDims.find((d) => d.docsHref)?.docsHref || "";
+    const visibleMainDims = [...baseDims, ...(isServerOpen ? serveDims : [])];
+    const hasVisibleSoftOption = (dims) => dims.some((dim) =>
+      dim.kind !== "number"
+      && visibleOptions(dim, sel).some((opt) => isEnabled(dim.id, opt.id) && optionSoft(opt, sel))
+    );
+    const showMainSoftLegend = hasVisibleSoftOption(visibleMainDims);
+    const showRequestSoftLegend = hasVisibleSoftOption(requestDims);
+    // Avoid repeating request-scoped soft captions inside the server Command callout.
+    const activeRequestSoftNotes = requestDims
+      .map((dim) => {
+        const opt = selectedOption(dim);
+        if (!opt || !optionSoft(opt, sel)) return "";
+        return cleanBuilderText(typeof opt.softReason === "function" ? opt.softReason(sel) : opt.softReason) || "";
+      })
+      .filter(Boolean);
+    const commandWarnings = warnings.filter((msg) => {
+      const norm = cleanBuilderText(msg);
+      return !activeRequestSoftNotes.some((note) => note && (norm === note || norm.includes(note.slice(0, 36))));
+    });
+
+    return (
+      <div
+        id={DEPLOYMENT_COMPONENT_ID}
+        style={s.container}
+        className="not-prose sg-command-visualizer sgd-ar-builder"
+      >
+        <div className="sg-visualizer-flow" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+          {/* Card 1: Hardware Platform (grouped by vendor/architecture, matching AR) */}
+          {hwGroups.length > 0 && (
+            <div style={s.cardColumn} role="radiogroup" aria-label="Hardware Platform">
+              <div style={s.title}>Hardware Platform</div>
+              {hwGroups.map((g, groupIndex) => (
+                <div
+                  key={g.label || "hardware"}
+                  className="sg-dep-row"
+                  style={groupIndex > 0 ? s.vendorRowSeparated : s.vendorRow}
+                >
+                  {g.label && (
+                    <div className="sg-dep-row-label" style={s.vendorLabel}>
+                      {g.label}
+                    </div>
+                  )}
+                  <div className="sg-hw-choices" style={s.hwItemsRow}>
+                    {g.items.map((item) => renderButton(item, "hw", sel.hw))}
+                    {selectedHwDesc && g.items.some((item) => item.id === sel.hw) && (
+                      <p style={s.rowCaption}>{selectedHwDesc}</p>
                     )}
-                    {dim.docsHref && (
-                      <a href={dim.docsHref}>
-                        {renderUiIcon("book", 12)}
-                        SGLang docs
-                      </a>
+                  </div>
+                </div>
+              ))}
+              {blockedNote && blockedNote.dim === "hw" && (
+                <p className="sg-dep-blocked-note" role="status">
+                  <span aria-hidden="true">{renderUiIcon("warning")}</span>
+                  <span>{blockedNote.reason}</span>
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Card 2: Resources + Model/Server options (unified AR card) */}
+          <div style={s.cardColumn}>
+            <div className="sg-dep-row" style={s.selectorRow}>
+              <div className="sg-dep-row-label" style={s.selectorRowLabel}>Resources</div>
+              <div className="sg-sel-choices sg-dep-resources-body" style={s.hwItemsRow}>
+                {!hasResourceControls ? (
+                  <div className="sg-dep-resources-bar">
+                    <span style={s.fixedChoicePill} data-fixed="true">
+                      <span style={s.fixedChoiceDot} aria-hidden="true" />
+                      <span>{fixedResourceLabel}</span>
+                    </span>
+                    {showTopologyToggle && (
+                      <button
+                        type="button"
+                        className="sg-command-action-btn sg-dep-disclosure-btn"
+                        style={s.iconButton}
+                        aria-expanded={builderAdvanced}
+                        aria-controls={topoPanelId}
+                        onClick={() => setBuilderAdvanced((open) => !open)}
+                      >
+                        <span>Topology</span>
+                        <span className="sg-dep-disclosure-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="sg-dep-resources-bar">
+                    {showNodesStepper && renderResourceStepper("nodes", "Nodes", validNodes)}
+                    {showGpusStepper && renderResourceStepper("gpus_per_node", "GPUs / node", validGpus)}
+                    {showTopologyToggle && (
+                      <button
+                        type="button"
+                        className="sg-command-action-btn sg-dep-disclosure-btn"
+                        style={s.iconButton}
+                        aria-expanded={builderAdvanced}
+                        aria-controls={topoPanelId}
+                        onClick={() => setBuilderAdvanced((open) => !open)}
+                      >
+                        <span>{activeTopoText ? `Topology: ${activeTopoText}` : "Topology"}</span>
+                        <span className="sg-dep-disclosure-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
+                      </button>
+                    )}
+                    {recommendedRecipe && !recommendedInUse && serveStatus !== "verified" && (
+                      <button
+                        type="button"
+                        className="sg-command-action-btn sg-dep-recommend-btn"
+                        style={s.iconButton}
+                        onClick={restoreRecommendedRecipe}
+                      >
+                        {renderUiIcon("reset", 12)}
+                        <span>{`Reset to ${recGpus} GPU${recGpus === 1 ? "" : "s"}`}</span>
+                      </button>
                     )}
                   </div>
                 )}
+                {Number(sel.nodes) > 1 && (
+                  <p style={s.rowCaption}>
+                    {sel.nodes} nodes × {sel.gpus_per_node} {hardwareLabel} = {totalGpus} GPUs
+                  </p>
+                )}
+                {showTopologyToggle && builderAdvanced && (
+                  <div id={topoPanelId} className="sg-dep-topology-panel">
+                    <div className="sg-dep-topology-inputs">
+                      {[
+                        ["tp_size", "Tensor parallel", [1, 2, 4, 8]],
+                        ["ulysses_degree", "Ulysses", [1, 2, 4, 8, 16]],
+                        ["ring_degree", "Ring", [1, 2, 4, 8]],
+                      ].map(([key, label, values]) => {
+                        const currentVal = Number(sel.topology_mode === "manual" ? sel[key] : (topology[key] || 1));
+                        const isOpen = openTopologySelect === key;
+                        const labelId = `${DEPLOYMENT_COMPONENT_ID}-topo-label-${key}`;
+                        const menuId = `${DEPLOYMENT_COMPONENT_ID}-topo-menu-${key}`;
+                        const selectedIdx = Math.max(0, values.indexOf(currentVal));
+                        const openMenu = (startIdx) => {
+                          syncTopologyMenuLayout(key, values.length);
+                          setTopologyActiveIdx(Math.max(0, startIdx));
+                          setOpenTopologySelect(key);
+                        };
+                        const chooseValue = (value) => {
+                          editBuilderTopology(key, value);
+                          closeTopologySelect();
+                          const trigger = topologyTriggerRefs.current[key];
+                          if (trigger && typeof trigger.focus === "function") trigger.focus();
+                        };
+                        return (
+                          <div
+                            key={key}
+                            className="sgd-builder-topology-field"
+                            data-open={isOpen ? "true" : "false"}
+                            ref={(el) => { topologyFieldRefs.current[key] = el; }}
+                          >
+                            <span
+                              id={labelId}
+                              className="sgd-builder-topology-label"
+                              onClick={() => {
+                                const trigger = topologyTriggerRefs.current[key];
+                                if (trigger) trigger.focus();
+                                if (isOpen) cancelExit(document.getElementById(menuId)) || closeTopologySelect();
+                                else openMenu(selectedIdx);
+                              }}
+                            >{label}</span>
+                            <div className="sgd-builder-select-wrap">
+                              <button
+                                type="button"
+                                ref={(el) => { topologyTriggerRefs.current[key] = el; }}
+                                className="sgd-builder-select-trigger"
+                                role="combobox"
+                                aria-haspopup="listbox"
+                                aria-expanded={isOpen}
+                                aria-controls={isOpen ? menuId : undefined}
+                                aria-labelledby={labelId}
+                                aria-activedescendant={isOpen ? `${menuId}-opt-${topologyActiveIdx}` : undefined}
+                                onClick={() => {
+                                  if (isOpen) cancelExit(document.getElementById(menuId)) || closeTopologySelect();
+                                  else openMenu(selectedIdx);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                                    e.preventDefault();
+                                    if (!isOpen) {
+                                      openMenu(selectedIdx);
+                                    } else {
+                                      const delta = e.key === "ArrowDown" ? 1 : -1;
+                                      setTopologyActiveIdx((idx) => (idx + delta + values.length) % values.length);
+                                    }
+                                  } else if (e.key === "Home" && isOpen) {
+                                    e.preventDefault();
+                                    setTopologyActiveIdx(0);
+                                  } else if (e.key === "End" && isOpen) {
+                                    e.preventDefault();
+                                    setTopologyActiveIdx(values.length - 1);
+                                  } else if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    if (!isOpen) openMenu(selectedIdx);
+                                    else chooseValue(values[topologyActiveIdx] ?? currentVal);
+                                  } else if (e.key === "Tab" && isOpen) {
+                                    setOpenTopologySelect(null);
+                                  }
+                                }}
+                              >
+                                <span className="sgd-builder-select-value">{currentVal}</span>
+                                <span className="sgd-builder-select-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
+                              </button>
+                              {isOpen && (
+                                <div
+                                  id={menuId}
+                                  role="listbox"
+                                  aria-labelledby={labelId}
+                                  className="sgd-builder-select-menu"
+                                  data-align={topologyAlignEnd ? "end" : "start"}
+                                  data-placement={topologyPlaceTop ? "top" : "bottom"}
+                                  style={{ maxHeight: `${topologyMenuMaxH}px` }}
+                                >
+                                  {values.map((value, idx) => {
+                                    const active = value === currentVal;
+                                    const highlighted = idx === topologyActiveIdx;
+                                    return (
+                                      <button
+                                        key={value}
+                                        id={`${menuId}-opt-${idx}`}
+                                        type="button"
+                                        role="option"
+                                        tabIndex={-1}
+                                        aria-selected={active}
+                                        data-highlighted={highlighted ? "true" : "false"}
+                                        className="sgd-builder-select-option"
+                                        onMouseEnter={() => setTopologyActiveIdx(idx)}
+                                        onMouseDown={(e) => e.preventDefault()}
+                                        onClick={() => chooseValue(value)}
+                                      >
+                                        <span>{value}</span>
+                                        {active && <span className="sgd-builder-select-check" aria-hidden="true">{renderUiIcon("check")}</span>}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        className="sg-command-action-btn sg-dep-reset-btn"
+                        style={s.iconButton}
+                        disabled={sel.topology_mode === "auto"}
+                        onClick={() => setSel((prev) => normalizeBuilderSelection({ ...prev, topology_mode: "auto" }))}
+                      >
+                        {renderUiIcon("reset", 12)}
+                        <span>Auto</span>
+                      </button>
+                    </div>
+                    <p style={{ ...s.rowCaption, margin: "4px 0 0" }}>
+                      Auto selects a verified recipe when available. Manual values are allowed while model constraints hold.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {baseDims.map((dim) => renderBuilderRow(dim, true))}
+
+            {serveDims.length > 0 && !collapseServeDims && serveDims.map((dim) => renderBuilderRow(dim, true))}
+
+            {collapseServeDims && (
+              <div className="sg-dep-row" style={s.selectorRowSeparated}>
+                <div className="sg-dep-row-label" style={s.selectorRowLabel}>Server Options</div>
+                <div className="sg-sel-choices" style={{ ...s.hwItemsRow, alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="sg-command-action-btn sg-dep-disclosure-btn"
+                    style={s.iconButton}
+                    aria-expanded={isServerOpen}
+                    aria-controls={serverPanelId}
+                    onClick={() => setBuilderServerOpen((open) => !open)}
+                  >
+                    <span>
+                      {isServerOpen
+                        ? `Hide ${serveDims.length} ${serveDims.length === 1 ? "option" : "options"}`
+                        : `Show ${serveDims.length} ${serveDims.length === 1 ? "option" : "options"}`}
+                    </span>
+                    <span className="sg-dep-disclosure-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
+                  </button>
+                  {serverGuideHref && isServerOpen && (
+                    <a href={serverGuideHref} className="sg-dep-row-link">
+                      {renderUiIcon("info", 12)}
+                      <span>Server option guide</span>
+                    </a>
+                  )}
+                  {!isServerOpen && serveOverrideSummary && (
+                    <span className="sg-dep-override-summary">{serveOverrideSummary}</span>
+                  )}
+                </div>
+              </div>
+            )}
+            {collapseServeDims && isServerOpen && (
+              <div id={serverPanelId} className="sg-dep-server-panel">
+                {serveDims.map((dim) => renderBuilderRow(dim, true))}
+              </div>
+            )}
+
+            {showMainSoftLegend && (
+              <div role="note" className="sg-dep-soft-legend" style={s.cardNote}>
+                <span
+                  aria-hidden="true"
+                  style={{ width: "6px", height: "6px", borderRadius: "50%", background: "#f59e0b", flexShrink: 0, marginTop: "6px" }}
+                />
+                <span>Amber dot indicates an option that runs outside the verified recipe matrix on this hardware.</span>
               </div>
             )}
           </div>
-        </section>
-      );
-    };
 
-    const renderBuilderMessages = () => (
-      (errors.length > 0 || warnings.length > 0) ? (
-        <div className="sgd-builder-messages" data-state={errors.length ? "error" : "warning"}>
-          <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
-          <div className="sgd-builder-messages-body">
-            {(errors.length ? errors : warnings).map((message, index) => <p key={index}>{message}</p>)}
-          </div>
-        </div>
-      ) : null
-    );
-
-    const renderServerScope = () => (
-      <div className="sgd-builder-scope-panel" data-scope="serve">
-        {serveDims.map(renderUnifiedRow)}
-        {renderBuilderMessages()}
-      </div>
-    );
-
-    const renderRequestScope = () => (
-      <div className="sgd-builder-scope-panel" data-scope="request">
-        {requestDims.map(renderUnifiedRow)}
-        {renderBuilderMessages()}
-      </div>
-    );
-
-    const renderScopeControls = () => {
-      if (builderScope === "base") return renderBaseScope();
-      if (builderScope === "serve") return renderServerScope();
-      return renderRequestScope();
-    };
-
-    const renderStatus = (status) => (
-      <span className="sgd-builder-status" data-status={status}>
-        <span aria-hidden="true" />
-        <span>{statusText(status)}</span>
-      </span>
-    );
-
-    const renderOutputCard = (type) => {
-      const serve = type === "serve";
-      const text = serve ? command : curlText;
-      const canExpand = text.split("\n").length > 9;
-      const expanded = serve ? serveExpanded : requestExpanded;
-      const setExpanded = serve ? setServeExpanded : setRequestExpanded;
-      const status = serve ? serveStatus : requestStatus;
-      const emphasized = builderScope === "base" || builderScope === type;
-      return (
-        <section
-          className="sgd-builder-output"
-          data-output={type}
-          data-emphasized={emphasized ? "true" : "false"}
-        >
-          <header>
-            <div className="sgd-builder-output-index"><span>{serve ? "1" : "2"}</span></div>
-            <div className="sgd-builder-output-title">
-              <strong>{serve ? "Serve" : "Request"}</strong>
-              <span>
-                {serve
-                  ? `${hardwareLabel} / ${activeRunMode === "docker" ? "Docker" : "Python"}`
-                  : "cURL"}
-              </span>
-            </div>
-            <div className="sgd-builder-output-actions">
-              {renderStatus(status)}
-              {(() => {
-                const copyVal = serve ? copied : curlCopied;
-                const isCopied = copyVal === "copied" || copyVal === true;
-                const isFailed = copyVal === "failed";
-                return (
-                  <button
-                    type="button"
-                    className="sgd-builder-copy"
-                    disabled={invalid}
-                    aria-label={isCopied ? "Copied" : isFailed ? "Copy failed" : "Copy command"}
-                    data-copied={isCopied ? "true" : undefined}
-                    data-copy-failed={isFailed ? "true" : undefined}
-                    onClick={serve ? handleCopy : copyCurl}
-                  >
-                    <svg className="sgd-builder-copy-glyph" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /></svg>
-                    <svg className="sgd-builder-copy-check" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2.75 8.65 6.15 12.05 13.25 3.95" /></svg>
-                    <svg className="sgd-builder-copy-fail" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.55v2.75" /><circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" /></svg>
-                  </button>
-                );
-              })()}
-            </div>
-          </header>
-          {serve && runModes.length > 1 && (
-            <div className="sgd-builder-output-tabs" role="tablist" aria-label="Serve command format">
-              {runModes.map((mode) => (
-                <button
-                  type="button"
-                  role="tab"
-                  id={`${DEPLOYMENT_COMPONENT_ID}-serve-tab-${mode}`}
-                  aria-controls={`${DEPLOYMENT_COMPONENT_ID}-serve-panel`}
-                  aria-selected={activeRunMode === mode}
-                  data-selected={activeRunMode === mode ? "true" : "false"}
-                  key={mode}
-                  onClick={() => setRunMode(mode)}
-                ><span>{mode === "docker" ? "Docker" : "Python"}</span></button>
-              ))}
-            </div>
-          )}
-          {serve && Number(sel.nodes) > 1 && (
-            <div className="sgd-builder-node-fields">
-              <label>
-                <span>Head address</span>
-                <input
-                  value={builderHeadAddress}
-                  disabled={sel.hw === "xeon"}
-                  onChange={(event) => setBuilderHeadAddress(event.target.value)}
-                />
-              </label>
-              <label>
-                <span>Node rank</span>
-                {renderBuilderNumberInput({
-                  identity: "node-rank",
-                  value: builderNodeRank,
-                  min: 0,
-                  max: Number(sel.nodes) - 1,
-                  label: "Node rank",
-                  disabled: sel.hw === "xeon",
-                  onCommit: setBuilderNodeRank,
-                })}
-              </label>
-            </div>
-          )}
-          <div
-            className="sgd-builder-code"
-            role={serve && runModes.length > 1 ? "tabpanel" : undefined}
-            id={serve && runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-serve-panel` : undefined}
-            aria-labelledby={serve && runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-serve-tab-${activeRunMode}` : undefined}
-          >
-            <pre
-              className={expanded ? "is-expanded" : ""}
-              ref={bindOverflowX(`builder-${type}`)}
-              onScroll={(e) => syncOverflowAttr(e.currentTarget)}
-            ><code>{text}</code></pre>
-          </div>
-          {invalid && (
-            <div className="sgd-builder-output-error">
-              <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
-              <span>{errors[0]}</span>
-            </div>
-          )}
-          <footer>
-            {canExpand && (
-              <button type="button" className="sgd-builder-text-action" onClick={() => setExpanded(!expanded)}>
-                <span style={{ display: "inline-grid", alignItems: "center", justifyItems: "start" }}>
-                  <span style={{ gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px", visibility: expanded ? "hidden" : "visible" }} aria-hidden={expanded || undefined}>
-                    {renderUiIcon("chevrons-up-down", 14)}
-                    <span>Expand</span>
-                  </span>
-                  <span style={{ gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px", visibility: expanded ? "visible" : "hidden" }} aria-hidden={!expanded || undefined}>
-                    {renderUiIcon("chevrons-down-up", 14)}
-                    <span>Collapse</span>
-                  </span>
-                </span>
-              </button>
-            )}
-            <div>
-              <button type="button" className="sgd-builder-text-action" onClick={(e) => openModal("env", e.currentTarget)}>
-                {renderUiIcon("env", 14)}
-                <span>Variables</span>
-              </button>
-            </div>
-          </footer>
-        </section>
-      );
-    };
-
-    return (
-      <section
-        id={DEPLOYMENT_COMPONENT_ID}
-        className="not-prose sg-command-visualizer sgd-command-builder"
-        aria-label={`${config.modelName} command builder`}
-      >
-        <div className="sgd-builder-scope-tabs" role="tablist" aria-label="Command builder scope">
-          {["base", "serve", "request"].map((scope, idx, scopes) => (
-            <button
-              type="button"
-              role="tab"
-              key={scope}
-              tabIndex={builderScope === scope ? 0 : -1}
-              aria-label={scopeLabel[scope]}
-              aria-selected={builderScope === scope}
-              aria-controls={`${DEPLOYMENT_COMPONENT_ID}-controls`}
-              data-active={builderScope === scope ? "true" : "false"}
-              onClick={() => setBuilderScope(scope)}
-              onKeyDown={(e) => {
-                if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
-                e.preventDefault();
-                const nextIdx = e.key === "Home" ? 0
-                  : e.key === "End" ? scopes.length - 1
-                  : (idx + (e.key === "ArrowRight" ? 1 : -1) + scopes.length) % scopes.length;
-                setBuilderScope(scopes[nextIdx]);
-                const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
-                if (btns && btns[nextIdx]) btns[nextIdx].focus();
+          {/* Card 3: Command box (unified AR design) */}
+          <div className="sg-dep-cmd-card" style={{ ...s.card, alignItems: "flex-start" }}>
+            <div
+              className="sg-dep-cmd-title"
+              style={{
+                ...s.title,
+                display: "flex",
+                alignItems: "center",
+                boxSizing: "border-box",
+                minHeight: "39px",
+                paddingTop: "1px",
+                lineHeight: "16px",
               }}
             >
-              <span>{scopeLabel[scope]}</span>
-            </button>
-          ))}
-        </div>
+              <span>Command</span>
+            </div>
+            <div style={s.commandWrap}>
+              <div className="sg-cmd-head" style={s.commandHeader}>
+                <div className="sg-cmd-head-left" style={s.headerLeft}>
+                  <div
+                    className="sg-badge"
+                    data-status={serveStatus}
+                    title={serveStatus === "in-progress" ? "Final verification in progress" : undefined}
+                  >
+                    <span>{VERIFY_LABEL[serveStatus]}</span>
+                  </div>
+                  {runModes.length > 1 ? (
+                    <div style={s.runModeWrap} role="tablist" aria-label="Output format">
+                      {runModes.map((mode, index) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className="sg-command-visualizer-tab"
+                          tabIndex={activeRunMode === mode ? 0 : -1}
+                          style={s.runModeChip(activeRunMode === mode, index, runModes.length)}
+                          onClick={() => setRunMode(mode)}
+                          onKeyDown={(e) => {
+                            if (runModes.length < 2) return;
+                            if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+                            e.preventDefault();
+                            const nextIdx = e.key === "Home" ? 0
+                              : e.key === "End" ? runModes.length - 1
+                              : (index + (e.key === "ArrowRight" ? 1 : -1) + runModes.length) % runModes.length;
+                            setRunMode(runModes[nextIdx]);
+                            const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
+                            if (btns && btns[nextIdx]) btns[nextIdx].focus();
+                          }}
+                          role="tab"
+                          id={`${DEPLOYMENT_COMPONENT_ID}-run-tab-${mode}`}
+                          aria-controls={`${DEPLOYMENT_COMPONENT_ID}-run-panel`}
+                          aria-selected={activeRunMode === mode}
+                        >
+                          <span>{mode === "docker" ? "Docker" : "Python"}</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <span style={s.commandFormatLabel}>
+                      {activeRunMode === "docker" ? "Docker" : "Python"}
+                    </span>
+                  )}
+                </div>
+                <div className="sg-cmd-head-actions" style={s.iconRow}>
+                  <button
+                    type="button"
+                    className="sg-command-action-btn"
+                    disabled={invalid}
+                    data-copied={copied === "copied" || copied === true ? "true" : undefined}
+                    data-copy-failed={copied === "failed" ? "true" : undefined}
+                    style={{ ...s.iconButton, ...(invalid ? s.disabled : {}) }}
+                    onClick={handleCopy}
+                  >
+                    {renderCopyLabel(copied)}
+                  </button>
+                  {showCurlBtn && (
+                    <button
+                      type="button"
+                      className="sg-command-action-btn"
+                      style={s.iconButton}
+                      onClick={(e) => openModal("curl", e.currentTarget)}
+                    >
+                      {renderUiIcon("curl")}
+                      <span>cURL</span>
+                    </button>
+                  )}
+                  {showEnvBtn && (
+                    <button
+                      type="button"
+                      className="sg-command-action-btn"
+                      style={s.iconButton}
+                      onClick={(e) => openModal("env", e.currentTarget)}
+                    >
+                      {renderUiIcon("env")}
+                      <span>Env</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+              {Number(sel.nodes) > 1 && (
+                <div className="sg-dep-node-fields">
+                  <label className="sg-dep-node-field">
+                    <span>Head address</span>
+                    <input
+                      className="sg-command-input"
+                      value={builderHeadAddress}
+                      disabled={sel.hw === "xeon"}
+                      onChange={(event) => setBuilderHeadAddress(event.target.value)}
+                    />
+                  </label>
+                  <label className="sg-dep-node-field sg-dep-node-rank">
+                    <span>Node rank</span>
+                    {renderBuilderNumberInput({
+                      identity: "node-rank",
+                      value: builderNodeRank,
+                      min: 0,
+                      max: Number(sel.nodes) - 1,
+                      label: "Node rank",
+                      disabled: sel.hw === "xeon",
+                      className: "sg-command-input",
+                      onCommit: setBuilderNodeRank,
+                    })}
+                  </label>
+                </div>
+              )}
+              <pre
+                className="sg-cmd-pre"
+                role={runModes.length > 1 ? "tabpanel" : undefined}
+                id={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-panel` : undefined}
+                aria-labelledby={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-tab-${activeRunMode}` : undefined}
+                style={s.commandPre}
+              >
+                {command.split("\n").map((line, i, lines) => (
+                  <span key={i} style={s.commandLine}>{line}{i < lines.length - 1 ? "\n" : ""}</span>
+                ))}
+              </pre>
+              {errors.length > 0 && (
+                <div className="sg-cmd-warn" role="alert" style={s.mtpError}>
+                  <span style={{ ...s.mtpWarnIcon, color: "inherit" }} aria-hidden="true">{renderUiIcon("warning")}</span>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+                    {errors.map((message, index) => <div key={index}>{message}</div>)}
+                  </div>
+                </div>
+              )}
+              {errors.length === 0 && commandWarnings.length > 0 && (
+                <div className="sg-cmd-warn" role="status" style={s.mtpWarn}>
+                  <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+                    {commandWarnings.map((message, index) => <div key={index}>{message}</div>)}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
 
-        <div className="sgd-builder-main" data-scope={builderScope}>
+          {benchmarks && benchmarks.kind === "diffusion" && renderDiffusionBenchmarkCard(hardwareLabel, topology)}
+
           <div
-            id={`${DEPLOYMENT_COMPONENT_ID}-controls`}
-            className="sgd-builder-controls"
-            role="tabpanel"
-            aria-label={`${scopeLabel[builderScope]} settings`}
+            role="note"
+            className="sg-dep-footer-note sg-dep-cli-tip"
+            style={{
+              padding: "6px 12px",
+              fontSize: "var(--sg-text-sm)",
+              color: "var(--sg-muted)",
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: "2px 5px",
+            }}
           >
-            {renderScopeControls()}
-          </div>
-          <div className="sgd-builder-output-rail">
-            {builderScope !== "request" && renderOutputCard("serve")}
-            {builderScope !== "serve" && renderOutputCard("request")}
+            <strong style={{ color: "var(--sg-ink)" }}>Tip:</strong>
+            <span>
+              {requestDims.length > 0
+                ? "Customize request options inside cURL, or see the"
+                : "For more server options, see the"}
+            </span>
+            <a
+              href="/docs/sglang-diffusion/api/cli"
+              className="sg-dep-cli-link"
+              style={{
+                color: "var(--sg-link)",
+                fontWeight: 600,
+                textDecoration: "underline",
+                textUnderlineOffset: "0.34em",
+                textDecorationThickness: "1px",
+                textDecorationSkipInk: "none",
+                textDecorationColor: "currentColor",
+              }}
+            >
+              CLI reference
+            </a>
           </div>
         </div>
 
-        {builderScope === "serve" && (
-          <p className="sgd-builder-docs-tip">
-            <strong>Tip:</strong> For more server options, see the{" "}
-            <a href="/docs/sglang-diffusion/api/cli">CLI reference</a>.
-          </p>
+        {/* cURL modal (AR design + interactive diffusion request options) */}
+        {modal === "curl" && (
+          <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+            <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+              <div className="sg-modal-head" style={s.modalHeader}>
+                <div>
+                  <div style={s.modalTitle}>cURL example</div>
+                  <div style={s.modalSubtitle}>{config.modelName}</div>
+                </div>
+                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
+                  {renderUiIcon("close")}
+                </button>
+              </div>
+              <div className="sg-modal-body" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+                {requestDims.length > 0 && (
+                  <div className="sg-curl-req-dims" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                    {requestDims.map((dim, idx) => renderBuilderRow(dim, idx > 0))}
+                    {showRequestSoftLegend && (
+                      <div role="note" className="sg-dep-soft-legend" style={s.cardNote}>
+                        <span
+                          aria-hidden="true"
+                          style={{ width: "6px", height: "6px", borderRadius: "50%", background: "#f59e0b", flexShrink: 0, marginTop: "6px" }}
+                        />
+                        <span>Amber dot indicates a request setting outside the verified matrix on this hardware.</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div style={{ ...s.commandWrap, flex: "0 0 auto" }}>
+                  <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "14px" }}>
+                    <div style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "8px", minWidth: 0 }}>
+                      <div className="sg-badge" data-status={requestStatus}>
+                        <span>{VERIFY_LABEL[requestStatus]}</span>
+                      </div>
+                      <span style={{ fontFamily: "var(--sg-mono)", fontSize: "var(--sg-text-xs)", fontWeight: 600, lineHeight: 1.2, color: "var(--sg-muted)" }}>
+                        {curlEndpointLabel}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="sg-command-action-btn sg-curl-head-copy"
+                      disabled={invalid}
+                      data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
+                      data-copy-failed={curlCopied === "failed" ? "true" : undefined}
+                      style={{ ...s.iconButton, ...(invalid ? s.disabled : {}) }}
+                      onClick={copyCurl}
+                    >
+                      {renderCopyLabel(curlCopied)}
+                    </button>
+                  </div>
+                  <pre className="sg-cmd-pre" style={s.commandPre}>{curlText}</pre>
+                  {invalid && (
+                    <div className="sg-cmd-warn" role="alert" style={s.mtpError}>
+                      <span style={{ ...s.mtpWarnIcon, color: "inherit" }} aria-hidden="true">{renderUiIcon("warning")}</span>
+                      <div>{errors[0]}</div>
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="sg-modal-foot" style={s.modalFooter}>
+                <p style={s.modalFooterNote}>
+                  {curlFooterInfo.kind === "host-and-port" && (<>Host and port come from <span style={s.modalFooterCode}>CURL_HOST</span> and <span style={s.modalFooterCode}>{curlFooterInfo.portVar || "CURL_PORT"}</span>.</>)}
+                  {curlFooterInfo.kind === "host-routed" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is set by the PD router.</>)}
+                  {curlFooterInfo.kind === "host-fixed" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is fixed by this recipe.</>)}
+                  {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
+                  {curlFooterInfo.kind === "generic" && "Edit placeholder values in the Env panel."}
+                </p>
+                <div className="sg-curl-foot-actions">
+                  <button
+                    type="button"
+                    className="sg-command-action-btn sg-curl-foot-copy"
+                    disabled={invalid}
+                    data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
+                    data-copy-failed={curlCopied === "failed" ? "true" : undefined}
+                    style={{ ...s.iconButton, ...(invalid ? s.disabled : {}) }}
+                    onClick={copyCurl}
+                  >
+                    {renderCopyLabel(curlCopied)}
+                  </button>
+                  {showEnvBtn && (
+                    <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
+                      {renderUiIcon("env")}
+                      <span>Open Env</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
         )}
 
+        {/* Env modal (unified AR design) */}
         {modal === "env" && (
           <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
-            <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Command variables" className="sg-modal-box" style={s.modalBox} onClick={(event) => event.stopPropagation()}>
+            <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
               <div className="sg-modal-head" style={s.modalHeader}>
-                <div style={s.modalTitle}>Command variables</div>
+                <div style={s.modalTitle}>Env / placeholder values</div>
                 <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
                   {renderUiIcon("close")}
                 </button>
               </div>
               <div className="sg-modal-body">
-              {["command", "curl"].map((target) => placeholderGroups[target].length > 0 && (
-                <div key={target}>
-                  <div style={s.sectionHeading}>{target === "command" ? "Serve" : "Request"}</div>
+              {placeholderGroups.curl.length > 0 && (
+                <div>
+                  <div style={{ ...s.sectionHeading, marginTop: 0 }}>cURL placeholders</div>
                   <div className="sg-modal-form-grid" style={s.formGrid}>
-                    {placeholderGroups[target].map(({ key, label }, fieldIndex) => {
-                      const inputId = `sg-dep-builder-env-${target}-${key}`;
+                    {placeholderGroups.curl.map(({ key, label }, fieldIndex) => {
+                      const inputId = `sg-dep-builder-env-curl-${key}`;
                       return (
                         <div key={key} style={s.formField}>
                           <label htmlFor={inputId} style={s.formLabel}>
@@ -4115,7 +5620,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                             id={inputId}
                             className="sg-command-input"
                             style={s.formInput}
-                            autoFocus={target === "command" && fieldIndex === 0}
+                            autoFocus={!isCoarsePointer() && fieldIndex === 0}
                             value={envDraft[key] ?? ""}
                             onChange={(event) => setEnvDraft({ ...envDraft, [key]: event.target.value })}
                           />
@@ -4124,10 +5629,38 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     })}
                   </div>
                 </div>
-              ))}
+              )}
+              {placeholderGroups.command.length > 0 && (
+                <div>
+                  <div style={s.sectionHeading}>Command placeholders</div>
+                  <div className="sg-modal-form-grid" style={s.formGrid}>
+                    {placeholderGroups.command.map(({ key, label }, fieldIndex) => {
+                      const inputId = `sg-dep-builder-env-command-${key}`;
+                      return (
+                        <div key={key} style={s.formField}>
+                          <label htmlFor={inputId} style={s.formLabel}>
+                            <span>{label}</span>
+                            <span style={s.formKeyBadge}>{key}</span>
+                          </label>
+                          <input
+                            id={inputId}
+                            className="sg-command-input"
+                            style={s.formInput}
+                            autoFocus={!isCoarsePointer() && placeholderGroups.curl.length === 0 && fieldIndex === 0}
+                            value={envDraft[key] ?? ""}
+                            onChange={(event) => setEnvDraft({ ...envDraft, [key]: event.target.value })}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               </div>
               <div className="sg-modal-foot" style={s.modalFooter}>
-                <p style={s.modalFooterNote}>Saved locally in browser storage across cookbooks.</p>
+                <p style={s.modalFooterNote}>
+                  Host, port, and token apply to every cookbook page. Other values apply to this page.
+                </p>
                 <div className="sg-modal-actions" style={s.modalActionGrid}>
                   <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={closeModal}><span>Cancel</span></button>
                   <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); closeModal(); }}><span>Save</span></button>
@@ -4136,7 +5669,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             </div>
           </div>
         )}
-      </section>
+      </div>
     );
   }
 
@@ -4312,7 +5845,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             boxSizing: "border-box",
             ...(((cell && cell.redirect) || isCommentOnlyCmd)
               ? { minHeight: "38px", paddingTop: "18px", lineHeight: "16px" }
-              : { minHeight: "36px", paddingTop: "1px", lineHeight: "16px" }),
+              : { minHeight: "39px", paddingTop: "1px", lineHeight: "16px" }),
           }}
         >
           <span>Command</span>
@@ -4337,10 +5870,10 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               <div className="sg-cmd-head-left" style={s.headerLeft}>
                 {showVerifyBadge && (
                   <div
-                    style={s.badge(verifyStatus)}
+                    className="sg-badge"
+                    data-status={verifyStatus}
                     title={verifyStatus === "in-progress" ? "Final verification in progress" : undefined}
                   >
-                    <span style={s.badgeDot(verifyStatus)} />
                     <span>{VERIFY_LABEL[verifyStatus]}</span>
                   </div>
                 )}
@@ -4436,23 +5969,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             )}
             {recipeId && ratingAvailable && (
               <div style={s.commandFooter} className="sg-recipe-rating-bar" aria-busy={!rating || ratingBusy}>
-                <span>
-                  Did this recipe work for you?
-                  {ratingError && (
-                    <span role="status" style={{ marginLeft: "8px", color: isDark ? "#fca5a5" : "#b91c1c" }}>
-                      {ratingError}
-                    </span>
-                  )}
-                </span>
+                <span>Did this recipe work for you?</span>
                 <div style={s.ratingGroup} role="group" aria-label="Recipe feedback">
                   <button
                     type="button"
                     className="sg-recipe-rating-btn"
-                    disabled={ratingBusy}
+                    aria-disabled={ratingBusy}
                     aria-pressed={rating ? rating.mine === "up" : false}
                     aria-label={rating ? `This recipe worked (${rating.up})` : "This recipe worked"}
                     onClick={() => castVote("up")}
-                    style={s.ratingButton("up", rating ? rating.mine === "up" : false, ratingBusy)}
+                    style={s.ratingButton("up", rating ? rating.mine === "up" : false, false)}
                   >
                     {renderUiIcon("up", 14)}
                     <span style={{ lineHeight: 1 }}>{rating ? rating.up : 0}</span>
@@ -4461,16 +5987,21 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   <button
                     type="button"
                     className="sg-recipe-rating-btn"
-                    disabled={ratingBusy}
+                    aria-disabled={ratingBusy}
                     aria-pressed={rating ? rating.mine === "down" : false}
                     aria-label={rating ? `This recipe did not work (${rating.down})` : "This recipe did not work"}
                     onClick={() => castVote("down")}
-                    style={s.ratingButton("down", rating ? rating.mine === "down" : false, ratingBusy)}
+                    style={s.ratingButton("down", rating ? rating.mine === "down" : false, false)}
                   >
                     {renderUiIcon("down", 14)}
                     <span style={{ lineHeight: 1 }}>{rating ? rating.down : 0}</span>
                   </button>
                 </div>
+                {ratingError && (
+                  <span role="status" style={{ flexBasis: "100%", color: "var(--sg-err-ink)" }}>
+                    {ratingError}
+                  </span>
+                )}
               </div>
             )}
           </>)}
@@ -4483,18 +6014,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         return note ? (
           <div role="note" className="sg-dep-footer-note" style={{
             padding: "6px 12px",
-            fontSize: "12px",
-            color: isDark ? "#a1a1a1" : "#6b6b6b",
+            fontSize: "var(--sg-text-sm)",
+            color: "var(--sg-muted)",
             display: "flex",
             flexWrap: "wrap",
             alignItems: "center",
             gap: "2px 6px",
           }}>
-            <strong style={{ color: isDark ? "#ededed" : "#171717" }}>
+            <strong style={{ color: "var(--sg-ink)" }}>
               {note.text}
             </strong>{" "}
             <a href={note.href} style={{
-              color: isDark ? "#FDBA74" : "#C2410C",
+              color: "var(--sg-link)",
               fontWeight: 600,
               textDecoration: "underline",
               textUnderlineOffset: "0.34em",
@@ -4509,7 +6040,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       })()}
 
       {/* Benchmark card (only with a `benchmarks` prop + matched cell). */}
-      {benchmarks && cell && renderBenchmarkCard(benchEntry)}
+      {benchmarks && !benchmarks.kind && cell && renderBenchmarkCard(benchEntry)}
 
       {/* Playground link — scrollIntoView, not an href, so the hash (which
           carries the selection) isn't overwritten. */}
@@ -4518,8 +6049,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           className="sg-dep-footer-note"
           style={{
             padding: "6px 12px",
-            fontSize: "12px",
-            color: isDark ? "#a1a1a1" : "#6b6b6b",
+            fontSize: "var(--sg-text-sm)",
+            color: "var(--sg-muted)",
             display: "flex",
             flexWrap: "wrap",
             alignItems: "center",
@@ -4537,9 +6068,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               background: "transparent",
               border: "none",
               padding: 0,
-              color: isDark ? "#FDBA74" : "#C2410C",
+              color: "var(--sg-link)",
               cursor: "pointer",
-              fontSize: "12px",
+              fontSize: "var(--sg-text-sm)",
               fontWeight: 600,
               display: "inline-flex",
               alignItems: "center",
@@ -4555,10 +6086,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       {/* Agentic long-context link (opt-in per page) — same scroll-only pattern. */}
       {agenticLink && (
         <div
+          className="sg-dep-footer-note"
           style={{
             padding: "0 12px 6px",
-            fontSize: "12px",
-            color: isDark ? "#a1a1a1" : "#6b6b6b",
+            fontSize: "var(--sg-text-sm)",
+            color: "var(--sg-muted)",
             display: "flex",
             flexWrap: "wrap",
             alignItems: "center",
@@ -4576,13 +6108,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               background: "transparent",
               border: "none",
               padding: 0,
-              color: isDark ? "#FDBA74" : "#C2410C",
+              color: "var(--sg-link)",
               cursor: "pointer",
-              fontSize: "12px",
+              fontSize: "var(--sg-text-sm)",
               fontWeight: 600,
               lineHeight: "1.55",
               textAlign: "left",
-              display: "inline",
+              display: "inline-flex",
+              alignItems: "center",
             }}
           >
             <span
@@ -4616,7 +6149,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       {/* cURL modal */}
       {modal === "curl" && (
         <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
-          <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+          <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div>
                 <div style={s.modalTitle}>cURL example</div>
@@ -4629,12 +6162,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             <div className="sg-modal-body">
               <div style={s.commandWrap}>
                 <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
-                  <span style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: 11, fontWeight: 600, lineHeight: 1.2, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
+                  <span style={{ fontFamily: "var(--sg-mono)", fontSize: "var(--sg-text-xs)", fontWeight: 600, lineHeight: 1.2, color: "var(--sg-muted)" }}>
                     {curlEndpointLabel}
                   </span>
                   <button
                     type="button"
-                    className="sg-command-action-btn"
+                    className="sg-command-action-btn sg-curl-head-copy"
                     data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
                     data-copy-failed={curlCopied === "failed" ? "true" : undefined}
                     style={s.iconButton}
@@ -4654,10 +6187,22 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
                 {curlFooterInfo.kind === "generic" && "Edit placeholder values in the Env panel."}
               </p>
-              <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
-                {renderUiIcon("env")}
-                <span>Open Env</span>
-              </button>
+              <div className="sg-curl-foot-actions">
+                <button
+                  type="button"
+                  className="sg-command-action-btn sg-curl-foot-copy"
+                  data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
+                  data-copy-failed={curlCopied === "failed" ? "true" : undefined}
+                  style={s.iconButton}
+                  onClick={copyCurl}
+                >
+                  {renderCopyLabel(curlCopied)}
+                </button>
+                <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
+                  {renderUiIcon("env")}
+                  <span>Open Env</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -4666,7 +6211,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       {/* Env modal */}
       {modal === "env" && (
         <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
-          <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+          <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div style={s.modalTitle}>Env / placeholder values</div>
               <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
@@ -4690,7 +6235,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           id={inputId}
                           className="sg-command-input"
                           style={s.formInput}
-                          autoFocus={fieldIndex === 0}
+                          autoFocus={!isCoarsePointer() && fieldIndex === 0}
                           value={envDraft[key] ?? ""}
                           onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
                         />
@@ -4716,7 +6261,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           id={inputId}
                           className="sg-command-input"
                           style={s.formInput}
-                          autoFocus={placeholderGroups.curl.length === 0 && fieldIndex === 0}
+                          autoFocus={!isCoarsePointer() && placeholderGroups.curl.length === 0 && fieldIndex === 0}
                           value={envDraft[key] ?? ""}
                           onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
                         />
@@ -4778,7 +6323,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         }
         return (
           <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
-            <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Benchmark commands" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+            <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Benchmark commands" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
               <div className="sg-modal-head" style={s.modalHeader}>
                 <div style={s.modalTitle}>Benchmark commands</div>
                 <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
@@ -4786,7 +6331,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 </button>
               </div>
               <div className="sg-modal-body">
-              <p style={{ fontSize: 11, lineHeight: 1.65, color: isDark ? "#a1a1a1" : "#525252", margin: "0 0 12px" }}>
+              <p style={{ fontSize: "var(--sg-text-xs)", lineHeight: 1.65, color: "var(--sg-muted)", margin: "0 0 12px" }}>
                 For <code>{selSummary}</code>. Start the server with the Deploy command above, then run these against it.
               </p>
 
@@ -4795,7 +6340,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   <div style={s.sectionHeading}>Accuracy</div>
                   {bc.accuracy.length > 1 && (
                     <div style={s.benchChipRow}>
-                      <span style={{ fontSize: 11, opacity: 0.7 }}>Benchmark:</span>
+                      <span style={{ fontSize: "var(--sg-text-xs)", opacity: 0.7 }}>Benchmark:</span>
                       {bc.accuracy.map((a) => (
                         <button
                           key={a.key}
@@ -4812,7 +6357,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   )}
                   <div style={{ ...s.commandWrap, marginBottom: 6 }}>
                     <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
-                      <span style={{ fontSize: 11, lineHeight: 1.2, opacity: 0.7 }}>{selAcc.label}</span>
+                      <span style={{ fontSize: "var(--sg-text-xs)", lineHeight: 1.2, opacity: 0.7 }}>{selAcc.label}</span>
                       <button
                         type="button"
                         className="sg-command-action-btn"
@@ -4827,7 +6372,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     <pre className="sg-cmd-pre" style={s.commandPre}>{accCmd}</pre>
                   </div>
                   {bc.accuracy.length > 1 && (
-                    <p style={{ fontSize: 11, opacity: 0.7, margin: "0 0 4px" }}>
+                    <p style={{ fontSize: "var(--sg-text-xs)", opacity: 0.7, margin: "0 0 4px" }}>
                       Switch the benchmark chip to see each evaluation command.
                     </p>
                   )}
@@ -4839,7 +6384,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   <div style={s.sectionHeading}>Speed</div>
                   {bc.speed.concurrencies.length > 1 && (
                     <div style={s.benchChipRow}>
-                      <span style={{ fontSize: 11, opacity: 0.7 }}>Max concurrency:</span>
+                      <span style={{ fontSize: "var(--sg-text-xs)", opacity: 0.7 }}>Max concurrency:</span>
                       {bc.speed.concurrencies.map((c) => (
                         <button
                           key={c}
@@ -4856,7 +6401,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   )}
                   <div style={{ ...s.commandWrap, marginBottom: 6 }}>
                     <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
-                      <span style={{ fontSize: 11, lineHeight: 1.2, opacity: 0.7 }}>max-concurrency = {selConc}</span>
+                      <span style={{ fontSize: "var(--sg-text-xs)", lineHeight: 1.2, opacity: 0.7 }}>max-concurrency = {selConc}</span>
                       <button
                         type="button"
                         className="sg-command-action-btn"
@@ -4870,7 +6415,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     </div>
                     <pre className="sg-cmd-pre" style={s.commandPre}>{speedCmd}</pre>
                   </div>
-                  <p style={{ fontSize: 11, color: isDark ? "#a1a1a1" : "#525252", margin: "0 0 4px" }}>
+                  <p style={{ fontSize: "var(--sg-text-xs)", color: "var(--sg-muted)", margin: "0 0 4px" }}>
                     One command: switch the concurrency chip (or edit <code>--max-concurrency</code>) to reproduce each Speed column.
                   </p>
                 </div>

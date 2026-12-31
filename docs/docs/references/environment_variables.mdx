@@ -215,6 +215,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | --- | --- | --- |
 | `SGLANG_INT4_WEIGHT` | Enable INT4 weight quantization | `false` |
 | `SGLANG_FORCE_FP8_MARLIN` | Force using FP8 MARLIN kernels even if other FP8 kernels are available | `false` |
+| `SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE` | On AMD ROCm, convert the dense MXFP8 linear weights of an MXFP8 checkpoint to block FP8 at load so they run on the block-scale FP8 kernels. The fused MoE experts stay MXFP8. Quantization configs that decide this themselves (Quark MXFP8, MiniMax-M3 NVFP4) ignore it. MiniMax-M3 turns it on by default on ROCm | `false` |
 | `SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN` | Quantize q_b_proj from BF16 to FP8 when launching DeepSeek NVFP4 checkpoint | `false` |
 | `SGLANG_MOE_NVFP4_DISPATCH` | Use nvfp4 for moe dispatch (on flashinfer_cutlass or flashinfer_cutedsl moe runner backend) | `"false"` |
 | `SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION` | Enable FlashInfer TRT-LLM or CuTe DSL v2 (no A2A or FlashInfer A2A) per-token FP32 activation scaling for serialized `modelopt_fp4` checkpoints; checkpoint activation scales are treated as `1` | `false` |
@@ -367,6 +368,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_SCHEDULER_SKIP_ALL_GATHER` | Skip the scheduler all-gather step. | `false` |
 | `SGLANG_ENABLE_WAR_BARRIER` | Force-enable the write-after-read barrier for the overlap and pipeline-parallel schedulers even when CUDA is not detected (e.g. AMD/ROCm). On CUDA, and with `--enable-unified-memory` on any device, the barrier is always enabled. | `false` |
 | `SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM` | In pipeline parallel, skip output send/recv when a batch is entirely non-final chunked-prefill requests. | `false` |
+| `SGLANG_PP_COMM_OVERLAP` | In pipeline parallel, run PP tensor sends and receives on a dedicated stream so an asynchronous send does not hold back the next forward. Takes effect on CUDA, ROCm and Intel XPU; other devices ignore it with a warning. | `false` |
 | `SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION` | Kill the whole process group when the scheduler raises an exception. | `false` |
 | `SGLANG_REQUEST_STATE_WAIT_TIMEOUT` | Tokenizer-manager request-state wait timeout (seconds). | `4` |
 

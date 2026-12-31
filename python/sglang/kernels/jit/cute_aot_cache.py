@@ -21,6 +21,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Hashable, TypeAlias
 
+from sglang._stage_markers import Stage, mark_stage
 from sglang.kernels.arch import current_arch
 
 logger = logging.getLogger(__name__)
@@ -366,10 +367,8 @@ class JITPersistentCache(JITCache):
                         function_name=self.EXPORT_FUNCTION_PREFIX,
                     )
                 else:
-                    fn.export_to_c(
-                        str(self.cache_path),
-                        temp_key,
-                        function_prefix=self.EXPORT_FUNCTION_PREFIX,
+                    temp_obj_path.write_bytes(
+                        fn.dump_to_object(self.EXPORT_FUNCTION_PREFIX)
                     )
                 os.replace(temp_obj_path, obj_path)
             finally:
@@ -395,6 +394,7 @@ class JITPersistentCache(JITCache):
             child.unlink()
 
 
+@mark_stage(Stage.WORKER_STATE)
 def get_jit_cache(
     name: str | None = None,
     *,
