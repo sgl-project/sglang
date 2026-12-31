@@ -217,28 +217,11 @@ pub fn tensor_to_py(py: Python<'_>, tensor: Tensor) -> PyResult<Py<PyAny>> {
     Ok(unsafe { Bound::from_owned_ptr(py, ptr as *mut pyo3::ffi::PyObject) }.unbind())
 }
 
-/// Convert a Python int64 sequence to an owned `Vec<i64>`.
-pub fn py_array_to_vec_i64(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
+/// Export a Python int64 buffer to read a key in place; `None` for an empty key.
+fn py_array_export_i64(key: &Bound<'_, PyAny>) -> PyResult<Option<PyBuffer<i64>>> {
     // Special handling for empty keys, as empty pyarray might use
     // a random address to represent empty buffer which
     // non-deterministically violates alignment check
-    if key.len().map(|n| n == 0).unwrap_or(false) {
-        return Ok(Vec::new());
-    }
-    let buffer = key.extract::<PyBuffer<i64>>()?;
-    if !buffer.is_c_contiguous() {
-        return Err(pyo3::exceptions::PyTypeError::new_err(
-            "Unexpected key received, expected a C-contiguous int64 buffer \
-             (e.g. array.array('q'))",
-        ));
-    }
-    buffer.to_vec(py)
-}
-
-/// Export a Python int64 buffer to read a lookup key in place; `None` for an
-/// empty key.
-fn py_array_export_i64(key: &Bound<'_, PyAny>) -> PyResult<Option<PyBuffer<i64>>> {
-    // An empty pyarray may report an unaligned address; see py_array_to_vec_i64.
     if key.len().map(|n| n == 0).unwrap_or(false) {
         return Ok(None);
     }
@@ -250,6 +233,14 @@ fn py_array_export_i64(key: &Bound<'_, PyAny>) -> PyResult<Option<PyBuffer<i64>>
         ));
     }
     Ok(Some(buffer))
+}
+
+/// Convert a Python int64 sequence to an owned `Vec<i64>`.
+pub fn py_array_to_vec_i64(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
+    match py_array_export_i64(key)? {
+        Some(buffer) => buffer.to_vec(py),
+        None => Ok(Vec::new()),
+    }
 }
 
 mod cache_action;
