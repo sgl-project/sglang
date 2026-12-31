@@ -260,7 +260,7 @@ def test_fp4_marlin_shared_outer_decode_plan_matches_reference(
         quant_family=family,
         vendor="marlin",
     )[Phase.DECODE]
-    rows = {"sm90": "decode.shared", "sm100": "decode.shared.marlin"}
+    rows = {"sm90": "decode.shared.marlin", "sm100": "decode.shared.marlin"}
     assert selected.name == rows[architecture]
     provider = select_provider_cls(selected.base_gemm_rows, family, "marlin")(
         quant_info

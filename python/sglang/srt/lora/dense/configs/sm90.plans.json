@@ -186,6 +186,178 @@
    }
   },
   {
+   "name": "decode.multi_source.tokens_le4",
+   "kinds": [
+    "multi_source"
+   ],
+   "phase": "decode",
+   "max_tokens": 4,
+   "spec": {
+    "a_family": "per_row",
+    "b_family": "per_row",
+    "overlap": "a",
+    "block_size": 16,
+    "a_tiles": {
+     "BLOCK_SIZE_N": 32,
+     "BLOCK_SIZE_K": 128,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 3
+    },
+    "b_tiles": {
+     "BLOCK_SIZE_N": 64,
+     "BLOCK_SIZE_K": 32,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 2
+    }
+   }
+  },
+  {
+   "name": "decode.multi_source.tokens_le64",
+   "kinds": [
+    "multi_source"
+   ],
+   "phase": "decode",
+   "max_tokens": 64,
+   "spec": {
+    "a_family": "grouped",
+    "b_family": "grouped",
+    "overlap": "ab_delta",
+    "block_size": 16,
+    "a_tiles": {
+     "BLOCK_SIZE_N": 32,
+     "BLOCK_SIZE_K": 128,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 3,
+     "SPLIT_K": 4,
+     "SPLIT_MODE": "planes"
+    },
+    "b_tiles": {
+     "BLOCK_SIZE_N": 128,
+     "BLOCK_SIZE_K": 64,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 2
+    }
+   }
+  },
+  {
+   "name": "decode.multi_source",
+   "kinds": [
+    "multi_source"
+   ],
+   "phase": "decode",
+   "spec": {
+    "a_family": "grouped",
+    "b_family": "grouped",
+    "overlap": "ab_delta",
+    "block_size": 32,
+    "a_tiles": {
+     "BLOCK_SIZE_N": 32,
+     "BLOCK_SIZE_K": 128,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 3,
+     "SPLIT_K": 2,
+     "SPLIT_MODE": "serial"
+    },
+    "b_tiles": {
+     "BLOCK_SIZE_N": 128,
+     "BLOCK_SIZE_K": 64,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 2
+    }
+   }
+  },
+  {
+   "name": "prefill.multi_source.tokens_le512",
+   "kinds": [
+    "multi_source"
+   ],
+   "phase": "prefill",
+   "max_tokens": 512,
+   "spec": {
+    "a_family": "grouped",
+    "b_family": "grouped",
+    "overlap": "ab_delta",
+    "block_size": 32,
+    "a_tiles": {
+     "BLOCK_SIZE_N": 32,
+     "BLOCK_SIZE_K": 128,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 3,
+     "SPLIT_K": 2,
+     "SPLIT_MODE": "planes"
+    },
+    "b_tiles": {
+     "BLOCK_SIZE_N": 128,
+     "BLOCK_SIZE_K": 64,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 2
+    }
+   }
+  },
+  {
+   "name": "prefill.multi_source.rank_le16",
+   "kinds": [
+    "multi_source"
+   ],
+   "phase": "prefill",
+   "max_rank": 16,
+   "spec": {
+    "a_family": "grouped",
+    "b_family": "grouped",
+    "overlap": "a",
+    "block_size": 64,
+    "a_tiles": {
+     "BLOCK_SIZE_N": 32,
+     "BLOCK_SIZE_K": 128,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 3
+    },
+    "b_tiles": {
+     "BLOCK_SIZE_N": 64,
+     "BLOCK_SIZE_K": 64,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 2
+    }
+   }
+  },
+  {
+   "name": "prefill.multi_source",
+   "kinds": [
+    "multi_source"
+   ],
+   "phase": "prefill",
+   "spec": {
+    "a_family": "grouped",
+    "b_family": "grouped",
+    "overlap": "a",
+    "block_size": 64,
+    "a_tiles": {
+     "BLOCK_SIZE_N": 64,
+     "BLOCK_SIZE_K": 128,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 3
+    },
+    "b_tiles": {
+     "BLOCK_SIZE_N": 64,
+     "BLOCK_SIZE_K": 64,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 2
+    }
+   }
+  },
+  {
    "name": "decode.vocab",
    "kinds": [
     "embedding",

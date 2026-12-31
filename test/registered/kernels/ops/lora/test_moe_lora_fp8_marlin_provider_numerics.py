@@ -268,8 +268,8 @@ def test_fp8_marlin_plans_replay_mixed_adapter_ranks(
         vendor="marlin",
     )[phase]
     if is_shared_outer and phase is Phase.DECODE:
-        # sm100 selects the Marlin vendor row.
-        expected = {"sm100": "decode.shared.marlin", "sm90": "decode.shared"}
+        # sm90 and sm100 select the Marlin vendor row.
+        expected = {"sm100": "decode.shared.marlin", "sm90": "decode.shared.marlin"}
         assert selected.name == expected.get(architecture, selected.name)
     provider = select_provider_cls(selected.base_gemm_rows, family, "marlin")(
         quant_info
