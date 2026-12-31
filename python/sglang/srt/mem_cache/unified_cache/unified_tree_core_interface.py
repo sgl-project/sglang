@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from typing import TYPE_CHECKING, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import msgspec
 
@@ -213,6 +213,8 @@ class UnifiedTreeCoreInterface(ABC):
     # Whether the host tier stages one node per FIFO backup intent.
     is_host_memory_buffer_only: bool
     kv_events: KVCacheEventRecorder
+    # Optional queue-only scorer for bounded LPM. No prefix-tree state is read.
+    lpm_risk_tokens: Optional[Callable[..., int]] = None
 
     # ==== Tree API ====
 

@@ -555,6 +555,31 @@ def published_server_args():
     reset_context()
 
 
+def test_bounded_lpm_risk_matches_the_pair_scan():
+    from sglang.srt.managers.schedule_policies.lpm_opportunity import (
+        competition_opportunity,
+    )
+
+    # Rows with different tails share 4095 tokens, one short of a reuse pair.
+    rows = [("a", 1), ("b", 1), ("b", 1), ("a", 2), ("a", 1), ("b", 1), ("a", 1)]
+    requests = [
+        SimpleNamespace(
+            origin_input_ids=array("q", [7]) * 4095,
+            output_ids=array("q", [tail]) * 4097,
+            extra_key=None,
+            cache_salt=salt,
+        )
+        for salt, tail in rows
+    ]
+    for capacity in (8191, 8192, 16383, 16384, 20480, 20481):
+        expected = competition_opportunity(requests, capacity)
+        actual = competition_opportunity(
+            requests, capacity, include_pairs=False, risk_fn=mem_cache.lpm_risk_tokens
+        )
+        assert actual["risk_tokens"] == expected["risk_tokens"]
+        assert actual["allowed"] == expected["allowed"]
+
+
 def _joint_lru_cache(backend):
     bundle = build_test_unified_pools(
         device="cpu",

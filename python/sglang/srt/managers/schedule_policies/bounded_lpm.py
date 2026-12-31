@@ -33,6 +33,11 @@ class BoundedLpmAdmission:
         """``rank`` sorts a batch in place into the order it admits in; bounded
         LPM engages only on a queue longer than ``long_queue_len``."""
         self.tree_cache = tree_cache
+        self._risk_fn = (
+            tree_cache.tree_core.lpm_risk_tokens
+            if type(tree_cache) is UnifiedRadixCache
+            else None
+        )
         self.enable_hierarchical_cache = enable_hierarchical_cache
         self._rank = rank
         self._long_queue_len = long_queue_len
@@ -95,7 +100,7 @@ class BoundedLpmAdmission:
             return False
         candidates = waiting_queue[:BOUNDED_LPM_WINDOW_SIZE]
         self._gate_competition = competition_opportunity(
-            candidates, capacity, include_pairs=False
+            candidates, capacity, include_pairs=False, risk_fn=self._risk_fn
         )
         return self._gate_competition["allowed"]
 
