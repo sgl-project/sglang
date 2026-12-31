@@ -160,9 +160,9 @@ class MRotaryEmbedding(RotaryEmbedding):
         )
 
     def _gather_glm_axes(
-        self, cos: torch.Tensor, sin: torch.Tensor, num_tokens: int
+        self, cos: torch.Tensor, sin: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        axes = self.axis_map.view(1, 1, -1).expand(1, num_tokens, -1)
+        axes = self.axis_map.to(cos.device).expand(1, cos.shape[1], -1)
         return cos.gather(0, axes).squeeze(0), sin.gather(0, axes).squeeze(0)
 
     @property
@@ -181,8 +181,8 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos_sin = self.cos_sin_cache[positions]
         last_dim = cos_sin.size()[-1]
         cos, sin = cos_sin.chunk(2, dim=-1)
-        if self.mrope_interleaved_glm:
-            cos, sin = self._gather_glm_axes(cos, sin, positions.shape[-1])
+        if self.mrope_interleaved and self.mrope_interleaved_glm:
+            cos, sin = self._gather_glm_axes(cos, sin)
         elif self.mrope_interleaved:
             # Runs in prefill and decode: both halves must support triton.
             prefill_backend, decode_backend = attention_backends()
@@ -234,8 +234,8 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos, sin = cos_sin.chunk(2, dim=-1)
         if positions.ndim == 2:
             assert self.mrope_section
-            if self.mrope_interleaved_glm:
-                cos, sin = self._gather_glm_axes(cos, sin, positions.shape[-1])
+            if self.mrope_interleaved and self.mrope_interleaved_glm:
+                cos, sin = self._gather_glm_axes(cos, sin)
             elif self.mrope_interleaved:
                 cos = apply_interleaved_rope(cos, self.mrope_section)
                 sin = apply_interleaved_rope(sin, self.mrope_section)

@@ -163,6 +163,7 @@ from sglang.srt.mem_cache.kv_cache_configurator import (
     logical_token_capacity,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
+from sglang.srt.mem_cache.l2_transfer import register_l2_transfer_side_stream_sms
 from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -412,6 +413,7 @@ class ModelRunner:
     watermark: Optional[WatermarkEngine] = None
     # Set by __init__; a runner is the target's unless built as a draft.
     is_draft_worker: bool = False
+    execution_config: Optional[ModelExecutionConfig] = None
     canary_manager: Optional[CanaryManager] = None
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
@@ -475,6 +477,7 @@ class ModelRunner:
         draft_model_idx: Optional[int] = None,
         draft_attention_backend: Optional[str] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+        execution_config: Optional[ModelExecutionConfig] = None,
     ):
         # Parse args
         self.mem_fraction_static = mem_fraction_static
@@ -488,6 +491,11 @@ class ModelRunner:
         self.dist_port = nccl_port
         self.server_args = server_args
         self.is_draft_worker = is_draft_worker
+        self.execution_config = (
+            execution_config
+            if execution_config is not None
+            else model_execution_config(self.model_role)
+        )
         # The process entry published; a draft runner is not one (it must not
         # clobber the target's config), so only the target checks.
         if not is_draft_worker:
@@ -1247,6 +1255,8 @@ class ModelRunner:
         self.init_sampling_pipeline()
 
         self.maybe_init_hisparse_coordinator()
+        if not self.is_draft_worker:
+            register_l2_transfer_side_stream_sms()
 
         self.init_routed_experts_capturer()
         self.init_indexer_capturer()
@@ -1732,7 +1742,7 @@ class ModelRunner:
 
         sync_before_load(model_config=self.model_config, load_config=self.load_config)
 
-        if model_execution_config(self.model_role) is None:
+        if self.execution_config is None:
             from sglang.srt.model_loader.loader import resolve_model_shared_experts
 
             moe_backends = build_moe_backends(self.model_role)
@@ -1740,7 +1750,7 @@ class ModelRunner:
                 shared_experts = resolve_model_shared_experts(
                     self.model_config, self.load_config
                 )
-            self._unresolved_role_config = ModelExecutionConfig(
+            self.execution_config = ModelExecutionConfig(
                 moe_backends=moe_backends,
                 shared_experts=shared_experts,
                 quantization=self.model_config.quantization,
@@ -1884,9 +1894,9 @@ class ModelRunner:
             return
         if get_parallel().dwdp_size <= 1:
             return
-        from sglang.srt.layers.moe.dwdp import DwdpManager
 
-        manager = DwdpManager(self.server_args)
+        manager_cls = current_platform.get_dwdp_manager_cls()
+        manager = manager_cls(self.server_args)
         set_global_dwdp_manager(manager)
         manager.setup(self.model)
 
@@ -1983,19 +1993,11 @@ class ModelRunner:
 
     def model_context(self):
         """Select this runner's resolved entry and restore prior values on exit, even on error."""
-        return get_model().override(**entry_leaf_values(self._execution_config()))
+        return get_model().override(**entry_leaf_values(self.execution_config))
 
     def weight_update_scope(self):
         """Select this runner's model values for weight restore, loading, and post-processing."""
         return self.model_context()
-
-    # Resolved here, once, only for a runner whose process installed no table
-    # (tools and tests that build a runner without a scheduler).
-    _unresolved_role_config: Optional[ModelExecutionConfig] = None
-
-    def _execution_config(self) -> Optional[ModelExecutionConfig]:
-        entry = model_execution_config(self.model_role)
-        return entry if entry is not None else self._unresolved_role_config
 
     def _load_format_scope(self, load_format: Optional[str]):
         """Make this runner's load format the published one while it loads.
