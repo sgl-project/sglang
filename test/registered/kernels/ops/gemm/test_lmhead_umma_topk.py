@@ -12,7 +12,7 @@ from sglang.kernels.ops.gemm.lmhead import (
 from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-b200")
+register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not current_arch().is_sm(10),
