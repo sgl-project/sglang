@@ -54,6 +54,7 @@ impl Config {
             validate_bucket_config(bucket_config)?;
         }
         self.model.sampling_overrides.validate()?;
+        validate_trace_sampler_ratio(self.observability.trace.trace_sampler_ratio)?;
         ensure!(
             self.proxy.request_timeout_secs > 0,
             "request_timeout_secs must be greater than zero"
@@ -98,10 +99,6 @@ impl Config {
         }
         match &self.discovery {
             DiscoveryBackend::StaticUrls(s) => {
-                ensure!(
-                    !s.urls.is_empty(),
-                    "discovery.static_urls.urls must be a non-empty list"
-                );
                 // Normalize URLs before deduplication so trailing slashes cannot register a worker twice.
                 let mut seen = std::collections::HashSet::new();
                 for raw in &s.urls {
@@ -152,6 +149,18 @@ fn validate_mm_prefetch(config: &MmPrefetchConfig) -> Result<()> {
         ),
     ] {
         ensure!(value > 0, "{flag} must be greater than zero");
+    }
+    Ok(())
+}
+
+/// Shared with `Telemetry::init`, which runs before the rest of the
+/// configuration is validated.
+pub fn validate_trace_sampler_ratio(ratio: Option<f64>) -> Result<()> {
+    if let Some(ratio) = ratio {
+        ensure!(
+            (0.0..=1.0).contains(&ratio),
+            "--trace-sampler-ratio must be between 0.0 and 1.0 (got {ratio})"
+        );
     }
     Ok(())
 }
@@ -339,9 +348,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_static_urls_list() {
-        let err = cfg("qwen3", &[]).validate().unwrap_err().to_string();
-        assert!(err.contains("non-empty"), "got: {err}");
+    fn accepts_empty_static_urls_list() {
+        cfg("qwen3", &[]).validate().unwrap();
     }
 
     #[test]

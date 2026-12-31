@@ -254,7 +254,7 @@ def flash_attn_varlen_func(
 
     if is_musa() and q.dtype == torch.float32:
         # TODO: Remove this cast boundary when MATE FA3 supports float32 inputs.
-        from sglang.srt.hardware_backend.musa.attention.flash_attention import (
+        from sglang.kernels.ops.attention.flash_attention_v3_musa import (
             flash_attn_varlen_func_musa_fp32,
         )
 

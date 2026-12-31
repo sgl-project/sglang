@@ -30,6 +30,9 @@ segments with their special tokens on their own. Those are the cut points, so
 the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
+SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS bounds that cache. The segments are
+encoded on a copy of the backend with padding and truncation off, so what
+another thread sets on the tokenizer's own backend does not reach a batch.
 With Fastokens, uncached runs go straight to the native encoder. No Python
 regex scan is needed within those runs.
 
@@ -44,6 +47,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
+from copy import deepcopy
 from itertools import chain
 
 from sglang.srt.environ import envs
@@ -54,10 +58,6 @@ logger = logging.getLogger(__name__)
 # overhead in encode_batch.
 _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
-
-# Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
-_SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -331,15 +331,21 @@ def _cuts_at(token, added_tokens):
 
 class _SegmentEncoder:
     def __init__(self, plan, native=None):
-        self.native = native
+        self.source_native = native
         self.native_vocab_size = native.vocab_size if native is not None else None
-        (
-            self.backend,
-            self.specials_added,
-            self.pattern,
-            self.npattern,
-            self.intra,
-        ) = plan
+        backend, self.specials_added, self.pattern, self.npattern, self.intra = plan
+        # A copy of its own: other threads configure the tokenizer's backend (a media
+        # processor turns padding on), also between a check of it and the encode.
+        # Fastokens preserves its regex limits and added vocabulary on deepcopy.
+        self.backend = (
+            deepcopy(backend)
+            if native is not None
+            else type(backend).from_str(backend.to_str())
+        )
+        self.native = self.backend._fast if native is not None else None
+        self.backend.no_padding()
+        self.backend.no_truncation()
+        self.backend.encode_special_tokens = False
         added = self.backend.get_added_tokens_decoder()
         self.added_tokens = [t.content for t in added.values() if t.content]
         self.raw_ids = {
@@ -428,15 +434,14 @@ class _SegmentEncoder:
             encodings = self.backend.encode_batch(texts, add_special_tokens=False)
             encoded = {text: tuple(e.ids) for text, e in zip(texts, encodings)}
 
+        max_tokens = max(envs.SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS.get(), 0)
         with self.lock:
             for text, ids in encoded.items():
-                if (
-                    text not in self.cache
-                    and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
-                ):
+                # A text longer than an eighth of the budget is encoded but not kept.
+                if text not in self.cache and len(ids) <= max_tokens // 8:
                     self.cache[text] = ids
                     self.cached_tokens += len(ids)
-            while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
+            while self.cached_tokens > max_tokens:
                 self.cached_tokens -= len(self.cache.popitem(last=False)[1])
         return encoded
 
@@ -453,16 +458,14 @@ def _segment_encoder_for(tokenizer):
             return encoder
         # Added tokens can invalidate both cached ids and segment boundaries.
         # Compare the live tokenizer and its size without scanning the vocabulary.
+        backend = getattr(tokenizer, "_tokenizer", None)
         if (
-            encoder.backend is getattr(tokenizer, "_tokenizer", None)
-            and encoder.native is getattr(encoder.backend, "_fast", None)
-            and encoder.native_vocab_size == encoder.native.vocab_size
+            encoder.source_native is getattr(backend, "_fast", None)
+            and encoder.native_vocab_size == encoder.source_native.vocab_size
         ):
             return encoder
         _plans.pop(tokenizer, None)
-    # Reuse the live Fastokens tokenizer, including its regex limits and
-    # added vocabulary. The compatibility shim does not expose encode_segments
-    # directly. Fall back to the usual plan if its backing object changes.
+    # The Fastokens compatibility shim exposes encode_segments on _fast.
     backend = getattr(tokenizer, "_tokenizer", None)
     native = None
     if type(backend).__module__.partition(".")[0] == "fastokens":
@@ -488,12 +491,8 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
         set(encode_kwargs) - {"add_special_tokens"}
     ):
         encoder = _segment_encoder_for(tokenizer)
-    if (
-        encoder is None
-        or (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
-        or encoder.backend.truncation is not None
-        or encoder.backend.padding is not None
-        or encoder.backend.encode_special_tokens
+    if encoder is None or (
+        encode_kwargs.get("add_special_tokens", True) and encoder.specials_added
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)

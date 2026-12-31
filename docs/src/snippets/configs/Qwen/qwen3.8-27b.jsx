@@ -72,7 +72,7 @@ export const config = {
   overlayDims: [
     {
       id: "spec",
-      title: "Speculative Decoding",
+      title: "Speculative",
       default: "none",
       options: [
         { id: "none", label: "None" },
@@ -82,8 +82,10 @@ export const config = {
           // 32GB RTX 5090, where it needs the NVFP4 weights to leave room.
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
-          disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
-            ? "Xeon and BMG only support no speculative decoding"
+          disableReason: (sel) => sel.hw === "xeon"
+            ? "Xeon only supports no speculative decoding"
+            : sel.hw === "arc_b"
+            ? "Speculative decoding is not enabled for this BMG recipe"
             : "On the 32GB RTX 5090 the MTP head only fits on top of the NVFP4 weights",
           // EAGLE and DSPARK need opposite mem-fraction corrections on the
           // 5090 (EAGLE starves the state pool at boot and wants it UP;
@@ -140,8 +142,10 @@ export const config = {
           // would silently bite anyone raising concurrency to 8+.
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
-          disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
-            ? "Xeon and BMG only support no speculative decoding"
+          disableReason: (sel) => sel.hw === "xeon"
+            ? "Xeon only supports no speculative decoding"
+            : sel.hw === "arc_b"
+            ? "Speculative decoding is not enabled for this BMG recipe"
             : "On the 32GB RTX 5090 the DSpark draft model only fits on top of the NVFP4 weights",
           stripPrefixes: (sel) =>
             sel.hw === "rtx5090"
@@ -200,8 +204,10 @@ export const config = {
           // on their cells.
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
-          disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
-            ? "Xeon and BMG only support no speculative decoding"
+          disableReason: (sel) => sel.hw === "xeon"
+            ? "Xeon only supports no speculative decoding"
+            : sel.hw === "arc_b"
+            ? "Speculative decoding is not enabled for this BMG recipe"
             : "On the 32GB RTX 5090 the DFlash2 draft model only fits on top of the NVFP4 weights",
           // fp32 needs the balanced ratio overridden, so that family is
           // stripped as well and re-emitted below.
@@ -402,7 +408,7 @@ export const config = {
 
   playgroundFeatures: {
     normalizeDeltas: (deltas, derived, base) =>
-      base.hw === "xeon" || base.hw === "arc_b" ? {} : deltas,
+      base.hw === "xeon" || base.hw === "arc_b" ? { parsers: deltas.parsers } : deltas,
 
     // No "Attention Parallelism" card: the page is single-GPU throughout,
     // and a TP knob would desync the ratio calculator (TP1-only geometry).
@@ -428,6 +434,7 @@ export const config = {
     // alias would survive toggles and double up). DSpark is the trained draft
     // model, a separate checkpoint.
     speculative: {
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off",     label: "Off (greedy)" },
@@ -457,6 +464,7 @@ export const config = {
         // FlashInfer build whose prefill `plan` predates `uniform_q_len`
         // (<= 0.6.15.post1).
         id: "attnBackend", title: "Attention Backend",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--attention-backend"],
         options: [
           { id: "flashinfer", label: "FlashInfer (default)",
@@ -473,6 +481,7 @@ export const config = {
         // now pins fp8_e4m3, so this row is the opt-OUT: pick BFloat16 to undo
         // it on the BF16/FP8 checkpoints, which carry no fp8 KV calibration.
         id: "kvCacheDtype", title: "KV Cache Precision",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--kv-cache-dtype"],
         options: [
           { id: "auto", label: "Auto (checkpoint-declared)" },
@@ -485,6 +494,7 @@ export const config = {
         // biggest lever on the GDN state pool, which is what bounds concurrency
         // on small-VRAM cards.
         id: "mambaSsmDtype", title: "GDN State Precision",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--mamba-ssm-dtype"],
         options: [
           { id: "auto", label: "Auto (FP32)" },
@@ -496,6 +506,7 @@ export const config = {
         // S=1 slot, which is the cheapest way to buy concurrency on a 32GB card
         // when the traffic has no shared prefixes (offline batch, evals).
         id: "prefixCache", title: "Prefix Cache",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--disable-radix-cache"],
         options: [
           { id: "on",  label: "On" },
@@ -509,7 +520,7 @@ export const config = {
         // Changing S changes the balanced ratio — recompute it in the page's
         // calculator after picking a strategy here.
         id: "mambaRadix", title: "GDN Radix Cache Strategy",
-        showWhen: (b, v, d) => (((v && v.prefixCache) ?? (d && d.prefixCache)) !== "off"),
+        showWhen: (b, v, d) => b.hw !== "xeon" && b.hw !== "arc_b" && (((v && v.prefixCache) ?? (d && d.prefixCache)) !== "off"),
         stripPrefixes: ["--mamba-radix-cache-strategy"],
         options: [
           { id: "auto",  label: "Auto (extra_buffer, S=5)" },
@@ -916,7 +927,7 @@ export const config = {
       ],
     },
     // GB300 (SM103), single 288GB GPU. Base and plain-MTP arms measured
-    // 2026-08-14 on lmsysorg/sglang:dev @ c4271c3fe (attention resolves to
+    // 2026-08-14 on lmsysorg/sglang-nightly:dev @ c4271c3fe (attention resolves to
     // engine default — no pin, so cell and measurement see the same kernel).
     // Verified envelope: spec none|eagle at engine-default tier/state dtype.
     {
@@ -1077,6 +1088,15 @@ export const config = {
       ],
     },
     {
+      // Intel Arc Pro B-Series (BMG), 2x 32GB cards: on one 32GB card the FP8
+      // checkpoint (~28.5GB) leaves no serviceable pool, so it runs at TP=2.
+      // The GDN kernels are selected per phase so the umbrella --linear-attn-backend
+      // stays triton, which is what lets the radix cache resolve to
+      // extra_buffer / extra_buffer_lazy (an umbrella intel_xpu falls back to
+      // no_buffer). No --kv-cache-dtype pin, as on Xeon: the KV pool stays bf16.
+      // The ratio calculator is TP1-only, so no ratio is pinned here and SGLang
+      // sizes the pools itself. Measured on main across both Serving Strategy
+      // options and both Mamba SSM dtypes; speculative decoding is greyed out.
       match: { hw: "arc_b", variant: "default", quant: "fp8", nodes: "single" },
       verified: true,
       env: [],
@@ -1085,8 +1105,9 @@ export const config = {
         "--model-path {{MODEL_NAME}}",
         "--device xpu",
         "--attention-backend intel_xpu",
-        "--linear-attn-backend intel_xpu",
-        "--tp 4",
+        "--linear-attn-decode-backend intel_xpu",
+        "--linear-attn-prefill-backend intel_xpu",
+        "--tp 2",
         "--mem-fraction-static 0.8",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
