@@ -92,8 +92,8 @@ def should_use_mega_gate(
         return False
     # Prefill, decode and verify; draft extend keeps the regular router.
     mode = forward_batch.forward_mode
-    # The routing and the Mega-mHC input go to MegaMoE's buffer, sized to its token cap.
     if max_rows is None:
+        # GPU routing and Mega-mHC share the MegaMoE buffer.
         max_rows = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     return (
         (mode.is_decode() or mode.is_extend())
@@ -194,19 +194,62 @@ def resolve_routing_inputs(moe, input_ids: torch.Tensor | None):
     return bound, dispatch_info
 
 
+def run_mega_gate(
+    moe, hidden_states, input_ids, buf=None, forward_batch=None
+) -> Optional[MegaGateRouting]:
+    routing_inputs = resolve_routing_inputs(moe, input_ids)
+    if routing_inputs is None:
+        return None
+    bound, dispatch_info = routing_inputs
+    num_tokens = hidden_states.shape[0]
+    use_image = (
+        not moe.is_hash
+        and moe.gate.e_score_correction_bias_vl is not None
+        and input_ids is not None
+    )
+    valid, image = _gate_row_masks(
+        moe,
+        num_tokens,
+        bound,
+        input_ids if use_image else None,
+        hidden_states.device,
+        forward_batch,
+    )
+    out = None
+    if buf is not None and not captures_routed_experts(moe):
+        out = buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens]
+    # The GPU buffer bypasses the later routed-output scaling step.
+    weights, ids = compute_mega_gate(
+        moe,
+        hidden_states,
+        input_ids,
+        bound=bound,
+        dispatch_info=dispatch_info,
+        valid=valid,
+        image=image,
+        scale_in_gate=out is not None or moe.routed_scaling_factor_fused_in_topk,
+        out=out,
+    )
+    if out is not None:
+        get_global_expert_distribution_recorder().on_select_experts(topk_ids=ids)
+        return MegaGateRouting(None, None, 1.0, True)
+
+    return _finalize_routes(moe, hidden_states, weights, ids, bound, dispatch_info)
+
+
 def compute_mega_gate(
     moe,
     hidden_states: torch.Tensor,
     input_ids: torch.Tensor | None,
-    routing_inputs: tuple[torch.Tensor | None, ExpertLocationDispatchInfo | None],
-    masks: tuple[torch.Tensor | None, torch.Tensor | None],
     *,
-    out: tuple[torch.Tensor, torch.Tensor] | None = None,
-    fuse_scale: bool = False,
+    bound: torch.Tensor | None,
+    dispatch_info: ExpertLocationDispatchInfo | None,
+    valid: torch.Tensor | None,
+    image: torch.Tensor | None,
+    scale_in_gate: bool,
+    out: tuple[torch.Tensor, torch.Tensor] | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return (weights, ids). Writing to (ids, weights) slots does not imply scaling."""
-    bound, dispatch_info = routing_inputs
-    valid, image = masks
+    """Write optional (ids, weights) slots and return (weights, ids)."""
     hash_ids = None
     if moe.is_hash:
         token_ids = input_ids[: hidden_states.shape[0]]
@@ -214,8 +257,7 @@ def compute_mega_gate(
             token_ids = torch.where(valid, token_ids, 0)
         hash_ids = moe.topk.tid2eid[token_ids].to(torch.int64)
 
-    routed_scaling_factor = float(moe.routed_scaling_factor)
-    fused_in_topk = moe.routed_scaling_factor_fused_in_topk
+    scale = float(moe.routed_scaling_factor) if scale_in_gate else 1.0
     to_physical_map = logical_count = None
     if out is not None and dispatch_info is not None:
         # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
@@ -225,9 +267,7 @@ def compute_mega_gate(
         hidden_states,
         moe.gate.weight,
         moe.config.num_experts_per_tok,
-        routed_scaling_factor=(
-            routed_scaling_factor if fuse_scale or fused_in_topk else 1.0
-        ),
+        routed_scaling_factor=scale,
         ep_rank=get_parallel().moe_ep_rank,
         bias=moe.gate.e_score_correction_bias,
         image_bias=moe.gate.e_score_correction_bias_vl if image is not None else None,
@@ -248,52 +288,14 @@ def compute_mega_gate(
             top_k=top_k,
             layer_id=moe.layer_id,
             num_token_non_padded=bound,
-            weight_scale=(
-                routed_scaling_factor if fuse_scale and not fused_in_topk else 1.0
-            ),
+            weight_scale=1.0 if moe.routed_scaling_factor_fused_in_topk else scale,
             to_physical_map=to_physical_map,
             logical_count=logical_count,
         )
     return weights, ids
 
 
-def run_mega_gate(
-    moe, hidden_states, input_ids, buf=None, forward_batch=None
-) -> Optional[MegaGateRouting]:
-    routing_inputs = resolve_routing_inputs(moe, input_ids)
-    if routing_inputs is None:
-        return None
-    bound, dispatch_info = routing_inputs
-    num_tokens = hidden_states.shape[0]
-    use_image = (
-        not moe.is_hash
-        and moe.gate.e_score_correction_bias_vl is not None
-        and input_ids is not None
-    )
-    masks = _gate_row_masks(
-        moe,
-        num_tokens,
-        bound,
-        input_ids if use_image else None,
-        hidden_states.device,
-        forward_batch,
-    )
-    out = None
-    if buf is not None and not captures_routed_experts(moe):
-        out = buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens]
-    weights, ids = compute_mega_gate(
-        moe,
-        hidden_states,
-        input_ids,
-        routing_inputs,
-        masks,
-        out=out,
-        fuse_scale=out is not None,
-    )
-    if out is not None:
-        get_global_expert_distribution_recorder().on_select_experts(topk_ids=out[0])
-        return MegaGateRouting(None, None, 1.0, True)
-
+def _finalize_routes(moe, hidden_states, weights, ids, bound, dispatch_info):
     if moe.is_hash:
         config = TopKConfig(
             top_k=moe.topk.topk,
@@ -317,9 +319,8 @@ def run_mega_gate(
         get_global_expert_distribution_recorder().on_select_experts(
             topk_ids=recorder_ids
         )
-    scale = (
-        1.0
-        if moe.routed_scaling_factor_fused_in_topk
-        else float(moe.routed_scaling_factor)
+    fused_in_topk = moe.routed_scaling_factor_fused_in_topk
+    routed_scaling_factor = float(moe.routed_scaling_factor)
+    return MegaGateRouting(
+        weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
     )
-    return MegaGateRouting(weights, ids, scale, False)

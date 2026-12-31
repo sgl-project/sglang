@@ -1925,7 +1925,11 @@ class DeepseekV2MoE(nn.Module):
                 if getattr(self, "is_hash", False)
                 else {}
             )
-            topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
+            topk_output = self.topk(
+                hidden_states,
+                router_logits,
+                **topk_kwargs,
+            )
 
         if sbo_overlap_dispatch_flag:
             shared_output = None
@@ -2255,11 +2259,11 @@ class DeepseekV2MoE(nn.Module):
     @cached_property
     def mega_gate_supported(self) -> bool:
         if _is_npu:
-            from sglang.srt.hardware_backend.npu.moe.mega_gate import (
-                mega_gate_supported,
-            )
-        else:
-            from sglang.srt.layers.moe.mega_gate import mega_gate_supported
+            from sglang.srt.hardware_backend.npu.moe import mega_gate
+
+            return mega_gate.mega_gate_supported(self)
+
+        from sglang.srt.layers.moe.mega_gate import mega_gate_supported
 
         return mega_gate_supported(self)
 

@@ -74,14 +74,12 @@ def _finalize_ids(moe, ids, valid, dispatch_info):
         if valid is not None:
             ids = torch.where(valid[:, None], ids, 0)
         ids = topk_ids_logical_to_physical(ids, dispatch_info)
-    recorder_ids = ids
-    if (
-        dispatch_info is not None
-        and valid is not None
-        and get_exec().moe.expert_distribution_recorder_mode is not None
-    ):
-        recorder_ids = torch.where(valid[:, None], ids, -1)
-    get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
+        if (
+            valid is not None
+            and get_exec().moe.expert_distribution_recorder_mode is not None
+        ):
+            ids = torch.where(valid[:, None], ids, -1)
+    get_global_expert_distribution_recorder().on_select_experts(topk_ids=ids)
 
     # Dispatch counts zero-weight routes. Choose padding in physical space so
     # expert rebalancing cannot move every rank's padding to the same peer.
@@ -134,8 +132,17 @@ def run_mega_gate(
     if bound is not None:
         valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
     out = _route_slots(moe, provider, rows, dispatch_info)
+    # AscendOps can scale at combine even when the gate writes directly.
     weights, ids = mega_gate.compute_mega_gate(
-        moe, hidden_states, input_ids, routing_inputs, (valid, image), out=out
+        moe,
+        hidden_states,
+        input_ids,
+        bound=bound,
+        dispatch_info=dispatch_info,
+        valid=valid,
+        image=image,
+        scale_in_gate=moe.routed_scaling_factor_fused_in_topk,
+        out=out,
     )
     if out is None:
         ids = _finalize_ids(moe, ids, valid, dispatch_info)
