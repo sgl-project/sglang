@@ -98,6 +98,34 @@ def _run(scheme, layer, hidden_states, topk_weights, topk_ids):
     return scheme.apply_weights(layer, dispatch_output).hidden_states
 
 
+def _process(weights, runner_config: MoeRunnerConfig):
+    """The scheme after its weight processing, the names it converted in order, and
+    the peak memory allocated above the loaded weights while it did."""
+    scheme = QuarkW4A4MXFp4MoE(
+        weight_config={"qscheme": "per_group"},
+        input_config={"qscheme": "per_group", "is_dynamic": True},
+    )
+    layer = torch.nn.Module()
+    for name, tensor in weights.items():
+        param = torch.nn.Parameter(tensor.clone(), requires_grad=False)
+        layer.register_parameter(name, param)
+    names = {tuple(t.shape): n.split("_")[0] for n, t in weights.items()}
+    converted = []
+    swizzle = quark_w4a4_mxfp4_moe._swizzle_mxfp4
+
+    def recorded(weight, *args):
+        converted.append(names[tuple(weight.shape)])
+        return swizzle(weight, *args)
+
+    scheme.create_moe_runner(layer, runner_config)
+    torch.cuda.synchronize()
+    loaded = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    with mock.patch.object(quark_w4a4_mxfp4_moe, "_swizzle_mxfp4", recorded):
+        scheme.process_weights_after_loading(layer)
+    return scheme, converted, torch.cuda.max_memory_allocated() - loaded
+
+
 def _to_rank_local(topk_ids: torch.Tensor, rank: int) -> torch.Tensor:
     # Dispatcher contract under EP: local expert id, or -1 when another rank owns it.
     local = topk_ids - rank * LOCAL_EXPERTS
@@ -332,6 +360,63 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
 
         self.assertEqual(out.shape, self.hidden_states.shape)
         self.assertTrue(torch.equal(out, torch.zeros_like(out)))
+
+
+@unittest.skipUnless(_has_fused_swiglu, "needs gfx942 and triton_kernels.swiglu")
+class TestQuarkMxfp4MoeW4A16LoadMemory(CustomTestCase):
+    OAI = dict(activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0, top_k=4)
+
+    def test_the_fused_layout_needs_no_second_copy_of_w13(self):
+        # MiniMax-M3.1's experts at TP2 and TP8, shapes the small-batch kernel does
+        # not cover: W13 is converted once, already interleaved, and loading peaks
+        # no more than one expert above the path that keeps the gate rows first.
+        for tp_size, intermediate in ((2, 1536), (8, 384)):
+            with self.subTest(tp_size=tp_size):
+                weights = _random_weights(
+                    seed=3, hidden=6144, intermediate=intermediate
+                )
+                config = MoeRunnerConfig(**self.OAI)
+                _process(weights, config)  # what the first layer allocates to keep
+                with mock.patch.object(
+                    quark_w4a4_mxfp4_moe, "_fused_swiglu_oai", return_value=None
+                ):
+                    unfused, _, unfused_peak = _process(weights, config)
+                self.assertIsNone(unfused._w4a16_fused_act)
+                del unfused
+                fused, converted, fused_peak = _process(weights, config)
+                self.assertIsNotNone(fused._w4a16_fused_act)
+                self.assertIsNone(fused._w4a16_experts)
+                self.assertEqual(converted, ["w13", "w2"])
+                one_expert = weights["w13_weight"][0].numel()
+                self.assertLessEqual(fused_peak, unfused_peak + 2 * one_expert)
+
+    def test_a_layout_the_kernel_cannot_read_falls_back_to_the_fused_path(self):
+        # The one check that needs the converted weights: the kernel's shape in a
+        # layout it cannot read is interleaved afterwards, from the loaded rows.
+        weights = _random_weights(seed=4, hidden=6144, intermediate=768)
+        config = MoeRunnerConfig(**self.OAI)
+        kernel_module = importlib.import_module(
+            "sglang.kernels.ops.moe.w4a16_experts_gfx942"
+        )
+        covered, converted, _ = _process(weights, config)
+        self.assertIsNotNone(covered._w4a16_experts)
+        self.assertIsNone(covered._w4a16_fused_act)
+        self.assertEqual(converted, ["w13", "w2"])
+        with mock.patch.object(kernel_module, "_row_major_bytes", return_value=False):
+            fallback, converted, _ = _process(weights, config)
+        self.assertIsNone(fallback._w4a16_experts)
+        self.assertIsNotNone(fallback._w4a16_fused_act)
+        self.assertEqual(converted, ["w13", "w2", "w13"])
+
+        g = torch.Generator(device="cuda").manual_seed(5)
+        x = 0.1 * torch.randn(
+            80, 6144, dtype=torch.bfloat16, device="cuda", generator=g
+        )
+        logits = torch.randn(80, NUM_EXPERTS, device="cuda", generator=g)
+        topk_weights, topk_ids = torch.topk(logits.softmax(-1), 4, dim=-1)
+        batch = (x, topk_weights, topk_ids.to(torch.int32))
+        got, want = (_run(s, None, *batch).float() for s in (fallback, covered))
+        self.assertLess(float((got - want).norm() / want.norm()), 2e-2)
 
 
 class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
