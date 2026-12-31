@@ -755,9 +755,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if cp_group is not None and any(
             t.name in self.cp_layout for batch in pending.values() for t in batch
         ):
-            self.cp_loads[counter_index] = CPStripedLoad(
-                cp_group, self.pools, self.load_layer_group
-            )
+            self.cp_loads[counter_index] = CPStripedLoad(cp_group, self.pools)
         if broadcaster is not None:
             indices = {}
             for transfers in pending.values():
@@ -883,8 +881,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 name: (keys, np.asarray(locations, dtype=np.int64))
                 for name, (keys, locations) in batches.items()
             }
-            if self.cp_group is not None and counter_index in self.cp_loads:
-                self.cp_loads[counter_index].partition(batches)
             # Range building needs only the locations. Its Python contends with
             # the I/O threads for the GIL, so finish it before any read starts.
             groups = [
@@ -892,6 +888,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 for start in range(0, self.num_layers, self.load_layer_group)
             ]
             reads = [[] for _ in groups]
+            if self.cp_group is not None and counter_index in self.cp_loads:
+                self.cp_loads[counter_index].partition(batches, groups)
             if self.staging is None and self.page_staging is None:
                 reads = [
                     [

@@ -66,16 +66,18 @@ def cp_load_plans_match(group, digest: bytes) -> bool:
 
 
 class CPStripedLoad:
-    def __init__(self, group, pools, layer_group):
+    def __init__(self, group, pools):
         self.group = group
         self.pools = pools
-        self.layer_group = layer_group
         self.next_layer = 0
         self.failed = False
         self.chunks = {}
         self.stream = None
 
-    def partition(self, batches):
+    def partition(self, batches, layer_groups):
+        # The first successful layer future publishes both the read groups and
+        # the destination chunks to the forward thread.
+        self.layer_groups = iter(layer_groups)
         size = self.group.world_size
         rank = self.group.rank_in_group
         for name, (keys, rows) in batches.items():
@@ -132,14 +134,14 @@ class CPStripedLoad:
             if not ok.item():
                 self.failed = True
                 return
-            stop = min(self.next_layer + self.layer_group, len(futures))
-            for layer in range(self.next_layer, stop):
+            layers = next(self.layer_groups)
+            for layer in layers:
                 for name, chunks in self.chunks.items():
                     pool = self.pools[name]
                     mapped = pool.layer_mapping.get(layer)
                     if mapped is not None:
                         self._gather(pool.kv_buffer[mapped], chunks)
-            self.next_layer = stop
+            self.next_layer = layers.stop
 
     def _gather(self, buffer, chunks):
         rows = buffer.view(torch.uint8).view(buffer.shape[0], -1)
