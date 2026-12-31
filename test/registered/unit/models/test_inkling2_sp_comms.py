@@ -1,6 +1,7 @@
 """Inkling2 prefill SP (inkling2_sp_hip._Comms) picks the layers' collectives: AITER's FlyDSLQuickRsAg
-(ROCm/aiter#9522) where AITER has it and it serves the group, else QuickRsAg, also when FlyDSLQuickRsAg fails to
-build. On AITER, SpStep's calls reach FlyDSLQuickRsAg with its level names. No GPU: both classes are stand-ins."""
+(ROCm/aiter#9522) where every rank's AITER has it and it serves the group, else QuickRsAg, also when
+FlyDSLQuickRsAg fails to build. The ranks vote before either constructor. On AITER, SpStep's calls reach
+FlyDSLQuickRsAg with its level names. No GPU: both classes are stand-ins."""
 
 import os
 import types
@@ -53,7 +54,15 @@ def _aiter_module(supported=True, build_error=None):
 
 
 class TestSpComms(CustomTestCase):
-    def _comms(self, aiter_module, level="INT4"):
+    def _comms(self, aiter_module, level="INT4", votes=None):
+        """_Comms on rank 1; votes: every rank's vote on AITER (default: all vote like rank 1, recorded in
+        self.cast)."""
+        self.cast = []
+
+        def all_gather_object(out, obj, group=None):
+            self.cast.append(obj)
+            out[:] = [obj] * WORLD if votes is None else votes
+
         group = types.SimpleNamespace(
             world_size=WORLD, rank_in_group=1, cpu_group=object(),
             require_pynccl_comm=lambda name: None,
@@ -64,6 +73,9 @@ class TestSpComms(CustomTestCase):
             mock.patch.dict(os.environ, {"ROCM_QUICK_REDUCE_QUANTIZATION": level}),
             mock.patch.object(sp_hip, "get_parallel", return_value=parallel),
             mock.patch.object(sp_hip, "QuickRsAg") as quick_rs_ag,
+            mock.patch.object(
+                torch.distributed, "all_gather_object", all_gather_object
+            ),
         ):
             return sp_hip._Comms(MAX_TOKENS, HIDDEN, TOP_K), quick_rs_ag, group
 
@@ -78,11 +90,22 @@ class TestSpComms(CustomTestCase):
                 comms, quick_rs_ag, group = self._comms(module)
                 quick_rs_ag.assert_called_once_with(group.cpu_group, MAX_BYTES, INT4)
                 self.assertIs(comms.layers, quick_rs_ag.return_value)
+                self.assertEqual(self.cast, [False])
 
     def test_quick_rs_ag_when_aiter_fails_to_build(self):
         module = _aiter_module(build_error=RuntimeError("a peer rank failed"))
         with self.assertLogs(sp_hip.__name__, "WARNING"):
             comms, quick_rs_ag, group = self._comms(module)
+        quick_rs_ag.assert_called_once_with(group.cpu_group, MAX_BYTES, INT4)
+        self.assertIs(comms.layers, quick_rs_ag.return_value)
+
+    def test_quick_rs_ag_on_every_rank_when_a_peer_lacks_aiter_rs_ag(self):
+        """A missing FlyDSL install or a failed probe on one rank turns AITER's collectives off on every rank."""
+        module = _aiter_module()
+        votes = [True] * 3 + [False] + [True] * (WORLD - 4)
+        comms, quick_rs_ag, group = self._comms(module, votes=votes)
+        self.assertEqual(module.FlyDSLQuickRsAg.instances, [])
+        self.assertEqual(self.cast, [True])
         quick_rs_ag.assert_called_once_with(group.cpu_group, MAX_BYTES, INT4)
         self.assertIs(comms.layers, quick_rs_ag.return_value)
 

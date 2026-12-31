@@ -17,8 +17,8 @@ bytes (``wanted`` and ``applies``). At a quantized level it changes the numerics
 of two per all-reduce, and the attention input passes through FP8; with ROCM_QUICK_REDUCE_QUANTIZATION unset or
 NONE the gathers are exact and the reduce-scatter is unquantized (fp16 transport and sum).
 
-The layers' reduce-scatters and gathers run on AITER's FlyDSL row-block collectives (FlyDSLQuickRsAg) where AITER
-has them and they serve the group, else on QuickRsAg (``_Comms``).
+The layers' reduce-scatters and gathers run on AITER's FlyDSL row-block collectives (FlyDSLQuickRsAg) where every
+rank's AITER has them and they serve the group, else on QuickRsAg (``_Comms``).
 """
 
 import logging
@@ -116,14 +116,23 @@ class _AiterRsAg:
 
 
 def _aiter_layers(group, world: int, max_bytes: int, level: int) -> _AiterRsAg | None:
-    """AITER's FlyDSLQuickRsAg at reduce-scatter ``level`` if this AITER has it and it serves ``world`` ranks here
-    (FlyDSL, gfx950, xGMI, 2, 4 or 8 ranks), else None. Every rank decides the same: ``supported`` reads the node,
-    and the constructor raises on every rank if any rank cannot build, so all ranks fall back together."""
+    """AITER's FlyDSLQuickRsAg at reduce-scatter ``level`` if every rank's AITER has it and serves ``world`` ranks
+    here (FlyDSL, gfx950, xGMI, 2, 4 or 8 ranks), else None. Collective over ``group``: the import and ``supported``
+    are rank-local, so the ranks vote on them before the constructor, itself collective, which raises on every rank
+    if any rank cannot build. So all ranks take the same collectives."""
     try:
         from aiter.dist.device_communicators.flydsl_backends import FlyDSLQuickRsAg
-    except ImportError:
-        return None
-    if not FlyDSLQuickRsAg.supported(world):
+
+        ready = FlyDSLQuickRsAg.supported(world)
+    except Exception:  # no AITER / FlyDSL on this rank: vote no
+        ready = False
+    votes = [None] * world
+    torch.distributed.all_gather_object(votes, ready, group=group)
+    if not all(votes):
+        if any(votes):
+            logger.warning(
+                "Inkling2 prefill SP: AITER's FlyDSLQuickRsAg is unavailable on some ranks; using QuickRsAg"
+            )
         return None
     try:
         engine = FlyDSLQuickRsAg(group, level=_AITER_LEVELS[level], max_bytes=max_bytes)
