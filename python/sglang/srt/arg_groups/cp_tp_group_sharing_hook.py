@@ -124,7 +124,14 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 ),
                 "pp-size > 1": cfg.pp_size > 1,
                 "dp-size > 1": cfg.dp_size > 1,
-                "ep-size > 1": view.ep_size > 1 and not get_platform().is_npu,
+                # SAIL MegaMoE routes each interleave shard to EP experts.
+                "ep-size > 1": view.ep_size > 1
+                and not get_platform().is_npu
+                and not (
+                    get_platform().is_sail
+                    and cfg.disaggregation_mode == "prefill"
+                    and view.moe_a2a_backend == "megamoe"
+                ),
             }
     elif arch == "KimiK31ForConditionalGeneration":
         # Prefill only: the decode node serves TP (+ DCP).

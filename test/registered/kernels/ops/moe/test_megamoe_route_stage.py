@@ -7,12 +7,12 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.kernels.ops.moe import megamoe_route_stage
+from sglang.kernels.ops.moe import megamoe_route_stage, sigmoid_topk_nvfp4_quant
 from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=50, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 HIDDEN, NUM_EXPERTS, TOP_K, RSF = 6144, 128, 4, 2.0
 ROWS = 256  # buffer rows (num_max_tokens_per_rank)
@@ -183,6 +183,82 @@ class TestMegaMoERouteStage(CustomTestCase):
             _stock(logits, bias, hidden, non_padded, ref)
             torch.cuda.synchronize()
             self._assert_same_bytes(got, ref, num_tokens)
+
+    def test_sigmoid_topk_nvfp4_quant_bit_exact(self):
+        from flashinfer import fp4_quantize
+
+        self.assertTrue(sigmoid_topk_nvfp4_quant._dimensions_in_range(256, 268435440))
+        self.assertFalse(sigmoid_topk_nvfp4_quant._dimensions_in_range(256, 268435456))
+
+        device = torch.device("cuda")
+        h = 6144
+        for m in (1, 16, 128):
+            for score_dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(m=m, score_dtype=score_dtype):
+                    g = torch.Generator(device=device).manual_seed(
+                        7000 + m + (1 if score_dtype == torch.float32 else 2)
+                    )
+                    scores = torch.randn(
+                        (m, 256), dtype=score_dtype, device=device, generator=g
+                    )
+                    bias = (
+                        torch.randn(
+                            (256,), dtype=torch.float32, device=device, generator=g
+                        )
+                        * 0.1
+                    ).contiguous()
+                    x = (
+                        torch.randn(
+                            (m, h), dtype=torch.bfloat16, device=device, generator=g
+                        )
+                        * 1.5
+                    ).contiguous()
+                    x[0, :16] = 0
+                    global_scale = torch.tensor(
+                        [1.75], dtype=torch.float32, device=device
+                    )
+                    self.assertTrue(
+                        sigmoid_topk_nvfp4_quant.covered(
+                            scores, bias, 8, x, global_scale
+                        )
+                    )
+
+                    ref_w, ref_i = moe_fused_gate(
+                        scores,
+                        bias,
+                        8,
+                        scoring_func="sigmoid",
+                        num_fused_shared_experts=0,
+                        renormalize=True,
+                        routed_scaling_factor=2.5,
+                        apply_routed_scaling_factor_on_output=True,
+                        aot_gate_numerics=True,
+                    )
+                    ref_q_bytes, ref_s_bytes = fp4_quantize(
+                        x, global_scale, 16, False, False
+                    )
+                    got_w, got_i, got_q, got_s = (
+                        sigmoid_topk_nvfp4_quant.sigmoid_topk_nvfp4_quant(
+                            scores,
+                            bias,
+                            x,
+                            global_scale,
+                            renormalize=True,
+                            routed_scaling_factor=2.5,
+                            apply_scale=True,
+                        )
+                    )
+                    torch.cuda.synchronize()
+                    self.assertTrue(
+                        torch.equal(got_i, ref_i) and torch.equal(got_w, ref_w)
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            got_s.view(torch.uint8),
+                            ref_s_bytes.view(torch.uint8).reshape(m, h // 16),
+                        )
+                    )
+                    self.assertTrue(torch.equal(got_q, ref_q_bytes.reshape(m, h // 2)))
 
 
 if __name__ == "__main__":

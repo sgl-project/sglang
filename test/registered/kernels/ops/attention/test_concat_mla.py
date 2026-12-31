@@ -37,25 +37,6 @@ def torch_concat_mla_absorb_q(
     out[:, :, a_last_dim:] = b
 
 
-def sgl_kernel_concat_mla_k(
-    k: torch.Tensor, k_nope: torch.Tensor, k_rope: torch.Tensor
-) -> None:
-    """AOT compiled sgl_kernel implementation."""
-    from sgl_kernel import concat_mla_k
-
-    concat_mla_k(k, k_nope, k_rope)
-
-
-def sgl_kernel_concat_mla_absorb_q(
-    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
-) -> None:
-    """AOT compiled sgl_kernel implementation."""
-    from sgl_kernel import concat_mla_absorb_q
-
-    result = concat_mla_absorb_q(a, b)  # AOT returns output
-    out.copy_(result)  # Copy to provided tensor for comparison
-
-
 def jit_concat_mla_k(
     k: torch.Tensor, k_nope: torch.Tensor, k_rope: torch.Tensor
 ) -> None:
@@ -207,27 +188,6 @@ def test_concat_mla_k_jit_vs_torch(num_tokens: int) -> None:
     triton.testing.assert_close(k_jit, k_torch, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS_LIST)
-def test_concat_mla_k_jit_vs_aot(num_tokens: int) -> None:
-    """Test JIT kernel against AOT kernel for bitwise equivalence."""
-    k_jit = torch.empty(
-        num_tokens, NUM_LOCAL_HEADS, K_HEAD_DIM, device=DEVICE, dtype=DTYPE
-    )
-    k_aot = torch.empty(
-        num_tokens, NUM_LOCAL_HEADS, K_HEAD_DIM, device=DEVICE, dtype=DTYPE
-    )
-
-    k_nope = torch.randn(
-        num_tokens, NUM_LOCAL_HEADS, QK_NOPE_HEAD_DIM, device=DEVICE, dtype=DTYPE
-    )
-    k_rope = torch.randn(num_tokens, 1, QK_ROPE_HEAD_DIM, device=DEVICE, dtype=DTYPE)
-
-    sgl_kernel_concat_mla_k(k_aot, k_nope, k_rope)
-    jit_concat_mla_k(k_jit, k_nope, k_rope)
-
-    triton.testing.assert_close(k_jit, k_aot, atol=0, rtol=0)
-
-
 DIM_0_LIST = [1, 2, 4, 8, 16, 32]
 DIM_1_LIST = [1, 2, 4, 8, 16, 128]
 
@@ -247,23 +207,6 @@ def test_concat_mla_absorb_q_jit_vs_torch(dim_0: int, dim_1: int) -> None:
     jit_concat_mla_absorb_q(a, b, out_jit)
 
     triton.testing.assert_close(out_jit, out_torch, atol=0, rtol=0)
-
-
-@pytest.mark.parametrize(
-    "dim_0,dim_1",
-    list(itertools.product(DIM_0_LIST, DIM_1_LIST)),
-)
-def test_concat_mla_absorb_q_jit_vs_aot(dim_0: int, dim_1: int) -> None:
-    """Test JIT kernel against AOT kernel for bitwise equivalence."""
-    a = torch.randn(dim_0, dim_1, A_LAST_DIM, device=DEVICE, dtype=DTYPE)
-    b = torch.randn(dim_0, dim_1, B_LAST_DIM, device=DEVICE, dtype=DTYPE)
-    out_jit = torch.empty(dim_0, dim_1, OUT_LAST_DIM, device=DEVICE, dtype=DTYPE)
-    out_aot = torch.empty(dim_0, dim_1, OUT_LAST_DIM, device=DEVICE, dtype=DTYPE)
-
-    sgl_kernel_concat_mla_absorb_q(a, b, out_aot)
-    jit_concat_mla_absorb_q(a, b, out_jit)
-
-    triton.testing.assert_close(out_jit, out_aot, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dim_0", [1, 7, 64])
@@ -324,6 +267,34 @@ def test_concat_and_cast_q_fp8_heads(heads, out_heads, tokens, zero_rope) -> Non
     ref[:, :heads, :kv_lora] = q_nope.to(FP8).view(torch.uint8)
     ref[:, :heads, kv_lora:] = q_pe.to(FP8).view(torch.uint8)
     assert torch.equal(res.view(torch.uint8), ref)
+
+
+@requires_fp8_cuda
+@pytest.mark.parametrize("rope", [0, B_LAST_DIM])
+# Prefill CP gathers KV, so it can hold more tokens than Q.
+@pytest.mark.parametrize("q_tokens,k_tokens", [(1, 1), (7, 14), (2048, 4096)])
+def test_mla_cast_fp8(q_tokens, k_tokens, rope) -> None:
+    from sglang.kernels.ops.attention.mla_fp8_cast import (
+        mla_cast_fp8,
+        mla_cast_fp8_supported,
+    )
+
+    torch.manual_seed(42)
+    heads = 16
+    # Mirror absorbed BMM output: [H, T, kv_lora].transpose(0, 1).
+    q_nope = torch.randn(
+        heads, q_tokens, A_LAST_DIM, device=DEVICE, dtype=DTYPE
+    ).transpose(0, 1)
+    q_rope = torch.randn(q_tokens, heads, rope, device=DEVICE, dtype=DTYPE)
+    k_nope, k_rope = torch.randn(
+        k_tokens, A_LAST_DIM + rope, device=DEVICE, dtype=DTYPE
+    ).split([A_LAST_DIM, rope], dim=-1)
+    inputs = (q_nope, q_rope, k_nope, k_rope)
+
+    assert mla_cast_fp8_supported(*inputs)
+    expected = (torch.cat([q_nope, q_rope], dim=-1), k_nope, k_rope)
+    for out, ref in zip(mla_cast_fp8(*inputs), expected, strict=True):
+        assert torch.equal(out.view(torch.uint8), ref.to(FP8).view(torch.uint8))
 
 
 if __name__ == "__main__":

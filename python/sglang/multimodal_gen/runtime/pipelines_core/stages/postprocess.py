@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Model output transforms, independent of media saving and HTTP formatting."""
+"""Model tensor postprocessing, independent of media encoding and HTTP I/O.
+
+Stage boundary:
+    PostprocessStage (GPU/SYNC model tensor transforms)
+        -> [optional neural frame enhancement]
+        -> MediaEncodeStage (MEDIA_CODEC, async-tail / streaming serialization)
+"""
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
@@ -7,6 +13,12 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineSta
 
 
 class PostprocessStage(PipelineStage):
+    """Apply model-specific decoded tensor transforms on the decoder role.
+
+    Keeps pixel-space model math separate from asynchronous CPU/codec media
+    serialization handled by :class:`MediaEncodeStage`.
+    """
+
     @property
     def role_affinity(self):
         return RoleType.DECODER
