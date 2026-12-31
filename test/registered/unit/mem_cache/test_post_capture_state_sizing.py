@@ -100,7 +100,7 @@ class TestPostCaptureStateSizing(CustomTestCase):
             self._finalize([pool], 1000 * _MB)
 
     def test_floor_follows_only_an_explicit_request_limit(self):
-        from sglang.srt.mem_cache import kv_cache_configurator as kvc
+        from sglang.srt.mem_cache.kv_cache_configurator import configurator as kvc
 
         fake = SimpleNamespace(_calculate_mamba_ratio=lambda: 3)
         for explicit, expected in ((True, 48), (False, 3), (None, 3)):
