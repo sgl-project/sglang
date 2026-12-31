@@ -20,8 +20,8 @@ import torch
 from transformers.video_utils import VideoMetadata, make_batched_metadata
 
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
-from sglang.srt.models.gemma4_audio import _SSCP_CONV_STRIDE_SIZES
 from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
+from sglang.srt.models.gemma_common.gemma4_audio import _SSCP_CONV_STRIDE_SIZES
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
@@ -101,14 +101,14 @@ class Gemma4SGLangProcessor(SGLangBaseProcessor):
             indices = list(range(total))
         else:
             indices = torch.arange(0, total, total / num_frames).int().tolist()
-        frames_np = vdw.get_frames_at(indices)  # (N, H, W, C)
+        frames = torch.as_tensor(vdw.get_frames_at(indices))  # (N, H, W, C)
         fps = vdw.avg_fps
         metadata = VideoMetadata(
             total_num_frames=total,
             fps=fps if fps and fps > 0 else None,
             frames_indices=indices,
         )
-        return torch.from_numpy(frames_np).permute(0, 3, 1, 2).contiguous(), metadata
+        return frames.permute(0, 3, 1, 2).contiguous(), metadata
 
     def process_mm_data(
         self, input_text, images=None, videos=None, audios=None, **kwargs

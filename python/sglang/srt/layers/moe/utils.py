@@ -29,6 +29,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_model,
     get_parallel,
+    get_platform,
     get_server_args,
     get_spec,
     model_execution_configs_installed,
@@ -53,12 +54,14 @@ class MoeA2ABackend(Enum):
     MORI = "mori"
     ASCEND_FUSEEP = "ascend_fuseep"
     ASCEND_OPS = "ascend_ops"
+    MLU = "mlu"
     FLASHINFER = "flashinfer_nvlink_one_sided"
     MEGAMOE = "megamoe"
     DEEPEP_V2 = "deepep_v2"
     PPLX = "pplx"
     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
     CUSTOMIZED = "customized"
+    MSCCLPP = "mscclpp"
 
     @classmethod
     def _missing_(cls, value):
@@ -90,6 +93,9 @@ class MoeA2ABackend(Enum):
     def is_ascend_ops(self):
         return self == MoeA2ABackend.ASCEND_OPS
 
+    def is_mlu(self):
+        return self == MoeA2ABackend.MLU
+
     def is_mori(self):
         return self == MoeA2ABackend.MORI
 
@@ -115,6 +121,9 @@ class MoeA2ABackend(Enum):
 
     def is_customized(self):
         return self == MoeA2ABackend.CUSTOMIZED
+
+    def is_mscclpp(self):
+        return self == MoeA2ABackend.MSCCLPP
 
     def is_deepep_class(self) -> bool:
         """Whether A2A combine occurs inside a DeepEP-family dispatcher."""
@@ -242,6 +251,9 @@ class _MoeRunnerBackendPredicates:
     def is_ascend(self):
         return self.value == MoeRunnerBackend.ASCEND.value
 
+    def is_mlu(self):
+        return self.value == MoeRunnerBackend.MLU.value
+
     def is_flashinfer_trtllm(self):
         # experimental_sgl_trtllm shares the TRT-LLM FP8 kernels + layout, so it inherits
         # trtllm weight-prep here; divergent sites check is_experimental_sgl_trtllm() first.
@@ -317,6 +329,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     DEEP_GEMM = "deep_gemm"
     TRITON = "triton"
     ASCEND = "ascend"
+    MLU = "mlu"
     FLASHINFER_TRTLLM = "flashinfer_trtllm"
     EXPERIMENTAL_SGL_TRTLLM = "experimental_sgl_trtllm"
     FLASHINFER_TRTLLM_ROUTED = "flashinfer_trtllm_routed"
@@ -415,6 +428,27 @@ class DeepEPMode(Enum):
 
     def is_auto(self) -> bool:
         return self == DeepEPMode.AUTO
+
+
+class MSCCLPPMode(Enum):
+    """MSCCL++ EP transport mode."""
+
+    LATENCY = "latency"
+    THROUGHPUT = "throughput"
+
+    def is_latency(self) -> bool:
+        return self == MSCCLPPMode.LATENCY
+
+    def is_throughput(self) -> bool:
+        return self == MSCCLPPMode.THROUGHPUT
+
+
+class MSCCLPPEPLayout(str, Enum):
+    """MSCCL++ EP dispatch layout."""
+
+    RANK_MAJOR = "rank_major"
+    EXPERT_MAJOR = "expert_major"
+    TOKEN_MAJOR = "token_major"
 
 
 class DispatcherOutputDtype(Enum):
@@ -584,6 +618,20 @@ def _default_speculative_moe_runner_backend(
     return target_runner_backend
 
 
+def _validate_mscclpp_ep_spanning(a2a_backend: MoeA2ABackend) -> None:
+    if not a2a_backend.is_mscclpp():
+        return
+
+    parallel = get_parallel()
+    if parallel.moe_ep_size != parallel.tp_size:
+        raise ValueError(
+            "MSCCL++ currently requires --ep-size to equal --tp-size because "
+            "the SGLang dispatcher uses the tensor-parallel process group for "
+            f"A2A communication. Got --ep-size {parallel.moe_ep_size} and "
+            f"--tp-size {parallel.tp_size}."
+        )
+
+
 def initialize_moe_config():
     """Seed the MoE runtime flags from the published configuration.
 
@@ -599,6 +647,41 @@ def initialize_moe_config():
     moe.runner_backend = resolve_moe_runner_backend(exec_moe.moe_runner_backend)
     moe.runner_backend_explicit = bool(exec_moe._moe_runner_backend_explicitly_set)
     moe.deepep_mode = DeepEPMode(exec_moe.deepep_mode)
+    moe.mscclpp_mode = MSCCLPPMode(exec_moe.mscclpp_mode)
+    moe.mscclpp_ep_layout = MSCCLPPEPLayout(exec_moe.mscclpp_ep_layout)
+    _validate_mscclpp_ep_spanning(moe.a2a_backend)
+    if moe.a2a_backend.is_mscclpp():
+        if overlap.enable_two_batch_overlap or overlap.enable_single_batch_overlap:
+            raise ValueError(
+                "MSCCL++ MoE does not support TBO/SBO overlap. Disable "
+                "--enable-two-batch-overlap and --enable-single-batch-overlap "
+                "when using --moe-a2a-backend mscclpp."
+            )
+        mscclpp_supported_configs = (
+            (
+                MSCCLPPMode.LATENCY,
+                MSCCLPPEPLayout.RANK_MAJOR,
+                MoeRunnerBackend.FLASHINFER_CUTLASS,
+            ),
+            (
+                MSCCLPPMode.LATENCY,
+                MSCCLPPEPLayout.EXPERT_MAJOR,
+                MoeRunnerBackend.TRITON,
+            ),
+        )
+        if (
+            moe.mscclpp_mode,
+            moe.mscclpp_ep_layout,
+            moe.runner_backend,
+        ) not in mscclpp_supported_configs:
+            raise ValueError(
+                "MSCCL++ requires --mscclpp-mode latency with either "
+                f"--mscclpp-ep-layout rank_major --moe-runner-backend flashinfer_cutlass "
+                f"or --mscclpp-ep-layout expert_major --moe-runner-backend triton. "
+                f"Got --mscclpp-mode {moe.mscclpp_mode.value}, "
+                f"--mscclpp-ep-layout {moe.mscclpp_ep_layout.value}, "
+                f"--moe-runner-backend {moe.runner_backend.value}."
+            )
     moe.deepep_config = exec_moe.deepep_config or ""
     moe.moe_ascend_ops_config = AscendOpsConfig.from_json_str(
         exec_moe.moe_ascend_ops_config
@@ -846,6 +929,12 @@ def resolve_shared_experts_config(
     Class hooks decide fusion, layer-appended columns and per-layer exceptions;
     ``quant_config`` is read only by a fusion gate that needs it."""
     disabled = get_exec().moe.disable_shared_experts_fusion
+    if get_platform().is_sail and not disabled:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+            requires_separate_shared_experts,
+        )
+
+        disabled = requires_separate_shared_experts(quant_config)
     gate = getattr(model_class, "shared_experts_fusion_disable_reason", None)
     if not disabled:
         reason = gate(hf_config, quant_config) if gate is not None else None
@@ -868,9 +957,17 @@ def resolve_shared_experts_config(
         if num_fused > 0 and unfused_layers_of is not None
         else frozenset()
     )
+    striped_of = getattr(model_class, "shared_experts_striped_ep_slots", None)
+    striped = bool(
+        num_fused > 0
+        and get_parallel().moe_ep_size > 1
+        and striped_of is not None
+        and striped_of(hf_config)
+    )
     return SharedExpertsConfig(
         fusion_disabled=disabled,
         num_fused_shared_experts=num_fused,
+        striped_ep_slots=striped,
         use_waterfill=(
             num_fused > 0 and not appended_by_layer and get_exec().moe.enable_waterfill
         ),
@@ -885,6 +982,29 @@ def get_deepep_mode() -> DeepEPMode:
         logger.warning("DEEPEP_MODE is not initialized, using auto mode")
         moe.deepep_mode = DeepEPMode.AUTO
     return moe.deepep_mode
+
+
+def get_mscclpp_mode() -> MSCCLPPMode:
+    moe = get_flags().moe
+    if moe.mscclpp_mode is None:
+        logger.warning("MSCCLPP_MODE is not initialized, using latency mode")
+        moe.mscclpp_mode = MSCCLPPMode.LATENCY
+    return moe.mscclpp_mode
+
+
+def get_mscclpp_ep_layout() -> MSCCLPPEPLayout:
+    moe = get_flags().moe
+    if moe.mscclpp_ep_layout is None:
+        logger.warning(
+            "MSCCLPP_EP_LAYOUT is not initialized, using expert-major layout"
+        )
+        moe.mscclpp_ep_layout = MSCCLPPEPLayout.EXPERT_MAJOR
+    return moe.mscclpp_ep_layout
+
+
+def get_mscclpp_format_name() -> str:
+    """Return the registered permutation format for the active mode and layout."""
+    return f"mscclpp_{get_mscclpp_mode().value}_{get_mscclpp_ep_layout().value}"
 
 
 def get_deepep_config() -> str:
@@ -932,6 +1052,16 @@ def uses_per_rank_fused_shared_slots() -> bool:
     """
     b = get_moe_a2a_backend()
     return is_deepep_class_backend() or b.is_megamoe() or b.is_ascend_ops()
+
+
+def uses_striped_fused_shared_slots(num_shared: int) -> bool:
+    """Whether the fused shared experts are striped over the EP ranks (see
+    SharedExpertsConfig.striped_ep_slots): ids num_routed + ep_rank, one replica per rank."""
+    return (
+        num_shared > 0
+        and current_shared_experts().striped_ep_slots
+        and get_parallel().moe_ep_size > 1
+    )
 
 
 def has_per_rank_fused_shared_slots(num_shared: int) -> bool:
@@ -1053,9 +1183,16 @@ def post_experts_output_is_complete(*, is_tp_path: bool) -> bool:
         # hang the collective.
         return True
     a2a = get_moe_a2a_backend()
-    # The flashinfer and pplx combines, and the megamoe kernel's internal
-    # combine, sum each token's expert outputs back to its source rank.
-    return a2a.is_flashinfer() or a2a.is_pplx() or a2a.is_flashinfer_megamoe()
+    # The flashinfer, pplx and MSCCL++ combines, and the megamoe kernel's
+    # internal combine, sum each token's expert outputs back to its source rank.
+    # MLU All-to-All also completes the weighted sum on the source rank.
+    return (
+        a2a.is_flashinfer()
+        or a2a.is_pplx()
+        or a2a.is_flashinfer_megamoe()
+        or a2a.is_mscclpp()
+        or a2a is MoeA2ABackend.MLU
+    )
 
 
 def should_skip_post_experts_all_reduce(*, is_tp_path: bool) -> bool:
