@@ -107,6 +107,11 @@ and KV + Mamba stacks. Bind the active `PoolName` roles for KV, state, index
 and draft pools. Supply the native class explicitly to keep a role unchanged.
 The device pool's `get_host_pool_wrapper` still runs after construction.
 
+Optional `allow_backup` and `allow_load` callbacks can decline a write-through
+batch before host eviction or a cache-mode load before queuing. A refusal
+leaves existing host copies in place. Use the same callbacks on all TP
+ranks. The provider owns its storage format and transfer completion.
+
 ## Conventions
 
 - **Names drop affixes that do not differentiate.** If every file in a directory shares
