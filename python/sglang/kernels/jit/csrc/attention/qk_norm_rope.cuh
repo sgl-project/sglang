@@ -49,7 +49,8 @@ __global__ void qk_norm_rope_kernel(
     else
       input.fill(cast<packed_t<T>, fp32x2_t>({0.0f, 0.0f}));
     const auto weight = load_as<Storage>(is_q ? qw : kw, lane);
-    const int64_t pos = positions[token];
+    const int64_t raw_pos = positions[token];
+    const int64_t pos = raw_pos < 0 ? 0 : raw_pos;
     fp32x2_t cos[kPairs], sin[kPairs];
 #pragma unroll
     for (auto i = 0u; i < kPairs; ++i) {
@@ -92,8 +93,8 @@ __global__ void qk_norm_rope_kernel(
  * \param out Contiguous query output, disjoint from Q and K
  * \param qw Query norm weights
  * \param kw Key norm weights
- * \param cache Contiguous FP32 cosine/sine table; positions must index valid rows
- * \param positions Contiguous int32/int64 position indices
+ * \param cache Contiguous FP32 cosine/sine table; non-negative positions must index valid rows
+ * \param positions Contiguous int32/int64 position indices; negative values clamp to 0
  * \param eps Shared Q/K normalization epsilon
  */
 template <typename T, int64_t kHeadDim, bool kUsePDL>

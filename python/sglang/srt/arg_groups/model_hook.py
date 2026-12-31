@@ -36,6 +36,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.configs.embedding_model_spec import BCGPrefillPolicy
+from sglang.srt.configs.ling import ling_sparse_config_of
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
@@ -140,6 +141,24 @@ def _configure_rocm_fp8_wo_a_gemm(model_config: Any, download_dir: str | None) -
     if dtype is not None and dtype != "F8_E4M3":
         flag.set(False)
         logger.info("Disabled ROCm fp8 wo_a GEMM for checkpoint dtype %s", dtype)
+
+
+def _configure_hip_dsa_topk_v2(hf_config: Any) -> None:
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_kpool,
+        is_deepseek_dsa,
+        is_kimi_k31,
+    )
+
+    if envs.SGLANG_OPT_USE_TOPK_V2.is_set():
+        return
+    # Prefer HIP top-k by default while honoring an explicit selection.
+    # gfx950 k-pool indexers and Kimi-K3.1 take the top-k v2 kernel.
+    if is_deepseek_dsa(hf_config):
+        envs.SGLANG_OPT_USE_TOPK_V2.set(
+            get_platform().is_gfx95
+            and (get_dsa_index_kpool(hf_config) > 1 or is_kimi_k31(hf_config))
+        )
 
 
 def handle_model_specific_adjustments(server_args: Any):
@@ -271,13 +290,14 @@ def handle_model_specific_adjustments(server_args: Any):
             chunked_prefill_size=-1,
         )
 
-    if nemotron_decision:
+    if nemotron_decision or ling_sparse_config_of(model_config) is not None:
         # Decision requests finish in prefill and never enter decode.
+        phase = Phase.DECODE if nemotron_decision else Phase.PREFILL
         declare_resolution(
             server_args,
             "_handle_model_specific_adjustments",
             cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+                cfg.cuda_graph_config, phase, backend=Backend.DISABLED
             ),
         )
 
@@ -287,6 +307,9 @@ def handle_model_specific_adjustments(server_args: Any):
     # declared values through resolved_view, runtime readers through the
     # flags tier.
 
+    if get_platform().is_hip and model_arch in _DEEPSEEK_FAMILY_ARCHS:
+        # The Kimi-K3.1 DCP override reads SGLANG_OPT_USE_TOPK_V2.
+        _configure_hip_dsa_topk_v2(hf_config)
     model_overrides = collect_model_override_declarations(
         model_arch, server_args, hf_config
     )
@@ -512,14 +535,6 @@ def handle_model_specific_adjustments(server_args: Any):
 
         run_post_process_pass(server_args, _deepseek_moe_quant_resolution)
         if get_platform().is_hip:
-            if is_deepseek_dsa(hf_config) and not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
-                # Prefer HIP top-k by default while honoring an explicit selection;
-                # gfx950 k-pool indexers take the top-k v2 kernel.
-                from sglang.srt.configs.model_config import get_dsa_index_kpool
-
-                envs.SGLANG_OPT_USE_TOPK_V2.set(
-                    get_platform().is_gfx95 and get_dsa_index_kpool(hf_config) > 1
-                )
             if not attn_dp_enabled_of(resolved_view(server_args)) and cfg.nnodes == 1:
                 # TODO (Hubert): Put this back later
                 # server_args.enable_aiter_allreduce_fusion = True
@@ -561,30 +576,21 @@ def handle_model_specific_adjustments(server_args: Any):
         if get_platform().is_sm120:
             # FP8 wo_a stays opt-in on SM120: only recent DeepGEMM builds ship
             # the SM120 kernels, and deep_gemm_wrapper.configurer validates them.
-            if not envs.SGLANG_OPT_FP8_WO_A_GEMM.is_set():
-                envs.SGLANG_OPT_FP8_WO_A_GEMM.set(False)
-            if not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.is_set():
-                envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.set(False)
-            if not envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.is_set():
-                envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.set(False)
+            envs.SGLANG_OPT_FP8_WO_A_GEMM.set_if_unset(False)
+            envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.set_if_unset(False)
+            envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.set_if_unset(False)
             # Out of the box the indexer runs the TileLang kernel (works on
             # stock DeepGEMM); both knobs stay env-overridable so a DeepGEMM
             # build with SM120 attention support can opt into
             # fp8_paged_mqa_logits by setting them to 0.
-            if not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.is_set():
-                envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.set(True)
-            if not envs.SGLANG_OPT_USE_TILELANG_INDEXER.is_set():
-                envs.SGLANG_OPT_USE_TILELANG_INDEXER.set(True)
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.set_if_unset(True)
+            envs.SGLANG_OPT_USE_TILELANG_INDEXER.set_if_unset(True)
         elif get_platform().is_hip:
             _configure_rocm_fp8_wo_a_gemm(model_config, cfg.download_dir)
-            if not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.is_set():
-                envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.set(False)
-            if not envs.SGLANG_OPT_USE_TILELANG_MHC_POST.is_set():
-                envs.SGLANG_OPT_USE_TILELANG_MHC_POST.set(False)
-            if not envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.is_set():
-                envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.set(False)
-            if not envs.SGLANG_EAGER_INPUT_NO_COPY.is_set():
-                envs.SGLANG_EAGER_INPUT_NO_COPY.set(True)
+            envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.set_if_unset(False)
+            envs.SGLANG_OPT_USE_TILELANG_MHC_POST.set_if_unset(False)
+            envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.set_if_unset(False)
+            envs.SGLANG_EAGER_INPUT_NO_COPY.set_if_unset(True)
 
     elif model_arch in ["Xing4_0ForCausalLM"]:
         # Xing4_0 uses the TileLang mhc_pre/mhc_post kernels

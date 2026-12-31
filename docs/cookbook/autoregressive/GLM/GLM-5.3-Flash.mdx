@@ -106,7 +106,7 @@ import { benchmarks } from "/src/snippets/configs/zai-org/glm-5.3-flash-benchmar
 <Deployment config={config} benchmarks={benchmarks} agenticLink="agentic-long-context-deployment" />
 
 <Note>
-GLM-5.3-Flash defaults to `--mamba-full-memory-ratio 0.25` with `--mamba-radix-cache-strategy extra_buffer_lazy`: a small KDA state pool and a large KV pool, so multi-turn agent sessions stay resident between turns. High Throughput commands on GPUs where that small state pool would cap running requests below the benchmarked concurrency (GB300 FP8, GB200, H200, H100) pin `--mamba-full-memory-ratio 0.9`, because many short concurrent requests need more KDA states than KV. Neither is a workload-tuned split: too low starves the KDA state pool and clamps `max_running_requests`, too high shrinks the KV pool. Use the repo-local [`compute-mamba-ratio`](https://github.com/sgl-project/sglang/blob/main/.claude/skills/compute-mamba-ratio/SKILL.md) skill to compute the balanced ratio — or the `--max-mamba-cache-size` pin to use instead — from your average request length and the two pool sizes printed in one boot log. See [Size both memory pools](#size-both-memory-pools) for what each pool caps.
+GLM-5.3-Flash defaults to `--mamba-full-memory-ratio 0.25` with `--mamba-radix-cache-strategy extra_buffer_lazy`: a small KDA state pool and a large KV pool, so multi-turn agent sessions stay resident between turns. High Throughput commands on GPUs where that small state pool would cap running requests below the benchmarked concurrency (GB300 FP8, GB200, H200, H100) pin `--mamba-full-memory-ratio 0.9`, because many short concurrent requests need more KDA states than KV. Neither is a workload-tuned split: too low starves the KDA state pool and clamps `max_running_requests`, too high shrinks the KV pool. Use the repo-local [`hybrid-cache-tuning`](https://github.com/sgl-project/sglang/blob/main/.agents/skills/hybrid-cache-tuning/SKILL.md) skill to compute the balanced ratio — or the `--max-mamba-cache-size` pin to use instead — from your average request length and the two pool sizes printed in one boot log. See [Size both memory pools](#size-both-memory-pools) for what each pool caps.
 </Note>
 
 ## Playground
@@ -155,7 +155,7 @@ SGLANG_OPT_FUSED_KDA_VERIFY=1 \
 SGLANG_DSA_FUSE_TOPK=0 \
 SGLANG_OPT_USE_TOPK_V2=0 \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-5.3-Flash \
   --trust-remote-code \
   --tp-size 4 \
@@ -205,7 +205,7 @@ SGLANG_OPT_FUSE_MHC_POST_PRE=0 \
 SGLANG_DSA_FUSE_TOPK=0 \
 SGLANG_OPT_USE_TOPK_V2=0 \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-5.3-Flash \
   --trust-remote-code \
   --tp-size 4 \
@@ -265,7 +265,7 @@ ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
 AITER_QUICK_REDUCE_QUANTIZATION=NONE \
 SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
-python -m sglang.launch_server \
+sglang serve \
   --model-path amd/GLM-5.3-Flash-Quark-MXFP4 \
   --trust-remote-code \
   --tp-size 4 \
@@ -303,7 +303,7 @@ ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
 AITER_QUICK_REDUCE_QUANTIZATION=NONE \
 SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
-python -m sglang.launch_server \
+sglang serve \
   --model-path amd/GLM-5.3-Flash-Quark-MXFP4 \
   --trust-remote-code \
   --tp-size 4 \
@@ -342,7 +342,7 @@ ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
 AITER_QUICK_REDUCE_QUANTIZATION=NONE \
 SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
-python -m sglang.launch_server \
+sglang serve \
   --model-path amd/GLM-5.3-Flash-Quark-MXFP4 \
   --trust-remote-code \
   --tp-size 4 \
@@ -475,7 +475,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 \
 SGLANG_SIMULATE_ACC_LEN=3.5 \
 SGLANG_SIMULATE_ACC_METHOD=match-expected \
 SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token \
-python -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_PATH" \
   --served-model-name zai-org/GLM-5.3-Flash \
   --tp-size 4 \

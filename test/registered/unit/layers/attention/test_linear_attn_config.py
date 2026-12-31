@@ -9,6 +9,7 @@ import torch
 from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
+    model_execution_config,
     resolve_model_execution_configs,
     roles_with_models,
 )
@@ -47,6 +48,7 @@ def _backends(prefill):
 def _runner(*, is_draft_worker: bool):
     runner = ModelRunner.__new__(ModelRunner)
     runner.is_draft_worker = is_draft_worker
+    runner.execution_config = model_execution_config(runner.model_role)
     runner.model = SimpleNamespace()
     return runner
 
@@ -191,6 +193,7 @@ class TestRolesWithModels(CustomTestCase):
             ("NGRAM", False),
             ("UNO", False),
             ("DFLY", False),
+            ("CLOVER", False),
             ("EAGLE", True),
             ("EAGLE3", True),
             ("STANDALONE", True),
