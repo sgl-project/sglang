@@ -1,7 +1,7 @@
 import json
 import math
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Sequence, Tuple, TypedDict
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypedDict
 
 import torch
 
@@ -492,3 +492,78 @@ def select_best_config_over_interval(
         "winner_geomean_ratio": winner_geo_r,
     }
     return winner_cfg, summary
+
+
+def validate_interval_candidates(
+    ranked_candidates: Sequence[Tuple[BenchmarkConfig, Dict[int, float]]],
+    *,
+    probe_points: Sequence[int],
+    benchmark_fn: Callable[[BenchmarkConfig, int], float],
+    top_k: int,
+    extra_candidates: Sequence[Tuple[BenchmarkConfig, Dict[int, float]]] = (),
+    catch_exceptions: Tuple[type, ...] = (RuntimeError,),
+) -> Tuple[List[Tuple[BenchmarkConfig, Dict[int, float]]], int, bool]:
+    """Validate ranked candidates across ``probe_points`` with overflow retry.
+
+    First validates the top ``top_k`` deduplicated ``ranked_candidates`` plus any
+    unseen ``extra_candidates`` (such as an existing checked-in config). If every
+    initial finalist fails at an interval boundary, retries the remaining ranked
+    candidates in order until up to ``top_k`` valid candidates are collected (or
+    all candidates are exhausted).
+
+    Returns ``(validated, num_tried, retried)``.
+    """
+    seen_keys = set()
+    initial_batch: List[Tuple[BenchmarkConfig, Dict[int, float]]] = []
+    overflow_batch: List[Tuple[BenchmarkConfig, Dict[int, float]]] = []
+
+    for cfg, seed_times in ranked_candidates:
+        sig = tuple(sorted(sort_config(cfg).items()))
+        if sig in seen_keys:
+            continue
+        seen_keys.add(sig)
+        entry = (cfg, dict(seed_times))
+        if len(initial_batch) < top_k:
+            initial_batch.append(entry)
+        else:
+            overflow_batch.append(entry)
+
+    for cfg, seed_times in extra_candidates:
+        sig = tuple(sorted(sort_config(cfg).items()))
+        if sig in seen_keys:
+            continue
+        seen_keys.add(sig)
+        initial_batch.append((cfg, dict(seed_times)))
+
+    def _validate_one(
+        cfg: BenchmarkConfig, times: Dict[int, float]
+    ) -> Optional[Dict[int, float]]:
+        for m in probe_points:
+            if m in times:
+                continue
+            try:
+                times[m] = benchmark_fn(cfg, m)
+            except catch_exceptions:
+                return None
+        return times
+
+    validated: List[Tuple[BenchmarkConfig, Dict[int, float]]] = []
+    num_tried = 0
+    for cfg, times in initial_batch:
+        num_tried += 1
+        res = _validate_one(cfg, times)
+        if res is not None:
+            validated.append((cfg, res))
+
+    retried = False
+    if not validated and overflow_batch:
+        retried = True
+        for cfg, times in overflow_batch:
+            num_tried += 1
+            res = _validate_one(cfg, times)
+            if res is not None:
+                validated.append((cfg, res))
+                if len(validated) >= top_k:
+                    break
+
+    return validated, num_tried, retried

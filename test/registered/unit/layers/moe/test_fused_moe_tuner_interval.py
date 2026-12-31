@@ -20,6 +20,7 @@ from common_utils import (
     get_interval_validation_points,
     get_key_served_interval,
     select_best_config_over_interval,
+    validate_interval_candidates,
 )
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -145,6 +146,69 @@ class TestFusedMoeTunerInterval(CustomTestCase):
 
         with self.assertRaises(ValueError):
             select_best_config_over_interval([], key=16)
+
+    def test_validate_interval_candidates_retries_beyond_top_k_when_finalists_fail(
+        self,
+    ):
+        # Top-2 finalists pass at key=16, fail at boundary M=20; candidates #3 and #4
+        # survive boundary validation and should be recovered via overflow retry.
+        cfg1 = {**_cfg(block_m=16), "num_stages": 5}
+        cfg2 = {**_cfg(block_m=16), "num_stages": 4}
+        cfg3 = {**_cfg(block_m=32), "num_stages": 3}
+        cfg4 = {**_cfg(block_m=32), "num_stages": 2}
+        cfg5 = {**_cfg(block_m=64), "num_stages": 2}
+
+        ranked = [
+            (cfg1, {16: 90.0}),
+            (cfg2, {16: 95.0}),
+            (cfg3, {16: 105.0}),
+            (cfg4, {16: 110.0}),
+            (cfg5, {16: 115.0}),
+        ]
+
+        def fake_bench(cfg, m):
+            if cfg["BLOCK_SIZE_M"] == 16 and m == 20:
+                raise RuntimeError("OutOfResources at boundary M=20")
+            return 100.0 + cfg["num_stages"] * 5.0
+
+        validated, num_tried, retried = validate_interval_candidates(
+            ranked,
+            probe_points=[16, 20, 13],
+            benchmark_fn=fake_bench,
+            top_k=2,
+        )
+        self.assertTrue(retried)
+        # Stopped once top_k=2 valid overflow candidates (cfg3, cfg4) were found.
+        self.assertEqual(num_tried, 4)
+        self.assertEqual([cfg for cfg, _ in validated], [cfg3, cfg4])
+
+        winner, _ = select_best_config_over_interval(
+            validated, key=16, objective="minimax"
+        )
+        self.assertIn(winner, (cfg3, cfg4))
+
+    def test_validate_interval_candidates_returns_empty_when_all_fail_boundary(self):
+        # If every candidate fails at an interval boundary, validation must return []
+        # so the caller leaves the interval untuned instead of saving a failed winner.
+        cfg1 = _cfg(block_m=16)
+        cfg2 = _cfg(block_m=32)
+        cfg_existing = _cfg(block_m=64)
+
+        def always_fail_boundary(cfg, m):
+            if m == 20:
+                raise RuntimeError("boundary OOM")
+            return 100.0
+
+        validated, num_tried, retried = validate_interval_candidates(
+            [(cfg1, {16: 90.0}), (cfg2, {16: 95.0})],
+            probe_points=[16, 20],
+            benchmark_fn=always_fail_boundary,
+            top_k=1,
+            extra_candidates=[(cfg_existing, {})],
+        )
+        self.assertTrue(retried)
+        self.assertEqual(num_tried, 3)
+        self.assertEqual(validated, [])
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ from common_utils import (
     save_configs,
     select_best_config_over_interval,
     sort_config,
+    validate_interval_candidates,
 )
 from ray.experimental.tqdm_ray import tqdm
 
@@ -495,17 +496,9 @@ class BenchmarkWorker:
             ]
             if extra_probes and validate_top_k > 0:
                 scored_candidates.sort(key=lambda item: item[0])
-                finalists: List[Tuple[Dict[str, int], Dict[int, float]]] = []
-                seen_keys = set()
-                for key_time, cfg in scored_candidates:
-                    sig = tuple(sorted(sort_config(cfg).items()))
-                    if sig in seen_keys:
-                        continue
-                    seen_keys.add(sig)
-                    finalists.append((cfg, {num_tokens: key_time}))
-                    if len(finalists) >= validate_top_k:
-                        break
-
+                ranked_candidates = [
+                    (cfg, {num_tokens: key_time}) for key_time, cfg in scored_candidates
+                ]
                 existing_cfg = get_runtime_existing_up_config(
                     num_tokens,
                     num_experts,
@@ -516,12 +509,10 @@ class BenchmarkWorker:
                     is_gated=is_gated,
                     use_int4_w4a16=use_int4_w4a16,
                 )
-                if existing_cfg is not None:
-                    sig = tuple(sorted(sort_config(existing_cfg).items()))
-                    if sig not in seen_keys:
-                        seen_keys.add(sig)
-                        finalists.append((existing_cfg, {}))
-
+                extra_candidates = (
+                    [(existing_cfg, {})] if existing_cfg is not None else []
+                )
+                probe_points = [num_tokens, *extra_probes]
                 probe_down_configs = {
                     m: get_runtime_down_config(
                         m,
@@ -533,43 +524,49 @@ class BenchmarkWorker:
                         is_gated=is_gated,
                         use_int4_w4a16=use_int4_w4a16,
                     )
-                    for m in [num_tokens, *extra_probes]
+                    for m in probe_points
                 }
 
-                validated: List[Tuple[Dict[str, int], Dict[int, float]]] = []
-                for cfg, times in finalists:
-                    ok = True
-                    for m in [num_tokens, *extra_probes]:
-                        if m in times:
-                            continue
-                        probe_down = probe_down_configs[m]
-                        try:
-                            times[m] = benchmark_config(
-                                cfg,
-                                m,
-                                num_experts,
-                                shard_intermediate_size,
-                                hidden_size,
-                                topk,
-                                dtype,
-                                use_fp8_w8a8,
-                                use_int8_w8a8,
-                                use_int8_w8a16,
-                                use_int4_w4a16,
-                                per_channel_quant,
-                                block_shape,
-                                num_iters=10,
-                                activation=activation,
-                                is_gated=is_gated,
-                                down_config=(
-                                    probe_down if probe_down is not None else cfg
-                                ),
-                            )
-                        except (triton.runtime.autotuner.OutOfResources, RuntimeError):
-                            ok = False
-                            break
-                    if ok:
-                        validated.append((cfg, times))
+                def _bench_probe(cfg: Dict[str, int], m: int) -> float:
+                    probe_down = probe_down_configs[m]
+                    return benchmark_config(
+                        cfg,
+                        m,
+                        num_experts,
+                        shard_intermediate_size,
+                        hidden_size,
+                        topk,
+                        dtype,
+                        use_fp8_w8a8,
+                        use_int8_w8a8,
+                        use_int8_w8a16,
+                        use_int4_w4a16,
+                        per_channel_quant,
+                        block_shape,
+                        num_iters=10,
+                        activation=activation,
+                        is_gated=is_gated,
+                        down_config=(probe_down if probe_down is not None else cfg),
+                    )
+
+                validated, num_tried, retried = validate_interval_candidates(
+                    ranked_candidates,
+                    probe_points=probe_points,
+                    benchmark_fn=_bench_probe,
+                    top_k=validate_top_k,
+                    extra_candidates=extra_candidates,
+                    catch_exceptions=(
+                        triton.runtime.autotuner.OutOfResources,
+                        RuntimeError,
+                    ),
+                )
+
+                if retried and validated:
+                    print(
+                        f"[Interval validation key={num_tokens}, probes={sorted(probe_points)}] "
+                        f"All initial top-{validate_top_k} finalists failed boundary validation; "
+                        f"recovered {len(validated)} valid candidate(s) after trying {num_tried} total"
+                    )
 
                 if validated:
                     best_config, summary = select_best_config_over_interval(
@@ -585,6 +582,13 @@ class BenchmarkWorker:
                             f"with interval winner (times={summary['winner_times_us']}, "
                             f"ratios={summary['winner_ratios']})"
                         )
+                else:
+                    print(
+                        f"[Interval validation key={num_tokens}, probes={sorted(probe_points)}] "
+                        f"All {num_tried} candidate(s) failed interval boundary validation; "
+                        f"leaving batch_size={num_tokens} untuned"
+                    )
+                    best_config = None
 
         now = datetime.now()
         print(f"{now.ctime()}] Completed tuning for batch_size={num_tokens}")
@@ -707,12 +711,25 @@ def main(args: argparse.Namespace):
             ],
         )
         best_configs = {
-            M: sort_config(config) for M, config in zip(batch_sizes, configs)
+            M: sort_config(config)
+            for M, config in zip(batch_sizes, configs)
+            if config is not None
         }
-        save_configs(
-            best_configs,
-            filename,
-        )
+        untuned = [M for M, config in zip(batch_sizes, configs) if config is None]
+        if untuned:
+            print(
+                f"Warning: {len(untuned)} batch size(s) left untuned after failing "
+                f"interval boundary validation: {untuned}"
+            )
+        if best_configs:
+            save_configs(
+                best_configs,
+                filename,
+            )
+        else:
+            print(
+                f"Warning: No valid configs survived interval validation; skipping save to {filename}"
+            )
         end = time.perf_counter()
         print(f"Tuning took {end - start:.2f} seconds")
     else:
