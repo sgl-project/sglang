@@ -835,11 +835,11 @@ public:
         }
     }
 
-    // Fill the invalid (padded) tail segments with PLACEHOLDER (-INF).
-    // TMA only loads the real tail elements; the unused padded tail region must still be initialized as -INF
+    // Fill the invalid (padded) tail segments with PLACEHOLDER (-INF) or a caller-specified sentinel.
+    template<uint64_t PAD_B64 = PLACEHOLDER_B64>
     static __device__ __forceinline__ void fill_padded_tail_segments(ValueT *init_buf, uint32_t num_tail_elems) {
         uint32_t tail_covered_by_tma = ku::ceil(num_tail_elems, (uint32_t)NUM_ELEMS_PER_SEG);
-        constexpr __int128_t FILLER_128b = ((__int128_t)PLACEHOLDER_B64 << 64) | PLACEHOLDER_B64;
+        constexpr __int128_t FILLER_128b = ((__int128_t)PAD_B64 << 64) | PAD_B64;
         for (uint32_t i = tail_covered_by_tma + threadIdx.x * NUM_ELEMS_PER_128b; i < NUM_TAIL_ELEMS; i += NUM_THREADS * NUM_ELEMS_PER_128b) {
             ku::st_shared(init_buf + i, FILLER_128b);
         }
@@ -1412,6 +1412,32 @@ public:
             // The init census walks the thread's whole slice of the window, i.e. every element of the init
             // window exactly once, so NaNs inside the window are caught here.
             have_nan |= cnt_nan != 0;
+
+            // When pivot == -INF with padded tail slots, replace padded -INF sentinels in SMEM
+            // with quiet NaN (0xFFFF) and recompute tie quotas so OOB tail columns cannot win.
+            if (tail_padding_elems != 0 && pivot_value_x2_bits == NEG_INF_X2_BITS) {
+                __syncthreads();
+                if (num_perm_segs != 0) {
+                    Base::template fill_padded_tail_segments<0xffffffffffffffffull>(init_buf, num_local_tail_elems);
+                }
+                if (num_local_tail_elems % NUM_ELEMS_PER_SEG != 0) {
+                    uint32_t box_end = ku::ceil_div(num_local_tail_elems, (uint32_t)NUM_ELEMS_PER_SEG) * NUM_ELEMS_PER_SEG;
+                    for (uint32_t e = num_local_tail_elems + threadIdx.x; e < box_end; e += NUM_THREADS) {
+                        init_buf[Base::sw_elem(e)] = __ushort_as_bfloat16(0xffffu);
+                    }
+                }
+                __syncthreads();
+                CUTE_UNROLL
+                for (uint32_t j = 0; j < NUM_128b_INIT_PER_THREAD; ++j) {
+                    if (j * NUM_ELEMS_PER_128b == num_my_elems) break;
+                    uint32_t u0 = my_elem_start_idx / NUM_ELEMS_PER_128b + j;
+                    ld_shared<4>(init_values + j * NUM_UINT32_PER_128b, reinterpret_cast<const nv_bfloat162*>(init_buf + Base::sw_b128(u0) * NUM_ELEMS_PER_128b));
+                }
+                auto census_masked = get_census_counts<NUM_UINT32_IN_INIT_WINDOW_PER_THREAD, 4>(init_values, num_my_elems / 2, pivot_value_x2_bits);
+                auto eqgt_masked = Base::compute_equal_quota_and_prefix(census_masked.cnt_gt, census_masked.cnt_eq, effective_topk, warp_idx, lane_idx, smem.reconstruct_bucket_counter[0]);
+                start_pos_in_collector = eqgt_masked.start_pos_in_collector;
+                eq_quota = eqgt_masked.eq_quota;
+            }
 
             {
                 uint32_t smem_base = cute::cast_smem_ptr_to_uint(smem.surviving_topk_pairs[0]);
