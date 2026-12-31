@@ -33,6 +33,14 @@ def load(fail=False):
         raise ValueError("load failed")
     return step(2)
 
+@mark_stage(Stage.SERVE)
+def serve(callback):
+    return callback()
+
+@mark_stage(Stage.SCHED_INIT)
+def run_loop(callback):
+    return serve(callback)
+
 @mark_stage(Stage.SCHED_INIT)
 def start():
     load()
@@ -58,7 +66,7 @@ def test_monitor_import_is_light():
 def armed(tmp_path, monkeypatch):
     if sys.version_info < (3, 12):
         pytest.skip("sys.monitoring needs Python 3.12")
-    monkeypatch.setattr(lifecycle, "STAGE_MARKERS", {})
+    markers = lifecycle.STAGE_MARKERS.copy()
     monkeypatch.setattr(monitor, "_STATE", None)
     monitor.arm(str(tmp_path))
     try:
@@ -67,6 +75,8 @@ def armed(tmp_path, monkeypatch):
         exec(compile(SOURCE, filename, "exec"), env)  # noqa: S102 - fixed fixture
         yield env
     finally:
+        lifecycle.STAGE_MARKERS.clear()
+        lifecycle.STAGE_MARKERS.update(markers)
         monitor.disarm()
 
 
@@ -159,3 +169,16 @@ def test_executor_capture_keeps_enclosing_resource(armed):
         Stage.WEIGHTS,
         Stage.GRAPHS,
     }
+
+
+def test_warmup_seals_inside_persistent_dispatch(armed):
+    monitor.bind_process(ProcessRole.RANK)
+    armed["start"]()
+    for stage in (Stage.POST_CAPTURE, Stage.LOAD_OTHER, Stage.POOLS, Stage.BACKENDS):
+        with monitor.capture_scope(stage):
+            pass
+    record = armed["run_loop"](monitor.serving_snapshot)
+    assert has_complete_coverage(record)
+    assert set(record.functions[PATH + "::run_loop"]) == {Stage.SCHED_INIT}
+    assert set(record.functions[PATH + "::serve"]) == {Stage.SERVE}
+    assert not monitor.coverage_lost()
