@@ -1109,7 +1109,7 @@ class PrefillAdder:
                 return _REJECTED[AddReqResult.OTHER]
 
         extend_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        if extend_len > self.rem_input_tokens:
+        if self.can_run_list and extend_len >= self.rem_input_tokens:
             return _REJECTED[AddReqResult.OTHER]
         # Full attention only. Prefill takes every context and beam page now,
         # with no extra decode allocation or chunk boundary to estimate.
