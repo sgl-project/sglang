@@ -833,7 +833,9 @@ class TestLoadFromPresharded(CustomTestCase):
                 super().__init__()
                 self.weight = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
 
-            def prepare_presharded_weights(self):
+            def prepare_presharded_weights(self, saved_names):
+                if "weight" not in saved_names:
+                    return
                 self.weight.data = self.weight.data.view(1, 2, 2)
 
             def post_load_weights(self):

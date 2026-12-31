@@ -161,10 +161,9 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
         self.assertTrue(c.ape_converted)
         torch.testing.assert_close(c.norm.fp4_weight_bf16, c.norm.weight.bfloat16())
 
-    def test_block_fp8_views_use_restored_scales(self):
-        """A failed placeholder conversion must not disable MXFP8 after reload."""
-        model = _TinyModel([])
-        layer = model.model.layers[0].proj = nn.Linear(128, 128, bias=False)
+    @staticmethod
+    def _block_fp8_layer(backend, n=128, k=128):
+        layer = nn.Linear(k, n, bias=False)
         method = layer.quant_method = Fp8LinearMethod(
             Fp8Config(
                 is_checkpoint_fp8_serialized=True,
@@ -173,15 +172,23 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
             )
         )
         method.block_fp8_as_mxfp8 = True
-        method.mxfp8_dense_backend = (
+        method.mxfp8_dense_backend = backend
+        layer.weight_scale_inv = nn.Parameter(
+            torch.zeros(n // 32, k // 32), requires_grad=False
+        )
+        return layer
+
+    def test_block_fp8_views_use_restored_scales(self):
+        """A failed placeholder conversion must not disable MXFP8 after reload."""
+        model = _TinyModel([])
+        layer = model.model.layers[0].proj = self._block_fp8_layer(
             Mxfp8DenseGemmBackend.GFX95_DOT_SCALED
             if is_hip()
             else Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
         )
-        layer.weight_scale_inv = nn.Parameter(torch.zeros(4, 4), requires_grad=False)
-        method._prepare_block_fp8_as_mxfp8(layer)
+        model.prepare_presharded_weights(set())
+        layer.quant_method._prepare_block_fp8_as_mxfp8(layer)
         self.assertFalse(layer.block_fp8_mxfp8_ready)
-        model.prepare_presharded_weights()
         saved = layer.weight.detach().clone()
         layer.weight_scale_inv.copy_(torch.exp2(torch.arange(-8, 8).float().view(4, 4)))
         model.post_load_presharded_weights()
@@ -201,6 +208,39 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
                 layer.weight_scale_inv_swizzled, block_scale_interleave(scales)
             )
 
+    @unittest.skipUnless(is_hip(), "Native gfx950 MXFP8 layout")
+    def test_native_mxfp8_packs_before_copy_only_with_saved_scales(self):
+        """The packed weight includes K padding. Plain checkpoints must keep their 2D layout."""
+        backend = Mxfp8DenseGemmBackend.GFX95_MXFP8_NATIVE
+
+        def build():
+            model = _TinyModel([])
+            proj = model.model.layers[0].proj = self._block_fp8_layer(backend, k=160)
+            proj.weight.data = proj.weight.data.to(torch.float8_e4m3fn)
+            return model, proj
+
+        for packed in (True, False):
+            src, original = build()
+            dst, proj = build()
+            original.weight_scale_inv.fill_(2 if packed else 3)
+            original.quant_method._prepare_block_fp8_as_mxfp8(original)
+            saved = src.state_dict()
+            dst.prepare_presharded_weights(set(saved))
+            proj.quant_method._prepare_block_fp8_as_mxfp8(proj)
+            dst.load_state_dict(saved)
+            dst.post_load_presharded_weights()
+            self.assertEqual(proj.block_fp8_mxfp8_ready, packed)
+            self.assertTrue(
+                torch.equal(
+                    proj.weight.view(torch.uint8), original.weight.view(torch.uint8)
+                )
+            )
+            if packed:
+                self.assertTrue(proj.mxfp8_native_ready)
+                torch.testing.assert_close(
+                    proj.weight_scale_mx_e8m0, original.weight_scale_mx_e8m0
+                )
+
     def test_grouped_fp8_wo_a_layout_before_copy(self):
         model = _TinyModel([])
         layers = model.model.layers
@@ -217,7 +257,7 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
             mock.patch.object(deepseek_v4, "_FP8_WO_A_UE8M0", False),
             mock.patch.object(deepseek_v4, "_wo_a_weight_scale_to_e8m0", None),
         ):
-            model.prepare_presharded_weights()
+            model.prepare_presharded_weights(set())
         for layer in layers:
             scale = layer.self_attn.wo_a.weight_scale_inv
             self.assertEqual(scale.shape, (1, 8, 32))
@@ -235,23 +275,19 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
         attn.n_local_groups = 1
         attn.o_lora_rank = 128
         attn.wo_a = nn.Linear(4096, 128, bias=False, dtype=torch.bfloat16)
-        attn.wq_b = nn.Linear(1, 64 * 512, bias=False)
-        attn.wq_b.weight_scale_inv = nn.Parameter(
-            torch.empty(256, 1), requires_grad=False
+        attn.wq_b = self._block_fp8_layer(
+            Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL, n=64 * 512
         )
-        method = SimpleNamespace(
-            use_mxfp8=False,
-            block_fp8_as_mxfp8=True,
-            mxfp8_dense_backend=Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS,
-            weight_block_size=[128, 128],
-        )
-        attn.wq_b.quant_method = method
-        model.prepare_presharded_weights()
-        self.assertEqual(attn.wq_b.weight_scale_inv.shape, (2048, 1))
-        self.assertEqual(method.weight_block_size, [16, 128])
-        saved = torch.arange(64 * 512, dtype=torch.float32).view(-1, 1)
-        attn.wq_b.weight.data.copy_(saved)
+        method = attn.wq_b.quant_method
+        model.prepare_presharded_weights(set())
+        self.assertEqual(attn.wq_b.weight_scale_inv.shape, (2048, 4))
+        self.assertEqual(method.weight_block_size, [16, 32])
+        method._prepare_block_fp8_as_mxfp8(attn.wq_b)
+        saved = attn.wq_b.weight.detach().clone()
+        attn.wq_b.weight_scale_inv.fill_(2)
         model.post_load_presharded_weights()
+        self.assertTrue(attn.wq_b.block_fp8_mxfp8_ready)
+        self.assertTrue((attn.wq_b.weight_scale_inv_swizzled == 128).all())
         self.assertTrue(attn.mega_wq_b_permuted)
         expected = mega.quantize_wo_a(
             mega.interleave_output_columns(attn.wo_a.weight.view(1, 128, 4096))
@@ -333,6 +369,15 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
             plain = loader._collect_shard_config(config)
             with get_exec().kernel.override(dsv4_attn_backend="flashmla_mega"):
                 self.assertNotEqual(plain, loader._collect_shard_config(config))
+            with mock.patch(
+                "sglang.srt.layers.quantization.fp8_utils.resolve_block_fp8_mxfp8_backend",
+                side_effect=[
+                    Mxfp8DenseGemmBackend.GFX95_MXFP8_NATIVE,
+                    Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER,
+                ],
+            ):
+                native = loader._collect_shard_config(config)
+                self.assertNotEqual(native, loader._collect_shard_config(config))
             group = EngramConfig.from_dict(
                 dict(replication="group_shards", group_size=4, group_store="unused")
             )

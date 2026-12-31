@@ -5821,19 +5821,32 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight_scale_inv.data = raw_scale.contiguous()
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
-    def prepare_presharded_weights(self) -> None:
+    def prepare_presharded_weights(self, saved_names: set[str]) -> None:
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(
                 is_nextn=hasattr(self.model, "decoder"), presharded=True
             )
-        for attn in self.modules():
-            if not isinstance(attn, MQALayer) or not attn._permutes_mega_queries():
+        for name, module in self.named_modules():
+            method = getattr(module, "quant_method", None)
+            if isinstance(method, Fp8LinearMethod) and method.block_fp8_as_mxfp8:
+                # Only a dump with packed tensors needs valid placeholder scales.
+                # The quantizer then creates the right destinations and dispatch flags.
+                if (
+                    f"{name}.weight_scale_mx_e8m0" in saved_names
+                    or f"{name}.weight_bf16" in saved_names
+                    or f"{name}.weight_scale_inv_deepgemm" in saved_names
+                ):
+                    module.weight_scale_inv.data.fill_(1)
                 continue
-            method = attn.wq_b.quant_method
+            if not isinstance(module, MQALayer) or not module._permutes_mega_queries():
+                continue
+            method = module.wq_b.quant_method
             if not method.use_mxfp8:
                 # Interleaving expands a block scale to one row per 16 query rows.
-                scale = attn.wq_b.weight_scale_inv
-                scale.data = scale.new_empty((attn.n_local_heads * 32, scale.shape[1]))
+                scale = module.wq_b.weight_scale_inv
+                scale.data = scale.new_zeros(
+                    (module.n_local_heads * 32, scale.shape[1])
+                )
                 method.weight_block_size = [16, method.weight_block_size[1]]
 
     def post_load_weights(self, is_nextn=False, weight_names=None):

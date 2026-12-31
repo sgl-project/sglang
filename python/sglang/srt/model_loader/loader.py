@@ -2313,12 +2313,17 @@ class PreshardedModelLoader(DefaultModelLoader):
             ),
         }
         if model_config.hf_config.model_type == "deepseek_v41":
+            from sglang.srt.layers.quantization.fp8_utils import (
+                get_fp8_gemm_runner_backend,
+                resolve_block_fp8_mxfp8_backend,
+            )
+
+            # AITER can shuffle a weight without changing its shape.
+            backend = resolve_block_fp8_mxfp8_backend()
+            if backend.is_gfx95():
+                shard_config["dsv4_mxfp8_layout"] = backend.value
             # Interleaved MegaAttention queries can have the same shape as plain ones.
             if get_exec().kernel.dsv4_attn_backend == "flashmla_mega":
-                from sglang.srt.layers.quantization.fp8_utils import (
-                    get_fp8_gemm_runner_backend,
-                )
-
                 shard_config["dsv4_mega_attention"] = (
                     get_fp8_gemm_runner_backend().value
                 )
@@ -3013,12 +3018,6 @@ class PreshardedModelLoader(DefaultModelLoader):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
 
-            for _, module in model.named_modules():
-                quant_method = getattr(module, "quant_method", None)
-                if quant_method is not None:
-                    with device_loading_context(module, target_device):
-                        quant_method.process_weights_after_loading(module)
-
             rank, _ = self._world_rank_and_size()
             with open(os.path.join(presharded_dir, self.CHECKSUM_FILENAME)) as f:
                 plan = json.load(f)
@@ -3028,13 +3027,20 @@ class PreshardedModelLoader(DefaultModelLoader):
                     f"at {presharded_dir}; expected {self.PLAN_VERSION}."
                 )
 
-            # The dump holds post-processed shapes, including grouped FP8 scales.
+            reads = plan.get("rank_to_reads", {}).get(str(rank), [])
+            # Match raw loading: prepare model layouts before quantization builds
+            # its derived parameters, then copy the saved tensors into both.
             prepare = getattr(model, "prepare_presharded_weights", None)
             if prepare is not None:
-                prepare()
-            state_dict = dict(model.state_dict())
-            reads = plan.get("rank_to_reads", {}).get(str(rank), [])
+                prepare({r["name"] for r in reads if not r.get("is_extra")})
 
+            for _, module in model.named_modules():
+                quant_method = getattr(module, "quant_method", None)
+                if quant_method is not None:
+                    with device_loading_context(module, target_device):
+                        quant_method.process_weights_after_loading(module)
+
+            state_dict = dict(model.state_dict())
             by_file: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
             for r in reads:
                 by_file[r["filename"]].append(r)
