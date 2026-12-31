@@ -9,7 +9,11 @@ use sgl_router::tokenizer::chat_formatter::ChatFormatter;
 /// The router renders text only; chats with media go to the worker.
 #[test]
 fn v41_leaves_media_to_the_worker() {
-    let formatter = ChatFormatter::deepseek_native(Some("deepseek_v41"), "alias").unwrap();
+    let formatter = formatter(MINI_V41);
+    assert!(matches!(
+        formatter.processor(),
+        sglang_processor::ChatFormatter::DeepSeekV41(_)
+    ));
     let request = json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]});
     assert!(formatter.render(&request).is_err());
 }
@@ -129,10 +133,24 @@ fn v41_router_tokenizer_leaves_images_to_the_processor() {
     let processor = formatter(MINI_V41);
     let routed = formatter(MINI_V41).with_router_tokenizer(&tok);
     assert!(routed.encodes_with_router_tokenizer());
+    // `image_url` must succeed on DeepSeek-V4.1 routing with an image identity tag
+    // (`MEDIA_TAG_MARK`) and match identically between processor and routed paths.
+    let image_url_req = json!({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "what is in this picture? ".repeat(10)},
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+    ]}]});
+    let expected_img = processor.encode_for_routing(&tok, &image_url_req).unwrap();
+    assert!(
+        expected_img.contains(&sgl_router::tokenizer::MEDIA_TAG_MARK),
+        "expected MEDIA_TAG_MARK in DeepSeek-V4.1 routed image ids"
+    );
+    assert_eq!(
+        routed.encode_for_routing(&tok, &image_url_req).unwrap(),
+        expected_img
+    );
     // A `file` part with image data is an image to DeepSeek-V4.1 too.
     let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     for image in [
-        json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}),
         json!({"type": "file", "file": {"file_data": png}}),
         json!({"type": "file", "file_data": png}),
     ] {
@@ -287,4 +305,27 @@ fn assert_router_ids_match_processor(dir: &str) {
 #[test]
 fn v41_router_tokenizer_matches_processor_on_agentic_chats() {
     assert_router_ids_match_processor(MINI_V41);
+}
+
+/// The L1-cached router-tokenizer path must run `validate_chat_input` just like
+/// the uncached processor path.
+#[test]
+fn v41_router_tokenizer_validates_chat_input() {
+    let (tok, _) = tokenizer_with_l1(
+        &format!("{MINI_V41}/tokenizer.json"),
+        TokenizerBackend::Hf,
+        16,
+    );
+    let processor = formatter(MINI_V41);
+    let routed = formatter(MINI_V41).with_router_tokenizer(&tok);
+    assert!(routed.encodes_with_router_tokenizer());
+
+    let request = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "continue_final_message": "maybe"
+    });
+    let proc_err = processor.encode(&tok, &request).unwrap_err();
+    let routed_err = routed.encode(&tok, &request).unwrap_err();
+    assert!(format!("{proc_err:#}").contains("expected a boolean"));
+    assert!(format!("{routed_err:#}").contains("expected a boolean"));
 }

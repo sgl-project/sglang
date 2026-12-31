@@ -118,6 +118,7 @@ class ComposedPipelineBase(ABC):
     # the name of the pipeline it associated with, in diffusers
     pipeline_name: str
     default_model_subfolder: str | None = None
+    component_residency_manager: ComponentResidencyManager | None = None
 
     def is_lora_effective(self):
         return False

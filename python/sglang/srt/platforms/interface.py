@@ -73,10 +73,14 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     target-specific provider on this out-of-tree platform.
     ``supports_flashinfer``: FlashInfer can run on this platform when the
     package is installed and enabled.
+    ``supports_decode_context_parallel``: SRT can create decode context-parallel
+    groups on this platform.
     ``prefill_only_noop_kv_pool``: the platform builds its plain MHA KV pool
     through core's ``_build_mha_kv_pool``, so ``--prefill-only-disable-kv-cache``
     can swap in ``NoOpMHATokenToKVPool``. Read for out-of-tree platforms;
     in-tree devices qualify by construction.
+    ``supported_speculative_algorithms``: canonical uppercase names of the
+    built-in algorithms accepted by the default ``supports_speculative_algorithm`` hook.
     """
 
     supports_triton: bool = False
@@ -86,7 +90,9 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     supports_pynccl: bool = False
     supports_megakernel: bool = False
     supports_flashinfer: bool = False
+    supports_decode_context_parallel: bool = False
     prefill_only_noop_kv_pool: bool = False
+    supported_speculative_algorithms: frozenset[str] = frozenset()
 
 
 class SRTPlatform(DeviceMixin):
@@ -157,6 +163,12 @@ class SRTPlatform(DeviceMixin):
     def get_dsv4_model_ops(self):
         """Optional DeepSeek V4 model operations; None keeps the native model path."""
         return None
+
+    def get_dwdp_manager_cls(self) -> type:
+        """Return the manager class used when DWDP is enabled."""
+        from sglang.srt.layers.moe.dwdp.dwdp_manager import DwdpManager
+
+        return DwdpManager
 
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.
@@ -325,8 +337,12 @@ class SRTPlatform(DeviceMixin):
     # ------------------------------------------------------------------
 
     def supports_speculative_algorithm(self, algorithm: str) -> bool:
-        """Whether this platform supports the named speculative algorithm."""
-        return False
+        """Check a built-in algorithm after alias resolution (e.g. NEXTN -> EAGLE).
+
+        Model and configuration checks still apply. Platforms whose answer
+        depends on the launch can override this method.
+        """
+        return algorithm.upper() in self.capabilities.supported_speculative_algorithms
 
     def supports_speculative_draft_attention_backend(
         self, algorithm: str, backend: str

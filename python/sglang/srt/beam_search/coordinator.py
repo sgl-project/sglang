@@ -71,6 +71,7 @@ from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
+    get_observability,
     get_parallel,
     get_schedule,
 )
@@ -187,6 +188,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return "Beam search is not supported with encoder-decoder models."
         if self.tree_cache.supports_swa() or self.tree_cache.supports_mamba():
             return "Beam search is not supported with SWA/mamba hybrid caches."
+        if beam_width > 1 and get_observability().kv_canary != "none":
+            return (
+                "Beam search is not supported with --kv-canary "
+                "(member-row prefix ancestry is not tracked)."
+            )
 
         if req.session_id is not None or recv_req.session_params is not None:
             return "Beam search is not supported for session requests."
@@ -641,19 +647,26 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
     def _finish_group(self, group: BeamGroup) -> None:
         # The leader carries the best sequence's finish reason.
-        group.final_results = group.finalize()
-        top = group.final_results[0]
         leader = group.leader
-        if top.matched_token is not None:
-            leader.finish_outside_step(FINISH_MATCHED_TOKEN(matched=top.matched_token))
-        else:
+        if group.device_history:
+            # Device-history groups are fixed-length and never end on stop tokens.
+            group.final_results = group.finalize_packed()
             leader.finish_outside_step(FINISH_LENGTH(length=group.num_committed))
+        else:
+            group.final_results = group.finalize()
+            top = group.final_results[0]
+            if top.matched_token is not None:
+                leader.finish_outside_step(
+                    FINISH_MATCHED_TOKEN(matched=top.matched_token)
+                )
+            else:
+                leader.finish_outside_step(FINISH_LENGTH(length=group.num_committed))
         self._free_member_rows(group)
         self._retire_group(group)
 
     def _abort_group(self, group: BeamGroup) -> None:
         group.state = BeamGroupState.FINISHED
-        group.final_results = []
+        group.final_results = None
         leader = group.leader
         # The group takes over the leader's requested finish as its reason.
         reason = leader.to_finish or FINISH_ABORT("Beam group aborted.")
@@ -669,7 +682,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if group is None or group.retired:
             return
         group.state = BeamGroupState.FINISHED
-        group.final_results = []
+        group.final_results = None
         self._retire_group(group)
 
     def _free_member_rows(self, group: BeamGroup) -> None:
