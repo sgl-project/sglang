@@ -73,9 +73,7 @@ case "${DEVICE_TYPE}" in
         ;;
 esac
 
-${PIP_INSTALL} "memfabric-hybrid==1.5.0.dev20261214" \
-    --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/
-
+${PIP_INSTALL} "memfabric-hybrid==1.5.0"; \
 command -v mfcli
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "${MF_SOC_VERSION}"
 
