@@ -7,8 +7,6 @@ python test/registered/kernels/ops/communication/test_dflash_fc_all_gather.py   
 
 from __future__ import annotations
 
-import atexit
-import logging
 import os
 from types import SimpleNamespace
 from typing import Optional
@@ -18,7 +16,6 @@ import pytest
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication import muse_spark_all_gather as gather
 from sglang.srt.distributed.device_communicators.symm_workspace import (
@@ -27,8 +24,8 @@ from sglang.srt.distributed.device_communicators.symm_workspace import (
     request_symm_workspace,
 )
 from sglang.srt.models import dflash
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_nccl_group_once, init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 register_cuda_ci(est_time=60, stage="base-c", runner_config="4-gpu-b200")
@@ -42,32 +39,9 @@ def _device() -> torch.device:
 
 
 @cache_once
-def _init_world():
-    torch.cuda.set_device(_device())
-    dist.init_process_group(backend="gloo")
-    world_size = int(os.environ["WORLD_SIZE"])
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)),
-        local_rank=int(os.environ["LOCAL_RANK"]),
-        backend="nccl",
-    )
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
-    logging.disable(logging.INFO)
-    torch.cuda.set_stream(torch.cuda.Stream())
-    return coord.cpu_group
-
-
-@cache_once
-def _nccl_group():
-    _init_world()
-    return dist.new_group(backend="nccl", device_id=_device())
-
-
-@cache_once
 def _lease() -> Optional[WorkspaceLease]:
     lease = request_symm_workspace(
-        _init_world(),
+        init_world_group_once().cpu_group,
         _device(),
         WorkspaceRequest(
             owner="dflash_fc_test", push_slot_bytes=gather.MAX_TOKENS * HIDDEN * 2
@@ -88,7 +62,7 @@ def _draft(comm: Optional[WorkspaceLease]) -> SimpleNamespace:
 
 def _gather(comm: Optional[WorkspaceLease], local: torch.Tensor) -> torch.Tensor:
     tp_group = SimpleNamespace(
-        all_reduce=lambda t: (dist.all_reduce(t, group=_nccl_group()), t)[1]
+        all_reduce=lambda t: (dist.all_reduce(t, group=init_nccl_group_once()), t)[1]
     )
     with patch.object(
         dflash, "get_parallel", return_value=SimpleNamespace(tp_group=tp_group)
@@ -104,12 +78,12 @@ def _local(num_tokens: int, seed: int) -> torch.Tensor:
 
 def _nccl_ref(local: torch.Tensor) -> torch.Tensor:
     parts = [torch.empty_like(local) for _ in range(dist.get_world_size())]
-    dist.all_gather(parts, local, group=_nccl_group())
+    dist.all_gather(parts, local, group=init_nccl_group_once())
     return torch.cat(parts, dim=1)
 
 
 def _require_lease() -> WorkspaceLease:
-    _init_world()
+    init_world_group_once()
     lease = _lease()
     if lease is None:
         pytest.skip("the fc multicast gather needs a multicast symmetric workspace")
@@ -152,7 +126,7 @@ def test_graph_replay():
     local = _local(num_tokens, 0).zero_()
     _gather(lease, local)  # eager first: finalizes the workspace before capture
     torch.cuda.synchronize()
-    dist.barrier(group=_init_world())
+    dist.barrier(group=init_world_group_once().cpu_group)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -161,7 +135,7 @@ def test_graph_replay():
     for it in range(4):
         local.copy_(_local(num_tokens, 500 + it))
         ref = _nccl_ref(local)
-        dist.barrier(group=_init_world())
+        dist.barrier(group=init_world_group_once().cpu_group)
         torch.cuda.synchronize()
         graph.replay()
         torch.cuda.synchronize()

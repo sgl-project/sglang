@@ -38,6 +38,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
 from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     clear_hip_moe_workspace,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
@@ -986,6 +987,13 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                     time = features[i].index_select(0, time_ids)
                     time[valid:] = 0
                     with (
+                        StageProfiler(
+                            f"denoising_step_{i}",
+                            logger=logger,
+                            metrics=batch.metrics,
+                            perf_dump_path_provided=batch.perf_dump_path is not None,
+                            record_as_step=True,
+                        ),
                         set_forward_context(
                             current_timestep=i,
                             attn_metadata=None,
