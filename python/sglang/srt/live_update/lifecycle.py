@@ -64,21 +64,13 @@ STAGE_MARKERS: dict[tuple[str, str], Stage] = {
         "srt/model_executor/runner/base_runner.py",
         "BaseRunner._warmup",
     ): Stage.WORKER_STATE,
-    (
-        "srt/model_executor/runner/eager_runner.py",
-        "EagerRunner._autotune_buffers",
-    ): Stage.WORKER_STATE,
-    (
-        "srt/model_executor/runner/decode_cuda_graph_runner.py",
-        "DecodeCudaGraphRunner._autotune_buffers",
-    ): Stage.WORKER_STATE,
     ("srt/model_executor/runner/base_runner.py", "BaseRunner._dummy_run"): Stage.GRAPHS,
     **{
         (
             "srt/distributed/device_communicators/triton_symm_mem_ag.py",
             "MultimemAllGatherer." + name,
         ): Stage.WORKER_STATE
-        for name in ("_build", "_create_state", "prebuild")
+        for name in ("_build", "prebuild")
     },
     ("srt/layers/cp/base.py", "init_cp_strategy"): Stage.CONSTRUCT,
     (
@@ -112,9 +104,7 @@ STAGE_MARKERS: dict[tuple[str, str], Stage] = {
         ("srt/model_executor/runner/" + module + ".py", name): Stage.GRAPHS
         for module, name in (
             ("decode_cuda_graph_runner", "DecodeCudaGraphRunner.capture"),
-            ("decode_cuda_graph_runner", "DecodeCudaGraphRunner.capture_one_shape"),
             ("prefill_cuda_graph_runner", "PrefillCudaGraphRunner.capture"),
-            ("prefill_cuda_graph_runner", "PrefillCudaGraphRunner.capture_one_shape"),
             ("row_bucket_graph_runner", "RowBucketGraphRunner._capture"),
         )
     },
