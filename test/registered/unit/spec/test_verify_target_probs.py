@@ -6,10 +6,12 @@ When several logits tie at a row's top-k boundary, which of them keep the mass
 is chosen deterministically but may differ from ``torch.topk``; the kept count
 and the probability values are the same."""
 
+import math
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import pytest
 import torch
 import torch.nn.functional as F
@@ -17,13 +19,19 @@ import torch.nn.functional as F
 import sglang.kernels.ops.sampling.topk as topk_ops
 from sglang.kernels.ops.speculative.dspark import dspark_accept
 from sglang.srt.runtime_context import get_context
-from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative.dflash_utils import (
     _adjust_top_p_for_top_k,
     _dflash_top_p_renorm_prob,
     build_speculative_verify_target_probs,
 )
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    _seeded_target_predictions,
+    seeded_target_probs_buffer,
+)
+from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
+from sglang.srt.utils import is_cuda
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=45, stage="base-b", runner_config="1-gpu-small")
@@ -222,6 +230,35 @@ def test_torch_fallback(device, monkeypatch):
     torch.testing.assert_close(got, _reference(**kwargs), rtol=0, atol=0)
 
 
+def _dspark_accept_target_probs(logits, sampling_info, *, bs, width):
+    """The distribution DSpark's accept hands its sampling kernel."""
+
+    class _Stop(Exception):
+        pass
+
+    seen = []
+
+    def sample(*, target_probs, **_):
+        seen.append(target_probs)
+        raise _Stop
+
+    device, vocab = logits.device, logits.shape[-1]
+    with (
+        patch.object(dspark_accept, "chain_speculative_sampling_triton", sample),
+        pytest.raises(_Stop),
+    ):
+        dspark_accept.accept_sampling(
+            candidates=torch.zeros((bs, width), dtype=torch.int64, device=device),
+            target_logits=logits,
+            draft_probs=torch.zeros((bs, width - 1, vocab), device=device),
+            sampling_info=sampling_info,
+            draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+            gamma=width - 1,
+            verify_num_draft_tokens=width,
+        )
+    return seen[0]
+
+
 def test_dspark_accept_min_p_does_not_depend_on_the_batch():
     """A min-p request verifies against the same filtered distribution alone and
     batched with a top-k request (DSpark's accept, also DFlash's selector draft)."""
@@ -230,9 +267,6 @@ def test_dspark_accept_min_p_does_not_depend_on_the_batch():
     width, vocab = 3, 16
     # Unit-scale logits, so min-p keeps several tokens per row.
     logits = _random_logits(device, 2 * width, vocab, seed=41) / 4
-
-    class _Stop(Exception):
-        pass
 
     def verify_target_probs(bs):
         info = SimpleNamespace(
@@ -243,26 +277,9 @@ def test_dspark_accept_min_p_does_not_depend_on_the_batch():
             facts=SamplingFacts(need_top_k=bs == 2, need_min_p=True),
             sampling_seeds=None,
         )
-        seen = []
-
-        def sample(*, target_probs, **_):
-            seen.append(target_probs)
-            raise _Stop
-
-        with (
-            patch.object(dspark_accept, "chain_speculative_sampling_triton", sample),
-            pytest.raises(_Stop),
-        ):
-            dspark_accept.accept_sampling(
-                candidates=torch.zeros((bs, width), dtype=torch.int64, device=device),
-                target_logits=logits[: bs * width],
-                draft_probs=torch.zeros((bs, width - 1, vocab), device=device),
-                sampling_info=info,
-                draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
-                gamma=width - 1,
-                verify_num_draft_tokens=width,
-            )
-        return seen[0][0]
+        return _dspark_accept_target_probs(
+            logits[: bs * width], info, bs=bs, width=width
+        )[0]
 
     alone, batched = verify_target_probs(1), verify_target_probs(2)
     want = _sampler_min_p(
@@ -271,6 +288,145 @@ def test_dspark_accept_min_p_does_not_depend_on_the_batch():
     for got in (alone, batched):
         assert torch.equal(got > 0, want > 0)
         torch.testing.assert_close(got, want)
+
+
+def test_dspark_capture_describes_the_top_p_accept():
+    """DSpark's accept and the capture compute a top-p-only distribution
+    separately; a captured logprob must be the log of what the accept drew from."""
+    device = _DEVICES[-1]
+    _skip_unsupported_top_p(device, True)
+    bs, width, temperature = 2, 3, 0.9
+    probs = torch.tensor([0.4, 0.3, 0.2, 0.1], device=device)
+    rows = torch.stack([probs.roll(shift) for shift in range(bs * width)])
+    logits = rows.log() * temperature
+    info = SimpleNamespace(
+        temperatures=torch.full((bs, 1), temperature, device=device),
+        top_ps=torch.tensor([0.65, 0.85], device=device),
+        facts=SamplingFacts(need_top_p=True),
+        sampling_seeds=None,
+        sampling_mask_batch_indices=torch.arange(bs, device=device),
+        sampling_support_logprobs_capture_indices=None,
+        sampling_mask_top_ks=[1] * bs,
+    )
+    drawn = _dspark_accept_target_probs(logits, info, bs=bs, width=width)
+    assert (drawn > 0).sum(-1).tolist() == [[2] * width, [3] * width]
+
+    capture = SpeculativeSamplingMaskCapture.from_logits(
+        info,
+        next_token_logits=logits,
+        draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+        draft_token_num=width,
+        bs=bs,
+    )
+    # A token outside the nucleus is -inf on both sides.
+    for token in range(probs.numel()):
+        output = capture.build_output(
+            accept_tokens=torch.full((bs, width), token, device=device),
+            accept_lens=torch.full((bs,), width, device=device),
+        )
+        torch.testing.assert_close(output.selected_logprobs, drawn[..., token].log())
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_capture_rebuilds_only_the_captured_rows(device):
+    top_ks, top_ps = [5, 2049, 20, 64], [1.0, 0.9, 1.0, 0.7]
+    bs, vocab = len(top_ks), 32000
+    need_top_p = device != "cpu"
+    info = SamplingBatchInfo(
+        vocab_size=vocab,
+        temperatures=torch.tensor([[0.5], [0.8], [1.0], [1.3]], device=device),
+        top_ks=torch.tensor(top_ks, dtype=torch.int32, device=device),
+        top_ps=torch.tensor(top_ps if need_top_p else [1.0] * bs, device=device),
+        min_ps=torch.zeros(bs, device=device),
+        sampling_mask_top_ks=[0] * bs,
+        facts=SamplingFacts(
+            need_top_k=True,
+            need_top_p=need_top_p,
+            top_p_one_skips_renorm=need_top_p,
+        ),
+    )
+    logits = _random_logits(device, bs * _DRAFT_TOKEN_NUM, vocab, seed=59)
+
+    def capture(rows):
+        return SpeculativeSamplingMaskCapture.from_logits(
+            msgspec.structs.replace(
+                info, sampling_mask_batch_indices=torch.tensor(rows, device=device)
+            ),
+            next_token_logits=logits,
+            draft_input=SimpleNamespace(
+                max_top_k=max(top_ks), uniform_top_k_value=None
+            ),
+            draft_token_num=_DRAFT_TOKEN_NUM,
+            bs=bs,
+        ).target_probs
+
+    rows = [1, 3]
+    torch.testing.assert_close(capture(rows), capture(list(range(bs)))[rows])
+
+
+def test_dspark_accept_and_capture_keep_the_tail_of_a_top_p_one_row():
+    """The top-p kernel rounds the tail of a ``top_p=1`` row away."""
+    device = _DEVICES[-1]
+    _skip_unsupported_top_p(device, True)
+    bs, width, vocab = 8, 4, 128256
+    logits = _random_logits(device, bs * width, vocab, seed=53) / 4
+    info = SimpleNamespace(
+        temperatures=torch.ones((bs, 1), device=device),
+        top_ps=torch.tensor([1.0] * (bs - 1) + [0.9], device=device),
+        facts=SamplingFacts(need_top_p=True, top_p_one_skips_renorm=True),
+        sampling_seeds=None,
+    )
+    drawn = _dspark_accept_target_probs(logits, info, bs=bs, width=width)
+    captured = build_speculative_verify_target_probs(
+        next_token_logits=logits, sampling_info=info, draft_token_num=width, bs=bs
+    )
+    for probs in (drawn, captured):
+        assert torch.all(probs[:-1] > 0)
+        assert torch.any(probs[-1] == 0)
+    torch.testing.assert_close(drawn, captured)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="the seeded accept is CUDA only")
+@pytest.mark.parametrize("top_k, top_p, kept", [(TOP_K_ALL, 0.3, 1), (2, 1.0, 2)])
+@pytest.mark.parametrize("captured", [[5], list(range(64))])
+def test_dspark_capture_cuts_ties_like_the_seeded_draw(top_k, top_p, kept, captured):
+    """Three tokens tie for the largest logit and the filter keeps ``kept`` of them."""
+    bs, width, vocab = 64, 3, 32000
+    logits = torch.zeros((bs * width, vocab), device="cuda")
+    logits[:, [7, 900, 31000]] = 30.0
+    info = SimpleNamespace(
+        temperatures=torch.ones((bs, 1), device="cuda"),
+        top_ks=torch.full((bs,), top_k, dtype=torch.int32, device="cuda"),
+        top_ps=torch.full((bs,), top_p, device="cuda"),
+        min_ps=torch.zeros(bs, device="cuda"),
+        facts=SamplingFacts(
+            need_top_k=top_k != TOP_K_ALL,
+            need_top_p=top_p < 1,
+            max_top_k=None if top_k == TOP_K_ALL else top_k,
+            seeded=True,
+        ),
+        sampling_seeds=torch.arange(bs, device="cuda"),
+        sampling_mask_batch_indices=torch.tensor(captured, device="cuda"),
+        sampling_support_logprobs_capture_indices=None,
+        sampling_mask_top_ks=[0] * bs,
+    )
+    target_probs = seeded_target_probs_buffer(logits, info)
+    drawn = _seeded_target_predictions(
+        logits, info, torch.arange(bs, device="cuda"), width, target_probs
+    )
+    output = SpeculativeSamplingMaskCapture.from_logits(
+        info,
+        next_token_logits=logits,
+        draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+        draft_token_num=width,
+        bs=bs,
+        target_probs=target_probs,
+    ).build_output(
+        accept_tokens=drawn.long(),
+        accept_lens=torch.full((bs,), width, device="cuda"),
+    )
+    want = torch.full((len(captured), width), -math.log(kept), device="cuda")
+    torch.testing.assert_close(output.selected_logprobs, want, rtol=0, atol=1e-5)
 
 
 if __name__ == "__main__":

@@ -370,13 +370,14 @@ def _without_request_filters(
     all_filtered = rows.numel() == sampling_info.top_ps.shape[0]
     return msgspec.structs.replace(
         sampling_info,
-        request_filtered_rows=rows,
         facts=(
             msgspec.structs.replace(
                 sampling_info.facts, need_top_p=False, need_min_p=False
             )
             if all_filtered
-            else sampling_info.facts
+            else msgspec.structs.replace(
+                sampling_info.facts, top_p_one_skips_renorm=True
+            )
         ),
         top_ps=sampling_info.top_ps.index_fill(0, rows, 1.0),
         min_ps=sampling_info.min_ps.index_fill(0, rows, 0.0),

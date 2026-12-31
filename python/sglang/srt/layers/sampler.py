@@ -265,6 +265,17 @@ class Sampler(nn.Module):
                 )
                 if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
                     logprobs = logprobs_via_logsoftmax_kernel
+                if return_sampling_mask:
+                    sampling_mask_capture = _SamplingMaskCapture(
+                        weights=_select_sampling_mask_rows(
+                            logprobs_via_logsoftmax_kernel, sampling_mask_batch_indices
+                        )
+                        .float()
+                        .exp(),
+                        token_ids=None,
+                        selected_weight=None,
+                        batch_rows=sampling_mask_batch_indices,
+                    )
             elif self.use_mlu_backend and sampling_info.sampling_seeds is not None:
                 batch_next_token_ids, logprobs, sampling_mask_capture = (
                     self._forward_mlu_backend(
@@ -320,6 +331,9 @@ class Sampler(nn.Module):
                     logprobs = logprobs_via_logsoftmax_kernel
                 del probs
 
+        # Before the logprobs, which must describe the token that is returned.
+        self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
+
         if return_logprob:
             if target_logprobs is not None:
                 logprobs = target_logprobs
@@ -332,8 +346,6 @@ class Sampler(nn.Module):
                 batch_next_token_ids,
             )
             logprob_result.write_output_to(logits_output)
-
-        self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
 
         if return_sampling_mask:
             assert sampling_mask_batch_indices is not None
@@ -415,7 +427,7 @@ class Sampler(nn.Module):
                         probs = request_top_p_renorm(
                             probs,
                             sampling_info.top_ps,
-                            sampling_info,
+                            sampling_info.facts,
                             top_p_renorm_prob,
                         )
                     if sampling_info.facts.need_top_k:
@@ -469,9 +481,8 @@ class Sampler(nn.Module):
                             top_p_probs = request_top_p_renorm(
                                 capture_probs,
                                 capture_top_ps,
-                                sampling_info,
+                                sampling_info.facts,
                                 top_p_renorm_prob,
-                                capture_indices=capture_rows,
                             )
                             if filtered_probs is capture_probs:
                                 filtered_probs = top_p_probs
@@ -703,6 +714,8 @@ class Sampler(nn.Module):
                 ).view(-1)
             else:
                 batch_next_token_ids = torch.multinomial(probs, num_samples=1).view(-1)
+            if return_sampling_mask:
+                filtered_probs = probs
         else:
             assert self.use_ascend_backend, (
                 "Only ascend backend supports sampling from logits"

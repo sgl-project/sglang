@@ -38,7 +38,7 @@ class _NcclGroup:
         dist.broadcast(tensor, src=src, group=self._group)
 
 
-def _inputs(device, bs, t):
+def _inputs(device, bs, t, top_ps):
     g = torch.Generator(device=device).manual_seed(7)
     gamma = t - 1
     logits = torch.randn(bs * t, VOCAB, device=device, generator=g) * 2.0
@@ -64,11 +64,12 @@ def _inputs(device, bs, t):
     sampling_info = SamplingBatchInfo(
         vocab_size=VOCAB,
         temperatures=torch.rand(bs, 1, device=device, generator=g) + 0.5,
-        top_ps=torch.full((bs,), 0.9, device=device),
+        top_ps=torch.tensor(top_ps, device=device).repeat(bs)[:bs],
         top_ks=torch.zeros(bs, dtype=torch.int32, device=device),
         min_ps=None,
         sampling_seeds=None,
-        facts=SamplingFacts(need_top_p=True),
+        sampling_mask_batch_indices=torch.arange(bs, device=device),
+        facts=SamplingFacts(need_top_p=True, top_p_one_skips_renorm=1.0 in top_ps),
     )
     return dict(
         candidates=candidates,
@@ -100,8 +101,9 @@ def _run_rank(rank, rendezvous):
         device = torch.device("cuda", rank)
         group = _NcclGroup(rank, nccl_group)
         # bs=5 leaves rank 1 a shorter slice; bs=1 exercises an empty trailing rank.
-        for bs in (5, 1):
-            kw = _inputs(device, bs=bs, t=6)
+        # A captured top_p=1 row skips the top-p renorm on whichever rank verifies it.
+        for bs, top_ps in ((5, [0.9]), (1, [0.9]), (5, [0.9, 1.0])):
+            kw = _inputs(device, bs=bs, t=6, top_ps=top_ps)
             # tp_size > 1 selects the deterministic top-p renorm, as on the split ranks.
             # A batch this small falls below the default threshold; split it anyway.
             with (

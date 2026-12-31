@@ -102,6 +102,7 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import should_use_dsa_fused_topk
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -5358,6 +5359,57 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             max_sampling_mask_tokens=max_sampling_mask_tokens,
         )
 
+    @staticmethod
+    def _commit_sampling_handoff(buffers, *, returns_mask=True, max_new_tokens=8):
+        """Commit slot 0 on a decode worker; return its request and abort reasons."""
+        aborted = []
+        fields = dict.fromkeys(
+            f.name for f in dataclasses.fields(SchedulerBatchResultProcessor)
+        )
+        fields["model_config"] = SimpleNamespace(
+            self_opened_think_start_ids=None,
+            think_end_ids=None,
+            think_end_lookahead_id=None,
+            think_start_ids=None,
+            think_implicit_end_ids=None,
+            request_selectable_think_end_id_sequences=None,
+        )
+        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+        queue.scheduler = SimpleNamespace(
+            kv_checksum_computer=None,
+            batch_result_processor=SchedulerBatchResultProcessor(**fields),
+        )
+        queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+        queue.metadata_buffers = buffers
+        req = SimpleNamespace(
+            rid="r0",
+            bootstrap_host="127.0.0.1",
+            bootstrap_room=9,
+            output_ids=[],
+            grammar=None,
+            require_reasoning=False,
+            _is_reasoning_over=True,
+            return_logprob=False,
+            return_sampling_logprobs=True,
+            return_sampling_mask=returns_mask,
+            sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
+            sampling_mask_rows=SamplingMaskRows(),
+            time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
+            finish_outside_step=aborted.append,
+        )
+        if max_new_tokens == 0:
+            # What the scheduler does for a request with no output budget.
+            Req.disable_sampling_capture(req)
+
+        queue._commit_transfer_to_req(
+            DecodeRequest(
+                req=req,
+                kv_receiver=SimpleNamespace(clear=lambda: None),
+                metadata_buffer_index=0,
+            )
+        )
+        return req, aborted
+
     def test_sampling_mask_metadata_is_opt_in(self):
         """Disabled masks stay off the wire; enabled masks round-trip at capacity."""
         schemas = []
@@ -5415,52 +5467,71 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                         sampling_mask_logprobs=mask_logprobs,
                     )
                 )
-                fields = dict.fromkeys(
-                    f.name for f in dataclasses.fields(SchedulerBatchResultProcessor)
-                )
-                fields["model_config"] = SimpleNamespace(
-                    self_opened_think_start_ids=None,
-                    think_end_ids=None,
-                    think_end_lookahead_id=None,
-                    think_start_ids=None,
-                    think_implicit_end_ids=None,
-                    request_selectable_think_end_id_sequences=None,
-                )
-                queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
-                queue.scheduler = SimpleNamespace(
-                    kv_checksum_computer=None,
-                    batch_result_processor=SchedulerBatchResultProcessor(**fields),
-                )
-                queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
-                queue.metadata_buffers = buffers
-                req = SimpleNamespace(
-                    rid="r0",
-                    bootstrap_host="127.0.0.1",
-                    bootstrap_room=9,
-                    output_ids=[],
-                    grammar=None,
-                    require_reasoning=False,
-                    _is_reasoning_over=True,
-                    return_logprob=False,
-                    return_sampling_logprobs=True,
-                    sampling_mask_rows=SamplingMaskRows(),
-                    time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
+                req, aborted = self._commit_sampling_handoff(
+                    buffers, returns_mask=bool(mask)
                 )
 
-                queue._commit_transfer_to_req(
-                    DecodeRequest(
-                        req=req,
-                        kv_receiver=SimpleNamespace(clear=lambda: None),
-                        metadata_buffer_index=0,
-                    )
-                )
-
+                self.assertEqual(aborted, [])
                 self.assertEqual(req.output_ids, [101])
                 chunk = req.sampling_mask_rows.take()
                 self.assertEqual(
                     (chunk.selected_logprobs.tolist(), *chunk.support_rows()),
                     ([logprob], [mask], [mask_logprobs]),
                 )
+
+    def test_decode_refuses_a_handoff_without_the_fields_it_returns(self):
+        """The slot held a row before; decode must not take it for this request's."""
+        for row, returns_mask in (
+            ({}, True),
+            ({}, False),
+            ({"sampling_logprob": -0.75}, True),
+        ):
+            with (
+                self.subTest(row=row, returns_mask=returns_mask),
+                envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
+            ):
+                buffers = self._sampling_mask_buffers(max_sampling_mask_tokens=4)
+                buffers.set_buf(
+                    self._make_req(
+                        None,
+                        sampling_logprob=-0.5,
+                        sampling_mask=[7],
+                        sampling_mask_logprobs=[-0.5],
+                    )
+                )
+                buffers.set_buf(self._make_req(None, **row))
+
+                req, aborted = self._commit_sampling_handoff(
+                    buffers, returns_mask=returns_mask
+                )
+
+                (reason,) = aborted
+                self.assertIn("returned no sampling logprob or mask", reason.message)
+                self.assertEqual(req.output_ids, [])
+
+        # The same handoff serves a request that returns the logprob alone.
+        req, aborted = self._commit_sampling_handoff(buffers, returns_mask=False)
+        self.assertEqual(aborted, [])
+        chunk = req.sampling_mask_rows.take()
+        self.assertEqual(chunk.selected_logprobs.tolist(), [-0.75])
+        self.assertEqual(chunk.lengths.tolist(), [0])
+
+    def test_zero_budget_decode_accepts_captured_prefill(self):
+        """Decode's clamps can leave a zero budget, which drops its capture, where
+        prefill sampled and captured the handoff token."""
+        with envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True):
+            buffers = self._sampling_mask_buffers(max_sampling_mask_tokens=4)
+            buffers.set_buf(
+                self._make_req(
+                    None,
+                    sampling_logprob=-0.5,
+                    sampling_mask=[7],
+                    sampling_mask_logprobs=[-0.5],
+                )
+            )
+            req, aborted = self._commit_sampling_handoff(buffers, max_new_tokens=0)
+        self.assertEqual(aborted, [])
+        self.assertEqual(req.sampling_mask_rows.take().lengths.tolist(), [])
 
     def test_rebootstrap_commit_keeps_emitted_output(self):
         """A PD rebootstrap with output keeps its output ids and their sampling-mask

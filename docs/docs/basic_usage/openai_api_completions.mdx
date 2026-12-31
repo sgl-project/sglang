@@ -418,19 +418,23 @@ idx = np.frombuffer(
 
 `logprobs` and `top_logprobs` describe the distribution before top-k / top-p / min-p. Two more flags in `extra_body`, together with `return_meta_info: true`, describe the distribution each token was actually sampled from: after those filters, renormalized.
 
-- `return_sampling_logprobs: true` adds `output_token_sampling_logprobs` to `meta_info`: one float per output token.
+- `return_sampling_logprobs: true` adds `output_token_sampling_logprobs` to `meta_info`: one float per output token. It also turns on the output token logprobs, so `meta_info` carries `output_token_logprobs` as well.
 - `return_sampling_mask: true` adds `output_sampling_mask_logprobs`: one row per output token, each entry `[logprob, token_id]` for a token the sampler could have drawn. Unlike a `top_logprobs` entry it carries no text, whatever `return_text_in_logprobs` is. It also turns on `return_sampling_logprobs`.
 
 Chat completions require `stream: false`. The native `/generate` API takes the same two flags. Its stream returns `output_sampling_mask_logprobs` in the last chunk only, because every chunk otherwise repeats all earlier rows; with `--incremental-streaming-output`, each chunk carries the rows of its own tokens.
 
-The request must limit its candidates in one of two ways:
+Neither flag needs a top-k, top-p or min-p filter (greedy sampling counts as `top_k: 1`). Without one, `output_token_sampling_logprobs` still describes the draw, from `softmax(logits / temperature)`. Every token is then a candidate, so the mask is omitted; a `return_sampling_mask` request still returns `output_token_sampling_logprobs`.
+
+A filtered `return_sampling_mask` request must limit its candidates in one of two ways; `return_sampling_logprobs` alone has no such limit:
 
 - **Top-k:** `1 <= top_k <= --sampling-mask-max-tokens` (default 4096).
 - **Top-p only:** `top_p < 1`, `min_p = 0`, and `top_k: -1`. Set `top_k` explicitly, because an omitted value may come from the model's `generation_config.json`.
 
 If a token of a `return_sampling_mask` request has more candidates than `--sampling-mask-max-tokens`, the request aborts with HTTP 400. Lower `top_p` or `top_k`, or raise the limit.
 
-With speculative decoding, only DFlash and DSpark support these flags, and they require a finite `top_k`. With prefill/decode disaggregation, set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers.
+With speculative decoding, only DFlash and DSpark support these flags, and a filtered `return_sampling_mask` request requires a finite `top_k`. The MLX backend refuses either flag. With prefill/decode disaggregation, set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers, and start them with the same `--preferred-sampling-params` and `--sampling-defaults`: decode aborts a request if prefill did not capture the sampling logprob or mask it returns.
+
+For `return_sampling_mask`, a custom logit processor other than `DisallowedTokensLogitsProcessor` is refused; `return_sampling_logprobs` alone accepts other custom logit processors.
 
 #### Returning Flat Sampling Masks
 

@@ -65,7 +65,9 @@ def validate_sampling_mask_request(
             "both prefill and decode servers when using disaggregated serving."
         )
 
-    error_msg = _validate_support_bound(req.sampling_params, max_tokens)
+    error_msg = None
+    if req.return_sampling_mask:
+        error_msg = _validate_support_bound(req.sampling_params, max_tokens)
     if error_msg is None and not spec_algorithm.is_none():
         error_msg = validate_spec_sampling_mask_request(req, spec_algorithm)
     return error_msg
@@ -82,7 +84,7 @@ def _validate_support_bound(
     if finite_top_k or top_p_only:
         return None
     return (
-        f"return_sampling_logprobs or return_sampling_mask requires 1 <= top_k <= {max_tokens} "
+        f"return_sampling_mask requires 1 <= top_k <= {max_tokens} "
         "(--sampling-mask-max-tokens) or top-p-only sampling (top_p < 1, min_p = 0, "
         f"top_k unset or -1); got top_k={-1 if top_k == TOP_K_ALL else top_k}, "
         f"top_p={sampling_params.top_p}, min_p={sampling_params.min_p}."

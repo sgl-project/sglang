@@ -499,14 +499,27 @@ impl Preprocessor {
         body: Bytes,
     ) -> Result<PreparedRequest, ApiError> {
         let value = Value::Object(serde_json::from_slice(&body).map_err(|_| invalid_request())?);
-        let input_logprobs = value["return_logprob"] == true;
+        // One value, or one per prompt.
+        let any_prompt = |name: &str, test: fn(&Value) -> bool| match &value[name] {
+            Value::Array(items) => items.iter().any(test),
+            item => test(item),
+        };
+        let set = |name: &str| any_prompt(name, |flag| flag == true);
+        // The engine turns `return_logprob` on for the two sampling flags, which
+        // return no prompt logprobs by default.
+        let scores_prompt = !value["token_ids_logprob"].is_null()
+            || any_prompt("logprob_start_len", |start| {
+                start.as_i64().is_some_and(|start| start != -1)
+            });
+        let input_logprobs = set("return_logprob")
+            || (scores_prompt && (set("return_sampling_logprobs") || set("return_sampling_mask")));
         let routed_experts_start = (value["return_routed_experts"] == true)
             .then(|| routed_experts_start_len(&value["routed_experts_start_len"]))
             .flatten();
         let mut request = self.generate_value(model, value, Some(body))?;
         if !request.streaming {
             request.prefill_metadata = PrefillMetadata {
-                input_logprobs: input_logprobs && !request.fans_out,
+                input_logprobs,
                 routed_experts_start,
                 layout: Layout::NATIVE,
             };

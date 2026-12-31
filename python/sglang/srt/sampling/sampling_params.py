@@ -353,6 +353,9 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             # thing, and the sampling table stores top_k as int32.
             self.top_k = TOP_K_ALL
 
+    def filters_sampling(self) -> bool:
+        return self.top_k != TOP_K_ALL or self.top_p != 1.0 or self.min_p > 0
+
     def verify(self, vocab_size):
         validate_n(self.n)
         if self.beam_width is not None and self.beam_width < 1:

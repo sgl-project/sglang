@@ -432,6 +432,39 @@ class TestSamplingMaskValidation(CustomTestCase):
                     return_logprob=return_sampling_logprobs,
                 )
 
+    def test_unfiltered_request_drops_only_its_mask(self):
+        self.manager.model_config.vocab_size = 32
+        self.manager.model_config.token_id_vocab_size = 32
+        self.manager.sampling_params_class = SamplingParams
+        self.manager.tokenizer = None
+        self.manager.fake_bootstrap_room_counter = 0
+        for preferred, params, filters in (
+            (None, {"temperature": 0.8}, False),
+            (None, {"temperature": 0}, True),
+            (None, {"top_p": 0.9}, True),
+            ({"top_k": 10}, {"temperature": 0.8}, True),
+        ):
+            with self.subTest(preferred=preferred, params=params):
+                self.manager.preferred_sampling_params = preferred
+                req = GenerateReqInput(
+                    input_ids=[1, 2, 3],
+                    sampling_params=params,
+                    return_sampling_mask=True,
+                    return_flat_raw_sampling_mask=True,
+                )
+                req.normalize_batch_and_arguments()
+                self.manager.rid_to_state = {
+                    req.rid: SimpleNamespace(time_stats=APIServerReqTimeStats())
+                }
+                tokenized = self.manager._create_tokenized_object(
+                    req, "", req.input_ids
+                )
+                self.assertTrue(tokenized.return_sampling_logprobs)
+                self.assertEqual(tokenized.return_sampling_mask, filters)
+                # The response is built from the request's own flags.
+                self.assertEqual(req.return_sampling_mask, filters)
+                self.assertEqual(req.return_flat_raw_sampling_mask, filters)
+
     def test_flat_raw_sampling_mask_requires_sampling_mask(self):
         self._validate(None, return_flat_raw_sampling_mask=True)
         with self.assertRaisesRegex(

@@ -795,6 +795,34 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         single.normalize_batch_and_arguments()
         self.assertIs(single.return_sampling_logprobs, True)
 
+    def test_return_sampling_logprobs_sets_return_logprob(self):
+        single = GenerateReqInput(text="hi", return_sampling_logprobs=True)
+        single.normalize_batch_and_arguments()
+        self.assertIs(single.return_logprob, True)
+
+        batch = GenerateReqInput(
+            text=["a", "b", "c"],
+            return_logprob=[False, False, True],
+            return_sampling_logprobs=[True, False, False],
+        )
+        batch.normalize_batch_and_arguments()
+        self.assertEqual([item.return_logprob for item in batch], [True, False, True])
+
+    def test_per_prompt_logprob_list_must_cover_the_batch(self):
+        for name in ("return_logprob", "return_sampling_logprobs"):
+            with self.subTest(name=name):
+                req = copy.deepcopy(self.base_req)
+                setattr(req, name, [True])
+                with self.assertRaisesRegex(ValueError, f"{name} has 1 entries"):
+                    req.normalize_batch_and_arguments()
+
+    def test_single_prompt_refuses_a_list_valued_sampling_flag(self):
+        for name in ("return_sampling_logprobs", "return_sampling_mask"):
+            with self.subTest(name=name):
+                req = GenerateReqInput(text="hi", **{name: [False]})
+                with self.assertRaisesRegex(ValueError, f"{name} should be a boolean"):
+                    req.normalize_batch_and_arguments()
+
     def _normalize_image_pair(self, req, *, second_size=1):
         req.normalize_batch_and_arguments()
         self.assertEqual(len(req.image_data), 2)

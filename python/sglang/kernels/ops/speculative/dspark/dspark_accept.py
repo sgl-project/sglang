@@ -14,6 +14,7 @@ from sglang.kernels.ops.speculative.dflash import (
 )
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.environ import envs
+from sglang.srt.layers.sampling_renorm import request_top_p_renorm
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
     _dflash_top_p_renorm_prob,
@@ -298,11 +299,13 @@ def _accept_sampling_core(
             )
             if sampling_info.facts.need_top_p:
                 assert sampling_info.top_ps is not None
-                target_probs = _dflash_top_p_renorm_prob(
+                target_probs = request_top_p_renorm(
                     target_probs,
                     torch.repeat_interleave(
                         sampling_info.top_ps, verify_num_draft_tokens, dim=0
                     ),
+                    sampling_info.facts,
+                    _dflash_top_p_renorm_prob,
                 )
             target_probs = target_probs.view(bs, verify_num_draft_tokens, -1)
         else:
@@ -458,10 +461,6 @@ def _split_eligible(
     # The sparse top-k path's tie-breaking and compiled top-p rescale can round
     # differently with the batch shape.
     if sampling_info.facts.need_top_k or not sampling_info.facts.need_top_p:
-        return False
-    # Mixed watermark batches need the original row indices to bypass a second
-    # top-p filter. _RequestSlice does not carry that batch-level mapping.
-    if sampling_info.request_filtered_rows is not None:
         return False
     # The split costs a near-fixed time whatever the group size, while the unsplit
     # accept scales with bs * verify tokens * vocab; that product decides.

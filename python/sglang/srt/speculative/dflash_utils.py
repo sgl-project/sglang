@@ -1373,7 +1373,7 @@ def build_speculative_verify_target_probs(
                 topk_probs = request_top_p_renorm(
                     topk_probs,
                     adjusted_top_ps,
-                    sampling_info,
+                    sampling_info.facts,
                     _dflash_top_p_renorm_prob,
                 )
 
@@ -1387,7 +1387,7 @@ def build_speculative_verify_target_probs(
             target_probs = request_top_p_renorm(
                 target_probs,
                 torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
-                sampling_info,
+                sampling_info.facts,
                 _dflash_top_p_renorm_prob,
             )
         if need_top_k:

@@ -2805,6 +2805,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Build return object
         if isinstance(obj, GenerateReqInput):
+            if not sampling_params.filters_sampling():
+                # Every token is a candidate, so there is no mask to return.
+                obj.return_sampling_mask = False
+                obj.return_flat_raw_sampling_mask = False
             session_params = (
                 SessionParams(**obj.session_params) if obj.session_params else None
             )

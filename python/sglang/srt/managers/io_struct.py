@@ -332,11 +332,14 @@ class GenerateReqInput:
     # Like token_ids_logprob, but one list of token ids per scored input position.
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Whether to return each output token's logprob under the distribution it was
-    # sampled from: after temperature and top-k/top-p/min-p, renormalized.
+    # sampled from: after temperature and top-k/top-p/min-p, renormalized. Also sets
+    # return_logprob, whose logprobs are taken before those filters.
     return_sampling_logprobs: Optional[Union[List[bool], bool]] = None
     # Whether to return each output token's sampling support with its logprobs
     # under that distribution. Also sets return_sampling_logprobs. A cumulative
-    # stream returns the support in its last chunk only.
+    # stream returns the support in its last chunk only. The support is omitted
+    # when top-k (greedy included), top-p and min-p filter nothing, as every token
+    # is then a candidate.
     return_sampling_mask: Optional[Union[List[bool], bool]] = None
     # Removed: any value but None is rejected.
     sampling_logprobs_mode: Optional[Any] = None
@@ -744,6 +747,8 @@ class GenerateReqInput:
                 )
         if self.return_sampling_mask:
             self.return_sampling_logprobs = True
+        if self.return_sampling_logprobs:
+            self.return_logprob = True
         for field_name in ("extra_key", "cache_salt"):
             value = getattr(self, field_name)
             if value is not None and not isinstance(value, str):
@@ -1038,6 +1043,12 @@ class GenerateReqInput:
                     self.return_sampling_logprobs, False, "return_sampling_logprobs"
                 ),
                 self.return_sampling_mask,
+            )
+        ]
+        self.return_logprob = [
+            bool(logprob or sampling_logprob)
+            for logprob, sampling_logprob in zip(
+                self.return_logprob, self.return_sampling_logprobs
             )
         ]
 

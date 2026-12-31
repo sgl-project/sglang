@@ -53,31 +53,18 @@ impl PrefillMetadata {
         let prefill: Value = serde_json::from_slice(prefill_body).ok()?;
         let mut decode: Value = serde_json::from_slice(decode_body).ok()?;
         let mut changed = false;
-        if self.input_logprobs {
-            const PATH: &str = "/meta_info/input_token_logprobs";
-            if let (Some(p), Some(d)) = (
-                prefill.pointer(PATH).and_then(Value::as_array),
-                decode.pointer_mut(PATH).and_then(Value::as_array_mut),
-            ) {
-                d.splice(0..0, p.iter().cloned());
-                changed = true;
-            }
-        }
-        if let Some(start) = self.routed_experts_start {
-            let layout = self.layout;
-            match (&prefill, &mut decode) {
-                (Value::Array(p), Value::Array(d))
-                    if p.len() == d.len() && layout == Layout::NATIVE =>
-                {
-                    for (prefill, decode) in p.iter().zip(d) {
-                        changed |= merge_experts(prefill, decode, start, layout).is_some();
-                    }
+        match (&prefill, &mut decode) {
+            (Value::Array(p), Value::Array(d))
+                if p.len() == d.len() && self.layout == Layout::NATIVE =>
+            {
+                for (prefill, decode) in p.iter().zip(d) {
+                    changed |= self.merge_response(prefill, decode);
                 }
-                (Value::Object(_), Value::Object(_)) => {
-                    changed |= merge_experts(&prefill, &mut decode, start, layout).is_some();
-                }
-                _ => {}
             }
+            (Value::Object(_), Value::Object(_)) => {
+                changed = self.merge_response(&prefill, &mut decode);
+            }
+            _ => {}
         }
         if changed {
             serde_json::to_vec(&decode).ok()
@@ -85,6 +72,23 @@ impl PrefillMetadata {
             None
         }
     }
+
+    /// Merges one prompt's response, and returns whether `decode` changed.
+    fn merge_response(self, prefill: &Value, decode: &mut Value) -> bool {
+        let logprobs = self.input_logprobs && merge_input_logprobs(prefill, decode).is_some();
+        let experts = self
+            .routed_experts_start
+            .is_some_and(|start| merge_experts(prefill, decode, start, self.layout).is_some());
+        logprobs || experts
+    }
+}
+
+fn merge_input_logprobs(prefill: &Value, decode: &mut Value) -> Option<()> {
+    const PATH: &str = "/meta_info/input_token_logprobs";
+    let rows = prefill.pointer(PATH)?.as_array()?;
+    let merged = decode.pointer_mut(PATH)?.as_array_mut()?;
+    merged.splice(0..0, rows.iter().cloned());
+    Some(())
 }
 
 fn merge_experts(prefill: &Value, decode: &mut Value, start: i64, layout: Layout) -> Option<()> {

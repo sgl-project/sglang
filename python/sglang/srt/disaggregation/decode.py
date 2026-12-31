@@ -2793,6 +2793,28 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             decode_req.kv_receiver = None
             return
 
+        if (
+            not is_fake
+            and not decode_req.is_rebootstrap
+            and decode_req.req.return_sampling_logprobs
+            and output_token_sampling_mask_len[0]
+            < int(decode_req.req.return_sampling_mask)
+        ):
+            error_msg = (
+                "Prefill returned no sampling logprob or mask for a request that returns "
+                "it on decode. Configure --preferred-sampling-params and "
+                "--sampling-defaults identically on prefill and decode."
+            )
+            logger.error(error_msg)
+            prepare_abort(
+                decode_req.req,
+                error_msg,
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            return
+
         self._commit_hicache_local_restore_to_req(decode_req)
         if self._on_disagg_decode_commit is not None:
             self._on_disagg_decode_commit(
