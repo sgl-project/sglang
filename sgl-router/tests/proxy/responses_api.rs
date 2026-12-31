@@ -53,14 +53,18 @@ fn build_ctx(url: String) -> Arc<AppContext> {
     Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies))
 }
 
-async fn post(ctx: Arc<AppContext>, path: &str, body: Value) -> (StatusCode, String, Vec<u8>) {
+async fn send(ctx: Arc<AppContext>, path: &str, body: Value) -> axum::response::Response {
     let req = Request::builder()
         .method("POST")
         .uri(path)
         .header("content-type", "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
-    let res = build_router(ctx).oneshot(req).await.unwrap();
+    build_router(ctx).oneshot(req).await.unwrap()
+}
+
+async fn post(ctx: Arc<AppContext>, path: &str, body: Value) -> (StatusCode, String, Vec<u8>) {
+    let res = send(ctx, path, body).await;
     let status = res.status();
     let ct = res
         .headers()
@@ -188,6 +192,135 @@ async fn engine_error_is_rewrapped() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["error"]["message"], "invalid json_schema");
+}
+
+/// Send a complete JSON error padded to the boundary. Leave oversized
+/// bodies open so the test fails if the proxy waits for EOF.
+fn chunked_error(status: StatusCode, size: usize, retry: &'static str) -> axum::Router {
+    use axum::http::header;
+    use bytes::Bytes;
+    use futures::{stream, StreamExt};
+
+    let handler = axum::routing::post(move || async move {
+        let mut data =
+            br#"{"error":{"message":"marker","code":"bad_value","param":"messages[0].content"}}"#
+                .to_vec();
+        data.resize(size, b' ');
+        let chunks = stream::iter([Ok::<_, std::io::Error>(Bytes::from(data))]);
+        let body = if size > 65536 {
+            Body::from_stream(chunks.chain(stream::pending()))
+        } else {
+            Body::from_stream(chunks)
+        };
+        let headers = [
+            (header::RETRY_AFTER, retry),
+            (header::CONTENT_TYPE, "text/plain"),
+        ];
+        (status, headers, body)
+    });
+    axum::Router::new().route("/v1/chat/completions", handler)
+}
+
+#[tokio::test]
+async fn bounded_worker_errors_keep_status_and_retry_after() {
+    let chat =
+        json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8});
+    for (status, size, retry) in [
+        (400, 65536, "invalid"),
+        (400, 65537, "3"),
+        (413, 65537, "3"),
+        (429, 65537, "Wed, 21 Oct 2015 07:28:00 GMT"),
+        (503, 65537, "3"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = build_ctx(format!("http://{}", listener.local_addr().unwrap()));
+        let status = StatusCode::from_u16(status).unwrap();
+        let worker = chunked_error(status, size, retry);
+        let task = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
+        for (path, mut req) in [
+            ("/v1/responses", json!({"model": MODEL, "input": "hi"})),
+            ("/v1/messages", chat.clone()),
+            ("/v1/chat/completions", chat.clone()),
+        ] {
+            let buffered = send(ctx.clone(), path, req.clone());
+            req["stream"] = json!(true);
+            let streaming = send(ctx.clone(), path, req);
+            let pair = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(buffered, streaming)
+            })
+            .await
+            .expect("router waited for the oversized error to finish");
+            for response in [pair.0, pair.1] {
+                assert_eq!(response.status(), status);
+                let header = response.headers().get("retry-after");
+                assert_eq!(
+                    header.map(|v| v.to_str().unwrap()),
+                    (retry != "invalid").then_some(retry)
+                );
+                if size > 65536 {
+                    assert_eq!(response.headers()["content-type"], "application/json");
+                }
+                let bytes = collect_body(response.into_body()).await;
+                let v: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(v["type"] == "error", path == "/v1/messages");
+                assert!(v["error"]["message"].is_string());
+                if size > 65536 {
+                    assert!(bytes.len() < 512);
+                    assert!(!v.to_string().contains("marker"));
+                } else {
+                    assert_eq!(v["error"]["message"], "marker");
+                    if path != "/v1/messages" {
+                        assert_eq!(v["error"]["code"], "bad_value");
+                        assert_eq!(v["error"]["param"], "messages[0].content");
+                    }
+                }
+            }
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn oversized_worker_reply_limit_only_changes_errors() {
+    for (status, expected) in [
+        (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST),
+        (StatusCode::OK, StatusCode::BAD_GATEWAY),
+    ] {
+        let body = json!({"message": "x".repeat(32 << 20)});
+        let worker = MockWorker::start_returning_error(status, body).await;
+        let (status, _, bytes) = post(
+            build_ctx(worker.url.clone()),
+            "/v1/responses",
+            json!({"model": MODEL, "input":"hi"}),
+        )
+        .await;
+        assert_eq!(status, expected);
+        assert!(bytes.len() < 512);
+    }
+}
+
+#[tokio::test]
+async fn incomplete_worker_error_is_still_a_transport_failure() {
+    for stream in [false, true] {
+        let worker = MockWorker::start_returning_partial_body(StatusCode::BAD_REQUEST, b"{").await;
+        let res = send(
+            build_ctx(worker.url.clone()),
+            "/v1/responses",
+            json!({"model": MODEL, "input":"hi", "stream":stream}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        if !stream {
+            assert_eq!(
+                res.headers()["x-router-error-code"],
+                "upstream_body_incomplete"
+            );
+            assert_eq!(res.headers()["x-router-upstream-status"], "400");
+        }
+        let bytes = collect_body(res.into_body()).await;
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["type"], "server_error");
+    }
 }
 
 #[tokio::test]

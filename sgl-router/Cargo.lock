@@ -3920,6 +3920,7 @@ dependencies = [
  "hf-hub",
  "http-body",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "ipnet",

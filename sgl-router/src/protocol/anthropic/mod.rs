@@ -9,7 +9,7 @@ pub mod stream;
 
 use serde_json::{json, Value};
 
-use crate::protocol::scrub_message;
+use crate::protocol::worker_message;
 
 pub use request::{to_chat, Converted, EchoContext};
 
@@ -76,16 +76,6 @@ pub fn error_body(status: u16, message: &str) -> Vec<u8> {
 /// Re-wrap any chat-path error body into the Anthropic envelope.
 pub fn wrap_error_body(body: &[u8], status: u16) -> Vec<u8> {
     let v: Option<Value> = serde_json::from_slice(body).ok();
-    let message = match &v {
-        Some(v) => v
-            .pointer("/error/message")
-            .or_else(|| v.get("message"))
-            .or_else(|| v.get("detail"))
-            .or_else(|| v.get("error"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        None => Some(String::from_utf8_lossy(body).into_owned()),
-    };
     let upstream_type = v
         .as_ref()
         .filter(|v| v.get("type").and_then(Value::as_str) == Some("error"))
@@ -96,7 +86,7 @@ pub fn wrap_error_body(body: &[u8], status: u16) -> Vec<u8> {
         "type": "error",
         "error": {
             "type": upstream_type.unwrap_or(error_type(status)),
-            "message": scrub_message(message.as_deref().unwrap_or(""), status),
+            "message": worker_message(body, v.as_ref(), status),
         },
     }))
     .expect("serialize error")

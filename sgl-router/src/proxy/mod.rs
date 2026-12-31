@@ -16,7 +16,7 @@ use crate::server::metrics::{ClosedConnectionAction, MetricsRegistry};
 use crate::workers::WireProtocol;
 use anyhow::Context;
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Response};
+use axum::http::{header, HeaderMap, HeaderValue, Response};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use reqwest::{Client, RequestBuilder, Url};
@@ -119,6 +119,54 @@ fn stream_breaker_outcome(end: sse::StreamEnd) -> BreakerOutcome {
         StreamEndReason::UpstreamError
         | StreamEndReason::IdleTimeout
         | StreamEndReason::PumpPanicked => BreakerOutcome::Failure,
+    }
+}
+
+/// Validation failures can repeat an inline image many times. Keep enough for
+/// diagnostics without tying the error budget to the request or generation size.
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+
+fn retry_after(headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut values = headers.get_all(header::RETRY_AFTER).iter();
+    let value = values.next()?;
+    let text = value.to_str().ok()?;
+    if values.next().is_some() || text.is_empty() {
+        return None;
+    }
+    (text.bytes().all(|b| b.is_ascii_digit()) || httpdate::parse_http_date(text).is_ok())
+        .then(|| value.clone())
+}
+
+async fn read_worker_error(
+    mut resp: reqwest::Response,
+    path: &str,
+    streaming: bool,
+    idle_timeout: Option<Duration>,
+) -> Result<Bytes, ApiError> {
+    let status = resp.status();
+    let capacity = resp.content_length().unwrap_or(MAX_ERROR_BYTES as u64);
+    let mut body = Vec::with_capacity(capacity.min(MAX_ERROR_BYTES as u64) as usize);
+    let idle = idle_timeout.unwrap_or(Duration::MAX);
+    loop {
+        let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => return Ok(body.into()),
+            Ok(Err(_)) | Err(_) => return Err(ApiError::UpstreamStatus { status }),
+        };
+        if chunk.len() > MAX_ERROR_BYTES - body.len() {
+            tracing::warn!(
+                path,
+                status = status.as_u16(),
+                streaming,
+                "oversized worker error body discarded"
+            );
+            return Ok(crate::protocol::responses::error_body(
+                status.as_u16(),
+                "The worker returned an oversized error response.",
+            )
+            .into());
+        }
+        body.extend_from_slice(&chunk);
     }
 }
 
@@ -383,7 +431,7 @@ impl Proxy {
         let url = worker_url.join(path).map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
-        let mut req = self.client_for(protocol).post(url.clone()).body(body);
+        let mut req = self.client_for(protocol).post(url).body(body);
         req = Self::forwarded_headers(req, headers);
         req = req
             .header("content-type", "application/json")
@@ -402,45 +450,30 @@ impl Proxy {
                 Self::send_error(worker_url.clone(), e, path, protocol, on_closed, breaker)
             })?;
         let status = resp.status();
-        // Defer breaker recording until after the body completes — a
-        // worker that returns 2xx headers and then drops mid-body is
-        // still failing the request, and crediting it as healthy lets
-        // a misbehaving worker stay eligible. For 5xx the early bail is
-        // safe (no body to consume meaningfully), but we still wait
-        // until after the read attempt to record exactly once.
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                // Walk the full source chain (`{:#}`) like the connect-error
-                // handler in `classify_reqwest_error_for` — a mid-body drop's
-                // real cause (incomplete message, connection reset) lives in the
-                // wrapped source, not the outer reqwest error.
-                let cause = anyhow::Error::new(e);
+        let mut out = Response::new(Body::empty());
+        let result = if status.is_client_error() || status.is_server_error() {
+            if let Some(value) = retry_after(resp.headers()) {
+                out.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            read_worker_error(resp, path, false, None).await
+        } else {
+            resp.bytes().await.map_err(|e| {
                 tracing::warn!(
-                    upstream = %url,
-                    status = %status,
-                    error = %format_args!("{cause:#}"),
+                    %status,
+                    error = %error_chain(&e.without_url()),
                     "upstream dropped connection mid-body",
                 );
-                breaker.record_failure();
-                return Err(ApiError::UpstreamStatus { status });
-            }
+                ApiError::UpstreamStatus { status }
+            })
         };
+        let bytes = result.inspect_err(|_| breaker.record_failure())?;
         abort.disarm();
-        match breaker_outcome(status) {
-            BreakerOutcome::Failure => breaker.record_failure(),
-            BreakerOutcome::Success => breaker.record_success(),
-            // Backpressure (503/429): the engine is healthy but busy. This never
-            // opens the breaker and (in Closed) leaves the failure streak
-            // intact, but it DOES resolve a half-open probe so a recovered
-            // worker that answers a probe with 503 isn't wedged shut.
-            BreakerOutcome::Neutral => breaker.record_backpressure(),
-        }
+        breaker_outcome(status).record(breaker);
         permit.disarm();
-        let mut out = Response::new(Body::from(bytes));
         *out.status_mut() = status;
+        *out.body_mut() = Body::from(bytes);
         out.headers_mut().insert(
-            HeaderName::from_static("content-type"),
+            header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
         Ok(out)
@@ -513,7 +546,7 @@ impl Proxy {
         let url = worker_url.join(path).map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
-        let mut req = self.client_for(protocol).post(url.clone()).body(body);
+        let mut req = self.client_for(protocol).post(url).body(body);
         req = Self::forwarded_headers(req, headers);
         req = req
             .header("content-type", "application/json")
@@ -547,19 +580,6 @@ impl Proxy {
         if !status.is_success() {
             abort.disarm();
         }
-        let upstream_ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json")
-            .to_string();
-        // SGLang's `text/event-stream; charset=utf-8`: clients that decode by the
-        // header would otherwise read the UTF-8 events as Latin-1.
-        let content_type = if status.is_success() {
-            "text/event-stream; charset=utf-8".to_string()
-        } else {
-            upstream_ct
-        };
         // Breaker recording is deferred to the pump's completion hook so
         // an upstream that returns 2xx headers and then drops mid-stream
         // is recorded as a failure. For a genuine 5xx fault we record_failure
@@ -602,32 +622,57 @@ impl Proxy {
                     }))
                 }
             };
-        // Only record TTFT for successful streams; error-body chunks are not
-        // generated tokens.
-        let first_byte_hook = if status.is_success() {
-            on_first_byte
-        } else {
-            None
-        };
         permit.disarm();
-        let body = sse::bytes_stream_to_body(
+        let mut out = Response::new(Body::empty());
+        *out.status_mut() = status;
+        if status.is_client_error() || status.is_server_error() {
+            if let Some(value) = retry_after(resp.headers()) {
+                out.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            // Return headers immediately for retries and cancellation. The reader
+            // times each chunk, so the pump must not time the entire error body.
+            let idle = self.stream_idle_timeout;
+            let path = path.to_owned();
+            let error =
+                futures::stream::once(
+                    async move { read_worker_error(resp, &path, true, idle).await },
+                );
+            *out.body_mut() = sse::bytes_stream_to_body(
+                Box::pin(error),
+                stream_guards,
+                on_complete,
+                None,
+                sse::StreamLimits {
+                    expiration,
+                    ..Default::default()
+                },
+            );
+            out.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            return Ok(out);
+        }
+        let content_type = if status.is_success() {
+            HeaderValue::from_static("text/event-stream; charset=utf-8")
+        } else {
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static("application/json"))
+        };
+        *out.body_mut() = sse::bytes_stream_to_body(
             resp.bytes_stream(),
             stream_guards,
             on_complete,
-            first_byte_hook,
+            on_first_byte.filter(|_| status.is_success()),
             sse::StreamLimits {
                 idle_timeout: self.stream_idle_timeout,
                 expiration,
                 abort: stream_abort.filter(|_| status.is_success()),
             },
         );
-        let mut out = Response::new(body);
-        *out.status_mut() = status;
-        out.headers_mut().insert(
-            HeaderName::from_static("content-type"),
-            HeaderValue::from_str(&content_type)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/json")),
-        );
+        out.headers_mut().insert(header::CONTENT_TYPE, content_type);
         Ok(out)
     }
 }

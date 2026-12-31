@@ -243,12 +243,17 @@ async fn retry_backs_off_before_the_next_attempt() {
 #[tokio::test]
 async fn client_errors_and_a_single_attempt_are_not_retried() {
     for reorg in [false, true] {
-        for (status, max_attempts) in [
-            (StatusCode::BAD_REQUEST, 3),
-            (StatusCode::SERVICE_UNAVAILABLE, 1),
+        for (status, max_attempts, body) in [
+            (StatusCode::BAD_REQUEST, 3, rejected()),
+            (
+                StatusCode::BAD_REQUEST,
+                3,
+                json!({"message": "x".repeat(65537)}),
+            ),
+            (StatusCode::SERVICE_UNAVAILABLE, 1, rejected()),
         ] {
-            let a = MockWorker::start_returning_error(status, rejected()).await;
-            let b = MockWorker::start_returning_error(status, rejected()).await;
+            let a = MockWorker::start_returning_error(status, body.clone()).await;
+            let b = MockWorker::start_returning_error(status, body).await;
             let ctx = router_ctx(
                 &[
                     ("a", &a.url, WorkerMode::Plain),
