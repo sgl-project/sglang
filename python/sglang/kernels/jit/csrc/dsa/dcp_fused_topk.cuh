@@ -1,3 +1,5 @@
+#pragma once
+
 // Fused global top-k of the DSA indexer for decode context parallelism over 8
 // ranks (DCP8): global position p lives on rank p % 8 at local position p / 8.
 //
@@ -1818,9 +1820,9 @@ struct DcpFusedTopKKernel {
       int64_t mc_buffer,
       tvm::ffi::TensorView counters,
       tvm::ffi::TensorView fallbacks,
-      int64_t rank,
-      int64_t lo,
-      int64_t hi) {
+      uint32_t rank,
+      uint32_t lo,
+      uint32_t hi) {
     using namespace host;
     using namespace device::dcp_fused_topk;
 
@@ -1856,6 +1858,7 @@ struct DcpFusedTopKKernel {
     TensorMatcher({-1})  //
         .with_dtype<int32_t>()
         .with_device(device_)
+        .ensure_alignment(16)  // 16 B message poll/zeroing and 8 B histogram loads
         .verify(buffer);
     TensorMatcher({M})  //
         .with_dtype<int32_t>()
@@ -1863,26 +1866,30 @@ struct DcpFusedTopKKernel {
         .verify(counters)
         .verify(fallbacks);
 
-    const auto rows = static_cast<uint32_t>(R.unwrap());
-    const auto max_rows = static_cast<uint32_t>(M.unwrap());
+    const auto rows = R.unwrap();
+    const auto max_rows = M.unwrap();
     const auto device_id = device_.unwrap().device_id;
+    const auto sm_count = runtime::get_sm_count(device_id);
     // every CTA of every rank must be resident at once: one CTA per SM
-    CHECK_HOST(rows <= max_rows && rows <= runtime::get_sm_count(device_id)) << "dcp_fused_topk: rows " << rows;
-    CHECK_HOST(page_table.size(0) >= rows) << "dcp_fused_topk: page_table has " << page_table.size(0) << " rows";
-    CHECK_HOST(0 <= rank && rank < kRanks) << "dcp_fused_topk: rank " << rank;
-    CHECK_HOST(buffer.size(0) >= buffer_words(max_rows)) << "dcp_fused_topk: buffer too small";
+    CHECK_HOST(rows <= max_rows && rows <= sm_count) << rows << ' ' << max_rows << ' ' << sm_count;
+    CHECK_HOST(page_table.size(0) >= rows) << page_table.size(0) << ' ' << rows;
+    CHECK_HOST(rank < kRanks) << rank;
+    const auto mc_addr = static_cast<uintptr_t>(mc_buffer);
+    CHECK_HOST(mc_addr != 0 && mc_addr % 16 == 0);
+    CHECK_HOST(buffer.size(0) >= buffer_words(max_rows)) << buffer.size(0) << ' ' << buffer_words(max_rows);
     // trim_window drops a top bin only while above + size < lo + hi, so the keys
     // that go out stay below 1.5 (lo + hi) + kSlotKeys
-    CHECK_HOST(1 <= lo && lo <= hi && hi - lo + 1 <= kSlotKeys && 3 * (lo + hi) / 2 + kSlotKeys <= kTopK)
-        << "dcp_fused_topk: window [" << lo << ", " << hi << "]";
+    CHECK_HOST(
+        1u <= lo && lo <= hi && hi <= kTopK && hi - lo + 1 <= kSlotKeys && 3 * (lo + hi) / 2 + kSlotKeys <= kTopK)
+        << lo << ' ' << hi;
     if (rows == 0) return;
 
     const size_t smem = kSmemBase;
     runtime::set_max_dynamic_smem_per_device<kernel>(device_id, smem);
     const auto base = static_cast<uint32_t*>(buffer.data_ptr());
-    const auto mc = reinterpret_cast<uint32_t*>(mc_buffer);
-    const int64_t msg_words = 2LL * max_rows * kRanks * kSlotWords;
-    const int64_t hist_words = 2LL * max_rows * kRanks * kFallbackWords;
+    const auto mc = reinterpret_cast<uint32_t*>(mc_addr);
+    const auto msg_words = 2 * max_rows * kRanks * kSlotWords;
+    const auto hist_words = 2 * max_rows * kRanks * kFallbackWords;
     const auto params = Params{
         .logits = static_cast<const float*>(logits.data_ptr()),
         .logits_stride = logits.stride(0),
@@ -1901,12 +1908,12 @@ struct DcpFusedTopKKernel {
         .arrive_mc = mc + msg_words + hist_words,
         .calls = static_cast<int32_t*>(counters.data_ptr()),
         .fallbacks = static_cast<int32_t*>(fallbacks.data_ptr()),
-        .rank = static_cast<uint32_t>(rank),
-        .max_rows = max_rows,
-        .lo = static_cast<uint32_t>(lo),
-        .hi = static_cast<uint32_t>(hi),
+        .rank = rank,
+        .max_rows = static_cast<uint32_t>(max_rows),
+        .lo = lo,
+        .hi = hi,
     };
-    LaunchKernel(rows, kThreads, device_.unwrap(), smem).enable_pdl(true)(kernel, params);
+    LaunchKernel(static_cast<uint32_t>(rows), kThreads, device_.unwrap(), smem).enable_pdl(true)(kernel, params);
   }
 
   // int32 words of the symmetric buffer: message slots, fallback histograms and arrival counters.

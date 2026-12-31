@@ -1,3 +1,5 @@
+#pragma once
+
 // Exact global top-k merge for DSA decode context parallelism (DCP), one CTA per
 // row. Ranks exchange their best kCandK local candidates over NVLink multicast
 // and select the k-th key t* among them. A rank whose candidates all reach t*
@@ -427,40 +429,67 @@ struct DcpTopKMergeKernel {
       tvm::ffi::TensorView out_slots,
       tvm::ffi::TensorView out_fallback,
       tvm::ffi::TensorView union_scratch,
-      int64_t dcp_rank,
-      int64_t span) {
+      int32_t dcp_rank,
+      int32_t span) {
     using namespace host;
 
     auto R = SymbolicSize{"rows"};
     auto M = SymbolicSize{"max_rows"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLCUDA>();
-    TensorMatcher({R, kTopK, 2}).with_dtype<int32_t>().with_device(device_).verify(candidates);
-    TensorMatcher({-1}).with_dtype<int64_t>().with_device(device_).verify(buffer);
-    TensorMatcher({kNumRanks}).with_dtype<int64_t>().with_device(device_).verify(peer_ptrs);
-    TensorMatcher({M}).with_dtype<int64_t>().with_device(device_).verify(counters);
-    TensorMatcher({R}).with_dtype<int32_t>().with_device(device_).verify(global_lens);
-    TensorMatcher({-1, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
-    TensorMatcher({R, kTopK}).with_dtype<int32_t>().with_device(device_).verify(out_slots);
-    TensorMatcher({R}).with_dtype<int32_t>().with_device(device_).verify(out_fallback);
-    TensorMatcher({M, kNumRanks * kTopK}).with_dtype<int64_t>().with_device(device_).verify(union_scratch);
+    TensorMatcher({R, kTopK, 2})  //
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .ensure_alignment(sizeof(int2))
+        .verify(candidates);
+    TensorMatcher({-1})  //
+        .with_dtype<int64_t>()
+        .with_device(device_)
+        .verify(buffer);
+    TensorMatcher({kNumRanks})  //
+        .with_dtype<int64_t>()
+        .with_device(device_)
+        .verify(peer_ptrs);
+    TensorMatcher({M})  //
+        .with_dtype<int64_t>()
+        .with_device(device_)
+        .verify(counters);
+    TensorMatcher({R})  //
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(global_lens)
+        .verify(out_fallback);
+    TensorMatcher({-1, -1})  //
+        .with_strides({-1, 1})
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(page_table);
+    TensorMatcher({R, kTopK})  //
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(out_slots);
+    TensorMatcher({M, kNumRanks * kTopK})  //
+        .with_dtype<int64_t>()
+        .with_device(device_)
+        .verify(union_scratch);
 
-    const auto rows = static_cast<int32_t>(R.unwrap());
-    const auto max_rows = static_cast<int32_t>(M.unwrap());
-    RuntimeCheck(rows <= max_rows, "dcp_topk_merge: rows ", rows, " > max_rows ", max_rows);
-    RuntimeCheck(0 <= dcp_rank && dcp_rank < kNumRanks, "dcp_topk_merge: dcp_rank ", dcp_rank, " out of range");
-    RuntimeCheck(
-        page_table.size(0) >= rows, "dcp_topk_merge: page_table has ", page_table.size(0), " rows < rows ", rows);
-    const int64_t need = 2LL * max_rows * (kNumRanks * kCandK + kTopK);
-    RuntimeCheck(buffer.size(0) >= need, "dcp_topk_merge: buffer numel ", buffer.size(0), " < ", need);
-    const int64_t max_pos = page_table.size(1) * span;
-    RuntimeCheck(max_pos <= dcp_topk_merge::kEmptyPos, "dcp_topk_merge: positions up to ", max_pos, " exceed 24 bits");
+    const auto rows = R.unwrap();
+    const auto max_rows = M.unwrap();
+    CHECK_HOST(rows <= max_rows) << rows << ' ' << max_rows;
+    CHECK_HOST(0 <= dcp_rank && dcp_rank < kNumRanks) << dcp_rank;
+    CHECK_HOST(span > 0) << span;
+    const auto mc_addr = static_cast<uintptr_t>(multicast_ptr);
+    CHECK_HOST(mc_addr != 0 && mc_addr % sizeof(uint64_t) == 0);
+    CHECK_HOST(page_table.size(0) >= rows) << page_table.size(0) << ' ' << rows;
+    const auto need = 2 * max_rows * (kNumRanks * kCandK + kTopK);
+    CHECK_HOST(buffer.size(0) >= need) << buffer.size(0) << ' ' << need;
+    CHECK_HOST(page_table.size(1) <= dcp_topk_merge::kEmptyPos / span) << page_table.size(1) << ' ' << span;
     if (rows == 0) return;
 
     const auto params = dcp_topk_merge::Params{
         .candidates = static_cast<const int2*>(candidates.data_ptr()),
         .buffer = static_cast<uint64_t*>(buffer.data_ptr()),
-        .multicast_ptr = reinterpret_cast<uint64_t*>(multicast_ptr),
+        .multicast_ptr = reinterpret_cast<uint64_t*>(mc_addr),
         .peer_ptrs = static_cast<const int64_t*>(peer_ptrs.data_ptr()),
         .counters = static_cast<int64_t*>(counters.data_ptr()),
         .global_lens = static_cast<const int32_t*>(global_lens.data_ptr()),
@@ -469,11 +498,11 @@ struct DcpTopKMergeKernel {
         .out_slots = static_cast<int32_t*>(out_slots.data_ptr()),
         .fallback = static_cast<int32_t*>(out_fallback.data_ptr()),
         .union_scratch = static_cast<uint64_t*>(union_scratch.data_ptr()),
-        .dcp_rank = static_cast<int32_t>(dcp_rank),
-        .span = static_cast<int32_t>(span),
-        .max_rows = max_rows,
+        .dcp_rank = dcp_rank,
+        .span = span,
+        .max_rows = static_cast<int32_t>(max_rows),
     };
-    LaunchKernel(rows, static_cast<int>(32 * kNumRanks), device_.unwrap())(kernel, params);
+    LaunchKernel(static_cast<uint32_t>(rows), static_cast<uint32_t>(32 * kNumRanks), device_.unwrap())(kernel, params);
   }
 };
 
