@@ -340,6 +340,51 @@ class _PLEBatch(msgspec.Struct, frozen=True):
     ngram_context: Optional[torch.Tensor]
     ngram_eos_token_id: Optional[int]
     intermediate_state_indices: torch.Tensor | None = None
+    tree_parent_indices: torch.Tensor | None = None
+
+
+def _tree_parent_indices(
+    next_token: torch.Tensor, next_sibling: torch.Tensor
+) -> torch.Tensor:
+    parents = torch.full_like(next_token, -1)
+    batch_indices = torch.arange(next_token.shape[0], device=next_token.device)
+    for node in range(next_token.shape[1]):
+        child = next_token[:, node]
+        child_index = child.clamp(min=0)
+        parents[batch_indices, child_index] = torch.where(
+            child.ge(0), node, parents[batch_indices, child_index]
+        )
+
+        sibling = next_sibling[:, node]
+        sibling_index = sibling.clamp(min=0)
+        parents[batch_indices, sibling_index] = torch.where(
+            sibling.ge(0), parents[:, node], parents[batch_indices, sibling_index]
+        )
+    return parents
+
+
+def _build_tree_windows(
+    history: torch.Tensor, tokens: torch.Tensor, parents: torch.Tensor
+) -> torch.Tensor:
+    windows = history.new_empty(
+        (
+            history.shape[0],
+            tokens.shape[1],
+            history.shape[1] + 1,
+            *history.shape[2:],
+        )
+    )
+    batch_indices = torch.arange(tokens.shape[0], device=tokens.device)
+    root_shape = (tokens.shape[0],) + (1,) * (history.dim() - 1)
+    for node in range(tokens.shape[1]):
+        parent = parents[:, node]
+        parent_prefix = windows[
+            batch_indices, parent.clamp(min=0, max=max(node - 1, 0)), 1:
+        ]
+        prefix = torch.where(parent.lt(0).reshape(root_shape), history, parent_prefix)
+        window = torch.cat((prefix, tokens[:, node : node + 1]), dim=1)
+        windows[:, node] = window
+    return windows
 
 
 class _BreakablePLEBatch:
@@ -411,10 +456,10 @@ def _prepare_ple_batch(
     if forward_batch.tbo_parent_token_range is not None:
         raise NotImplementedError("Qwen4 PLE is not compatible with two-batch overlap")
     spec_algorithm = forward_batch.spec_algorithm
-    if spec_algorithm is not None and spec_algorithm.is_ngram():
-        raise NotImplementedError("Qwen4 PLE does not support NGRAM speculation")
+    is_ngram = spec_algorithm is not None and spec_algorithm.is_ngram()
     if (
-        forward_batch.spec_info is not None
+        not is_ngram
+        and forward_batch.spec_info is not None
         and getattr(forward_batch.spec_info, "topk", 1) != 1
     ):
         raise NotImplementedError("Qwen4 PLE speculative decoding supports only topk=1")
@@ -528,6 +573,15 @@ def _prepare_ple_batch(
             valid_rows, forward_batch.req_pool_indices[:sequence_count], 0
         ).to(torch.int32)
 
+    tree_parent_indices = None
+    if mode.is_target_verify() and is_ngram:
+        linear_metadata = get_attn_backend().linear_attn_backend.forward_metadata
+        if linear_metadata.retrieve_next_token is not None:
+            tree_parent_indices = _tree_parent_indices(
+                linear_metadata.retrieve_next_token[:sequence_count],
+                linear_metadata.retrieve_next_sibling[:sequence_count],
+            )
+
     ngram_context = None
     if ngram_size is not None:
         assert ngram_eos_token_id is not None
@@ -555,7 +609,16 @@ def _prepare_ple_batch(
                 "Qwen4 PLE N-gram cache has the wrong context width: "
                 f"{history.shape[1]=} {ngram_size=}"
             )
-        ngram_context = torch.cat([history, padded], dim=1)
+        if tree_parent_indices is None:
+            ngram_context = torch.cat([history, padded], dim=1)
+        else:
+            ngram_context = _build_tree_windows(history, padded, tree_parent_indices)
+            valid_tree_tokens = valid_tokens.reshape(sequence_count, tokens_per_seq)
+            ngram_context = torch.where(
+                valid_tree_tokens.unsqueeze(-1),
+                ngram_context,
+                torch.full_like(ngram_context, ngram_eos_token_id),
+            )
 
     return _PLEBatch(
         mode=mode,
@@ -573,6 +636,7 @@ def _prepare_ple_batch(
         ngram_context=ngram_context,
         ngram_eos_token_id=ngram_eos_token_id,
         intermediate_state_indices=intermediate_state_indices,
+        tree_parent_indices=tree_parent_indices,
     )
 
 
@@ -584,6 +648,12 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
 
     ngram = get_token_to_kv_pool().layer_router.part_view(NGRAM_PART)
     context = batch.ngram_context
+    if context.dim() == 3:
+        ngram.set_intermediate_context(
+            context[:, :, 1:], batch.intermediate_state_indices
+        )
+        return
+
     context_len = context.shape[1] - batch.tokens_per_seq
     if batch.mode.is_target_verify():
         step_contexts = context.unfold(1, context_len, 1)[:, 1:]
@@ -1152,7 +1222,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if cached is not None and cached[0] is batch:
             contexts = cached[1]
         else:
-            if batch.use_decode_fast_path:
+            if batch.ngram_context.dim() == 3:
+                contexts = batch.ngram_context[batch.req_indices, batch.token_offsets]
+            elif batch.use_decode_fast_path:
                 contexts = batch.ngram_context
             else:
                 contexts = batch.ngram_context.unfold(1, self.ngram_size, 1)[
@@ -1734,30 +1806,47 @@ class Qwen4ExpPLELayer(nn.Module):
             (batch.lengths.shape[0], batch.tokens_per_seq, self.conv_channels)
         )
         padded_seq[batch.req_indices, batch.token_offsets] = x
-        conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
-        # conv_input holds a copy; free the padded batch before the conv runs.
-        del padded_seq
-        # Decode/verify use the graph-capturable NPU kernel. Its output is
-        # already [B, W, C]; ordinary prefill uses the chunked native convolution.
-        if _is_npu and (batch.mode.is_target_verify() or batch.mode.is_decode()):
-            conv_output = ple_short_conv(
-                conv_input,
+        tree_windows = None
+        if batch.tree_parent_indices is not None:
+            tree_windows = _build_tree_windows(
+                state.transpose(1, 2), padded_seq, batch.tree_parent_indices
+            )
+            del padded_seq
+            tree_conv_input = tree_windows.permute(0, 1, 3, 2).flatten(0, 1)
+            conv_output = _short_conv1d(
+                tree_conv_input,
                 self.conv1d.weight.to(dtype=x.dtype),
                 self.short_conv_dilation,
+            ).squeeze(-1)
+            conv_output = conv_output.unflatten(
+                0, (batch.lengths.shape[0], batch.tokens_per_seq)
             )
         else:
-            conv_output = _short_conv1d(
-                conv_input,
-                self.conv1d.weight.to(dtype=x.dtype),
-                self.short_conv_dilation,
-            ).transpose(1, 2)
+            conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
+            del padded_seq
+            # Decode/verify use the graph-capturable NPU kernel. Its output is
+            # already [B, W, C]; ordinary prefill uses the chunked native convolution.
+            if _is_npu and (batch.mode.is_target_verify() or batch.mode.is_decode()):
+                conv_output = ple_short_conv(
+                    conv_input,
+                    self.conv1d.weight.to(dtype=x.dtype),
+                    self.short_conv_dilation,
+                )
+            else:
+                conv_output = _short_conv1d(
+                    conv_input,
+                    self.conv1d.weight.to(dtype=x.dtype),
+                    self.short_conv_dilation,
+                ).transpose(1, 2)
 
         if batch.mode.is_target_verify():
             intermediate_cache = short_conv.view.layer_intermediate_cache(
                 short_conv.view_layer_id
             )
             if intermediate_cache is not None:
-                if self.short_conv_state_len:
+                if tree_windows is not None:
+                    intermediate_state = tree_windows[:, :, 1:].permute(0, 1, 3, 2)
+                elif self.short_conv_state_len:
                     intermediate_state = (
                         conv_input.unfold(2, self.short_conv_state_len, 1)[
                             :, :, 1 : batch.tokens_per_seq + 1
