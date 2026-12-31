@@ -52,7 +52,7 @@ docker run --gpus all \
 
 **AMD GPUs (ROCm)**
 
-AMD uses the daily-updated `lmsysorg/sglang-rocm` images. You can find the latest images on [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang-rocm/tags). We recommend the ROCm 7.2 version.
+AMD uses the daily-updated `lmsysorg/sglang-rocm-nightly` images. You can find the latest images on [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang-rocm-nightly/tags); the dated tags below predate the repository split and stay in `lmsysorg/sglang-rocm`. We recommend the ROCm 7.2 version.
 
 For example:
 - **MI355X** → `lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261028`
@@ -85,11 +85,11 @@ Use a Linux host with the Ascend driver and a compatible CANN / TorchNPU environ
 Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation)
 to start a container with the NPU devices, driver mounts, and checkpoint directory;
 run the generated **Python** command inside it, using the image for the hardware you
-selected (A3: `cann9.2.0-a3-B060`; 950PR/DT: `cann9.2.0-950-B060`).
+selected (A3: `cann9.2.0-a3-B091`; 950PR/DT: `cann9.2.0-950-B091`).
 
 ```bash Command
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091
 ```
 
 Source the CANN and ATB environments before launching; apply host CPU/NUMA tuning if needed.
@@ -388,7 +388,7 @@ quantize MoE experts to **NVFP4** while keeping attention and dense layers in
 **FP8**. The official releases have matching NVFP4 checkpoints at
 [`nvidia/DeepSeek-V4-Flash-0731-NVFP4`](https://huggingface.co/nvidia/DeepSeek-V4-Flash-0731-NVFP4) and
 [`nvidia/DeepSeek-V4-Pro-0813-NVFP4`](https://huggingface.co/nvidia/DeepSeek-V4-Pro-0813-NVFP4).
-All of them require `--moe-runner-backend flashinfer_trtllm_routed` which will be automatically selected if not provided.
+With `--moe-runner-backend auto` (the default), SGLang selects `flashinfer_trtllm_routed` on SM100/SM103 and `flashinfer_cutlass` on SM110/SM12x.
 
 ```bash Command
 sglang serve \
@@ -474,7 +474,7 @@ HiCache and the DeepGEMM MegaMoE (`--moe-a2a-backend megamoe`) are **not** suppo
 - **Supported models** — **MI300X** supports DeepSeek-V4-Flash in FP8; **MI355X** supports DeepSeek-V4-Flash / Pro in both FP4 and FP8. All recipes run single-node.
 - **TP / DP setting (MI355X)** — both TP=4 and TP=8 are supported. At low concurrency we recommend **TP-only**; at high concurrency use **TP + DP** (balanced / high-throughput recipes). The verified MI355X DP recipes additionally set `--attn-dp-size 8 --enable-dp-attention-local-control-broadcast --tokenizer-worker-num 8 --stream-interval 20 --prefill-decode-interval 10`.
 - **MTP** — speculative decoding on the original Flash / Pro checkpoints, which bundle an MTP head; add `--speculative-algorithm EAGLE --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4`. Pro Official (0813) has no MTP head, so these flags do not apply there and the Playground does not offer them.
-- **DSpark (MI355X Pro Official 0813)** — the 0813 checkpoint bundles the DSpark draft head, and DSpark is the only speculative algorithm it supports. Enable `--speculative-algorithm DSPARK` (low-latency) and see the [MI355X agentic recipe](#3-6-agentic-long-context-with-hicache-dram-offload-mi355x-fp4-dspark) for the long-context path. DSpark also runs under **PD disaggregation** — see the Pro Official pairs in [§3.7](#3-7-pd-disaggregation-on-mi355x-mori-io).
+- **DSpark (MI355X Pro Official 0813)** — the 0813 checkpoint bundles the DSpark draft head, and DSpark is the only speculative algorithm it supports. Enable `--speculative-algorithm DSPARK` (low-latency) and see the [MI355X agentic recipe](#3-6-agentic-long-context-with-hicache-dram-offload-mi355x-fp4-dspark) for the long-context path and for [the AMD monokernel at one user](#mi355x-monokernel-c1). DSpark also runs under **PD disaggregation** — see the Pro Official pairs in [§3.7](#3-7-pd-disaggregation-on-mi355x-mori-io).
 - **Kernels** — uses the Unified KV attention and the flydsl MoE.
 - **FP4 indexer (MI355X)** — FP4 C4 indexer is supported via `--enable-deepseek-v4-fp4-indexer` on top of the standard ROCm recipe.
 
@@ -813,7 +813,7 @@ sglang serve \
 
 Keep `--mem-fraction-static 0.90` on this topology to leave enough headroom for the batch-256 verify graph. The first cold start can take 10–15 minutes while FlashInfer autotunes and SGLang captures the draft and verify graphs; later starts reuse the cache. This path is verified end-to-end on 4×GB300 with SGLang v0.5.16.
 
-**Tune proposed draft tokens.** `--speculative-dspark-block-size N` asks DSpark to propose `N` tokens per step; the target verifies a window of `N + 1`. If the flag is omitted, SGLang reads the value from the checkpoint. Both the 0731 and 0813 checkpoints resolve to five proposed tokens (the startup log reports `gamma=5, verify_num_draft_tokens=6`), which is the verified default. Use the **DSpark Proposed Draft Tokens** slider in the [Playground](#playground) to sweep one through five.
+**Tune proposed draft tokens.** `--speculative-dspark-block-size N` asks DSpark to propose `N` tokens per step; the target verifies a window of `N + 1`. If the flag is omitted, SGLang reads the value from the checkpoint. Both the 0731 and 0813 checkpoints resolve to five proposed tokens (the startup log reports `gamma=5, verify_num_draft_tokens=6`), which is the verified default. Use the **DSpark Proposed Draft Tokens** slider in the [Playground](#playground) to sweep one through six.
 
 Larger blocks can improve decode latency when acceptance stays high, but they also increase verification work and graph memory. Start from the checkpoint default, then sweep downward under the real prompt-length and concurrency distribution. The gain is usually largest for short interactive traffic and narrows as prefill dominates. Track P50/P99 TTFT and TPOT, total throughput, accepted length, GPU memory, and stop rate rather than choosing from acceptance alone.
 
@@ -879,8 +879,8 @@ DeepSeek-V4-Pro-0813 bundles the DSpark head, so `--speculative-draft-model-path
 Adjustments are not in the commands below. Add them when they apply:
 
 - `--cuda-graph-backend-prefill breakable` at concurrency 1–4.
-- `--enable-amd-monokernel` at concurrency 1.
-- `--enable-prefill-cp --cp-strategy interleave --enable-cp-decode-attn-tp` on the TP-only commands at concurrency 16 and above. Prefill context parallelism splits each prompt across all eight ranks (CP size = TP size).
+- `--enable-amd-monokernel` at concurrency 1, on the TP8 command: see [the AMD monokernel at concurrency 1](#mi355x-monokernel-c1) below.
+- `--enable-prefill-cp --cp-strategy interleave --cp-decode-attn-mode tp` on the TP-only commands at concurrency 16 and above. Prefill context parallelism splits each prompt across all eight ranks (CP size = TP size).
 - `SGLANG_DSV4_GROUPED_ASM=1` on the TP-only commands at concurrency 16 and above — the kernel needs at least 16 requests per draft token.
 - At concurrency 384 on the MegaMoE command: `--prefill-decode-interval 20`, `SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR=1024`, and `AITER_MEGA_FIXED_SLOT_MAX_MTPR=2047`.
 
@@ -892,7 +892,7 @@ SGLANG_USE_ROCM700A=0 \
 TORCH_BLAS_PREFER_HIPBLASLT=1 \
 SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton \
 AITER_BF16_FP8_MOE_BOUND=0 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --tp 8 \
@@ -911,6 +911,16 @@ python3 -m sglang.launch_server \
   --speculative-dspark-block-size 6 \
   --watchdog-timeout 3600
 ```
+
+<a id="mi355x-monokernel-c1" />
+
+**The AMD monokernel at concurrency 1.** With `--enable-amd-monokernel` on the TP8 command, the DSpark steps of one or two running requests run on the gfx950 monokernels of [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) ([sgl-amd-mono#341](https://github.com/sgl-project/sgl-amd-mono/pull/341), [sgl-amd-mono#359](https://github.com/sgl-project/sgl-amd-mono/pull/359)):
+
+- **What it serves.** A verify step of one request (7 tokens: the DSpark block of 6 and the anchor) or of two requests (14 tokens) runs in two span launches per layer around SGLang's own sparse attention. The draft's stages and its sampled Markov block run in launches of their own, inside the captured decode graphs, at one and at two requests. A step with three or more running requests takes the standard forward, so the gain is largest with one or two users and shrinks as more requests overlap.
+- **Requirements.** The flag starts only on the kind of server the TP8 command runs: TP 8 without DP attention or expert parallelism, the unified FP8 KV cache (`SGLANG_DSV4_UNIFIED_KV_FP8=1`), the FP4 indexer and AITER's MoE. Without one of these the launcher refuses the server and names the reason. Beyond that the span launches need, among the conditions the plugin's README lists, DSpark with `--speculative-dspark-block-size 6` and `--enforce-shared-experts-fusion`, on a server without PD disaggregation; a server that starts without them keeps the one-launch monokernel layer it had before, and each rank logs why.
+- **Measured.** In sgl-amd-mono#341, InferenceX AgentX replay with one user on the TP8 command with both concurrency-1 adjustments and the benchmark's limit of 2 running requests (8×MI355X, the benchmark's simulated acceptance length, 3600 s per arm), against the same server without `--enable-amd-monokernel`: P90 interactivity goes from 273.6 to 391.9 output tok/s per user (+43.2%), and the median decode cycle of one request (a draft step and a verify step) from 13.30 ms to 7.90 ms. In sgl-amd-mono#359, which adds the steps of two requests, against the plugin before it with the flag in both arms, on the recipe's concurrency-4 server: P90 interactivity goes from 281.9 to 385.5 output tok/s per user (+36.8%) with two concurrent sessions (1800 s per arm) and from 254.2 to 311.9 (+22.7%) with four; with one user no change is shown. The other leaderboard metrics of those runs are in the PRs.
+- **Accuracy.** The outputs are not bit-identical to the standard forward. The bounds and the tests that hold them, GSM8K and the draft's accept length are in sgl-amd-mono#341 and, for two requests, in sgl-amd-mono#359.
+- **Container image.** Use `lmsysorg/sglang-rocm-nightly:v1.0.1-rocm10-mi35x-20261231` or a later MI35x nightly image: its SGLang pins sgl-amd-mono at a commit that contains #341 and #359. An image whose pinned sgl-amd-mono has #341 without #359 serves one request this way and a step of two on the standard forward. With an image before #341 leave the flag out: there it selects the one-launch monokernel layer, which with the plugin's `main` before #341 read 250.0 output tok/s per user at P90 (by the client's inter-token latency) on this recipe with one user, against 276.4 without the flag.
 
 **TP8 + HiCache, concurrency 32–48:** the same command with HiCache DRAM offload added. `--hicache-ratio` is the host/device token ratio; `1.5` is what stays under a ~2.7 TB host DRAM budget at TP8. The same five flags appear in the two DP commands below.
 
@@ -934,7 +944,7 @@ SGLANG_SHARED_EXPERT_TP1=1 \
 SGLANG_DP_SHARED_EXPERT_LOCAL=1 \
 SGLANG_DP_USE_GATHERV=1 \
 SGLANG_DP_USE_REDUCE_SCATTER=1 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --tp 8 \
@@ -988,7 +998,7 @@ SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD=1 \
 SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE=7 \
 SGLANG_DP_USE_REDUCE_SCATTER=0 \
 GPU_MAX_HW_QUEUES=5 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --tp 8 \
@@ -1047,7 +1057,7 @@ docker run \
     --network host --ipc=host --shm-size 32g \
     -v ~/.cache/huggingface:/root/.cache/huggingface \
     lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261019 \
-    python3 -m sglang.launch_server <role args below>
+    sglang serve <role args below>
 ```
 
 Use this image for the **MI355X Pro / Pro Official FP4 multi-node** workers and router, including the additional concurrency points below. The Deployment and Playground Docker outputs select it for all three PD roles. It supports the documented `SGLANG_DSV4_DENSE_MXSCALE` setting. `--network host` replaces the single-node `-p` mapping because the two roles run on different hosts.
@@ -1100,7 +1110,7 @@ MORI_SHMEM_HEAP_SIZE=8G \
 SGLANG_DSV4_UNIFIED_KV_FP8=1 \
 SGLANG_DP_USE_REDUCE_SCATTER=0 \
 UMBP_STANDALONE_ADDRESS=unix:///tmp/umbp/standalone.grpc.sock \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --host 0.0.0.0 --port 6100 \
@@ -1152,7 +1162,7 @@ SGLANG_SHARED_EXPERT_TP1=1 \
 SGLANG_DP_SHARED_EXPERT_LOCAL=1 \
 SGLANG_DP_USE_GATHERV=1 \
 MORI_MAX_DISPATCH_TOKENS_DECODE=256 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --host 0.0.0.0 --port 6100 \
@@ -1229,7 +1239,7 @@ The panel keeps its c16 / c48 / c256 strategy presets. Apply the following overr
 
 **c1 (replaces c4):** start from Low-Latency. Keep prefill TP4 and decode TP8, and set `--max-running-requests 8` on both roles. Replace decode's graph list with `--cuda-graph-bs-decode 1 2 3 4 5 6 7 8`. Keep DSpark block size 6 (7 draft tokens), `MORI_MAX_DISPATCH_TOKENS_DECODE=448`, and both kernel switches on both roles. The source also sets `SGLANG_MLA_HCA_KV_SPLITS=8` on both roles; the FP8 KV path does not read this setting. Keep these 8 server slots and graph sizes when benchmarking with client concurrency 1; do not reduce them to 2 using the strategy presets' `N*2` rule.
 
-For c1, use `lmsysorg/sglang-rocm:v0.5.22-rocm10-mi35x-20261028` for the serving roles and add `--enable-amd-monokernel` to the **decode** command.
+For c1, use `lmsysorg/sglang-rocm:v0.5.22-rocm10-mi35x-20261028` for the serving roles and add `--enable-amd-monokernel` to the **decode** command. A PD decode role runs the one-launch monokernel layer: the span launches described in [§3.6](#mi355x-monokernel-c1) are not built on a server with PD disaggregation.
 
 **c32:** start from Low-Latency, keep TP4 → TP8 and block size 6, set both admission limits to 64, and capture decode graph sizes 1–64. Both roles use FP8 KV and mxscale, as at c16 and c48.
 

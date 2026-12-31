@@ -352,7 +352,7 @@ for (const path of walk(CONFIGS)) {
           checkH3(`${hw} 1x${count}`, { hw, nodes: 1, gpus_per_node: count, placement: "resident" }, { tp_size: 1, ulysses_degree: count, ring_degree: 1 });
         }
       }
-      const custom = validateResolved(selectionOf({ hw: "b200", nodes: 1, gpus_per_node: 2, placement: "resident" }), "H3 legal custom");
+      const custom = validateResolved(selectionOf({ hw: "b300", nodes: 1, gpus_per_node: 2, placement: "resident" }), "H3 legal custom");
       if (custom?.builder.errors?.length || custom?.builder.verification?.serve !== "unverified") {
         fail(where, "H3 legal custom topology must be copyable and Unverified");
       }
@@ -574,7 +574,7 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
   }
 
   const quickStartBody = src.slice(quickStart.index + quickStart[0].length, capabilityHeading.index);
-  if (!quickStartBody.includes("<Deployment config={config} />")) {
+  if (!/<Deployment\s+config=\{config\}(?:\s|\/)/.test(quickStartBody)) {
     fail(where, "Quick start must render the command builder before model capabilities");
   }
   if (!quickStartBody.includes("(/docs/sglang-diffusion/installation)")) {

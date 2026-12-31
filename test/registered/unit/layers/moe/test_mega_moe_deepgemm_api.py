@@ -33,6 +33,11 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_model,
     get_parallel,
+    get_resources,
+    reserve_side_stream_sms,
+    reset_context,
+    restore_context,
+    snapshot_context,
 )
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -69,62 +74,149 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
         super().tearDown()
 
+    def test_mma_type_follows_layer_w4a4_mode(self):
+        experts = SimpleNamespace(
+            _mega_moe_nvfp4=False,
+            _mega_moe_w4a4=False,
+            w13_weight=torch.empty(0, dtype=torch.uint8),
+        )
+        self.assertEqual(mega_moe._mega_moe_mma_type(experts), "fp8xfp4")
+        experts._mega_moe_w4a4 = True
+        self.assertEqual(mega_moe._mega_moe_mma_type(experts), "mxf4xmxf4")
+
+    def test_mma_type_ignores_platform_specific_override(self):
+        experts = SimpleNamespace(
+            _mega_moe_nvfp4=False,
+            _mega_moe_w4a4=False,
+            _mega_moe_mma_type="mxf4xmxf4",
+            w13_weight=torch.empty(0, dtype=torch.uint8),
+        )
+        self.assertEqual(mega_moe._mega_moe_mma_type(experts), "fp8xfp4")
+        experts._mega_moe_mma_type = "fp8xmxfp4"
+        self.assertEqual(mega_moe._mega_moe_mma_type(experts), "fp8xfp4")
+
+    def test_target_num_sms_preserves_outer_budget(self):
+        for current, maximum, expected in ((131, 130, 130), (129, 130, 128)):
+            with self.subTest(current=current, maximum=maximum):
+                self.max_num_sms.return_value = maximum
+                self.assertEqual(mega_moe._mega_moe_target_num_sms(current), expected)
+        self.max_num_sms.return_value = None
+        self.assertEqual(mega_moe._mega_moe_target_num_sms(131), 131)
+
+    def test_buffer_collection_keeps_generic_allocation_entry(self):
+        buffer = object()
+        allocator = SimpleNamespace(
+            allocate_mega_moe_buffer=MagicMock(return_value=buffer)
+        )
+        empty_allocator = SimpleNamespace(
+            allocate_mega_moe_buffer=MagicMock(return_value=None)
+        )
+        model = SimpleNamespace(modules=lambda: (allocator, empty_allocator, allocator))
+        self.assertEqual(
+            mega_moe._collect_mega_moe_buffers(model), {id(buffer): buffer}
+        )
+        self.assertEqual(allocator.allocate_mega_moe_buffer.call_count, 2)
+        empty_allocator.allocate_mega_moe_buffer.assert_called_once_with()
+
+    def test_shape_check_uses_pinned_fp8_fp4_alignment(self):
+        # Packed SF groups need 128 elements, not a 16-byte token SF row.
+        mega_moe.check_mega_moe_shapes(2048, 768, "fp8xfp4")
+        mega_moe.check_mega_moe_shapes(5120, 2304, "fp8xfp4")
+        mega_moe.check_mega_moe_shapes(512, 128, "fp8xfp4")
+        with self.assertRaisesRegex(ValueError, "intermediate_size.*multiple of 128"):
+            mega_moe.check_mega_moe_shapes(2048, 736, "fp8xfp4")
+        with self.assertRaisesRegex(ValueError, "hidden_size.*multiple of 512"):
+            mega_moe.check_mega_moe_shapes(2016, 768, "fp8xfp4")
+        with self.assertRaisesRegex(ValueError, "hidden_size.*multiple of 512"):
+            mega_moe.check_mega_moe_shapes(256, 128, "fp8xfp4")
+        mega_moe.check_mega_moe_shapes(4096, 1536, "fp8xfp4")
+        mega_moe.check_mega_moe_shapes(4096, 1024, "mxf4xmxf4")
+        # 768 is a multiple of 256, so the NVFP4 (g16) rule accepts it.
+        mega_moe.check_mega_moe_shapes(2048, 768, "nvfp4xnvfp4")
+        with self.assertRaisesRegex(ValueError, "intermediate_size.*multiple of 256"):
+            mega_moe.check_mega_moe_shapes(2048, 384, "nvfp4xnvfp4")
+
+    def test_shape_check_preserves_relu2_contract(self):
+        mega_moe.check_mega_moe_shapes(512, 256, "fp8xfp8", relu2=True)
+        with self.assertRaisesRegex(ValueError, "intermediate_size.*multiple of 256"):
+            mega_moe.check_mega_moe_shapes(512, 128, "fp8xfp8", relu2=True)
+
+    def test_shape_check_mxf4_takes_intermediate_multiples_of_128(self):
+        # The MXFP4 intermediate SFs are MN-major like fp8xfp4's, so DeepSeek-V4.1-Flash's
+        # 2304 (not a multiple of 512) is accepted; the input SF rows still need hidden % 512.
+        mega_moe.check_mega_moe_shapes(5120, 2304, "mxf4xmxf4")
+        mega_moe.check_mega_moe_shapes(512, 128, "mxf4xmxf4")
+        with self.assertRaisesRegex(ValueError, "intermediate_size.*multiple of 128"):
+            mega_moe.check_mega_moe_shapes(5120, 2240, "mxf4xmxf4")
+        with self.assertRaisesRegex(ValueError, "hidden_size.*multiple of 512"):
+            mega_moe.check_mega_moe_shapes(4864, 2304, "mxf4xmxf4")
+
     def test_buffer_allocation_failure_restores_sm_budget(self):
         deep_gemm = self.deep_gemm
         deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
             side_effect=RuntimeError("allocation failed")
         )
 
-        with self.assertRaisesRegex(RuntimeError, "allocation failed"):
+        with (
+            patch.object(mega_moe, "_device_sm", 100),
+            self.assertRaisesRegex(RuntimeError, "allocation failed"),
+        ):
             self._get_test_buffer(object())
 
         self.assertEqual(deep_gemm.get_num_sms(), 132)
         self.assertEqual(deep_gemm.set_num_sms.call_args_list, [call(130), call(132)])
         self.assertEqual(mega_moe._MEGA_MOE_SYMM_BUFFER, {})
 
-    def test_minimax_m3_reserves_shared_sms_on_idle_ranks_in_decode_graphs(self):
-        """Every EP rank must pass the same SM budget to the collective MegaMoE
-        kernel, an idle rank included; breakable prefill graphs reserve none."""
-        from sglang.srt.models import minimax_m3
-
-        moe = SimpleNamespace(
-            alt_stream=object(),
-            shared_experts=object(),
-            experts=SimpleNamespace(_minimax_activation="silu"),
-            config=SimpleNamespace(
-                hidden_size=4,
-                intermediate_size=8,
-                num_experts_per_tok=2,
-                swiglu_limit=None,
-            ),
-            trtllm_decode_with_mega_moe=False,
-            _add_shared=lambda output, shared, fork_shared: output,
-        )
-        for capture, breakable, reserved in (
-            (True, False, minimax_m3._SHARED_OVERLAP_RESERVED_SMS),
-            (True, True, 0),
-            (False, False, 0),
-        ):
-            run_experts = MagicMock(return_value=torch.empty((0, 4)))
-            with (
-                patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
-                patch.object(mega_moe, "run_mega_routed_experts", run_experts),
-                patch.object(minimax_m3, "get_is_capture_mode", return_value=capture),
-                patch.object(
-                    minimax_m3, "is_in_breakable_cuda_graph", return_value=breakable
-                ),
-            ):
-                minimax_m3.MiniMaxM3MoE.forward_mega_moe(
-                    moe, torch.empty((0, 4)), SimpleNamespace()
-                )
-            self.assertEqual(
-                run_experts.call_args.kwargs["min_reserved_num_sms"], reserved
+    def test_hopper_mxfp4_uses_matching_buffer_and_relocatable_scales(self):
+        with get_context().override_server_args(model_path="dummy"):
+            experts = self._build_fused_moe()
+        experts.w13_weight.data = torch.empty(2, 256, 256, dtype=torch.uint8)
+        for name in ("w13_weight_scale_inv", "w2_weight", "w2_weight_scale_inv"):
+            setattr(
+                experts, name, torch.nn.Parameter(torch.empty(0), requires_grad=False)
             )
+
+        # Each packed expert carries a per-block scale and a secondary scale.
+        def weights():
+            return (
+                torch.zeros(2, 1, 1, 8, dtype=torch.uint8),
+                torch.zeros(2, 1, 1, dtype=torch.uint8),
+                torch.ones(2),
+            )
+
+        dg = self.deep_gemm
+        dg.get_symm_buffer_for_sm90_mega_moe = MagicMock()
+        with (
+            patch.object(mega_moe, "_device_sm", 90),
+            patch.dict(sys.modules, {"deep_gemm": dg}),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "sgl-deep-gemm"):
+                mega_moe.build_mega_moe_experts_weights(experts)
+            dg.transform_weights_for_fp8_mxfp4_mega_moe_sm90 = MagicMock(
+                return_value=(weights(), weights())
+            )
+            mega_moe.build_mega_moe_experts_weights(experts)
+            self.assertTrue(mega_moe.is_mega_moe_experts_ready(experts))
+            self._get_test_buffer(object())
+            self.assertTrue(
+                dg.get_symm_buffer_for_sm90_mega_moe.call_args.kwargs["use_fp8_fp4"]
+            )
+
+        # The views used by the kernel must follow in-place EPLB updates.
+        with torch.no_grad():
+            for param in experts.parameters():
+                param[1].fill_(2)
+        for layer in (experts.mega_l1_weights, experts.mega_l2_weights):
+            for tensor in layer:
+                self.assertTrue((tensor[1] == 2).all())
 
     def test_configure_num_sms_honors_min_reserved_num_sms(self):
         deep_gemm = self.deep_gemm
         deep_gemm.set_num_sms(148)
         self._max_num_sms_patcher.stop()
+        saved = snapshot_context()
+        reset_context()
         mega_moe._mega_moe_max_num_sms.cache_clear()
         try:
             with (
@@ -154,6 +246,155 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 self.assertEqual(deep_gemm.get_num_sms(), 120)
         finally:
             mega_moe._mega_moe_max_num_sms.cache_clear()
+            restore_context(saved)
+            self._max_num_sms_patcher.start()
+
+    def test_configure_num_sms_subtracts_side_stream_reservations(self):
+        deep_gemm = self.deep_gemm
+        deep_gemm.set_num_sms(148)
+        self._max_num_sms_patcher.stop()
+        saved = snapshot_context()
+        env_field = mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS
+        props = SimpleNamespace(multi_processor_count=148)
+        try:
+            with (
+                patch.object(mega_moe, "_device_sm", 100),
+                patch.object(mega_moe, "is_sm100_supported", return_value=False),
+                patch.object(torch.cuda, "get_device_properties", return_value=props),
+            ):
+                # 1) Buffer allocation uses the full SM budget without freezing
+                # the registry and reuses the same buffer after registration.
+                reset_context()
+                mega_moe._mega_moe_max_num_sms.cache_clear()
+                deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
+                    return_value=object()
+                )
+                group = object()
+                with patch.object(env_field, "get", return_value=2):
+                    buf1 = self._get_test_buffer(group)
+                    self.assertIsNone(get_resources().side_stream_sm_total)
+                    self.assertEqual(
+                        deep_gemm.set_num_sms.call_args_list[-2:],
+                        [call(146), call(148)],
+                    )
+
+                    reserve_side_stream_sms("l2_transfer", 8)
+                    with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                        self.assertEqual(deep_gemm.get_num_sms(), 138)
+                    self.assertEqual(deep_gemm.get_num_sms(), 148)
+                    self.assertEqual(get_resources().side_stream_sm_total, 8)
+                    with self.assertRaises(RuntimeError):
+                        reserve_side_stream_sms("too_late", 4)
+
+                    buf2 = self._get_test_buffer(group)
+                    self.assertIs(buf1, buf2)
+                    self.assertEqual(
+                        deep_gemm.get_symm_buffer_for_mega_moe.call_count, 1
+                    )
+
+                # 2) Additive env margin, single-stream reservation, and floor.
+                for env_margin, side_sms, min_res, expected_sms in (
+                    (2, 0, 0, 146),
+                    (2, 4, 0, 142),
+                    (2, 8, 0, 138),
+                    (0, 8, 0, 140),
+                    (4, 8, 0, 136),
+                    (-2, 4, 0, 144),
+                    (2, 8, 16, 132),
+                ):
+                    with (
+                        self.subTest(
+                            env_margin=env_margin,
+                            side_sms=side_sms,
+                            min_res=min_res,
+                        ),
+                        patch.object(env_field, "get", return_value=env_margin),
+                    ):
+                        reset_context()
+                        mega_moe._mega_moe_max_num_sms.cache_clear()
+                        if side_sms:
+                            reserve_side_stream_sms("io", side_sms)
+                        with mega_moe._configure_mega_moe_deep_gemm_num_sms(
+                            deep_gemm, min_reserved_num_sms=min_res
+                        ):
+                            self.assertEqual(deep_gemm.get_num_sms(), expected_sms)
+                        self.assertEqual(deep_gemm.get_num_sms(), 148)
+
+                # 3) Repeated eager-forward calls hit the LRU cache and query
+                # the budget once per launch without re-summing the registry.
+                reset_context()
+                mega_moe._mega_moe_max_num_sms.cache_clear()
+                reserve_side_stream_sms("io", 4)
+                with (
+                    patch.object(env_field, "get", return_value=2) as mock_get,
+                    patch.object(
+                        torch.cuda, "get_device_properties", return_value=props
+                    ) as mock_props,
+                    patch.object(
+                        mega_moe,
+                        "_mega_moe_max_num_sms",
+                        wraps=mega_moe._mega_moe_max_num_sms,
+                    ) as mock_max_sms,
+                ):
+                    for _ in range(10):
+                        with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                            self.assertEqual(deep_gemm.get_num_sms(), 142)
+                    self.assertEqual(mock_get.call_count, 1)
+                    self.assertEqual(mock_props.call_count, 1)
+                    self.assertEqual(mock_max_sms.call_count, 10)
+
+                # 4) Ergo buffer allocation also avoids freezing the registry.
+                from sglang.srt.layers.moe import ergo_mega_moe
+
+                reset_context()
+                mega_moe._mega_moe_max_num_sms.cache_clear()
+                fake_symm_buf = SimpleNamespace(
+                    num_max_tokens_per_rank=1920,
+                    buffer=SimpleNamespace(nbytes=1 << 20),
+                )
+                fake_ergo_module = SimpleNamespace(
+                    experts=SimpleNamespace(
+                        num_experts=64,
+                        top_k=4,
+                        hidden_size=4096,
+                        intermediate_size_per_partition=1024,
+                        w13_weight=SimpleNamespace(dtype=torch.uint8),
+                        _mega_moe_nvfp4=False,
+                        _mega_moe_w4a4=False,
+                    )
+                )
+                fake_mega_mod = ModuleType("deep_gemm.mega")
+                fake_mega_mod.SymmBuffer = MagicMock(return_value=fake_symm_buf)
+                with (
+                    patch.object(env_field, "get", return_value=2),
+                    patch.dict(
+                        sys.modules,
+                        {"deep_gemm": deep_gemm, "deep_gemm.mega": fake_mega_mod},
+                    ),
+                    patch.object(
+                        ergo_mega_moe,
+                        "_ep_group",
+                        return_value=SimpleNamespace(size=lambda: 1, rank=lambda: 0),
+                    ),
+                    patch.object(
+                        torch.cuda, "is_current_stream_capturing", return_value=False
+                    ),
+                    patch.object(ergo_mega_moe, "_destroy_mega_moe_localizer"),
+                    patch.object(ergo_mega_moe, "_warm_up_kernels"),
+                ):
+                    ergo_mega_moe.get_ergo_mega_moe_buffer(fake_ergo_module)
+                    self.assertIsNone(get_resources().side_stream_sm_total)
+
+            # 5) SM90 returns None and leaves the side-stream registry unfrozen.
+            reset_context()
+            mega_moe._mega_moe_max_num_sms.cache_clear()
+            reserve_side_stream_sms("io", 8)
+            with patch.object(mega_moe, "_device_sm", 90):
+                self.assertIsNone(mega_moe._mega_moe_max_num_sms())
+                self.assertIsNone(get_resources().side_stream_sm_total)
+        finally:
+            mega_moe._mega_moe_max_num_sms.cache_clear()
+            restore_context(saved)
             self._max_num_sms_patcher.start()
 
     def test_v41_megamoe_selects_image_bias_on_local_rows(self):
@@ -613,7 +854,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             patch.object(
                 fused_moe_layer_module,
                 "create_moe_dispatcher",
-                return_value=SimpleNamespace(),
+                return_value=SimpleNamespace(
+                    quant_config={}, set_quant_config=MagicMock()
+                ),
             ),
             get_flags().moe.override(
                 runner_backend=MoeRunnerBackend.AUTO,

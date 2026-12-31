@@ -36,6 +36,7 @@ from dataclasses import replace
 import torch
 from diffusers.utils.torch_utils import randn_tensor
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.configs.sample.moss_image import (
     MOSSImageSamplingParams,
     resolve_uncond_skip_layers,
@@ -46,15 +47,14 @@ from sglang.multimodal_gen.runtime.cache.conditioning import (
     prefer_conditioning_cache,
 )
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
-from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import (
     run_cfg_parallel,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.models.dits.moss_image import (
@@ -114,11 +114,9 @@ class MOSSImageDenoisingStage(DenoisingStage):
         ):
             return False
 
-        # Both branches must run eagerly on the same GPU.
         if (
             args.num_gpus != 1
             or args.enable_cfg_parallel
-            or args.enable_breakable_cuda_graph
             or args.enable_torch_compile
             or args.use_fsdp_inference
         ):
@@ -136,14 +134,17 @@ class MOSSImageDenoisingStage(DenoisingStage):
         return self._step_precision is None
 
     def _can_pair_cfg(self, model, x, batch, policy, args) -> bool:
-        if type(model) is not MOSSImageTransformer:
+        raw_model = getattr(model, "transformer", model)
+        if type(raw_model) is not MOSSImageTransformer:
             return False
         params = batch.sampling_params
-        if params.quality != "lossless" or self._has_extra_slg(params):
+        if not quality_allows(params.quality, "lossless") or self._has_extra_slg(
+            params
+        ):
             return False
         if type(policy) is not CFGPolicy or len(policy.branches) != 2:
             return False
-        if not self._supports_paired_cfg_execution(model, x, batch, args):
+        if not self._supports_paired_cfg_execution(raw_model, x, batch, args):
             return False
 
         pos, neg = policy.branches
@@ -151,6 +152,8 @@ class MOSSImageDenoisingStage(DenoisingStage):
             not pos.is_conditional
             or neg.is_conditional
             or pos.kwargs.get("skip_layers")
+            or bool(pos.kwargs.get("fuse_qkv", False))
+            != bool(neg.kwargs.get("fuse_qkv", False))
         ):
             return False
 
@@ -159,7 +162,6 @@ class MOSSImageDenoisingStage(DenoisingStage):
             cond = branch.kwargs.get("prepared_conditioning")
             if (
                 type(branch) is not CFGBranch
-                or branch.kwargs.get("fuse_qkv") is not False
                 or cond is None
                 or cond.spatial_shape != x.shape[-2:]
                 or not cond.is_single_sample
@@ -168,7 +170,7 @@ class MOSSImageDenoisingStage(DenoisingStage):
             rows += x.shape[-2] * x.shape[-1] + cond.groups[0].text.shape[1]
         # Allow for both residual streams and the larger BF16 packed FFN.
         return self._batched_cfg_fits(
-            2 * rows * (8 * model.config.dim + 4 * model.config.ffn_dim)
+            2 * rows * (8 * raw_model.config.dim + 4 * raw_model.config.ffn_dim)
         )
 
     def _predict_noise_with_cfg(

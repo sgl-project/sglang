@@ -30,14 +30,14 @@ from safetensors.torch import load_file as safetensors_load_file
 from torch import nn
 from torch.nn.utils import parametrize
 
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    filter_duplicate_precision_variant_safetensors,
+    is_metadata_only_component,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     weight_snapshot,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.weights.source import (
-    filter_duplicate_precision_variant_safetensors,
-    is_metadata_only_component,
-)
 from sglang.srt.environ import envs
 
 logger = init_logger(__name__)
@@ -227,6 +227,8 @@ def _fuse_tensors(
     outlives anonymous memory) and says whether an earlier run already filled
     it -- then the pieces are not even read.
     """
+    if any(t.ndim == 0 for t in tensors):
+        tensors = [t.reshape(1) if t.ndim == 0 else t for t in tensors]
     if fused_tensor_factory is None or any(t.device.type != "cpu" for t in tensors):
         return torch.cat(tensors, dim=0)
     if (
@@ -267,11 +269,37 @@ def hf_to_custom_state_dict(
         reverse_param_names_mapping (Dict[str, Tuple[str, Any, Any]]): Maps back from custom to hf
     """
     custom_param_sd = {}
-    to_merge_params = defaultdict(dict)  # type: ignore
     reverse_param_names_mapping = {}
+    for target_param_name, full_tensor, reverse_entry in iter_hf_to_custom_state_dict(
+        hf_param_sd,
+        param_names_mapping,
+        valid_target_names=valid_target_names,
+        fused_tensor_factory=fused_tensor_factory,
+        strict=strict,
+    ):
+        custom_param_sd[target_param_name] = full_tensor
+        reverse_param_names_mapping[target_param_name] = reverse_entry
+    return custom_param_sd, reverse_param_names_mapping
+
+
+def iter_hf_to_custom_state_dict(
+    hf_param_sd: dict[str, torch.Tensor] | Iterable[tuple[str, torch.Tensor]],
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    valid_target_names: set[str] | None = None,
+    fused_tensor_factory: (
+        Callable[[str, torch.Size, torch.dtype], tuple[torch.Tensor, bool] | None]
+        | None
+    ) = None,
+    *,
+    strict: bool = False,
+    streaming: bool = False,
+) -> Iterator[tuple[str, torch.Tensor, tuple[str, Any, Any]]]:
+    """Stream Hugging Face checkpoint entries, fusing split shards as each target completes."""
+    to_merge_params: dict[str, dict[int, torch.Tensor]] = defaultdict(dict)
+    seen_dtypes: dict[str, torch.dtype] = {}
     if isinstance(hf_param_sd, dict):
-        hf_param_sd = hf_param_sd.items()  # type: ignore
-    for source_param_name, full_tensor in hf_param_sd:  # type: ignore
+        hf_param_sd = hf_param_sd.items()
+    for source_param_name, full_tensor in hf_param_sd:
         target_param_name, merge_index, num_params_to_merge = param_names_mapping(
             source_param_name
         )
@@ -286,13 +314,24 @@ def hf_to_custom_state_dict(
             num_params_to_merge = None
         if target_param_name == "" or target_param_name is None:  # type: ignore[comparison-overlap]
             continue
-        reverse_param_names_mapping[target_param_name] = (
+        # Streaming assigns each target immediately. A second write could
+        # overwrite an already quantized weight without updating its scales.
+        known_target = (
+            valid_target_names is None or target_param_name in valid_target_names
+        )
+        if streaming and not strict and not known_target and merge_index is not None:
+            # Extra adapter slices have no destination and may never complete.
+            continue
+        reject_duplicates = strict or (streaming and known_target)
+        if reject_duplicates and target_param_name in seen_dtypes:
+            raise ValueError(f"Duplicate checkpoint mapping for {target_param_name!r}")
+        reverse_entry = (
             source_param_name,
             merge_index,
             num_params_to_merge,
         )
         if merge_index is not None:
-            if strict and merge_index in to_merge_params[target_param_name]:
+            if reject_duplicates and merge_index in to_merge_params[target_param_name]:
                 raise ValueError(
                     f"Duplicate checkpoint slice for {target_param_name!r}"
                 )
@@ -303,23 +342,22 @@ def hf_to_custom_state_dict(
                     to_merge_params[target_param_name][i]
                     for i in range(num_params_to_merge)
                 ]
+                del to_merge_params[target_param_name]
                 full_tensor = _fuse_tensors(
                     target_param_name, sorted_tensors, fused_tensor_factory
                 )
-                del to_merge_params[target_param_name]
+                del sorted_tensors
             else:
                 continue
-        existing_tensor = custom_param_sd.get(target_param_name)
-        if strict and existing_tensor is not None:
-            raise ValueError(f"Duplicate checkpoint mapping for {target_param_name!r}")
-        if existing_tensor is not None and existing_tensor.dtype != full_tensor.dtype:
-            existing_is_quantized = existing_tensor.dtype in _QUANTIZED_DTYPES
+        existing_dtype = seen_dtypes.get(target_param_name)
+        if existing_dtype is not None and existing_dtype != full_tensor.dtype:
+            existing_is_quantized = existing_dtype in _QUANTIZED_DTYPES
             current_is_quantized = full_tensor.dtype in _QUANTIZED_DTYPES
             if existing_is_quantized and not current_is_quantized:
                 logger.debug(
                     "Keeping quantized duplicate for %s: existing=%s new=%s",
                     target_param_name,
-                    existing_tensor.dtype,
+                    existing_dtype,
                     full_tensor.dtype,
                 )
                 continue
@@ -327,13 +365,15 @@ def hf_to_custom_state_dict(
                 logger.debug(
                     "Replacing non-quantized duplicate for %s: existing=%s new=%s",
                     target_param_name,
-                    existing_tensor.dtype,
+                    existing_dtype,
                     full_tensor.dtype,
                 )
-        custom_param_sd[target_param_name] = full_tensor
-    if strict and to_merge_params:
+        seen_dtypes[target_param_name] = full_tensor.dtype
+        yield target_param_name, full_tensor, reverse_entry
+    # Unmatched streaming slices were filtered above. Never synthesize a
+    # missing parameter in place of a partially supplied model weight.
+    if (strict or streaming) and to_merge_params:
         raise ValueError(f"Incomplete checkpoint slices for {sorted(to_merge_params)}")
-    return custom_param_sd, reverse_param_names_mapping
 
 
 class skip_init_modules:
@@ -426,6 +466,34 @@ _DIT_SUBFOLDER = "transformer"
 _DIT_SINGLE_FILE = "diffusion_pytorch_model.safetensors"
 _FLOAT_DTYPE_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
 _FLOAT_DTYPES = frozenset(_FLOAT_DTYPE_BYTES)
+# FP8 tensors are stored 1 byte per element in safetensors and remain 1 byte
+# per element on FP8-capable accelerators (unlike packed int4/fp4/uint8 formats
+# whose unpacked device footprint cannot be inferred from headers alone).
+_FP8_DTYPE_BYTES = {"F8_E4M3": 1, "F8_E5M2": 1}
+_FP8_DTYPES = frozenset(_FP8_DTYPE_BYTES)
+_SIZED_DTYPE_BYTES = {**_FLOAT_DTYPE_BYTES, **_FP8_DTYPE_BYTES}
+_SIZED_DTYPES = frozenset(_SIZED_DTYPE_BYTES)
+
+
+class ComponentWeightSize(tuple):
+    """(num_params, stored_bytes) tuple with exact FP8 parameter count.
+
+    Subclasses tuple so callers and mocks expecting plain 2-tuples remain
+    compatible while memory planners can keep native 1-byte FP8 weights at 1
+    byte instead of scaling them by the module's float compute dtype.
+    """
+
+    def __new__(
+        cls,
+        num_params: int,
+        stored_bytes: int,
+        fp8_params: int = 0,
+    ) -> "ComponentWeightSize":
+        obj = super().__new__(cls, (num_params, stored_bytes))
+        obj.fp8_params = fp8_params
+        return obj
+
+
 # BatchNorm's int64 step counter (the FLUX.2 VAE has one) is not a weight;
 # counting its dtype would make the checkpoint look quantized and unsized.
 _NON_WEIGHT_BUFFER_SUFFIXES = (".num_batches_tracked",)
@@ -592,11 +660,15 @@ def _component_sizes(shards, read_headers):
         counts = Counter()
         for header in read_headers(paths):
             counts.update(_header_parameter_counts(header))
-        if not counts or not counts.keys() <= _FLOAT_DTYPES:
+        if not counts or not counts.keys() <= _SIZED_DTYPES:
             return None
+        num_params = sum(counts.values())
+        stored_bytes = sum(n * _SIZED_DTYPE_BYTES[dtype] for dtype, n in counts.items())
+        fp8_params = sum(n for dtype, n in counts.items() if dtype in _FP8_DTYPES)
         sizes[name] = (
-            sum(counts.values()),
-            sum(n * _FLOAT_DTYPE_BYTES[dtype] for dtype, n in counts.items()),
+            ComponentWeightSize(num_params, stored_bytes, fp8_params)
+            if fp8_params
+            else (num_params, stored_bytes)
         )
     return sizes or None
 
@@ -692,6 +764,42 @@ def checkpoint_component_sizes(
         return None
 
 
+def checkpoint_component_config(
+    model_path: str,
+    component_name: str,
+    *,
+    subfolder: str | None,
+    revision: str | None,
+) -> dict | None:
+    """Read a locally cached component's config.json without network I/O."""
+    try:
+        model_path = os.path.expanduser(model_path)
+        if os.path.isdir(model_path):
+            config_path = os.path.join(
+                model_path, subfolder or "", component_name, "config.json"
+            )
+        elif os.path.exists(model_path) or envs.SGLANG_USE_MODELSCOPE.get():
+            return None
+        else:
+            rel_path = posixpath.join(subfolder or "", component_name, "config.json")
+            root = snapshot_download(
+                repo_id=model_path,
+                revision=revision,
+                allow_patterns=[rel_path],
+                local_files_only=True,
+            )
+            config_path = os.path.join(
+                root, subfolder or "", component_name, "config.json"
+            )
+        if not os.path.isfile(config_path):
+            return None
+        with open(config_path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (LocalEntryNotFoundError, FileNotFoundError, OSError, ValueError):
+        return None
+
+
 def keep_checkpoint_mapped(*, weight_bytes: int, component: str) -> bool:
     """Whether a component's weights should stay on their file mapping.
 
@@ -701,7 +809,7 @@ def keep_checkpoint_mapped(*, weight_bytes: int, component: str) -> bool:
     stepped components loses. On a host with room, the copy is the faster
     choice -- its pages are resident, where a mapping's first use pays a fault.
     """
-    from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
         host_copies_are_redundant,
         host_copies_would_not_fit,
         host_memory_available_bytes,
@@ -805,7 +913,7 @@ def _load_safetensors_file(path: str) -> dict[str, torch.Tensor]:
     touches into anonymous memory (the driver pins with write intent). A
     read-only mapping copies at full speed and stays page cache.
     """
-    from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
         host_copies_are_redundant,
     )
 

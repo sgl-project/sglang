@@ -46,6 +46,13 @@ class PPSyncSendWindow:
         """Record this round's sends, waited once the window moves past the round."""
         self._outstanding[-1].extend(works)
 
+    def drain(self) -> None:
+        """Wait out every un-waited send currently held in the window."""
+        while self._outstanding:
+            for work in self._outstanding.popleft():
+                work.wait()
+        self._outstanding.append([])
+
     def __len__(self) -> int:
         """Rounds currently held un-waited, the opened one included."""
         return len(self._outstanding)

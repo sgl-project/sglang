@@ -1,6 +1,7 @@
 """The MLA layout: one latent row per layer in a token-major entry, and the
 typed view that reads and stores it over a band of a `KVArena`."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
@@ -649,6 +650,17 @@ class LayerMajorMLAView(MLAView):
 class DraftMLAView(MLAView):
     """Latent views of a draft's lanes; the host owns their allocation and IO."""
 
+    @property
+    def backing_owner(self):
+        return self._arena
+
+    @property
+    def post_capture_active(self) -> bool:
+        return self._arena.backed_after_capture
+
+    def backed_prefix_view(self, num_tokens: int):
+        return nullcontext()
+
     def __init__(self, *, arena, host_spec, layer_lanes, page_size):
         part = host_spec.draft_part
         assert part is not None and isinstance(part.geometry, MLAGeometry)
@@ -707,11 +719,12 @@ class MLAHostLayout(msgspec.Struct, frozen=True, kw_only=True):
         from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 
         info = self.buffer_info
+        target_layer_num = len(info.layer_indices)
         page_layout = None
         if options.layout == "page_unified":
             page_layout = PageUnifiedLayout(
                 page_size=options.page_size // options.dcp_size,
-                layer_num=self.device_layer_num + len(draft_buffer_infos),
+                layer_num=target_layer_num + len(draft_buffer_infos),
                 head_num=1,
                 head_group_num=1,
                 head_dim=info.kv_cache_dim,
@@ -730,7 +743,7 @@ class MLAHostLayout(msgspec.Struct, frozen=True, kw_only=True):
             device_capacity_tokens=self.capacity,
             start_layer=self.start_layer,
             end_layer=self.end_layer,
-            target_layer_num=self.device_layer_num,
+            target_layer_num=target_layer_num,
             override_kv_cache_dim=info.kv_cache_dim,
             draft_buffer_infos=draft_buffer_infos,
             write_back_staging=self.write_back_staging,
