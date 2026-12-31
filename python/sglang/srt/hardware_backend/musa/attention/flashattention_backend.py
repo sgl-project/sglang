@@ -10,6 +10,7 @@ from flash_attn_interface import get_scheduler_metadata
 
 from sglang.srt.layers.attention.flashattention_backend import (
     FlashAttentionBackend,
+    FlashAttentionKernels,
     FlashAttentionMetadata,
     FlashAttentionMultiStepBackend,
     merge_state_v2_wrapper,
@@ -19,7 +20,7 @@ from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
-from sglang.srt.runtime_context import get_exec, get_server_args
+from sglang.srt.runtime_context import get_exec, get_schedule
 from sglang.srt.utils import is_musa
 
 _platform_available = is_musa()
@@ -238,9 +239,12 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         topk=0,
         speculative_num_steps=0,
         fa_impl_ver=3,
+        kernels: Optional[FlashAttentionKernels] = None,
     ):
         if fa_impl_ver != 3:
             raise ValueError("MUSA flash attention backend only supports FA3.")
+        if kernels is not None:
+            raise ValueError("MUSA flash attention backend does not support kernels.")
 
         super().__init__(
             model_runner,
@@ -1619,8 +1623,17 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         rel_bias=None,
         rel_bias_event=None,
         return_lse: bool = False,
+        rel_bias_compact_decode: bool = False,
+        rel_bias_decode_epilogue=None,
+        rel_bias_presheared: bool = False,
     ):
-        if rel_bias is not None or rel_bias_event is not None:
+        if (
+            rel_bias is not None
+            or rel_bias_event is not None
+            or rel_bias_compact_decode
+            or rel_bias_decode_epilogue is not None
+            or rel_bias_presheared
+        ):
             raise NotImplementedError(
                 "Relative position bias is not supported by the MUSA FA3 backend."
             )
@@ -2043,7 +2056,7 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
                 and not forward_batch.forward_mode.is_draft_extend_v2()
             ):
                 if forward_batch.attn_attend_prefix_cache:
-                    assert not get_server_args().disable_chunked_prefix_cache
+                    assert not get_schedule().disable_chunked_prefix_cache
                     assert forward_batch.prefix_chunk_idx is not None
                     assert forward_batch.prefix_chunk_cu_seq_lens is not None
                     assert forward_batch.prefix_chunk_max_seq_lens is not None
@@ -2254,8 +2267,15 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         rel_bias=None,
         rel_bias_event=None,
         return_lse: bool = False,
+        rel_bias_compact_decode: bool = False,
+        rel_bias_decode_epilogue=None,
     ) -> torch.Tensor:
-        if rel_bias is not None or rel_bias_event is not None:
+        if (
+            rel_bias is not None
+            or rel_bias_event is not None
+            or rel_bias_compact_decode
+            or rel_bias_decode_epilogue is not None
+        ):
             raise NotImplementedError(
                 "Relative position bias is not supported by the MUSA FA3 backend."
             )

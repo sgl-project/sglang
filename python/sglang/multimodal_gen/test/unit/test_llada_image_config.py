@@ -22,7 +22,7 @@ from sglang.multimodal_gen.registry import _get_config_info
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentCheckpointUnsupportedError,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.pipelines.llada_image import _check_fp8_transformer
