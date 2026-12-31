@@ -15,4 +15,5 @@ processes again from the edited tree while the HTTP process keeps the port.
     swap.py         replace code objects in place, keep an undo list
     stages.py       release the CUDA graphs, reset memos, re-run capture
     kernels.py      build kernels aside at prepare, switch them in at commit
+    cuda_graph/     patch or reinstantiate captured CUDA graphs, or request recapture
 """

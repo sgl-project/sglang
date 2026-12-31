@@ -1,0 +1,258 @@
+"""Low-level CUDA driver operations on graph templates and executables.
+
+Edits to a CUgraph template do not change the live CUgraphExec. Instantiate a
+replacement executable to publish the edits.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+from dataclasses import dataclass
+
+from sglang.srt.live_update.cuda_graph.spec import GraphUpdateRefused, Launch
+
+try:
+    from cuda.bindings import driver as cu
+except ImportError:  # pragma: no cover - CPU-only installs plan without the driver
+    cu = None
+
+_SUCCESS = 0
+_DEFAULT_EDGE = (
+    0  # CU_GRAPH_DEPENDENCY_TYPE_DEFAULT; programmatic (PDL) edges have another type
+)
+
+
+def available() -> bool:
+    return cu is not None
+
+
+def ok(ret, what: str = ""):
+    err = ret[0]
+    if int(err) != _SUCCESS:
+        raise RuntimeError(f"{what}: {cu.cuGetErrorName(err)[1].decode()}")
+    return None if len(ret) == 1 else ret[1] if len(ret) == 2 else ret[1:]
+
+
+@functools.lru_cache(maxsize=None)
+def func_name(func: int) -> str:
+    return ok(cu.cuFuncGetName(cu.CUfunction(func)), "cuFuncGetName").decode()
+
+
+@functools.lru_cache(maxsize=None)
+def param_layout(func: int) -> tuple[tuple[int, int], ...]:
+    """(offset, size) of each kernel argument."""
+    out, i = [], 0
+    while True:
+        r = cu.cuFuncGetParamInfo(cu.CUfunction(func), i)
+        if int(r[0]) != _SUCCESS:
+            return tuple(out)
+        out.append((int(r[1]), int(r[2])))
+        i += 1
+
+
+def func_module(func: int) -> int:
+    """The CUmodule ``func`` was loaded from. Not cached: a module unloaded and another loaded may reuse handles."""
+    return int(ok(cu.cuFuncGetModule(cu.CUfunction(func)), "cuFuncGetModule"))
+
+
+def forget_functions() -> None:
+    """Drop what is cached per CUfunction handle; call after unloading a module, whose handles may be reused."""
+    func_name.cache_clear()
+    param_layout.cache_clear()
+
+
+def func_attr(func: int, name: str) -> int:
+    attr = getattr(cu.CUfunction_attribute, "CU_FUNC_ATTRIBUTE_" + name)
+    return int(
+        ok(cu.cuFuncGetAttribute(attr, cu.CUfunction(func)), "cuFuncGetAttribute")
+    )
+
+
+def node_count(graph) -> int:
+    return int(ok(cu.cuGraphGetNodes(graph, 0), "cuGraphGetNodes")[1])
+
+
+def nodes(graph) -> list:
+    n = node_count(graph)
+    return list(ok(cu.cuGraphGetNodes(graph, n), "cuGraphGetNodes")[0]) if n else []
+
+
+@dataclass
+class KernelNode:
+    node: object  # CUgraphNode of a template
+    params: object  # CUDA_KERNEL_NODE_PARAMS read from it; its kernelParams die on the next SetParams
+
+    @property
+    def func(self) -> int:
+        return int(self.params.func)
+
+    @property
+    def name(self) -> str:
+        return func_name(self.func)
+
+    @property
+    def launch(self) -> Launch:
+        p = self.params
+        return Launch(
+            grid=(p.gridDimX, p.gridDimY, p.gridDimZ),
+            block=(p.blockDimX, p.blockDimY, p.blockDimZ),
+            smem=p.sharedMemBytes,
+        )
+
+
+def kernel_nodes(graph, *, allow_events: bool = True) -> list[KernelNode]:
+    """Scan a template without modifying its events. Launcher probes must reject them."""
+    kernels = []
+    for node in nodes(graph):
+        kind = node_kind(node)
+        if kind == "kernel":
+            kernels.append(kernel_node_at(node))
+        elif allow_events and kind in ("event_record", "event_wait"):
+            # Cloning preserves the event and its dependencies. It is not spliceable.
+            continue
+        elif kind not in ("memset", "empty"):
+            raise GraphUpdateRefused(f"unsupported graph node: {kind}")
+    return kernels
+
+
+def edges(graph) -> list[tuple[object, object, object]]:
+    """(from, to, CUgraphEdgeData) of every edge."""
+    n = ok(cu.cuGraphGetEdges(graph, 0), "cuGraphGetEdges")[-1]
+    if not n:
+        return []
+    frm, to, data, _ = ok(cu.cuGraphGetEdges(graph, n), "cuGraphGetEdges")
+    return list(zip(frm, to, data))
+
+
+def is_programmatic(edge_data) -> bool:
+    return int(edge_data.type) != _DEFAULT_EDGE
+
+
+def remove_edge(graph, frm, to, data) -> None:
+    ok(
+        cu.cuGraphRemoveDependencies(graph, [frm], [to], [data], 1),
+        "cuGraphRemoveDependencies",
+    )
+
+
+def add_edge(graph, frm, to, data=None) -> None:
+    ok(
+        cu.cuGraphAddDependencies(
+            graph, [frm], [to], None if data is None else [data], 1
+        ),
+        "cuGraphAddDependencies",
+    )
+
+
+def set_params(node, params) -> None:
+    ok(cu.cuGraphKernelNodeSetParams(node, params), "cuGraphKernelNodeSetParams")
+
+
+def copy_node_attributes(dst, src) -> None:
+    """Copy launch attributes (cluster dimensions, cooperative, PDL, priority, ...) from ``src`` to ``dst``."""
+    ok(
+        cu.cuGraphKernelNodeCopyAttributes(dst, src),
+        "cuGraphKernelNodeCopyAttributes",
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _libcuda():
+    lib = ctypes.CDLL("libcuda.so.1")
+    lib.cuGraphLaunch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.cuGraphLaunch.restype = ctypes.c_int
+    return lib
+
+
+def instantiate(template) -> int:
+    return int(ok(cu.cuGraphInstantiate(template, 0), "cuGraphInstantiate"))
+
+
+def launch(graph_exec: int, stream: int) -> None:
+    err = _libcuda().cuGraphLaunch(graph_exec, stream)
+    if err != _SUCCESS:
+        raise RuntimeError(
+            f"cuGraphLaunch: {cu.cuGetErrorName(cu.CUresult(err))[1].decode()}"
+        )
+
+
+def destroy_exec(graph_exec: int) -> None:
+    ok(cu.cuGraphExecDestroy(cu.CUgraphExec(graph_exec)), "cuGraphExecDestroy")
+
+
+def clone(graph):
+    return ok(cu.cuGraphClone(graph), "cuGraphClone")
+
+
+def find_in_clone(orig_node, cloned_graph):
+    """The node in ``cloned_graph`` cloned from ``orig_node``."""
+    return ok(
+        cu.cuGraphNodeFindInClone(orig_node, cloned_graph), "cuGraphNodeFindInClone"
+    )
+
+
+def capturing_graph(stream: int):
+    """The live ``CUgraph`` being captured on ``stream``, or None if ``stream`` is not capturing."""
+    res = ok(cu.cuStreamGetCaptureInfo(cu.CUstream(stream)), "cuStreamGetCaptureInfo")
+    status = res[0]
+    if int(status) != int(cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE):
+        return None
+    return res[2]
+
+
+def node_kind(node) -> str:
+    t = ok(cu.cuGraphNodeGetType(node), "cuGraphNodeGetType")
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+        return "kernel"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET:
+        return "memset"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY:
+        return "empty"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EVENT_RECORD:
+        return "event_record"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_WAIT_EVENT:
+        return "event_wait"
+    return f"other ({t})"
+
+
+def kernel_node_at(node) -> KernelNode:
+    """Read ``KernelNode`` parameters from a single ``CUgraphNode`` handle."""
+    return KernelNode(
+        node, ok(cu.cuGraphKernelNodeGetParams(node), "cuGraphKernelNodeGetParams")
+    )
+
+
+def memset_params(node):
+    return ok(cu.cuGraphMemsetNodeGetParams(node), "cuGraphMemsetNodeGetParams")
+
+
+def add_kernel_node(graph, deps: list, params):
+    return ok(
+        cu.cuGraphAddKernelNode(graph, deps, len(deps), params),
+        "cuGraphAddKernelNode",
+    )
+
+
+def add_memset_node(graph, deps: list, params):
+    ctx = ok(cu.cuCtxGetCurrent(), "cuCtxGetCurrent")
+    return ok(
+        cu.cuGraphAddMemsetNode(graph, deps, len(deps), params, ctx),
+        "cuGraphAddMemsetNode",
+    )
+
+
+def add_empty_node(graph, deps: list):
+    return ok(cu.cuGraphAddEmptyNode(graph, deps, len(deps)), "cuGraphAddEmptyNode")
+
+
+def destroy_node(node) -> None:
+    ok(cu.cuGraphDestroyNode(node), "cuGraphDestroyNode")
+
+
+def destroy_graph(graph) -> None:
+    ok(cu.cuGraphDestroy(graph), "cuGraphDestroy")
+
+
+def as_graph(handle: int):
+    return cu.CUgraph(handle)
