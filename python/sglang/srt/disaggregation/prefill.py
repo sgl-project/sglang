@@ -1781,7 +1781,6 @@ class SchedulerDisaggregationPrefillMixin:
         # row decode reads. The consumer of the step's auxiliary output may add
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
-        assert batch.spec_info is result.next_draft_input
         draft_topk_p = None
         draft_topk_index = None
         draft_hidden_states = None

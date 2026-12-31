@@ -3543,6 +3543,7 @@ class Scheduler(
             offload_tags=self.weight_updater.offload_tags,
             model_config=self.model_config,
             spec_algorithm=self.spec_algorithm,
+            future_map=self.future_map,
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
@@ -5529,11 +5530,6 @@ class Scheduler(
         )
         batch.input_ids = None
 
-        if not batch.spec_algorithm.is_none():
-            batch.spec_info = self.future_map.make_staged_spec_input(
-                batch.req_pool_indices
-            )
-
         if batch.return_logprob:
             batch.top_logprobs_nums = [r.logprob.top_logprobs_num for r in reqs]
             batch.token_ids_logprobs = [list(r.origin_input_ids) for r in reqs]
@@ -6536,20 +6532,6 @@ class Scheduler(
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
-                if (
-                    not get_schedule().launches_before_result
-                    and not self.spec_algorithm.is_none()
-                ):
-                    # Non-overlap spec never writes the relay; stash the
-                    # tails' pending tokens for the mixed input resolve.
-                    last_tokens = torch.tensor(
-                        [r.output_ids[-1] for r in running_batch.reqs],
-                        dtype=torch.int64,
-                        device=self.device,
-                    )
-                    self.future_map.stash_bonus_tokens(
-                        running_batch.req_pool_indices, last_tokens
-                    )
                 running_batch = ScheduleBatch(
                     reqs=[], batch_is_full=running_batch.batch_is_full
                 )
@@ -6981,8 +6963,8 @@ class Scheduler(
             checker = getattr(self, "_prefix_checker", None)
             self._set_sampling_launch_state(batch)
             if get_schedule().launches_before_result:
-                # Self-gates on batch.spec_info.future_indices; non-spec_v2
-                # no-ops (ForwardBatch.init_new lazily computes the sum).
+                # Self-gates on decode mode + spec_algo; non-spec_v2 no-ops
+                # (ForwardBatch.init_new lazily computes the sum).
                 gpu_only_lens = (
                     _is_hip
                     and self._confidence_budget_prepare is None
@@ -7015,7 +6997,7 @@ class Scheduler(
                         checker.on_inputs_resolved(batch)
 
                     with self._forward_isolation(batch, overlap=True):
-                        future_indices = batch.req_pool_indices
+                        req_pool_indices = batch.req_pool_indices
 
                         # Spec_v2 fires on_publish mid-worker (between verify and
                         # draft_extend) so schedule prep can overlap with draft_extend.
@@ -7023,7 +7005,7 @@ class Scheduler(
                         fwd_kwargs = {}
                         if not batch.spec_algorithm.is_none():
                             fwd_kwargs["on_publish"] = partial(
-                                self.future_map.publish, future_indices
+                                self.future_map.publish, req_pool_indices
                             )
 
                         # FIXME: pp is not compatible with overlap
@@ -7035,7 +7017,9 @@ class Scheduler(
                                 batch, batch_result, async_copy=False
                             )
                         if batch.spec_algorithm.is_none() and not batch.is_dllm():
-                            self.future_map.publish(future_indices, batch.seq_lens + 1)
+                            self.future_map.publish(
+                                req_pool_indices, batch.seq_lens + 1
+                            )
                         # Park any refs the worker wants kept alive 2 iters
                         # (cross-stream tensor lifetime; pinned in the same
                         # ring slot as the SB attr snapshot).
@@ -7054,7 +7038,9 @@ class Scheduler(
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
                         batch_result.copy_done = self._next_copy_done_event()
-                        self._relay_forward_payload(batch, future_indices, batch_result)
+                        self._relay_forward_payload(
+                            batch, req_pool_indices, batch_result
+                        )
                         if _is_hip:
                             # Cross-stream sync costs more than the tiny D2H it
                             # overlaps.
@@ -7065,27 +7051,13 @@ class Scheduler(
                         else:
                             self._copy_result_to_cpu(batch_result, batch)
 
-                # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None
-
-                if not batch.spec_algorithm.is_none():
-                    batch.spec_info = batch_result.next_draft_input
-                    batch.spec_info.future_dsa_topk_indices_available = (
-                        batch.spec_info.dsa_topk_indices is not None
-                    )
-                    batch.spec_info.future_indices = future_indices
+                batch.spec_info = None
             elif not batch.spec_algorithm.is_none():
                 is_verify_round = get_parallel().pp_size > 1 and not (
                     batch.forward_mode.is_extend() or batch.is_extend_in_batch
                 )
-                # The relayed tree is what the requests carry between rounds;
-                # the rebuild below swaps it for this round's verify input, so
-                # hold on to it and put it back once the forward is done.
-                relay_input = batch.spec_info if is_verify_round else None
                 if is_verify_round:
-                    # PP+spec decode: every stage rebuilds the same verify
-                    # input from relayed per-req state (draft lives on the
-                    # last stage only).
                     self._pp_spec_rebuild_verify_input(batch)
                 if not self.pp_group.is_last_rank:
                     # PP+spec: non-last stages run only their model chunk on
@@ -7133,13 +7105,8 @@ class Scheduler(
                             batch, pp_proxy_tensors=pp_proxy_tensors
                         )
                     batch.input_ids = None
-                    # The verify input is per-round; between iterations
-                    # spec_info carries the relayed tree, which is
-                    # merge/filter-safe.
-                    batch.spec_info = relay_input
+                    batch.spec_info = None
                 else:
-                    # Non-overlap: drive the V2 worker synchronously (no
-                    # future_map relay / on_publish).
                     self.resolve_forward_inputs(batch, self.future_map)
                     if checker is not None:
                         checker.on_inputs_resolved(batch)
@@ -7147,16 +7114,11 @@ class Scheduler(
                         batch_result = self.active_worker.forward_batch_generation(
                             batch, pp_proxy_tensors=pp_proxy_tensors
                         )
-                    # The isolation restore reverted the worker's in-forward SB edits;
-                    # re-apply what must carry to the next iter. Under PP the
-                    # tail draft already consumed the draft input in-round, and
-                    # the next round's tree comes from the relay, so the last
-                    # stage carries the same relayed tree as the others.
-                    batch.spec_info = (
-                        relay_input
-                        if is_verify_round
-                        else batch_result.next_draft_input
-                    )
+                    if get_parallel().pp_size == 1:
+                        self._relay_forward_payload(
+                            batch, batch.req_pool_indices, batch_result
+                        )
+                    batch.spec_info = None
                     new_seq_lens = batch_result.new_seq_lens
                     # Extend rounds return batch.seq_lens itself; copying it back
                     # would block the scheduler until the whole forward has run.
@@ -7340,14 +7302,22 @@ class Scheduler(
     def _relay_forward_payload(
         self,
         batch: ScheduleBatch,
-        future_indices: torch.Tensor,
+        req_pool_indices: torch.Tensor,
         batch_result: GenerationBatchResult,
     ) -> None:
         """Stash this iter's relay payload for next iter's resolve_forward_inputs."""
+        indices_cpu = batch.req_pool_indices_cpu
         if self.spec_algorithm.is_ngram():
             if batch_result.next_draft_input is not None:
                 payload = RelayPayload.from_ngram(batch_result.next_draft_input)
-                self.future_map.stash(future_indices, payload)
+                self.future_map.relay(
+                    req_pool_indices,
+                    payload,
+                    draft_input=batch_result.next_draft_input,
+                    accepted_lengths=batch_result.accept_lens,
+                    allow_defer=batch.beam_tail is None,
+                    indices_cpu=indices_cpu,
+                )
             return
         if is_beam_only_batch(batch):
             # Nothing was sampled; the coordinator relays every row.
@@ -7364,13 +7334,15 @@ class Scheduler(
         if batch.beam_tail is not None:
             # The worker sliced the tail off before sampling, so sampled tokens
             # cover only the reqs-aligned rows; the coordinator relays the rest.
-            future_indices = future_indices[: batch.beam_tail.num_base_rows]
+            req_pool_indices = req_pool_indices[: batch.beam_tail.num_base_rows]
+            indices_cpu = indices_cpu[: batch.beam_tail.num_base_rows]
         self.future_map.relay(
-            future_indices,
+            req_pool_indices,
             payload,
             draft_input=batch_result.next_draft_input,
             accepted_lengths=batch_result.accept_lens,
             allow_defer=batch.beam_tail is None,
+            indices_cpu=indices_cpu,
         )
         self.beam_coordinator.maybe_select_and_relay(
             batch, batch_result, chunked_req=self.chunked_req
