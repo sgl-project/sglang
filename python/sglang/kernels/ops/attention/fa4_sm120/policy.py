@@ -18,7 +18,7 @@ def is_low_hd_small_paged_query(
     head_dim: int,
     head_dim_v: int,
     paged_kv: bool,
-    seqlen_q: Optional[int],
+    seqlen_q: int | None,
 ) -> bool:
     return (
         paged_kv
