@@ -123,13 +123,23 @@ def prepare_decode_tracking(
     if batch.reqs:
         if lazy:
             mask = _reserve_boundary_slots(batch, mask)
-        slots = resolve_request_track_slots(
-            batch.req_to_token_pool, batch.req_pool_indices, batch.reqs
-        )
-        positions = tuple(slots.positions)
-        indices = slots.indices
+        pool = batch.req_to_token_pool
+        if hasattr(pool, "empty_track_mask") and not mask.any():
+            # Completion still needs the launch positions under overlap.
+            positions = tuple(req.kv.mamba_next_track_idx or 0 for req in batch.reqs)
+            size = len(batch.reqs)
+            indices = pool.empty_track_indices[:size]
+            device_mask = pool.empty_track_mask[:size]
+        else:
+            slots = resolve_request_track_slots(
+                pool, batch.req_pool_indices, batch.reqs
+            )
+            positions = tuple(slots.positions)
+            indices = slots.indices
+            device_mask = mask.pin_memory().to(device=batch.device, non_blocking=True)
     else:
         positions = ()
+        device_mask = mask.to(device=batch.device)
         indices = torch.empty((0,), dtype=torch.int64, device=batch.device)
 
     plan = DecodeTracking(
@@ -142,7 +152,7 @@ def prepare_decode_tracking(
     )
     return plan, StateTrackMetadata(
         indices=indices,
-        mask=mask.pin_memory().to(device=batch.device, non_blocking=True),
+        mask=device_mask,
     )
 
 
@@ -211,8 +221,9 @@ def _cancel_boundary_slots(batch: ScheduleBatch) -> None:
 
 def verify_tracking_for_launch(batch: ScheduleBatch) -> DecodeTracking | None:
     """Only resolve the draft bound for a pool that can write checkpoints."""
-    if not get_exec().mamba.enable_mamba_extra_buffer or not _pool_tracks_decode_state(
-        batch
+    if (
+        not get_exec().mamba.enable_mamba_decode_tracking
+        or not _pool_tracks_decode_state(batch)
     ):
         return None
     return prepare_verify_tracking(
@@ -385,7 +396,7 @@ def _tracks_state(req: Req, batch: ScheduleBatch) -> bool:
         req.kv.mamba_ping_pong_track_buffer is not None
         and batch.token_to_kv_pool_allocator.state.tracks_decode_state
         and req.bidir_prefix_len < 0
-        and not get_exec().mamba.disable_mamba_decode_tracking
+        and get_exec().mamba.enable_mamba_decode_tracking
     )
 
 
@@ -498,7 +509,7 @@ def settle_mixed_decode(
     if (
         req.kv.mamba_ping_pong_track_buffer is None
         or req.kv.mamba_last_track_seqlen is None
-        or get_exec().mamba.disable_mamba_decode_tracking
+        or not get_exec().mamba.enable_mamba_decode_tracking
         or not tree_cache.window_slots()
     ):
         return

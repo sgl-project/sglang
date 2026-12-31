@@ -47,7 +47,9 @@ class MockTokenizerManager:
 
     def __init__(self, *, is_multimodal: bool = False):
         self.mm_processor = None
-        self.model_config = Mock(is_multimodal=is_multimodal, context_len=4096)
+        self.model_config = Mock(
+            is_multimodal=is_multimodal, context_len=4096, hf_eos_token_id=set()
+        )
         self.model_config.get_default_sampling_params.return_value = {}
         self.model_config.hf_config = Mock(
             model_type="llama", architectures=["LlamaForCausalLM"]
