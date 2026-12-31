@@ -115,10 +115,6 @@ def fused_packed_swiglu_fp8_rowwise(x: torch.Tensor, row_alignment: int = 16):
     contract. Padding rows have zero payload and scale 1e-12. NVIDIA SM89+.
     Used by the FLUX3 FP8r MLP output projection.
     """
-    if not can_use_fused_packed_swiglu_fp8_rowwise(x):
-        raise ValueError(
-            "requires row-strided packed BF16 [B,T,2*K], K in [1,16384], on SM89+"
-        )
     if (
         not isinstance(row_alignment, int)
         or isinstance(row_alignment, bool)

@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig
 
 
-def _pad_intermediate_size(layer: Module) -> None:
+def _pad_intermediate_size(layer: Module, warn: bool = True) -> None:
     intermediate_size = layer.w13_weight.shape[1] // 2
     padded_size = (intermediate_size + 127) // 128 * 128
     if padded_size == intermediate_size:
@@ -85,6 +85,8 @@ def _pad_intermediate_size(layer: Module) -> None:
         param.data = padded
 
     layer.intermediate_size_per_partition = padded_size
+    if not warn:
+        return
     print_warning_once(
         f"flashinfer_mxfp4 MoE padded the local intermediate size from "
         f"{intermediate_size} to {padded_size} for 128-element kernel alignment "

@@ -388,7 +388,7 @@ quantize MoE experts to **NVFP4** while keeping attention and dense layers in
 **FP8**. The official releases have matching NVFP4 checkpoints at
 [`nvidia/DeepSeek-V4-Flash-0731-NVFP4`](https://huggingface.co/nvidia/DeepSeek-V4-Flash-0731-NVFP4) and
 [`nvidia/DeepSeek-V4-Pro-0813-NVFP4`](https://huggingface.co/nvidia/DeepSeek-V4-Pro-0813-NVFP4).
-All of them require `--moe-runner-backend flashinfer_trtllm_routed` which will be automatically selected if not provided.
+With `--moe-runner-backend auto` (the default), SGLang selects `flashinfer_trtllm_routed` on SM100/SM103 and `flashinfer_cutlass` on SM110/SM12x.
 
 ```bash Command
 sglang serve \

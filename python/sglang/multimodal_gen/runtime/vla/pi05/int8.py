@@ -18,14 +18,6 @@ from sglang.multimodal_gen.runtime.vla.pi05.quantization import get_projection_n
 INT8_COMPONENTS = ("paligemma", "action_expert", "vision", "projector")
 
 
-def int8_supported(device: torch.device) -> bool:
-    return (
-        device.type == "cuda"
-        and torch.version.cuda is not None
-        and torch.cuda.get_device_capability(device) >= (8, 0)
-    )
-
-
 def validate_w8a8_components(
     components: list[str], field_name: str = "int8_components"
 ) -> list[str]:
@@ -123,14 +115,6 @@ class Pi05Int8Linear(nn.Module):
         )
         out = out.reshape(*leading, self.out_features).to(self.output_dtype)
         return out if self.tensor_output else (out, None)
-
-
-def fp8_supported(device: torch.device) -> bool:
-    return (
-        device.type == "cuda"
-        and torch.version.cuda is not None
-        and torch.cuda.get_device_capability(device) >= (8, 9)
-    )
 
 
 def _quantize_weight_per_channel_fp8(
