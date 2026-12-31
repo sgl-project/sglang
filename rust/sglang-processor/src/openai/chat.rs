@@ -26,7 +26,9 @@ use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupp
 use crate::py::python_json;
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 
-use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
+use crate::tool_call::{
+    ToolCallItem, ToolDetector, supports_tool_parser, tool_call_id, tool_detector,
+};
 mod tools;
 
 use tools::{Parsers, RequestTools, ToolConstraint};
@@ -510,7 +512,9 @@ pub fn lower_chat_value(
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
     let tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
         (Some(parser), Some(_), Some(definitions)) if deepseek.is_none() => {
-            tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
+            if !supports_tool_parser(parser) {
+                return Err(Unsupported("tool_parser"));
+            }
             Some((parser.to_owned(), definitions.clone()))
         }
         _ => None,
@@ -541,6 +545,14 @@ pub fn lower_chat_value(
     validate(&request, settings, model)?;
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));
+    }
+    // `serving_chat.py::_continued_tool_call`: Qwen prefill recovery injects
+    // the continued `<tool_call>` opening before parsing.
+    if request.continue_final_message
+        && tools.as_ref().is_some_and(RequestTools::is_auto)
+        && tool_call_parser == Some("qwen")
+    {
+        return Err(Unsupported("continue_final_message"));
     }
 
     let kwargs = template_kwargs(
@@ -1287,27 +1299,33 @@ impl ChatResponder {
             let detector = self.tool_detectors.entry(index).or_insert_with(|| {
                 tool_detector(&tools.0, &tools.1).expect("checked when lowering")
             });
-            let (normal, calls) = detector.parse_stream(&delta, flush);
+            let segments = detector.parse_stream_segments(&delta, flush);
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);
-            if !normal.is_empty() {
-                let mut chunk =
-                    self.chunk_json(index, self.tool_delta(normal.into(), None), None, None);
-                chunk["usage"] = usage.clone();
-                events.push(format!("data: {chunk}\n\n"));
-            }
-            for call in calls {
-                self.has_tool_calls.insert(index);
-                let mut tool_call = self.tool_call(call.tool_index, &call);
-                // Python streams an id and name only for a non-empty name.
-                if call.name.is_empty() {
-                    tool_call["id"] = Value::Null;
-                    tool_call["function"]["name"] = Value::Null;
+            for (normal, calls) in segments {
+                if !normal.is_empty() {
+                    let mut chunk =
+                        self.chunk_json(index, self.tool_delta(normal.into(), None), None, None);
+                    chunk["usage"] = usage.clone();
+                    events.push(format!("data: {chunk}\n\n"));
                 }
-                let calls = json!([tool_call]);
-                let mut chunk =
-                    self.chunk_json(index, self.tool_delta(Value::Null, Some(calls)), None, None);
-                chunk["usage"] = usage.clone();
-                events.push(format!("data: {chunk}\n\n"));
+                for call in calls {
+                    self.has_tool_calls.insert(index);
+                    let mut tool_call = self.tool_call(call.tool_index, &call);
+                    // Python streams an id and name only for a non-empty name.
+                    if call.name.is_empty() {
+                        tool_call["id"] = Value::Null;
+                        tool_call["function"]["name"] = Value::Null;
+                    }
+                    let calls = json!([tool_call]);
+                    let mut chunk = self.chunk_json(
+                        index,
+                        self.tool_delta(Value::Null, Some(calls)),
+                        None,
+                        None,
+                    );
+                    chunk["usage"] = usage.clone();
+                    events.push(format!("data: {chunk}\n\n"));
+                }
             }
         } else if !delta.is_empty() {
             let usage = self.chunk_usage(index);
@@ -2167,6 +2185,134 @@ mod tests {
             )
             .err(),
             Some(Unsupported("continue_final_message"))
+        );
+    }
+
+    #[test]
+    fn lower_chat_v2_tool_parsers_handle_qwen_and_hermes() {
+        let tools = json!([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]);
+        let body =
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": tools});
+        let frame = |text: &str, finish: Option<&str>| -> GenerateResponse {
+            serde_json::from_value(json!({
+                "text": text, "output_ids": [2],
+                "meta_info": {"id": "r", "finish_reason": finish.map(|t| json!({"type": t})), "prompt_tokens": 5, "completion_tokens": 3},
+            }))
+            .unwrap()
+        };
+        let lower = |req: &Value, parser: &str| {
+            let settings = OpenAiSettings {
+                tool_call_parser: Some(parser.into()),
+                incremental_streaming_output: true,
+                ..Default::default()
+            };
+            lower_chat(
+                &serde_json::to_vec(req).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &ChatModel::default(),
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+        };
+
+        // Single multi-segment frame exercises pre-call prose, tool call, and post-call prose in order.
+        let mut sbody = body.clone();
+        sbody["stream"] = json!(true);
+        let (_, mut resp) = lower(&sbody, "qwen").unwrap();
+        let mut events = resp
+            .stream_data(Ok(frame(
+                "before <tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}} after",
+                Some("stop"),
+            )))
+            .unwrap();
+        events.extend(resp.stream_end());
+        let parsed: Vec<Value> = events
+            .iter()
+            .filter_map(|e| {
+                e.strip_prefix("data: ")
+                    .and_then(|s| s.strip_suffix("\n\n"))
+            })
+            .filter(|s| *s != "[DONE]")
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let mut seq = Vec::new();
+        for chunk in &parsed {
+            let delta = &chunk["choices"][0]["delta"];
+            let content = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let calls = delta.get("tool_calls").and_then(Value::as_array);
+            assert!(
+                !(content.is_some() && calls.is_some()),
+                "mixed delta: {delta}"
+            );
+            if let Some(c) = content {
+                seq.push(("content", json!(c)));
+            }
+            if let Some(tc) = calls {
+                assert!(
+                    delta["content"].is_null(),
+                    "call chunk must have null content: {delta}"
+                );
+                seq.push((
+                    "call",
+                    json!([
+                        tc[0]["index"],
+                        tc[0]["function"]["name"],
+                        tc[0]["function"]["arguments"]
+                    ]),
+                ));
+            }
+        }
+        assert_eq!(
+            seq,
+            vec![
+                ("content", json!("before ")),
+                ("call", json!([0, "get_weather", r#"{"city":"Paris"}"#])),
+                ("content", json!(" after")),
+            ]
+        );
+        assert_eq!(
+            parsed
+                .iter()
+                .rev()
+                .find_map(|c| c["choices"][0]["finish_reason"].as_str()),
+            Some("tool_calls")
+        );
+
+        // Unary Hermes parses the call; `qwen` continuation (both spellings) and unqualified V2 parsers decline.
+        let (_, hermes_resp) = lower(&body, "hermes").unwrap();
+        let out = hermes_resp.unary(vec![frame("<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>", Some("stop"))]).unwrap();
+        let json: Value = serde_json::from_str(&out.body).unwrap();
+        assert_eq!(json["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(json["choices"][0]["message"]["content"], "");
+        assert_eq!(
+            json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "get_weather"
+        );
+        assert_eq!(
+            json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            r#"{"city":"Paris"}"#
+        );
+
+        for cont in [
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<tool_call>\n"}], "tools": tools, "continue_final_message": true}),
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<tool_call>\n", "prefix": true}], "tools": tools}),
+        ] {
+            assert_eq!(
+                lower(&cont, "qwen").err(),
+                Some(Unsupported("continue_final_message"))
+            );
+            assert!(lower(&cont, "hermes").is_ok());
+            let mut none_choice = cont.clone();
+            none_choice["tool_choice"] = json!("none");
+            assert!(lower(&none_choice, "qwen").is_ok());
+        }
+        assert_eq!(
+            lower(&body, "gemma4").err(),
+            Some(Unsupported("tool_parser"))
         );
     }
 }
