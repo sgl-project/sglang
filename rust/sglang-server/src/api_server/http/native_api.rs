@@ -21,7 +21,7 @@ use super::pre_generate::HeldGeneration;
 use super::request_headers::{apply_header_overrides, prefill_received_ts};
 use crate::api_server::core::flat_top_logprobs::{self, FrameKeys, TopLogprobKeys};
 use crate::api_server::core::{
-    CoreError, CoreEvent, CoreOutput, HealthStatus, RawBody, ReceivedAs,
+    CoreError, CoreEvent, CoreOutput, DumpedResponse, HealthStatus, RawBody, ReceivedAs,
     STREAM_INVALID_REQUEST_ERROR,
 };
 use crate::api_server::handlers::{CoreCall, PendingGeneration, recv_indexed};
@@ -127,6 +127,8 @@ pub(super) struct RequestState {
     /// The top-logprob keys outside the schema it reports, for a request that
     /// asked for top logprobs.
     top_logprobs: Option<TopLogprobKeys>,
+    /// Where its terminal frame goes for a request dump.
+    dumped_response: Option<DumpedResponse>,
 }
 
 /// A request's annotator, with the hook that started it.
@@ -158,7 +160,13 @@ impl RequestState {
                 request.top_logprobs_num,
                 request.flat_top_logprobs,
             ),
+            dumped_response: None,
         }
+    }
+
+    /// The core's `call` for the request started.
+    fn follow(&mut self, call: &CoreCall) {
+        self.dumped_response = call.dumped_response();
     }
 
     /// Note one of the request's outputs as it arrives, taking its
@@ -191,6 +199,7 @@ impl RequestState {
 
     fn fail(&mut self, error: &CoreError) {
         self.timing.finish();
+        self.dumped_response = None;
         if let Some(RequestHook { frames, .. }) = &mut self.hook {
             frames.failed(error.http_status(), &error.to_string());
         }
@@ -229,7 +238,7 @@ impl RequestState {
         {
             stats.insert("decode_throughput".into(), throughput.into());
         }
-        let logprob_keys = self
+        let mut logprob_keys = self
             .top_logprobs
             .as_ref()
             .and_then(|keys| keys.frame(&mut output, finished));
@@ -265,6 +274,18 @@ impl RequestState {
             }
             !repeated
         });
+        if let Some(logprobs) = &mut logprob_keys {
+            logprobs.retain_prompt_columns(|key| {
+                !SCHEMA_META_INFO_KEYS.contains(&key)
+                    && !stats_keys.is_some_and(|stats| stats.contains_key(key))
+                    && !hook_keys.is_some_and(|keys| keys.contains_key(key))
+                    && !self
+                        .customized_info
+                        .0
+                        .iter()
+                        .any(|state| state.key.as_ref() == key)
+            });
+        }
         if finished
             && let (Some(RequestHook { frames, .. }), Some(meta_info)) =
                 (&mut self.hook, frame.meta_info.as_ref())
@@ -276,13 +297,17 @@ impl RequestState {
                 output_token_logprobs: self.output_token_logprobs,
             });
         }
-        NativeFrame {
+        let frame = NativeFrame {
             frame,
             logprob_keys,
             request_stats,
             customized_info,
             keys,
+        };
+        if finished && let Some(dumped) = self.dumped_response.take() {
+            dumped.set(&frame);
         }
+        frame
     }
 }
 
@@ -1287,6 +1312,7 @@ pub(super) async fn drain_unary_frame(
     rid_str: &str,
     mut request: RequestState,
 ) -> Result<NativeFrame, CoreError> {
+    request.follow(call);
     let mut accumulated = CoreOutput::default();
     while let Some(item) = call.recv().await {
         match item {
@@ -1294,6 +1320,7 @@ pub(super) async fn drain_unary_frame(
                 request.observe(&mut out);
                 accumulated.append_delta(&out);
             }
+            CoreEvent::PrefillStarted => {}
             CoreEvent::Finished(mut out) => {
                 request.finish(&mut out);
                 accumulated.append_delta(&out);
@@ -1421,7 +1448,8 @@ fn event_stream(
         // Poll all receivers concurrently; re-arm a receiver's future after each
         // non-terminal frame so its stream keeps flowing.
         let mut futs = futures::stream::FuturesUnordered::new();
-        for (i, (call, request)) in calls.into_iter().enumerate() {
+        for (i, (call, mut request)) in calls.into_iter().enumerate() {
+            request.follow(&call);
             requests.push(request);
             futs.push(recv_indexed(i, call));
         }
@@ -1458,6 +1486,7 @@ fn event_stream(
                         accumulated[i].append_delta(&out);
                         terminal = Some(out);
                     }
+                    CoreEvent::PrefillStarted => {}
                     CoreEvent::Failed(error) => {
                         requests[i].fail(&error);
                         failed = Some(error);
@@ -1630,6 +1659,7 @@ mod tests {
                 customized_info: CustomizedInfoState::default(),
                 hook: None,
                 top_logprobs: None,
+                dumped_response: None,
             },
         )
     }
@@ -3009,7 +3039,9 @@ mod tests {
                 multimodal: false,
                 metadata: crate::api_server::handlers::CoreMetadata::default(),
                 metrics: None,
-                request_log: Some(crate::api_server::core::RequestLog::for_test(None, true)),
+                request_log: Some(crate::api_server::core::RequestLogControl::fixed(
+                    crate::api_server::core::RequestLog::for_test(None, true),
+                )),
                 peer_endpoints: Vec::new(),
                 generate_validator: None,
                 abort_hook: None,
@@ -3288,7 +3320,7 @@ mod tests {
     /// earlier [`crate::RequestStart`] lengthens every terminal `e2e_latency`
     /// but neither decode latency. Every frame carries the listener's DP rank
     /// (null without data parallelism), a status abort's terminal stream frame
-    /// included.
+    /// included. A request dump holds each request's terminal frame.
     #[tokio::test]
     async fn generate_hook_keys_reach_every_frame() {
         for (stream, incremental, hook, batch, metrics) in [
@@ -3325,6 +3357,16 @@ mod tests {
                 },
                 ..Default::default()
             };
+            let items = if batch { 2 } else { 1 };
+            let dump_folder = std::env::temp_dir().join(format!("dumps-{}", uuid::Uuid::new_v4()));
+            let request_log = crate::api_server::core::RequestLogControl::off();
+            request_log
+                .configure(&crate::message::io_struct::LoggingConfig {
+                    dump_requests_folder: Some(dump_folder.to_string_lossy().into_owned()),
+                    dump_requests_threshold: Some(items as i64),
+                    ..Default::default()
+                })
+                .unwrap();
             let (intake_tx, intake_rx) = flume::unbounded();
             let core = crate::api_server::handlers::CoreHandle::new(
                 intake_tx,
@@ -3340,14 +3382,14 @@ mod tests {
                     peer_endpoints: Vec::new(),
                     metadata: crate::api_server::handlers::CoreMetadata::from(&server_args),
                     metrics: None,
-                    request_log: None,
+                    request_log: Some(request_log),
                     generate_validator: None,
                     abort_hook: None,
                 },
             );
             let top_p_hook = TopPHook::default();
             let state = Arc::new(AppState {
-                core,
+                core: core.clone(),
                 server_args: Arc::new(server_args),
                 generation_policy: GenerationPolicy::default(),
                 chat_formatter: None,
@@ -3356,7 +3398,6 @@ mod tests {
                 generate_body_hook: None,
                 openai_chat: None,
             });
-            let items = if batch { 2 } else { 1 };
             // Every item's delta, then every terminal: a stream emits two
             // frames per item. The first item's terminal output carries its
             // stats.
@@ -3471,6 +3512,15 @@ mod tests {
             );
             // A stream takes each delta before its terminal output arrives.
             assert_eq!(frames.len(), items * if stream { 2 } else { 1 }, "{case}");
+            // A request dump holds what the client got: each terminal frame.
+            let by_id = |mut frames: Vec<serde_json::Value>| {
+                frames.sort_by_key(|frame| frame["meta_info"]["id"].as_str().unwrap().to_owned());
+                frames
+            };
+            let terminals = frames.iter().skip(frames.len() - items).cloned().collect();
+            let dump = core.waiting_request_dumps().unwrap().try_recv().unwrap();
+            assert_eq!(by_id(dump.outputs()), by_id(terminals), "{case}");
+            std::fs::remove_dir(dump_folder).unwrap();
             let mut seen = [0usize; 2];
             for (position, frame) in frames.iter().enumerate() {
                 // A unary batch is an array in request order, without `index`;
@@ -4044,6 +4094,48 @@ mod tests {
         assert_eq!(meta["kept"], json!([3]));
     }
 
+    /// Selector fields give way to existing model and scheduler metadata across frames.
+    #[tokio::test]
+    async fn prompt_columns_respect_existing_meta_fields_across_frames() {
+        use crate::message::response::{CustomizedInfo, RequestStats};
+        use serde_json::json;
+        let (_tx, rx) = mpsc::channel(1);
+        let (_call, mut state) = timed_call(1, rx);
+        state.top_logprobs = TopLogprobKeys::new(true, 2, Default::default());
+        let (_, events) = crate::api_server::core::frame_metadata_case("prompt_columns");
+        let mut first = CoreOutput::from(
+            events
+                .into_iter()
+                .find(|e| e.rid.as_str() == "other")
+                .unwrap(),
+        );
+        first.extras.as_mut().unwrap().customized_info = CustomizedInfo(vec![(
+            Arc::from("input_entropy"),
+            vec![json!("model value")],
+        )]);
+        state.observe(&mut first);
+        let first = json_string(&state.frame(first, FrameMode::Incremental, "other", None, None));
+        assert_eq!(first.matches(r#""input_entropy":"#).count(), 1);
+        assert_eq!(
+            parse(&first)["meta_info"]["input_entropy"],
+            json!(["model value"])
+        );
+        let mut terminal = CoreOutput::default();
+        terminal
+            .extras
+            .get_or_insert_with(Default::default)
+            .request_stats = Some(RequestStats(
+            [("input_group".into(), json!(42))].into_iter().collect(),
+        ));
+        state.finish(&mut terminal);
+        let last = json_string(&state.frame(terminal, FrameMode::Incremental, "other", None, None));
+        let meta = &parse(&last)["meta_info"];
+        assert!(meta.get("input_entropy").is_none());
+        assert_eq!(last.matches(r#""input_group":"#).count(), 1);
+        assert_eq!(meta["input_group"], 42);
+        assert!(meta.get("input_vector").is_some());
+    }
+
     /// As Python's `get_time_per_output_token`, a request reports no decode
     /// throughput without a second token or without a positive decode
     /// latency (its first output was also its last).
@@ -4545,6 +4637,7 @@ mod tests {
             customized_info: CustomizedInfoState::default(),
             hook: None,
             top_logprobs: None,
+            dumped_response: None,
         };
         let (status, item) = drain_unary(&mut call, "client-rid", request).await;
         let value = serde_json::to_value(&item).unwrap();
@@ -5318,5 +5411,26 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method}");
         }
+    }
+
+    #[tokio::test]
+    async fn http_generate_ignores_prefill_started() {
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(ResponseItem::PrefillStarted).await.unwrap();
+        tx.send(done(1, "ok")).await.unwrap();
+        let (mut call, req) = timed_call(1, rx);
+        let unary = drain_unary_frame(&mut call, "1", req).await.unwrap();
+        assert_eq!(unary.frame.text, "ok");
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(ResponseItem::PrefillStarted).await.unwrap();
+        tx.send(done(2, "ok")).await.unwrap();
+        let frames: Vec<serde_json::Value> =
+            generation_event_stream(vec![timed_call(2, rx)], false, false)
+                .filter_map(|s| async move { (s != "[DONE]").then(|| parse(&s)) })
+                .collect()
+                .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["text"], "ok");
     }
 }

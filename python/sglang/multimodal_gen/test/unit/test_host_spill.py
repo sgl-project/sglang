@@ -8,10 +8,14 @@ from sglang.multimodal_gen.runtime.loader import host_spill as host_spill_module
 from sglang.multimodal_gen.runtime.loader.host_spill import (
     HostSpill,
     checkpoint_fingerprint,
+    should_spill_transformed_weights,
 )
 from sglang.multimodal_gen.runtime.loader.utils import (
     MappedRegions,
     hf_to_custom_state_dict,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_budget,
 )
 
 
@@ -102,3 +106,22 @@ def test_fingerprint_changes_with_the_checkpoint_files(tmp_path):
     shard.write_bytes(b"b" * 32)
     os.utime(shard, ns=(1, 1))
     assert checkpoint_fingerprint([str(tmp_path)]) != before
+
+
+def _checkpoint(tmp_path, sizes=(3 << 20, 5 << 20)):
+    for index, size in enumerate(sizes):
+        with open(tmp_path / f"model-{index}.safetensors", "wb") as handle:
+            handle.truncate(size)
+    (tmp_path / "config.json").write_text("{}")
+    return [str(tmp_path)]
+
+
+@pytest.mark.parametrize("spare, spills", [(-1, True), (1, False)])
+def test_discrete_host_spills_only_when_the_checkpoint_does_not_fit(
+    tmp_path, monkeypatch, spare, spills
+):
+    weight_dirs = _checkpoint(tmp_path)
+    monkeypatch.setattr(host_spill_module, "host_copies_are_redundant", lambda: False)
+    available = host_budget.HOST_COPY_RESERVE_BYTES + (8 << 20) + spare
+    monkeypatch.setattr(host_budget, "host_memory_available_bytes", lambda: available)
+    assert should_spill_transformed_weights(weight_dirs) is spills
