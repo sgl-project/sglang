@@ -169,8 +169,17 @@ def plan_projections(
     layers, hidden, controller, precision: str, *, allowed: bool
 ) -> list[LayerPlan] | None:
     """All ranks must accept the model's choice before publishing any rows."""
-    group = get_tp_group()
     width = hidden.shape[-1]
+    rows = hidden.numel() // width
+    # On PCIe, short projections cannot hide the launch overhead. Use the
+    # checkpoint mode shared by both ranks before voting on step precision.
+    min_rows = 512
+    if controller is not None:
+        min_rows = 1280 if width == 4096 else 768
+    if rows < min_rows:
+        return None
+
+    group = get_tp_group()
     eligible = (
         allowed
         and hidden.dtype is torch.bfloat16
@@ -192,8 +201,8 @@ def plan_projections(
         # At M=10560, swapping these counts changes cuBLAS accumulation order.
         return [LayerPlan(AsyncTpPlan(5), AsyncTpPlan(4))] * len(layers)
 
-    # With a copy stream, later Gate/Up projections overlap the first Down copies.
-    bands = _band_plan(hidden.numel() // width, 6)
+    chunks = 1 if rows < 768 else min(6, 2 + rows // 2560)
+    bands = _band_plan(rows, chunks)
     # Only the last down projection has no subsequent QKV consumer.
     final = AsyncTpPlan(bands.chunks)
     return [

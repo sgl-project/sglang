@@ -423,18 +423,20 @@ class TestCosmos3AsyncTP(CustomTestCase):
         args = SimpleNamespace(
             enable_async_tp=True, allow_bf16_reduced_precision_reduction=False
         )
-        hidden = mock.Mock(
-            is_cuda=True, device="cpu", dtype=torch.bfloat16, shape=(10560, 4)
-        )
-        hidden.numel.return_value = 10560 * 4
+        hidden = mock.Mock(is_cuda=True, device="cpu", dtype=torch.bfloat16)
         hidden.is_contiguous.return_value = True
         layers = [object(), object()]
+
+        def set_shape(rows, width):
+            hidden.shape = (1, rows, width)
+            hidden.numel.return_value = rows * width
 
         def plan(quality, controller=None):
             batch = SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
             with set_forward_context(0, None, batch):
                 return cosmos3video._plan_async_tp(layers, hidden, controller)
 
+        set_shape(10560, 4096)
         bands = AsyncTpPlan(6, (1, 2, 3, 4, 5))
         plans = [tp.LayerPlan(bands, bands), tp.LayerPlan(bands, AsyncTpPlan(6))]
 
@@ -481,6 +483,27 @@ class TestCosmos3AsyncTP(CustomTestCase):
                         self.assertEqual(plan("lossless", controller), plans)
                         vote.assert_called_once()
 
+            for width, rows, bf16_chunks, fp8_chunks in (
+                (4096, 511, None, None),
+                (4096, 512, 1, None),
+                (4096, 920, 2, None),
+                (4096, 1280, 2, 2),
+                (5120, 767, 1, None),
+                (5120, 768, 2, 2),
+                (5120, 3072, 3, 3),
+            ):
+                set_shape(rows, width)
+                for controller, chunks in ((None, bf16_chunks), (fp8, fp8_chunks)):
+                    if chunks is None:
+                        vote.reset_mock()
+                        self.assertIsNone(plan("high", controller))
+                        vote.assert_not_called()
+                        continue
+                    band = AsyncTpPlan(chunks, tuple(range(1, chunks)))
+                    first, last = plan("high", controller)
+                    self.assertEqual(first, tp.LayerPlan(band, band))
+                    self.assertEqual(last.down, AsyncTpPlan(chunks))
+
             fp8.set_step(0, 3)
             vote.reset_mock()
             self.assertIsNone(plan("lossless", fp8))
@@ -489,6 +512,8 @@ class TestCosmos3AsyncTP(CustomTestCase):
             self.assertEqual(plan("high", fp8), [edge, edge])
             args.allow_bf16_reduced_precision_reduction = False
             self.assertEqual(plan("lossless", fp8), [edge, edge])
+            set_shape(920, 4096)
+            self.assertIsNone(plan("high", fp8))
 
     def test_tp2_requires_a_common_precision_mode(self):
         group = SimpleNamespace(device_group=object())
