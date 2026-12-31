@@ -457,6 +457,8 @@ struct HiCacheKernel {
     const auto kv_cache_dst_stride = static_cast<int64_t>(M.unwrap() * dtype_size);
     const auto use_int32 = indices_dtype.unwrap().bits == 32;
 
+    // A zero-block grid is cudaErrorInvalidValue; shard ranks can own no rows of a transfer.
+    if (length == 0) return;
     constexpr auto kWorkersPerBlock = kBlockSize / device::copy_lanes_per_worker<kUnroll>();
     const auto num_blocks = std::min(div_ceil(length, kWorkersPerBlock), kBlockQuota);
     const auto params = HicacheKernelParams{
@@ -514,6 +516,7 @@ struct HiCacheKernel {
     const auto use_int32 = dtype_.unwrap().bits == 32;
     const auto device = device_.unwrap();
 
+    if (length == 0 || N.unwrap() == 0) return;
     constexpr auto kWorkersPerBlock = kBlockSize / device::copy_lanes_per_worker<kUnroll>();
     const auto num_blocks = std::min(div_ceil(length, kWorkersPerBlock), kBlockQuota);
     const auto params = HicacheKernelParams{
@@ -577,6 +580,7 @@ struct HiCacheKernel {
     const auto cache_dst_stride = static_cast<int64_t>(M.unwrap() * dtype_size);
     const auto use_int32 = indices_dtype.unwrap().bits == 32;
 
+    if (length == 0) return;
     constexpr auto kWorkersPerBlock = kBlockSize / device::copy_lanes_per_worker<kUnroll>();
     const auto num_blocks = std::min(div_ceil(length, kWorkersPerBlock), kBlockQuota);
     const auto params = HicacheKernelParams{
@@ -627,6 +631,7 @@ struct HiCacheKernel {
     const auto use_int32 = dtype_.unwrap().bits == 32;
     const auto device = device_.unwrap();
 
+    if (length == 0 || N.unwrap() == 0) return;
     constexpr auto kWorkersPerBlock = kBlockSize / device::copy_lanes_per_worker<kUnroll>();
     const auto num_blocks = std::min(div_ceil(length, kWorkersPerBlock), kBlockQuota);
     const auto params = HicacheKernelParams{

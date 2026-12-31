@@ -7,6 +7,9 @@ from sglang.kernels.ops.kvcache.hicache import (
     can_use_hicache_jit_kernel,
     can_use_page_unified_load_back_jit_kernel,
     can_use_write_back_jit_kernel,
+    transfer_hicache_all_layer,
+    transfer_hicache_all_layer_mla,
+    transfer_hicache_one_layer,
     transfer_hicache_one_layer_mla,
     transfer_hicache_one_layer_mla_page_unified_lf,
     transfer_hicache_one_layer_page_unified_lf,
@@ -512,6 +515,64 @@ def test_hicache_transfer_mla(layout: str, element_dim: int) -> None:
         _copy_tensor_with_offset(device_pool.kv_buffer[layer_id], layer_id)
 
     _run_transfer_roundtrip(device_pool, host_pool, layout)
+
+
+@pytest.mark.parametrize("page_size", [None, 3])
+def test_hicache_zero_length_transfers_are_noop(page_size: int | None) -> None:
+    """Zero-row transfers must return without launching a zero-block grid."""
+    empty = torch.empty(0, dtype=torch.int64, device=DEVICE)
+    mha_dim = MHA_ELEMENT_DIMS[0]
+    row_bytes = mha_dim * 2
+    k_src = torch.ones((4, mha_dim), dtype=torch.bfloat16, pin_memory=True)
+    v_src = torch.full((4, mha_dim), 2.0, dtype=torch.bfloat16, pin_memory=True)
+    k_dst = torch.full((4, mha_dim), -1.0, dtype=torch.bfloat16, device=DEVICE)
+    v_dst = torch.full((4, mha_dim), -2.0, dtype=torch.bfloat16, device=DEVICE)
+    k_ptr_src = torch.tensor([int(k_src.data_ptr())], dtype=torch.uint64, device=DEVICE)
+    v_ptr_src = torch.tensor([int(v_src.data_ptr())], dtype=torch.uint64, device=DEVICE)
+    k_ptr_dst = torch.tensor([int(k_dst.data_ptr())], dtype=torch.uint64, device=DEVICE)
+    v_ptr_dst = torch.tensor([int(v_dst.data_ptr())], dtype=torch.uint64, device=DEVICE)
+
+    transfer_hicache_one_layer(
+        k_dst, v_dst, empty, k_src, v_src, empty, page_size=page_size
+    )
+    transfer_hicache_all_layer(
+        k_ptr_dst,
+        v_ptr_dst,
+        empty,
+        k_ptr_src,
+        v_ptr_src,
+        empty,
+        kv_cache_src_stride_bytes=row_bytes,
+        kv_cache_dst_stride_bytes=row_bytes,
+        page_size=page_size,
+    )
+
+    mla_dim = MLA_ELEMENT_DIMS[0]
+    mla_bytes = mla_dim * 2
+    mla_src = torch.ones((4, mla_dim), dtype=torch.bfloat16, pin_memory=True)
+    mla_dst = torch.full((4, mla_dim), -3.0, dtype=torch.bfloat16, device=DEVICE)
+    mla_ptr_src = torch.tensor(
+        [int(mla_src.data_ptr())], dtype=torch.uint64, device=DEVICE
+    )
+    mla_ptr_dst = torch.tensor(
+        [int(mla_dst.data_ptr())], dtype=torch.uint64, device=DEVICE
+    )
+
+    transfer_hicache_one_layer_mla(mla_dst, empty, mla_src, empty, page_size=page_size)
+    transfer_hicache_all_layer_mla(
+        mla_ptr_dst,
+        empty,
+        mla_ptr_src,
+        empty,
+        cache_src_stride_bytes=mla_bytes,
+        cache_dst_stride_bytes=mla_bytes,
+        page_size=page_size,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.all(k_dst == -1.0)
+    assert torch.all(v_dst == -2.0)
+    assert torch.all(mla_dst == -3.0)
 
 
 # DSA indexer host pool: one uint8 row per page, 132 B per token for the fp8
