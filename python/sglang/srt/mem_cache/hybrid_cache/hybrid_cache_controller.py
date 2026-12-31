@@ -578,7 +578,7 @@ class HybridCacheController(BaseHiCacheController):
                 self.pp_prefetch_command_group = None
             raise
 
-        if storage_backend == "mooncake":
+        if self._uses_pieceput_attach(storage_backend):
             return
 
         if (
@@ -592,6 +592,9 @@ class HybridCacheController(BaseHiCacheController):
                 storage_backend,
             )
 
+        # super() already registered unified sidecar pools before starting workers.
+        if self._has_unified_sidecars(self.storage_config):
+            return
         for entry in host_pools or []:
             self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
         self.storage_backend.on_host_pools_registered()
@@ -620,6 +623,15 @@ class HybridCacheController(BaseHiCacheController):
             # Sidecars added after attach (e.g. the DFLASH draft) miss the
             # attach-time DCP check.
             check_dcp_l3_extra_pool(entry, self.storage_host_pool)
+        if storage_attached and self.storage_config.unified_suffixes is not None:
+            # Adding a sidecar would change the anchor's namespace mid-attach.
+            raise NotImplementedError(
+                "Unified KV sidecars must be present when storage is attached."
+            )
+        # Startup prepared only the pools present then; reject or build this one
+        # before it joins the group.
+        if self.io_backend == "direct_kernel":
+            entry.host_pool.prepare_io_backend(self.io_backend)
         self.mem_pool_host.add_entry(entry)
         if not entry.is_primary_index_anchor:
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())

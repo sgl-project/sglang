@@ -1049,8 +1049,17 @@ def prepare(transformer: torch.nn.Module, config: "CacheDitConfig", sp_group: An
         if mode not in _VALID_MODALITY_CALIBRATORS:
             choices = sorted(_VALID_MODALITY_CALIBRATORS - {None})
             raise ValueError(f"Unsupported {name} {mode!r}; expected one of {choices}.")
-    if sp_group is None and transformer.size > 1:
-        return transformer.group
+    ring_size = int(getattr(transformer, "ring_size", 1))
+    if ring_size > 1 and (
+        config.audio_never_skip or config.modality_audio_calibrator == "never_skip"
+    ):
+        raise ValueError(
+            "MAGI-2 Cache-DiT audio_never_skip is not supported with "
+            f"ring_degree={ring_size} > 1"
+        )
+    sp_size = int(getattr(transformer, "sp_size", transformer.size))
+    if sp_group is None and sp_size > 1:
+        return getattr(transformer, "sp_group", transformer.group)
     return sp_group
 
 
@@ -1085,6 +1094,11 @@ def release_cache_step_buffers(transformer: torch.nn.Module) -> None:
     decoding and the next request's reference/text-encoding stages while
     preserving ``cached_steps`` telemetry and mounted Cache-DiT hooks.
     """
+    # Adaptive RDT owns snapshots outside the Cache-DiT contexts.
+    adaptive_rdt = getattr(transformer, "_adaptive_rdt", None)
+    if adaptive_rdt is not None:
+        adaptive_rdt.reset()
+
     asym_ctrl = getattr(transformer, "_sglang_asym_cache_controller", None)
     if asym_ctrl is not None:
         asym_ctrl.end_forward()
