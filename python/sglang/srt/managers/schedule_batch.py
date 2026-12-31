@@ -1381,23 +1381,39 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self,
         reqs_to_exclude: Optional[Union[Req, List[Req]]] = None,
         keep_indices: Optional[List[int]] = None,
-    ):
+        *,
+        skip_finishing_decode: bool = False,
+    ) -> bool:
+        """Filter rows and report whether a final token is still in flight."""
         strip_beam_tail(self)
+        finishing = False
         if keep_indices is None:
             if isinstance(reqs_to_exclude, Req):
                 reqs_to_exclude = [reqs_to_exclude]
-            elif reqs_to_exclude is None:
-                reqs_to_exclude = []
-            keep_indices = [
-                i
-                for i in range(len(self.reqs))
-                if not self.reqs[i].finished()
-                and not beam_launch_complete(self.reqs[i])
-                and self.reqs[i] not in reqs_to_exclude
-            ]
-            unchanged = len(keep_indices) == len(self.reqs)
-        else:
-            unchanged = keep_indices == list(range(len(self.reqs)))
+            for i, req in enumerate(self.reqs):
+                if (
+                    skip_finishing_decode
+                    and req.inflight_steps > 0
+                    and req.beam_group is None
+                    and req.next_output_finishes_by_length()
+                ):
+                    finishing = True
+                elif (
+                    not req.finished()
+                    and not beam_launch_complete(req)
+                    and (not reqs_to_exclude or req not in reqs_to_exclude)
+                ):
+                    if keep_indices is not None:
+                        keep_indices.append(i)
+                    continue
+
+                # Materialize the surviving prefix only on the first removal.
+                if keep_indices is None:
+                    keep_indices = list(range(i))
+            if keep_indices is None and self.reqs:
+                return False
+        elif self.reqs and keep_indices == list(range(len(self.reqs))):
+            return False
 
         if keep_indices is None or len(keep_indices) == 0:
             # Filter out all requests. Stale tensors are left as-is: is_empty()
@@ -1409,11 +1425,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.decode_rows = None
             self.return_hidden_states = False
             self.return_hidden_states_mode = CaptureHiddenMode.NULL
-            return
-
-        if unchanged:
-            # No need to filter
-            return
+            return finishing
 
         keep_indices_device = direct_load_back_ints_to_device(
             keep_indices, self.device, non_blocking=True
@@ -1462,6 +1474,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 new_indices=keep_indices_device,
                 new_indices_cpu=keep_indices,
             )
+
+        return finishing
 
     def sort_longest_kv_first(self) -> None:
         """Reorder the rows longest KV first. The stable sort keeps equal

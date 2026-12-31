@@ -6507,9 +6507,9 @@ class Scheduler(
             # is_prefill_only batch; mixing would sample them.
             and not any(r.is_prefill_only for r in new_batch.reqs)
         ):
-            finishing_reqs = self._reqs_finishing_inflight(running_batch)
-            running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
-            if finishing_reqs:
+            if running_batch.filter_batch(
+                skip_finishing_decode=self.enable_skip_finishing_decode
+            ):
                 running_batch.batch_is_full = False
             # The prefill admitted above may leave no KV room for the decode
             # rows. They then sit out this step and decode on the next decode
@@ -6694,18 +6694,6 @@ class Scheduler(
         if forward_steps is not None:
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
 
-    def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
-        """Requests whose step in flight commits their last output by length."""
-        if not self.enable_skip_finishing_decode:
-            return []
-        return [
-            req
-            for req in batch.reqs
-            if req.inflight_steps > 0
-            and req.beam_group is None
-            and req.next_output_finishes_by_length()
-        ]
-
     def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
         """Update the running decoding batch in place; None skips decode this step."""
         update = self._try_update_running_batch(batch)
@@ -6720,8 +6708,9 @@ class Scheduler(
     ) -> ScheduleBatch | DecodePressure | None:
         initial_bs = batch.batch_size()
 
-        finishing_reqs = self._reqs_finishing_inflight(batch)
-        batch.filter_batch(reqs_to_exclude=finishing_reqs)
+        finishing_inflight = batch.filter_batch(
+            skip_finishing_decode=self.enable_skip_finishing_decode
+        )
         if batch.is_empty():
             batch.batch_is_full = False
             return batch
@@ -6730,7 +6719,7 @@ class Scheduler(
             # Retained document windows yield to running requests before retraction.
             self.uocr_runtime.free_for_decode(batch)
         kv_full = not batch.check_decode_mem()
-        if kv_full and finishing_reqs:
+        if kv_full and finishing_inflight:
             # The queued result frees the finishing requests' KV at the end of
             # this step; decode the rest next step instead of retracting them.
             batch.batch_is_full = False
