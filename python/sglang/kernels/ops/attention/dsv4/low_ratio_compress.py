@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Optional, Union
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -32,6 +33,13 @@ if TYPE_CHECKING:
 
 @cache_once
 def _jit_c1_module(head_dim: int, rope_dim: int, page_size: int, layout: KVLayout):
+    arch = current_arch()
+    if (
+        arch.hip is not None
+        and layout is not KVLayout.V4
+        and "gfx95" not in arch.hip.gcn_arch
+    ):
+        raise RuntimeError("V4.1 KV stores on HIP require gfx950")
     args = make_cpp_args(
         head_dim,
         rope_dim,
@@ -114,6 +122,13 @@ def _jit_c2_module(
     page_size: int,
     layout: KVLayout,
 ) -> Module:
+    arch = current_arch()
+    if (
+        arch.hip is not None
+        and layout is not KVLayout.V4
+        and "gfx95" not in arch.hip.gcn_arch
+    ):
+        raise RuntimeError("V4.1 KV stores on HIP require gfx950")
     args = make_cpp_args(
         head_dim,
         rope_dim,

@@ -13,12 +13,12 @@ from typing import List, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.low_ratio_compress import (
     c2_decode_norm_rope_store,
     c2_prefill_norm_rope_store,
 )
-from sglang.srt.utils import is_cuda
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -38,7 +38,10 @@ SLOT_BASE = 64
 
 
 def _fused_c2_device() -> bool:
-    return is_cuda() and torch.cuda.get_device_capability()[0] in (9, 10)
+    arch = current_arch()
+    return arch.cuda is not None or (
+        arch.hip is not None and "gfx95" in arch.hip.gcn_arch
+    )
 
 
 class Stream:
@@ -72,7 +75,10 @@ def _row_tensors(rows: List[Tuple[int, int]], pad: int):
     req = [r for r, _ in rows] + [0] * pad
     pos = [p for _, p in rows] + [0] * pad
     loc = [SLOT_BASE * (1 + r) + p for r, p in rows] + [0] * pad
-    to = lambda v, d: torch.tensor(v, device="cuda", dtype=d)
+
+    def to(v, d):
+        return torch.tensor(v, device="cuda", dtype=d)
+
     return to(req, torch.int64), to(pos, torch.int32), to(loc, torch.int32)
 
 
@@ -168,7 +174,9 @@ class TestC2PrefillRing(CustomTestCase):
             )
         return caches, latents
 
-    @unittest.skipUnless(_fused_c2_device(), "the c2 JIT kernels need SM90 or SM100")
+    @unittest.skipUnless(
+        _fused_c2_device(), "the c2 JIT kernels need CUDA or HIP gfx950"
+    )
     def test_chunked_extend_matches_decode(self):
         # Request 0 starts even, request 1 odd and spans more rows than the ring,
         # request 2 odd with a single row in its first chunk.
