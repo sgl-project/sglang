@@ -276,7 +276,12 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
         every other path computes normally and copies."""
         return self._apply_weights(layer, x, bias, output)
 
-    def _block_fp8_linear_into(self, output: Optional[torch.Tensor], **kwargs):
+    def _block_fp8_linear_into(
+        self, layer: torch.nn.Module, output: Optional[torch.Tensor], **kwargs
+    ):
+        # Set only when the linear is aiter_w8a8_block_fp8_linear, which takes the flag.
+        if getattr(layer, "aiter_bpreshuffled", False):
+            kwargs["bpreshuffled"] = True
         if output is None:
             return self.w8a8_block_fp8_linear(**kwargs)
         fn = self.w8a8_block_fp8_linear
@@ -305,6 +310,7 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             # [M, K / block_k]) from the fused all-reduce epilogue
             # (layers/communication/gemma4_ar_fusion.py).
             return self._block_fp8_linear_into(
+                layer,
                 output,
                 input=x[0],
                 weight=layer.weight,
@@ -350,6 +356,7 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             )
         if self.weight_block_size is not None:
             return self._block_fp8_linear_into(
+                layer,
                 output,
                 input=x,
                 weight=layer.weight,
