@@ -305,11 +305,23 @@ def get_default_config(
                 # BM16 is fastest through 1,024 rows; BM32 wins at 2,048 and
                 # 4,096 rows. Keep the generic tiles above for larger prefills
                 # and all other shapes.
-                config.update(
-                    BLOCK_SIZE_M=16 if M <= 1024 else 32,
-                    BLOCK_SIZE_N=64,
-                    GROUP_SIZE_M=1,
-                )
+                if M <= 4:
+                    # Small verify/decode rows: narrower tiles and BK64 reuses
+                    # each 128-wide weight scale across two K tiles.
+                    config.update(
+                        BLOCK_SIZE_M=16,
+                        BLOCK_SIZE_N=32,
+                        BLOCK_SIZE_K=64,
+                        GROUP_SIZE_M=1,
+                        num_warps=2,
+                        num_stages=1,
+                    )
+                else:
+                    config.update(
+                        BLOCK_SIZE_M=16 if M <= 1024 else 32,
+                        BLOCK_SIZE_N=64,
+                        GROUP_SIZE_M=1,
+                    )
     else:
         config = {
             "BLOCK_SIZE_M": 64,

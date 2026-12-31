@@ -145,19 +145,67 @@ class TestGfx115BlockFp8DefaultConfig(CustomTestCase):
         )
 
     def test_measured_row_bands_apply_to_both_gemms(self):
+        small_row = {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 2,
+            "num_stages": 1,
+        }
+        bands = (
+            (1, small_row),
+            (4, small_row),
+            (
+                5,
+                {
+                    "BLOCK_SIZE_M": 16,
+                    "BLOCK_SIZE_N": 64,
+                    "BLOCK_SIZE_K": 128,
+                    "GROUP_SIZE_M": 1,
+                    "num_warps": 4,
+                    "num_stages": (2 if fused_moe_triton_config._is_hip else 3),
+                },
+            ),
+            (
+                1024,
+                {
+                    "BLOCK_SIZE_M": 16,
+                    "BLOCK_SIZE_N": 64,
+                    "BLOCK_SIZE_K": 128,
+                    "GROUP_SIZE_M": 1,
+                    "num_warps": 4,
+                    "num_stages": (2 if fused_moe_triton_config._is_hip else 3),
+                },
+            ),
+            (
+                1025,
+                {
+                    "BLOCK_SIZE_M": 32,
+                    "BLOCK_SIZE_N": 64,
+                    "BLOCK_SIZE_K": 128,
+                    "GROUP_SIZE_M": 1,
+                    "num_warps": 4,
+                    "num_stages": (2 if fused_moe_triton_config._is_hip else 3),
+                },
+            ),
+            (
+                8192,
+                {
+                    "BLOCK_SIZE_M": 32,
+                    "BLOCK_SIZE_N": 64,
+                    "BLOCK_SIZE_K": 128,
+                    "GROUP_SIZE_M": 1,
+                    "num_warps": 4,
+                    "num_stages": (2 if fused_moe_triton_config._is_hip else 3),
+                },
+            ),
+        )
         with mock.patch.object(fused_moe_triton_config, "_is_gfx115", True):
             for e in (256, 257):
-                for m, block_m in ((1, 16), (1024, 16), (1025, 32), (8192, 32)):
+                for m, expected in bands:
                     with self.subTest(e=e, m=m):
                         up, (down, _) = self._resolve(m=m, e=e)
-                        expected = {
-                            "BLOCK_SIZE_M": block_m,
-                            "BLOCK_SIZE_N": 64,
-                            "BLOCK_SIZE_K": 128,
-                            "GROUP_SIZE_M": 1,
-                            "num_warps": 4,
-                            "num_stages": (2 if fused_moe_triton_config._is_hip else 3),
-                        }
                         self.assertEqual(up, expected)
                         # Without a _down.json, fused_experts_impl uses the up
                         # config for the second GEMM (`down_config or config`).

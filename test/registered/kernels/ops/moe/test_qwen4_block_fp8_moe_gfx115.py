@@ -114,7 +114,7 @@ class TestQwen4BlockFp8MoeGfx115(CustomTestCase):
 
     def test_tuned_tiles_match_generic_block_fp8(self):
         for e, topk in ((256, 8), (257, 9)):
-            for m in (1, 128, 2048):
+            for m in (1, 4, 128, 2048):
                 with self.subTest(e=e, m=m):
                     inputs = self._inputs(m, e, topk)
                     expected = self._run(inputs, e, gfx115=False)
