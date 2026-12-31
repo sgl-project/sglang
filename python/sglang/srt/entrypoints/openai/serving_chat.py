@@ -188,6 +188,7 @@ from sglang.srt.parser.response_template import (
     tool_close_tokens,
 )
 from sglang.srt.parser.template_detection import (
+    ReasoningToggleConfig,
     detect_inline_system_support,
     is_qwen4_checkpoint,
 )
@@ -756,6 +757,31 @@ class _InlineThinkSplitter:
                 return text[:pos], ""
             pos = text.find(self._end_first, pos + 1)
         return text, ""
+
+
+def _template_thinking_enabled(
+    request: ChatCompletionRequest, config: ReasoningToggleConfig
+) -> bool:
+    if config.special_case == "always":
+        return True
+
+    if config.special_case == "mistral":
+        return (
+            request.reasoning_effort is not None and request.reasoning_effort != "none"
+        )
+
+    if config.toggle_param is None or config.default_enabled is None:
+        return False
+
+    if config.default_enabled:
+        return (
+            not request.chat_template_kwargs
+            or request.chat_template_kwargs.get(config.toggle_param) is not False
+        )
+    return (
+        request.chat_template_kwargs is not None
+        and request.chat_template_kwargs.get(config.toggle_param) is True
+    )
 
 
 class OpenAIServingChat(OpenAIServingBase):
@@ -2485,7 +2511,8 @@ class OpenAIServingChat(OpenAIServingBase):
         pre-rendered input_ids with single placeholder ids and leave the text
         empty; pass those through rather than re-tokenizing an empty prompt.
         """
-        # Lossy tokenizers must preserve control-token IDs. Media usually needs text
+        # Lossy tokenizers must preserve control-token IDs, and the text-only VLM
+        # fast path leaves processed_messages.prompt empty. Media usually needs text
         # expansion; Qwen4 processors and mistral-common image placeholders can be
         # expanded from IDs.
         has_media = (
@@ -2508,7 +2535,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     audio_data=processed_messages.audio_data,
                 )
             )
-        )
+        ) or self._can_reuse_text_only_prompt_ids(processed_messages, is_multimodal)
         if (
             is_multimodal
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
@@ -2681,9 +2708,7 @@ class OpenAIServingChat(OpenAIServingBase):
         )
 
         # Handle single vs multiple requests
-        if request.input_ids is not None or self._can_reuse_text_only_prompt_ids(
-            processed_messages, is_multimodal
-        ):
+        if request.input_ids is not None:
             prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
         else:
             prompt_key, prompt_value = self._engine_prompt(
@@ -3428,12 +3453,20 @@ class OpenAIServingChat(OpenAIServingBase):
                         )
                 if tool_call_constraint is None:
                     if parser.uses_full_assistant_constraint():
-                        enable_thinking = (request.chat_template_kwargs or {}).get(
-                            "enable_thinking"
-                        )
-                        constraint_thinking_mode = (
-                            True if enable_thinking is None else bool(enable_thinking)
-                        )
+                        config = self.template_manager.reasoning_config
+                        if config is None:
+                            enable_thinking = (request.chat_template_kwargs or {}).get(
+                                "enable_thinking"
+                            )
+                            constraint_thinking_mode = (
+                                True
+                                if enable_thinking is None
+                                else bool(enable_thinking)
+                            )
+                        else:
+                            constraint_thinking_mode = _template_thinking_enabled(
+                                request, config
+                            )
                     else:
                         constraint_thinking_mode = xgrammar_reasoning
                     tool_call_constraint = self._tool_call_constraint(
@@ -5646,27 +5679,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             return False
 
-        if config.special_case == "always":
-            return True
-
-        if config.special_case == "mistral":
-            return (
-                request.reasoning_effort is not None
-                and request.reasoning_effort != "none"
-            )
-
-        if config.toggle_param is None or config.default_enabled is None:
-            return False
-
-        if config.default_enabled:
-            return (
-                not request.chat_template_kwargs
-                or request.chat_template_kwargs.get(config.toggle_param) is not False
-            )
-        return (
-            request.chat_template_kwargs is not None
-            and request.chat_template_kwargs.get(config.toggle_param) is True
-        )
+        return _template_thinking_enabled(request, config)
 
     def _continued_tool_call(self, request: ChatCompletionRequest) -> str:
         """Recover a native opening, not a quoted example or an earlier turn."""

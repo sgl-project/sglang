@@ -752,5 +752,87 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self.assertFalse(self.publisher._pending_replays)
 
 
+class TestMultiNodeKvEventsHostGather(CustomTestCase):
+    """Per-DP-rank host resolution and collective gathering for multi-node ZMQ."""
+
+    def test_resolve_advertise_host_and_gather_dp_rank_hosts(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.disaggregation.kv_events import (
+            gather_kv_events_dp_rank_hosts,
+            resolve_kv_events_advertise_host,
+        )
+        from sglang.srt.server_args import ServerArgs
+        from sglang.srt.utils.network import parse_peer_host_port
+
+        self.assertEqual(parse_peer_host_port("fd00::2"), ("fd00::2", 80))
+        self.assertEqual(parse_peer_host_port("[fd00::1]:20000"), ("fd00::1", 20000))
+        with patch(
+            "sglang.srt.disaggregation.kv_events.get_local_ip_auto",
+            return_value="[fd00::2%eth0]",
+        ):
+            self.assertEqual(
+                resolve_kv_events_advertise_host(
+                    "[fd00::1]:20000", endpoint_host="[::]"
+                ),
+                "[fd00::2]",
+            )
+            self.assertIsNone(
+                resolve_kv_events_advertise_host("[fd00::1]:20000", endpoint_host="*")
+            )
+
+        args = ServerArgs(
+            model_path="dummy",
+            attn_dp_size=2,
+            tp_size=4,
+            nnodes=2,
+            page_size=64,
+            kv_events_config='{"publisher": "zmq", "endpoint": "tcp://*:34720"}',
+            load_publish_endpoint="auto",
+        )
+        seen = []
+        parallel = SimpleNamespace(
+            pp_rank=0,
+            attn_tp_rank=0,
+            attn_cp_rank=0,
+            attn_dp_size=2,
+            attn_dp_rank=0,
+            dp_rank=None,
+            tp_rank=0,
+            nnodes=2,
+            node_rank=0,
+            dist_init_addr="192.0.2.9:20000",
+            tp_group=SimpleNamespace(
+                all_gather_object=lambda local: (
+                    seen.append(local) or [local, (1, "192.0.2.23", 1)]
+                )
+            ),
+        )
+        with (
+            patch(
+                "sglang.srt.disaggregation.kv_events.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.disaggregation.kv_events.get_observability",
+                return_value=SimpleNamespace(kv_events_config=args.kv_events_config),
+            ),
+            patch(
+                "sglang.srt.disaggregation.kv_events.get_exec",
+                return_value=SimpleNamespace(moe=SimpleNamespace(is_ep_joiner=False)),
+            ),
+            patch(
+                "sglang.srt.disaggregation.kv_events.resolve_kv_events_advertise_host",
+                return_value="192.0.2.9",
+            ),
+        ):
+            self.assertEqual(
+                gather_kv_events_dp_rank_hosts(args), ["192.0.2.9", "192.0.2.23"]
+            )
+            self.assertEqual(seen, [(0, "192.0.2.9", 0)])
+            parallel.nnodes = 1
+            self.assertIsNone(gather_kv_events_dp_rank_hosts(args))
+
+
 if __name__ == "__main__":
     unittest.main()

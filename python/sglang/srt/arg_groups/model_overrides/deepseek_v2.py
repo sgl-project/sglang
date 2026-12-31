@@ -126,7 +126,7 @@ def _reject_unsupported_hyv4_flash_parallelism(cfg: Any, model_arch: str) -> Non
         )
 
 
-def _dsa_dcp_overrides(cfg: Any) -> dict:
+def _dsa_dcp_overrides(cfg: Any, *, glm_loop: bool = False) -> dict:
     if cfg.dcp_size <= 1:
         return {}
     if cfg.enable_hisparse:
@@ -134,7 +134,11 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
     platform = get_platform()
     if cfg.enable_hierarchical_cache and not platform.is_hip:
         raise ValueError("DSA DCP supports HiCache only on ROCm.")
-    if cfg.disaggregation_mode != "null" and not platform.is_npu:
+    if (
+        cfg.disaggregation_mode != "null"
+        and not platform.is_npu
+        and not (glm_loop and envs.SGLANG_GLM_LOOP_DCP.get())
+    ):
         raise ValueError("DSA DCP does not support PD disaggregation.")
     if cfg.speculative_eagle_topk not in (None, 1):
         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
@@ -209,6 +213,7 @@ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
     "PixtralForConditionalGeneration",
     "GlmMoeDsaForCausalLM",
     "Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration",
     "HYV4ForCausalLM",
     "HYV4ForCausalLMNextN",
     "HYV4VLForConditionalGeneration",
@@ -277,7 +282,11 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
         if not dsa_supports_dense_attention(hf_config):
             overrides.update(_dsa_only_attention_overrides(cfg))
         if not is_kimi_k31(hf_config):
-            overrides.update(_dsa_dcp_overrides(cfg))
+            from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+            overrides.update(
+                _dsa_dcp_overrides(cfg, glm_loop=is_glm_loop_config(hf_config))
+            )
         # Set attention backend for DeepSeek
         if is_attention_backend_not_set(cfg):
             overrides["attention_backend"] = "dsa"
@@ -306,15 +315,20 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                 # Interleave can shard attention heads within each CP rank.
                 # Keep an explicit CP width; default to attention TP1 as before.
                 # Zigzag still requires attention TP1.
+                cp_strategy = cfg.cp_strategy or (
+                    "interleave"
+                    if model_arch == "GlmLoopForConditionalGeneration"
+                    else None
+                )
                 attn_cp_size = (
                     cfg.attn_cp_size
-                    if cfg.cp_strategy == "interleave" and cfg.attn_cp_size > 1
+                    if cp_strategy == "interleave" and cfg.attn_cp_size > 1
                     else cfg.tp_size // cfg.attn_dp_size
                 )
                 overrides["attn_cp_size"] = attn_cp_size
                 logger.warning(
                     "Enabled DSA context parallel: "
-                    f"strategy={cfg.cp_strategy}, attn_dp_size={cfg.attn_dp_size}, "
+                    f"strategy={cp_strategy}, attn_dp_size={cfg.attn_dp_size}, "
                     f"moe_dense_tp_size={overrides.get('moe_dense_tp_size', cfg.moe_dense_tp_size)}, "
                     f"ep_size={overrides.get('ep_size', cfg.ep_size)}, tp_size={cfg.tp_size}, "
                     f"attn_cp_size={attn_cp_size}, "

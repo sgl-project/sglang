@@ -8,7 +8,7 @@ import os
 import threading
 import time
 import weakref
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 import msgspec
 import numpy as np
@@ -131,6 +131,9 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
+)
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    get_mooncake_tcp_queued_transfers_per_peer,
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
@@ -283,6 +286,35 @@ def _uses_flat_entry_layout(
     return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
+def _sync_batch_descriptor_bound(*, num_senders: int) -> int:
+    # Concurrent senders split one peer's Mooncake TCP queue; never 0, which
+    # max_transfer_batch_descriptors reads as unbounded.
+    return max(1, get_mooncake_tcp_queued_transfers_per_peer() // num_senders)
+
+
+def _bounded_copy_batches(copies: List[Copy], max_ranges: int) -> Iterator[List[Copy]]:
+    # Each batch drains before the next is submitted, so concurrent senders
+    # never hold more than their share of the peer's Mooncake admission queue.
+    if max_ranges <= 0 or sum(len(c.ranges) for c in copies) <= max_ranges:
+        yield copies
+        return
+    batch, room = [], max_ranges
+    for c in copies:
+        start = 0
+        while start < len(c.ranges):
+            take = min(room, len(c.ranges) - start)
+            batch.append(
+                Copy(src=c.src, dst=c.dst, ranges=c.ranges[start : start + take])
+            )
+            start += take
+            room -= take
+            if room == 0:
+                yield batch
+                batch, room = [], max_ranges
+    if batch:
+        yield batch
+
+
 def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
     """Entries a pool that pairs by position registers for num_layers layers when
     it holds nothing but each layer's K and V (one region with MLA)."""
@@ -298,6 +330,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # Descriptors per synchronous Mooncake batch; 0 sends a transfer as one batch.
+    # The prefill role, the only sender, bounds it in __init__.
+    max_transfer_batch_descriptors = 0
 
     def __init__(
         self,
@@ -405,6 +440,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             if transfer_thread_pool_size is None:
                 transfer_thread_pool_size = min(max(4, int(0.5 * cpu_count) // 8), 12)
+            # At most this many threads send at once: the workers or their executors.
+            self.max_transfer_batch_descriptors = _sync_batch_descriptor_bound(
+                num_senders=transfer_thread_pool_size
+            )
             transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
             self.transfer_queues: List[FastQueue] = [
                 FastQueue() for _ in range(transfer_queue_size)
@@ -936,17 +975,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """Write `copies` to a decode peer through the transport; 0 on success."""
         if not any(len(c.ranges) for c in copies):
             return 0
-        result = self.transport.status_all(
-            self.transport.write_all(peer.remote, copies)
-        )
-        if result.status is not Status.DONE:
-            logger.error(
-                "Transfer to session %s did not complete (%s): %s",
-                peer.session_id,
-                result.status.name,
-                result.reason,
+        for batch in _bounded_copy_batches(copies, self.max_transfer_batch_descriptors):
+            result = self.transport.status_all(
+                self.transport.write_all(peer.remote, batch)
             )
-            return -1
+            if result.status is not Status.DONE:
+                logger.error(
+                    "Transfer to session %s did not complete (%s): %s",
+                    peer.session_id,
+                    result.status.name,
+                    result.reason,
+                )
+                return -1
         return 0
 
     def _send_raw_blocks(self, session_id: str, transfer_blocks) -> int:
@@ -1180,7 +1220,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         num_entries = len(self.kv_args.kv_item_lens)
         dst_item_lens: List[Optional[int]]
-        if is_npu() and layout.kv_item_lens:
+        glm_global_pages = (
+            envs.SGLANG_GLM_LOOP_DCP.get()
+            and self.is_mla_backend
+            and StateType.SWA in self.kv_args.state_types
+        )
+        if (is_npu() or glm_global_pages) and layout.kv_item_lens:
             if self.kv_args.kv_layer_ids or layout.kv_layer_ids:
                 dst_indices = resolve_dcp_dst_entry_indices(
                     self.kv_args.kv_layer_ids,
@@ -1801,11 +1846,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         if not get_memory().enable_unified_memory:
             return
-        if dst_attn_tp_size is not None and self.attn_tp_size != dst_attn_tp_size:
+        if (
+            dst_attn_tp_size is not None
+            and self.attn_tp_size != dst_attn_tp_size
+            and not self.is_mla_backend
+        ):
             # The unified mamba state ships as one whole-slot envelope with no
             # per-tensor dims, so `_send_mamba_state_slice` cannot reslice it and
             # silently falls back to an unsliced copy. Reject here, before any KV
-            # is written, rather than in `maybe_send_extra` afterwards.
+            # is written, rather than in `maybe_send_extra` afterwards. A pool of
+            # MLA latents alone holds the same envelope on every attention TP
+            # rank, so one rank's serves any decode TP size unsliced.
             raise RuntimeError(
                 "--enable-unified-memory does not support different prefill / "
                 f"decode attention TP sizes (prefill={self.attn_tp_size}, "
@@ -1990,6 +2041,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     @property
     def _dsa_index_k_relayout(self) -> bool:
+        if (
+            envs.SGLANG_GLM_LOOP_DCP.get()
+            and self.is_mla_backend
+            and StateType.SWA in self.kv_args.state_types
+        ):
+            return False
         return not self.kv_args.dsa_index_k_replicated_on_decode
 
     def dsa_index_k_dcp_entries(self, peer: MooncakePeer) -> Optional[_DcpIndexK]:
@@ -2087,7 +2144,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         num_draft = self.kv_args.num_draft_entries
         num_target = len(src_kv_ptrs) - num_draft
 
-        plan = build_dcp_token_transfer_plan(
+        glm_global_pages = (
+            envs.SGLANG_GLM_LOOP_DCP.get()
+            and self.is_mla_backend
+            and StateType.SWA in self.kv_args.state_types
+        )
+        plan_builder = build_dcp_token_transfer_plan
+        if glm_global_pages:
+            from sglang.srt.disaggregation.common.dcp.plan import (
+                build_glm_dcp_token_transfer_plan,
+            )
+
+            plan_builder = build_glm_dcp_token_transfer_plan
+        plan = plan_builder(
             prefill_kv_indices,
             dst_kv_indices,
             physical_page_size=physical_page_size,
@@ -2100,6 +2169,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         if plan.empty():
             return 0
+        if glm_global_pages:
+            logger.debug(
+                "GLM DCP PD owner=%s/%s full_rows=%s full_bytes=%s draft_rows=%s",
+                layout.dcp_rank,
+                layout.dcp_size,
+                plan.target_src_token_indices.size,
+                plan.target_src_token_indices.size
+                * sum(dcp_token_item_lens[:num_target]),
+                plan.draft_src_token_indices.size if num_draft else 0,
+            )
 
         # Other ranks of a TP-down group come here only for their draft heads.
         skip_target = num_draft > 0 and self._skips_replicated_target_kv(layout)
@@ -2283,12 +2362,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             plan.draft_src_token_indices, plan.draft_dst_token_indices
         )
         copies, slices = [], []
+        glm_global_pages = (
+            envs.SGLANG_GLM_LOOP_DCP.get()
+            and self.is_mla_backend
+            and StateType.SWA in self.kv_args.state_types
+        )
         for entry in draft_entries:
             src_width = token_bytes[entry]
             dst_width = src_width
             if mapped_kv_item_lens:
                 draft_page_scale = self.kv_args.page_size * (
-                    1 if layout.draft_rows_dcp_collapsed else layout.dcp_size
+                    1
+                    if layout.draft_rows_dcp_collapsed or glm_global_pages
+                    else layout.dcp_size
                 )
                 dst_width, remainder = divmod(
                     mapped_kv_item_lens[entry], draft_page_scale

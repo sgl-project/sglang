@@ -93,9 +93,14 @@ def prepare_hicache_staging(
         router = pool.layer_router
         if router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None:
             prepare(router.view(IdSpaceKind.FULL))
+            # A draft with no window sub-pool (GLM LoopLM's NextN) is all full.
             prepare(
                 router.view(IdSpaceKind.SLIDING_WINDOW),
-                tuple(p.swa_kv_pool for p in packed_drafts),
+                tuple(
+                    p.swa_kv_pool
+                    for p in packed_drafts
+                    if p.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
+                ),
             )
         elif router.wrapped_view() is not None:
             prepare(router.wrapped_view(), packed_drafts, sidecar=sidecar)

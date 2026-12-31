@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.configs.model_config import (
     ModelConfig,
     dsa_layer_reads_shared_kv,
@@ -13,7 +14,9 @@ from sglang.srt.configs.model_config import (
     is_kimi_k31,
     is_q8_raw_fp8_nope_layout,
     mla_attention_dcp_size,
+    uses_dsa_fp8_cast_on_write,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -77,7 +80,7 @@ def should_elide_dsa_index_k(
             or memory_config.enable_unified_cache_external_linker
         )
         or get_spec().speculative_algorithm is None
-    )
+    ) and not (_is_npu and memory_config.enable_unified_cache_external_linker)
 
 
 def should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
@@ -130,6 +133,9 @@ def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
 
 
 def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) -> int:
+    if envs.SGLANG_GLM_LOOP_DCP.get() and is_glm_loop_config(hf_config):
+        # The hybrid allocator already addresses the full global slot space.
+        return 1
     execution_width = (
         mla_attention_dcp_size(hf_config, dcp_size=dcp_size, is_nextn=True)
         if use_mla_backend
@@ -225,3 +231,27 @@ def calculate_mla_kv_cache_dim(
         return fp8_ds_mla_row_width(kv_lora_rank, qk_rope_head_dim)
 
     return kv_cache_dim
+
+
+def kv_fp8_cast_on_write(hf_config) -> bool:
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    return uses_dsa_fp8_cast_on_write(hf_config) or is_glm_loop_config(hf_config)
+
+
+def calculate_swa_mla_kv_cache_dim(
+    *, model_config: ModelConfig, kv_cache_dtype: torch.dtype
+) -> int:
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    row_width = model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+    if not is_glm_loop_config(model_config.hf_config):
+        return row_width
+    full_is_packed = calculate_mla_kv_cache_dim(
+        model_config=model_config, kv_cache_dtype=kv_cache_dtype
+    ) != (model_config.kv_lora_rank + model_config.qk_rope_head_dim)
+    if full_is_packed:
+        return fp8_ds_mla_row_width(
+            model_config.swa_kv_lora_rank, model_config.swa_qk_rope_head_dim
+        )
+    return row_width

@@ -241,9 +241,23 @@ def handle_gpu_memory_settings(server_args: Any):
             )
 
     if prefill_cuda_graph_config.bs is None:
-        prefill_cuda_graph_config.bs = generate_prefill_cuda_graph_batch_sizes(
+        prefill_bs = generate_prefill_cuda_graph_batch_sizes(
             prefill_cuda_graph_config.max_bs
         )
+        # Keep backward compatibility for --layernorm-sp-min-tokens values on
+        # the previous 512-step grid above 8192 when materializing sparse buckets.
+        sp_min = cfg.layernorm_sp_min_tokens
+        if (
+            cfg.enable_layernorm_sp
+            and sp_min > 8192
+            and sp_min % 512 == 0
+            and sp_min < prefill_cuda_graph_config.max_bs
+            and sp_min not in prefill_bs
+        ):
+            prefill_bs = sorted(prefill_bs + [sp_min])
+        prefill_cuda_graph_config.bs = prefill_bs
+    elif prefill_cuda_graph_config.bs:
+        prefill_cuda_graph_config.max_bs = max(prefill_cuda_graph_config.bs)
 
     if cuda_graph_config != cfg.cuda_graph_config:
         declare_resolution(

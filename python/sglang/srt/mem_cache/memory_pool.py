@@ -5009,6 +5009,10 @@ class HybridLinearKVPool(KVCache):
         return getattr(self.full_kv_pool, "kv_scale_ue8m0", False)
 
     @property
+    def fp8_cast_on_write(self) -> bool:
+        return getattr(self.full_kv_pool, "fp8_cast_on_write", False)
+
+    @property
     def use_fp4_indexer(self) -> bool:
         return getattr(self.full_kv_pool, "use_fp4_indexer", False)
 
@@ -6604,6 +6608,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         indexpool_layer_ids: Optional[Tuple[int, ...]] = None,
         indexpool_mrope: bool = False,
         request_tail_cache: Optional[RequestTailCache] = None,
+        index_page_size: Optional[int] = None,
     ):
         if request_tail_cache is not None:
             if indexpool_layer_ids is not None:
@@ -6689,6 +6694,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
         self.index_page_size = self.page_size // index_kpool
         if dcp_replicated:
             self.index_page_size //= get_parallel().attn_dcp_size
+        if index_page_size is not None:
+            # GLM NextN replicas retain the allocator's global physical pages.
+            self.index_page_size = index_page_size
         self._index_buf_size_follows_pool = index_buf_size is None
         if index_buf_size is None:
             index_buf_size = self._index_buf_size_for(size)
