@@ -13,17 +13,94 @@ ranks, and exits with its return code.
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import signal
 import subprocess
 import sys
-from typing import Callable, List, NoReturn, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, List, NoReturn, Optional, Sequence
 
 import psutil
 import torch
+import torch.distributed as dist
+
+if TYPE_CHECKING:
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
 
 logger = logging.getLogger(__name__)
+
+_WORLD_COORD: Optional[GroupCoordinator] = None
+_NCCL_GROUP: Optional[dist.ProcessGroup] = None
+
+
+def init_world_group_once(
+    *,
+    non_default_stream: bool = True,
+    silence_logging: bool = True,
+    set_tp_group: bool = False,
+    register_atexit: bool = True,
+) -> GroupCoordinator:
+    """Initialize gloo + parallel_state world group once per torchrun worker.
+
+    Returns the initialized ``GroupCoordinator`` (whose ``.cpu_group`` is the
+    gloo group and ``.device_group`` is the world NCCL group).
+    """
+    global _WORLD_COORD
+    if _WORLD_COORD is not None and dist.is_initialized():
+        return _WORLD_COORD
+
+    import sglang.srt.distributed.parallel_state as ps
+    from sglang.srt.runtime_context import get_parallel
+
+    local_rank = int(os.environ["LOCAL_RANK"])
+    world_size = int(os.environ["WORLD_SIZE"])
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group(backend="gloo")
+    ps._WORLD = coord = ps.init_world_group(
+        ranks=list(range(world_size)),
+        local_rank=local_rank,
+        backend="nccl",
+    )
+    overrides = {"world_group": coord}
+    if set_tp_group:
+        overrides["tp_group"] = coord
+    get_parallel().override_permanently(**overrides)
+    if register_atexit:
+        atexit.register(dist.destroy_process_group)
+    if silence_logging:
+        logging.disable(logging.INFO)
+    if non_default_stream:
+        torch.cuda.set_stream(torch.cuda.Stream())
+    _WORLD_COORD = coord
+    return coord
+
+
+def init_nccl_group_once(
+    *,
+    non_default_stream: bool = True,
+    silence_logging: bool = True,
+    destroy_on_exit: bool = False,
+) -> dist.ProcessGroup:
+    """Return a standalone NCCL reference ProcessGroup, initializing world first."""
+    global _NCCL_GROUP
+    if _NCCL_GROUP is not None and dist.is_initialized():
+        return _NCCL_GROUP
+
+    init_world_group_once(
+        non_default_stream=non_default_stream,
+        silence_logging=silence_logging,
+    )
+    local_rank = int(os.environ["LOCAL_RANK"])
+    device_group = dist.new_group(
+        backend="nccl",
+        device_id=torch.device(f"cuda:{local_rank}"),
+    )
+    assert isinstance(device_group, dist.ProcessGroup)
+    if destroy_on_exit:
+        atexit.register(lambda: dist.destroy_process_group(device_group))
+    _NCCL_GROUP = device_group
+    return device_group
 
 
 def _kill_pgroup(pgid: int) -> None:

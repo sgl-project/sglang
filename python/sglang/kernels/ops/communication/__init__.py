@@ -13,6 +13,13 @@ from sglang.kernels.spec import KernelBackend
 __all__ = []
 
 register_op(
+    "communication.dspark_sharded_accept",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    target="sglang.kernels.ops.communication.dspark_sharded_accept:accept_sampling_sharded",
+)
+
+register_op(
     "communication.dcp_a2a_lse_reduce_hip",
     KernelBackend.JIT,
     spec.HIP_ONLY,
@@ -25,6 +32,7 @@ for _mod, _fns in (
         "push",
         (
             "all_reduce_residual_norm",
+            "all_reduce_residual_norm_prepushed",
             "moe_finalize_all_reduce_residual_norm",
             "moe_finalize_shared_gate_all_reduce",
             "all_reduce_mhc_post_combine_norm",
@@ -67,6 +75,7 @@ for _mod, _fn in [
     ("attn_res_collective", "attn_res_fused_pull_rs"),
     ("attn_res_collective", "attn_res_fused_direct_ag"),
     ("attn_res_collective", "attn_res_fused_lamport"),
+    ("attn_res_collective", "attn_res_fused_pull_ar"),
     ("gemm_ag", "gather_add3"),
 ]:
     register_op(f"communication.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module=_mod)

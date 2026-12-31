@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 def _jit_sm120_fp8_skinny_module() -> Module:
     import torch
 
-    if torch.cuda.get_device_capability() != (12, 0):
+    if torch.version.cuda is None or torch.cuda.get_device_capability() != (12, 0):
         raise RuntimeError("KDA FP8 skinny GEMM requires CUDA SM120")
     return load_jit(
         "kda_sm120_fp8_skinny_gemm",
