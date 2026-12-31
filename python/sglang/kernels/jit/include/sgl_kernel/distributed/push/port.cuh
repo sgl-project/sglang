@@ -99,20 +99,26 @@ struct PollPort {
         pending |= Lamport::has_pos_zero(vec[i].data());
       }
     } while (pending);
-    // x * 1 + acc is exact up to the one rounding of the add, so the mixed-precision FMA gives the bits of an
-    // fp32 add without converting each bf16 value first
-    Vec out;
+    return reduce_rank_order(vec);
+  }
+
+  /// Like `wait_reduce`, using `self_vec` directly for `self_rank` without polling its slot.
+  SGL_DEVICE Vec wait_reduce_except(uint32_t self_rank, uint32_t vid, const Vec& self_vec) const {
+    static_assert(std::is_same_v<T, bf16_t>, "the sum uses bf16 x bf16 -> fp32 FMAs");
+    Vec vec[kWorldSize];
+    vec[self_rank] = self_vec;
+    bool pending;
+    do {
+      pending = false;
 #pragma unroll
-    for (uint32_t j = 0; j < kVecPairs<T>; ++j) {
-      auto acc = cast<fp32x2_t>(vec[0][j]);
-#pragma unroll
-      for (uint32_t i = 1; i < kWorldSize; ++i) {
-        acc.x = math::fma_f32_bf16(vec[i][j].x, bf16_t{1.0f}, acc.x);
-        acc.y = math::fma_f32_bf16(vec[i][j].y, bf16_t{1.0f}, acc.y);
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        if (i != self_rank) {
+          ptx::ld_relaxed_16B(vec[i], m_round + i * m_slot_bytes, vid);
+          pending |= Lamport::has_pos_zero(vec[i].data());
+        }
       }
-      out[j] = cast<packed_t<T>>(acc);
-    }
-    return out;
+    } while (pending);
+    return reduce_rank_order(vec);
   }
 
   /// Spins until vector `vid` of rank `src` has arrived in its slot (2-shot: the owner's reduced vector).
@@ -141,7 +147,32 @@ struct PollPort {
     }
   }
 
+  /// Restores the empty marker of vector `vid` in every slot except `skip`.
+  SGL_DEVICE void reset_except(uint32_t skip, uint32_t vid) const {
+    Vec zero;
+    Lamport::fill_pos_zero(zero.data());
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      if (i != skip) ptx::st_global_16B(zero, m_round + i * m_slot_bytes, vid);
+    }
+  }
+
  private:
+  SGL_DEVICE static Vec reduce_rank_order(const Vec (&vec)[kWorldSize]) {
+    Vec out;
+#pragma unroll
+    for (uint32_t j = 0; j < kVecPairs<T>; ++j) {
+      auto acc = cast<fp32x2_t>(vec[0][j]);
+#pragma unroll
+      for (uint32_t i = 1; i < kWorldSize; ++i) {
+        acc.x = math::fma_f32_bf16(vec[i][j].x, bf16_t{1.0f}, acc.x);
+        acc.y = math::fma_f32_bf16(vec[i][j].y, bf16_t{1.0f}, acc.y);
+      }
+      out[j] = cast<packed_t<T>>(acc);
+    }
+    return out;
+  }
+
   uint8_t* m_round;
   uint32_t m_slot_bytes;
 };

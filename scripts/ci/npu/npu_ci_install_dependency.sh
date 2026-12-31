@@ -7,12 +7,12 @@ DEVICE_TYPE=$1
 
 CANN_VERSION="${CANN_VERSION:-9.2.0}"
 PYTORCH_VERSION="${PYTORCH_VERSION:-2.13.0}"
-MINDIESD_VERSION="${MINDIESD_VERSION:-3.3.4}"
+MINDIESD_VERSION="${MINDIESD_VERSION:-3.4.1}"
 TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.28.0}"
 TORCHAUDIO_VERSION="${TORCHAUDIO_VERSION:-2.11.0}"
 TORCH_NPU_VERSION="${TORCH_NPU_VERSION:-2.13.0}"
 TORCH_NPU_INDEX_URL="${TORCH_NPU_INDEX_URL:-https://ascend.devcloud.huaweicloud.com/pypi/simple/}"
-SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.12.0.post10}"
+SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.12.0.post11}"
 PYARROW_VERSION="${PYARROW_VERSION:-23.0.1}"
 
 ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-${CANN_VERSION}}"
@@ -54,7 +54,7 @@ export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
 
 ${UV_PIP_INSTALL} pybind11 decorator attrs evalscope
 
-${PIP_INSTALL} cannbot-dsl==0.8.0
+${PIP_INSTALL} cannbot-dsl==0.8.5
 
 ${UV_PIP_INSTALL} torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} --index-url ${TORCH_CACHE_URL:="https://download.pytorch.org/whl/cpu"} --extra-index-url ${PYPI_CACHE_URL:="https://pypi.org/simple/"}
 ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
@@ -85,6 +85,20 @@ ${PIP_INSTALL} "https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14
 ${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}" \
     --index-url https://pypi.org/simple/
 ${PIP_INSTALL} triton-ascend==3.6.0.post3
+${PIP_INSTALL} apache-tvm-ffi==0.1.12 tilelang==0.1.15
+case "$(uname -m)" in
+    aarch64) DEVICE_ARCH=aarch64; TARGETARCH=arm64 ;;
+    x86_64)  DEVICE_ARCH=x86_64;  TARGETARCH=amd64 ;;
+    *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+
+if [ "${TARGETARCH}" = "arm64" ]; then \
+        ${PIP_INSTALL} \
+            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/deep_select-1.1.0%2Be90f113.20261222.63804-cp312-cp312-linux_aarch64.whl \
+            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/flash_mla-1.0.0%2Bd19c68a-cp310-abi3-linux_aarch64.whl \
+            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/sgl_deepgemm_ascend-0.1.6%2Bsgl.e6f54c1d3b4e.torch2.13.0.cann92.nosyrk-cp312-cp312-linux_aarch64.whl \
+            tile-kernels==2.2.0; \
+    fi
 
 #torch_npu patch
 sed -Ei -e '/^[[:space:]]*"torch\.npu\.random\.manual_seed(_all)?",[[:space:]]*$/d' -e 's/^([[:space:]]*)"torch\.npu\.set_device",/\1"torch.npu.random.manual_seed_all",\n\1"torch.npu.random.manual_seed",\n\1"torch.npu.set_device",/' /usr/local/python3.12.15/lib/python3.12/site-packages/torch_npu/dynamo/trace_rule.py
