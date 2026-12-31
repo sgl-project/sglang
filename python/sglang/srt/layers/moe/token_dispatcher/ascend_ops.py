@@ -252,7 +252,6 @@ class AscendOpsDispatcher(BaseDispatcher):
                 )
             self._fused_decode_capacity = decode_capacity
 
-        # Both phases share a single registered EP workspace.
         if self.moe_ascend_ops_config.uses_deepgemm:
             from sglang.srt.hardware_backend.npu.moe.deepgemm import (
                 DeepGemmMegaMoE,
@@ -280,7 +279,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         self._update_fused_buffer_capacity()
 
     def bind_shared_experts(self, moe) -> bool:
-        """Return whether Combine owns the shared FFN and routed scaling."""
+        """Return whether the provider produces the complete MoE output."""
         if self.fused_experts is None:
             return False
         self.fused_experts.configure_layer(moe)
@@ -338,12 +337,10 @@ class AscendOpsDispatcher(BaseDispatcher):
     def _dispatch_fused_op(self, hidden_states, topk_weights, topk_ids, is_prefill):
         if self.fused_experts is not None:
             capacity = self._fused_buffer_capacity
+        elif is_prefill:
+            capacity = self._fused_prefill_capacity
         else:
-            capacity = (
-                self._fused_prefill_capacity
-                if is_prefill
-                else self._fused_decode_capacity
-            )
+            capacity = self._fused_decode_capacity
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
         max_rows = max(num_tokens, max(dp_rows or (), default=0))

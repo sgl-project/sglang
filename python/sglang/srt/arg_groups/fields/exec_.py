@@ -1174,8 +1174,10 @@ class ExecMoe(msgspec.Struct):
             'for example {"prefill":"alltoallv","decode":"fused_op"}. '
             "Either phase can select fused_op to use MegaMoE. "
             "The fused_op_provider defaults to 'cann'. Selecting 'deepgemm' "
-            "requires 'fused_op' for both phases and the DeepSeek V4 NPU "
-            "W4A8 loader with MXFP4 routed experts and MXFP8 shared experts."
+            "requires the DeepSeek V4 NPU W4A8 loader with MXFP4 routed experts "
+            "and MXFP8 shared experts. Set 'fused_op' for both phases, or only "
+            "the served phase on a fixed prefill or decode worker, for example "
+            '{"decode":"fused_op","fused_op_provider":"deepgemm"} for decode-only.'
         ),
     ] = None
     elastic_ep_backend: A[

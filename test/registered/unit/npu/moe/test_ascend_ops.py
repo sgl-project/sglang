@@ -520,25 +520,20 @@ class TestMegaMoEStateContract(CustomTestCase):
 
 
 class TestDeepGemmMegaMoE(CustomTestCase):
-    def test_combine_scales_only_the_routed_sum(self):
+    def test_routed_post_scale(self):
         from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
 
-        def combine(routed, shared, shared_routed_post_scale=1.0):
-            return routed * shared_routed_post_scale + shared
-
-        for fused in (False, True):
-            provider = SimpleNamespace(geometry={}, capacity=128, _mega_moe=combine)
+        provider = SimpleNamespace(geometry={}, capacity=128)
+        for fused, expected in ((False, 2.5), (True, None)):
             moe = SimpleNamespace(
                 config=SimpleNamespace(),
                 _shared_expert_tp1=True,
                 n_shared_experts=1,
-                shared_experts=object(),
                 routed_scaling_factor=2.5,
                 routed_scaling_factor_fused_in_topk=fused,
             )
             DeepGemmMegaMoE.configure_layer(provider, moe)
-            routed = 3.0 * (2.5 if fused else 1.0)
-            self.assertEqual(provider._mega_moe(routed, 7.0), 14.5)
+            self.assertEqual(provider.routed_post_scale, expected)
 
     @patch("sglang.srt.hardware_backend.npu.moe.deepgemm._stage_activations")
     def test_one_launch_per_rank(self, stage):
@@ -547,13 +542,18 @@ class TestDeepGemmMegaMoE(CustomTestCase):
 
         def run(out, gate_up, down, buffer, **kwargs):
             calls.append(out.size(0))
-            out.copy_(buffer.topk_weights[: out.size(0)])
+            out.copy_(
+                buffer.topk_weights[: out.size(0)] * kwargs["shared_routed_post_scale"]
+                + 7
+            )
 
         provider = SimpleNamespace(
             geometry={"hidden": 1},
             routed=(None, None),
             shared=(None, None),
             _mega_moe=run,
+            routed_post_scale=2.5,
+            num_ai_cores=None,
             swiglu_limit=None,
             low_latency=False,
         )
@@ -566,7 +566,7 @@ class TestDeepGemmMegaMoE(CustomTestCase):
             x = torch.full((rows, 1), rows % 7 + 1, dtype=torch.bfloat16)
             state = _MegaMoEState("ep", x.int(), x.float(), buffer_capacity=8192)
             out = DeepGemmMegaMoE.run(provider, x, buffer, state)
-            self.assertTrue(torch.equal(out, x))
+            self.assertTrue(torch.equal(out, x * 2.5 + 7))
         self.assertEqual(calls, [0, 4096, 4097, 8192])
         self.assertEqual([c.args[1].size(0) for c in stage.call_args_list], calls[1:])
 

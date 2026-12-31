@@ -184,10 +184,9 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
         dispatcher = getattr(layer, "dispatcher", None)
         if (
             isinstance(dispatcher, AscendOpsDispatcher)
-            and dispatcher.fused_experts is not None
+            and dispatcher.moe_ascend_ops_config.uses_deepgemm
         ):
-            # DeepGEMM interleaves gate/up weights and scales from checkpoint
-            # order and performs its own NZ conversion.
+            # DeepGEMM needs checkpoint order and performs its own NZ conversion.
             dispatcher.fused_experts.pack_routed_weights(layer)
             return
 

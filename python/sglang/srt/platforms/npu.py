@@ -104,6 +104,25 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
     def get_dispatch_key_name(self) -> str:
         return "npu"
 
+    def post_load_model(self, model: torch.nn.Module) -> None:
+        from sglang.srt.layers.moe.utils import (
+            get_moe_a2a_backend,
+            get_moe_ascend_ops_config,
+        )
+
+        if not (
+            get_moe_a2a_backend().is_ascend_ops()
+            and get_moe_ascend_ops_config().uses_deepgemm
+        ):
+            return
+
+        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+        for layer in model.modules():
+            if isinstance(layer, DeepseekV2MoE) and layer._combine_includes_shared:
+                provider = layer.experts.dispatcher.fused_experts
+                provider.pack_shared_weights(layer.shared_experts)
+
     def on_destroy_model_parallel(self) -> None:
         from sglang.srt.hardware_backend.npu.moe.mega_moe import (
             destroy_mega_moe_buffers,

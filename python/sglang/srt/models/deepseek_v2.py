@@ -1894,6 +1894,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         shared_output = None
+        shared_event = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
             sbo_enabled_flag and SboFlags.enable_dispatch_shared_one_stream_overlap()
@@ -1905,10 +1906,12 @@ class DeepseekV2MoE(nn.Module):
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
-            if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
-                if self._combine_includes_shared:
-                    pass  # Combine runs the shared FFN on the same inputs.
-                elif self.alt_stream is not None:
+            if (
+                not sbo_enabled_flag
+                and self.num_fused_shared_experts == 0
+                and not self._combine_includes_shared
+            ):
+                if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(self.alt_stream):
                         shared_output = self._forward_shared_experts(hidden_states)
@@ -2094,17 +2097,10 @@ class DeepseekV2MoE(nn.Module):
             topk_output=topk_output,
         )
 
-        if self.num_fused_shared_experts == 0 and self._combine_includes_shared:
-            # Combine already applied routed scaling and added the shared FFN.
+        if self._combine_includes_shared:
             return final_hidden_states
 
-        if (
-            hidden_states.shape[0] > 0
-            and not sbo_enabled_flag
-            and self.num_fused_shared_experts == 0
-            and self.alt_stream is not None
-            and not is_in_breakable_cuda_graph()
-        ):
+        if shared_event is not None and not is_in_breakable_cuda_graph():
             torch.cuda.current_stream().wait_event(shared_event)
 
         return _scale_routed_and_add_shared(

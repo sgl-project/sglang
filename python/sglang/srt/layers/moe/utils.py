@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, fields
+from dataclasses import InitVar, dataclass, fields
 from enum import Enum, IntEnum
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -23,6 +23,7 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.runtime_context import (
     get_context,
+    get_disagg,
     get_exec,
     get_flags,
     get_forward,
@@ -165,8 +166,8 @@ class AscendOpsConfig:
     - ``decode``: ``low_latency`` (EP MC2 dispatch_v2 -> gmm -> activation ->
       gmm -> combine_v2).
     - Either phase can select ``fused_op`` (MegaMoE dispatch, FFN and combine).
-    - ``fused_op_provider``: defaults to ``cann``. Choose ``deepgemm`` with
-      ``fused_op`` in both phases to share packed weights and fuse the shared FFN.
+    - ``fused_op_provider``: defaults to ``cann``. DeepGEMM requires ``fused_op``
+      for every phase served by this worker.
     - ``ll_dispatch_alg`` / ``ll_combine_alg``: the ``comm_alg`` handed to the
       MC2 dispatch/combine ops of the ``low_latency`` path. The defaults are the
       ones recommended by the operator owners (full-mesh dispatch, default
@@ -182,8 +183,9 @@ class AscendOpsConfig:
     ll_dispatch_alg: str = "fullmesh_v1"
     ll_combine_alg: str = ""
     fused_op_provider: str = "cann"
+    fixed_role: InitVar[Optional[str]] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, fixed_role: Optional[str]) -> None:
         if self.prefill not in self.PREFILL_CHOICES:
             raise ValueError(
                 f"invalid moe-ascend-ops-config prefill mode {self.prefill!r}; "
@@ -199,13 +201,18 @@ class AscendOpsConfig:
                 f"Invalid fused_op_provider {self.fused_op_provider!r}. "
                 f"Expected one of {self.FUSED_OP_PROVIDERS}"
             )
-        if self.uses_deepgemm and (
-            self.prefill != "fused_op" or self.decode != "fused_op"
-        ):
+        if not self.uses_deepgemm:
+            return
+
+        # Warmup may dispatch through either path. A fixed PD worker only
+        # configures its serving phase, but both paths use the same packed weights.
+        if fixed_role == "prefill":
+            self.decode = "fused_op"
+        elif fixed_role == "decode":
+            self.prefill = "fused_op"
+        if self.prefill != "fused_op" or self.decode != "fused_op":
             raise ValueError(
-                "DeepGEMM requires fused_op for both prefill and decode "
-                f"because they share packed weights. Got prefill={self.prefill!r}, "
-                f"decode={self.decode!r}"
+                "DeepGEMM requires fused_op for every phase this worker serves"
             )
 
     @property
@@ -217,7 +224,7 @@ class AscendOpsConfig:
         return "fused_op" in (self.prefill, self.decode)
 
     @classmethod
-    def from_json_str(cls, s: Optional[str]) -> AscendOpsConfig:
+    def from_json_str(cls, s: Optional[str], *, pd=None) -> AscendOpsConfig:
         """Parse ``--moe-ascend-ops-config`` JSON into a validated config.
 
         ``None`` or an empty string returns the defaults. Unknown keys or an
@@ -240,7 +247,10 @@ class AscendOpsConfig:
                 f"moe-ascend-ops-config has unknown keys {sorted(unknown)}; "
                 f"expected one of {sorted(allowed)}"
             )
-        return cls(**data)
+        role = (
+            None if pd is None or pd.enable_pd_role_switch else pd.disaggregation_mode
+        )
+        return cls(**data, fixed_role=role)
 
 
 class _MoeRunnerBackendPredicates:
@@ -694,7 +704,7 @@ def initialize_moe_config():
             )
     moe.deepep_config = exec_moe.deepep_config or ""
     moe.moe_ascend_ops_config = AscendOpsConfig.from_json_str(
-        exec_moe.moe_ascend_ops_config
+        exec_moe.moe_ascend_ops_config, pd=get_disagg()
     )
     moe.tbo_enabled = overlap.enable_two_batch_overlap
     moe.sbo_enabled = overlap.enable_single_batch_overlap

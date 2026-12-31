@@ -517,9 +517,7 @@ def validate_ascend_ops_config(view: Any) -> dict:
             "for both the main and speculative draft model."
         )
     try:
-        parsed_moe_ascend_ops_config = AscendOpsConfig.from_json_str(
-            moe_ascend_ops_config
-        )
+        config = AscendOpsConfig.from_json_str(moe_ascend_ops_config, pd=view)
     except ValueError as exc:
         raise ValueError(
             f"Invalid --moe-ascend-ops-config for ascend_ops MoE backend: {exc}"
@@ -530,11 +528,11 @@ def validate_ascend_ops_config(view: Any) -> dict:
         "low_latency comm_alg dispatch=%r combine=%r.",
         main_uses_ascend_ops,
         draft_uses_ascend_ops,
-        parsed_moe_ascend_ops_config.prefill,
-        parsed_moe_ascend_ops_config.decode,
-        parsed_moe_ascend_ops_config.fused_op_provider,
-        parsed_moe_ascend_ops_config.ll_dispatch_alg,
-        parsed_moe_ascend_ops_config.ll_combine_alg,
+        config.prefill,
+        config.decode,
+        config.fused_op_provider,
+        config.ll_dispatch_alg,
+        config.ll_combine_alg,
     )
     return {}
 

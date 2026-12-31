@@ -78,8 +78,7 @@ def _get_symm_buffer(device, config, group, capacity, topk, quant_mode, quant_dt
     return _get_mega_moe_buffer(device, group, geometry)
 
 
-def _prepare_deepgemm_workspace(provider, device, is_draft):
-    provider.pack_shared_weights()
+def _get_deepgemm_buffer(provider, device, is_draft):
     return _get_mega_moe_buffer(
         device, provider.group, provider.geometry, provider=provider, is_draft=is_draft
     )
@@ -137,8 +136,10 @@ def _get_mega_moe_buffer(device, group, geometry, *, provider=None, is_draft=Fal
         _, allocate = _mega_moe_ops()
         buffer = allocate(group, **geometry)
     else:
+        from sgl_kernel_npu.operators.moe import get_deepgemm_mega_moe_buffer
+
         base = _draft_workspace_base(buffers, provider) if is_draft else None
-        buffer = provider.ops.SymmBuffer(group, base=base, **geometry)
+        buffer = get_deepgemm_mega_moe_buffer(group, base=base, **geometry)
     buffers[key] = (geometry, buffer)
     return buffer
 
@@ -224,7 +225,7 @@ def configure_arch35_prefill_capacity(
 
 
 def prepare_arch35_workspace(model, device) -> None:
-    """Allocate resident MegaMoE weights and EP buffers before profiling free HBM."""
+    """Register the EP workspace before profiling free HBM."""
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
     from sglang.srt.layers.moe.utils import (
         get_moe_a2a_backend,
@@ -258,11 +259,11 @@ def prepare_arch35_workspace(model, device) -> None:
         ):
             continue
         if dispatcher.fused_experts is not None:
-            # The EP buffer is shared, but each layer packs its own shared FFN.
-            _prepare_deepgemm_workspace(
+            _get_deepgemm_buffer(
                 dispatcher.fused_experts, torch.device(device), is_draft=False
             )
-        elif isinstance(getattr(layer, "w2_kernel", None), NPUW4A4MXFP4MoEMethod):
+            return
+        if isinstance(getattr(layer, "w2_kernel", None), NPUW4A4MXFP4MoEMethod):
             fp4 = _get_float4_e2m1fn_x2_dtype()
             if type(fp4) is not int:
                 raise RuntimeError("MegaMoE MXFP4 requires the torch_npu FP4 enum")
@@ -726,9 +727,7 @@ def run_mega_moe(
     x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState
 ) -> torch.Tensor:
     if state.deepgemm is not None:
-        buffer = _prepare_deepgemm_workspace(
-            state.deepgemm, x.device, config.layer.is_draft
-        )
+        buffer = _get_deepgemm_buffer(state.deepgemm, x.device, config.layer.is_draft)
         return state.deepgemm.run(x, buffer, state)
 
     mega_moe, _ = _mega_moe_ops()

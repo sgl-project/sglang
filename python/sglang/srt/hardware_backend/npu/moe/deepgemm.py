@@ -7,8 +7,6 @@ Weight packing adapted from randgun/sglang's dsv41-perf-1202.
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import cache, partial
-from inspect import signature
 from typing import TYPE_CHECKING
 
 import torch
@@ -26,7 +24,7 @@ from sglang.srt.runtime_context import (
 )
 
 if TYPE_CHECKING:
-    from deep_gemm.mega.inference import SymmBuffer
+    from deep_gemm import SymmBuffer
 
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
     from sglang.srt.layers.moe.token_dispatcher.ascend_ops import _MegaMoEState
@@ -57,11 +55,6 @@ def workspace_capacity(prefill: int, decode: int) -> int:
     return max(prefill, decode, requests * (max_speculative_num_draft_tokens() or 1))
 
 
-@cache
-def _mega_moe_parameters(op: Callable) -> frozenset[str]:
-    return frozenset(signature(op).parameters)
-
-
 def should_scale_in_topk(top_k: int) -> bool:
     """Choose where to scale routed experts before the router is constructed."""
     if not 1 <= top_k <= _COMBINE_MASK_BITS:
@@ -69,17 +62,16 @@ def should_scale_in_topk(top_k: int) -> bool:
             f"DeepGEMM requires routed Top-K in [1, {_COMBINE_MASK_BITS}], got {top_k}"
         )
 
-    from deep_gemm.mega import inference
+    from sgl_kernel_npu.operators.moe import get_deepgemm_mega_moe_capabilities
 
     # Post-scaling needs one extra mask bit for the shared FFN.
-    params = _mega_moe_parameters(inference.fp8_fp4_mega_moe)
-    return top_k == _COMBINE_MASK_BITS or "shared_routed_post_scale" not in params
+    caps = get_deepgemm_mega_moe_capabilities()
+    return top_k == _COMBINE_MASK_BITS or not caps.supports_post_scale
 
 
 def _validate_runtime_config(
     config: MoeRunnerConfig, parallel: ParallelContext
 ) -> None:
-    """Check resolved settings when AscendOps selects the DeepGEMM provider."""
     from sglang.srt.runtime_context import get_model
 
     execution = get_exec()
@@ -92,7 +84,7 @@ def _validate_runtime_config(
 
     tp, ep = parallel.tp_group, parallel.moe_ep_group
     if not is_npu_arch35():
-        raise ValueError("DeepGEMM MegaMoE requires Ascend 950")
+        raise ValueError("DeepGEMM MegaMoE requires NPU arch35")
     if tp.ranks != ep.ranks or parallel.attn_dp_size != ep.world_size:
         raise ValueError(
             "DeepGEMM requires TP and EP ranks in the same order and one "
@@ -104,8 +96,7 @@ def _validate_runtime_config(
             "DeepGEMM MegaMoE shares one workspace and cannot overlap batches"
         )
 
-    # TopK resolves physical expert IDs before dispatch. Online EPLB also
-    # moves packed weights, whose storage layout the NPU migrator rejects.
+    # The NPU EPLB migrator cannot move DeepGEMM's packed expert weights.
     if execution.moe.enable_eplb:
         raise ValueError("DeepGEMM requires fixed expert placement. Disable EPLB.")
 
@@ -122,7 +113,6 @@ _ExpertWeights = tuple[_WeightPair, _WeightPair]
 
 
 def _routed_fp4_pair(weight: torch.Tensor, scale: torch.Tensor) -> _WeightPair:
-    """Expose packed FP4 weights and E8M0 scales in DeepGEMM's storage format."""
     if weight.ndim != 3 or weight.dtype != torch.uint8:
         raise ValueError("Packed FP4 expert weights must be a 3D uint8 tensor")
     if scale.dtype != torch.uint8 or scale.size(-1) % 2:
@@ -135,7 +125,6 @@ def _routed_fp4_pair(weight: torch.Tensor, scale: torch.Tensor) -> _WeightPair:
 
 
 def _shared_mxfp8_pair(weight: torch.Tensor, scales: torch.Tensor) -> _WeightPair:
-    """Transpose shared-expert MXFP8 weights and their paired E8M0 scales."""
     k, n = weight.shape
 
     # Each E8M0 pair covers two consecutive blocks of 32 weights along K.
@@ -166,31 +155,30 @@ def _stage_activations(buffer: SymmBuffer, hidden_states: torch.Tensor) -> None:
 
 
 class DeepGemmMegaMoE:
-    """Pack one layer's experts and use the EP group's shared workspace.
-
-    configure_layer binds the shared FFN and Combine policy before loading.
-    Pack routed weights at load time and shared weights after linear postprocessing.
-    """
+    """Per-layer packed weights with a workspace shared across MoE layers."""
 
     def __init__(self, config: MoeRunnerConfig, capacity: int):
-        from deep_gemm import get_num_sms
-        from deep_gemm.mega import inference
+        from sgl_kernel_npu.operators.moe import (
+            deepgemm_mega_moe,
+            get_deepgemm_mega_moe_capabilities,
+        )
 
         parallel = get_parallel()
         _validate_runtime_config(config, parallel)
 
-        self._mega_moe = inference.fp8_fp4_mega_moe
-        cores = get_num_sms()
-        if cores != 32 and "num_ai_cores" not in _mega_moe_parameters(self._mega_moe):
+        self._mega_moe = deepgemm_mega_moe
+        caps = get_deepgemm_mega_moe_capabilities()
+        cores = caps.num_cores
+        if cores != 32 and not caps.supports_num_ai_cores:
             raise ValueError(
                 f"This DeepGEMM build requires 32 AI cores, got {cores}. "
                 "Use a build with num_ai_cores support or select the CANN provider."
             )
         # EP8 MTE's default 20-core grid can leave stale rows after a 4K prefill.
-        if cores == 28 and parallel.moe_ep_group.world_size == 8:
-            self._mega_moe = partial(self._mega_moe, num_ai_cores=cores)
+        self.num_ai_cores = (
+            28 if cores == 28 and parallel.moe_ep_group.world_size == 8 else None
+        )
 
-        self.ops = inference
         self.group = parallel.tp_group.device_group
         self.swiglu_limit = config.swiglu_limit
         self.capacity = capacity
@@ -203,40 +191,40 @@ class DeepGemmMegaMoE:
         )
         self.routed: _ExpertWeights | None = None
         self.shared: _ExpertWeights | None = None
-        self._shared_expert: torch.nn.Module | None = None
 
     def configure_layer(self, moe) -> None:
         if not moe._shared_expert_tp1 or moe.n_shared_experts not in (1, 2):
             raise ValueError("DeepGEMM requires one or two replicated shared experts")
         # The shared FFN packs all shared experts into one wider projection.
         self.geometry["num_shared_experts"] = moe.n_shared_experts
-        # Hash routes may repeat an expert. Use general Combine for the whole
-        # model because switching modes on one workspace can expose stale rows.
+
+        # Hash routes can repeat experts. Keep all layers on general Combine
+        # because switching modes on the same workspace can expose stale rows.
         has_hash_layers = getattr(moe.config, "num_hash_layers", 0) > 0
         force_general = has_hash_layers or self.capacity > LOW_LATENCY_MAX_ROWS
         self.low_latency = False if force_general else None
-        # Match the separate FFN path: round the routed sum to BF16, scale
-        # it, then add the unscaled shared output. Bind this once per layer.
-        if not moe.routed_scaling_factor_fused_in_topk:
-            self._mega_moe = partial(
-                self._mega_moe, shared_routed_post_scale=moe.routed_scaling_factor
-            )
-        self._shared_expert = moe.shared_experts
 
+        # Scale the BF16 routed sum before adding the unscaled shared output.
+        self.routed_post_scale = (
+            None
+            if moe.routed_scaling_factor_fused_in_topk
+            else moe.routed_scaling_factor
+        )
+
+    @staticmethod
     def _pack_weights(
-        self,
         gate_up: _WeightPair,
         down: _WeightPair,
         prepare: Callable[[torch.Tensor, torch.Tensor], _WeightPair],
     ) -> _ExpertWeights:
-        """Replace the storage of each registered parameter with its packed data."""
-        params = gate_up, down
-        packed = self.ops.transform_weights_for_mega_moe(
-            prepare(*gate_up), prepare(*down)
-        )
-        for (weight, scale), pair in zip(params, packed, strict=True):
-            weight.data, scale.data = pair
-        return params
+        from sgl_kernel_npu.operators.moe import transform_weights_for_mega_moe
+
+        projections = gate_up, down
+        packed = transform_weights_for_mega_moe(prepare(*gate_up), prepare(*down))
+        # Keep the registered Parameters and replace only their storage.
+        for (weight, scale), packed_pair in zip(projections, packed, strict=True):
+            weight.data, scale.data = packed_pair
+        return projections
 
     def pack_routed_weights(self, layer: torch.nn.Module) -> None:
         if self.routed is not None:
@@ -252,26 +240,17 @@ class DeepGemmMegaMoE:
             "Restart the worker to load a different checkpoint."
         )
 
-    def pack_shared_weights(self) -> None:
-        """Pack each shared FFN once after checkpoint processing, before KV sizing."""
-        if self.shared is not None:
-            return
-        if torch.npu.is_current_stream_capturing():
-            raise RuntimeError(
-                "Warm up DeepGEMM before graph capture to pack shared weights"
-            )
+    def pack_shared_weights(self, shared_experts: torch.nn.Module) -> None:
+        """Pack after both MXFP8 linear layers finish checkpoint processing."""
         if self.routed is None:
             raise RuntimeError("DeepGEMM requires packed MXFP4 routed experts")
-        if self._shared_expert is None:
-            raise RuntimeError("DeepGEMM requires a replicated MXFP8 shared FFN")
-        gate_up = self._shared_expert.gate_up_proj
-        down = self._shared_expert.down_proj
+        gate_up = shared_experts.gate_up_proj
+        down = shared_experts.down_proj
         self.shared = self._pack_weights(
             (gate_up.weight, gate_up.weight_scale_inv),
             (down.weight, down.weight_scale_inv),
             _shared_mxfp8_pair,
         )
-        self._shared_expert = None
 
     def buffer_key(self, is_draft: bool):
         return self.group, "deepgemm", is_draft, self.low_latency
@@ -279,7 +258,7 @@ class DeepGemmMegaMoE:
     def route_slots(
         self, is_draft: bool, rows: int
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Borrow existing slots. Only a collective call can allocate the buffer."""
+        """Only borrow existing slots. Allocation requires every EP rank."""
         if rows > self.capacity:
             return None
         buffers = get_buffer(_BUFFER_NAME, dict)
@@ -319,6 +298,8 @@ class DeepGemmMegaMoE:
             shared_l1_weights=shared_gate_up,
             shared_l2_weights=shared_down,
             activation_clamp=self.swiglu_limit,
+            shared_routed_post_scale=self.routed_post_scale,
+            num_ai_cores=self.num_ai_cores,
             low_latency=self.low_latency,
         )
         return output
