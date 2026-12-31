@@ -708,20 +708,20 @@ class HiCacheFastFile(HiCacheFile):
             self.metadata_cache.add(stem)
         return filename
 
-    def _collect_existing_component_keys(
+    def _component_probe(
         self,
         keys: List[str],
-        pool_transfers: Optional[List[PoolTransfer]] = None,
-    ) -> set[str]:
-        # Targeted stats instead of the reference backend's directory scan,
-        # which is linear in the number of cached pages.
+        pool_transfers: Optional[List[PoolTransfer]],
+    ) -> Callable[[str], bool]:
+        # Keep the worker pool busy by issuing the batch up front.
         target_files = {f"{self._get_component_key(key)}.bin" for key in keys}
         for transfer in pool_transfers or []:
             target_files.update(
                 f"{self._get_component_key(key, transfer.name)}.bin" for key in keys
             )
         present = self._parallel_map(self._present_filename, sorted(target_files))
-        return {filename for filename in present if filename is not None}
+        existing = {filename for filename in present if filename is not None}
+        return lambda stem: f"{stem}.bin" in existing
 
     def batch_get_v1(
         self,

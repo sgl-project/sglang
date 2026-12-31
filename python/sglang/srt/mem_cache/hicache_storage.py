@@ -9,7 +9,8 @@ import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set
+from functools import cache
+from typing import TYPE_CHECKING, Any, Callable, Iterable, List, Optional, Sequence
 
 import torch
 
@@ -1399,46 +1400,31 @@ class HiCacheFile(HiCacheStorage):
             self.metadata_cache.remove(key)
         return False
 
-    def _collect_existing_component_keys(
+    def _component_probe(
         self,
         keys: List[str],
-        pool_transfers: Optional[List[PoolTransfer]] = None,
-    ) -> Set[str]:
-        target_files = {
-            f"{stem}.bin" for key in keys for stem in self._get_component_keys(key)
-        }
-        for transfer in pool_transfers or []:
-            for key in keys:
-                target_files.update(
-                    f"{stem}.bin"
-                    for stem in self._get_component_keys(key, transfer.name)
-                )
+        pool_transfers: Optional[List[PoolTransfer]],
+    ) -> Callable[[str], bool]:
+        # Validate unified sidecar plans even when the first KV page misses.
+        if keys and self._unified_suffixes is not None:
+            for transfer in pool_transfers or ():
+                self._get_component_keys(keys[0], transfer.name)
 
-        if self._unified_suffixes is not None:
-            return {
-                filename
-                for filename in target_files
-                if self._file_exists(filename[:-4])
-            }
-
-        if self.metadata_cache is None:
-            return {
-                filename
-                for filename in target_files
-                if os.path.isfile(os.path.join(self.file_path, filename))
-            }
-
-        existing_files = set()
-        for filename in target_files:
-            stem = filename[:-4]
+        # Share positive and negative probes only within this prefix query.
+        @cache
+        def present(stem: str) -> bool:
+            if self._unified_suffixes is not None:
+                return self._file_exists(stem)
+            if self.metadata_cache is None:
+                return os.path.isfile(os.path.join(self.file_path, f"{stem}.bin"))
             if self.metadata_cache.contains(stem):
-                existing_files.add(filename)
-            else:
-                path = os.path.join(self.file_path, filename)
-                if os.path.exists(path):
-                    self.metadata_cache.add(stem)
-                    existing_files.add(filename)
-        return existing_files
+                return True
+            if not os.path.exists(os.path.join(self.file_path, f"{stem}.bin")):
+                return False
+            self.metadata_cache.add(stem)
+            return True
+
+        return present
 
     def batch_exists_v2(
         self,
@@ -1446,12 +1432,11 @@ class HiCacheFile(HiCacheStorage):
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> PoolTransferResult:
-        existing_files = self._collect_existing_component_keys(keys, pool_transfers)
+        present = self._component_probe(keys, pool_transfers)
 
         def has_component(page_idx: int, name: str) -> bool:
             return all(
-                f"{stem}.bin" in existing_files
-                for stem in self._get_component_keys(keys[page_idx], name)
+                present(stem) for stem in self._get_component_keys(keys[page_idx], name)
             )
 
         # Longest contiguous KV prefix present in storage.
