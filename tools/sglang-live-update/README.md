@@ -48,6 +48,39 @@ prefill and persistent graph archives are outside this initial scope.
 The existing `forward_hot_reload` plugin runs independently in a separate
 engine. This tool never invokes a candidate factory.
 
+## Migrate a Kernel Agent trial
+
+Replace a candidate factory with the complete revised source of each file.
+Keep your baseline engine and your evaluation function. Warm up with the
+same requests, batch sizes and prefix reuse as the candidate workload.
+[run_trial](src/trial.py) checks the edit, runs one workload, reports measured
+coverage against the candidate digest and restores the engine even if the
+workload or reporter raises.
+
+```python
+from sglang_live_update.trial import run_trial
+
+result = run_trial(
+    session,
+    files,
+    lambda: evaluate(engine),
+    target="kernels/ops/attention/decode_attention.py::_fwd_kernel_stage2",
+    reporter=reporter,
+    observed=probe_saw_candidate,
+)
+```
+
+The optional probe receives the workload result. Omit it if you cannot
+establish a hit. Validate numerical correctness separately against a cold
+baseline. The [GPU test](tests/test_model_forward_e2e.py) uses a deliberately
+incorrect attention output to prove the changed kernel ran. It verifies
+that the prefill token stays the same, the decode suffix changes, and undo
+recovers the baseline. This is a reachability test, not an accuracy benchmark.
+
+Compare the independent plugin with the same model and engine settings
+in a separate process. Keep using it for unsupported workflows such as TP
+groups, captured prefill or candidate-specific teardown.
+
 ## Preview and coverage
 
 A trial answers two questions. What would the engine have to rebuild for an edit?
@@ -57,8 +90,8 @@ The second needs a probe during a workload.
 ## Layout
 
 - [src/](src/) contains the Python package.
-- [tests/](tests/) checks [message serialization](tests/test_message_serialization.py)
-  against the engine contracts.
+- [tests/](tests/) covers recording, planning, swaps, message serialization and
+  opt-in GPU trials.
 - [rules/](rules/) is reserved for future agent guidance.
 
 ## Preview an edit

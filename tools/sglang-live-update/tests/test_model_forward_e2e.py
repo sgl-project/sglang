@@ -32,7 +32,53 @@ def _probe(source):
     )
 
 
+def _check_kernel_trial(session, root, generate, baseline):
+    from sglang_live_update.trial import run_trial
+
+    path = "kernels/ops/attention/decode_attention.py"
+    source = (root / path).read_text()
+    # Disable the decode attention output for this trial only. Prefill should
+    # still produce the first token, then the captured suffix must change.
+    files = {path: source.replace("out = acc / e_sum * v_scale", "out = acc * 0.0")}
+    target = path + "::_fwd_kernel_stage2"
+    hits = []
+
+    class Report:
+        def report_plan(self, reply):
+            assert reply.success, reply
+            assert reply.plan.kernel_paths == (path,)
+
+        def report_coverage(self, *, revision, target, expected_ranks, observed_ranks):
+            assert revision
+            assert expected_ranks == (0,)
+            hits.append((target, observed_ranks))
+
+    def run(workload):
+        return run_trial(
+            session,
+            files,
+            workload,
+            target=target,
+            reporter=Report(),
+            observed=lambda tokens: tokens[1:] != baseline[1:],
+        )
+
+    result = run(generate)
+    assert result[0] == baseline[0]
+    assert hits == [(target, (0,))]
+    assert generate() == baseline
+
+    def failed_workload():
+        raise RuntimeError("evaluation failed")
+
+    with pytest.raises(RuntimeError, match="evaluation failed"):
+        run(failed_workload)
+    assert generate() == baseline
+    assert hits == [(target, (0,))]
+
+
 def test_qwen3_forward_recapture_and_undo():
+    import torch
     from sglang_live_update.client import ForwardSession
 
     import sglang as sgl
@@ -65,7 +111,8 @@ def test_qwen3_forward_recapture_and_undo():
         assert preview.plan.level == Level.MODEL_FORWARD
         assert generate() == baseline
         assert not session.apply({path: source + "\nNEW_CONSTANT = 42\n"}).success
-        for _ in range(2):
+        free = []
+        for _ in range(3):
             update = session.apply(files)
             assert update.success, update
             try:
@@ -77,6 +124,11 @@ def test_qwen3_forward_recapture_and_undo():
             assert restored.success
             assert update.capabilities["pid"] == restored.capabilities["pid"]
             assert generate() == baseline
+            free.append(torch.cuda.mem_get_info()[0])
+        # Same one-GiB post-warmup slack as the independent plugin benchmark.
+        assert min(free) >= free[0] - (1 << 30), free
+
+        _check_kernel_trial(session, Path(sgl.__file__).parent, generate, baseline)
 
         # Raise before any CUDA work. A rejected graph must leave the original usable.
         broken = source.replace(
@@ -88,6 +140,12 @@ def test_qwen3_forward_recapture_and_undo():
         with pytest.raises(RuntimeError, match="capture probe failed"):
             session.apply({path: broken})
         assert generate() == baseline
-        assert session.check(files).success
+        update = session.apply(files)
+        assert update.success, update
+        try:
+            assert generate() == [43, 42, 42, 42]
+        finally:
+            session.undo(update.tx_id)
+        assert generate() == baseline
     finally:
         engine.shutdown()
