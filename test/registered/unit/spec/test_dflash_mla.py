@@ -16,14 +16,11 @@ from sglang.srt.model_executor.forward_context import ForwardContext, forward_co
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.loader import post_load_weights
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
-from sglang.srt.runtime_context import reset_context
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import BumpAllocator
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
-from sglang.test.parallel_groups import publish
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.parallel_groups import ModelContextTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 HIDDEN, HEADS, KV_LORA, NOPE, ROPE, VDIM, THETA, EPS = 16, 2, 8, 8, 8, 6, 1e4, 1e-6
@@ -175,16 +172,9 @@ def _serve_block(attn, ctx_hidden, ctx_positions, hidden, positions):
         return attn(positions, hidden, batch, zero_allocator=allocator)
 
 
-class TestDFlashMLA(CustomTestCase):
-    def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-        # CPU CI does not enable the CPU engine; keep RoPE on the native path.
-        self.enterContext(
-            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True)
-        )
-        # The CPU RoPE factory serves only DeepSeek YaRN; the tensors stay on CPU.
-        publish(ServerArgs(model_path="dummy", device="cuda", tp_size=1), role="test")
+class TestDFlashMLA(ModelContextTestCase):
+    # The CPU RoPE factory serves only DeepSeek YaRN; the tensors stay on CPU.
+    override_single_rank_pp = False
 
     def test_every_load_path_absorbs_kv_b_proj(self):
         """Split and fused checkpoints, and loaders that bypass load_weights,

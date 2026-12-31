@@ -87,27 +87,14 @@ def baseline_scaled_mm(
     ).to(out_dtype)
 
 
-def is_blackwell_supported(device=None) -> bool:
-    return (torch.cuda.get_device_capability(device)[0] in [10, 12]) and (
-        torch.version.cuda >= "12.8"
-    )
-
-
-def is_sm90_supported(device=None) -> bool:
-    return (torch.cuda.get_device_capability(device)[0] == 9) and (
-        torch.version.cuda >= "12.3"
-    )
-
-
 @pytest.mark.skipif(
-    not (is_blackwell_supported() or is_sm90_supported()),
-    reason="fp8_blockwise_scaled_grouped_mm at sgl-kernel is only supported on sm100 or sm90",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="Native CUTLASS block FP8 MoE requires SM90",
 )
 @pytest.mark.parametrize("num_experts", [8, 16, 32, 64, 128])
 @pytest.mark.parametrize("out_dtype", [torch.half, torch.bfloat16])
 def test_fp8_blockwise_scaled_grouped_mm(num_experts, out_dtype):
     device = "cuda"
-    alignment = 128
     n_g = random.randint(1, 64) * 128
     k_g = random.randint(1, 64) * 128
 

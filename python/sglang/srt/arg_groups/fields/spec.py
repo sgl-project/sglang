@@ -31,8 +31,24 @@ class Spec(msgspec.Struct):
     # -------------------------------------------------------------------------
     speculative_algorithm: A[
         Optional[str],
-        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. Or any name registered via `SpeculativeAlgorithm.register`.",
+        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO, CLOVER. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
     ] = None
+    speculative_clover_accept_rule: A[
+        Literal["threshold", "exact"],
+        "Clover draft acceptance: probability threshold or exact verify argmax match. "
+        "Neither rule provides distribution-preserving stochastic acceptance.",
+    ] = "threshold"
+    speculative_clover_accept_ratio: A[
+        float,
+        "Clover threshold-rule ceiling (Medusa typical-acceptance epsilon). "
+        "Binds only below the entropy term, which never exceeds the delta, "
+        "so the default 1.0 leaves it inactive. (Optional)",
+    ] = 1.0
+    speculative_clover_accept_delta: A[
+        float,
+        "Clover threshold-rule entropy factor (Medusa typical-acceptance delta). "
+        "The 0.6 default matches the reference Clover serving implementation.",
+    ] = 0.6
     uno_lora_path: A[Optional[str], "Path to the UNO draft LoRA checkpoint."] = None
     speculative_draft_model_path: A[
         Optional[str],
@@ -70,7 +86,8 @@ class Spec(msgspec.Struct):
     ] = None
     speculative_dflash_block_size: A[
         Optional[int],
-        "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
+        "DFLASH draft input block size. Equal to --speculative-num-draft-tokens "
+        "except for DMTP checkpoints whose verify window includes an extra proposal.",
     ] = None
     speculative_domino_candidate_pool_size: A[
         int,
@@ -125,12 +142,29 @@ class Spec(msgspec.Struct):
     speculative_use_block_verification: A[
         bool,
         "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "
-        "sampled DFLASH/DSPARK drafts, on CUDA or ROCm.",
+        "sampled DFLASH/DSPARK drafts, on CUDA, ROCm, or NPU.",
     ] = False
     speculative_token_map: A[
         Optional[str],
         "The path of the draft model's small vocab table.",
     ] = None
+    speculative_token_map_record: A[
+        bool,
+        "Profiling run: dump finished requests once the server is up and, at "
+        "graceful shutdown, write a --speculative-token-map list of their most "
+        "frequent generated token ids (plus the raw counts beside it).",
+    ] = False
+    speculative_token_map_record_path: A[
+        Optional[str],
+        "Where --speculative-token-map-record writes the token map list "
+        "(default: speculative_token_map.pt in the working directory); the counts "
+        "go beside it, with a trailing .pt replaced by .counts.pt.",
+    ] = None
+    speculative_token_map_size: A[
+        int,
+        "Number of token ids in the list --speculative-token-map-record writes "
+        "(at most the vocabulary).",
+    ] = 65536
     speculative_attention_mode: A[
         str,
         Arg(
@@ -175,33 +209,35 @@ class Spec(msgspec.Struct):
             "target lm_head; the weight is quantized once and cached (about one extra "
             "byte per lm_head parameter). 'fp8' runs torch._scaled_mm and requires "
             "gfx95x; 'mxfp8' runs FlashInfer's CuTe DSL mm_mxfp8 and requires "
-            "Blackwell. On Ascend NPU both values run the native MXFP8 "
-            "npu_quant_matmul. Target verify logits are unaffected. Default keeps "
-            "the lm_head's own dtype.",
-            choices=["fp8", "mxfp8"],
+            "Blackwell; 'none' keeps the lm_head's own dtype even when a model "
+            "defaults to a quantized dtype (e.g. Mistral Large 4 on SM100 defaults "
+            "to 'mxfp8'). On Ascend NPU both 'fp8' and 'mxfp8' run the native "
+            "MXFP8 npu_quant_matmul. Target verify logits are unaffected.",
+            choices=["none", "fp8", "mxfp8"],
             resolvable=True,
         ),
     ] = None
     speculative_draft_window_size: A[
         Optional[int],
-        "Sliding window size for the draft model. Honored by Llama EAGLE-3 (`LlamaForCausalLMEagle3`), DFLASH, and the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; other EAGLE-3 backends (e.g. MLA-based drafters) silently ignore it. For Llama EAGLE-3, the drafter only attends to the most recent N keys (verifier hidden states + its own outputs); the verifier is unaffected. For DFLASH, the draft worker keeps a recent target-token window in its local KV cache (paged backends may retain up to one extra page on the left for alignment). For the built-in EAGLE/MTP draft, each draft-decode step attends to a --speculative-draft-sink-size sink plus the most recent N tokens, leaving the target verify pass unchanged; it is ignored (with a warning) if the draft model has a native sliding window of its own. Default is full attention/context.",
+        "Sliding window size for the draft model. Honored by Llama EAGLE-3 (`LlamaForCausalLMEagle3`), DFLASH, and the built-in EAGLE/MTP/STANDALONE draft-decode path on the Triton and FlashInfer draft backends; other EAGLE-3 backends (e.g. MLA-based drafters) silently ignore it. For Llama EAGLE-3, the drafter only attends to the most recent N keys (verifier hidden states + its own outputs); the verifier is unaffected. For DFLASH, the draft worker keeps a recent target-token window in its local KV cache (paged backends may retain up to one extra page on the left for alignment). For the built-in EAGLE/MTP/STANDALONE draft, each draft-decode step attends to a --speculative-draft-sink-size sink plus the most recent N tokens, leaving the target verify pass unchanged; it is ignored (with a warning) if the draft model has a native sliding window of its own. Default is full attention/context.",
     ] = None
     speculative_dflash_draft_kv_ring: A[
         bool,
         Arg(
             help="(Resolved) A DFLASH draft keeps its KV in a per-request ring of "
-            "window + verify-block rows. Off unless "
-            "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1; then on for an "
-            "all-sliding-window MLA draft on trtllm_mla / cutedsl_mla, and for an "
-            "all-sliding-window MHA draft on trtllm_mha / fa4. Under PD, set it on "
-            "both roles.",
+            "window + verify-block rows. On for an all-sliding-window MLA draft on "
+            "trtllm_mla / cutedsl_mla, for an all-sliding-window MHA draft on "
+            "trtllm_mha / fa3 / fa4, and for the Mistral Large 4 DSpark draft on "
+            "SM100 with trtllm_mha. Set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 "
+            "to disable. Under PD, both roles must agree. To enable the ring for "
+            "Mistral Large 4, set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 on both roles.",
             no_cli=True,
             resolvable=True,
         ),
     ] = False
     speculative_draft_sink_size: A[
         Optional[int],
-        "Number of leading 'attention sink' tokens the draft always attends to, in addition to the --speculative-draft-window-size recent window (StreamingLLM-style). Honored only by the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; the Llama EAGLE-3 and DFLASH windows ignore it. 0/unset => pure recent window. Requires --speculative-draft-window-size.",
+        "Number of leading 'attention sink' tokens the draft always attends to, in addition to the --speculative-draft-window-size recent window (StreamingLLM-style). Honored only by the built-in EAGLE/MTP/STANDALONE draft-decode path on the Triton and FlashInfer draft backends; the Llama EAGLE-3 and DFLASH windows ignore it. 0/unset => pure recent window. Requires --speculative-draft-window-size.",
     ] = None
     speculative_moe_runner_backend: A[
         Optional[str],
@@ -233,6 +269,7 @@ class Spec(msgspec.Struct):
                 "megamoe",
                 "deepep_v2",
                 "pplx",
+                "mscclpp",
                 "ascend_ops",
             ],
             resolvable=True,
@@ -264,6 +301,8 @@ class Spec(msgspec.Struct):
         Optional[bool],
         Arg(no_cli=True),
     ] = None
+    # Preserve DSPINE checkpoint selection after resolving it to the DFLASH runtime.
+    _allow_legacy_dspine: A[bool, Arg(no_cli=True, resolvable=True)] = False
     enable_multi_layer_eagle: A[
         bool,
         Arg(

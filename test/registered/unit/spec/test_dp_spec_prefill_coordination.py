@@ -18,7 +18,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 WORKER_MODULE = "sglang.srt.speculative.eagle_worker_v2"
 
@@ -250,10 +250,7 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 def record(phase, current):
                     self.assertTrue(current.dp_spec_prefill_coordination_applied)
                     counts = plan.phase_counts(phase)[0]
-                    if (
-                        phase != "target"
-                        and worker._draft_worker.parallel_layout.local_dp
-                    ):
+                    if phase != "target" and worker.draft_parallel_layout.local_dp:
                         counts = [counts[rank]]
                     self.assertEqual(current.global_num_tokens, counts)
                     self.assertFalse(current.can_run_decode_cuda_graph)
@@ -275,7 +272,8 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     record("draft_extend", current)
                     return object()
 
-                def draft_context(layout):
+                def draft_context(layout, *, isolate_pp=False):
+                    self.assertFalse(isolate_pp)
                     self.assertEqual(layout.local_dp, bool(rank % 2))
                     return contextlib.nullcontext()
 
@@ -284,13 +282,13 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 worker.topk = 1
                 worker.speculative_algorithm = SpeculativeAlgorithm.EAGLE
                 worker._target_worker = SimpleNamespace(forward_batch_generation=target)
-                worker._draft_worker = SimpleNamespace(
-                    draft_runner=SimpleNamespace(),
-                    parallel_layout=SimpleNamespace(local_dp=bool(rank % 2)),
-                    draft=draft,
-                    _draft_extend_for_prefill=extend,
-                    _draft_extend_for_decode=extend,
+                worker.draft_runner = SimpleNamespace(
+                    model_config=SimpleNamespace(vocab_size=32)
                 )
+                worker.draft_parallel_layout = SimpleNamespace(local_dp=bool(rank % 2))
+                worker.draft = draft
+                worker._draft_extend_for_prefill = extend
+                worker._draft_extend_for_decode = extend
                 worker.verify = target
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(
@@ -306,7 +304,7 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     )
                     stack.enter_context(
                         patch(
-                            f"{WORKER_MODULE}.draft_tp_context",
+                            f"{WORKER_MODULE}.draft_scope",
                             side_effect=draft_context,
                         )
                     )
@@ -322,17 +320,12 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                             return_value=object(),
                         )
                     )
-                    for name in (
-                        "speculative_moe_backend_context",
-                        "speculative_moe_a2a_backend_context",
-                        "spec_stage_span",
-                    ):
-                        stack.enter_context(
-                            patch(
-                                f"{WORKER_MODULE}.{name}",
-                                side_effect=lambda *args: contextlib.nullcontext(),
-                            )
+                    stack.enter_context(
+                        patch(
+                            f"{WORKER_MODULE}.spec_stage_span",
+                            side_effect=lambda *args: contextlib.nullcontext(),
                         )
+                    )
                     actual = worker._forward_dp_spec_prefill_coordination(
                         batch,
                         plan,

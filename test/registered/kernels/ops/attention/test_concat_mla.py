@@ -9,7 +9,7 @@ import triton
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=17, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=17, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 def torch_concat_mla_k(
@@ -35,25 +35,6 @@ def torch_concat_mla_absorb_q(
     a_last_dim = a.shape[-1]
     out[:, :, :a_last_dim] = a
     out[:, :, a_last_dim:] = b
-
-
-def sgl_kernel_concat_mla_k(
-    k: torch.Tensor, k_nope: torch.Tensor, k_rope: torch.Tensor
-) -> None:
-    """AOT compiled sgl_kernel implementation."""
-    from sgl_kernel import concat_mla_k
-
-    concat_mla_k(k, k_nope, k_rope)
-
-
-def sgl_kernel_concat_mla_absorb_q(
-    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
-) -> None:
-    """AOT compiled sgl_kernel implementation."""
-    from sgl_kernel import concat_mla_absorb_q
-
-    result = concat_mla_absorb_q(a, b)  # AOT returns output
-    out.copy_(result)  # Copy to provided tensor for comparison
 
 
 def jit_concat_mla_k(
@@ -207,27 +188,6 @@ def test_concat_mla_k_jit_vs_torch(num_tokens: int) -> None:
     triton.testing.assert_close(k_jit, k_torch, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS_LIST)
-def test_concat_mla_k_jit_vs_aot(num_tokens: int) -> None:
-    """Test JIT kernel against AOT kernel for bitwise equivalence."""
-    k_jit = torch.empty(
-        num_tokens, NUM_LOCAL_HEADS, K_HEAD_DIM, device=DEVICE, dtype=DTYPE
-    )
-    k_aot = torch.empty(
-        num_tokens, NUM_LOCAL_HEADS, K_HEAD_DIM, device=DEVICE, dtype=DTYPE
-    )
-
-    k_nope = torch.randn(
-        num_tokens, NUM_LOCAL_HEADS, QK_NOPE_HEAD_DIM, device=DEVICE, dtype=DTYPE
-    )
-    k_rope = torch.randn(num_tokens, 1, QK_ROPE_HEAD_DIM, device=DEVICE, dtype=DTYPE)
-
-    sgl_kernel_concat_mla_k(k_aot, k_nope, k_rope)
-    jit_concat_mla_k(k_jit, k_nope, k_rope)
-
-    triton.testing.assert_close(k_jit, k_aot, atol=0, rtol=0)
-
-
 DIM_0_LIST = [1, 2, 4, 8, 16, 32]
 DIM_1_LIST = [1, 2, 4, 8, 16, 128]
 
@@ -249,23 +209,6 @@ def test_concat_mla_absorb_q_jit_vs_torch(dim_0: int, dim_1: int) -> None:
     triton.testing.assert_close(out_jit, out_torch, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize(
-    "dim_0,dim_1",
-    list(itertools.product(DIM_0_LIST, DIM_1_LIST)),
-)
-def test_concat_mla_absorb_q_jit_vs_aot(dim_0: int, dim_1: int) -> None:
-    """Test JIT kernel against AOT kernel for bitwise equivalence."""
-    a = torch.randn(dim_0, dim_1, A_LAST_DIM, device=DEVICE, dtype=DTYPE)
-    b = torch.randn(dim_0, dim_1, B_LAST_DIM, device=DEVICE, dtype=DTYPE)
-    out_jit = torch.empty(dim_0, dim_1, OUT_LAST_DIM, device=DEVICE, dtype=DTYPE)
-    out_aot = torch.empty(dim_0, dim_1, OUT_LAST_DIM, device=DEVICE, dtype=DTYPE)
-
-    sgl_kernel_concat_mla_absorb_q(a, b, out_aot)
-    jit_concat_mla_absorb_q(a, b, out_jit)
-
-    triton.testing.assert_close(out_jit, out_aot, atol=0, rtol=0)
-
-
 @pytest.mark.parametrize("dim_0", [1, 7, 64])
 def test_concat_mla_absorb_q_jit_into_padded_heads(dim_0: int) -> None:
     """`out` as the real heads of a zero-padded head buffer (a strided view):
@@ -282,6 +225,48 @@ def test_concat_mla_absorb_q_jit_into_padded_heads(dim_0: int) -> None:
         buf[:, :heads], torch.cat([a, b], dim=-1), atol=0, rtol=0
     )
     assert not buf[:, heads:].any()
+
+
+FP8 = torch.float8_e4m3fn
+requires_fp8_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    reason="float8_e4m3fn concat_and_cast_q_fp8_heads requires CUDA SM89+",
+)
+
+
+@requires_fp8_cuda
+@pytest.mark.parametrize("zero_rope", [True, False])
+@pytest.mark.parametrize("tokens", [0, 1, 7, 2048])
+# (16, 16) = ML4 TP4; (64, 64) = replicated.
+@pytest.mark.parametrize("heads,out_heads", [(16, 16), (64, 64)])
+def test_concat_and_cast_q_fp8_heads(heads, out_heads, tokens, zero_rope) -> None:
+    from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_q_fp8_heads
+
+    torch.manual_seed(42)
+    kv_lora, rope = A_LAST_DIM, B_LAST_DIM
+    # Mirror absorbed BMM output: [H, T, kv_lora].transpose(0, 1).
+    q_nope = (
+        (torch.randn(heads, tokens, kv_lora, device=DEVICE) * 4)
+        .to(DTYPE)
+        .transpose(0, 1)
+    )
+    q_rope = torch.randn(tokens, heads, rope, device=DEVICE, dtype=DTYPE) * 2
+    sentinel = torch.full(
+        (tokens, out_heads, kv_lora + rope), 0x11, device=DEVICE, dtype=torch.uint8
+    )
+    out = sentinel.clone().view(FP8)
+
+    res = concat_and_cast_q_fp8_heads(out, q_nope, None if zero_rope else q_rope)
+    if tokens > 0:
+        assert res.data_ptr() == out.data_ptr()
+
+    # Exact reference: torch.cat([q_nope, q_pe], -1).to(fp8) on [:H],
+    # leaving padded heads [H:out_heads] untouched at 0x11.
+    ref = sentinel.clone()
+    q_pe = torch.zeros_like(q_rope) if zero_rope else q_rope
+    ref[:, :heads, :kv_lora] = q_nope.to(FP8).view(torch.uint8)
+    ref[:, :heads, kv_lora:] = q_pe.to(FP8).view(torch.uint8)
+    assert torch.equal(res.view(torch.uint8), ref)
 
 
 if __name__ == "__main__":

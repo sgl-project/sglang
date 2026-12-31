@@ -7,7 +7,10 @@ only the Python side):
     ["LoadStat", num_running_reqs, num_waiting_reqs, num_tokens,
      max_total_num_tokens, attn_dp_rank,
      num_waiting_uncached_tokens, num_total_tokens, max_running_requests,
-     total_prefill_uncached_tokens, total_prefill_busy_us]
+     total_prefill_uncached_tokens, total_prefill_busy_us,
+     num_waiting_prefetch_tokens, total_prefetch_tokens, total_prefetch_busy_us,
+     total_prefill_steps, total_decode_steps, total_decode_busy_us,
+     total_prefetch_reqs]
 
 carried as the payload of a three-frame message ``[b"load", BE-i64 seq,
 payload]``. A field reorder or rename is a silent cross-language break, so
@@ -30,7 +33,7 @@ from sglang.srt.managers.scheduler_components.load_publisher import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestLoadStatWire(CustomTestCase):
@@ -47,7 +50,10 @@ class TestLoadStatWire(CustomTestCase):
                 attn_dp_rank=2,
             )
         )
-        self.assertEqual(raw.hex(), "9ba84c6f6164537461740703cd0400cd2000020000000000")
+        self.assertEqual(
+            raw.hex(),
+            "dc0012a84c6f6164537461740703cd0400cd200002000000000000000000000000",
+        )
 
 
 ZMQ_ENDPOINT = '{"publisher": "zmq", "endpoint": "tcp://*:5557"}'
@@ -79,10 +85,6 @@ class TestLoadPublisherGating(CustomTestCase):
             )
         return pub, open_sock
 
-    def test_load_port_is_packed_after_the_kv_range(self):
-        _, open_sock = self._build(dp_size=2)
-        open_sock.assert_called_once_with("tcp://*:5559")
-
     def test_replay_port_collision_skips_past_the_replay_range(self):
         # Conventional config inherited from upstream: KV on 5557, replay on
         # 5558. With dp_size=1 the load socket would land exactly on the
@@ -95,6 +97,26 @@ class TestLoadPublisherGating(CustomTestCase):
         )
         self.assertTrue(pub.enable)
         open_sock.assert_called_once_with("tcp://*:5559")
+
+    def test_snapshot_port_collision_skips_past_the_snapshot_range(self):
+        # With a snapshot ROUTER on 5559, packing after the replay range
+        # would land on it; the load range moves past it too.
+        pub, open_sock = self._build(
+            config='{"publisher": "zmq", "endpoint": "tcp://*:5557", '
+            '"replay_endpoint": "tcp://*:5558", '
+            '"snapshot_endpoint": "tcp://*:5559"}'
+        )
+        self.assertTrue(pub.enable)
+        open_sock.assert_called_once_with("tcp://*:5560")
+
+    def test_explicit_port_on_the_snapshot_range_declines(self):
+        pub, open_sock = self._build(
+            config='{"publisher": "zmq", "endpoint": "tcp://*:5557", '
+            '"snapshot_endpoint": "tcp://*:5559"}',
+            explicit="tcp://*:5559",
+        )
+        self.assertFalse(pub.enable)
+        open_sock.assert_not_called()
 
     def test_port_overflow_declines_instead_of_crashing(self):
         # kv base 65535 + dp_size pushes the load range past u16;
@@ -120,6 +142,12 @@ class TestLoadPublisherGating(CustomTestCase):
                 max_running_requests=7,
                 total_prefill_uncached_tokens=8,
                 total_prefill_busy_us=9,
+                num_waiting_prefetch_tokens=10,
+                total_prefetch_tokens=11,
+                total_prefetch_busy_us=12,
+                total_prefill_steps=13,
+                decode_moments=[14.0, 0.0, 15.0],
+                total_prefetch_reqs=16,
             )
         )
 
@@ -134,26 +162,8 @@ class TestLoadPublisherGating(CustomTestCase):
         self.assertEqual(seq, (0).to_bytes(8, "big"))
         self.assertEqual(
             msgspec.msgpack.Decoder().decode(payload),
-            ["LoadStat", 1, 2, 3, 4, 0, 5, 6, 7, 8, 9],
+            ["LoadStat", 1, 2, 3, 4, 0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         )
-
-    def test_unchanged_stat_is_deduped_to_the_heartbeat(self):
-        # force=True fires per idle-loop iteration (which busy-spins without
-        # --sleep-on-idle); an unchanged gauge must go out once per heartbeat,
-        # not per iteration. time is patched so the test cannot race the
-        # wall clock.
-        pub, _ = self._build()
-        provider = self._provider(running=1)
-        with patch(
-            "sglang.srt.managers.scheduler_components.load_publisher.time"
-        ) as fake_time:
-            fake_time.monotonic.return_value = 100.0
-            pub.publish_load_stat(provider, force=True)  # first: publishes
-            pub.publish_load_stat(provider, force=True)  # unchanged: deduped
-            self.assertEqual(pub._socket.send_multipart.call_count, 1)
-            fake_time.monotonic.return_value = 101.5  # heartbeat elapsed
-            pub.publish_load_stat(provider, force=True)
-            self.assertEqual(pub._socket.send_multipart.call_count, 2)
 
     def test_provider_failure_never_raises(self):
         # get_loads raising must not crash the scheduler loop; it warns and
@@ -168,19 +178,6 @@ class TestLoadPublisherGating(CustomTestCase):
         ):
             pub.publish_load_stat(boom, force=True)
         self.assertEqual(pub._publish_counter, 0)
-
-    def test_changed_stat_publishes_immediately(self):
-        # The busy->idle (and idle->busy) transition must never be delayed:
-        # a changed gauge bypasses the heartbeat dedup even when the last
-        # send was a moment ago.
-        pub, _ = self._build()
-        with patch(
-            "sglang.srt.managers.scheduler_components.load_publisher.time"
-        ) as fake_time:
-            fake_time.monotonic.return_value = 100.0
-            pub.publish_load_stat(self._provider(running=7), force=True)
-            pub.publish_load_stat(self._provider(running=0), force=True)
-            self.assertEqual(pub._socket.send_multipart.call_count, 2)
 
 
 class TestLoadStatIntegration(CustomTestCase):
@@ -227,6 +224,12 @@ class TestLoadStatIntegration(CustomTestCase):
             max_running_requests=64,
             total_prefill_uncached_tokens=20_000,
             total_prefill_busy_us=2_000_000,
+            num_waiting_prefetch_tokens=1024,
+            total_prefetch_tokens=4096,
+            total_prefetch_busy_us=50_000,
+            total_prefill_steps=12,
+            decode_moments=[30.0, 0.0, 300_000.0],
+            total_prefetch_reqs=4,
         )
         # PUB/SUB drops messages sent before the subscription propagates, so
         # re-publish until one lands (heartbeat reset each pass).
@@ -244,7 +247,26 @@ class TestLoadStatIntegration(CustomTestCase):
         self.assertEqual(len(seq), 8)
         self.assertEqual(
             msgspec.msgpack.Decoder().decode(payload),
-            ["LoadStat", 7, 3, 1024, 8192, 0, 512, 4096, 64, 20_000, 2_000_000],
+            [
+                "LoadStat",
+                7,
+                3,
+                1024,
+                8192,
+                0,
+                512,
+                4096,
+                64,
+                20_000,
+                2_000_000,
+                1024,
+                4096,
+                50_000,
+                12,
+                30,
+                300_000,
+                4,
+            ],
         )
 
 

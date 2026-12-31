@@ -71,7 +71,7 @@ def _make_manager(events):
     with get_parallel().override(tp_group=_TP_GROUP, tp_rank=0, tp_size=1):
         return SchedulerWeightUpdaterManager(
             tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=object())),
-            draft_worker=None,
+            spec_worker=None,
             memory_saver_adapter=SimpleNamespace(
                 pause=lambda tag: events.append(("pause", tag)),
                 resume=lambda tag: events.append(("resume", tag)),
@@ -92,9 +92,8 @@ class TestNpuDeviceBarrier(CustomTestCase):
                 "_export_static_state",
                 lambda model: events.append(("export", None)),
             ),
-            patch.object(
-                weight_updater_module,
-                "get_model",
+            patch(
+                "sglang.srt.weight_cache.utils.get_model",
                 lambda: SimpleNamespace(weight_cache_mode="off"),
             ),
             patch.object(
@@ -131,9 +130,8 @@ class TestNpuDeviceBarrier(CustomTestCase):
                 "_import_static_state",
                 lambda model, state: events.append(("import", None)),
             ),
-            patch.object(
-                weight_updater_module,
-                "get_model",
+            patch(
+                "sglang.srt.weight_cache.utils.get_model",
                 lambda: SimpleNamespace(weight_cache_mode="off"),
             ),
             patch.object(

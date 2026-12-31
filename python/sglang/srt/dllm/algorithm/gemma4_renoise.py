@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.dllm.algorithm.base import DllmAlgorithm, DllmRunOutput
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.overlap import DllmBlock
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -21,6 +22,8 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.server_args import ServerArgs
 
 
@@ -71,9 +74,21 @@ def _sample_denoiser(probabilities: torch.Tensor, generator: torch.Generator):
     return (probabilities / noise).argmax(dim=-1)
 
 
+class _RenoiseBlock(DllmBlock):
+    """A request owns its canvas until the final argmax IDs commit."""
+
+    canvas: Optional[dict[str, Any]] = None
+
+    def consume(self, req: Req, tokens: list[int], done: bool) -> bool:
+        if not done or not super().consume(req, tokens, done):
+            return False
+        self.canvas = None
+        return True
+
+
 class Gemma4Renoise(DllmAlgorithm):
-    supported_architectures = ("DiffusionGemmaForBlockDiffusion",)
     requires_separate_context_encoding = True
+    supported_architectures = ("DiffusionGemmaForBlockDiffusion",)
     required_attention_backend = "triton"
     reuse_forward_metadata = True
     supported_attention_backends = ("triton", "fa4")
@@ -233,9 +248,65 @@ class Gemma4Renoise(DllmAlgorithm):
             out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
             return out.logits_output, [], None, None, out.can_run_graph
 
+        self._bind_model(model_runner)
+        return super().run(model_runner, forward_batch, algo_states)
+
+    def _bind_model(self, model_runner: ModelRunner) -> None:
         self.vocab_size = model_runner.model_config.hf_config.text_config.vocab_size
         self.embed_tokens = model_runner.model.get_input_embeddings()
-        return super().run(model_runner, forward_batch, algo_states)
+
+    def run_overlap(
+        self,
+        model_runner: ModelRunner,
+        forward_batch: ForwardBatch,
+        batch: ScheduleBatch,
+    ) -> GenerationBatchResult:
+        """Keep the noisy canvas with its request until its argmax can commit."""
+        from sglang.srt.managers.utils import GenerationBatchResult
+
+        if not forward_batch.forward_mode.is_dllm_extend():
+            # A causal context pass only populates KV for the next canvas.
+            out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+            for req in batch.reqs:
+                req.dllm_block = DllmBlock(done=True)
+            return GenerationBatchResult(
+                logits_output=out.logits_output,
+                next_token_ids=forward_batch.input_ids.new_empty(0),
+                dllm_blocks=(),
+                can_run_cuda_graph=out.can_run_graph,
+            )
+
+        self._bind_model(model_runner)
+        blocks = []
+        states = []
+        for i, req in enumerate(batch.reqs):
+            block = req.dllm_block
+            if block is None:
+                req.dllm_incomplete_ids = req.get_extend_ids()
+                req.dllm_block = block = _RenoiseBlock(
+                    canvas=self._new_state(forward_batch, i)
+                )
+            state = block.canvas
+            # The proof is valid for this input only. Re-evaluate it every step.
+            block.may_finish = state["step"] <= 1 or (
+                self.confidence_threshold > 0
+                and len(state["history"]) >= self.stability_threshold
+            )
+            blocks.append(block)
+            states.append(state)
+        self.prepare_inputs(model_runner, forward_batch, states)
+        out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+        done, tokens, ready = self._denoise(
+            forward_batch, out.logits_output.full_logits, states, overlap=True
+        )
+        return GenerationBatchResult(
+            logits_output=out.logits_output,
+            next_token_ids=tokens,
+            dllm_blocks=tuple(blocks),
+            dllm_block_done=done,
+            dllm_output_ready=ready,
+            can_run_cuda_graph=out.can_run_graph,
+        )
 
     def _block_start_list(self, forward_batch: ForwardBatch) -> List[int]:
         return [0] * forward_batch.batch_size
@@ -257,29 +328,29 @@ class Gemma4Renoise(DllmAlgorithm):
         )
 
     def init_step_state(self, forward_batch: ForwardBatch) -> List[Any]:
+        return [
+            self._new_state(forward_batch, i) for i in range(forward_batch.batch_size)
+        ]
+
+    def _new_state(self, forward_batch: ForwardBatch, index: int) -> dict[str, Any]:
         device = forward_batch.input_ids.device
-        states = []
-        for index in range(forward_batch.batch_size):
-            generator = torch.Generator(device=device)
-            generator.manual_seed(self._request_seed(forward_batch, index))
-            current = torch.randint(
-                self.vocab_size,
-                (self.block_size,),
-                device=device,
-                generator=generator,
-            )
-            states.append(
-                {
-                    "step": self.max_denoising_steps,
-                    "current": current,
-                    "argmax": current,
-                    "history": [],
-                    "self_conditioning": None,
-                    "generator": generator,
-                    "finished": False,
-                }
-            )
-        return states
+        generator = torch.Generator(device=device)
+        generator.manual_seed(self._request_seed(forward_batch, index))
+        current = torch.randint(
+            self.vocab_size,
+            (self.block_size,),
+            device=device,
+            generator=generator,
+        )
+        return {
+            "step": self.max_denoising_steps,
+            "current": current,
+            "argmax": current,
+            "history": [],
+            "self_conditioning": None,
+            "generator": generator,
+            "finished": False,
+        }
 
     @torch.no_grad()
     def prepare_inputs(
@@ -380,13 +451,14 @@ class Gemma4Renoise(DllmAlgorithm):
         full_logits: torch.Tensor,
         states: List[Any],
     ) -> List[bool]:
-        logits = full_logits.view(
-            forward_batch.batch_size, self.block_size, self.vocab_size
-        )
         if all(state["finished"] for state in states):
             self._write_input_ids(forward_batch, states)
             return [True] * len(states)
 
+        return self._denoise(forward_batch, full_logits, states, overlap=False)
+
+    def _denoise(self, forward_batch, logits, states, *, overlap):
+        logits = logits.view(len(states), self.block_size, self.vocab_size)
         temperatures = self._temperatures(logits, states)
         soft_probabilities = None
         if logits.is_cuda:
@@ -404,12 +476,9 @@ class Gemma4Renoise(DllmAlgorithm):
             probabilities, token_entropies, argmax_tokens = _denoiser_statistics(
                 logits, temperatures
             )
-        sorted_entropy, indices = torch.sort(token_entropies, dim=-1)
-        cumulative_entropy = torch.cumsum(sorted_entropy, dim=-1)
-        sorted_selected = cumulative_entropy - sorted_entropy <= self.entropy_bound
-        selected = torch.zeros_like(sorted_selected).scatter(
-            -1, indices, sorted_selected
-        )
+        if not overlap:
+            self._sample_canvas(states, token_entropies, probabilities)
+
         confident = token_entropies.mean(dim=-1) < self.confidence_threshold
         finished = []
         active = []
@@ -417,15 +486,6 @@ class Gemma4Renoise(DllmAlgorithm):
             if state["finished"]:
                 continue
             active.append(index)
-            generator = state["generator"]
-            denoiser = _sample_denoiser(probabilities[index], generator)
-            random_canvas = torch.randint(
-                self.vocab_size,
-                (self.block_size,),
-                device=logits.device,
-                generator=generator,
-            )
-            state["current"] = torch.where(selected[index], denoiser, random_canvas)
             argmax = argmax_tokens[index]
             history = state["history"]
             if self.stability_threshold == 0:
@@ -442,15 +502,29 @@ class Gemma4Renoise(DllmAlgorithm):
             state["argmax"] = argmax
             finished.append((stable & confident[index]) | (state["step"] == 0))
 
-        # One device-to-host synchronization for the whole batch. In particular,
-        # stability checks must not call torch.equal once per request/history.
-        done = [state["finished"] for state in states]
-        for index, value in zip(active, torch.stack(finished).tolist()):
-            states[index]["finished"] = value
-            done[index] = value
+        # Only argmax IDs can commit. Read them and the stop bits on the
+        # copy stream while the forward stream builds the next noisy canvas.
+        ready = None
+        if overlap:
+            done_device = torch.stack(finished)
+            if logits.is_cuda:
+                ready = torch.cuda.Event()
+                ready.record()
+            # All ranks enqueue the same collectives, even for rows that may
+            # finish. A later host decision only controls the next admission.
+            needs_signal = any(row["step"] > 0 for row in states)
+            if not needs_signal:
+                return done_device, argmax_tokens, ready
+            self._sample_canvas(states, token_entropies, probabilities)
+        else:
+            done = [state["finished"] for state in states]
+            for index, value in zip(active, torch.stack(finished).tolist()):
+                states[index]["finished"] = value
+                done[index] = value
+            needs_signal = not all(done)
 
         soft_embeds = None
-        if not all(done):
+        if needs_signal:
             soft_embeds = self._soft_embeddings(
                 (
                     soft_probabilities
@@ -463,10 +537,32 @@ class Gemma4Renoise(DllmAlgorithm):
             if state["finished"]:
                 state["current"] = state["argmax"]
                 state["self_conditioning"] = None
-            else:
+            elif soft_embeds is not None:
                 state["self_conditioning"] = soft_embeds[index]
+        if overlap:
+            return done_device, argmax_tokens, ready
         self._write_input_ids(forward_batch, states)
         return done
+
+    def _sample_canvas(self, states, token_entropies, probabilities):
+        sorted_entropy, indices = torch.sort(token_entropies, dim=-1)
+        cumulative_entropy = torch.cumsum(sorted_entropy, dim=-1)
+        sorted_selected = cumulative_entropy - sorted_entropy <= self.entropy_bound
+        selected = torch.zeros_like(sorted_selected).scatter(
+            -1, indices, sorted_selected
+        )
+        for index, state in enumerate(states):
+            if state["finished"]:
+                continue
+            generator = state["generator"]
+            denoiser = _sample_denoiser(probabilities[index], generator)
+            random_canvas = torch.randint(
+                self.vocab_size,
+                (self.block_size,),
+                device=probabilities.device,
+                generator=generator,
+            )
+            state["current"] = torch.where(selected[index], denoiser, random_canvas)
 
 
 Algorithm = Gemma4Renoise

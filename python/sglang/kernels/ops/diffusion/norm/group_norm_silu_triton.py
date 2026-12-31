@@ -255,48 +255,17 @@ def _can_use_triton_group_norm_silu(
     )
 
 
-def _launch_one_pass(
-    x_contiguous: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor,
-    num_groups: int,
-    eps: float,
-) -> torch.Tensor:
-    batch_size, channels = x_contiguous.shape[:2]
-    spatial_size = math.prod(x_contiguous.shape[2:]) if x_contiguous.ndim > 2 else 1
-    channels_per_group = channels // num_groups
-    group_size = channels_per_group * spatial_size
-
-    x_flat = x_contiguous.reshape(batch_size, channels, spatial_size, 1)
-    y_flat = torch.empty_like(x_flat)
-    block_size = min(4096, triton.next_power_of_2(max(1, min(group_size, 4096))))
-
-    _group_norm_silu_contiguous_kernel[(num_groups, batch_size)](
-        x_flat,
-        weight,
-        bias,
-        y_flat,
-        channels,
-        spatial_size,
-        channels_per_group,
-        group_size,
-        eps,
-        BLOCK_SIZE=block_size,
-    )
-    return y_flat.reshape_as(x_contiguous)
-
-
 def _launch_chunked(
     x_contiguous: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor,
     num_groups: int,
     eps: float,
+    spatial_size: int,
+    channels_per_group: int,
+    group_size: int,
 ) -> torch.Tensor:
     batch_size, channels = x_contiguous.shape[:2]
-    spatial_size = math.prod(x_contiguous.shape[2:]) if x_contiguous.ndim > 2 else 1
-    channels_per_group = channels // num_groups
-    group_size = channels_per_group * spatial_size
     rows = batch_size * num_groups
     chunks_per_row = triton.cdiv(group_size, _CHUNK_SIZE)
 
@@ -339,41 +308,28 @@ def _launch_chunked(
     )
 
     if spatial_size % _CHUNK_SIZE == 0 and chunks_per_row >= 64:
-        _group_norm_apply_scalar_affine_kernel[(rows, chunks_per_row)](
-            x_flat,
-            weight,
-            bias,
-            y_flat,
-            stats,
-            channels,
-            spatial_size,
-            num_groups,
-            channels_per_group,
-            group_size,
-            chunks_per_row,
-            BLOCK_SIZE=_BLOCK_SIZE,
-            BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
-            num_warps=4,
-            num_stages=3,
-        )
+        apply_kernel = _group_norm_apply_scalar_affine_kernel
+        num_warps = 4
     else:
-        _group_norm_apply_kernel[(rows, chunks_per_row)](
-            x_flat,
-            weight,
-            bias,
-            y_flat,
-            stats,
-            channels,
-            spatial_size,
-            num_groups,
-            channels_per_group,
-            group_size,
-            chunks_per_row,
-            BLOCK_SIZE=_BLOCK_SIZE,
-            BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
-            num_warps=8,
-            num_stages=3,
-        )
+        apply_kernel = _group_norm_apply_kernel
+        num_warps = 8
+    apply_kernel[(rows, chunks_per_row)](
+        x_flat,
+        weight,
+        bias,
+        y_flat,
+        stats,
+        channels,
+        spatial_size,
+        num_groups,
+        channels_per_group,
+        group_size,
+        chunks_per_row,
+        BLOCK_SIZE=_BLOCK_SIZE,
+        BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+        num_warps=num_warps,
+        num_stages=3,
+    )
     return y
 
 
@@ -395,8 +351,35 @@ def _triton_group_norm_silu_cuda(
 
     with torch.cuda.device(x.device):
         if group_size >= _LARGE_GROUP_THRESHOLD:
-            return _launch_chunked(x_contiguous, weight, bias, num_groups, eps)
-        return _launch_one_pass(x_contiguous, weight, bias, num_groups, eps)
+            return _launch_chunked(
+                x_contiguous,
+                weight,
+                bias,
+                num_groups,
+                eps,
+                spatial_size,
+                channels_per_group,
+                group_size,
+            )
+
+        batch_size, channels = x_contiguous.shape[:2]
+        x_flat = x_contiguous.reshape(batch_size, channels, spatial_size, 1)
+        y_flat = torch.empty_like(x_flat)
+        block_size = min(4096, triton.next_power_of_2(max(1, min(group_size, 4096))))
+
+        _group_norm_silu_contiguous_kernel[(num_groups, batch_size)](
+            x_flat,
+            weight,
+            bias,
+            y_flat,
+            channels,
+            spatial_size,
+            channels_per_group,
+            group_size,
+            eps,
+            BLOCK_SIZE=block_size,
+        )
+        return y_flat.reshape_as(x_contiguous)
 
 
 def triton_group_norm_silu(
