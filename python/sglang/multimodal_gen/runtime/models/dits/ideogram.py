@@ -22,10 +22,12 @@ from sglang.multimodal_gen.configs.models.dits.ideogram import Ideogram4DiTConfi
 from sglang.multimodal_gen.configs.models.fsdp import is_layer
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
-    get_ring_parallel_world_size,
     get_sp_world_size,
     get_tp_world_size,
     model_parallel_is_initialized,
+)
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_ring_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     SpShard,
