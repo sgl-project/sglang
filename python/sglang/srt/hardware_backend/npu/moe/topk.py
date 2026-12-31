@@ -27,6 +27,18 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
 
+def visual_topk_kwargs(moe, input_ids, forward_batch):
+    bias = moe.gate.e_score_correction_bias_vl
+    if bias is None or input_ids is None:
+        return {}
+    if (
+        forward_batch is not None
+        and not forward_batch.forward_mode.is_extend_without_speculative()
+    ):
+        return {}
+    return {"image_inputs": (input_ids, moe.config.image_token_id, bias)}
+
+
 def fused_topk_npu(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
@@ -34,6 +46,8 @@ def fused_topk_npu(
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional["ExpertLocationDispatchInfo"] = None,
     layer_id: Optional[int] = None,
+    *,
+    image_inputs: Optional[tuple[torch.Tensor, int, torch.Tensor]] = None,
 ) -> "TopKOutput":
     use_grouped_topk = topk_config.use_grouped_topk
     renormalize = topk_config.renormalize
@@ -48,21 +62,38 @@ def fused_topk_npu(
     # un-biased scores. norm_type=2 fuses softplus/sqrt/topk/gather/norm/cast.
     if topk_config.scoring_func == "sqrtsoftplus":
         routed_scaling_factor = (
-            topk_config.routed_scaling_factor
+            float(topk_config.routed_scaling_factor)
             if topk_config.apply_routed_scaling_factor_on_output
             else 1.0
         )
+        logits = router_logits.float()
         topk_weights, topk_ids, _ = moe_gating_top_k(
-            x=router_logits.to(torch.float32),
+            x=logits,
             k=k_routed,
-            bias=(
-                correction_bias.to(torch.float32)
-                if correction_bias is not None
-                else None
-            ),
+            bias=correction_bias.float() if correction_bias is not None else None,
             norm_type=2,
-            routed_scaling_factor=float(routed_scaling_factor),
+            routed_scaling_factor=routed_scaling_factor,
         )
+        image_mask = None
+        if image_inputs is not None:
+            from sglang.srt.hardware_backend.npu.moe.visual import get_image_mask
+
+            input_ids, image_token_id, image_bias = image_inputs
+            image_mask = get_image_mask(
+                logits.shape[0], input_ids, image_token_id, skip_text_only=True
+            )
+        if image_mask is not None:
+            # CANN accepts one bias vector per call, not one per token.
+            image_weights, image_ids, _ = moe_gating_top_k(
+                x=logits,
+                k=k_routed,
+                bias=image_bias,
+                norm_type=2,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            image_mask = image_mask[:, None]
+            topk_weights = torch.where(image_mask, image_weights, topk_weights)
+            topk_ids = torch.where(image_mask, image_ids, topk_ids)
         topk_weights = topk_weights.to(torch.float32)
 
     # Fast path: simple top-k without grouped routing and bias. The op applies
