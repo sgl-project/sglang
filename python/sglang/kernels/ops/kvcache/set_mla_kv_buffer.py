@@ -95,18 +95,28 @@ def set_mla_kv_buffer(
     src_nope = cache_k_nope.view(n_loc, -1) if cache_k_nope.dim() != 2 else cache_k_nope
     src_rope = cache_k_rope.view(n_loc, -1) if cache_k_rope.dim() != 2 else cache_k_rope
     paged = paged_layout(kv_buffer)
-    if paged is None:
+    if paged is not None:
+        # The kernel takes each page's first row, a page stride apart, and
+        # steps a row stride within the page.
+        page_size, _, row_stride = paged
+        buf = kv_buffer[:, 0, 0, :]
+    elif kv_buffer.dim() == 4:
+        page_size, row_stride = 1, 0
+        if kv_buffer.shape[1] == 1:
+            buf = kv_buffer[:, 0, 0, :]
+        else:
+            buf = kv_buffer.as_strided(
+                (kv_buffer.shape[0] * kv_buffer.shape[1], kv_buffer.shape[-1]),
+                (kv_buffer.stride(1), kv_buffer.stride(-1)),
+                kv_buffer.storage_offset(),
+            )
+    else:
         page_size, row_stride = 1, 0
         buf = (
             kv_buffer.view(kv_buffer.shape[0], -1)
             if kv_buffer.dim() != 2
             else kv_buffer
         )
-    else:
-        # The kernel takes each page's first row, a page stride apart, and
-        # steps a row stride within the page.
-        page_size, _, row_stride = paged
-        buf = kv_buffer[:, 0, 0, :]
 
     nope_bytes = src_nope.shape[-1] * src_nope.element_size()
     rope_bytes = src_rope.shape[-1] * src_rope.element_size()
