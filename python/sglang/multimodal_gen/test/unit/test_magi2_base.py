@@ -139,6 +139,8 @@ def test_base_sharded_load(tmp_path, rank, parallel, monkeypatch):
         patch.object(
             loader, "_load_cpu_read_plan", wraps=loader._load_cpu_read_plan
         ) as cpu_read,
+        # The simulated EP ranks do not belong to the suite's live process group.
+        patch.object(torch.distributed, "is_initialized", return_value=False),
         patch.object(torch.distributed, "get_world_size", return_value=2),
         patch.object(torch.distributed, "get_rank", return_value=rank),
     ):
@@ -1187,3 +1189,126 @@ def test_public_repo_ids_resolve_to_their_pipelines():
 
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2") == "Magi2BasePipeline"
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2-preview") == "Magi2Pipeline"
+
+
+def test_slice_modality_ids_and_dense_chunking_parity():
+    """Chunked _Dense with fused pre-norm handoff and cached modality runs must match unchunked output."""
+    from sglang.multimodal_gen.runtime.models.dits import magi2_base as mb
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        modality_runs,
+        register_modality_runs,
+        slice_modality_ids,
+    )
+
+    ids = torch.tensor([0, 0, 0, 1, 1, 2, 2, 2, 2], dtype=torch.long)
+    register_modality_runs(ids, [(0, 3, 0), (3, 2, 1), (5, 4, 2)])
+    mid = slice_modality_ids(ids, 2, 7)
+    assert modality_runs(mid) == [(0, 1, 0), (1, 2, 1), (3, 2, 2)]
+    assert slice_modality_ids(torch.tensor([1]), 0, 1).tolist() == [1]
+
+    cfg = _tiny().arch_config
+    dense = mb._Dense(cfg, modalities=3).eval()
+    gen = torch.Generator().manual_seed(29)
+    for p in dense.parameters():
+        p.data.copy_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.05)
+    x = torch.randn((9, cfg.hidden_size), generator=gen, dtype=torch.bfloat16)
+
+    with torch.inference_mode():
+        ref = dense(x, ids)
+        dense.chunk_rows = 4
+        got = dense(x, ids)
+        assert torch.equal(got, ref)
+
+        # Guard the fused pre-norm handoff: chunking must not double-apply pre_norm.
+        x_normed = dense.pre_norm(x, ids)
+        tok = mb._FUSED_PRE_NORM.set((dense.pre_norm, x_normed))
+        try:
+            got_fused = dense(x_normed, ids)
+        finally:
+            mb._FUSED_PRE_NORM.reset(tok)
+        assert torch.equal(got_fused, ref)
+
+        streams = torch.randn(
+            (9, cfg.num_stream, cfg.hidden_size), generator=gen, dtype=torch.bfloat16
+        )
+        mhc = mb._HyperConnection(cfg, modalities=3).eval()
+        for p in mhc.parameters():
+            p.data.copy_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.05)
+        ref_proj = mb._chunked_rms_proj(streams, mhc.proj, mhc.bias, ids, chunk_rows=64)
+        got_proj = mb._chunked_rms_proj(streams, mhc.proj, mhc.bias, ids, chunk_rows=4)
+        torch.testing.assert_close(got_proj, ref_proj, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.cuda is None
+    or torch.cuda.get_device_capability()[0] not in (9, 10, 12),
+    reason="requires CUDA SM90/SM10x/SM120",
+)
+@torch.inference_mode()
+def test_bf16_safe_linear_direct_out_cuda_bitexact():
+    """SM90/SM10x/SM120 direct-out BF16 linear must be bit-identical to F.linear + copy."""
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import _bf16_safe_linear
+
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    for m, n, k in ((1, 64, 64), (17, 128, 64), (431, 256, 128)):
+        x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16, generator=gen)
+        w = torch.randn((n, k), device="cuda", dtype=torch.bfloat16, generator=gen)
+        ref = torch.nn.functional.linear(x, w)
+        dst = torch.empty_like(ref)
+        got = _bf16_safe_linear(x, w, out=dst)
+        assert got.data_ptr() == dst.data_ptr()
+        assert torch.equal(got, ref)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires CUDA",
+)
+@pytest.mark.parametrize("use_perm", [False, True])
+@pytest.mark.parametrize("strided_lse", [False, True])
+@pytest.mark.parametrize("valid_total", [(64, 64), (53, 64), (0, 16)])
+@torch.inference_mode()
+def test_magi2_sink_perm_head_gate_bitexact(use_perm, strided_lse, valid_total):
+    """Fused single-rank sink + pad + perm + head gate must match the 2-kernel chain bit-for-bit."""
+    from sglang.kernels.ops.diffusion import (
+        magi2_sink_perm_head_gate,
+        magi2_unmerge_perm_head_gate,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
+        apply_attention_sink_and_pad,
+    )
+
+    valid, total = valid_total
+    heads, head_dim = 64, 128
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    out = torch.randn(
+        (1, valid, heads, head_dim), device="cuda", dtype=torch.bfloat16, generator=gen
+    )
+    if strided_lse:
+        lse = torch.randn(
+            (1, valid, heads), device="cuda", dtype=torch.float32, generator=gen
+        ).transpose(1, 2)
+    else:
+        lse = torch.randn(
+            (1, heads, valid), device="cuda", dtype=torch.float32, generator=gen
+        )
+    sinks = torch.randn((heads,), device="cuda", dtype=torch.float32, generator=gen)
+    gate = torch.randn(
+        (total, heads), device="cuda", dtype=torch.float32, generator=gen
+    )
+    perm = torch.randperm(total, device="cuda", generator=gen) if use_perm else None
+
+    got = magi2_sink_perm_head_gate(out, lse, sinks, gate, perm, total_seqlen=total)
+    if valid == 0:
+        assert torch.equal(
+            got, torch.zeros((total, heads * head_dim), device="cuda", dtype=out.dtype)
+        )
+        return
+    ref = magi2_unmerge_perm_head_gate(
+        apply_attention_sink_and_pad(out, lse, sinks, total),
+        gate,
+        perm,
+        apply_sigmoid=True,
+    )
+    assert torch.equal(got, ref)

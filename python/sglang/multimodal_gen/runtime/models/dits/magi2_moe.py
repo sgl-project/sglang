@@ -4,20 +4,36 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import os
 import socket
+import weakref
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.distributed import get_replica_group
+from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    DIRECT_IO_ALIGN,
+    open_for_read,
+    page_cache_is_hot,
+    pread_into,
+    round_up,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     request_allows,
 )
+from sglang.multimodal_gen.runtime.models.dits import magi2_npu
+from sglang.multimodal_gen.runtime.utils.device_errors import FatalDistributedForward
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -494,23 +510,38 @@ class Magi2MultiHeadRouter(nn.Module):
         num_tokens = tokens.shape[0]
         heads, experts = self.num_heads, self.num_experts
 
-        with torch.amp.autocast(tokens.device.type, enabled=False):
-            per_head = tokens.float().transpose(0, 1)
-            gate = self.gate.view(heads, experts, self.head_dim).transpose(1, 2)
-            logits = torch.bmm(per_head, gate.float())
+        routed = None
+        if (
+            magi2_npu.is_npu_tensor(tokens)
+            and (self.head_dim, experts, self.top_k) == (512, 256, 8)
+            and self.score_func == "sigmoid"
+            and request_allows("high")
+        ):
+            routed = magi2_npu.try_mhmoe_route(self, tokens)
+        if routed is not None:
+            topk_ids, topk_weights = routed
+        else:
+            with torch.amp.autocast(tokens.device.type, enabled=False):
+                per_head = tokens.float().transpose(0, 1)
+                gate = self.gate.view(heads, experts, self.head_dim).transpose(1, 2)
+                logits = torch.bmm(per_head, gate.float())
 
-        scores = (
-            F.softmax(logits, dim=-1)
-            if self.score_func == "softmax"
-            else logits.sigmoid()
-        )
+            scores = (
+                F.softmax(logits, dim=-1)
+                if self.score_func == "softmax"
+                else logits.sigmoid()
+            )
 
-        biased = scores + self.expert_bias.view(heads, 1, experts)
-        topk_ids = torch.topk(biased, k=self.top_k, dim=-1, sorted=self.sorted_topk)[1]
-        topk_weights = scores.gather(-1, topk_ids)
-        if self.route_norm and self.top_k > 1:
-            topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
-        topk_weights = topk_weights * self.route_scale
+            biased = scores + self.expert_bias.view(heads, 1, experts)
+            topk_ids = torch.topk(
+                biased, k=self.top_k, dim=-1, sorted=self.sorted_topk
+            )[1]
+            topk_weights = scores.gather(-1, topk_ids)
+            if self.route_norm and self.top_k > 1:
+                topk_weights = F.normalize(
+                    topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS
+                )
+            topk_weights = topk_weights * self.route_scale
 
         head_offset = (
             torch.arange(heads, device=tokens.device, dtype=topk_ids.dtype) * experts
@@ -522,6 +553,198 @@ class Magi2MultiHeadRouter(nn.Module):
             num_tokens * heads, self.top_k
         )
         return topk_ids, topk_weights
+
+
+# Keep host weights immutable even for simultaneous or interrupted forwards.
+_prefetch_state = ContextVar("magi2_prefetched_experts", default=None)
+_PREFETCH_CHUNK = 32 << 20
+
+
+def acquire_experts(experts):
+    state = _prefetch_state.get()
+    if state is None:
+        return None, None, None
+    pending, submit, take_head = state
+    if (experts, 0) not in pending:
+        return None, None, None
+    if take_head is not None:
+        return None, None, functools.partial(take_head, experts)
+    upload = pending.pop((experts, 0))
+    try:
+        ready, packed = upload.result()
+    except Exception as exc:
+        # Peers have gathered their tokens and may already be waiting in scatter.
+        if dist.is_initialized() and get_replica_group().world_size > 1:
+            raise FatalDistributedForward("MAGI-2 expert upload failed") from exc
+        raise
+    torch.cuda.current_stream().wait_event(ready)
+    return packed, submit, None
+
+
+class ExpertPrefetch:
+    """Overlap uploads of CPU-backed INT4 or NVFP4 experts with MoE compute."""
+
+    def __init__(self, experts, *, expert_files=None, heads=1):
+        self.experts = experts
+        self.heads = heads
+        self._direct = set()
+        self._chunk = (8 << 20) if heads > 1 else _PREFETCH_CHUNK
+        # The single upload worker can share a cursor per shard. Keep the same
+        # file open across steps even if the checkpoint path is replaced.
+        files = {}
+        self._expert_files = {}
+        for tensor, (path, offset) in (expert_files or {}).items():
+            if path not in files:
+                if heads > 1:
+                    fd, direct = open_for_read(path, not page_cache_is_hot(path))
+                    files[path] = os.fdopen(fd, "rb", buffering=0)
+                    if direct:
+                        self._direct.add(files[path])
+                else:
+                    files[path] = open(path, "rb")
+                weakref.finalize(self, files[path].close)
+            self._expert_files[tensor] = files[path], offset
+        self._lock = Lock()
+        self._staging = None
+        self._inflight = [None, None]
+        self._slot = 0
+
+    def _weights(self, expert):
+        if self.heads == 1:
+            return expert.host
+        # Keep NVFP4 global scales live for all heads in the SM120 wrapper.
+        return tuple(t for t in expert.host if t.ndim > 1)
+
+    @torch.no_grad()
+    def _upload(self, stream, free, src, dst, head):
+        with torch.cuda.device(stream.device), torch.cuda.stream(stream):
+            stream.wait_event(free)
+            for cpu, gpu in zip(self._weights(src), dst, strict=True):
+                file, start = self._expert_files.get(cpu, (None, 0))
+                start += head * gpu.nbytes
+                if file is not None and file not in self._direct:
+                    file.seek(start)
+                target = gpu.view(torch.uint8).view(-1)
+                for offset in range(0, gpu.nbytes, self._chunk):
+                    i = self._slot
+                    self._slot ^= 1
+                    if self._inflight[i] is not None:
+                        self._inflight[i].synchronize()
+                    else:
+                        self._inflight[i] = torch.cuda.Event()
+                    size = min(self._chunk, gpu.nbytes - offset)
+                    buf = self._staging[i]
+                    host = buf[:size]
+                    if file in self._direct:
+                        pos = start + offset
+                        pad = pos % DIRECT_IO_ALIGN
+                        shift = -buf.data_ptr() % DIRECT_IO_ALIGN
+                        aligned = buf[
+                            shift : shift + round_up(pad + size, DIRECT_IO_ALIGN)
+                        ]
+                        n = pread_into(
+                            file.fileno(),
+                            memoryview(aligned.numpy()),
+                            pos - pad,
+                            pad + size,
+                            is_direct=True,
+                        )
+                        if n < pad + size:
+                            # Use the original mapping even if the path was replaced.
+                            if os.fstat(file.fileno()).st_size < pos + size:
+                                raise OSError(f"Truncated expert shard at byte {pos}")
+                            del self._expert_files[cpu]
+                            file = None
+                        else:
+                            host = aligned[pad : pad + size]
+                    elif file is not None and file.readinto(host.numpy()) != size:
+                        raise OSError(
+                            f"Short read in {file.name} at byte {start + offset}"
+                        )
+                    if file is None:
+                        begin = head * gpu.nbytes + offset
+                        part = cpu.view(torch.uint8).view(-1)[begin : begin + size]
+                        np.copyto(host.numpy(), part.numpy(), casting="no")
+                    target[offset : offset + size].copy_(host, non_blocking=True)
+                    self._inflight[i].record(stream)
+            return stream.record_event(), dst
+
+    @contextmanager
+    def run(self, device):
+        if not self._lock.acquire(blocking=False):
+            token = _prefetch_state.set(None)
+            try:
+                yield
+            finally:
+                _prefetch_state.reset(token)
+            return
+        try:
+            template = self._weights(self.experts[0])
+            if self.heads > 1:
+                template = tuple(t[: len(t) // self.heads] for t in template)
+            stream = torch.cuda.Stream(device=device)
+            compute = torch.cuda.current_stream(device)
+            slots = []
+            try:
+                if self._staging is None:
+                    self._staging = torch.empty(
+                        (2, self._chunk + (2 * DIRECT_IO_ALIGN if self._direct else 0)),
+                        dtype=torch.uint8,
+                        device="cpu",
+                        pin_memory=True,
+                    )
+                # The copy worker runs outside the caller’s inference-mode context.
+                with torch.inference_mode(False):
+                    for _ in range(2):
+                        slots.append(
+                            tuple(torch.empty_like(t, device=device) for t in template)
+                        )
+            except torch.OutOfMemoryError:
+                slots.clear()
+                logger.warning(
+                    "MAGI-2 expert prefetch out of memory, streaming by head"
+                )
+                yield
+                return
+
+            pending = {}
+            queue = ((src, h) for src in self.experts for h in range(self.heads))
+
+            def submit(slot):
+                key = next(queue, None)
+                if key is not None:
+                    src, head = key
+                    pending[key] = worker.submit(
+                        self._upload, stream, compute.record_event(), src, slot, head
+                    )
+
+            previous = None
+
+            def take_head(src, head):
+                nonlocal previous
+                # The previous head's kernels have now been enqueued on compute.
+                if previous is not None:
+                    submit(previous)
+                ready, previous = pending.pop((src, head)).result()
+                compute.wait_event(ready)
+                return previous
+
+            token = _prefetch_state.set(
+                (pending, submit, take_head if self.heads > 1 else None)
+            )
+            try:
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    # The upload futures own the slots until their last MoE use.
+                    # Holding them through the trailing dense blocks wastes VRAM.
+                    while slots:
+                        submit(slots.pop())
+                    yield
+            finally:
+                _prefetch_state.reset(token)
+                compute.wait_stream(stream)
+                pending.clear()
+        finally:
+            self._lock.release()
 
 
 class _PackedExperts(nn.Module):
@@ -742,16 +965,13 @@ class Magi2MultiHeadExperts(nn.Module):
         w2: torch.Tensor,
         num_experts: int,
     ) -> torch.Tensor:
-        if tokens.device.type == "npu":
+        if magi2_npu.is_npu_tensor(tokens):
             from sglang.kernels.ops.diffusion import npu_grouped_experts
             from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
                 swiglu7_interleaved,
             )
-            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-                try_mhmoe,
-            )
 
-            result = try_mhmoe(tokens, topk_ids, topk_weights, w13, w2)
+            result = magi2_npu.try_mhmoe(tokens, topk_ids, topk_weights, w13, w2)
             if result is not None:
                 return result
             logger.info_once("[magi2] BF16 grouped NPU experts active")
@@ -874,11 +1094,12 @@ class Magi2MultiHeadExperts(nn.Module):
         # Explicit online MX conversion has already released the BF16 tables.
         if self._npu_srt_moe is not None:
             return self._npu_srt_moe(tokens, topk_ids, topk_weights)
+        on_npu = magi2_npu.is_npu_tensor(tokens)
         if self.fp32_combine and not (
-            (tokens.is_cuda or tokens.device.type == "npu") and request_allows("high")
+            (tokens.is_cuda or on_npu) and request_allows("high")
         ):
             return self._unfused(tokens, topk_ids, topk_weights)
-        heads_per_call = 1 if tokens.device.type == "npu" else self.heads_per_call
+        heads_per_call = 1 if on_npu else self.heads_per_call
         if self.num_heads <= heads_per_call:
             return self._run_heads(
                 tokens,
@@ -1027,8 +1248,13 @@ class Magi2MultiHeadExperts(nn.Module):
         host_counts = (
             counts.tolist() if is_sm10 and head_major and exact_small else None
         )
+        packed = release = take_head = None
+        if self._gptq_int4 is not None:
+            packed, release, take_head = acquire_experts(self._gptq_int4)
         for head in range(heads):
             first = head * experts
+            if take_head is not None:
+                packed = take_head(head)
             out_head = out[head::heads]
             head_out = magi2_moe_bf16_ranked(
                 tokens[head::heads],
@@ -1045,7 +1271,11 @@ class Magi2MultiHeadExperts(nn.Module):
                 counts[head] if head_major else None,
                 topk_weights[head] if head_major else topk_weights[head::heads],
                 *(
-                    self._gptq_int4(head, tokens.device)
+                    self._gptq_int4(
+                        0 if take_head is not None else head,
+                        tokens.device,
+                        packed=packed,
+                    )
                     if self._gptq_int4 is not None
                     else self.head_weights(head, workspace=workspace)
                 ),
@@ -1058,12 +1288,16 @@ class Magi2MultiHeadExperts(nn.Module):
                 host_counts=host_counts[head] if host_counts is not None else None,
                 exact_small=exact_small,
                 id_offset=0 if (head_major or not is_rocm) else first,
+                gptq_heads=heads if self._gptq_int4 is not None else 0,
+                prefetched=packed is not None,
             )
             if (
                 head_out.data_ptr() != out_head.data_ptr()
                 or head_out.stride() != out_head.stride()
             ):
                 out_head.copy_(head_out)
+        if release is not None:
+            release(packed)
         return out
 
     def _ranked_backend(self) -> str:
@@ -1412,7 +1646,7 @@ class Magi2MultiHeadMoE(nn.Module):
             )
 
         self.direct_ep8 = None
-        self.npu_shared_overlap = envs.SGLANG_MAGI2_SHARED_EXPERT_OVERLAP
+        self.npu_shared_overlap = False
         self.ep_group = ep_group
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
         self.ep_rank = 0 if ep_group is None else dist.get_rank(ep_group)
@@ -1569,7 +1803,8 @@ class Magi2MultiHeadMoE(nn.Module):
         """
         from sglang.multimodal_gen.runtime.platforms import current_platform
 
-        if hidden_states.device.type == "npu":
+        on_npu = magi2_npu.is_npu_tensor(hidden_states)
+        if on_npu:
             # Each rank receives up to EP times this many rows.
             npu_chunk = max(1, _NPU_MAX_OWNED_ROWS // self.ep_size)
             chunk_size = npu_chunk if chunk_size is None else min(chunk_size, npu_chunk)
@@ -1664,7 +1899,7 @@ class Magi2MultiHeadMoE(nn.Module):
                     )
 
         if (
-            hidden_states.device.type == "npu"
+            on_npu
             and self.npu_shared_overlap
             and gather_beside is not None
             and scatter_beside is not None
@@ -2294,8 +2529,15 @@ class Magi2MultiHeadMoE(nn.Module):
         if fp4 is not None:
             if not request_allows("high"):
                 raise ValueError("NVFP4 experts require quality='high'")
-            if self.ep_size == 1:
+            prefetch_args = {}
+            release = None
+            if self.ep_size in (1, 2):
                 # SM120 consumes head-local IDs directly from the Base router.
+                packed, release, take_head = acquire_experts(fp4)
+                if packed is not None:
+                    prefetch_args["packed"] = packed
+                if take_head is not None:
+                    prefetch_args["take_head"] = take_head
                 ids, weights, _, _ = self.router.route_base_ranked(owned)
                 tokens = owned
             else:
@@ -2309,7 +2551,7 @@ class Magi2MultiHeadMoE(nn.Module):
             if mixed:
                 step = get_forward_context().current_timestep
                 early = step is not None and 0 <= step < fp4.w4a16_early_steps
-            return fp4(
+            result = fp4(
                 tokens,
                 ids,
                 weights,
@@ -2318,7 +2560,11 @@ class Magi2MultiHeadMoE(nn.Module):
                 if mixed
                 else 0,
                 nonvideo_tail_ranges=_resolved_tail_ranges if mixed else None,
+                **prefetch_args,
             )
+            if release is not None:
+                release(packed)
+            return result
         if self.experts.fp32_combine:
             if self.use_grouped_base(owned):
                 if not (
