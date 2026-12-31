@@ -185,8 +185,7 @@ vars and bench configs only the legacy class reads.
 Not this pattern: deleting the old path before parity; dropping platform callers (#36228
 restored the MUSA files byte for byte and asserted HIP on the legacy fallback it kept);
 losing a guard the old path supplied (#36228's stacked GPU runs found a dropped `spec_info
-is None` check); a migration gate that is still default-off (`SGLANG_ENABLE_WEIGHT_LOADER_V2`,
-RFC #24703), whose env var is not redundant.
+is None` check); a migration gate that is still default-off, whose env var is not redundant.
 Examples: #20415, #30468, #40313, #40787, #25464, #27607, #27977, #36222 / #36228.
 
 **B3. Per-model copies of one operator become one parameterized kernel, with parity against every retired variant and per-shape benchmarks; the default flips only where it is faster.**
@@ -794,9 +793,6 @@ A cleanup must not fight these. Leave their dual paths, gates and half-moved cod
 unless the change is part of the tracked series. Several trackers were closed by the
 inactivity bot with work left (G9); treat them as stalled, with their rules still binding.
 
-- Weight loader v2: `llama.py` and `qwen2.py` keep the legacy loader as the default and
-  opt into v2 with `SGLANG_ENABLE_WEIGHT_LOADER_V2`. Check the migration plan (#31051)
-  and its legacy/v2 equivalence criteria before consolidating either path.
 - RuntimeContext (#30696, open): new code reads `get_<namespace>()`; `ServerArgs.override` /
   `derive` must not come back (#33490, #33887, #36255). Per-role publishing is not done.
 - mem_cache: `pool/` has not started (#35647 open; RFC #25371 bot-closed, its rules stand:

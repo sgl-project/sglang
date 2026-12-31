@@ -127,15 +127,10 @@ def can_use_rmsnorm_scale_shift_per_token(
         and x.dim() == 3
         and x.is_contiguous()
         and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and weight.is_cuda
+        and weight.device == scale.device == shift.device == x.device
         and weight.dim() == 1
         and weight.is_contiguous()
         and weight.numel() == x.shape[-1]
-        and scale.is_cuda
-        and shift.is_cuda
-        and weight.device == x.device
-        and scale.device == x.device
-        and shift.device == x.device
         and scale.dim() == 3
         and scale.shape == shift.shape
         and scale.shape[0] == x.shape[0]
@@ -379,7 +374,7 @@ def can_use_rmsnorm_indexed_scale_shift(
         and x.is_contiguous()
         and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and x.numel() > 0
-        and weight.is_cuda
+        and weight.device == shift.device == scale.device == indices.device == x.device
         and weight.dim() == 1
         and weight.numel() == x.shape[1]
         and shift.dim() == scale.dim() == 2
