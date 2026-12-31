@@ -67,11 +67,6 @@ def handle_mlu_backends(server_args: Any):
     if is_deepseek_dsa(model_config_of(server_args).hf_config):
         import torch
 
-        if cfg.speculative_algorithm is not None:
-            raise NotImplementedError(
-                "MLU DSA does not support speculative decoding yet."
-            )
-
         if model_config_of(server_args).dtype != torch.bfloat16:
             raise NotImplementedError("MLU DSA requires BF16 model dtype.")
         if getattr(model_config_of(server_args), "has_attention_sinks", False):
@@ -137,16 +132,21 @@ def handle_mlu_graph_defaults(server_args: Any) -> None:
         _apply_mlu_graph_compatibility(server_args)
         return
 
-    # Speculative prefill stays eager. Triton also requires eager decode.
-    use_triton = attention_backends_of(cfg) == ("triton", "triton")
+    # Triton requires eager prefill and decode.
+    use_triton = (
+        attention_backends_of(cfg) == ("triton", "triton")
+        or cfg.speculative_draft_attention_backend == "triton"
+    )
+    if not use_triton:
+        return
     graph_config = cfg.cuda_graph_config
-    for phase in Phase.ALL if use_triton else (Phase.PREFILL,):
+    for phase in Phase.ALL:
         graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
     if graph_config != cfg.cuda_graph_config:
         declare_resolution(
             server_args, "handle_mlu_graph_defaults", cuda_graph_config=graph_config
         )
-    if use_triton and not cfg.disable_cuda_graph:
+    if not cfg.disable_cuda_graph:
         declare_resolution(
             server_args, "handle_mlu_graph_defaults", disable_cuda_graph=True
         )
@@ -485,10 +485,7 @@ def handle_sail_backends(server_args: Any):
     envs.SGLANG_SAIL_DEEPGEMM_MOE.set_if_unset(True)
 
     cfg = resolving_view(server_args)
-    if cfg.moe_a2a_backend == "megamoe":
-        raise ValueError(
-            "SAIL does not support MegaMoE; please use --moe-a2a-backend none."
-        )
+    # mega_moe_hook validates MegaMoE device and vendor API requirements.
     valu_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
     mma_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
     # The flags are not published yet, so hand the guard the values being
@@ -641,6 +638,12 @@ def handle_cpu_backends(server_args: Any):
                 attention_backend=(
                     "torch_native" if is_host_cpu_arm64() else "intel_amx"
                 ),
+            )
+        if cfg.linear_attn_backend == "triton" and not is_host_cpu_arm64():
+            declare_resolution(
+                server_args,
+                "_handle_cpu_backends",
+                linear_attn_backend="intel_amx",
             )
         declare_resolution(
             server_args,

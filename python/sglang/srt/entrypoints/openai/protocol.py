@@ -82,7 +82,7 @@ from sglang.srt.sampling.sampling_params import (
 
 try:
     from xgrammar import StructuralTag
-except:
+except ImportError:
     StructuralTag = Any
 
 if TYPE_CHECKING:
@@ -292,6 +292,12 @@ class JsonSchemaResponseFormat(BaseModel):
 
 
 JSON_RESPONSE_FORMATS = ("json_object", "json_schema")
+
+
+def has_answer_grammar(params: Dict[str, Any]) -> bool:
+    return any(
+        params.get(key) for key in ("regex", "ebnf", "structural_tag", "json_schema")
+    )
 
 
 class ResponseFormat(BaseModel):
@@ -1018,6 +1024,7 @@ class ChatCompletionRequest(PDRoutingFields):
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
     _answer_or_tools_constrained: bool = PrivateAttr(default=False)
+    _answer_grammar: bool = PrivateAttr(default=False)
     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
     _format_add_special_tokens: bool = PrivateAttr(default=False)
     _continuation_prefix: Optional[str] = PrivateAttr(default=None)
@@ -1492,14 +1499,9 @@ class ChatCompletionRequest(PDRoutingFields):
             _set_answer_allows_tools(sampling_params, self.tools, self.tool_choice)
 
         # Check if there are already existing output constraints
-        has_existing_constraints = (
-            sampling_params.get("regex")
-            or sampling_params.get("ebnf")
-            or sampling_params.get("structural_tag")
-            or sampling_params.get("json_schema")
-        )
+        self._answer_grammar = has_answer_grammar(sampling_params)
 
-        if tool_call_constraint and has_existing_constraints:
+        if tool_call_constraint and self._answer_grammar:
             if forces_tool_call:
                 raise ValueError(
                     "tool_choice 'required' or a named tool cannot be combined with "
@@ -1525,6 +1527,7 @@ class ChatCompletionRequest(PDRoutingFields):
             else:
                 sampling_params[constraint_type] = constraint_value
 
+        self._answer_grammar = has_answer_grammar(sampling_params)
         return sampling_params
 
 
@@ -2227,6 +2230,7 @@ class ResponsesRequest(PDRoutingFields):
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
     _answer_or_tools_constrained: bool = PrivateAttr(default=False)
+    _answer_grammar: bool = PrivateAttr(default=False)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
     _inline_reasoning_open: bool = PrivateAttr(default=False)
 
@@ -2505,13 +2509,8 @@ class ResponsesRequest(PDRoutingFields):
             params["json_schema"] = json_schema
             _set_answer_allows_tools(params, self.tools, self.tool_choice)
 
-        has_existing_constraints = (
-            params.get("regex")
-            or params.get("ebnf")
-            or params.get("structural_tag")
-            or params.get("json_schema")
-        )
-        if tool_call_constraint and has_existing_constraints:
+        self._answer_grammar = has_answer_grammar(params)
+        if tool_call_constraint and self._answer_grammar:
             if tool_call_constraint[0] == "full_assistant_ebnf":
                 # Explicit output constraints take precedence over the default EBNF.
                 logger.warning(
@@ -2538,6 +2537,7 @@ class ResponsesRequest(PDRoutingFields):
             else:
                 params[constraint_type] = constraint_value
 
+        self._answer_grammar = has_answer_grammar(params)
         return params
 
 
