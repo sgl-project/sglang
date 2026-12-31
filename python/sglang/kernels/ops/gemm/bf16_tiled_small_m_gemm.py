@@ -137,12 +137,8 @@ _GFX942_ROW_MAJOR = {
     (2048, 8192, 16): (64, 256, 8, 4, 2),
     (2048, 8192, 32): (64, 256, 8, 8, 2),
     (2048, 8192, 64): (64, 256, 8, 8, 2),
-    # DFlash2 draft: stacked context K/V of its five layers; gfx950's tiles at two stages, not tuned here
-    (2560, 8192, 16): (128, 128, 8, 8, 2),
-    (2560, 8192, 32): (128, 128, 8, 8, 2),
-    (2560, 8192, 64): (128, 128, 8, 8, 2),
-    (2560, 8192, 128): (64, 128, 4, 4, 2),
 }
+# The draft's stacked context K/V [2560, 8192] has no launch here: hipBLASLt is about 10% faster up to 64 rows.
 _GFX942_DRAFT_SHAPES = ((8192, 7168), (14336, 8192), (2048, 8192), (2560, 8192))
 # The 0 keeps a gfx950 rotation of the same key off a launch tuned without one.
 _GFX942_ROW_MAJOR_ROT = {
@@ -150,7 +146,6 @@ _GFX942_ROW_MAJOR_ROT = {
     (8192, 4096, 32): 0,
     (14336, 8192, 16): 7,
     (14336, 8192, 32): 3,
-    (2560, 8192, 128): 3,
 }
 _ON_GFX942 = False
 # gfx1250 (wave32): row-major launches tuned at the Muse TP8 decode / verify shapes (M 8 / 32 / 64 / 128).

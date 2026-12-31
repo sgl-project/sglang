@@ -14,7 +14,8 @@ from sglang.test.ci.ci_register import register_amd_ci
 register_amd_ci(est_time=60, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 QKV, O_PROJ, UNPOOLER = (4608, 8192), (8192, 2048), (8192, 4096)
-# The draft's MLP down and gate/up projections, its convolution coefficients and its stacked context K/V.
+# The draft's MLP down and gate/up projections, its convolution coefficients, and its stacked context K/V, which has
+# no launch on gfx942.
 DRAFT_DOWN, DRAFT_GATE_UP, DRAFT_CONV = (8192, 7168), (14336, 8192), (2048, 8192)
 DRAFT_KV = (2560, 8192)
 
@@ -42,8 +43,7 @@ def _error(got: torch.Tensor, want: torch.Tensor) -> float:
     + [(UNPOOLER, m) for m in (17, 25, 32)]
     + [(DRAFT_DOWN, m) for m in (1, 8, 16, 17, 32)]
     + [(DRAFT_GATE_UP, m) for m in (1, 8, 16, 17, 32)]
-    + [(DRAFT_CONV, m) for m in (1, 8, 16, 17, 32, 33, 64)]
-    + [(DRAFT_KV, m) for m in (1, 16, 17, 32, 33, 64, 65, 128)],
+    + [(DRAFT_CONV, m) for m in (1, 8, 16, 17, 32, 33, 64)],
 )
 def test_launch_matches_an_fp32_reference(shape, rows):
     from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
@@ -94,7 +94,7 @@ def test_convolution_sums_the_split_k_partials(rows):
 # gfx950's launches of the draft's shapes are gone: only gfx942's own run.
 @pytest.mark.parametrize(
     "shape,rows",
-    [(DRAFT_DOWN, 33), (DRAFT_GATE_UP, 33), (DRAFT_CONV, 65), (DRAFT_KV, 129)],
+    [(DRAFT_DOWN, 33), (DRAFT_GATE_UP, 33), (DRAFT_CONV, 65)],
 )
 def test_draft_shapes_stop_at_their_last_launch(shape, rows):
     from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
@@ -102,6 +102,7 @@ def test_draft_shapes_stop_at_their_last_launch(shape, rows):
     weight, x = _bf16(*shape, seed=1), _bf16(rows, shape[1], seed=2)
     assert gemm.rowmajor_gemm_applies(x[:-1], weight)
     assert not gemm.rowmajor_gemm_applies(x, weight)
+    assert not [key for key in gemm.ROW_MAJOR if key[:2] == DRAFT_KV]
 
 
 @pytest.mark.parametrize("rows", [1, 2, 7, 8, 9, 15, 16, 17, 24, 31, 32])
@@ -156,7 +157,7 @@ def test_linear_layers_use_the_launches_up_to_32_rows(shape, monkeypatch):
 
 @pytest.mark.parametrize(
     "shape,rows",
-    [(QKV, 8), (O_PROJ, 17), (UNPOOLER, 32), (DRAFT_CONV, 64), (DRAFT_KV, 8)],
+    [(QKV, 8), (O_PROJ, 17), (UNPOOLER, 32), (DRAFT_CONV, 64)],
 )
 def test_graph_replay_runs_the_launch_on_new_data(shape, rows):
     from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
@@ -175,7 +176,7 @@ def test_batch_invariant_mode_does_not_use_the_launches(monkeypatch):
     from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
     from sglang.kernels.ops.moe import router_pooler_topk as rp
 
-    shapes = (QKV, O_PROJ, DRAFT_DOWN, DRAFT_GATE_UP, DRAFT_CONV, DRAFT_KV)
+    shapes = (QKV, O_PROJ, DRAFT_DOWN, DRAFT_GATE_UP, DRAFT_CONV)
     cases = [(shape, m) for shape in shapes for m in (1, 16, 17, 32)]
     cases.append((UNPOOLER, 32))
     operands = [(_bf16(m, s[1], seed=m), _bf16(*s, seed=1)) for s, m in cases]
