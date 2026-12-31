@@ -120,6 +120,8 @@ class Magi2SamplingParams(SamplingParams):
             raise ValueError("num_inference_steps must be >= 1")
         if self.refiner_num_inference_steps < 1:
             raise ValueError("refiner_num_inference_steps must be >= 1")
+        if not isinstance(self.generate_audio, bool):
+            raise ValueError("generate_audio must be a boolean")
 
         for name in ("attention_backend_override", "skip_softmax_params"):
             if getattr(self, name, None) is not None:

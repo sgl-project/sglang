@@ -9,7 +9,6 @@ from sglang.srt.mem_cache.common import checkpoint_prebuilt_kv_cache
 from sglang.srt.mem_cache.decode_prealloc import pre_alloc_fill_len
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
@@ -110,11 +109,6 @@ class ScheduleBatchDisaggregationDecodeMixin:
         self.extend_logprob_start_lens = None
         self.extend_input_logprob_token_ids = None
         self.multimodal_inputs = [r.multimodal_inputs for r in reqs]
-
-        # Per-request sampling state is built at each launch.
-        self.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=self.device
-        )
 
     def process_prebuilt(
         self: ScheduleBatch,

@@ -428,6 +428,7 @@ from sglang.srt.mem_cache.kv_cache_configurator import (
     allocate_target_memory_pool,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
+from sglang.srt.mem_cache.l2_transfer import register_l2_transfer_side_stream_sms
 from sglang.srt.mem_cache.post_capture_kv_resize import finalize_post_capture_kv
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.prefill_plan import prefill_alignment
@@ -490,7 +491,6 @@ from sglang.srt.rust_server.server import (
     claim_sigterm_before_compiles,
     drain_notify_name,
 )
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.attention_eviction import (
@@ -786,6 +786,28 @@ class Scheduler(
 
         # Init cache and memory pool
         self.init_tree_cache()
+        self._prefix_checker = None
+        self._canary_managers = ()
+        if (c := self.tp_worker.model_runner.canary_manager) is not None:
+            from sglang.srt.kv_canary.prefix import PrefixChecker
+
+            drafts = (
+                self.spec_worker.draft_model_runners()
+                if self.spec_worker is not None
+                else ()
+            )
+            self._canary_managers = (
+                c,
+                *(
+                    runner.canary_manager
+                    for runner in drafts
+                    if runner.canary_manager is not None
+                ),
+            )
+            if self.is_generation:
+                self._prefix_checker = PrefixChecker(
+                    c, (get_parallel().pp_rank, get_parallel().tp_rank)
+                )
 
         # Init running status
         self.init_running_status()
@@ -1262,6 +1284,9 @@ class Scheduler(
 
         # FIXME: move tp worker's init logic outside of the scheduler.
         if use_mlx():
+            from sglang.srt.kv_canary.gate import refuse_mlx_if_canary_enabled
+
+            refuse_mlx_if_canary_enabled()
             from sglang.srt.hardware_backend.mlx.tp_worker import MlxTpModelWorker
 
             self.tp_worker = MlxTpModelWorker(**worker_kwargs)
@@ -1328,6 +1353,9 @@ class Scheduler(
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan and CPU-retraction registration read it.
         resolve_decode_retraction_backend(tp_worker=self.tp_worker)
+        # Re-register L2 transfer SM demand now that backup-only host-pool
+        # retraction is resolved, before CUDA graph capture freezes the registry.
+        register_l2_transfer_side_stream_sms()
         if self.spec_worker is not None:
             self.spec_worker.init_memory_pool()
         self.kv_cache_allocation_time = time.perf_counter() - tic
@@ -2276,6 +2304,26 @@ class Scheduler(
             f"SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE also helps."
         )
 
+    def _spec_min_p_error(self) -> Optional[str]:
+        # CUDA EAGLE chains filter every target row, including the bonus
+        # token, in _tree_accept. NEXTN resolves to EAGLE.
+        algo = self.spec_algorithm
+        if algo in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.EAGLE3):
+            if (
+                self.device == "cuda"
+                and is_cuda()
+                and get_spec().speculative_eagle_topk == 1
+            ):
+                return None
+            return (
+                f"min_p with {algo.name} speculative decoding requires CUDA "
+                "and --speculative-eagle-topk 1. Otherwise, disable min_p."
+            )
+        return (
+            f"min_p is not supported with {algo.name} speculative decoding; "
+            "disable min_p or speculative decoding."
+        )
+
     def _validate_bidir_prompt_cut(self, req: Req) -> Optional[str]:
         if req.bidir_prefix_len < 0:
             return None
@@ -2529,13 +2577,22 @@ class Scheduler(
         self._copy_done_idx = (idx + 1) & 3
         return events[idx]
 
-    def _apply_war_barrier(self):
-        # WAR: keep later schedule_stream writes behind this forward's shared reads.
-        # Clearing matters: a phase that skips the publish then falls back to coarse.
+    def _consume_canary_late_shared_read(self) -> bool:
+        # Consume every flag, including the target's when a later draft
+        # forward published the early read event.
+        late = False
+        for manager in self._canary_managers:
+            late |= manager.consume_late_shared_table_read()
+        return late
+
+    def _apply_war_barrier(self, *, canary_late_read: Optional[bool] = None):
+        # PD decode needs this same decision before it can reclaim window slots.
         if not self._war_barrier_enabled:
             return
+        if canary_late_read is None and self._canary_managers:
+            canary_late_read = self._consume_canary_late_shared_read()
         runner = self.active_worker.last_shared_read_runner
-        ev = runner.shared_read_done_event
+        ev = None if canary_late_read else runner.shared_read_done_event
         runner.shared_read_done_event = None
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
             self.schedule_stream.wait_event(ev)
@@ -4479,12 +4536,8 @@ class Scheduler(
             isinstance(self.spec_algorithm, SpeculativeAlgorithm)
             and self.spec_algorithm.is_some()
             and req.sampling_params.min_p > 0
+            and (error_msg := self._spec_min_p_error()) is not None
         ):
-            error_msg = (
-                f"min_p is not supported with {self.spec_algorithm.name} "
-                "speculative decoding; "
-                "disable min_p or speculative decoding."
-            )
             if req.eviction_request is not None:
                 self._reject_bad_request(req, error_msg)
                 return
@@ -5479,9 +5532,6 @@ class Scheduler(
             batch.top_logprobs_nums = [r.logprob.top_logprobs_num for r in reqs]
             batch.token_ids_logprobs = [list(r.origin_input_ids) for r in reqs]
 
-        batch.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=batch.device
-        )
         # todo hisparse, maybe other info to contain for the new batch
         return batch
 
@@ -6647,6 +6697,8 @@ class Scheduler(
         # Whether to run the profiler; a capture it starts here covers this step.
         self.profiler_manager._profile_batch_predicate(batch)
         batch.add_inflight_step()
+        if getattr(self, "_prefix_checker", None) is not None:
+            batch.prefix_step = self._prefix_checker.launch(batch)
         # A pool that hands freed pages out from the schedule stream keeps the
         # pages freed while this step's forward runs pending until processed.
         forward_steps = forward_steps_of(
@@ -6675,6 +6727,8 @@ class Scheduler(
     ) -> None:
         """The bookkeeping of every step once its result is processed."""
         self.invariant_checker.run(CheckPhase.RESULT, batch)
+        if getattr(batch, "prefix_step", None) is not None:
+            self._prefix_checker.consume(batch, result)
         batch.drop_inflight_step()
         # The pages freed while the forward ran join the free lists. Every
         # result processor has already synchronized an event recorded behind
@@ -6964,16 +7018,12 @@ class Scheduler(
         """Make SB transactional across one forward (overlap and non-overlap).
 
         1. Snapshot SB fields so V2's mid-forward mutations (forward_mode /
-           input_ids / seq_lens / spec_info / ...) can be undone. V1 / non-spec
-           only need sampling_info restored - V1 carries spec_info forward as
-           next-iter draft input.
-        2. Substitute sampling_info with a forward-only copy, so the forward's
-           edits to it do not reach the scheduler's.
-        3. (overlap=True only) Pin (batch, snapshot) into batch_record_buf
+           input_ids / seq_lens / spec_info / ...) can be undone. Non-spec
+           mutates no SB fields during forward (sampling_info is frozen).
+        2. (overlap=True only) Pin (batch, snapshot) into batch_record_buf
            for 2 iters so GPU tensors in the snapshot survive the caching
-           allocator past the forward stream. Must run AFTER the sampling_info
-           swap so the forward-only copy gets pinned. The non-overlap (sync) path
-           runs on a single stream and doesn't allocate batch_record_buf, so it
+           allocator past the forward stream. The non-overlap (sync) path runs
+           on a single stream and doesn't allocate batch_record_buf, so it
            passes overlap=False.
         """
         # 1. snapshot
@@ -6988,13 +7038,8 @@ class Scheduler(
             if snapshot_v2_full
             else None
         )
-        sched_sampling_info = batch.sampling_info
 
-        # 2. sampling_info substitute
-        if sched_sampling_info is not None:
-            batch.sampling_info = sched_sampling_info.copy_for_forward()
-
-        # 3. pin for 2-iter tensor lifetime (overlap path only)
+        # 2. pin for 2-iter tensor lifetime (overlap path only)
         if overlap:
             self.record_batch_in_overlap(batch)
 
@@ -7004,8 +7049,6 @@ class Scheduler(
             if snapshot_v2_full:
                 # Plain dataclass fields (no descriptors, no __setattr__ hook).
                 batch.__dict__.update(sched_snapshot)
-            else:
-                batch.sampling_info = sched_sampling_info
 
     def _record_unified_forward(
         self,
@@ -7035,16 +7078,15 @@ class Scheduler(
         if batch.forward_mode.is_decode():
             if batch.decode_rows is None or not batch.decode_rows.matches(batch):
                 batch.decode_rows = DecodeRows.build(batch, self.sampling_params_pool)
-            rows = batch.decode_rows.sampling_rows.for_another_launch()
-        else:
-            # A beam tail's member rows follow the requests' rows; they take no params.
-            num_reqs = len(batch.reqs)
-            rows = self.sampling_params_pool.gather(
-                batch.req_pool_indices[:num_reqs],
-                batch.req_pool_indices_cpu[:num_reqs],
-            )
-        batch.sampling_info.set_launch_state(
-            batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
+            batch.sampling_info = batch.decode_rows.sampling_info.for_another_launch()
+            return
+        # A beam tail's member rows follow the requests' rows; they take no params.
+        num_reqs = len(batch.reqs)
+        batch.sampling_info = self.sampling_params_pool.gather(
+            batch.reqs,
+            batch.req_pool_indices[:num_reqs],
+            batch.req_pool_indices_cpu[:num_reqs],
+            num_prefill_rows=batch.num_prefill_rows(),
         )
 
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
@@ -7079,6 +7121,7 @@ class Scheduler(
 
         # Run forward
         if self.is_generation:
+            checker = getattr(self, "_prefix_checker", None)
             self._set_sampling_launch_state(batch)
             if get_schedule().launches_before_result:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
@@ -7111,6 +7154,8 @@ class Scheduler(
                         resolve_dllm_inputs(batch)
                     else:
                         self.resolve_forward_inputs(batch, self.future_map)
+                    if checker is not None:
+                        checker.on_inputs_resolved(batch)
 
                     with self._forward_isolation(batch, overlap=True):
                         future_indices = batch.req_pool_indices
@@ -7131,6 +7176,10 @@ class Scheduler(
                         batch_result.eviction_rollback_snapshots = (
                             self._capture_eviction_rollback_snapshots(batch)
                         )
+                        if checker is not None:
+                            checker.on_result_ready(
+                                batch, batch_result, async_copy=False
+                            )
                         if batch.spec_algorithm.is_none() and not batch.is_dllm():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
@@ -7190,6 +7239,8 @@ class Scheduler(
                     # live on the last stage. The plain tp_worker path already
                     # returns pp_hidden_states_proxy_tensors for relay.
                     self.resolve_forward_inputs(batch, self.future_map)
+                    if checker is not None:
+                        checker.on_inputs_resolved(batch)
                     if is_verify_round:
                         from sglang.srt.speculative.eagle_utils import (
                             eagle_prepare_for_verify,
@@ -7236,6 +7287,8 @@ class Scheduler(
                     # Non-overlap: drive the V2 worker synchronously (no
                     # future_map relay / on_publish).
                     self.resolve_forward_inputs(batch, self.future_map)
+                    if checker is not None:
+                        checker.on_inputs_resolved(batch)
                     with self._forward_isolation(batch, overlap=False):
                         batch_result = self.active_worker.forward_batch_generation(
                             batch, pp_proxy_tensors=pp_proxy_tensors
@@ -7267,6 +7320,10 @@ class Scheduler(
                         batch_result.has_sampled_token_ids
                         and get_parallel().pp_size == 1
                     ):
+                        if checker is not None:
+                            checker.on_result_ready(
+                                batch, batch_result, async_copy=False
+                            )
                         batch_result.copy_to_cpu(
                             return_logprob=batch.return_logprob,
                             return_hidden_states=batch.return_hidden_states,
@@ -7294,6 +7351,12 @@ class Scheduler(
                 self.update_cache_from_scheduler(batch, batch_result)
                 self._copy_auxiliary_output_to_cpu(batch, batch_result)
 
+            if checker is not None and not get_schedule().launches_before_result:
+                checker.on_result_ready(
+                    batch,
+                    batch_result,
+                    async_copy=get_parallel().pp_size > 1,
+                )
             if self.uocr_runtime is not None:
                 # Commit the overlap text before the next batch is built from this one.
                 self.uocr_runtime.after_forward(batch, chunked_req=self.chunked_req)
@@ -7809,6 +7872,11 @@ class Scheduler(
         # O(queue) get_loads for both sinks; the fully-idle publish runs
         # post-flush below.
         fully_idle = self.is_fully_idle()
+        if fully_idle:
+            if getattr(self, "_prefix_checker", None) is not None:
+                self._prefix_checker.drain()
+            for manager in getattr(self, "_canary_managers", ()):
+                manager.drain()
         if not fully_idle:
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
             now = time.monotonic()
