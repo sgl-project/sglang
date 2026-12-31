@@ -497,18 +497,7 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if world_size == 1:
             return input_
-        assert -input_.dim() <= dim < input_.dim(), (
-            f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
-        )
-        if dim < 0:
-            # Convert negative dim to positive.
-            dim += input_.dim()
-        # Allocate output tensor.
-        input_size = list(input_.size())
-        input_size[0] *= world_size
-        output_tensor = torch.empty(
-            input_size, dtype=input_.dtype, device=input_.device
-        )
+        dim = _normalize_gather_dim(input_, dim)
 
         # Group-aware CPU SHM all-gather.
         if (
@@ -524,35 +513,13 @@ class GroupCoordinator:
                 return list(output_tensor.chunk(world_size, dim=dim))
             return output_tensor
 
-        # Fallback.
-        if not input_.is_contiguous():
-            input_ = input_.contiguous()
-        all_gather_single(output_tensor, input_, group=self.device_group)
-
-        if dim != 0:
-            input_size[0] //= world_size
-            output_tensor = output_tensor.reshape(
-                [
-                    world_size,
-                ]
-                + input_size
-            )
-            output_tensor = output_tensor.movedim(0, dim)
-
-        if separate_tensors:
-            tensor_list = [
-                output_tensor.reshape(-1)
-                .narrow(0, input_.numel() * i, input_.numel())
-                .view_as(input_)
-                for i in range(world_size)
-            ]
-            return tensor_list
-        else:
-            input_size = list(input_.size())
-            input_size[dim] = input_size[dim] * world_size
-            # Reshape
-            output_tensor = output_tensor.reshape(input_size)
-            return output_tensor
+        return _all_gather_tensor(
+            self.device_group,
+            world_size,
+            input_,
+            dim,
+            separate_tensors=separate_tensors,
+        )
 
     def gather(self, input_: torch.Tensor, dst: int = 0, dim: int = -1) -> torch.Tensor:
         """
@@ -929,6 +896,41 @@ class GroupCoordinator:
             self.mq_broadcaster = None
 
 
+def _normalize_gather_dim(input_: torch.Tensor, dim: int) -> int:
+    assert -input_.dim() <= dim < input_.dim(), (
+        f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
+    )
+    return dim + input_.dim() if dim < 0 else dim
+
+
+def _all_gather_tensor(
+    group: ProcessGroup,
+    world_size: int,
+    input_: torch.Tensor,
+    dim: int,
+    *,
+    separate_tensors: bool = False,
+) -> Union[torch.Tensor, List[torch.Tensor]]:
+    if not input_.is_contiguous():
+        input_ = input_.contiguous()
+    input_size = list(input_.size())
+    flat_size = list(input_size)
+    flat_size[0] *= world_size
+    output_tensor = torch.empty(flat_size, dtype=input_.dtype, device=input_.device)
+    all_gather_single(output_tensor, input_, group=group)
+    if dim != 0:
+        output_tensor = output_tensor.reshape([world_size, *input_size]).movedim(0, dim)
+    if separate_tensors:
+        return [
+            output_tensor.reshape(-1)
+            .narrow(0, input_.numel() * i, input_.numel())
+            .view_as(input_)
+            for i in range(world_size)
+        ]
+    input_size[dim] *= world_size
+    return output_tensor.reshape(input_size)
+
+
 class SequenceParallelGroupCoordinator(GroupCoordinator):
     def __init__(
         self,
@@ -946,6 +948,7 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         )
         ulysses_group = kwargs.get("ulysses_group", None)
         ring_group = kwargs.get("ring_group", None)
+        kv_gather_group = kwargs.get("kv_gather_group", None)
         if ulysses_group is None:
             raise RuntimeError(
                 "Please pass argument 'ulysses_group' when calling init func of SequenceParallelGroupCoordinator"
@@ -954,13 +957,15 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
             raise RuntimeError(
                 "Please pass argument 'ring_group' when calling init func of SequenceParallelGroupCoordinator"
             )
-        self._bind_sequence_groups(ulysses_group, ring_group)
+        self._bind_sequence_groups(ulysses_group, ring_group, kv_gather_group)
 
     @classmethod
     def over_group(
         cls,
         group: GroupCoordinator,
         ring_group: ProcessGroup,
+        kv_gather_group: ProcessGroup | None = None,
+        *,
         ulysses_group: ProcessGroup | None = None,
     ) -> "SequenceParallelGroupCoordinator":
         """SP view over ``group``'s ranks reusing existing communicators.
@@ -974,11 +979,15 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         sp_group._bind_sequence_groups(
             group.device_group if ulysses_group is None else ulysses_group,
             ring_group,
+            kv_gather_group if kv_gather_group is not None else ring_group,
         )
         return sp_group
 
     def _bind_sequence_groups(
-        self, ulysses_group: ProcessGroup, ring_group: ProcessGroup
+        self,
+        ulysses_group: ProcessGroup,
+        ring_group: ProcessGroup,
+        kv_gather_group: ProcessGroup | None = None,
     ) -> None:
         self.ulysses_group = ulysses_group
         self.ring_group = ring_group
@@ -987,11 +996,49 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         self.ulysses_rank = torch.distributed.get_rank(self.ulysses_group)
         self.ring_world_size = torch.distributed.get_world_size(self.ring_group)
         self.ring_rank = torch.distributed.get_rank(self.ring_group)
+        if kv_gather_group is None:
+            if self.ring_world_size != 1:
+                raise RuntimeError(
+                    "Please pass argument 'kv_gather_group' when ring_group has world_size > 1"
+                )
+            kv_gather_group = ring_group
+        self.kv_gather_group = kv_gather_group
+        self.kv_gather_world_size = torch.distributed.get_world_size(
+            self.kv_gather_group
+        )
+        self.kv_gather_rank = torch.distributed.get_rank(self.kv_gather_group)
         self.ulysses_shm_handle = None
         if (
             current_platform.is_cpu()
             and self.ulysses_world_size > 1
             and self.ring_world_size == 1
+            and self.kv_gather_world_size in (1, self.world_size)
             and hasattr(torch.ops.sgl_kernel, "shm_group_initialize")
         ):
+            # The SP SHM handle spans the full SP group, so only bind it when
+            # Ulysses covers the full SP group.
             self.ulysses_shm_handle = self.shm_handle
+
+    def kv_gather_all_gather(self, input_: torch.Tensor, dim: int = 1) -> torch.Tensor:
+        if self.kv_gather_world_size == 1:
+            return input_
+        if self.kv_gather_world_size == self.world_size:
+            return self.all_gather(input_, dim=dim)
+        return _all_gather_tensor(
+            self.kv_gather_group,
+            self.kv_gather_world_size,
+            input_,
+            _normalize_gather_dim(input_, dim),
+        )
+
+    def ulysses_all_gather(self, input_: torch.Tensor, dim: int = 1) -> torch.Tensor:
+        if self.ulysses_world_size == 1:
+            return input_
+        if self.ulysses_world_size == self.world_size:
+            return self.all_gather(input_, dim=dim)
+        return _all_gather_tensor(
+            self.ulysses_group,
+            self.ulysses_world_size,
+            input_,
+            _normalize_gather_dim(input_, dim),
+        )

@@ -155,6 +155,16 @@ def sequence_model_parallel_all_gather(
     return get_sp_group().all_gather(input_, dim)
 
 
+def kv_gather_parallel_all_gather(input_: torch.Tensor, dim: int = 1) -> torch.Tensor:
+    """All-gather the input tensor across the outer K/V-gather subgroup."""
+    return get_sp_group().kv_gather_all_gather(input_, dim)
+
+
+def ulysses_parallel_all_gather(input_: torch.Tensor, dim: int = 1) -> torch.Tensor:
+    """All-gather the input tensor across the inner Ulysses subgroup."""
+    return get_sp_group().ulysses_all_gather(input_, dim)
+
+
 def sequence_model_parallel_all_reduce(input_: torch.Tensor) -> torch.Tensor:
     """All-reduce the input tensor across sequence parallel group."""
     return get_sp_group().all_reduce(input_)

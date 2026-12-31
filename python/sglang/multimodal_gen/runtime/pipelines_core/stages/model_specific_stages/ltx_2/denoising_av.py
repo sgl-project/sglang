@@ -212,7 +212,10 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
         return StageParallelismType.REPLICATED
 
     def _heads_support_cfg_sp(self, cfg_sp_group) -> bool:
-        if self.server_args.kv_gather_degree > 1:
+        if (
+            self.server_args.kv_gather_degree > 1
+            and self.server_args.ulysses_degree == 1
+        ):
             return True
         num_heads = self.server_args._dit_num_attention_heads()
         if num_heads <= 0:
