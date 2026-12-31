@@ -4,6 +4,7 @@ and the fused all-reduce + mHC post of the DeepSeek-V4 decode batches."""
 from __future__ import annotations
 
 import contextlib
+import os
 import weakref
 from typing import ContextManager, Optional, Tuple
 
@@ -201,3 +202,53 @@ def smallm_router_topk_output(moe, hidden_states: torch.Tensor):
     from sglang.kernels.ops.moe.smallm_router_gfx950 import glm_moe_topk_output
 
     return glm_moe_topk_output(moe, hidden_states)
+
+
+def _topk_only_picks(moe) -> bool:
+    from sglang.srt.layers.moe.topk import is_expert_remapping_enabled
+    from sglang.srt.runtime_context import get_exec
+
+    run = get_exec()
+    return not (
+        is_expert_remapping_enabled()
+        or run.moe.ep_dispatch_algorithm is not None
+        or run.moe.expert_distribution_recorder_mode is not None
+        or run.features.enable_return_routed_experts
+        or moe.topk.enable_waterfill
+    )
+
+
+# SGLANG_FMOE_DSR1_L64=1 turns this on; unset or 0 keeps the current path.
+_FMOE_DSR1_L64 = os.environ.get("SGLANG_FMOE_DSR1_L64", "0") == "1"
+
+
+def fmoe_dsr1_l64_output(moe, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
+    if not _FMOE_DSR1_L64:
+        return None
+    from sglang.kernels.ops.moe import fmoe_dsr1_l64_gfx942 as l64
+
+    gate, experts, cfg = moe.gate, moe.experts, getattr(moe, "config", None)
+    w1, w2 = experts.w13_weight, experts.w2_weight
+    w1_scale, w2_scale = experts.w13_weight_scale_inv, experts.w2_weight_scale_inv
+    bias = gate.e_score_correction_bias
+    if (
+        cfg is None
+        or (cfg.n_routed_experts, cfg.num_experts_per_tok) != (256, 8)
+        or (cfg.n_group, cfg.topk_group, cfg.scoring_func) != (8, 4, "sigmoid")
+        or not cfg.norm_topk_prob
+        or getattr(moe, "num_fused_shared_experts", 0) != 1
+        or not l64.supported(
+            hidden_states, gate.weight, bias, w1, w2, w1_scale, w2_scale
+        )
+        or not _topk_only_picks(moe)
+    ):
+        return None
+    tail = (w1, w2, w1_scale, w2_scale, moe.routed_scaling_factor)
+    if l64.is_small(hidden_states.shape[0]):
+        return l64.fmoe_dsr1_s64(hidden_states, gate.weight, bias, *tail)
+    logits = gate(hidden_states)
+    if not l64.logits_ok(hidden_states, logits):
+        return None
+    # The kernels read the bias as fp32. Convert on every call: a cached copy would go
+    # stale inside captured graphs when the weights are updated in place.
+    return l64.fmoe_dsr1_l64(hidden_states, logits, bias.float(), *tail)
