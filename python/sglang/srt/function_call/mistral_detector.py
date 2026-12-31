@@ -4,6 +4,7 @@ import logging
 from typing import Any, List, Optional, Tuple
 
 from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
@@ -171,11 +172,12 @@ class MistralDetector(BaseFormatDetector):
         compact = self._try_parse_compact_args_format(current_text)
         if compact:
             func_name, args_obj, consumed = compact
-            if func_name not in self._tool_indices:
-                # Unknown tool: treat as normal text and reset state.
-                normal_text = self._buffer
-                self._buffer = ""
-                return StreamingParseResult(normal_text=normal_text)
+            if (
+                func_name not in self._tool_indices
+                and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+            ):
+                self._buffer = current_text[consumed:]
+                return StreamingParseResult()
 
             # Initialize state if this is the first tool call.
             if self.current_tool_id == -1:
@@ -243,6 +245,10 @@ class MistralDetector(BaseFormatDetector):
             i += 1
         while i < len(text) and text[i].isspace():
             i += 1
+
+        # An array argument can contain a literal [ARGS] marker.
+        if text.startswith("[", i):
+            return None
 
         args_marker = "[ARGS"
         args_pos = text.find(args_marker, i)

@@ -2,6 +2,7 @@
 
 import json
 
+from sglang.srt.environ import envs
 from sglang.srt.function_call.mistral_detector import MistralDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.function_call_fixtures import weather_and_search_tools
@@ -207,6 +208,32 @@ class TestMistralDetector(CustomTestCase):
         full_params = "".join(c.parameters for c in all_calls if c.parameters)
         params = json.loads(full_params)
         self.assertEqual(params["city"], "Tokyo")
+
+    def test_streaming_compact_unknown_tool(self):
+        """An unknown compact call must not leak as text or swallow the next call."""
+        text = (
+            '[TOOL_CALLS]get_weather[ARGS]{"city":"SF"}'
+            '[TOOL_CALLS]typo[ARGS]{"city":"NY"}'
+            '[TOOL_CALLS]get_weather[ARGS]{"city":"LA"}'
+        )
+        for forward in (False, True):
+            with (
+                self.subTest(forward=forward),
+                envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward),
+            ):
+                segments = MistralDetector().parse_streaming_segments(text, self.tools)
+                self.assertEqual("".join(s.normal_text for s in segments), "")
+                calls = [c for s in segments for c in s.calls]
+                self.assertEqual(
+                    [(c.tool_index, c.name) for c in calls if c.name],
+                    [(0, "get_weather"), (1, "typo"), (2, "get_weather")]
+                    if forward
+                    else [(0, "get_weather"), (1, "get_weather")],
+                )
+                self.assertEqual(
+                    [json.loads(c.parameters)["city"] for c in calls if c.parameters],
+                    ["SF", "NY", "LA"] if forward else ["SF", "LA"],
+                )
 
     def test_streaming_content_keeps_closing_brackets(self):
         """Content streamed while tools are declared keeps every closing
