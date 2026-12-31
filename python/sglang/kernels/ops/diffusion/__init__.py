@@ -240,6 +240,10 @@ _EXPORTS: dict[str, str] = {
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
+    "apply_complex_rope_npu": "rope.complex_rope_npu_triton",
+    "can_use_complex_rope_npu": "rope.complex_rope_npu_triton",
+    "apply_complex_rope_from_cos_sin_npu": "rope.complex_rope_npu_triton",
+    "can_use_complex_rope_from_cos_sin_npu": "rope.complex_rope_npu_triton",
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_pack_": "rope.qknorm_complex_rope_jit",
@@ -630,6 +634,16 @@ for _op, _symbol in (
 ):
     _register(_symbol, KernelBackend.JIT, op=_op)
 _register("fused_complex_rope", KernelBackend.TRITON, op="complex_rope")
+_register(
+    "apply_complex_rope_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+)
+_register(
+    "apply_complex_rope_from_cos_sin_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+)
 _register("hunyuan_qkv_rope_pack", KernelBackend.TRITON)
 _register("cosmos3_lidar_qknorm_rope_pad", KernelBackend.TRITON)
 _register("joint_qkv_cat", KernelBackend.TRITON)

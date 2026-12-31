@@ -17,6 +17,12 @@ from .utils import (
 if current_platform.is_npu():
     from sgl_kernel_npu.operators import rope as npu_rope_ops
 
+    from sglang.kernels.ops.diffusion import (
+        apply_complex_rope_from_cos_sin_npu,
+        apply_complex_rope_npu,
+        can_use_complex_rope_from_cos_sin_npu,
+        can_use_complex_rope_npu,
+    )
     from sglang.kernels.ops.diffusion.common.fallback_npu import (
         NPU_ROTARY_MUL_MAX_HEAD_SIZE,
         NPU_ROTARY_MUL_MAX_NUM_HEADS,
@@ -181,6 +187,15 @@ class RotaryEmbedding(CustomOp):
             and self._is_full_rotation
         )
         if support_complex_style:
+            if (
+                self._complex_dtype == torch.float32
+                and can_use_complex_rope_npu(query, complex_freqs)
+                and can_use_complex_rope_npu(key, complex_freqs)
+            ):
+                return (
+                    apply_complex_rope_npu(query, complex_freqs),
+                    apply_complex_rope_npu(key, complex_freqs),
+                )
             return (
                 _apply_rotary_emb_complex(
                     query, complex_freqs, dtype=self._complex_dtype
@@ -199,8 +214,15 @@ class RotaryEmbedding(CustomOp):
             and cos.shape[0] == seq_len
         )
         if is_complex_derivable:
-            # No fused kernel for interleaved rotation here; complex-multiply
-            # is equivalent and needs fewer kernel launches.
+            if (
+                self._complex_dtype == torch.float32
+                and can_use_complex_rope_from_cos_sin_npu(query, cos, sin)
+                and can_use_complex_rope_from_cos_sin_npu(key, cos, sin)
+            ):
+                return (
+                    apply_complex_rope_from_cos_sin_npu(query, cos, sin),
+                    apply_complex_rope_from_cos_sin_npu(key, cos, sin),
+                )
             derived_complex_freqs = torch.complex(
                 cos.to(torch.float32), sin.to(torch.float32)
             ).unsqueeze(-2)
