@@ -4,7 +4,7 @@
 
 import ctypes
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, List, Optional, Union
 
@@ -135,8 +135,12 @@ class CustomAllreduce:
             allocator_settings = _allocator_settings()
             expandable_segments = bool(allocator_settings.get("expandable_segments"))
             # `self.buffer` is exported with hipIpcGetMemHandle, which rejects
-            # the VMM-backed memory of an expandable segment.
-            with _expandable_segments_disabled(allocator_settings):
+            # the VMM-backed memory of an expandable segment. Peers map the start of
+            # the allocation, so the buffer must not be a sub-block of a larger one.
+            with (
+                _expandable_segments_disabled(allocator_settings),
+                _fresh_mem_pool(self.device),
+            ):
                 self.buffer = torch.empty(
                     max_size, dtype=torch.uint8, device=self.device
                 )
@@ -220,7 +224,7 @@ class CustomAllreduce:
         handle = ops.get_meta_buffer_ipc_handle(inp)
         shard_data = (
             bytes(handle),  # ipc handle to base ptr
-            0,  # offset of base ptr
+            0,  # offset of base ptr: `inp` must start its allocation
         )
         return self._gather_ipc_meta(shard_data)
 
@@ -586,6 +590,19 @@ def _expandable_segments_disabled(settings: dict):
         yield
     finally:
         torch.cuda.memory._set_allocator_settings(restore)
+
+
+def _fresh_mem_pool(device: torch.device):
+    """Context whose first allocation starts a new block, at offset 0.
+
+    Only the native backend has memory pools; others allocate as usual.
+    """
+    if torch.cuda.get_allocator_backend() != "native":
+        return nullcontext()
+    # MemPool() binds to the current device.
+    with torch.cuda.device(device):
+        pool = torch.cuda.MemPool()
+    return torch.cuda.use_mem_pool(pool, device=device)
 
 
 def _use_amd_deterministic_impl() -> bool:
