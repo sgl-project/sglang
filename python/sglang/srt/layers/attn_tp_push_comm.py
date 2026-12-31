@@ -240,9 +240,11 @@ def initialize_attn_tp_push_comm(*, hidden_size: int, uses_megamoe: bool) -> Non
     if group.world_size != 2 or parallel.attn_tp_size == parallel.tp_size:
         return
     device = torch.device("cuda", torch.cuda.current_device())
-    if not in_one_nvlink_domain(group.cpu_group, device):
+    # The final NVLink query is rank-local. Agree before either rank enters init.
+    nvlink_ok = in_one_nvlink_domain(group.cpu_group, device)
+    if not _tp_min(group, int(nvlink_ok))[0]:
         logger.info(
-            "Attention TP2 collectives keep NCCL: the pair is not in one NVLink domain"
+            "Attention TP2 collectives keep NCCL: NVLink not confirmed on both ranks"
         )
         return
     try:

@@ -135,9 +135,9 @@ def test_same_op_back_to_back_with_a_late_reader_matches_nccl(op):
 @pytest.mark.parametrize("layers", [1, 3, 4])
 def test_cuda_graph_replays_match_nccl(layers):
     rank, comm = _comm()
+    assert comm._fused_available
     rows = 16
-    if comm._fused_available:
-        comm._late_reader_cycles = 500_000 if rank == 1 else 0
+    comm._late_reader_cycles = 500_000 if rank == 1 else 0
     shard = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device="cuda")
     full = torch.empty(2 * rows, HIDDEN, dtype=torch.bfloat16, device="cuda")
     gathered = [torch.empty_like(full) for _ in range(layers)]

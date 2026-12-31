@@ -212,14 +212,26 @@ class TestAttnTpPushComm(CustomTestCase):
             patch.object(torch.cuda, "current_device", return_value=0),
             patch(
                 "sglang.srt.distributed.device_communicators.custom_all_reduce_utils.in_one_nvlink_domain",
-                return_value=True,
-            ),
-            patch.object(
-                attn_tp_push_comm,
-                "_AttnTpPushComm",
-                side_effect=attn_tp_push_comm._PushCommUnavailable("allocation failed"),
-            ) as init,
+            ) as probe,
+            patch.object(attn_tp_push_comm, "_tp_min", return_value=[0]) as vote,
+            patch.object(attn_tp_push_comm, "_AttnTpPushComm") as init,
         ):
+            # A negative probe on either rank must keep both out of rendezvous.
+            for local_ok in (True, False):
+                probe.return_value = local_ok
+                attn_tp_push_comm.initialize_attn_tp_push_comm(
+                    hidden_size=16, uses_megamoe=True
+                )
+                self.assertIsNone(get_resources().attn_tp_push_comm)
+                vote.assert_called_once_with(fake_parallel.attn_tp_group, int(local_ok))
+                vote.reset_mock()
+                init.assert_not_called()
+
+            probe.return_value = True
+            vote.return_value = [1]
+            init.side_effect = attn_tp_push_comm._PushCommUnavailable(
+                "allocation failed"
+            )
             attn_tp_push_comm.initialize_attn_tp_push_comm(
                 hidden_size=16, uses_megamoe=True
             )
