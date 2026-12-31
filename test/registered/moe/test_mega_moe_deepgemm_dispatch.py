@@ -51,7 +51,7 @@ class TestMegaMoEDispatch(MegaMoEDispatchFixture):
 
     def test_max_num_sms_without_override(self):
         with patch.object(mega_moe, "_device_sm", 89):
-            self.assertIsNone(self.original_max_num_sms.__wrapped__())
+            self.assertIsNone(self.original_max_num_sms())
 
     def test_compressed_fp8_rejects_deepgemm_and_keeps_triton(self):
         from sglang.srt.layers.quantization.compressed_tensors.schemes import (

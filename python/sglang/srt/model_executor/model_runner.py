@@ -117,6 +117,10 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     install_megakernel,
 )
 from sglang.srt.kv_canary.api import install_canary
+from sglang.srt.kv_canary.gate import (
+    check_canary_backends,
+    decode_graph_recapture_refusal,
+)
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager, context_tuple
 from sglang.srt.kv_canary.token_oracle.install import install_token_oracle_from_env
 from sglang.srt.layers import deep_gemm_wrapper, model_parallel
@@ -159,6 +163,7 @@ from sglang.srt.mem_cache.kv_cache_configurator import (
     logical_token_capacity,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
+from sglang.srt.mem_cache.l2_transfer import register_l2_transfer_side_stream_sms
 from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -952,9 +957,7 @@ class ModelRunner:
             hf_config=self.model_config.hf_config,
             capture_tail_hooks=self.capture_tail_hooks,
             is_draft=self.is_draft_worker,
-            launch_provider=getattr(
-                self.server_args, "_nvidia_megakernel_provider", None
-            ),
+            server_args=self.server_args,
         )
         allocate_mega_moe_buffers(self.model, forward_stream=self.forward_stream)
 
@@ -1251,6 +1254,8 @@ class ModelRunner:
         self.init_sampling_pipeline()
 
         self.maybe_init_hisparse_coordinator()
+        if not self.is_draft_worker:
+            register_l2_transfer_side_stream_sms()
 
         self.init_routed_experts_capturer()
         self.init_indexer_capturer()
@@ -1450,6 +1455,7 @@ class ModelRunner:
         self.attn_backend = backends.attn_backend
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
         check_verify_scratch_writers(self)
+        check_canary_backends(self)
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
@@ -2086,31 +2092,44 @@ class ModelRunner:
         """Return the model layers used by prefill CUDA graph execution."""
         return compute_attention_and_moe_layers(layer_model)
 
+    def owns_no_decode_graph(self) -> bool:
+        return (
+            self.decode_cuda_graph_runner is None
+            or self.decode_cuda_graph_runner is self.eager_runner
+        )
+
+    def _canary_capture_guard(self, refusal: Optional[str]):
+        if refusal is not None:
+            raise RuntimeError(refusal)
+        if self.canary_manager is None:
+            return contextlib.nullcontext()
+        return self.canary_manager.suspend_checks_for_graph_capture()
+
     @_in_model_scope
     def init_decode_cuda_graph(self):
-        release_decode_cuda_graph(
-            decode_runner=self.decode_cuda_graph_runner, eager_runner=self.eager_runner
-        )
-        self.decode_cuda_graph_runner = None
-        self.decode_cuda_graph_runner = capture_decode_graph(model_runner=self)
-        # Bookkeeping for the PD role switch: mark the graphs as captured (makes
-        # the on-flip capture idempotent) and record the captured bs so it can be
-        # queried via /server_info.
-        self.decode_cuda_graph_captured = self.decode_cuda_graph_runner is not None
-        self.decode_cuda_graph_capture_bs = list(
-            getattr(self.decode_cuda_graph_runner, "capture_bs", []) or []
-        )
+        with self._canary_capture_guard(decode_graph_recapture_refusal(self)):
+            release_decode_cuda_graph(
+                decode_runner=self.decode_cuda_graph_runner,
+                eager_runner=self.eager_runner,
+            )
+            self.decode_cuda_graph_runner = None
+            self.decode_cuda_graph_captured = False
+            self.decode_cuda_graph_capture_bs = []
+            self.decode_cuda_graph_runner = capture_decode_graph(model_runner=self)
+            # Bookkeeping for the PD role switch: mark the graphs as captured (makes
+            # the on-flip capture idempotent) and record the captured bs so it can be
+            # queried via /server_info.
+            self.decode_cuda_graph_captured = self.decode_cuda_graph_runner is not None
+            self.decode_cuda_graph_capture_bs = list(
+                getattr(self.decode_cuda_graph_runner, "capture_bs", []) or []
+            )
 
     def recapture_decode_cuda_graph(self):
         # A spec worker that captures its draft's graphs inside the draft
         # placement scopes leaves the draft runner holding its eager runner in
         # place of a decode graph. Recapturing here runs outside those scopes,
         # and for a draft the capture raises after clearing the eager runner.
-        owns_no_decode_graph = (
-            self.decode_cuda_graph_runner is None
-            or self.decode_cuda_graph_runner is self.eager_runner
-        )
-        if self.is_draft_worker and owns_no_decode_graph:
+        if self.is_draft_worker and self.owns_no_decode_graph():
             return
         self.init_decode_cuda_graph()
 

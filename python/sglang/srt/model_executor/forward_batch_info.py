@@ -1105,9 +1105,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             extend_prefix_lens = batch.prefix_lens
             extend_logprob_start_lens = batch.extend_logprob_start_lens
 
-        # ScheduleBatch.sampling_info is already swapped to the forward-only
-        # copy by Scheduler.run_batch under overlap mode (see save/restore
-        # block there). Use it directly.
         seq_lens_cpu = batch.seq_lens_cpu
 
         beam = None
@@ -1271,18 +1268,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         iteration_ids.bind(ret, runner_ids, cols=write_cols)
 
         if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
-            hashed = _hash_rids_to_tensor(
+            ret.rids_int = _hash_rids_to_tensor(
                 rids=[req.rid for req in batch.reqs],
                 device=device,
             )
-            bootstrap_room_ids = _bootstrap_rooms_to_tensor(
+            ret.bootstrap_room_ids_int = _bootstrap_rooms_to_tensor(
                 bootstrap_rooms=[req.bootstrap_room for req in batch.reqs],
                 device=device,
             )
-            batch.sampling_info.rids_int = hashed
-            batch.sampling_info.bootstrap_room_ids_int = bootstrap_room_ids
-            ret.rids_int = hashed
-            ret.bootstrap_room_ids_int = bootstrap_room_ids
 
         if envs.SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT.get():
             ret.req_all_ids_flat, ret.req_all_ids_lens = compute_req_all_ids_info(
@@ -2440,14 +2433,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         if self.rids_int is not None:
             self.rids_int = self._pad_tensor_to_size(self.rids_int, bs)
-            if self.sampling_info is not None:
-                self.sampling_info.rids_int = self.rids_int
         if self.bootstrap_room_ids_int is not None:
             self.bootstrap_room_ids_int = self._pad_tensor_to_size(
                 self.bootstrap_room_ids_int, bs, value=-1
             )
-            if self.sampling_info is not None:
-                self.sampling_info.bootstrap_room_ids_int = self.bootstrap_room_ids_int
 
         if self.spec_info is not None and self.spec_info.is_draft_input():
             spec_info = self.spec_info

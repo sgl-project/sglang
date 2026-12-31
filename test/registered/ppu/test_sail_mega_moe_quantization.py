@@ -548,7 +548,7 @@ class TestSailMegaMoEQuantization(CustomTestCase):
 
     def test_pp_warmup_reuses_preallocated_fp8_workspace(self):
         """PP dummy forwards must not allocate a second GLM workspace after KV sizing."""
-        from sglang.srt.layers.deep_gemm_wrapper import compile_utils
+        from sglang.srt.model_executor.runner import base_runner
 
         init, forward = Mock(), Mock()
         block = torch.nn.Module()
@@ -560,7 +560,13 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         block.mega_shared_l1_weights = None
         block.mega_moe_buffer = lambda: mega_moe._mega_moe_buffer(block)
         runner = Mock(
-            model_runner=NS(device="cuda", forward_stream=forward, is_generation=True)
+            device="cuda",
+            model_runner=NS(
+                forward_stream=forward,
+                is_generation=True,
+                is_draft_worker=False,
+                spec_algorithm=NS(is_speculative=lambda: False),
+            ),
         )
         warmed = []
         runner._dummy_run.side_effect = lambda **kw: warmed.append(
@@ -577,32 +583,31 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                 "torch.cuda.get_device_properties",
                 return_value=NS(multi_processor_count=80),
             ),
-            patch(
-                "sglang.srt.layers.cp.padding.get_cp_padding_align_size", return_value=1
-            ),
-            patch(
-                "sglang.srt.layers.dp_attention.require_mlp_sync", return_value=False
-            ),
-            patch.object(compile_utils, "_is_sail", True),
+            envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.override(True),
+            patch.object(base_runner.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(base_runner, "get_cp_padding_align_size", return_value=1),
+            patch.object(base_runner, "require_mlp_sync", return_value=False),
             patch.object(
-                compile_utils, "get_disagg", return_value=NS(disaggregation_mode="null")
+                base_runner, "get_disagg", return_value=NS(disaggregation_mode="null")
             ),
-            patch.object(
-                compile_utils,
-                "get_parallel",
-                return_value=NS(pp_size=2, pp_rank=0, tp_rank=0, attn_tp_size=1),
-            ),
+            patch.object(base_runner, "get_exec") as get_exec,
+            patch("torch.cuda.synchronize") as synchronize,
+            patch("torch.cuda.empty_cache"),
         ):
+            get_exec.return_value.graph.cuda_graph_config.prefill.backend = (
+                base_runner.Backend.BREAKABLE
+            )
             mega_moe.allocate_mega_moe_buffers(block, forward_stream=forward)
             (preallocated,) = sail._workspaces().values()
-            compile_utils.pp_parallel_deep_gemm_warmup(runner)
+            base_runner.BaseRunner._warmup_pp_kernels(runner)
             self.assertIs(torch.cuda.current_stream(), init)
             with stream_scope(forward):
                 self.assertIs(block.mega_moe_buffer(), preallocated)
 
-        self.assertTrue(warmed)
+        self.assertEqual(len(warmed), 10)
         self.assertEqual(forward.wait_stream.call_count, 2)
-        self.assertEqual(init.wait_stream.call_count, 2)
+        init.wait_stream.assert_called_once_with(forward)
+        synchronize.assert_called_once_with()
         self.assertTrue(all(buf is preallocated for buf in warmed))
         self.assertEqual(len(sail._workspaces()), 1)
         self.dg.get_symm_buffer_for_mega_moe.assert_called_once()
@@ -1562,14 +1567,13 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         draft = model(fp8.GLM5_NEXTN_ARCH, quant_config())
 
         def build(**kwargs):
+            layer = torch.nn.Module()
             with self.scheme(arch="DeepseekV3ForCausalLM") as method:
-                return method
+                layer.quant_method = method
+            return layer
 
-        with (
-            patch.object(loader, "get_model_architecture", return_value=(build, None)),
-            patch.object(loader, "check_stage_producers"),
-        ):
-            method = loader._initialize_model(draft, LoadConfig())
+        with patch.object(loader, "get_model_architecture", return_value=(build, None)):
+            method = loader._initialize_model(draft, LoadConfig()).quant_method
         runner = NS(
             is_gated=True,
             apply_router_weight_on_input=False,

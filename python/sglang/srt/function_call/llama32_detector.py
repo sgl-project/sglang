@@ -76,7 +76,7 @@ class Llama32Detector(BaseFormatDetector):
             parsed = safe_literal_eval(text.strip())
             if isinstance(parsed, dict):
                 return json.dumps(parsed, ensure_ascii=False)
-        except:
+        except Exception:
             pass
         return text
 
@@ -213,7 +213,7 @@ class Llama32Detector(BaseFormatDetector):
         try:
             result = super().parse_streaming_increment("", tools)
             return result
-        except:
+        except Exception:
             # Fall back to original buffer
             self._buffer = original_buffer
             return super().parse_streaming_increment(new_text, tools)

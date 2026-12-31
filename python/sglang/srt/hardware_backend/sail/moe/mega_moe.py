@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
@@ -194,13 +194,6 @@ def mega_moe_allocation_stream(forward_stream):
             yield
     finally:
         current_stream.wait_stream(forward_stream)
-
-
-def pp_warmup_stream(forward_stream):
-    """Reuse channelwise FP8 workspaces already charged to the pre-KV budget."""
-    if any(key.stream == forward_stream for key in _workspaces()):
-        return mega_moe_allocation_stream(forward_stream)
-    return nullcontext()
 
 
 def is_mega_moe_experts_ready(experts) -> bool:

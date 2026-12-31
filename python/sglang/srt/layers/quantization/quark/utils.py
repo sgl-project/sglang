@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -31,6 +30,9 @@ except ImportError:
 from torch import nn
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.utils import (
+    is_equal_or_regex_match as _is_equal_or_regex_match,
+)
 from sglang.srt.utils import log_info_on_rank0
 
 logger = logging.getLogger(__name__)
@@ -123,27 +125,6 @@ def check_equal_or_regex_match(layer_name: str, targets: Iterable[str]) -> bool:
     for target in targets:
         if _is_equal_or_regex_match(layer_name, target):
             return True
-    return False
-
-
-def _is_equal_or_regex_match(
-    value: str, target: str, check_contains: bool = False
-) -> bool:
-    """
-    Checks whether a value is exactly equal or a regex match for target
-    if target starts with 're:'. If check_contains is set to True,
-    additionally checks if the target string is contained within the value.
-    """
-
-    if target.startswith("re:"):
-        pattern = target[3:]
-        if re.match(pattern, value):
-            return True
-    elif check_contains:
-        if target.lower() in value.lower():
-            return True
-    elif target == value:
-        return True
     return False
 
 
