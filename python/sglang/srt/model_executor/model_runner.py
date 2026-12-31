@@ -513,6 +513,12 @@ class ModelRunner:
         # the remote-instance transfer engine is initialized at the top of
         # initialize(), long before the weights are loaded.
         self.draft_load_format = self._resolve_draft_load_format()
+        if self.is_draft_worker:
+            from sglang.srt.arg_groups.mega_moe_hook import (
+                validate_mega_moe_token_budget_for_model,
+            )
+
+            validate_mega_moe_token_budget_for_model(server_args, draft_runner=self)
         self.is_generation = model_config.is_generation
         self.device_timer = None
         self.is_multimodal = model_config.is_multimodal
@@ -961,7 +967,7 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
             server_args=self.server_args,
         )
-        allocate_mega_moe_buffers(self.model)
+        allocate_mega_moe_buffers(self.model, forward_stream=self.forward_stream)
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
