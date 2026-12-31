@@ -3332,6 +3332,7 @@ class KVCacheConfigurator:
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
         from sglang.srt.configs.nemotron_shortcut import (
+            sdsa_index_dtype,
             sdsa_index_head_dim,
             uses_sparse_mqa,
         )
@@ -3349,6 +3350,9 @@ class KVCacheConfigurator:
 
             pool_class = SdsaTokenToKVPool
             extra_args["sdsa_index_head_dim"] = sdsa_head_dim
+            extra_args["sdsa_index_dtype"] = sdsa_index_dtype(
+                self.model_config.hf_config
+            )
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
