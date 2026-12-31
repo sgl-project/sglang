@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.pool_host.common import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_xpu
+from sglang.srt.utils.common import ceil_align
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -248,13 +249,9 @@ class DSAIndexerPoolHost(HostKVCache):
     def indexer_pages(size, page_size):
         return (size + page_size + 1) // page_size
 
-    @staticmethod
-    def aligned_page_bytes(page_bytes, align):
-        return -(-page_bytes // align) * align
-
     @property
     def page_stride_bytes(self) -> int:
-        return self.aligned_page_bytes(self.page_bytes, self.storage_page_align)
+        return ceil_align(self.page_bytes, self.storage_page_align)
 
     @classmethod
     def mapping_lengths_for_buffer_info(cls, info, *, page_num, page_size, align):
@@ -263,7 +260,7 @@ class DSAIndexerPoolHost(HostKVCache):
             return []
         pages = cls.indexer_pages(page_num * page_size, page_size)
         stride = cls.indexer_stride(info, page_size)
-        return [pages * cls.aligned_page_bytes(layers * stride, align)]
+        return [pages * ceil_align(layers * stride, align)]
 
     def get_mapping_lengths(self) -> list[int]:
         return [self.indexer_page_num * self.page_stride_bytes]
@@ -672,11 +669,12 @@ class DSAIndexerPoolHost(HostKVCache):
             raise ValueError(f"Unsupported layout: {self.layout}")
         ptr_list = []
         indices = indices.tolist()
+        page_stride = self.page_stride_bytes
         key_bytes = self.page_bytes * self.storage_pages_per_key
         base_ptr = self.index_k_with_scale_buffer.data_ptr()
         for i in range(0, len(indices), self.storage_page_span):
             page_index = self._storage_page_number(indices[i])
-            ptr_list.append(base_ptr + page_index * self.page_stride_bytes)
+            ptr_list.append(base_ptr + page_index * page_stride)
         return ptr_list, [key_bytes] * len(ptr_list)
 
     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:

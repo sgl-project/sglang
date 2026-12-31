@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.pool_host.npu_host_memory import reserve_mla_split_hos
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils.common import ceil_align
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -412,8 +413,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
 
     @property
     def page_stride_bytes(self) -> int:
-        align = self.storage_page_align
-        return -(-self.page_bytes // align) * align
+        return ceil_align(self.page_bytes, self.storage_page_align)
 
     def _prepare_draft_indexer_l2(self, draft_buffer_infos):
         target = self._native_buffers
@@ -487,7 +487,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     ):
         page_bytes = page_size * layer_num * kv_cache_dim * dtype.itemsize
         if page_bytes % align:
-            return [page_num * (-(-page_bytes // align) * align)]
+            return [page_num * ceil_align(page_bytes, align)]
         if layout not in (
             "page_first_kv_split",
             "layer_first_kv_split",
@@ -1620,8 +1620,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             element_size = self.dtype.itemsize * self.page_size * self.kv_cache_dim
             element_size_list = [element_size] * len(ptr_list)
         elif self.layout == "page_first_direct":
+            page_stride = self.page_stride_bytes
             ptr_list = [
-                kv_buffer_data_ptr + index // self.page_size * self.page_stride_bytes
+                kv_buffer_data_ptr + index // self.page_size * page_stride
                 for index in page_starts
             ]
             element_size_list = [self.page_bytes] * len(ptr_list)

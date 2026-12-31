@@ -858,6 +858,7 @@ class TestHiCacheAutoSize(CustomTestCase):
 
     def test_canary_excludes_auto_host_pool_with_ample_budget(self):
         worker = self._make_decode_tp_worker()
+        enough_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + (1 << 30)
         for mode, expected in (
             ("none", "host_pool"),
             ("log", "cpu_tensor"),
@@ -866,7 +867,7 @@ class TestHiCacheAutoSize(CustomTestCase):
             with (
                 self.subTest(mode=mode),
                 self._decode_env(
-                    8 << 30, kv_canary=mode, page_size=2, hicache_ratio=2.0
+                    enough_host, kv_canary=mode, page_size=2, hicache_ratio=2.0
                 ),
             ):
                 self.assertEqual(
