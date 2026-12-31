@@ -72,6 +72,43 @@ from sglang.test.test_utils import CustomTestCase, enter_override
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
+@pytest.mark.parametrize("constrained", [False, True])
+def test_glm45_skipped_think_response_and_stream(constrained):
+    serving = make_serving()
+    serving.reasoning_parser = "glm45"
+    serving.tool_call_parser = None
+    serving.tokenizer_manager.model_config.hf_eos_token_id = {4}
+    request = ResponsesRequest(
+        model="x",
+        input="hi",
+        store=False,
+        text={"format": {"type": "json_object"}} if constrained else None,
+    )
+    request.to_sampling_params()
+    terminal = engine_chunk("answer", finish=True)
+    terminal["meta_info"]["finish_reason"] = {"type": "stop", "matched": 4}
+    output = serving._make_response_output_items(
+        request,
+        "answer",
+        serving.tokenizer_manager.tokenizer,
+        require_reasoning=True,
+        finish_reason=terminal["meta_info"]["finish_reason"],
+    )
+    assert len(output) == 1
+    assert output[0].type == ("reasoning" if constrained else "message")
+    assert output[0].content[0].text == "answer"
+    request.stream = True
+    payloads = event_payloads(
+        StreamFixture(serving, request, require_reasoning=True).run(
+            [engine_chunk("ans"), terminal]
+        )
+    )
+    assert [(p["type"], p["delta"]) for p in payloads if "delta" in p] == [
+        ("response.reasoning_text.delta", "ans"),
+        ("response.reasoning_text.delta", "wer"),
+    ] + ([] if constrained else [("response.output_text.delta", "answer")])
+
+
 class RequestChatTemplateTrustTestCase(CustomTestCase):
     def test_request_chat_template_needs_trust(self):
         reset_context()
@@ -681,6 +718,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
         kw_a = dict(tokenizer=dtok, reasoning_parser="ergo", tool_call_parser="ergo")
         adp = serving_ergo.ErgoChatEncodingAdapter(**kw_a, chat_hooks=None)
         kw_p = dict(request=None, require_reasoning=False, parse_tool_calls=True)
+        kw_p["tools"] = []
         fr_s, lps = {"type": "stop", "matched": "STOP"}, [f"lp{i}" for i in range(5)]
         ps_kw = {**kw_p, "output_ids": [3, 10, 11, 12, 13], "finish_reason": fr_s}
         segs = adp.parse_responses_segments(**ps_kw, output_logprobs=lps)
@@ -723,6 +761,20 @@ class InputMessageConstructionTestCase(CustomTestCase):
             oreq = op.OllamaChatRequest(model="m", messages=ms, stream=False, think=tk)
             res = asyncio.run(os.handle_chat(oreq, None))
             eq((res.message.content, seen_ids[-1][-len(tail) :]), ("ok", tail))
+
+
+class Hy4DFlyResponsesSamplingTestCase(CustomTestCase):
+    def test_hy4_dfly_sampling_defaults_and_explicit_policy(self):
+        serving = make_serving()
+        serving.default_sampling_params = {"temperature": 0.9, "top_k": -1}
+        serving.tokenizer_manager.model_config.hf_config.architectures = [
+            "HYV4VLForConditionalGeneration"
+        ]
+        with get_context().override_server_args(speculative_algorithm="DFLY"):
+            for options, expected in [({}, (0, 1)), ({"temperature": 0.9}, (0.9, -1))]:
+                request = ResponsesRequest(model="x", input="answer", **options)
+                params = serving._turn_sampling_params(request, None)
+                self.assertEqual((params["temperature"], params["top_k"]), expected)
 
 
 class ResponseTemplateRequiredToolTestCase(CustomTestCase):
@@ -1287,9 +1339,8 @@ class OutputItemsTestCase(CustomTestCase):
         serving.template_manager.chat_template_name = None
         tokenizer = serving.tokenizer_manager.tokenizer
         tokenizer.apply_chat_template.return_value = [4, 5, 6]
-        tokenize = OpenAIServingTokenize.__new__(OpenAIServingTokenize)
+        tokenize = OpenAIServingTokenize(serving.tokenizer_manager)
         tokenize.chat_serving = serving
-        tokenize.tokenizer_manager = serving.tokenizer_manager
 
         low = {"reasoning_effort": "low"}
         for defaults, template_kwargs, native_effort in (
@@ -1315,7 +1366,6 @@ class OutputItemsTestCase(CustomTestCase):
                 output_items = serving._make_response_output_items(
                     request,
                     "work</ifm|think_faster>\nanswer",
-                    tokenizer=tokenizer,
                     require_reasoning=True,
                 )
                 self.assertEqual(output_items[0].content[0].text, "work")
@@ -1371,25 +1421,13 @@ class OutputItemsTestCase(CustomTestCase):
         h = [m["content"] for m in srv._construct_input_messages(fup)]
         q = "<tool_call>\n<function=get_weather>\n<parameter=c>P</parameter></think>OK"
         req._inline_reasoning_open = True
-        ns = srv._make_response_output_items(req, q, tok, require_reasoning=False)[0]
+        ns = srv._make_response_output_items(req, q, require_reasoning=False)[0]
         ch = [engine_chunk(q[:-6]), engine_chunk(q, finish=True)]
         st = event_payloads(StreamFixture(srv, req).run(ch))[-1]["response"]
         t1, t2 = ns.content[0].text, st["output"][0]["content"][0]["text"]
         got = (eff, act.call_args.kwargs["enable_thinking"], *err, ls[rid], t1, t2)
         self.assertEqual(got, ("low", True, "incomplete_tool_call", "failed", lv, q, q))
         self.assertEqual(h, ["second", [{"type": "text", "text": "B"}], "next"])
-
-
-STORE_DISABLED_MESSAGE = (
-    "Response store is disabled. Stateful Responses require "
-    "--enable-response-store on a standalone server; response storage "
-    "is unavailable in PD mode."
-)
-STORE_PD_MESSAGE = (
-    "--enable-response-store is not supported with "
-    "--disaggregation-mode=prefill or decode; response storage must "
-    "remain disabled in PD mode."
-)
 
 
 @pytest.fixture(autouse=True)
@@ -1450,18 +1488,6 @@ async def create_response_result(serving, request):
         assert payloads[-1]["type"] == "response.completed"
         return ResponsesResponse.model_validate(payloads[-1]["response"])
     return result
-
-
-def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, status=400):
-    assert response.status_code == status
-    assert meteorjson.loads(response.body) == {
-        "error": {
-            "message": message,
-            "type": "invalid_request_error",
-            "param": param,
-            "code": status,
-        }
-    }
 
 
 @pytest.mark.parametrize("stream", [False, True])

@@ -85,6 +85,18 @@ The builder accepts legal custom GPU counts and topologies, marking them
 Static H3 head or partition violations disable Copy before they reach
 `sglang serve`.
 
+### Single-node NVIDIA scaling recipes (BF16 and Online FP8)
+
+For single-node BF16 FL2VA serving with `lmsysorg/sglang:v1.0.1` (and newer nightlies on `main`), high-VRAM cards (`B200`, `H200`) keep weights resident at `--tp-size 1` and scale sequence parallelism directly across `--ulysses-degree`, while 80 GB cards (`H100`, `A100`) shard the 61.7 GB DiT with `--tp-size 2` and scale Ulysses across the remaining ranks:
+
+| Hardware | GPUs | `--tp-size` | `--ulysses-degree` | Serving policy |
+| --- | --- | --- | --- | --- |
+| B200 / H200 | 1, 2, 4, 8 | `1` | `1`, `2`, `4`, `8` | `--model-variant fl2va --performance-mode speed --warmup-resolutions 1344x768` |
+| H100 / A100 (80 GB) | 2, 4, 8 | `2` | `1`, `2`, `4` | `--model-variant fl2va --performance-mode speed --warmup-resolutions 1344x768` |
+
+- **Online FP8 on B200 (1, 2, 4, or 8 GPUs) / B300:** add `--quantization fp8` to the resident command above (or select **Online FP8** under **Precision** in the command builder). Online FP8 quantizes eligible DiT linear weights per channel at load with dynamic per-token activations while keeping dense attention kernels, protected projections, the text encoder, and the VAE in native BF16/FP32.
+- **Runtime defaults (omitted from the builder command):** `--encoder-parallel auto`, `--enable-torch-compile false`, and `--dit-cpu-offload false` (under `--performance-mode speed`) are runtime defaults. On `main` / post-`v1.0.1` nightlies, B200 (`sm_100`) FlashInfer `cute-dsl` dense BF16 attention hybrid routing, non-uniform/varlen Ulysses head-group pipelining, and zero-copy CUDA VAE tile assembly are all enabled by default without extra flags.
+
 ### Grace Blackwell
 
 Select **GB300** or **GB200** in the builder. The default is one Linux ARM64
@@ -417,7 +429,9 @@ Turbo LoRA is a separate optional adapter, not an automatically inferred
 the [author's guidance](https://huggingface.co/WarmBloodAban/Minimax-h3_Singularity/discussions/1)
 before applying the [LoRA sampling contract](#5-lora-recipes).
 
-### Advanced: precomputed AdaLN cache
+<AccordionGroup>
+
+<Accordion title="Advanced: precomputed AdaLN cache" id="advanced-precomputed-adaln-cache">
 
 The [model card](https://huggingface.co/MiniMaxAI/MiniMax-H3) notes that about
 13B H3 parameters are AdaLN branches whose outputs can be precomputed for
@@ -463,7 +477,9 @@ values. SGLang rejects a request outside that coverage instead of silently
 changing conditioning. Cache mode supports the matching unquantized checkpoint
 only.
 
-### Advanced: online AdaLN rebuild with a host cache
+</Accordion>
+
+<Accordion title="Advanced: online AdaLN rebuild with a host cache" id="advanced-online-adaln-rebuild-with-a-host-cache">
 
 `--minimax-h3-adaln-online true` needs no prebuilt artifact: the server drops
 the 24.2 GiB of `adaln_proj` weights from the GPU and computes each request's
@@ -490,6 +506,10 @@ rejects everything else (tensor updates, and directories without those
 tensors) before a single weight is written. A sidecar is built offline and
 cannot be regenerated in the server, so weight updates are rejected outright;
 rebuild the sidecar against the new weights and restart.
+
+</Accordion>
+
+</AccordionGroup>
 
 ### Serve MiniMax-H3 on Ascend NPUs
 
@@ -754,6 +774,9 @@ resized before encoding:
   upscaling smaller references. Use this with the
   [ModelTC Ref2VA Turbo LoRA](https://github.com/ModelTC/Minimax-H3-Turbo#note-on-reference-image-resizing),
   whose training uses this policy.
+- `canvas` scales the short edge to the target canvas short edge, including
+  upscaling. This is the default for
+  [VDN-H3 Ref2VA-like](#7-vdn-h3-hybrid-attention-8-step-distill) requests.
 
 All modes scale without cropping, then round each dimension to the nearest
 multiple of 32. This rounding can slightly change the aspect ratio. The option
@@ -1222,8 +1245,8 @@ Delta Attention, for long-range context.
 applies it to MiniMax-H3: the released `stage-dmd-step-250` checkpoint adds a
 4.3 GB linear branch and OpenVDN's own 8-step DMD2 LoRA on the unchanged H3
 backbone. It is the FL2VA partition, so it serves `t2va` and `fl2va` (first,
-last, or both keyframes); `ref2va` is rejected. The weights inherit the
-MiniMax-H3 Community License.
+last, or both keyframes), plus Ref2VA-like `ref2va` with image references
+(see below). The weights inherit the MiniMax-H3 Community License.
 
 Pass the repository directly to `--model-path`. On first launch a registered
 overlay prefuses both adapters into the transformer weights (a 62 GB write)
@@ -1256,13 +1279,33 @@ and `conditions: []`, or `task: "fl2va"` with the
 accepted value: nine sigma grid points, eight DiT forwards. Each keyframe adds
 about 2,000 dense rows, so an `fl2va` forward costs a little more than `t2va`.
 
+**Ref2VA-like.** OpenVDN documents a
+[Ref2VA-like mode](https://github.com/OpenVDN/vdn-minimax-h3#supporting-ref2va-like-task):
+the FL2VA weights read ordered image references zero-shot when they are
+packed as Ref2VA condition blocks. Send `task: "ref2va"` with one or more
+`{"type": "image", "role": "reference"}` conditions and name them in the
+prompt as `<Picture 1>`, `<Picture 2>`, and so on, as in the
+[multimodal Ref2VA request](#4-generate-video-and-audio). The same server
+serves it; no extra weights or flags are needed. Reference rows stay dense
+in the window softmax and outside the linear branch, and each one is
+encoded at the canvas short edge (`reference_resize_mode: "canvas"`, the
+VDN-H3 default, 768 px on a 768p canvas), as in OpenVDN's recipe. Audio and
+video references and keyframes in a `ref2va` request are rejected: they
+need the trained Ref2VA transformer of `MiniMaxAI/MiniMax-H3
+--model-variant ref2va`. Because no Ref2VA weights were trained, quality
+follows the FL2VA checkpoint's zero-shot ability rather than the Ref2VA
+release.
+
 `hybrid_window_attn_h3` is required: a dense backend would silently skip the
 linear branch and the gates and produce the wrong model. On Blackwell
 (SM100 / SM103 / SM120) the transformer defaults to online MXFP8;
 `--quantization bf16` opts out. Before SM100, `--quantization fp8` is base
 H3's per-channel fp8 path, and SM80 runs the bf16 DiT (62 GB; budget for
 `--layerwise-offload-components`). Ampere and Ada are enabled but not
-benchmarked. Ulysses sequence parallelism is supported; `--model-variant`,
+benchmarked. On AMD Instinct MI355X (gfx950) the same command serves VDN-H3
+with the window on AITER fmha v3 varlen, and `--quantization fp8` is base H3's
+per-channel fp8 path; other ROCm GPUs take the same path but are not
+validated. Ulysses sequence parallelism is supported; `--model-variant`,
 `quality: "high"`, `--ring-degree` greater than 1, `torch.compile`, and
 breakable CUDA graph execution are rejected. The backend's
 `--attention-backend-config` keys are listed in
@@ -1802,7 +1845,9 @@ the configurations with collected measurements:
 | RTX 5090 | 1× layerwise offload, measured on a physical desktop | 2× TP2 + layerwise offload |
 | RTX 4090 24 GB | 1× layerwise offload + `convrot_int8` | Spectrum and approximate attention backends are opt-in |
 
-### GB300 single-host
+<AccordionGroup>
+
+<Accordion title="GB300 single-host" id="gb300-single-host">
 
 Four requests on **1 host × 4 NVIDIA GB300**, using Linux ARM64, SGLang main
 [`15d2cbcc90fc`](https://github.com/sgl-project/sglang/commit/15d2cbcc90fc66b4d08745994cc707a45b067ffc),
@@ -1829,7 +1874,9 @@ status-polling delay. Download, model loading, and server warmup are excluded.
 This is a deployment smoke/latency measurement, not a cross-framework quality
 audit, a minimum-GPU claim, or an extrapolation to GB200/NVL72 scaling.
 
-### Ascend NPU topology comparison
+</Accordion>
+
+<Accordion title="Ascend NPU topology comparison" id="ascend-npu-topology-comparison">
 
 Both topologies used Laser Attention and the explicit Cache-DiT configuration
 from the Ascend launch commands, with `--dit-cpu-offload false` keeping the DiT
@@ -1845,14 +1892,16 @@ These are individual end-to-end measurements for each topology, not averages.
 The eight-NPU topology had 42.8% lower end-to-end latency than the four-NPU
 topology.
 
-### B300 precision and encoder placement
+</Accordion>
+
+<Accordion title="B300 precision and encoder placement" id="b300-precision-and-encoder-placement">
 
 A 12-configuration sweep on a single 8× B300 host, covering both checkpoint
 partitions, both transformer precisions, and all three text-encoder
 placements. It answers one question — *how long does one request take, and how
 much memory does it need*.
 
-### What was measured
+#### What was measured
 
 **Hardware.** 8× NVIDIA B300 SXM6, single node.
 
@@ -1905,7 +1954,7 @@ python3 -m sglang.multimodal_gen.benchmarks.bench_serving \
 | Requests in flight | 1 (`--max-concurrency 1`, server at `batching_max_size: 1`) |
 | Requests measured | 1 per cell, after 1 warmup request |
 
-### Results
+#### Results
 
 | Weights | Precision | Encoder | Load | Warmup | Latency | Peak/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -1922,7 +1971,9 @@ python3 -m sglang.multimodal_gen.benchmarks.bench_serving \
 | Ref2VA | FP8 | fold | 112.0 s | 34.44 s | **27.12 s** | 52,816 MB |
 | Ref2VA | FP8 | replicate | 116.0 s | 33.42 s | **27.12 s** | 93,396 MB |
 
-### FastH3 on GB300
+</Accordion>
+
+<Accordion title="FastH3 on GB300" id="fasth3-on-gb300">
 
 A 4× GB300 host served [FastH3](#6-fasth3-8-step-distilled) with the VSA-H3
 recipe above (1344×768 at 24 fps with audio, `task: "t2va"`,
@@ -1949,7 +2000,9 @@ requests. Each cell is the median of the 12 requests of that shape:
 Over all 72 requests the E2E p50 / p90 / p95 is 12.94 / 23.94 / 24.08 s, and
 every MP4 carries 1344×768 H.264 at 24 fps with a 32 kHz stereo AAC track.
 
-### VDN-H3 on B200
+</Accordion>
+
+<Accordion title="VDN-H3 on B200" id="vdn-h3-on-b200">
 
 An 8× B200 (SM100, 183 GB) host served [VDN-H3](#7-vdn-h3-hybrid-attention-8-step-distill)
 on the paper workload: 1344×768 at 24 fps with audio for 14.375 s (345 frames,
@@ -2011,7 +2064,9 @@ memory policy (128 GB peak quantized, 156 GB in BF16, of the card's 183 GB),
 so no `--layerwise-offload-components` flag is needed at this clip length and
 the single-GPU rows are compute-bound.
 
-### VDN-H3 on RTX PRO 6000
+</Accordion>
+
+<Accordion title="VDN-H3 on RTX PRO 6000" id="vdn-h3-on-rtx-pro-6000">
 
 The same paper workload (1344×768, 345 frames, 8 DiT forwards, seed 1000,
 `hybrid_window_attn_h3`, `--performance-mode speed`, served-shape warmup) on
@@ -2041,7 +2096,9 @@ measured 15.7 to 17.0 s/NFE on a shared host.
 For comparison the same code on B200 measures 6.03 / 3.30 / 1.67 / 0.88 s/NFE
 at 1 / 2 / 4 / 8 cards (NVLink, 86% parallel efficiency at 8).
 
-### H200 topology comparison
+</Accordion>
+
+<Accordion title="H200 topology comparison" id="h200-topology-comparison">
 
 The same four-card H200 host completed both lossless resident placements with
 the standard 1344×768, 5-second, 50-step T2VA request (fixed prompt and seed,
@@ -2065,7 +2122,9 @@ GPU lower, which is why it remains the 80 GB H100 recipe. Matching the warmup
 request to the served resolution removes the cold first-request cost on both
 topologies (about 10 s end-to-end on this workload).
 
-### H200 cross-node scaling
+</Accordion>
+
+<Accordion title="H200 cross-node scaling" id="h200-cross-node-scaling">
 
 Long references and long durations grow the packed sequence length, and
 Ulysses alone cannot scale sequence parallelism past the GPU count of one
@@ -2131,7 +2190,9 @@ Ref2VA reference-conditioned encoder. Always pass
 `--encoder-parallel replicate` explicitly for cross-node H3 deployments.
 </Warning>
 
-### H100 topology comparison
+</Accordion>
+
+<Accordion title="H100 topology comparison" id="h100-topology-comparison">
 
 The same four-card H100 host completed three lossless placements. TP2 with
 Ulysses2 was the fastest; TP4 used the least memory:
@@ -2142,7 +2203,9 @@ Ulysses2 was the fastest; TP4 used the least memory:
 | FSDP + Ulysses4 | 13.36 s | 57.01 GB |
 | TP4 + Ulysses1 | 13.86 s | 49.80 GB |
 
-### RTX 5090 capacity run (two cards)
+</Accordion>
+
+<Accordion title="RTX 5090 capacity run (two cards)" id="rtx-5090-capacity-run-two-cards">
 
 The single-card recipe is a different one — see *RTX 5090 single card, physical
 desktop* below; the twenty resident layers here are half a layer per GPU under
@@ -2157,7 +2220,9 @@ peak per GPU.
 | prefetch 2, resident 20 | 43.37 s | 78.06 s | 27.5 GiB | No measurable gain |
 | Ulysses2, prefetch 2, resident 10 | Did not reach warmup | — | — | Rejected |
 
-### Consumer GPU tuning
+</Accordion>
+
+<Accordion title="Consumer GPU tuning" id="consumer-gpu-tuning">
 
 On consumer hardware the binding question is not which card you have but how much
 host RAM sits behind it. H3's weights are about 108 GB — 61.73 GB of DiT and
@@ -2379,7 +2444,9 @@ i.e. an int8 DiT and an NVFP4 text encoder, and its pruned bf16 file is 40.2 GB
 against the unpruned 66.3 GB. Those are different weights, so it is not a
 like-for-like comparison with the recipes above.
 
-### RTX 5090 single card, physical desktop
+</Accordion>
+
+<Accordion title="RTX 5090 single card, physical desktop" id="rtx-5090-single-card-physical-desktop">
 
 Every consumer figure above this point was measured with at least one axis
 simulated: a hard allocator cap standing in for VRAM, a `psutil` patch standing
@@ -2434,7 +2501,9 @@ desktop, expect that pressure and give the card more resident layers, since a
 resident layer is one the host no longer has to pin. And these are 480P figures:
 at 768P drop the resident DiT layers first, then `video_vae` to 24.
 
-### RTX 4090 24 GB single-GPU run
+</Accordion>
+
+<Accordion title="RTX 4090 24 GB single-GPU run" id="rtx-4090-24-gb-single-gpu-run">
 
 One RTX 4090 D 24 GB completed the 1344×768, 107-frame, 20-NFE T2VA
 workload (euler, `torch.compile` and step caching disabled) with DiT and
@@ -2468,7 +2537,9 @@ Same card, 50-step run. Speedup is vs BF16+FA. PSNR is vs same-tree INT8+FA (Spe
 
 Prefer FA + `11 / 5 / 1.0` when the bar is FA-like. Sage / hybrid + Spectrum is faster; quality then follows the attention backend, not the skip schedule.
 
-### AMD Instinct task and scaling runs
+</Accordion>
+
+<Accordion title="AMD Instinct task and scaling runs" id="amd-instinct-task-and-scaling-runs">
 
 The AMD recipes keep the released BF16/FP32 precision policy and use AITER
 packed attention. The picker emits the fastest measured topology, 8 GPUs with
@@ -2503,6 +2574,10 @@ For a measured lower-count AMD deployment, set both `--num-gpus` and
 `--ulysses-degree` to 4, 2, or 1. AITER packed attention matched segment-wise
 BF16 SDPA at cosine similarity `0.9999991655` on MI355X and `0.9999991059` on
 MI300X.
+
+</Accordion>
+
+</AccordionGroup>
 
 ## 12. Run in ComfyUI
 

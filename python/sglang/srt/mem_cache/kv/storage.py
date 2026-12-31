@@ -370,6 +370,7 @@ class KVStorage:
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
         reprefill_tail_tokens: int = 0,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         """Apply checkpoint tracking and retire rows outside the read window.
 
@@ -402,7 +403,15 @@ class KVStorage:
             free_segment=lambda ids, start_pos: self._allocator.free_window_segment(
                 sub_pool, ids, start_pos=start_pos
             ),
+            retain_ranges=retain_ranges,
         )
+
+    def free_window_rows(
+        self, sub_pool: str, ids: torch.Tensor, *, start_pos: int
+    ) -> None:
+        """Give back one window's rows of a request's row positions starting at
+        ``start_pos`` (a retained window the tree did not adopt)."""
+        self._allocator.free_window_segment(sub_pool, ids, start_pos=start_pos)
 
     def release_row(self, holder) -> None:
         """Give back ``holder``'s row; its ids went back before. An active
@@ -1091,6 +1100,7 @@ class KVStorage:
         reads them, before its first wait, so nothing else pays a device
         read for them."""
         release = ReceiveHold()
+        self.end_receive_hold(req)
         self._receive_holds[_lifetime(req)] = (req, release)
         # One copy of the rows, which every member band's record shares.
         tokens = self.requests.req_to_token[
@@ -1176,18 +1186,22 @@ class KVStorage:
         runs on."""
         state = None
         if self._allocator.mamba_allocator is not None and not state_writes_unknown:
-            written = [self.requests.get_mamba_indices(req_pool_indices)]
-            written += [slots for slots in state_slots if slots is not None]
-            pieces = [slots.reshape(-1).to(torch.int64) for slots in written]
-            # The table gather is a fresh tensor, and so is a cat: the state
-            # band's ledger keeps it without a copy of its own.
-            state = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
-        self._allocator.set_latest_forward_done_event(forward_done)
+            # The gather owns its storage. Keep native int32 working slots
+            # until translation and only concatenate on steps with extra writes.
+            state = self.requests.get_mamba_indices(req_pool_indices)
+            if state_slots:
+                extra = [
+                    slots.reshape(-1) for slots in state_slots if slots is not None
+                ]
+                if extra:
+                    state = torch.cat([state.reshape(-1), *extra])
         self._allocator.set_inflight_forward(
             forward_done,
             written_tokens,
             state,
-            request_rows=req_pool_indices.reshape(-1).to(torch.int64),
+            request_rows=req_pool_indices.reshape(-1).to(torch.int64)
+            if self._allocator.request_allocators
+            else None,
             token_writes_unknown=token_writes_unknown,
             state_writes_unknown=state_writes_unknown,
             state_slots_owned=True,

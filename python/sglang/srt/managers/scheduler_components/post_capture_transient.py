@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import logging
 from array import array
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 
+from sglang.srt.distributed.communication_op import all_reduce_launch_ranks
 from sglang.srt.layers.dp_attention import require_mlp_sync, require_mlp_tp_gather
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -17,7 +19,6 @@ from sglang.srt.mem_cache.allocation_sizing import (
     get_spec_decode_headroom,
 )
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
-from sglang.srt.model_executor.model_runner import _all_ranks
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
@@ -53,9 +54,33 @@ class _ProbeTreeCache(SimpleNamespace):
         pass
 
 
+def _all_runners(scheduler: Scheduler) -> list:
+    runners = [scheduler.tp_worker.model_runner]
+    if scheduler.spec_worker is not None:
+        runners.extend(scheduler.spec_worker.draft_model_runners())
+    return runners
+
+
+def _post_capture_kv_pools(runners) -> list:
+    pools = {}
+    for runner in runners:
+        pool = runner.token_to_kv_pool
+        if pool is not None and pool.post_capture_active:
+            pools.setdefault(id(pool.backing_owner), pool)
+    return list(pools.values())
+
+
+@contextmanager
+def _backed_prefix_ctx(runners, num_tokens: int):
+    with ExitStack() as stack:
+        for pool in _post_capture_kv_pools(runners):
+            stack.enter_context(pool.backed_prefix_view(num_tokens))
+        yield
+
+
 def _back_used_slots(
     scheduler: Scheduler, batch: ScheduleBatch, decode_step: bool = False
-) -> None:
+) -> int:
     # Before finalization a post-capture pool backs only its first page. A decode
     # step may allocate inside the worker, after this; after a clear the allocator
     # hands out the lowest free pages, so back the most a request can hold past
@@ -67,23 +92,52 @@ def _back_used_slots(
         new_pages = len(batch.reqs) * -(-ahead // page_size)
     rows = batch.req_to_token_pool.req_to_token[batch.req_pool_indices]
     num_tokens = int(rows.max()) + 1 + (new_pages + 1) * page_size
-    pools = [scheduler.tp_worker.model_runner.token_to_kv_pool]
-    if scheduler.draft_worker is not None:
-        pools += [
-            r.token_to_kv_pool for r in scheduler.draft_worker._draft_model_runners()
-        ]
-    for pool in pools:
-        if pool.post_capture_active:
-            pool.ensure_backed_tokens(num_tokens)
+    runners = _all_runners(scheduler)
+    for pool in _post_capture_kv_pools(runners):
+        pool.ensure_backed_tokens(num_tokens)
+    seen_backings = set()
+    for runner in runners:
+        req_pool = getattr(runner, "req_to_token_pool", None)
+        backing = getattr(req_pool, "mamba_backing", None)
+        if backing is None or id(backing) in seen_backings:
+            continue
+        seen_backings.add(id(backing))
+        max_slot = 0
+        mapping = getattr(req_pool, "req_index_to_mamba_index_mapping", None)
+        if mapping is not None and len(batch.req_pool_indices) > 0:
+            max_slot = max(max_slot, int(mapping[batch.req_pool_indices].max()))
+        track = getattr(
+            req_pool, "req_index_to_mamba_ping_pong_track_buffer_mapping", None
+        )
+        if track is not None and len(batch.req_pool_indices) > 0:
+            max_slot = max(max_slot, int(track[batch.req_pool_indices].max()))
+        allocator = getattr(req_pool, "mamba_allocator", None)
+        if allocator is not None:
+            # After clear() slots are allocated sequentially from 1; leave room
+            # for any extra tracking slots allocated inside the decode step.
+            used = allocator.size - allocator.available_size()
+            extra = len(batch.reqs) if decode_step else 0
+            max_slot = max(max_slot, used + extra)
+        if max_slot > 0:
+            backing.ensure_backed_slots(max_slot)
+    return num_tokens
+
+
+@contextmanager
+def _backed_slots_ctx(
+    scheduler: Scheduler, batch: ScheduleBatch, decode_step: bool = False
+):
+    num_tokens = _back_used_slots(scheduler, batch, decode_step=decode_step)
+    with _backed_prefix_ctx(_all_runners(scheduler), num_tokens):
+        yield
 
 
 def _prepare_launch(batch: ScheduleBatch, model_runner) -> None:
     """As the scheduler does at each launch."""
-    batch.sampling_info.set_launch_state(
+    batch.sampling_info = model_runner.sampling_params_pool.gather(
         batch.reqs,
-        model_runner.sampling_params_pool.gather(
-            batch.req_pool_indices, batch.req_pool_indices_cpu
-        ),
+        batch.req_pool_indices,
+        batch.req_pool_indices_cpu,
         num_prefill_rows=batch.num_prefill_rows(),
     )
     if require_mlp_sync():
@@ -116,18 +170,28 @@ def _speculative_step(scheduler: Scheduler) -> int:
     batch, through the speculative worker's own forward.
 
     N short requests are prefilled first, so the step starts from the draft input
-    the worker produced itself; their rows are freed by clearing the pools."""
+    the worker produced itself; their rows are freed by clearing the pools. That
+    prefill is one batch the scheduler could form: its tokens stay within the
+    per-rank chunked prefill size, so N page-sized prompts are shortened when they
+    would exceed it. Only the decode step is measured; the largest prefill bucket
+    is measured on its own."""
     model_runner = scheduler.tp_worker.model_runner
     decode_runner = model_runner.decode_cuda_graph_runner
     assert isinstance(decode_runner, DecodeCudaGraphRunner)
     page_size = get_schedule().page_size
+    prompt_len = page_size
+    chunked_prefill_size = get_schedule().chunked_prefill_size
+    if chunked_prefill_size is not None and chunked_prefill_size > 0:
+        prompt_len = max(
+            1, min(page_size, chunked_prefill_size // decode_runner.max_bs)
+        )
     sampling_params = SamplingParams(temperature=0.7, top_p=0.9, max_new_tokens=1 << 20)
     reqs = []
     for i in range(decode_runner.max_bs):
         req = Req(
             rid=f"spec-step-probe-{i}",
             origin_input_text="",
-            origin_input_ids=array("q", [1 + i % 1000] * page_size),
+            origin_input_ids=array("q", [1 + i % 1000] * prompt_len),
             sampling_params=sampling_params,
         )
         req.full_untruncated_fill_ids = req.origin_input_ids
@@ -146,8 +210,9 @@ def _speculative_step(scheduler: Scheduler) -> int:
         ),
         model_config=model_runner.model_config,
         spec_algorithm=scheduler.spec_algorithm,
+        device=model_runner.device,
     )
-    worker = scheduler.draft_worker
+    worker = scheduler.spec_worker
     try:
         batch.prepare_for_extend()
         model_runner.sampling_params_pool.write(reqs)
@@ -157,8 +222,8 @@ def _speculative_step(scheduler: Scheduler) -> int:
                 batch.device, non_blocking=True
             )
             batch.prefill_input_ids_cpu = None
-        _back_used_slots(scheduler, batch)
-        result = worker.forward_batch_generation(batch)
+        with _backed_slots_ctx(scheduler, batch):
+            result = worker.forward_batch_generation(batch)
         # As the scheduler carries a round's result into the next decode round.
         batch.spec_info = result.next_draft_input
         if (
@@ -172,8 +237,8 @@ def _speculative_step(scheduler: Scheduler) -> int:
         batch.input_ids = None
         batch.prepare_for_decode()
         _prepare_launch(batch, model_runner)
-        _back_used_slots(scheduler, batch, decode_step=True)
-        return _peak_growth(lambda: worker.forward_batch_generation(batch))
+        with _backed_slots_ctx(scheduler, batch, decode_step=True):
+            return _peak_growth(lambda: worker.forward_batch_generation(batch))
     finally:
         model_runner.req_to_token_pool.clear()
         model_runner.token_to_kv_pool_allocator.clear()
@@ -198,7 +263,11 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
         if isinstance(decode_runner, DecodeCudaGraphRunner)
         else None
     )
-    prefill = _peak_growth(lambda: model_runner.replay_post_capture_shape("prefill"))
+    page_size = getattr(getattr(model_runner, "token_to_kv_pool", None), "page_size", 1)
+    with _backed_prefix_ctx((model_runner,), page_size):
+        prefill = _peak_growth(
+            lambda: model_runner.replay_post_capture_shape("prefill")
+        )
     eager_prefill = 0
     if get_parallel().attn_dp_size > 1 and isinstance(
         getattr(model_runner, "prefill_cuda_graph_runner", None),
@@ -209,20 +278,21 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
         # the 1-token-extend view: grammar, logprobs, speculative decoding, a2a
         # MoE, SSM state) makes every rank run that step eagerly, so the eager
         # chunk is a served shape too.
-        eager_prefill = _peak_growth(
-            lambda: model_runner.replay_post_capture_shape(
-                "prefill", replay_graph=False
+        with _backed_prefix_ctx((model_runner,), page_size):
+            eager_prefill = _peak_growth(
+                lambda: model_runner.replay_post_capture_shape(
+                    "prefill", replay_graph=False
+                )
             )
-        )
     if (
-        scheduler.draft_worker is not None
+        scheduler.spec_worker is not None
         and get_disagg().disaggregation_mode != "prefill"
     ):
         decode_label, decode = "speculative step", _speculative_step(scheduler)
     else:
         decode_label = "decode"
         decode = _peak_growth(lambda: model_runner.replay_post_capture_shape("decode"))
-    (model_runner.post_capture_transient_bytes,) = _all_ranks(
+    (model_runner.post_capture_transient_bytes,) = all_reduce_launch_ranks(
         [max(prefill, eager_prefill, decode)], op=dist.ReduceOp.MAX
     )
     eager_note = (
