@@ -9,6 +9,7 @@
  * DarkSharpness never took a detailed look at these 2 implementation, but his claude code did.
  * So we add credit to the reference implementations.
  */
+#include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -29,9 +30,12 @@
 #include <climits>
 #include <cstdint>
 #include <iterator>
+#include <utility>
+
+#ifdef USE_ROCM
 #include <mutex>
 #include <type_traits>
-#include <utility>
+#endif
 
 namespace sglang {
 
@@ -1071,7 +1075,7 @@ CLUSTER_TOPK_KERNEL void topk_paged_candidates_cluster_kernel(const __grid_const
 #if SGL_TOPK_ENABLE_SPLIT
 // Split path (ROCm & non-cluster CUDA such as SM80/SM89/SM120): no clusters/DSMEM, so a row spans blocks over two
 // launches with the kernel boundary as the barrier: hist accumulates chunk histograms in global memory, select appends
-// candidates, and the last block resolves ties and re-zeroes the row (so the scratch is single-stream).
+// candidates, and the last block resolves ties.
 
 constexpr uint32_t kSplitMax = 32;  ///< most blocks one row may take
 constexpr uint32_t kSplitMin = 4;   ///< fewest that pays for the second launch
@@ -1097,7 +1101,7 @@ struct alignas(128) SplitCounters {
 };
 
 struct SplitWorkspace {
-  uint32_t* __restrict__ hist;        ///< [rows][kHistSize], accumulated, left zeroed
+  uint32_t* __restrict__ hist;        ///< [rows][kHistSize], accumulated across chunks
   SplitCounters* __restrict__ ctr;    ///< [rows]
   impl::TieValue* __restrict__ ties;  ///< [rows][kMaxNumTie]
   uint32_t split;
@@ -1341,7 +1345,9 @@ TOPK_KERNEL void topk_split_select(const __grid_constant__ TopKPagedParams param
   TopKSplit::select_chunk(problem, chunk, row_hist, ctr, ties, split_smem);
   if (!TopKSplit::arrive_last(ctr, ws.split, split_smem)) return;
 
+#ifdef USE_ROCM
   TopKSplit::clear_row(row_hist);
+#endif
   TopKSplit::finish_ties(problem, ties, split_smem);
   if constexpr (kNeedStaging) {
     // problem.out is already the destination, and paged_transform reads every
@@ -1351,6 +1357,7 @@ TOPK_KERNEL void topk_split_select(const __grid_constant__ TopKPagedParams param
   }
 }
 
+#ifdef USE_ROCM
 /// Per-device scratch for the split path, sized for the worst case and never
 /// freed: HIP graphs bake the address into their kernel arguments. The gate
 /// bounds it by the CU count, not the batch -- about 2 MB on a 256-CU part.
@@ -1362,21 +1369,12 @@ struct SplitResources {
   SplitResources() = default;  // the "no split path here" state
 
   explicit SplitResources(int device_id) {
-#ifdef USE_ROCM
     hipDeviceProp_t prop{};
     if (hipGetDeviceProperties(&prop, device_id) != hipSuccess) {
       (void)hipGetLastError();  // do not leave it for the next launch to trip on
       return;
     }
     cu = prop.multiProcessorCount;
-#else
-    int sm_count = 0;
-    if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device_id) != cudaSuccess) {
-      (void)cudaGetLastError();
-      return;
-    }
-    cu = sm_count;
-#endif
     max_rows = std::max<uint32_t>(cu / kSplitMin, 1);
 
     const size_t hist_bytes = static_cast<size_t>(max_rows) * TopKSplit::kHistSize * sizeof(uint32_t);
@@ -1384,12 +1382,11 @@ struct SplitResources {
     const size_t tie_bytes = static_cast<size_t>(max_rows) * TopKSplit::kMaxNumTie * sizeof(impl::TieValue);
 
     int prev = 0;
+    (void)hipGetDevice(&prev);
+    (void)hipSetDevice(device_id);
     void* base = nullptr;
     const auto total = hist_bytes + ctr_bytes + tie_bytes;
     // Zeroed once here; from then on each launch leaves the histogram clean.
-#ifdef USE_ROCM
-    (void)hipGetDevice(&prev);
-    (void)hipSetDevice(device_id);
     const bool ok = hipMalloc(&base, total) == hipSuccess && hipMemset(base, 0, total) == hipSuccess;
     (void)hipSetDevice(prev);
     if (!ok) {
@@ -1397,17 +1394,6 @@ struct SplitResources {
       cu = 0;  // the caller falls back to one block per row
       return;
     }
-#else
-    (void)cudaGetDevice(&prev);
-    (void)cudaSetDevice(device_id);
-    const bool ok = cudaMalloc(&base, total) == cudaSuccess && cudaMemset(base, 0, total) == cudaSuccess;
-    (void)cudaSetDevice(prev);
-    if (!ok) {
-      (void)cudaGetLastError();
-      cu = 0;  // the caller falls back to one block per row
-      return;
-    }
-#endif
     auto* p = static_cast<char*>(base);
     ws.hist = reinterpret_cast<uint32_t*>(p);
     p += hist_bytes;
@@ -1443,6 +1429,25 @@ inline auto split_plan(uint32_t batch_size, uint32_t max_seq_len, DLDevice devic
   ws.floor = floor;
   return {split, ws};
 }
+#else
+// Separate storage for overlapping launches, including graphs captured on the same stream.
+inline auto cuda_split_workspace(uint32_t rows, DLDevice device) {
+  const size_t hist_bytes = rows * TopKSplit::kHistSize * sizeof(uint32_t);
+  const size_t ctr_bytes = rows * sizeof(SplitCounters);
+  const size_t tie_bytes = rows * TopKSplit::kMaxNumTie * sizeof(impl::TieValue);
+  auto buffer = host::ffi::alloc_workspace_tensor(hist_bytes + ctr_bytes + tie_bytes, device);
+  auto* p = static_cast<char*>(buffer.data_ptr());
+  CHECK_CUDA(cudaMemsetAsync(p, 0, hist_bytes, host::LaunchKernel::resolve_device(device)));
+  SplitWorkspace ws{
+      .hist = reinterpret_cast<uint32_t*>(p),
+      .ctr = reinterpret_cast<SplitCounters*>(p + hist_bytes),
+      .ties = reinterpret_cast<impl::TieValue*>(p + hist_bytes + ctr_bytes),
+      .split = std::clamp<uint32_t>(kSplitBlocks / rows, kSplitMin, kSplitMax),
+      .floor = split_floor(rows),
+  };
+  return std::make_pair(std::move(buffer), ws);
+}
+#endif
 #endif  // SGL_TOPK_ENABLE_SPLIT
 
 template <bool kUsePDL>
@@ -1570,12 +1575,17 @@ struct TopKKernel {
     }
 #endif
 #if SGL_TOPK_ENABLE_SPLIT
-    // Split dispatch (ROCm and non-cluster CUDA such as SM80/SM89/SM120).
-    // One block per row leaves a long row latency bound on one SM/CU however
-    // idle the rest is; split_plan decides where a second launch pays.
+    // Split long rows across idle SMs/CUs when the extra launch pays off.
     // PDL stays off: the hist -> select kernel boundary is the barrier.
     if constexpr (kMode != TopKMode::KPOOL) {
+#ifdef USE_ROCM
       if (const auto [split, split_ws] = split_plan(batch_size, max_seq_len, device); split >= kSplitMin) {
+#else
+      if (batch_size > 0 && max_seq_len > split_floor(batch_size) &&
+          batch_size <= runtime::get_sm_count(device.device_id) / kSplitMin) {
+        const auto [buffer, split_ws] = cuda_split_workspace(batch_size, device);
+        const auto split = split_ws.split;
+#endif
         LaunchKernel({batch_size, split}, kBlockSize, device)
             .config({.use_pdl = false})
             .launch(topk_split_hist, params, split_ws);
