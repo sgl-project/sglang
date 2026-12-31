@@ -256,6 +256,7 @@ class RadixAttention(nn.Module):
                         and self.k_scale is None
                         and self.v_scale is None
                         and self.qk_head_dim == self.head_dim == self.v_head_dim
+                        and backend.token_to_kv_pool.dtype == torch.bfloat16
                     ):
                         cp_active = is_cp_active(forward_batch)
                         if not cp_active and enable_fused_set_kv_buffer(
@@ -266,7 +267,6 @@ class RadixAttention(nn.Module):
                             )
                             if (
                                 isinstance(cand, FusedSetKVBufferArg)
-                                and cand.k_buffer.dtype == q.dtype
                                 and cand.k_buffer.shape[1] == kv_dim
                             ):
                                 fused_arg = cand
@@ -292,7 +292,7 @@ class RadixAttention(nn.Module):
                         fp8_target = None
                         get_target = (
                             getattr(backend, "fused_kv_write_target", None)
-                            if can_fuse_store
+                            if can_fuse_store and not cp_active
                             else None
                         )
                         if (

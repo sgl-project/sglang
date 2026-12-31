@@ -112,6 +112,8 @@ def test_radix_attention_fp8_path_under_fake_tensor_mode(quantize_q: bool):
         vs = torch.empty(1, device="cuda", dtype=torch.float32)
 
         class DummyFP8Backend:
+            token_to_kv_pool = SimpleNamespace(dtype=torch.float8_e4m3fn)
+
             def fused_kv_write_target(
                 self, layer, forward_batch, *, allow_extend=False, cp_active=None
             ):
@@ -184,6 +186,8 @@ def test_bf16_hnd_and_mixed_dtype_fallback(
         )
 
         class DummyBackend:
+            token_to_kv_pool = pool
+
             def forward(
                 self, q_in, k_in, v_in, layer, forward_batch, save_kv_cache, **kw
             ):
@@ -215,28 +219,39 @@ def test_bf16_hnd_and_mixed_dtype_fallback(
 
 
 @pytest.mark.parametrize(
-    "fa_skip, sharded, cp_active",
+    "fa_skip, sharded, cp_active, pool_dtype, has_fp8_writer",
     [
-        (True, False, False),
-        (False, True, False),
-        (False, False, True),
+        (True, False, False, torch.bfloat16, True),
+        (False, True, False, torch.bfloat16, True),
+        (False, False, True, torch.bfloat16, True),
+        (False, False, False, torch.float8_e4m3fn, False),
     ],
 )
 def test_fa_skip_kv_shard_and_cp_skip_fused_store(
-    fa_skip: bool, sharded: bool, cp_active: bool
+    fa_skip: bool,
+    sharded: bool,
+    cp_active: bool,
+    pool_dtype: torch.dtype,
+    has_fp8_writer: bool,
 ):
-    """fa_skip_kv_cache, _kv_shard_pool, and active CP all fall back to no-store and check CP at most once."""
+    """fa_skip_kv_cache, _kv_shard_pool, active CP, and non-BF16 FA3 pools skip fused store cleanly."""
     T, nq, nk, D = 8, 8, 4, 128
     recorded_save_kv = []
     store_calls = 0
     no_store_calls = 0
     cp_calls = 0
     fp8_probe_calls = 0
+    pad_probe_calls = 0
 
     def _cp_probe(_fb):
         nonlocal cp_calls
         cp_calls += 1
         return cp_active
+
+    def _pad_probe(*_args, **_kwargs):
+        nonlocal pad_probe_calls
+        pad_probe_calls += 1
+        return None
 
     def _fused_store(*_args, **_kwargs):
         nonlocal store_calls
@@ -264,33 +279,38 @@ def test_fa_skip_kv_shard_and_cp_skip_fused_store(
         q, k, v = qkv.split([nq * D, nk * D, nk * D], dim=-1)
         pos = torch.empty(T, device="cuda", dtype=torch.int64)
         loc = torch.empty(T, device="cuda", dtype=torch.int64)
-        k_buf = torch.empty((64, nk, D), device="cuda", dtype=torch.bfloat16)
+        k_buf = torch.empty((64, nk, D), device="cuda", dtype=pool_dtype)
         v_buf = torch.empty_like(k_buf)
         layer_kv = SimpleNamespace(key=lambda: k_buf, value=lambda: v_buf)
         router = SimpleNamespace(
             sub_pool=lambda _name: None, read=lambda _layer_id: layer_kv
         )
         pool = SimpleNamespace(
-            dtype=torch.bfloat16,
+            dtype=pool_dtype,
             use_hnd=False,
             kv_cache_layout="nhd",
             layer_router=router,
         )
 
         class DummyBackend:
+            token_to_kv_pool = pool
             fa_skip_kv_cache = fa_skip
             _kv_shard_pool = object() if sharded else None
-
-            def fused_kv_write_target(self, *_args, **_kwargs):
-                nonlocal fp8_probe_calls
-                fp8_probe_calls += 1
-                return None
 
             def forward(
                 self, q_in, k_in, v_in, layer, forward_batch, save_kv_cache, **kw
             ):
                 recorded_save_kv.append(save_kv_cache)
                 return torch.empty(T, nq * D, device=q_in.device, dtype=q_in.dtype)
+
+        if has_fp8_writer:
+
+            def _fp8_target(self, *_args, **_kwargs):
+                nonlocal fp8_probe_calls
+                fp8_probe_calls += 1
+                return None
+
+            DummyBackend.fused_kv_write_target = _fp8_target
 
         fb = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND, out_cache_loc=loc, dcp_kv_mask=None
@@ -306,7 +326,7 @@ def test_fa_skip_kv_shard_and_cp_skip_fused_store(
             patch.object(fskb, "get_token_to_kv_pool", return_value=pool),
             patch.object(fskb, "get_kv_layers", return_value=router),
             patch.object(ra_mod, "get_attn_backend", return_value=DummyBackend()),
-            patch.object(ra_mod, "padded_extend_real_tokens", return_value=None),
+            patch.object(ra_mod, "padded_extend_real_tokens", side_effect=_pad_probe),
             patch.object(
                 qrs, "apply_qknorm_rope_inplace_with_kvcache", side_effect=_fused_store
             ),
@@ -318,7 +338,13 @@ def test_fa_skip_kv_shard_and_cp_skip_fused_store(
     assert store_calls == 0
     assert no_store_calls == 1
     assert fp8_probe_calls == 0
-    assert cp_calls <= 1
+    if not has_fp8_writer:
+        assert cp_calls == 0
+    else:
+        assert cp_calls <= 1
+    if cp_active:
+        # Eager attention runs one padding check below; the FP8 probe adds none.
+        assert pad_probe_calls == 1
 
 
 def test_torch_compile_and_deterministic_eager_fallbacks():
@@ -370,6 +396,8 @@ def test_torch_compile_and_deterministic_eager_fallbacks():
         )
 
         class DummyBackend:
+            token_to_kv_pool = pool
+
             def forward(
                 self, q_in, k_in, v_in, layer, forward_batch, save_kv_cache, **kw
             ):

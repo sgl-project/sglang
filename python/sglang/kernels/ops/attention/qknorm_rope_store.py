@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,8 +16,6 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
-
-logger = logging.getLogger(__name__)
 
 _SUPPORTED_HEAD_DIMS = (64, 128, 256)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
@@ -94,12 +91,8 @@ def can_use_fused_qknorm_rope_store(
         if fwd != norm.forward_cuda:
             return False
 
-    try:
-        _jit_fused_qknorm_rope_store_module(head_dim, rotary_emb.is_neox_style, dtype)
-        return True
-    except Exception as e:
-        logger.warning(f"Failed to load JIT fused_qknorm_rope_store kernel: {e}")
-        return False
+    _jit_fused_qknorm_rope_store_module(head_dim, rotary_emb.is_neox_style, dtype)
+    return True
 
 
 def fused_qknorm_rope_runtime_allowed(
