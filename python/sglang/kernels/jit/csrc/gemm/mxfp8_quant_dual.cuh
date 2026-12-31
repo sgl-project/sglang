@@ -289,14 +289,16 @@ void mxfp8_quant_dual(
                              ((reinterpret_cast<uintptr_t>(q_out.data_ptr()) & 15u) == 0u);
     const uint64_t grid_y_v16 = div_ceil(hidden >> 4, static_cast<uint64_t>(kRowThreads));
     if (num_rows >= 16ull && aligned_v16 && grid_y_v16 <= kMaxGridY) {
-      LaunchKernel(dim3{static_cast<uint32_t>(num_rows), static_cast<uint32_t>(grid_y_v16)}, kRowThreads, device.unwrap())
+      LaunchKernel(
+          dim3{static_cast<uint32_t>(num_rows), static_cast<uint32_t>(grid_y_v16)}, kRowThreads, device.unwrap())
           .enable_pdl(kUsePDL)(mxfp8_quant_dual_v16_kernel<kUsePDL, kRowThreads>, row_params);
       return;
     }
 #endif
     const uint64_t grid_y_v8 = div_ceil(hidden >> 3, static_cast<uint64_t>(kRowThreads));
     if (num_rows < 512ull && grid_y_v8 <= kMaxGridY) {
-      LaunchKernel(dim3{static_cast<uint32_t>(num_rows), static_cast<uint32_t>(grid_y_v8)}, kRowThreads, device.unwrap())
+      LaunchKernel(
+          dim3{static_cast<uint32_t>(num_rows), static_cast<uint32_t>(grid_y_v8)}, kRowThreads, device.unwrap())
           .enable_pdl(kUsePDL)(mxfp8_quant_dual_v8_kernel<kUsePDL, kRowThreads>, row_params);
       return;
     }
