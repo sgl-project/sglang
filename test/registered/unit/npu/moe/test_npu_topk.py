@@ -106,6 +106,7 @@ class TestFusedTopkSqrtSoftplus(CustomTestCase):
         projection = MagicMock(side_effect=lambda x, **kw: x)
         projection.e_score_correction_bias_vl = config.correction_bias.flip(0)
         moe = SimpleNamespace(
+            _combine_includes_shared=False,
             _fuse_shared_experts_inside_sbo=False,
             moe_a2a_backend=SimpleNamespace(is_ascend_ops=lambda: True),
             mega_gate_supported=False,
