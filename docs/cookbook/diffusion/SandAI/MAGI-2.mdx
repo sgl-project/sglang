@@ -174,6 +174,63 @@ Select **BF16 dense**, **Lossless** and **Cache-DiT off**. Under **Resources →
 
 On four H200s, the default SP4 took 511 s for a 10-second 720p clip, versus 527 s for TP2 × SP2 and 559 s for TP4 (12, 19 and 17 resident layers respectively).
 
+<a id="multi-node-ring-ulysses" />
+
+### Multi-node scaling (Ring × Ulysses)
+
+Cross-node `Ring × Ulysses` parallelism requires [PR #62745](https://github.com/sgl-project/sglang/pull/62745). Use it to cut 720p denoising latency across multiple nodes or fit 20-second and longer BF16 clips in GPU HBM without host offloading. In the [command builder](#1-quick-start), choose **Official BF16**, 4 or 8 datacenter GPUs per node (B300, B200, H200, MI355X, or MI350X), and increase **Nodes**.
+
+- **Intra-node Ulysses and MoE EP:** Each host runs one Ulysses and Expert Parallelism group (`ep_size = ulysses_degree <= 8`, matching `gpus_per_node` = 4 or 8) dividing the 8 KV heads and 16 MoE heads. MoE All-to-All and weight loading stay strictly intra-node with zero cross-node MoE exchange.
+- **Inter-node GQA KV Ring:** Set `--ring-degree` to `--nnodes` so `--num-gpus = nnodes × gpus_per_node = ulysses_degree × ring_degree`. Double-buffered P2P Ring transfers only local GQA KV heads (8× smaller than Q) across nodes and combines chunks with a fused Triton FP32 online-softmax merge kernel and learned attention sinks.
+- **Intra-node Qwen3.5-27B text encoder TP:** Pass `--encoder-parallel fold` to shard Qwen3.5-27B tensor-parallel strictly on Node 0's `ulysses_group` (`TP=8` on 2×8 MI355X/H200, `TP=4` on 2×4 B300). Non-head nodes hold only the lightweight CPU vision peer (`0.00 GiB` Qwen LLM VRAM) while preserving multi-rank DP ViT encoding.
+- **Constraints:** Keep `--tp-size 1` and run on NVIDIA CUDA or AMD ROCm (Ascend NPU does not support `ring_degree > 1`). Request `quality="lossless"` or `quality="high"` (`quality="exact"` is rejected when `ring_degree > 1`). Sol-Attn is not supported with `ring_degree > 1` and logs a warning before falling back to dense Ring Attention. When Cache-DiT is enabled with `ring_degree > 1`, omit `audio_never_skip` (or set it to `false`) so MAGI-2 uses modality-split TaylorSeer; setting `audio_never_skip: true` raises an error.
+
+Run the same command on every node with `NODE_RANK=0` on the head node, `NODE_RANK=1` on the worker node, and `HEAD_IP` set to the head node's reachable IP address. Send HTTP requests to Node 0 (`http://$HEAD_IP:30000/v1/videos`); worker nodes expose no local HTTP surface.
+
+<Tabs>
+<Tab title="2 × 8 MI355X (U8×R2)">
+For Balanced FP8 experts with per-chunk Modality-Split MXFP8 video attention, add `SGLANG_MAGI2_BASE_TIER=fp8_mxfp8attn` and request `quality="high"`.
+
+```bash Run on both nodes (NODE_RANK=0 on head, 1 on worker)
+SGLANG_USE_AITER=1 \
+SGLANG_ROCM_MHA_V4=1 \
+sglang serve --model-path "$MODEL_PATH" \
+  --num-gpus 16 --ulysses-degree 8 --ring-degree 2 \
+  --nnodes 2 --node-rank "$NODE_RANK" --dist-init-addr "$HEAD_IP:20000" \
+  --encoder-parallel fold \
+  --attention-backend aiter --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
+  --host 0.0.0.0 --port 30000
+```
+</Tab>
+<Tab title="2 × 4 B300 / 2 × 8 H200">
+For `2 × 4` B300/B200 (`U4×R2`) FP8 experts, run with `SGLANG_MAGI2_BASE_TIER=fp8_experts_fast` and `SGLANG_MAGI2_SM103_EP_OVERLAP=1` (40/40 resident layers). For `2 × 8` H200 (`U8×R2`) FP8 experts, set `--num-gpus 16 --ulysses-degree 8 --ring-degree 2` with `SGLANG_MAGI2_BASE_TIER=fp8_experts_sm90`, `SGLANG_MAGI2_SM90_EP_DIRECT=1`, and `SGLANG_MAGI2_SM90_EP_OVERLAP=0`.
+
+```bash 2 × 4 B300 FP8 experts (NODE_RANK=0 on head, 1 on worker)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=fp8_experts_fast \
+SGLANG_MAGI2_SM103_EP_OVERLAP=1 \
+sglang serve --model-path "$MODEL_PATH" \
+  --num-gpus 8 --ulysses-degree 4 --ring-degree 2 \
+  --nnodes 2 --node-rank "$NODE_RANK" --dist-init-addr "$HEAD_IP:20000" \
+  --encoder-parallel fold \
+  --attention-backend fa --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
+  --host 0.0.0.0 --port 30000
+```
+
+For BF16 dense on `2 × 4` B300/B200 (or `2 × 8` H200), unset the FP8 variables and replace `--component-residency ... dit=resident` with the builder's layerwise-offload flags (`30` resident layers on B300, `18` on B200, or `24` on `2 × 8` H200):
+
+```bash BF16 layerwise-offload flags (30 on B300, 18 on B200, 24 on 2 × 8 H200)
+--component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
+--dit-layerwise-resident-layers 30 --dit-layerwise-residency-policy strided \
+--dit-layerwise-residency-lifetime permanent --dit-offload-prefetch-size 1
+```
+</Tab>
+</Tabs>
+
+See [Multi-node scaling measurements](#multi-node-scaling-2-x-8-mi355x) for 1-node versus 2-node 720p scaling, exact-input parity, and the 2-node HTTP `/v1/videos` check.
+
 ### NVFP4 experts on Blackwell
 
 Use TP 1, `quality="high"` and FlashInfer with CuTe DSL. RTX Blackwell also requires `B12xMoEWrapper`. Choose one Base checkpoint:
@@ -665,6 +722,7 @@ Layerwise offload trades GPU memory for host RAM and PCIe transfers. Budget abou
 
 - On **8× H200**, FP8 multi-reference experiments with six full-resolution images used `40`, `20`, and `12` resident blocks at 10, 20, and 30 seconds respectively (40 blocks left under 1 GiB free at 20 s).
 - On **4× MI355X**, `fp8_mxfp8attn` with all 40 layers resident completed a 215k-token multi-reference request with about 86 GiB free HBM. Try `mxfp4_fast` if you need more headroom.
+- To keep 20-second and longer BF16 clips resident across two nodes without host offloading, see [Multi-node scaling (Ring × Ulysses)](#multi-node-ring-ulysses).
 
 For BF16 or Hopper FP8, replace the entire `--component-residency` option with this fragment to keep 12 DiT layers resident:
 
@@ -841,6 +899,42 @@ On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU 
 - **Memory** is the highest `torch.cuda.max_memory_allocated()` across ranks. It excludes unused allocator reservations and external buffers. Caching video KV can increase memory use even with smaller weights.
 - **Quality** compares against the same input on the same hardware in BF16 before encoding. PSNR uses global RGB error over all frames. LPIPS uses AlexNet v0.1 on 25 evenly spaced full-resolution frames. PCM cosine compares aligned stereo waveforms. These metrics measure similarity to one output. Listen to the audio and check identity and motion separately.
 </Accordion>
+
+<a id="multi-node-scaling-2-x-8-mi355x" />
+
+### Multi-node scaling (2 × 8 MI355X)
+
+Measured with [PR #62745](https://github.com/sgl-project/sglang/pull/62745) on full 482B `sand-ai/MAGI-2` weights across two 8× MI355X nodes connected by 8× RoCE RDMA (`SGLANG_USE_AITER=1`, `SGLANG_ROCM_MHA_V4=1`, all 40 DiT layers resident, Cache-DiT off).
+
+#### 720p denoising step scaling and exact-input parity
+
+These offline runs measure steady-state **per-step DiT denoising latency** (not full pipeline end-to-end totals with encoding and VAE decoding) on identical inputs (`227,286` valid tokens for 10 s; `454,520` valid tokens for 20 s). For `fp8_mxfp8attn`, steady-state step latency is measured on steps 2–3 (MXFP8 video attention active).
+
+<table>
+  <thead><tr><th>Configuration</th><th>Topology</th><th>Precision</th><th>Clip (valid tokens)</th><th>Load (s)</th><th>Steady step (ms)</th><th>Peak VRAM (GiB)</th><th>Speedup vs 8×</th><th>Parity vs <code>U8×R1</code></th></tr></thead>
+  <tbody>
+    <tr><td>1 × 8 MI355X</td><td><code>U8×R1</code></td><td>BF16 lossless</td><td>10 s (227,286)</td><td>56.62</td><td>8,430.1</td><td>152.87</td><td>1.00×</td><td>Reference</td></tr>
+    <tr><td>1 × 8 MI355X</td><td><code>U4×R2</code></td><td>BF16 lossless</td><td>10 s (227,286)</td><td>108.09</td><td>8,455.0</td><td>261.11</td><td>0.997×</td><td>cos 0.999522, rel L2 0.0514</td></tr>
+    <tr><td>2 × 8 MI355X</td><td><code>U8×R2</code></td><td>BF16 lossless</td><td>10 s (227,286)</td><td>43.45</td><td>4,247.1</td><td>150.22</td><td>1.985× (99.2%)</td><td>cos 0.999586, rel L2 0.0500</td></tr>
+    <tr><td>1 × 8 MI355X</td><td><code>U8×R1</code></td><td>BF16 lossless</td><td>20 s (454,520)</td><td>56.62</td><td>30,226.3</td><td>159.98</td><td>1.00×</td><td>Reference</td></tr>
+    <tr><td>2 × 8 MI355X</td><td><code>U8×R2</code></td><td>BF16 lossless</td><td>20 s (454,520)</td><td>43.45</td><td>15,102.2</td><td>153.22</td><td>2.001× (100.1%)</td><td>—</td></tr>
+    <tr><td>1 × 8 MI355X</td><td><code>U8×R1</code></td><td><code>fp8_mxfp8attn</code></td><td>10 s (227,286)</td><td>59.61</td><td>4,683.8</td><td>208.22</td><td>1.00×</td><td>Reference</td></tr>
+    <tr><td>1 × 8 MI355X</td><td><code>U4×R2</code></td><td><code>fp8_mxfp8attn</code></td><td>10 s (227,286)</td><td>—</td><td>4,655.8</td><td>151.22</td><td>1.006×</td><td>cos 0.999089, rel L2 0.0593</td></tr>
+    <tr><td>2 × 8 MI355X</td><td><code>U8×R2</code></td><td><code>fp8_mxfp8attn</code></td><td>10 s (227,286)</td><td>48.20</td><td>2,385.7</td><td>202.55</td><td>1.963× (98.2%)</td><td>cos 0.999158, rel L2 0.0578</td></tr>
+    <tr><td>1 × 8 MI355X</td><td><code>U8×R1</code></td><td><code>fp8_mxfp8attn</code></td><td>20 s (454,520)</td><td>59.61</td><td>15,823.7</td><td>220.09</td><td>1.00×</td><td>Reference</td></tr>
+    <tr><td>2 × 8 MI355X</td><td><code>U8×R2</code></td><td><code>fp8_mxfp8attn</code></td><td>20 s (454,520)</td><td>48.20</td><td>7,964.5</td><td>208.70</td><td>1.987× (99.3%)</td><td>—</td></tr>
+  </tbody>
+</table>
+
+#### End-to-end 2-node HTTP serving check (`2 × 8` MI355X)
+
+- **Server:** `sglang serve --nnodes 2 --num-gpus 16 --ulysses-degree 8 --ring-degree 2 --encoder-parallel fold` in BF16 lossless (`SGLANG_USE_AITER=1`, `SGLANG_ROCM_MHA_V4=1`, all 40 DiT layers resident, Cache-DiT off).
+- **Intra-node Qwen3.5-27B TP:** Node 0 loaded tensor-parallel `TP=8` Qwen3.5-27B (`8.76 GiB` model size per rank); Node 1 loaded only the CPU vision peer (`0.00 GiB` VRAM, `0.00 GiB` pinned host memory).
+- **Request (`POST /v1/videos`, 5 s · 540p · 25 fps, seed 42):** Completed in **24.57 s** inference time (**27.02 s** HTTP wall time) at **147.5 GiB** peak VRAM per GPU. `ffprobe` verified the returned MP4 (`896 × 512` H.264 video, 126 frames, 44.1 kHz 2-channel AAC audio).
+
+#### NVIDIA multi-node status
+
+On two `4 ×` GB300 nodes (`U4×R2`, NVLink + InfiniBand RDMA, FlashAttention 4), cross-node synthetic 2-layer dense+MoE DiT parity (`cos = 0.9999987`, `rel L2 = 0.00164`), fused CUDA Triton `merge_two_lse` parity (`max_diff = 0.003906`, `max_pad = 0.0`), and 2-node intra-node Qwen3.5-27B `TP=4` (broadcast and error synchronization) passed. Full 482B 2-node NVIDIA HTTP end-to-end serving has not yet been measured and remains marked **Not Verified** in the picker.
 
 ### Ascend 950 Cache-DiT comparison
 
