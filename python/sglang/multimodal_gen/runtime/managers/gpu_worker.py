@@ -211,26 +211,16 @@ def _device_initialized() -> bool:
 
 
 def _init_async_tp(mode: str | None) -> None:
-    # All CFG/TP groups must agree on the loaded model and its dependencies
-    # before any group starts exchanging IPC handles.
+    # All CFG/TP groups must agree on precision before exchanging IPC handles.
     world = get_world_group()
     is_cuda = current_platform.is_cuda()
-    has_fp8_out = False
-    if is_cuda and mode == "fp8":
-        # A worker with an older wheel must still join the startup vote.
-        with suppress(ImportError, OSError):
-            import sgl_kernel
-
-            has_fp8_out = hasattr(sgl_kernel, "fp8_scaled_mm_out") and hasattr(
-                torch.ops.sgl_kernel, "fp8_scaled_mm_out"
-            )
     devices: list = [None] * world.world_size
     torch.distributed.all_gather_object(
         devices,
-        (is_cuda, envs.SGLANG_DIFFUSION_TP_PEER_PARTIALS, mode, has_fp8_out),
+        (is_cuda, envs.SGLANG_DIFFUSION_TP_PEER_PARTIALS, mode),
         group=world.cpu_group,
     )
-    for rank, (is_cuda, enabled, rank_mode, has_fp8_out) in enumerate(devices):
+    for rank, (is_cuda, enabled, rank_mode) in enumerate(devices):
         if not is_cuda:
             raise ValueError(
                 f"--enable-async-tp requires CUDA on every rank. Rank {rank} is not using CUDA."
@@ -245,21 +235,25 @@ def _init_async_tp(mode: str | None) -> None:
                 f"--enable-async-tp is unsupported on rank {rank}. Use Cosmos3 "
                 "in eager mode with BF16 or ModelOpt FP8 with step mixed precision."
             )
-        if rank_mode == "fp8" and not has_fp8_out:
-            raise ValueError(
-                "--enable-async-tp with ModelOpt FP8 requires a compatible "
-                f"sgl_kernel build. Upgrade or rebuild sgl_kernel on rank {rank}."
-            )
-    if any(rank_mode != mode for _, _, rank_mode, _ in devices):
+    if any(rank_mode != mode for _, _, rank_mode in devices):
         raise ValueError("--enable-async-tp requires the same precision on every rank.")
 
-    ready = torch.tensor([int(ASYNC_TP.ready(get_tp_group()))], device="cpu")
+    available = ASYNC_TP.ready(get_tp_group())
+    # The peer transport creates a copy stream only for confirmed PCIe pairs.
+    ready = torch.tensor(
+        [available, ASYNC_TP.copy_stream is not None], dtype=torch.int32, device="cpu"
+    )
     torch.distributed.all_reduce(
         ready, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group
     )
-    if not ready.item():
+    if not ready[0]:
         raise RuntimeError(
             "--enable-async-tp requires working CUDA P2P and IPC within every TP group."
+        )
+    if not ready[1]:
+        raise ValueError(
+            "Async TP does not support NVLink or unknown TP topologies. "
+            "Remove --enable-async-tp."
         )
 
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Async TP for Cosmos3 BF16 and ModelOpt FP8 generation."""
 
-from functools import partial
+from functools import cache, partial
 from typing import NamedTuple
 
 import torch
@@ -11,7 +11,8 @@ from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
 from sglang.kernels.ops.gemm import fp8_scaled_mm_out
 from sglang.kernels.ops.quantization.fp8_kernel import static_quant_fp8
-from sglang.multimodal_gen import envs
+from sglang.kernels.selector import get_kernel
+from sglang.kernels.spec import KernelBackend
 from sglang.multimodal_gen.runtime.distributed import get_tp_group
 from sglang.multimodal_gen.runtime.distributed.device_communicators.async_tp import (
     ASYNC_TP,
@@ -44,7 +45,7 @@ class LayerPlan(NamedTuple):
     down: AsyncTpPlan
 
 
-def _band_plan(rows: int, chunks: int = 4) -> AsyncTpPlan:
+def _band_plan(rows: int, chunks: int) -> AsyncTpPlan:
     plan = AsyncTpPlan(chunks)
     # Publish every actual chunk. The final publication is implicit.
     num_chunks = len(plan.producer_slices(rows))
@@ -172,7 +173,6 @@ def plan_projections(
     width = hidden.shape[-1]
     eligible = (
         allowed
-        and envs.SGLANG_DIFFUSION_TP_PEER_PARTIALS
         and hidden.dtype is torch.bfloat16
         and hidden.is_contiguous()
         and not torch.is_grad_enabled()
@@ -186,21 +186,33 @@ def plan_projections(
     )
     if not _agree_on_mode(group, hidden.device, eligible, precision):
         return None
-    if not ASYNC_TP.ready(group):
+    if not ASYNC_TP.ready(group) or ASYNC_TP.copy_stream is None:
         return None
     if precision == "w8a16":
         # At M=10560, swapping these counts changes cuBLAS accumulation order.
         return [LayerPlan(AsyncTpPlan(5), AsyncTpPlan(4))] * len(layers)
 
     # With a copy stream, later Gate/Up projections overlap the first Down copies.
-    chunks = 6 if ASYNC_TP.copy_stream is not None else 4
-    bands = _band_plan(hidden.numel() // width, chunks)
+    bands = _band_plan(hidden.numel() // width, 6)
     # Only the last down projection has no subsequent QKV consumer.
     final = AsyncTpPlan(bands.chunks)
     return [
         LayerPlan(bands, bands if i + 1 < len(layers) else final)
         for i in range(len(layers))
     ]
+
+
+@cache
+def _fp8_gemm() -> str | None:
+    try:
+        import sgl_kernel
+    except (ImportError, OSError):
+        return None
+    # The Python package and loaded CUDA extension can be from different builds.
+    for name in ("fp8_scaled_mm_out", "fp8_scaled_mm"):
+        if hasattr(sgl_kernel, name) and hasattr(torch.ops.sgl_kernel, name):
+            return name
+    return None
 
 
 def _supports_fp8_out(layer) -> bool:
@@ -237,17 +249,15 @@ def _write_fp8_rows(layer, rows, output):
     if rows.is_cuda and torch.cuda.get_device_capability(rows.device)[0] < 9:
         # Older CUTLASS epilogues require one scale per row.
         scale = scale.repeat(rows.shape[0])
-    fp8_scaled_mm_out(
-        rows,
-        layer.weight,
-        scale,
-        layer.weight_scale,
-        out=output,
-    )
+    if _fp8_gemm() == "fp8_scaled_mm_out":
+        fp8_scaled_mm_out(rows, layer.weight, scale, layer.weight_scale, out=output)
+    else:
+        # Keep the same CUTLASS GEMM on wheels without the out variant.
+        gemm = get_kernel("gemm.fp8_scaled_mm", KernelBackend.AOT)
+        output.copy_(gemm(rows, layer.weight, scale, layer.weight_scale, output.dtype))
 
 
 def _prepare_projection(layer, dtype):
-    """Prepare the linear's input transform and GEMM once per projection."""
     method = layer.quant_method
     if type(method) is UnquantizedLinearMethod:
         if type(layer) is RowParallelLinear:
@@ -269,7 +279,6 @@ def _prepare_projection(layer, dtype):
 
 
 def _projector(layer, dtype):
-    """Quantize inputs as they arrive when the full activation is unavailable."""
     quantize, project = _prepare_projection(layer, dtype)
     if quantize is None:
         return project
@@ -288,7 +297,7 @@ def cosmos3_row_parallel(
     plan: AsyncTpPlan | None = None,
 ) -> torch.Tensor | PendingPartials:
     """Only a rank-agreed plan may bypass the row projection's all-reduce."""
-    if plan is None or type(layer) is not RowParallelLinear:
+    if plan is None:
         return layer(hidden)[0]
 
     rows = hidden.reshape(-1, hidden.shape[-1]).contiguous()
