@@ -1,6 +1,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/atomic.cuh>
 #include <sgl_kernel/math.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
@@ -211,7 +212,7 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
     const auto group = warp_id / (kNumConsumerWarps / kNumGroups);
     const auto tid_in_group = tx % kGroupThreads;
     // taddr bits 31-16 name the warp's own lane quadrant; ld/st must use it as the base lane (§9.7.18.8.1).
-    const uint32_t tmem_lane = (__shfl_sync(0xffffffffu, warp_id, 0) % 4) * 32 << 16;
+    const uint32_t tmem_lane = (warp::broadcast(warp_id, 0) % 4) * 32 << 16;
     const auto tmem_cw = smem->tmem_base + tmem_lane + group * kTmemColsPerGroup;
     const auto tmem_ow = tmem_cw + kNumGroups * kTmemColsPerGroup;
 
@@ -359,7 +360,7 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
         float logit[kChunkRows];
 #pragma unroll
         for (uint32_t r = 0; r < an; ++r) {
-          logit[r] = __shfl_sync(0xffffffffu, lane_logit, r);
+          logit[r] = warp::broadcast(lane_logit, r);
         }
 
         // Online-softmax fold of the chunk into the running accumulator.
@@ -464,14 +465,27 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
 
 namespace device::ptx {
 
-SGL_DEVICE uint32_t load_acquire_gpu(const uint32_t* ptr) {
-  uint32_t val;
-  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
-  return val;
-}
-
 SGL_DEVICE void store_release_gpu(uint32_t* ptr, uint32_t val) {
   asm volatile("st.release.gpu.global.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+}
+
+SGL_DEVICE void fence_proxy_alias() {
+  asm volatile("fence.proxy.alias;" ::: "memory");
+}
+
+template <typename V>
+SGL_DEVICE void st_multimem_relaxed_sys_16B(const V& x, void* mc_addr, int64_t vec_offset) {
+#if SGL_ARCH_HOPPER_OR_GREATER
+  static_assert(alignof(V) == 16 && sizeof(V) == 16);
+  const auto val = *reinterpret_cast<const float4*>(&x);
+  mc_addr = static_cast<uint8_t*>(mc_addr) + vec_offset * 16;
+  asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%4], {%0, %1, %2, %3};"
+               :
+               : "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w), "l"(mc_addr)
+               : "memory");
+#else
+  assert(false && "multimem store is only supported on Hopper or later architecture");
+#endif
 }
 
 }  // namespace device::ptx
@@ -493,15 +507,15 @@ inline constexpr uint32_t kPullArReservedSms = 8;
 //     and issues 2x message traffic (1x ld_reduce + 1x multimem.st). Adding a second multicast
 //     store for `out` increases NVLink traffic by 1.5x, erasing the HBM savings.
 //   - Issuing a `multimem.red.release.sys` per 1-wave (~140 tokens) drains the NVLink pipeline
-//     ~60 times at T=8192. Grouping waves into 1..4 shrinking geometric macro-waves (e.g.
-//     35%/35%/20%/10% at T=8192) amortizes pipeline drains to <= 4 releases while shrinking the
-//     final Role-B tail drain to <= 10% of bank HBM time and keeping all 8 bank rows hidden.
+//     ~60 times at T=8192. Grouping waves into 1..8 macro-waves (keeping each wave's prefix
+//     slice L2-resident) amortizes pipeline drains to <= 8 releases while shrinking the
+//     final Role-B tail drain and keeping all 8 bank rows hidden.
 //   - Role A (blockIdx.x < num_ar_blocks): streams NVLS pull AR (ld_reduce + residual -> single
 //     multimem.st into prefix_mc, optionally in-place on input_mc) and publishes each macro-wave
 //     via `sem_mc[num_ar_blocks + m].put_release_multicast()`.
 //   - Role B (blockIdx.x >= num_ar_blocks, up to SM - num_ar_blocks CTAs): starts TMA-loading
 //     `bank[t, 0..nvb-1]` immediately at t=0 (zero barrier stall!), synchronizes only at the
-//     start of each macro-wave (<= 4 times total), reads `prefix[t]` straight from local L2,
+//     start of each macro-wave (<= 8 times total), reads `prefix[t]` straight from local L2,
 //     folds into the online-softmax accumulator, applies fused RMSNorm, and writes local `out`.
 template <int64_t kDim_, uint32_t kNumBankRows_, uint32_t kChunkRows_, uint32_t kConsumerRegs_>
 SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerRegs_>::forward_pull_ar(
@@ -526,11 +540,10 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
     const uint32_t ar_cta_id = blockIdx.x;
     constexpr uint32_t kPullUnroll = 4;
     constexpr uint32_t kNumWarpVecs = kPullUnroll * kWarpThreads;
+    static_assert(kRowVecs % kNumWarpVecs == 0);
     constexpr uint32_t kWarpsPerBlock = kNumThreads / kWarpThreads;
     const uint32_t global_warp_id = ar_cta_id + k_ar * warp_id;
     const uint32_t num_warps = k_ar * kWarpsPerBlock;
-    const uint32_t global_tid = global_warp_id * kWarpThreads + lane_id;
-    const uint32_t global_threads = num_warps * kWarpThreads;
 
     // Entry cross-rank barrier: ensures every rank finished writing input before ld_reduce.
     distributed::McBarrier(params.sem_local, params.sem_mc, params.world_size, ar_cta_id).arrive_relaxed();
@@ -576,27 +589,12 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
         }
 #pragma unroll
         for (uint32_t i = 0; i < kPullUnroll; ++i) {
-          ptx::st_multimem_16B(vecs[i], params.prefix_mc, cbase + i * kWarpThreads);
+          ptx::st_multimem_relaxed_sys_16B(vecs[i], params.prefix_mc, cbase + i * kWarpThreads);
         }
       }
 
-      const uint32_t chunk_offset = num_whole_chunks * kNumWarpVecs;
-      for (uint32_t vid = chunk_offset + global_tid; vid < num_vecs; vid += global_threads) {
-        row_vec_t vec;
-        const int64_t gvid = base_vid + vid;
-        ptx::ld_multimem_16B(vec, params.input_mc, gvid);
-        if (params.residual != nullptr) {
-          row_vec_t res;
-          res.load(params.residual, gvid);
-#pragma unroll
-          for (uint32_t j = 0; j < kVecElems / 2; ++j) {
-            vec[j] = SumOp::reduce(vec[j], res[j]);
-          }
-        }
-        ptx::st_multimem_16B(vec, params.prefix_mc, gvid);
-      }
-
-      // Single non-blocking multicast release per macro-wave (<= 4 total!).
+      // Order multicast VA writes before publishing to local unicast prefix_out readers.
+      ptx::fence_proxy_alias();
       __syncthreads();
       if (tx == 0) {
         params.sem_mc[k_ar + m].put_release_multicast();
@@ -652,7 +650,7 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
     tcgen05::fence_after_thread_sync();
     const auto group = warp_id / (kNumConsumerWarps / kNumGroups);
     const auto tid_in_group = tx % kGroupThreads;
-    const uint32_t tmem_lane = (__shfl_sync(0xffffffffu, warp_id, 0) % 4) * 32 << 16;
+    const uint32_t tmem_lane = (warp::broadcast(warp_id, 0) % 4) * 32 << 16;
     const auto tmem_cw = smem->tmem_base + tmem_lane + group * kTmemColsPerGroup;
     const auto tmem_ow = tmem_cw + kNumGroups * kTmemColsPerGroup;
 
@@ -767,7 +765,7 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
         float logit[kChunkRows];
 #pragma unroll
         for (uint32_t r = 0; r < an; ++r) {
-          logit[r] = __shfl_sync(0xffffffffu, lane_logit, r);
+          logit[r] = warp::broadcast(lane_logit, r);
         }
 
         float chunk_max = -FLT_MAX;
@@ -817,8 +815,9 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
       }
 
       // 2. Wait for all ranks' NVLS multicast stores for macro-wave `cur_macro` to land in local L2.
-      //    Synchronizes at most `num_macros <= 4` times across the entire kernel!
-      if (w == next_macro_start) {
+      //    Synchronizes at most `num_macros <= 8` times across the entire kernel!
+      const bool entered_macro = (w == next_macro_start);
+      if (entered_macro) {
         const uint32_t m = cur_macro;
         next_macro_start = params.macro_wave_ends[m];
         ++cur_macro;
@@ -827,13 +826,16 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
             params.sem_local[k_ar + m].take_acquire(params.world_size * k_ar);
             ptx::store_release_gpu(&params.scratch[kPullArWaveReadyIdx], m + 1u);
           } else {
-            while (ptx::load_acquire_gpu(&params.scratch[kPullArWaveReadyIdx]) < m + 1u) {
+            while (atomic::ptx::load_acquire_u32(&params.scratch[kPullArWaveReadyIdx]) < m + 1u) {
               __nanosleep(64);
             }
           }
         }
       }
       ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
+      if (entered_macro) {
+        ptx::fence_proxy_alias();
+      }
 
       // 3. Load prefix[token] straight from local L2 (bypassing SM L1 via ld.relaxed.sys),
       //    score against cw, and fold into (run_max, run_sum, acc).
@@ -876,7 +878,7 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
         constexpr float kScale = 1.f / static_cast<float>(kDim);
         pr_logit = tot_dot * rsqrtf(tot_rms * kScale + params.eps);
       }
-      pr_logit = __shfl_sync(0xffffffffu, pr_logit, 0);
+      pr_logit = warp::broadcast(pr_logit, 0);
 
       const float new_max = fmaxf(run_max, pr_logit);
       const float correction = exp2f((run_max - new_max) * math::log2e);
@@ -1062,7 +1064,6 @@ struct AttnResFusedTmaKernel {
   static constexpr auto make_pull_ar_table(std::index_sequence<I...>) {
     return std::array<KernelFn, kMaxBankRows + 1>{nullptr, attn_res_fused_pull_ar_kernel<Trait<I + 1>, kOccupancy>...};
   }
-  static constexpr auto kPullArTable = make_pull_ar_table(std::make_index_sequence<kMaxBankRows>{});
 
   static void
   run(const tvm::ffi::TensorView prefix_sum,
@@ -1324,9 +1325,10 @@ struct AttnResFusedTmaKernel {
       int64_t nvb,
       double eps,
       int64_t input_mc_ptr,
-      int64_t prefix_mc_ptr,
-      int64_t num_ar_blocks) {
+      int64_t prefix_mc_ptr) {
     using namespace host;
+    static_assert(kOccupancy == 1, "fused pull AR requires kOccupancy == 1 for co-residency");
+    static constexpr auto kPullArTable = make_pull_ar_table(std::make_index_sequence<kMaxBankRows>{});
     const auto& pull = ref.get()->get_pull_obj();
     auto GT_ = SymbolicSize{"global_tokens"};
     auto H_ = SymbolicSize{"hidden_size"};
@@ -1354,12 +1356,6 @@ struct AttnResFusedTmaKernel {
     RuntimeCheck(input_mc_ptr != 0 && prefix_mc_ptr != 0, "fused pull AR requires multicast input & prefix ptrs");
     RuntimeCheck(pull.mc_semaphore != nullptr, "fused pull AR requires a multicast-capable pull plane");
     RuntimeCheck(static_cast<int64_t>(S_.unwrap()) >= 2, "fused pull AR scratch too small");
-    RuntimeCheck(
-        num_ar_blocks >= 0 && num_ar_blocks <= static_cast<int64_t>(kPullArDefaultMaxBlocks),
-        "fused pull AR: num_ar_blocks must be in [0, ",
-        kPullArDefaultMaxBlocks,
-        "], got ",
-        num_ar_blocks);
     if (global_tokens == 0) return;
 
     const void* in_ptr = input.data_ptr();
@@ -1393,8 +1389,7 @@ struct AttnResFusedTmaKernel {
         " cap=",
         cap);
     const uint32_t active_sm = num_sm - kPullArReservedSms;
-    const uint32_t default_ar = global_tokens <= 1024 ? kPullArDefaultMaxBlocks : 8u;
-    const uint32_t req_ar = num_ar_blocks > 0 ? static_cast<uint32_t>(num_ar_blocks) : default_ar;
+    const uint32_t req_ar = global_tokens <= 1024 ? kPullArDefaultMaxBlocks : 8u;
     const uint32_t max_ar_for_cap = cap > kPullArMaxMacros ? cap - kPullArMaxMacros : 1u;
     const uint32_t k_ar = std::max<uint32_t>(1u, std::min<uint32_t>({req_ar, active_sm / 2u, max_ar_for_cap}));
     const uint32_t k_bank =

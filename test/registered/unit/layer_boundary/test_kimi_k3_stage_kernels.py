@@ -183,32 +183,48 @@ class TestKimiK3AttnResArFusion(CustomTestCase):
                         lease = k3_ar_fusion._attn_res_lamport_lease.__wrapped__()
                 if expected:
                     self.assertIs(lease, fake_lease)
-                    self.assertEqual(
-                        captured[0].semaphores,
-                        attn_res_collective.PULL_AR_MAX_SEMAPHORES,
+                    expected_semaphores = (
+                        0
+                        if sm == (10, 7)
+                        else attn_res_collective.PULL_AR_MAX_SEMAPHORES
                     )
+                    self.assertEqual(captured[0].semaphores, expected_semaphores)
                 else:
                     self.assertIsNone(lease)
 
     def test_pull_ar_dispatch_opt_in_headroom_and_aliasing_guards(self):
         x, residual, bank, cw, ow = self._sample_inputs(num_tokens=320, nvb=8)
 
-        # Held off when SGLANG_K3_AR_FUSION is unset, even on SM107.
-        with (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.override(False),
-            patch.object(
-                k3_ar_fusion, "_attn_res_lamport_lease", return_value=self._fake_lease()
-            ),
-            patch.object(
-                k3_ar_fusion,
-                "current_arch",
-                return_value=_FakeBlackwellArch(10, 7, 148),
-            ),
-            patch.object(k3_ar_fusion, "find_mc_ptr", return_value=0xABCD0000),
-        ):
-            self.assertIsNone(
-                k3_ar_fusion.attn_res_all_reduce(x, residual, bank, cw, ow, 8, 1e-6)
-            )
+        # SM107 stays on its existing path even when SGLANG_K3_AR_FUSION is explicitly enabled.
+        for fusion_override in (None, True):
+            with self.subTest(sm107_fusion=fusion_override):
+                ctx_stack = [
+                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.override(
+                        False
+                    ),
+                    patch.object(
+                        k3_ar_fusion,
+                        "_attn_res_lamport_lease",
+                        return_value=self._fake_lease(),
+                    ),
+                    patch.object(
+                        k3_ar_fusion,
+                        "current_arch",
+                        return_value=_FakeBlackwellArch(10, 7, 148),
+                    ),
+                    patch.object(k3_ar_fusion, "find_mc_ptr", return_value=0xABCD0000),
+                ]
+                with ctx_stack[0], ctx_stack[1], ctx_stack[2], ctx_stack[3]:
+                    if fusion_override is not None:
+                        with envs.SGLANG_K3_AR_FUSION.override(fusion_override):
+                            res = k3_ar_fusion.attn_res_all_reduce(
+                                x, residual, bank, cw, ow, 8, 1e-6
+                            )
+                    else:
+                        res = k3_ar_fusion.attn_res_all_reduce(
+                            x, residual, bank, cw, ow, 8, 1e-6
+                        )
+                self.assertIsNone(res)
 
         def fake_pull_ar(
             world_size,
@@ -256,6 +272,32 @@ class TestKimiK3AttnResArFusion(CustomTestCase):
                 k3_ar_fusion.attn_res_all_reduce(x, x.view_as(x), bank, cw, ow, 8, 1e-6)
             )
 
+        # Unsupported token count (e.g. T=1024) short-circuits before arch/pointer queries.
+        x_1k, res_1k, bank_1k, cw_1k, ow_1k = self._sample_inputs(
+            num_tokens=1024, nvb=8
+        )
+        with (
+            envs.SGLANG_K3_AR_FUSION.override(True),
+            patch.object(
+                k3_ar_fusion, "_attn_res_lamport_lease", return_value=self._fake_lease()
+            ),
+            patch.object(
+                k3_ar_fusion,
+                "current_arch",
+                return_value=_FakeBlackwellArch(10, 3, 148),
+            ),
+            patch.object(
+                k3_ar_fusion,
+                "find_mc_ptr",
+                side_effect=AssertionError("find_mc_ptr should not run at T=1024"),
+            ),
+        ):
+            self.assertIsNone(
+                k3_ar_fusion.attn_res_all_reduce(
+                    x_1k, res_1k, bank_1k, cw_1k, ow_1k, 8, 1e-6
+                )
+            )
+
         # Insufficient SM count after 8-SM headroom reservation falls back.
         with (
             envs.SGLANG_K3_AR_FUSION.override(True),
@@ -271,8 +313,10 @@ class TestKimiK3AttnResArFusion(CustomTestCase):
                 k3_ar_fusion.attn_res_all_reduce(x, residual, bank, cw, ow, 8, 1e-6)
             )
 
+        # Non-in-place prefix_out requires an explicit prefix_mc_ptr.
         out_buf = torch.empty_like(x)
-        with self.assertRaisesRegex(ValueError, "num_ar_blocks"):
+        sep_prefix = torch.empty_like(x)
+        with self.assertRaisesRegex(ValueError, "prefix_mc_ptr is required"):
             attn_res_collective.attn_res_fused_pull_ar(
                 8,
                 x,
@@ -281,19 +325,10 @@ class TestKimiK3AttnResArFusion(CustomTestCase):
                 cw,
                 ow,
                 out_buf,
-                x,
+                sep_prefix,
                 8,
                 1e-6,
                 input_mc_ptr=0x1000,
-                num_ar_blocks=attn_res_collective.PULL_AR_MAX_AR_BLOCKS + 1,
-            )
-        with self.assertRaisesRegex(ValueError, "prefix_out must not alias residual"):
-            attn_res_collective.attn_res_fused_pull_ar(
-                8, x, x, bank, cw, ow, out_buf, x, 8, 1e-6, input_mc_ptr=0x1000
-            )
-        with self.assertRaisesRegex(ValueError, "out must not alias"):
-            attn_res_collective.attn_res_fused_pull_ar(
-                8, x, residual, bank, cw, ow, x, x, 8, 1e-6, input_mc_ptr=0x1000
             )
 
 

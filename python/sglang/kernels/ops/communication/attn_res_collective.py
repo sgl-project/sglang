@@ -223,7 +223,6 @@ def _attn_res_fused_pull_ar_op(
     eps: float,
     input_mc_ptr: int,
     prefix_mc_ptr: int,
-    num_ar_blocks: int,
     chunk_rows: int,
     occupancy: int,
     consumer_regs: int,
@@ -242,7 +241,6 @@ def _attn_res_fused_pull_ar_op(
         eps,
         input_mc_ptr,
         prefix_mc_ptr,
-        num_ar_blocks,
     )
 
 
@@ -260,7 +258,6 @@ def attn_res_fused_pull_ar(
     *,
     input_mc_ptr: int,
     prefix_mc_ptr: int | None = None,
-    num_ar_blocks: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Wave-pipelined, single-multicast fused NVLS pull AR + TMA AttnRes + RMSNorm.
 
@@ -269,24 +266,12 @@ def attn_res_fused_pull_ar(
     TMA bank-fold CTAs that immediately read `bank` while NVLink is busy, then fold
     `prefix_out` straight from local L2 and store normalized `out` locally.
     """
-    if not 0 <= num_ar_blocks <= PULL_AR_MAX_AR_BLOCKS:
-        raise ValueError(
-            f"num_ar_blocks must be in [0, {PULL_AR_MAX_AR_BLOCKS}], got {num_ar_blocks}"
-        )
     if prefix_mc_ptr is None:
         if not _same_storage_ptr(prefix_out, input):
             raise ValueError(
                 "prefix_mc_ptr is required unless prefix_out aliases input in-place"
             )
         prefix_mc_ptr = input_mc_ptr
-    if residual is not None and _same_storage_ptr(prefix_out, residual):
-        raise ValueError("prefix_out must not alias residual")
-    if (
-        _same_storage_ptr(out, input)
-        or _same_storage_ptr(out, prefix_out)
-        or (residual is not None and _same_storage_ptr(out, residual))
-    ):
-        raise ValueError("out must not alias input, prefix_out, or residual")
     # Always use occupancy=1 so Role-A and Role-B CTAs are guaranteed 100% co-resident.
     chunk_rows, occupancy, consumer_regs = _tuning(nvb, input.shape[0])
     if occupancy > 1:
@@ -304,7 +289,6 @@ def attn_res_fused_pull_ar(
         eps,
         input_mc_ptr,
         prefix_mc_ptr,
-        num_ar_blocks,
         chunk_rows,
         occupancy,
         consumer_regs,

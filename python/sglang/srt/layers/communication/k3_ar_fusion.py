@@ -463,10 +463,11 @@ def _attn_res_lamport_lease() -> Optional[WorkspaceLease]:
     if envs.SGLANG_K3_AR_FUSION.is_set() and not envs.SGLANG_K3_AR_FUSION.get():
         return None
     arch = current_arch()
+    is_sm107 = arch.is_sm(10, 7)
     if _explicit_k3_ar_fusion_enabled():
-        if not (arch.is_sm(10, 0) or arch.is_sm(10, 3) or arch.is_sm(10, 7)):
+        if not (arch.is_sm(10, 0) or arch.is_sm(10, 3) or is_sm107):
             return None
-    elif not arch.is_sm(10, 7):
+    elif not is_sm107:
         return None
     from sglang.srt.distributed.device_communicators.symm_workspace import (
         V2_PUSH_SLOT,
@@ -482,7 +483,7 @@ def _attn_res_lamport_lease() -> Optional[WorkspaceLease]:
         WorkspaceRequest(
             owner="k3_attn_res_lamport",
             push_slot_bytes=V2_PUSH_SLOT,
-            semaphores=attn_res_collective.PULL_AR_MAX_SEMAPHORES,
+            semaphores=0 if is_sm107 else attn_res_collective.PULL_AR_MAX_SEMAPHORES,
         ),
     )
     if lease is not None:
@@ -596,26 +597,30 @@ def attn_res_all_reduce(
     if (
         _explicit_k3_ar_fusion_enabled()
         and lease.has_multicast
-        and current_arch().num_sms >= attn_res_collective.PULL_AR_MIN_SMS
-        and (residual is None or residual.data_ptr() != x.data_ptr())
         and _use_attn_res_pull_ar(num_tokens, nvb)
     ):
-        x_mc = find_mc_ptr(x)
-        if x_mc is not None:
-            normed = torch.empty_like(x)
-            return attn_res_collective.attn_res_fused_pull_ar(
-                world_size,
-                x,
-                residual,
-                bank,
-                cw,
-                ow,
-                normed,
-                x,
-                nvb,
-                eps,
-                input_mc_ptr=x_mc,
-            )
+        arch = current_arch()
+        if (
+            (arch.is_sm(10, 0) or arch.is_sm(10, 3))
+            and arch.num_sms >= attn_res_collective.PULL_AR_MIN_SMS
+            and (residual is None or residual.data_ptr() != x.data_ptr())
+        ):
+            x_mc = find_mc_ptr(x)
+            if x_mc is not None:
+                normed = torch.empty_like(x)
+                return attn_res_collective.attn_res_fused_pull_ar(
+                    world_size,
+                    x,
+                    residual,
+                    bank,
+                    cw,
+                    ow,
+                    normed,
+                    x,
+                    nvb,
+                    eps,
+                    input_mc_ptr=x_mc,
+                )
     return None
 
 

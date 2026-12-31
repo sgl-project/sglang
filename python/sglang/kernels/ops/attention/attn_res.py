@@ -45,16 +45,20 @@ def _jit_fused_tma_module(
         occupancy,
         consumer_regs,
     )
+    cuda_wrappers = [
+        ("run", f"AttnResFusedTmaKernel<{args}>::run"),
+        ("run_pull_rs", f"AttnResFusedTmaKernel<{args}>::run_pull_rs"),
+        ("run_direct_ag", f"AttnResFusedTmaKernel<{args}>::run_direct_ag"),
+    ]
+    if occupancy == 1:
+        cuda_wrappers.append(
+            ("run_pull_ar", f"AttnResFusedTmaKernel<{args}>::run_pull_ar")
+        )
     return load_jit(
         _make_name("fused_tma"),
         *args,
         cuda_files=["kimi_k3/attn_res/fused_tma.cuh"],
-        cuda_wrappers=[
-            ("run", f"AttnResFusedTmaKernel<{args}>::run"),
-            ("run_pull_rs", f"AttnResFusedTmaKernel<{args}>::run_pull_rs"),
-            ("run_direct_ag", f"AttnResFusedTmaKernel<{args}>::run_direct_ag"),
-            ("run_pull_ar", f"AttnResFusedTmaKernel<{args}>::run_pull_ar"),
-        ],
+        cuda_wrappers=cuda_wrappers,
         extra_cuda_cflags=["-O3", "--use_fast_math"],
     )
 
