@@ -636,20 +636,20 @@ inline void gate_up_act_lowm(
     tvm::ffi::TensorView ids,
     tvm::ffi::TensorView w13,
     tvm::ffi::TensorView act,
-    int64_t flags) {
+    int32_t flags) {
   using host::TensorMatcher;
   host::SymbolicDevice dev;
   dev.set_options<kDLCUDA>();
   host::SymbolicSize rows{"tokens"};
   host::SymbolicSize experts{"experts"};
-  TensorMatcher({rows, kH}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(16).verify(x);
-  host::RuntimeCheck(rows.unwrap() > 0 && rows.unwrap() <= kLowMMaxTokens, "unsupported routed token count");
+  TensorMatcher({rows, kH}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(x);
+  CHECK_HOST(rows.unwrap() > 0 && rows.unwrap() <= kLowMMaxTokens) << rows.unwrap();
   int const tokens = static_cast<int>(rows.unwrap());
-  TensorMatcher({tokens, kTopK}).with_dtype<int32_t>().with_device(dev).ensure_alignment(4).verify(ids);
-  TensorMatcher({experts, 2 * kI, kH}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(16).verify(w13);
-  host::RuntimeCheck(experts.unwrap() > 0 && experts.unwrap() <= kMaxExperts, "unsupported expert count");
+  TensorMatcher({tokens, kTopK}).with_dtype<int32_t>().with_device(dev).verify(ids);
+  TensorMatcher({experts, 2 * kI, kH}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(w13);
+  CHECK_HOST(experts.unwrap() > 0 && experts.unwrap() <= kMaxExperts) << experts.unwrap();
   int const num_experts = static_cast<int>(experts.unwrap());
-  TensorMatcher({tokens * kTopK, kI}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(16).verify(act);
+  TensorMatcher({tokens * kTopK, kI}).with_dtype<bf16_t>().with_device(dev).verify(act);
   int const units = tokens * kTopK * (kI / 16);
   int const grid = units <= kOnePassUnits ? units : std::max(kOnePassUnits, units / 2);
   host::LaunchKernel(grid, 32, x.device())
@@ -662,7 +662,7 @@ inline void gate_up_act_lowm(
           static_cast<__nv_bfloat16*>(act.data_ptr()),
           tokens,
           num_experts,
-          static_cast<int>(flags));
+          flags);
 }
 
 template <int kH, int kI, int kUnroll, int kPolicy>
@@ -672,25 +672,24 @@ inline void down_combine_lowm(
     tvm::ffi::TensorView weights,
     tvm::ffi::TensorView w2,
     tvm::ffi::TensorView out,
-    int64_t warps,
-    int64_t flags) {
+    int32_t warps,
+    int32_t flags) {
   using host::TensorMatcher;
   host::SymbolicDevice dev;
   dev.set_options<kDLCUDA>();
   host::SymbolicSize rows{"tokens"};
   host::SymbolicSize experts{"experts"};
-  TensorMatcher({rows, kH}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(2).verify(out);
-  host::RuntimeCheck(
-      rows.unwrap() > 0 && rows.unwrap() <= kLowMMaxTokens && warps >= 2 && warps <= 8,
-      "unsupported routed token or warp count");
+  TensorMatcher({rows, kH}).with_dtype<bf16_t>().with_device(dev).verify(out);
+  CHECK_HOST(rows.unwrap() > 0 && rows.unwrap() <= kLowMMaxTokens) << rows.unwrap();
+  CHECK_HOST(warps >= 2 && warps <= 8) << warps;
   int const tokens = static_cast<int>(rows.unwrap());
-  TensorMatcher({tokens, kTopK}).with_dtype<int32_t>().with_device(dev).ensure_alignment(4).verify(ids);
-  TensorMatcher({tokens, kTopK}).with_dtype<float>().with_device(dev).ensure_alignment(4).verify(weights);
-  TensorMatcher({experts, kH, kI}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(16).verify(w2);
-  host::RuntimeCheck(experts.unwrap() > 0 && experts.unwrap() <= kMaxExperts, "unsupported expert count");
+  TensorMatcher({tokens, kTopK}).with_dtype<int32_t>().with_device(dev).verify(ids);
+  TensorMatcher({tokens, kTopK}).with_dtype<float>().with_device(dev).verify(weights);
+  TensorMatcher({experts, kH, kI}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(w2);
+  CHECK_HOST(experts.unwrap() > 0 && experts.unwrap() <= kMaxExperts) << experts.unwrap();
   int const num_experts = static_cast<int>(experts.unwrap());
-  TensorMatcher({tokens * kTopK, kI}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(16).verify(act);
-  host::LaunchKernel(kH / 16, static_cast<int>(warps * 32), out.device())
+  TensorMatcher({tokens * kTopK, kI}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(act);
+  host::LaunchKernel(kH / 16, warps * 32, out.device())
       .enable_pdl(true)(
           tokens == 1 ? down_combine_lowm_kernel<kH, kI, kUnroll, kPolicy, true>
                       : down_combine_lowm_kernel<kH, kI, kUnroll, kPolicy, false>,
@@ -701,7 +700,7 @@ inline void down_combine_lowm(
           static_cast<__nv_bfloat16*>(out.data_ptr()),
           tokens,
           num_experts,
-          static_cast<int>(flags));
+          flags);
 }
 
 template <int kH, int kI, int kUnroll, int kPolicy>
@@ -710,24 +709,23 @@ inline void gate_up_act_verify(
     tvm::ffi::TensorView ids,
     tvm::ffi::TensorView w13,
     tvm::ffi::TensorView act,
-    int64_t warp_limit,
-    int64_t flags) {
+    int32_t warp_limit,
+    int32_t flags) {
   using host::TensorMatcher;
   host::SymbolicDevice dev;
   dev.set_options<kDLCUDA>();
   host::SymbolicSize rows{"tokens"};
   host::SymbolicSize experts{"experts"};
-  TensorMatcher({rows, kH}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(16).verify(x);
-  host::RuntimeCheck(
-      rows.unwrap() > 0 && rows.unwrap() <= kVerifyMaxTokens && warp_limit > 0 && warp_limit <= 4096,
-      "unsupported routed token count or warp limit");
+  TensorMatcher({rows, kH}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(x);
+  CHECK_HOST(rows.unwrap() > 0 && rows.unwrap() <= kVerifyMaxTokens) << rows.unwrap();
+  CHECK_HOST(warp_limit > 0 && warp_limit <= 4096) << warp_limit;
   int const tokens = static_cast<int>(rows.unwrap());
-  TensorMatcher({tokens, kTopK}).with_dtype<int32_t>().with_device(dev).ensure_alignment(4).verify(ids);
-  TensorMatcher({experts, 2 * kI, kH}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(16).verify(w13);
-  host::RuntimeCheck(experts.unwrap() > 0 && experts.unwrap() <= kMaxExperts, "unsupported expert count");
+  TensorMatcher({tokens, kTopK}).with_dtype<int32_t>().with_device(dev).verify(ids);
+  TensorMatcher({experts, 2 * kI, kH}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(w13);
+  CHECK_HOST(experts.unwrap() > 0 && experts.unwrap() <= kMaxExperts) << experts.unwrap();
   int const num_experts = static_cast<int>(experts.unwrap());
-  TensorMatcher({tokens * kTopK, kI}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(16).verify(act);
-  int const grid = std::min(static_cast<int>(warp_limit), tokens * kTopK * (kI / 16));
+  TensorMatcher({tokens * kTopK, kI}).with_dtype<bf16_t>().with_device(dev).verify(act);
+  const auto grid = std::min(warp_limit, tokens * kTopK * (kI / 16));
   host::LaunchKernel(grid, 32, x.device())
       .enable_pdl(true)(
           tokens > kPanelTokens ? gate_up_act_verify_kernel<kH, kI, kUnroll, kPolicy, 2>
@@ -738,8 +736,8 @@ inline void gate_up_act_verify(
           static_cast<__nv_bfloat16*>(act.data_ptr()),
           tokens,
           num_experts,
-          static_cast<int>(warp_limit),
-          static_cast<int>(flags));
+          warp_limit,
+          flags);
 }
 
 template <int kH, int kI, int kUnroll, int kPolicy>
@@ -749,25 +747,24 @@ inline void down_combine_verify(
     tvm::ffi::TensorView weights,
     tvm::ffi::TensorView w2,
     tvm::ffi::TensorView out,
-    int64_t warps,
-    int64_t flags) {
+    int32_t warps,
+    int32_t flags) {
   using host::TensorMatcher;
   host::SymbolicDevice dev;
   dev.set_options<kDLCUDA>();
   host::SymbolicSize rows{"tokens"};
   host::SymbolicSize experts{"experts"};
-  TensorMatcher({rows, kH}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(2).verify(out);
-  host::RuntimeCheck(
-      rows.unwrap() > 0 && rows.unwrap() <= kVerifyMaxTokens && warps >= 1 && warps <= 16,
-      "unsupported routed token or warp count");
+  TensorMatcher({rows, kH}).with_dtype<bf16_t>().with_device(dev).verify(out);
+  CHECK_HOST(rows.unwrap() > 0 && rows.unwrap() <= kVerifyMaxTokens) << rows.unwrap();
+  CHECK_HOST(warps >= 1 && warps <= 16) << warps;
   int const tokens = static_cast<int>(rows.unwrap());
-  TensorMatcher({tokens, kTopK}).with_dtype<int32_t>().with_device(dev).ensure_alignment(4).verify(ids);
-  TensorMatcher({tokens, kTopK}).with_dtype<float>().with_device(dev).ensure_alignment(4).verify(weights);
-  TensorMatcher({experts, kH, kI}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(16).verify(w2);
-  host::RuntimeCheck(experts.unwrap() > 0 && experts.unwrap() <= kMaxExperts, "unsupported expert count");
+  TensorMatcher({tokens, kTopK}).with_dtype<int32_t>().with_device(dev).verify(ids);
+  TensorMatcher({tokens, kTopK}).with_dtype<float>().with_device(dev).verify(weights);
+  TensorMatcher({experts, kH, kI}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(w2);
+  CHECK_HOST(experts.unwrap() > 0 && experts.unwrap() <= kMaxExperts) << experts.unwrap();
   int const num_experts = static_cast<int>(experts.unwrap());
-  TensorMatcher({tokens * kTopK, kI}).with_dtype<__nv_bfloat16>().with_device(dev).ensure_alignment(16).verify(act);
-  host::LaunchKernel(kH / 16, static_cast<int>(warps * 32), out.device())
+  TensorMatcher({tokens * kTopK, kI}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(act);
+  host::LaunchKernel(kH / 16, warps * 32, out.device())
       .enable_pdl(true)(
           tokens > kPanelTokens ? down_combine_verify_kernel<kH, kI, kUnroll, kPolicy, 2>
                                 : down_combine_verify_kernel<kH, kI, kUnroll, kPolicy, 1>,
@@ -778,7 +775,7 @@ inline void down_combine_verify(
           static_cast<__nv_bfloat16*>(out.data_ptr()),
           tokens,
           num_experts,
-          static_cast<int>(flags));
+          flags);
 }
 
 }  // namespace sglang::routed_bf16_sm120

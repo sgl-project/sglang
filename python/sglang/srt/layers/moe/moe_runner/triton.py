@@ -197,13 +197,13 @@ def _try_routed_bf16_sm120(
 ) -> Optional[torch.Tensor]:
     from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
 
+    request_rows = sm120_qwen_request_rows()
     hidden_states = dispatch_output.hidden_states
-    # One request's rows on SM120 Qwen (0 otherwise), at most the kernel's 16.
+    if request_rows == 0 or not (0 < hidden_states.shape[0] <= request_rows):
+        return None
+
     if not (
-        is_cuda()
-        and hidden_states.ndim == 2
-        and 0 < hidden_states.shape[0] <= min(16, sm120_qwen_request_rows())
-        and dispatch_output.hidden_states_pre_quant is None
+        dispatch_output.hidden_states_pre_quant is None
         and not quant_info.use_mxfp8
         and not quant_info.use_fp8_w8a8
         and not quant_info.use_int8_w8a8
@@ -220,6 +220,7 @@ def _try_routed_bf16_sm120(
         and runner_config.gemm1_alpha is None
         and runner_config.gemm1_clamp_limit is None
         and runner_config.swiglu_limit is None
+        and runner_config.paged_expert_info is None
         and not _topk_ids_may_be_nonlocal(runner_config)
     ):
         return None
@@ -231,8 +232,10 @@ def _try_routed_bf16_sm120(
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
     from sglang.srt.layers.moe.topk import TopKOutputChecker
 
-    if is_batch_invariant_mode_enabled() or not TopKOutputChecker.format_is_standard(
-        dispatch_output.topk_output
+    if (
+        torch.compiler.is_compiling()
+        or is_batch_invariant_mode_enabled()
+        or not TopKOutputChecker.format_is_standard(dispatch_output.topk_output)
     ):
         return None
 

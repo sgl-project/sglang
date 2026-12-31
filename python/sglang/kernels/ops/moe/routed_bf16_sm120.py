@@ -29,6 +29,8 @@ _VERIFY_TACTIC = (4, 384, 8, 2, 1, 3)
 
 @cache_once
 def _jit_routed_bf16_sm120_module() -> Module:
+    if not current_arch().is_sm(12, 0):
+        raise RuntimeError("routed_bf16_sm120 requires CUDA SM120")
     lowm_one, lowm_many, _, lowm_down_unroll, lowm_policy, _ = _LOWM_TACTIC
     ver_up_unroll, _, _, ver_down_unroll, ver_policy, _ = _VERIFY_TACTIC
     shape = f"{_HIDDEN_SIZE}, {_INTERMEDIATE_SIZE}"
@@ -57,16 +59,6 @@ def _jit_routed_bf16_sm120_module() -> Module:
     )
 
 
-def _aligned_bf16(tensor: torch.Tensor, shape: tuple[int, ...]) -> bool:
-    return (
-        tensor.shape == shape
-        and tensor.dtype == torch.bfloat16
-        and tensor.is_contiguous()
-        and not tensor.is_neg()
-        and tensor.data_ptr() % 16 == 0
-    )
-
-
 def can_use_routed_bf16_sm120(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -74,39 +66,22 @@ def can_use_routed_bf16_sm120(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
 ) -> bool:
-    """Return whether the SM120 indexed BF16 MoE kernels support these operands."""
-    if not (
-        hidden_states.is_cuda
-        and current_arch().is_sm(12, 0)
-        and not torch.compiler.is_compiling()
-        and hidden_states.ndim == 2
-        and w1.ndim == 3
-        and w2.ndim == 3
-    ):
+    """Whether the SM120 indexed BF16 MoE kernels support these shapes and dtypes."""
+    if hidden_states.ndim != 2 or w1.ndim != 3:
         return False
-    tokens = hidden_states.shape[0]
+    tokens, hidden = hidden_states.shape
     num_experts = w1.shape[0]
     return (
         0 < tokens <= _MAX_TOKENS
+        and hidden == _HIDDEN_SIZE
         and 0 < num_experts <= _MAX_EXPERTS
-        and hidden_states.device
-        == w1.device
-        == w2.device
-        == topk_weights.device
-        == topk_ids.device
-        and _aligned_bf16(hidden_states, (tokens, _HIDDEN_SIZE))
-        and _aligned_bf16(w1, (num_experts, 2 * _INTERMEDIATE_SIZE, _HIDDEN_SIZE))
-        and _aligned_bf16(w2, (num_experts, _HIDDEN_SIZE, _INTERMEDIATE_SIZE))
+        and w1.shape == (num_experts, 2 * _INTERMEDIATE_SIZE, _HIDDEN_SIZE)
+        and w2.shape == (num_experts, _HIDDEN_SIZE, _INTERMEDIATE_SIZE)
         and topk_ids.shape == (tokens, _TOP_K)
-        and topk_ids.dtype == torch.int32
-        and topk_ids.is_contiguous()
-        and not topk_ids.is_neg()
-        and topk_ids.data_ptr() % 4 == 0
         and topk_weights.shape == (tokens, _TOP_K)
+        and hidden_states.dtype == w1.dtype == w2.dtype == torch.bfloat16
+        and topk_ids.dtype == torch.int32
         and topk_weights.dtype == torch.float32
-        and topk_weights.is_contiguous()
-        and not topk_weights.is_neg()
-        and topk_weights.data_ptr() % 4 == 0
     )
 
 
@@ -125,6 +100,7 @@ def routed_bf16_sm120(
     different rows may share experts. Preserves every BF16 rounding barrier of
     the Triton MoE path.
     """
+    module = _jit_routed_bf16_sm120_module()
     tokens = hidden_states.shape[0]
     act = torch.empty(
         (tokens * _TOP_K, _INTERMEDIATE_SIZE),
@@ -132,7 +108,6 @@ def routed_bf16_sm120(
         device=hidden_states.device,
     )
     out = hidden_states if inplace else torch.empty_like(hidden_states)
-    module = _jit_routed_bf16_sm120_module()
     if tokens <= _LOWM_MAX_TOKENS:
         module.gate_up_act_lowm(hidden_states, topk_ids, w1, act, _LOWM_TACTIC[5])
         module.down_combine_lowm(
