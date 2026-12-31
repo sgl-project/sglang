@@ -37,6 +37,7 @@ from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.configs.ernie55 import ERNIE5_5_ARCHS
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.configs.ling import LingSparseConfig, resolve_ling_sparse_config
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
 from sglang.srt.configs.nemotron_decision import (
@@ -1098,8 +1099,7 @@ class ModelConfig:
             if self.is_fp4_experts:
                 logger.info("Detected HYV4 MXFP4 routed experts (expert_dtype).")
 
-        # DSV4 mxfp4 layout applies only when the ckpt does not opt in above.
-        if is_deepseek_v4(self.hf_config) and routed_experts_quant_method is None:
+        def probe_dsv4_expert_layout():
             self.is_fp4_experts = envs.SGLANG_DSV4_FP4_EXPERTS.get()
             if (
                 not envs.SGLANG_DSV4_FP4_EXPERTS.is_set()
@@ -1120,6 +1120,10 @@ class ModelConfig:
             if envs.SGLANG_DSV4_FP4_DEQUANT.get():
                 envs.SGLANG_DSV4_FP4_DEQUANT.set(self.is_fp4_experts is not None)
 
+        infer_dsv4_layout = (
+            is_deepseek_v4(self.hf_config) and routed_experts_quant_method is None
+        )
+        if infer_dsv4_layout:
             # HF config.json inherits topk_group=4 from the V3 template, but
             # DSV4 trains with no group limiting (sqrtsoftplus + full-expert
             # top-k). Force topk_group == n_group so deepseek_v2.py:531's
@@ -1206,10 +1210,16 @@ class ModelConfig:
         # Key on the tower, not the attribute: several config classes default
         # vision_config to None, which presence alone would read as image-capable
         # (MuseGlimmerConfig's text-only layouts are one such case).
+        # Omni-style configs nest the tower under `thinker_config.vision_config`
+        # (Qwen2.5-Omni, Qwen3-Omni), so probe both levels; Qwen3-ASR's thinker
+        # carries no vision_config and stays image-incapable.
         # TODO: requires further polishing
-        self.is_image_understandable_model = (
-            self.is_multimodal
-            and getattr(self.hf_config, "vision_config", None) is not None
+        self.is_image_understandable_model = self.is_multimodal and (
+            getattr(self.hf_config, "vision_config", None) is not None
+            or getattr(
+                getattr(self.hf_config, "thinker_config", None), "vision_config", None
+            )
+            is not None
         )
         if self.is_multimodal and has_dsv41_vision:
             self.is_image_understandable_model = True
@@ -1262,6 +1272,15 @@ class ModelConfig:
         # Verify quantization
         self._verify_quantization()
         self._apply_load_format_quantization(load_format)
+
+        # Resolve quantization before probing checkpoint files. Explicit routed
+        # expert formats take precedence over the model-wide quantization.
+        expert_dtype = str(quantization_config.get("expert_dtype") or "").lower()
+        if infer_dsv4_layout and not (
+            expert_dtype == "int8"
+            or (not expert_dtype and self.quantization == "w8a8_int8")
+        ):
+            probe_dsv4_expert_layout()
 
         if getattr(self.hf_config, "dual_chunk_attention_config", None) is not None:
             logger.warning(
@@ -1490,6 +1509,10 @@ class ModelConfig:
             "Gemma4UnifiedForConditionalGeneration",
             "DiffusionGemmaForBlockDiffusion",
         ]
+
+    @cached_property
+    def ling_sparse_config(self) -> Optional[LingSparseConfig]:
+        return resolve_ling_sparse_config(self.hf_config)
 
     @cached_property
     def bailing_has_linear_layers(self) -> bool:
@@ -2205,7 +2228,13 @@ class ModelConfig:
                 for layer_info in quantized_layers.values()
                 if isinstance(layer_info, dict)
             )
-            if has_modelopt_nvfp4_layers:
+            has_only_fp8_layers = bool(quantized_layers) and all(
+                isinstance(layer_info, dict)
+                and layer_info.get("quant_algo", "").upper()
+                in ("FP8", "MXFP8", "FP8_PB_WO", "FP8_BLOCK_SCALES")
+                for layer_info in quantized_layers.values()
+            )
+            if has_modelopt_nvfp4_layers or has_only_fp8_layers:
                 return {"quant_method": "modelopt_mixed", "quant_algo": quant_algo}
             return {"quant_method": "w4afp8", "quant_algo": quant_algo}
         elif quant_algo and ("FP4" in quant_algo or "NVFP4" in quant_algo):

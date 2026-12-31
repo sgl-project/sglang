@@ -57,13 +57,13 @@ logger = logging.getLogger(__name__)
 
 
 def in_warmup_forward() -> bool:
-    try:
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            get_forward_context,
-        )
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        get_forward_context,
+    )
 
+    try:
         forward_batch = get_forward_context().forward_batch
-    except Exception:
+    except AssertionError:
         return False
     return bool(getattr(forward_batch, "is_warmup", False))
 

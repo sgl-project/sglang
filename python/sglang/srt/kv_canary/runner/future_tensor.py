@@ -14,6 +14,36 @@ _TensorOrDict = Union[torch.Tensor, _PayloadDict]
 _DUMMY_DICT_KEY = "__dummy_key__"
 
 
+class DelayedHostInts:
+    """Snapshot a persistent vector of device integers on its producing stream."""
+
+    def __init__(self, source: torch.Tensor) -> None:
+        self._source = source
+        self._module = torch.get_device_module(source.device)
+        self._host = torch.empty_like(
+            source, device="cpu", pin_memory=source.device.type != "cpu"
+        )
+        self._copy_done = self._module.Event()
+        self._pending = False
+
+    def drain(self) -> list[int] | None:
+        if not self._pending:
+            return None
+        self._copy_done.synchronize()
+        self._pending = False
+        return self._host.tolist()
+
+    def step(self) -> list[int] | None:
+        value = self.drain()
+
+        # The producing stream orders this read before the next forward's
+        # writes. Drain the event before the next use of the pinned slot.
+        self._host.copy_(self._source, non_blocking=True)
+        self._copy_done.record(self._module.current_stream(self._source.device))
+        self._pending = True
+        return value
+
+
 @dataclass(slots=True, kw_only=True)
 class FutureTensors:
     _data: Optional[_PayloadDict]
@@ -107,15 +137,18 @@ class DelayedDeviceHostHandler:
     d2h_stream: torch.Stream
     _future: Optional[FutureTensors] = field(default=None)
 
+    def drain(self, *, postprocess_on_host: Callable[[_TensorOrDict], None]) -> None:
+        pending, self._future = self._future, None
+        if pending is not None:
+            postprocess_on_host(pending.wait())
+
     def step(
         self,
         *,
         compute_on_device: Callable[[], Optional[_TensorOrDict]],
         postprocess_on_host: Callable[[_TensorOrDict], None],
     ) -> None:
-        if (pending := self._future) is not None:
-            postprocess_on_host(pending.wait())
-            self._future = None
+        self.drain(postprocess_on_host=postprocess_on_host)
 
         # Must run on current stream, not d2h stream
         device_data = compute_on_device()

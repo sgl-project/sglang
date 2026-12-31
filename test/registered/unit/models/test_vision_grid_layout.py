@@ -4,9 +4,10 @@ import unittest
 
 import torch
 
-from sglang.srt.models.utils import (
+from sglang.media_input.vision_grid import (
     compute_cu_seqlens_from_grid_numpy,
     merge_block_positions,
+    vision_interpolation_grid,
     vision_position_ids,
     vision_window_index,
 )
@@ -51,6 +52,24 @@ class TestVisionGridLayout(CustomTestCase):
         self.assertEqual(
             compute_cu_seqlens_from_grid_numpy(grid_thw).tolist(), [0, 24, 32, 40]
         )
+
+    def test_interpolation_follows_rotary_positions(self):
+        for merge in (1, 2, 3):
+            for frames in (1, 3):
+                grid = [[frames, 6, 12], [1, 12, 6]]
+                h, w, indices = vision_interpolation_grid(
+                    grid, merge, 56, torch.device("cpu")
+                )
+                coords = torch.stack([h, w], dim=1)
+                if frames == 1:
+                    self.assertIsNone(indices)
+                else:
+                    coords = coords[indices]
+                # A side length of 56 gives integral steps of 11 and 5.
+                expected = vision_position_ids(grid, merge)
+                expected[: frames * 72] *= torch.tensor([11, 5])
+                expected[frames * 72 :] *= torch.tensor([5, 11])
+                self.assertTrue(torch.equal(coords, expected))
 
     def test_window_index_permutes_merge_blocks(self):
         window_index, cu_window_seqlens = vision_window_index(
