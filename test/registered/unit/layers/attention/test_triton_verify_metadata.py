@@ -198,6 +198,7 @@ def test_graph_draft_extend_uses_the_runner_width(stamped_width, width):
 def _make_extend_backend(batch_size, *, deterministic, backend_cls=TritonAttnBackend):
     backend = backend_cls.__new__(backend_cls)
     backend.device = torch.device("cpu")
+    backend.max_bs = batch_size
     backend.dcp_size = 1
     backend.enable_deterministic = deterministic
     backend.use_dense_fp8_chunked_prefill = False
