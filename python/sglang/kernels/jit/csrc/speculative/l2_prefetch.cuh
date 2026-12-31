@@ -3,7 +3,6 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <dlpack/dlpack.h>
@@ -26,11 +25,11 @@ __global__ void l2_prefetch_kernel(const int64_t* __restrict__ chunks, uint32_t 
 struct L2PrefetchKernel {
   static void run(tvm::ffi::TensorView chunks) {
     using namespace host;
-    RuntimeCheck(chunks.ndim() == 2 && chunks.size(1) == 2, "chunks must be an [n, 2] table");
+    TensorMatcher({-1, 2}).with_dtype<int64_t>().with_device<kDLGPU>().verify(chunks);
     const int64_t n = chunks.size(0);
     if (n == 0) return;
     constexpr uint32_t kThreads = 256;
-    const auto blocks = static_cast<uint32_t>((n + kThreads - 1) / kThreads);
+    const auto blocks = static_cast<uint32_t>(div_ceil(n, kThreads));
     LaunchKernel(dim3(blocks), dim3(kThreads), chunks.device())(
         l2_prefetch_kernel, static_cast<const int64_t*>(chunks.data_ptr()), static_cast<uint32_t>(n));
   }
