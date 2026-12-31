@@ -1506,81 +1506,6 @@ class LoRAPipeline(ComposedPipelineBase):
 
         return modules_to_clear, modules_to_apply, merge_weights_by_module
 
-    def _apply_module_lora_update(
-        self,
-        update: _ModuleLoRAUpdate,
-        *,
-        merge_mode: str,
-        rank: int,
-        cache_merged: bool,
-    ) -> int:
-        module_name = update.module_name
-        lora_layers_dict = update.lora_layers
-        tgt_nicknames = update.nicknames
-        tgt_paths = update.paths
-        tgt_strengths = update.strengths
-        effective_merge_weights = update.merge_weights
-        if (
-            effective_merge_weights
-            and merge_mode == "auto"
-            and self._auto_merge_rounds_away(
-                module_name,
-                lora_layers_dict,
-                tgt_nicknames,
-                tgt_paths,
-                rank,
-                tgt_strengths,
-            )
-        ):
-            effective_merge_weights = False
-
-        count = None
-        if not effective_merge_weights and not update.adapter_updated:
-            count = self._reactivate_cached_dynamic_lora_layers(
-                module_name,
-                lora_layers_dict,
-                tgt_nicknames,
-                tgt_paths,
-                tgt_strengths,
-            )
-        if count is None:
-            merge_cache = self._merge_cache_for(
-                module_name,
-                lora_layers_dict,
-                tgt_nicknames,
-                tgt_strengths,
-                enabled=cache_merged and effective_merge_weights,
-            )
-            count = self._apply_lora_to_layers(
-                lora_layers_dict,
-                tgt_nicknames,
-                tgt_paths,
-                rank,
-                tgt_strengths,
-                clear_existing=True,
-                merge_weights=effective_merge_weights,
-                merge_cache=merge_cache,
-            )
-            if merge_cache is not None:
-                merge_cache.finalize({"module": module_name, "paths": tgt_paths})
-
-        self.cur_adapter_name[module_name] = (
-            ",".join(tgt_nicknames) if len(tgt_nicknames) > 1 else tgt_nicknames[0]
-        )
-        self.cur_adapter_path[module_name] = ",".join(
-            str(p or self.loaded_adapter_paths.get(n, ""))
-            for n, p in zip(tgt_nicknames, tgt_paths)
-        )
-        self.is_lora_merged[module_name] = effective_merge_weights
-        self.cur_adapter_strength[module_name] = tgt_strengths[0]
-        # Store full configuration for multi-LoRA support (preserves order and all strengths)
-        self.cur_adapter_config[module_name] = (
-            tgt_nicknames.copy(),
-            tgt_strengths.copy(),
-        )
-        self._applied_adapter_identities[module_name] = update.adapter_identities
-        return count
-
     def set_lora(
         self,
         lora_nickname: str | list[str],
@@ -1686,6 +1611,7 @@ class LoRAPipeline(ComposedPipelineBase):
             rollback.pop_all()
 
         self._invalidate_lora_conditioning()
+        adapted_count = 0
         modules_to_clear, modules_to_apply, merge_weights_by_module = (
             self._plan_set_lora_updates(
                 selected_modules,
@@ -1698,20 +1624,18 @@ class LoRAPipeline(ComposedPipelineBase):
                 updated,
             )
         )
-
-        adapted_count = 0
-        modules_to_update = modules_to_clear + [
+        target_modules = modules_to_clear + [
             (update.module_name, update.lora_layers) for update in modules_to_apply
         ]
-        if not modules_to_update:
+        if not target_modules:
             logger.info("LoRA configuration matches exactly, skipping")
         else:
             # merged LoRA and offloaded modules update backing weights; dynamic
             # reactivation only toggles wrapper metadata when cached tensors match
             if self._needs_lora_weight_update_context(
-                modules_to_update, merge_weights_by_module
+                target_modules, merge_weights_by_module
             ):
-                weight_update_context = self._weight_update_context(modules_to_update)
+                weight_update_context = self._weight_update_context(target_modules)
             else:
                 weight_update_context = nullcontext()
 
@@ -1719,11 +1643,76 @@ class LoRAPipeline(ComposedPipelineBase):
                 for module_name, lora_layers_dict in modules_to_clear:
                     self._clear_module_lora_state(module_name, lora_layers_dict)
                 for update in modules_to_apply:
-                    adapted_count += self._apply_module_lora_update(
-                        update,
-                        merge_mode=merge_mode,
-                        rank=rank,
-                        cache_merged=cache_merged,
+                    module_name = update.module_name
+                    lora_layers_dict = update.lora_layers
+                    tgt_nicknames = update.nicknames
+                    tgt_paths = update.paths
+                    tgt_strengths = update.strengths
+                    merged_name = (
+                        ",".join(tgt_nicknames)
+                        if len(tgt_nicknames) > 1
+                        else tgt_nicknames[0]
+                    )
+                    effective_merge_weights = update.merge_weights
+                    if (
+                        effective_merge_weights
+                        and merge_mode == "auto"
+                        and self._auto_merge_rounds_away(
+                            module_name,
+                            lora_layers_dict,
+                            tgt_nicknames,
+                            tgt_paths,
+                            rank,
+                            tgt_strengths,
+                        )
+                    ):
+                        effective_merge_weights = False
+                    count = None
+                    if not effective_merge_weights and not update.adapter_updated:
+                        count = self._reactivate_cached_dynamic_lora_layers(
+                            module_name,
+                            lora_layers_dict,
+                            tgt_nicknames,
+                            tgt_paths,
+                            tgt_strengths,
+                        )
+                    if count is None:
+                        merge_cache = self._merge_cache_for(
+                            module_name,
+                            lora_layers_dict,
+                            tgt_nicknames,
+                            tgt_strengths,
+                            enabled=cache_merged and effective_merge_weights,
+                        )
+                        count = self._apply_lora_to_layers(
+                            lora_layers_dict,
+                            tgt_nicknames,
+                            tgt_paths,
+                            rank,
+                            tgt_strengths,
+                            clear_existing=True,
+                            merge_weights=effective_merge_weights,
+                            merge_cache=merge_cache,
+                        )
+                        if merge_cache is not None:
+                            merge_cache.finalize(
+                                {"module": module_name, "paths": tgt_paths}
+                            )
+                    adapted_count += count
+                    self.cur_adapter_name[module_name] = merged_name
+                    self.cur_adapter_path[module_name] = ",".join(
+                        str(p or self.loaded_adapter_paths.get(n, ""))
+                        for n, p in zip(tgt_nicknames, tgt_paths)
+                    )
+                    self.is_lora_merged[module_name] = effective_merge_weights
+                    self.cur_adapter_strength[module_name] = tgt_strengths[0]
+                    # Store full configuration for multi-LoRA support (preserves order and all strengths)
+                    self.cur_adapter_config[module_name] = (
+                        tgt_nicknames.copy(),
+                        tgt_strengths.copy(),
+                    )
+                    self._applied_adapter_identities[module_name] = (
+                        update.adapter_identities
                     )
 
         from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
