@@ -22,10 +22,13 @@ if TYPE_CHECKING:
 # (module, public_fn) migrated from layers/attention/triton_ops + model_executor.
 _TRITON_KERNELS = [
     ("decode_attention", "decode_attention_fwd"),
+    ("fp4_block16_attention", "decode_attention_fp4_block16_fwd"),
+    ("fp4_block16_attention", "gather_dequant_fp4_block16_kv"),
     ("extend_attention", "extend_attention_fwd"),
     ("extend_attention", "build_unified_kv_indices"),
     ("prefill_attention", "context_attention_fwd"),
     ("merge_state", "merge_state_triton"),
+    ("merge_state", "merge_attn_banks"),
     ("suffix_attention_merge", "merge_suffix_attention_in_place"),
     ("metadata", "get_num_kv_splits_triton"),
     ("metadata", "prepare_swa_spec_page_table_triton"),
@@ -62,6 +65,7 @@ _TRITON_KERNELS = [
     ("aiter_unified_page_table", "scatter_req_to_token_to_page_table_kernel"),
     ("fused_qk_rope_reshape_and_cache", "fused_qk_rope_reshape_and_cache"),
     ("mla_qk_prep", "concat_and_cast_mha_k_triton"),
+    ("mla_fp8_cast", "mla_cast_fp8"),
     ("beam_shared_context", "shared_context_attention"),
     ("beam_shared_context_split_kv", "shared_context_attention_split_kv"),
     ("beam_shared_context_variable_width", "shared_context_attention_variable_width"),
@@ -76,6 +80,7 @@ del _mod, _fn
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("attention.ring_merge", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 register_op(
     "attention.kda_qwen38_qsa_sm121",
@@ -147,6 +152,10 @@ for _mod, _fn in (
     ("minimax_sparse.prefill.flash_with_topk_idx", "flash_prefill_with_topk_index"),
     # DeepSeek DSA
     ("dsa.triton_sparse_mla", "triton_sparse_mla_fwd"),
+    ("dsa.sparse_mqa_indexer", "quantize_sparse_mqa_queries"),
+    ("dsa.sparse_mqa_indexer", "store_sparse_mqa_keys"),
+    ("dsa.triton_sparse_mqa", "triton_sparse_mqa_fwd"),
+    ("dsa.triton_sparse_mqa", "triton_sparse_mqa_fp8_fwd"),
     ("dsa.transform_index", "transform_index_page_table_prefill"),
     ("dsa.transform_index", "transform_index_page_table_decode"),
     ("dsa.transform_index", "prepare_trtllm_nope_sparse_metadata"),
@@ -229,6 +238,25 @@ for _mod, _fn, _backend, _caps in [
 ]:
     register_op(f"attention.{_fn}", _backend, _caps, module=_mod)
 del _mod, _fn, _backend, _caps
+register_op(
+    "attention.fill_dspark_ring_window_buffer_hip",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="dspark_ring_window_hip",
+)
+# gfx950 DeepSeek-V4 attention block (srt/layers/attention/dsv4/hip_attn_block.py).
+register_op(
+    "attention.dsv4_fused_qkv_a_reduce_q_norm_quant",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsv4.q_front_fused_hip:fused_qkv_a_reduce_q_norm_quant",
+)
+register_op(
+    "attention.dsv4_compress_forward_bf16in",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsv4.compress:compress_forward_bf16in",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
@@ -244,6 +272,15 @@ register_op(
     KernelBackend.CUTE_DSL,
     spec.CUDA_SM90_ONLY,
     module="dsv4.cute_sparse_mla_h16",
+)
+# Only Qwen4-35B-A3B's QSA prefill on SM90 (16 q / 2 KV heads, d 256, bf16 KV, 2051
+# positions per row); sparse_attn's Triton kernels serve every other configuration
+# (gate: srt qsa/sm90_prefill).
+register_op(
+    "attention.qsa_tile_union_prefill_sm90",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM90_ONLY,
+    module="qsa_prefill.tile_union_sm90",
 )
 for _mod, _fn in (
     ("minicpm_sala.get_block_table", "get_block_table"),
@@ -490,6 +527,12 @@ register_op(
     spec.CUDA_ONLY,
     module="topk_page_table",
 )
+register_op(
+    "attention.topk_page_table_transform_",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="topk_page_table_mlu",
+)
 # DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The optional
 # HALOps wheel serves the same ops for shapes the in-repo kernels do not take.
 for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
@@ -540,6 +583,24 @@ for _mod, _fn in (
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.HIP_ONLY, module=_mod)
 del _mod, _fn
 
+# Muse Spark on gfx950 (MI355X): TLX kernels of the same backends, each under the op of the
+# Triton kernel whose arguments and results it shares.
+for _op, _target in (
+    (
+        "qkv_proj_qk_norm_rope_cache",
+        "qkv_proj_qk_norm_rope_cache_fused:qkv_proj_qk_norm_rope_cache_fused_tlx",
+    ),
+    ("gqa_verify_splitkv_2kv", "muse_verify_tlx:muse_verify_tlx"),
+    ("muse_extend_attention", "muse_extend_tlx:muse_extend_attention_tlx"),
+):
+    register_op(
+        f"attention.{_op}",
+        KernelBackend.TLX,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.attention.{_target}",
+    )
+del _op, _target
+
 # Muse Spark on gfx950 (MI355X): FlyDSL kernels of the same backends.
 for _mod, _fn in (
     # 8-token full-attention verify, one wave per KV head, exact BF16, split-KV
@@ -569,6 +630,26 @@ register_op(
 for _op in ("attention.indexer_q_quant_head_gate", "attention.indexer_head_gate"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_SM89_PLUS, module="dsa.head_gate")
 del _op
+register_op(
+    "attention.indexer_fp4_front_prenorm",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="dsa.fp4_index_hip",
+)
+# GLM LoopLM few-row sparse MLA decode over one or two KV banks: the Triton split-K serves
+# every case; the fused CUDA kernels serve an fp8 KV cache on SM100 / SM103.
+register_op(
+    "attention.glm_loop_sparse_mla_decode",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    target="sglang.kernels.ops.attention.glm_loop_sparse_decode:sparse_mla_decode",
+)
+register_op(
+    "attention.glm_loop_sparse_mla_decode",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_OR_SM103,
+    target="sglang.kernels.ops.attention.glm_loop_fp8_sparse_decode:sparse_mla_decode_fp8",
+)
 for _mod, _fn in (
     ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
     ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),
@@ -576,6 +657,18 @@ for _mod, _fn in (
     ("dfly", "build_dfly_sparse_indices_stacked"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
+del _mod, _fn
+
+for _mod, _fn in (
+    ("verify_prepare", "prepare_verify_members"),
+    ("verify_commit", "commit_verify_pending_cuda"),
+):
+    register_op(
+        f"attention.ling_csa_{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.attention.ling.csa_{_mod}:{_fn}",
+    )
 del _mod, _fn
 
 register_op("attention.ssmax_scale_q", KernelBackend.TRITON, module="ssmax")
@@ -601,4 +694,11 @@ register_op(
     "attention.sparse_gqa_prefill_sm120",
     KernelBackend.JIT,
     frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+)
+
+register_op(
+    "attention.clover_local_memory_triton",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X,
+    module="clover_gdn_triton",
 )
