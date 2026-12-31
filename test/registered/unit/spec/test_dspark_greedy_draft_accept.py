@@ -7,6 +7,7 @@ import torch
 
 from sglang.kernels.ops.speculative.dspark import dspark_accept
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia import dspark_binding
 from sglang.srt.layers import logits_processor as logits_processor_mod
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.speculative.dspark_components import dspark_verify
@@ -15,6 +16,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     DsparkDraftSampler,
     make_draft_sampler_buffers,
 )
+from sglang.srt.speculative.dspark_components.dspark_vp_shard import DsparkVpShard
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -90,6 +92,65 @@ class TestDraftSamplerBuffers(CustomTestCase):
                     self.assertRaisesRegex(AssertionError, error),
                 ):
                     build(candidate)
+
+
+class TestPluginDraftSampler(CustomTestCase):
+    def test_runs_on_tp_shards_but_not_on_vp_shards(self):
+        """A plugin's draft sampler drafts from this TP rank's shard of the step
+        logits. A vocab-parallel head's shard belongs to another group, so that
+        draft stays on SGLang's own Markov block."""
+        width = VOCAB // 2
+        tokens = torch.arange(BS * GAMMA).view(BS, GAMMA)
+
+        def factory(*, step_logits, max_bs, **_):
+            self.assertEqual(step_logits.shape, (BS, GAMMA, width))
+            return lambda bs: lambda hidden, anchor: (tokens[:bs], None)
+
+        model = SimpleNamespace(
+            markov_head=SimpleNamespace(
+                vocab_shard=SimpleNamespace(width=width),
+                step_logits_dtype=lambda dtype: dtype,
+            ),
+            lm_head=SimpleNamespace(
+                org_vocab_size=VOCAB, num_embeddings_per_partition=width
+            ),
+            sample_from_anchor=False,
+            confidence_head=None,
+            _megakernel=SimpleNamespace(built=SimpleNamespace(draft_sampler=factory)),
+        )
+
+        def drafts_with_plugin(vp_shard):
+            with (
+                mock.patch.object(DsparkVpShard, "for_head", return_value=vp_shard),
+                mock.patch.object(
+                    dspark_binding,
+                    "get_dp_tp_group",
+                    return_value=SimpleNamespace(world_size=1),
+                ),
+            ):
+                sampler = DsparkDraftSampler(
+                    model=model,
+                    gamma=GAMMA,
+                    max_bs=BS,
+                    device="cpu",
+                    noise=None,
+                    tp_sync=None,
+                    greedy_draft=False,
+                    sampling_params_table=None,
+                    sharded_accept=True,
+                )
+            stock = object()
+            drafted = sampler._draft_strategy.run(
+                model_hidden=None,
+                sample_hidden=None,
+                anchor_tokens=torch.zeros(BS, dtype=torch.int64),
+                batch_size=BS,
+                stock=lambda *args, **kwargs: stock,
+            )
+            return drafted is not stock and torch.equal(drafted[0], tokens)
+
+        self.assertTrue(drafts_with_plugin(None))
+        self.assertFalse(drafts_with_plugin(SimpleNamespace(spans_replicas=False)))
 
 
 class TestGreedyDraftAccept(CustomTestCase):

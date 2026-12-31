@@ -1,9 +1,14 @@
 """Unit tests for srt/parser/reasoning_parser.py"""
 
-import unittest
+import sys
 from types import SimpleNamespace
 
-from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentTextPart
+import pytest
+
+from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionMessageContentTextPart,
+    ChatCompletionRequest,
+)
 from sglang.srt.parser.reasoning_parser import (
     Apertus2509Detector,
     BaseReasoningFormatDetector,
@@ -28,6 +33,61 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
+
+
+@pytest.mark.parametrize(
+    "model, finish, stop_ids, recovered",
+    [
+        ("glm45", {"type": "stop", "matched": 2}, [], True),
+        ("deepseek-r1", {"type": "stop", "matched": 2}, [], True),
+        ("qwen3", {"type": "stop", "matched": 2}, [], True),
+        ("qwen3", {"type": "length"}, [], False),
+        ("qwen3", {"type": "abort"}, [], False),
+        ("qwen3", {"type": "stop", "matched": "END"}, [], False),
+        ("qwen3", {"type": "stop", "matched": 3}, [3], False),
+        ("qwen3", {"type": "stop", "matched": 2}, [2], False),
+        ("qwen3", None, [], False),
+    ],
+)
+def test_template_opened_think_finish_reason(model, finish, stop_ids, recovered):
+    parser = ReasoningParser(
+        model,
+        force_reasoning=True,
+        tokenizer=SimpleNamespace(eos_token_id=2),
+        request=ChatCompletionRequest(model="x", messages=[], stop_token_ids=stop_ids),
+    )
+    content = "answer <" if recovered else ""
+    assert parser.parse_non_stream("answer <", finish) == (
+        "" if recovered else "answer <",
+        content,
+    )
+    assert parser.parse_stream_chunk("ans") == ("ans", "")
+    assert parser.parse_stream_chunk("wer <") == ("wer ", "")
+    assert parser.parse_stream_end(finish) == ("<", content)
+    assert parser.parse_stream_end(finish) == ("", "")
+
+
+@pytest.mark.parametrize(
+    "model, text, expected",
+    [
+        ("glm45", "<think>work", ("work", "")),
+        ("qwen3", "work</think>answer", ("work", "answer")),
+        ("qwen3", "work</think>", ("work", "")),
+        ("qwen3", "work<tool_call>lookup", ("work", "<tool_call>lookup")),
+        ("qwen4", "work", ("work", "")),
+        ("gigachat4", "work", ("work", "")),
+        ("kimi_k3", "work", ("work", "")),
+    ],
+)
+def test_eos_preserves_delimiters_and_custom_framing(model, text, expected):
+    parser = ReasoningParser(
+        model, force_reasoning=True, stream_reasoning=False, eos_token_ids={2}
+    )
+    eos = {"type": "stop", "matched": 2}
+    assert parser.parse_non_stream(text, eos) == expected
+    reasoning, content = _stream_chunks(parser, text)
+    r, c = parser.parse_stream_end(eos)
+    assert (reasoning + r, content + c) == expected
 
 
 class TestBaseReasoningFormatDetector(CustomTestCase):
@@ -408,6 +468,23 @@ class TestGlm45Detector(CustomTestCase):
             "<tool_call>first tool<tool_call>second tool<tool_call>final tool",
         )
 
+    def test_tool_argument_cannot_reclassify_visible_prefix(self):
+        """A literal think tag in a call must leave the preceding answer visible."""
+        call = (
+            "<tool_call>write<arg_key>text</arg_key>"
+            "<arg_value>x<think>y</think>z</arg_value></tool_call>"
+        )
+        for detector in (
+            Glm45Detector,
+            Ling3Detector,
+            Qwen3Detector,
+            Nemotron3Detector,
+        ):
+            with self.subTest(detector=detector):
+                result = detector().detect_and_parse("answer" + call)
+                self.assertEqual(result.normal_text, "answer" + call)
+                self.assertEqual(result.reasoning_text, "")
+
     def test_detect_and_parse_normal_text_only(self):
         """Test parsing text without reasoning block."""
         text = "Just the answer without any reasoning."
@@ -457,6 +534,28 @@ class TestGlm45Detector(CustomTestCase):
         result = detector.detect_and_parse(text)
         self.assertEqual(result.reasoning_text, "More reasoning")
         self.assertEqual(result.normal_text, "<tool_call>tool call")
+
+    def test_streamed_tool_keeps_literal_think_in_argument(self):
+        """A literal think tag in a tool argument must survive chunk boundaries."""
+        call = (
+            "<tool_call>write<arg_key>text</arg_key>"
+            "<arg_value>x<think>y</think>z</arg_value></tool_call>"
+        )
+        for cls in (Glm45Detector, Ling3Detector, Qwen3Detector, Nemotron3Detector):
+            for prefix in ("plan</think>", "plan", ""):
+                for chunks in (
+                    [prefix + call],
+                    [prefix, *call],
+                    [prefix + call[:3], call[3:]],
+                ):
+                    with self.subTest(cls=cls, prefix=prefix, chunks=len(chunks)):
+                        detector = cls(force_reasoning=bool(prefix))
+                        parts = [detector.parse_streaming_increment(c) for c in chunks]
+                        self.assertEqual(
+                            "".join(p.reasoning_text for p in parts),
+                            "plan" if prefix else "",
+                        )
+                        self.assertEqual("".join(p.normal_text for p in parts), call)
 
 
 def _continued_step5(previous_content):
@@ -1311,8 +1410,14 @@ class TestReasoningParserAdvanced(CustomTestCase):
             ],
             continue_final_message=True,
         )
-        parser = ReasoningParser("qwen3", request=request)
+        parser = ReasoningParser(
+            "qwen3", request=request, force_reasoning=True, eos_token_ids={2}
+        )
         self.assertTrue(parser.detector.continue_final_message)
+        eos = {"type": "stop", "matched": 2}
+        self.assertEqual(parser.parse_non_stream(" more", eos), (" more", ""))
+        self.assertEqual(parser.parse_stream_chunk(" more"), (" more", ""))
+        self.assertEqual(parser.parse_stream_end(eos), ("", ""))
 
     def test_force_nonempty_content_via_chat_template_kwargs(self):
         """Test that force_nonempty_content is passed via chat_template_kwargs."""
@@ -1612,4 +1717,4 @@ class TestGraniteThinkingDetector(CustomTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

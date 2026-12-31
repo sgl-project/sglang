@@ -91,23 +91,30 @@ class TestTorchSamplingTopKBound(CustomTestCase):
                 )
                 torch.testing.assert_close(bounded_ids, full_ids, rtol=0, atol=0)
 
-    def test_return_filtered_probs_keeps_full_sort(self):
+    def test_return_filtered_probs_matches_full_sort_prefix(self):
         probs = _probs(seed=0)
         top_ks = torch.full((BATCH_SIZE,), 20, dtype=torch.int32)
 
-        _, filtered_probs, token_ids, _ = top_k_top_p_min_p_sampling_from_probs_torch(
-            probs.clone(),
-            top_ks,
-            torch.ones(BATCH_SIZE),
-            torch.zeros(BATCH_SIZE),
-            False,
-            None,
-            torch.zeros(BATCH_SIZE, dtype=torch.int64),
-            return_filtered_probs=True,
-            max_top_k=20,
-        )
-        self.assertEqual(filtered_probs.shape[-1], VOCAB_SIZE)
-        self.assertEqual(token_ids.shape[-1], VOCAB_SIZE)
+        def capture(max_top_k):
+            _, weights, token_ids, _ = top_k_top_p_min_p_sampling_from_probs_torch(
+                probs.clone(),
+                top_ks,
+                torch.full((BATCH_SIZE,), 0.9),
+                torch.zeros(BATCH_SIZE),
+                False,
+                None,
+                torch.zeros(BATCH_SIZE, dtype=torch.int64),
+                return_filtered_probs=True,
+                max_top_k=max_top_k,
+            )
+            return weights, token_ids
+
+        full_weights, full_token_ids = capture(None)
+        weights, token_ids = capture(20)
+        self.assertEqual(weights.shape[-1], 20)
+        self.assertTrue(torch.all(full_weights[:, 20:] == 0))
+        self.assertTrue(torch.equal(weights, full_weights[:, :20]))
+        self.assertTrue(torch.equal(token_ids, full_token_ids[:, :20]))
 
 
 def _reference_filter(probs_sort, top_ks, top_ps, min_ps, need_min_p):

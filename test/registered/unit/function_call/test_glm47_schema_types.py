@@ -2,6 +2,7 @@ import json
 import unittest
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.function_call.glm4_moe_detector import Glm4MoeDetector
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -44,6 +45,34 @@ class TestGlm47SchemaTypes(CustomTestCase):
                 self.assertEqual(actual, expected)
                 for key in expected:
                     self.assertIs(type(actual[key]), type(expected[key]))
+
+    def test_repeated_key_keeps_first_value_and_next_argument(self):
+        """Both modes emit each key once, even if a repeat omits its value."""
+        tools = [Tool(type="function", function=Function(name="inspect"))]
+        arguments = (
+            "<arg_key>city</arg_key><arg_value>London</arg_value>"
+            "<arg_key> city </arg_key><arg_value>Tokyo</arg_value>"
+            "<arg_key>city</arg_key>"
+            "<arg_key>unit</arg_key><arg_value>C</arg_value>"
+        )
+        for cls, sep in ((Glm47MoeDetector, ""), (Glm4MoeDetector, "\n")):
+            for raw, expected in (
+                (arguments, [("city", "London"), ("unit", "C")]),
+                ("<arg_key>city</arg_key>", []),
+            ):
+                text = f"<tool_call>inspect{sep}{raw}</tool_call>"
+                detector = cls()
+                buffered = detector.detect_and_parse(text, tools).calls[0].parameters
+                streamed = "".join(
+                    call.parameters
+                    for char in text
+                    for call in detector.parse_streaming_increment(char, tools).calls
+                )
+                for mode, payload in (("buffered", buffered), ("streamed", streamed)):
+                    with self.subTest(parser=cls.__name__, raw=raw, mode=mode):
+                        self.assertEqual(
+                            json.loads(payload, object_pairs_hook=list), expected
+                        )
 
     def test_function_name_followed_by_newline(self):
         """The non-streaming path strips the function name like streaming.
@@ -108,6 +137,12 @@ class TestGlm47SchemaTypes(CustomTestCase):
             {"value": "null"},
             {"value": '"null"'},
         )
+
+    def test_python_only_literals_are_returned_as_text(self):
+        """A Python complex number cannot be serialized as a JSON argument."""
+        schema = {"type": "object", "properties": {"value": {"type": "number"}}}
+        self.check_arguments(schema, {"value": "1j"})
+        self.check_arguments(schema, {"value": 1000}, {"value": "1_000"})
 
     def test_local_references_and_cycles(self):
         for value, field in [
@@ -377,6 +412,28 @@ class TestGlm47SchemaTypes(CustomTestCase):
             json.loads("".join(call.parameters for call in first.calls + last.calls)),
             {"value": "hello"},
         )
+
+    def test_union_schema_tuple_literal(self):
+        """Non-JSON literals (e.g. tuple) in union schemas must not raise KeyError."""
+        schema = {
+            "oneOf": [
+                {
+                    "properties": {
+                        "kind": {"const": "a"},
+                        "value": {"type": "string"},
+                        "meta": {"type": "object"},
+                    }
+                },
+                {
+                    "properties": {
+                        "kind": {"const": "b"},
+                        "value": {"type": "integer"},
+                        "meta": {"type": "object"},
+                    }
+                },
+            ]
+        }
+        self.check_arguments(schema, {"meta": "1, 2", "kind": "a"})
 
 
 if __name__ == "__main__":

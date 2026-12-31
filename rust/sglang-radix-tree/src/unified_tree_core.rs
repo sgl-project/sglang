@@ -6773,12 +6773,17 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                         node.device_lock_ref(FULL) == 0
                     };
             }
+            let swa_resident = !swa_filter
+                || is_root
+                || window_slot.is_some_and(|window| node.has_device_value(window));
             if swa_filter {
-                emit = emit && window_slot.is_some_and(|window| node.has_device_value(window));
+                emit = emit && swa_resident;
             }
 
-            // Skipped nodes still advance the chain/depth so descendants stay consistent.
-            let mut chain_last_slot = parent_last_slot;
+            // Skipped nodes still advance depth; when filtering on SWA residency,
+            // a tombstoned parent has no window mapping so children see an
+            // explicit -1 eviction boundary instead of a stale FULL predecessor.
+            let mut chain_last_slot = if swa_resident { parent_last_slot } else { -1 };
             for (j, &slot) in node_slots.iter().enumerate() {
                 if emit {
                     slot_indices.push(slot);
@@ -6789,7 +6794,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                         node_slots[j - 1]
                     });
                 }
-                chain_last_slot = slot;
+                if swa_resident {
+                    chain_last_slot = slot;
+                }
             }
 
             // Device-evicted nodes hold no slots but still span their key length.

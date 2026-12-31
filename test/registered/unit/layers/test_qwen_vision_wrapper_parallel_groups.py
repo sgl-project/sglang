@@ -8,15 +8,16 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.layers.dp_attention import initialize_dp_attention_flags
-from sglang.srt.layers.linear import (
-    QKVParallelLinear,
-    ReplicatedLinear,
-    RowParallelLinear,
-)
+from sglang.srt.layers.linear import ReplicatedLinear, RowParallelLinear
 from sglang.srt.runtime_context import SpawnRanks, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.parallel_groups import parallel_scope, publish, rank_size
+from sglang.test.parallel_groups import (
+    load_projection,
+    parallel_scope,
+    publish,
+    rank_size,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, stage="weekly", runner_config="cpu")
@@ -71,76 +72,6 @@ def build_qwen(model, group=None, *, replicated=False, width=32, quant_config=No
     else:
         raise ValueError(model)
     return module, layers
-
-
-def load_projection(layer):
-    """Load known full weights under rank zero, returning the expected owned shard."""
-    rank, size = rank_size(layer)[0], rank_size(layer)[1]
-    row = isinstance(layer, RowParallelLinear)
-    dtype, device = layer.weight.dtype, layer.weight.device
-
-    def values(rows, columns, offset):
-        return (
-            (
-                torch.arange(rows * columns, device=device).reshape(rows, columns)
-                + offset
-            )
-            % 23
-            / 128
-        ).to(dtype)
-
-    with parallel_scope(tp_rank=0, attn_dp_rank=0, attn_tp_rank=0):
-        if isinstance(layer, QKVParallelLinear):
-            weights, biases = [], []
-            for offset, shard_id in enumerate(("q", "k", "v")):
-                heads = (
-                    layer.total_num_heads
-                    if shard_id == "q"
-                    else layer.total_num_kv_heads
-                )
-                weight = values(heads * layer.head_size, layer.input_size, offset)
-                partitions = size if shard_id == "q" else min(heads, size)
-                index = rank if shard_id == "q" else rank // max(size // heads, 1)
-                layer.weight.weight_loader(layer.weight, weight, shard_id)
-                weights.append(weight.chunk(partitions)[index])
-                if layer.bias is not None:
-                    bias = values(heads * layer.head_size, 1, offset).flatten()
-                    layer.bias.weight_loader(layer.bias, bias, shard_id)
-                    biases.append(bias.chunk(partitions)[index])
-            shard = torch.cat(weights)
-            bias_shard = torch.cat(biases) if biases else None
-        else:
-            weight = values(layer.output_size, layer.input_size, 3)
-            layer.weight.weight_loader(layer.weight, weight)
-            shard = (
-                weight.chunk(size, dim=1)[rank]
-                if row
-                else torch.cat(
-                    [
-                        p.chunk(size)[rank]
-                        for p in weight.split(
-                            getattr(layer, "output_sizes", [layer.output_size])
-                        )
-                    ]
-                )
-            )
-            bias_shard = None
-            if layer.bias is not None:
-                bias = values(layer.output_size, 1, 4).flatten()
-                layer.bias.weight_loader(layer.bias, bias)
-                bias_shard = (
-                    bias
-                    if row
-                    else torch.cat(
-                        [
-                            p.chunk(size)[rank]
-                            for p in bias.split(
-                                getattr(layer, "output_sizes", [layer.output_size])
-                            )
-                        ]
-                    )
-                )
-    return shard, bias_shard
 
 
 class TestQwenVisionWrapperGroups(CustomTestCase):
