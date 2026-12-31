@@ -413,7 +413,7 @@ class DenseLoraRunner:
         single = self._single_adapter
         if (
             single is None
-            or plan.overlap is Overlap.AB_DELTA
+            or plan.overlap is not Overlap.NONE
             or envs.SGLANG_LORA_DENSE_CONFIG_DIR.get()
             or torch.are_deterministic_algorithms_enabled()
             or is_batch_invariant_mode_enabled()
@@ -430,19 +430,10 @@ class DenseLoraRunner:
             or len(offsets) != 2
             or offsets[0] != 0
             or not (x.dtype == a.dtype == b.dtype)
+            or b.shape[1] < offsets[1]
         ):
             return None
-        slot, rank, _ = single
-        if (
-            0 <= slot < a.shape[0]
-            and slot < b.shape[0]
-            and rank > 0
-            and a.shape[1] >= rank
-            and b.shape[2] >= rank
-            and b.shape[1] >= offsets[1]
-        ):
-            return single
-        return None
+        return single
 
     def apply(
         self,
