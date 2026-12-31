@@ -4,9 +4,39 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.numerics import round_bf16_to_fp32
+from sglang.kernels.numerics import silu_f32
 
+# The verify kernel uses NVIDIA PTX primitives (silu_f32) and registers as CUDA_ONLY.
+_IS_NVIDIA_CUDA = torch.version.cuda is not None and torch.version.hip is None
 _QWEN4_MAX_SHORT_CONV_STATE_LEN = 16
+
+
+@triton.jit
+def _round_bf16(x):
+    """Hardware RNE round fp32 -> bf16 -> fp32 (preserves NaN bit patterns)."""
+    return x.to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _silu_bf16(x):
+    """Match PyTorch CUDA bf16 F.silu bit-for-bit on normal values, NaN, and +/-inf."""
+    out = _round_bf16(silu_f32(x))
+    # silu_f32 calls cuda_expf (cvt.sat.f32.f32 clamps NaN to 0 and +inf to finite);
+    # match ATen F.silu(NaN) = NaN and F.silu(-inf) = NaN explicitly.
+    return tl.where((x != x) | (x == float("-inf")), float("nan"), out)
+
+
+def _has_valid_intermediate_strides(
+    intermediate: torch.Tensor,
+    width: int,
+    channels: int,
+    state_len: int,
+) -> bool:
+    """Return whether 4D ``[rows, width, channels, state_len]`` cache is non-overlapping."""
+    if state_len == 0:
+        return True
+    s0, s1, s2, s3 = intermediate.stride()
+    return s3 > 0 and s2 >= state_len * s3 and s1 >= channels * s2 and s0 >= width * s1
 
 
 @triton.jit
@@ -394,17 +424,23 @@ def fused_qwen4_varlen_conv(
 
 
 @triton.jit
-def _qwen4_verify_conv_prepare_kernel(
+def _qwen4_verify_conv_kernel(
     x_ptr,
+    residual_ptr,
+    weight_ptr,
     state_ptr,
     indices_ptr,
     intermediate_indices_ptr,
     valid_ptr,
-    conv_ptr,
     intermediate_ptr,
+    output_ptr,
+    num_slots,
+    num_cache_rows,
     state_stride0,
     state_stride1,
     state_stride2,
+    weight_stride0,
+    weight_stride2,
     index_stride,
     intermediate_index_stride,
     cache_stride0,
@@ -413,110 +449,141 @@ def _qwen4_verify_conv_prepare_kernel(
     cache_stride3,
     CHANNELS: tl.constexpr,
     WIDTH: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    DILATION: tl.constexpr,
     STATE_LEN: tl.constexpr,
     HAS_INTERMEDIATE: tl.constexpr,
     HAS_INTERMEDIATE_INDICES: tl.constexpr,
-    BLOCK: tl.constexpr,
+    BLOCK_CHANNELS: tl.constexpr,
+    BLOCK_STATE_LEN: tl.constexpr,
 ):
-    req = tl.program_id(0)
-    offsets = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    slot = tl.load(indices_ptr + req * index_stride)
-    channel = offsets // (STATE_LEN + WIDTH)
-    col = offsets % (STATE_LEN + WIDTH)
-    mask = channel < CHANNELS
-    state = tl.load(
-        state_ptr
-        + slot * state_stride0
-        + channel * state_stride1
-        + col * state_stride2,
-        mask & (col < STATE_LEN),
-        other=0,
-    ).to(x_ptr.dtype.element_ty)
-    x = tl.load(
-        x_ptr + (req * WIDTH + col - STATE_LEN) * CHANNELS + channel,
-        mask & (col >= STATE_LEN),
-        other=0,
-    )
-    tl.store(
-        conv_ptr + req * CHANNELS * (STATE_LEN + WIDTH) + offsets,
-        tl.where(col < STATE_LEN, state, x),
-        mask,
-    )
+    req = tl.program_id(0).to(tl.int64)
+    ch = tl.program_id(1).to(tl.int64) * BLOCK_CHANNELS + tl.arange(0, BLOCK_CHANNELS)
+    ch_mask = ch < CHANNELS
+    slot = tl.load(indices_ptr + req * index_stride).to(tl.int64)
+    state_read_valid = (slot >= 0) & (slot < num_slots)
+
+    cache_row = req
+    cache_write_valid = (cache_row >= 0) & (cache_row < num_cache_rows)
     if HAS_INTERMEDIATE and STATE_LEN > 0:
-        cache_row = req
         if HAS_INTERMEDIATE_INDICES:
             cache_row = tl.load(
                 intermediate_indices_ptr + req * intermediate_index_stride
             ).to(tl.int64)
-        step = offsets // (CHANNELS * STATE_LEN)
-        channel = (offsets // STATE_LEN) % CHANNELS
-        state_col = offsets % STATE_LEN
-        col = step + 1 + state_col
-        mask = step < WIDTH
-        valid = tl.load(valid_ptr + req * WIDTH + step, mask, other=0)
-        state = tl.load(
-            state_ptr
-            + slot * state_stride0
-            + channel * state_stride1
-            + col * state_stride2,
-            mask & (col < STATE_LEN),
-            other=0,
-        ).to(x_ptr.dtype.element_ty)
-        x = tl.load(
-            x_ptr + (req * WIDTH + col - STATE_LEN) * CHANNELS + channel,
-            mask & (col >= STATE_LEN),
-            other=0,
+            cache_write_valid = (cache_row >= 0) & (cache_row < num_cache_rows)
+        state_col = tl.arange(0, BLOCK_STATE_LEN)[None, :]
+        sc_mask = ch_mask[:, None] & (state_col < STATE_LEN) & cache_write_valid
+
+    for step in range(0, WIDTH):
+        token = req * WIDTH + step
+        v = tl.load(valid_ptr + token)
+        acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
+        for k in tl.static_range(0, KERNEL_SIZE):
+            col = step + k * DILATION
+            from_state = col < STATE_LEN
+            if STATE_LEN > 0:
+                s_val = (
+                    tl.load(
+                        state_ptr
+                        + slot * state_stride0
+                        + ch * state_stride1
+                        + col * state_stride2,
+                        mask=ch_mask & from_state & state_read_valid,
+                        other=0.0,
+                    )
+                    .to(x_ptr.dtype.element_ty)
+                    .to(tl.float32)
+                )
+            else:
+                s_val = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
+            x_val = tl.load(
+                x_ptr + (req * WIDTH + col - STATE_LEN) * CHANNELS + ch,
+                mask=ch_mask & ~from_state,
+                other=0.0,
+            ).to(tl.float32)
+            w_val = (
+                tl.load(
+                    weight_ptr + ch * weight_stride0 + k * weight_stride2,
+                    mask=ch_mask,
+                    other=0.0,
+                )
+                .to(x_ptr.dtype.element_ty)
+                .to(tl.float32)
+            )
+            acc += tl.where(from_state, s_val, x_val) * w_val
+
+        conv = _round_bf16(acc)
+        activated = _silu_bf16(conv)
+        res = tl.load(residual_ptr + token * CHANNELS + ch, mask=ch_mask, other=0.0).to(
+            tl.float32
         )
-        value = tl.where(valid, tl.where(col < STATE_LEN, state, x), 0)
         tl.store(
-            intermediate_ptr
-            + cache_row * cache_stride0
-            + step * cache_stride1
-            + channel * cache_stride2
-            + state_col * cache_stride3,
-            value,
-            mask,
+            output_ptr + token * CHANNELS + ch,
+            tl.where(v, activated + res, 0.0),
+            mask=ch_mask,
         )
 
-
-@triton.jit
-def _qwen4_verify_conv_finish_kernel(
-    conv_ptr,
-    residual_ptr,
-    valid_ptr,
-    output_ptr,
-    num_elements,
-    CHANNELS: tl.constexpr,
-    WIDTH: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < num_elements
-    token = offsets // CHANNELS
-    channel = offsets % CHANNELS
-    req = token // WIDTH
-    step = token % WIDTH
-    conv = tl.load(
-        conv_ptr + (req * CHANNELS + channel) * WIDTH + step, mask, other=0
-    ).to(tl.float32)
-    activated = round_bf16_to_fp32(conv * tl.sigmoid(conv))
-    residual = tl.load(residual_ptr + offsets, mask, other=0).to(tl.float32)
-    valid = tl.load(valid_ptr + token, mask, other=0)
-    tl.store(output_ptr + offsets, tl.where(valid, activated + residual, 0), mask)
+        if HAS_INTERMEDIATE and STATE_LEN > 0:
+            col_2d = step + 1 + state_col
+            from_state_2d = col_2d < STATE_LEN
+            s_2d = tl.load(
+                state_ptr
+                + slot * state_stride0
+                + ch[:, None] * state_stride1
+                + col_2d * state_stride2,
+                mask=sc_mask & from_state_2d & state_read_valid,
+                other=0.0,
+            ).to(x_ptr.dtype.element_ty)
+            x_2d = tl.load(
+                x_ptr + (req * WIDTH + col_2d - STATE_LEN) * CHANNELS + ch[:, None],
+                mask=sc_mask & ~from_state_2d,
+                other=0.0,
+            )
+            win = tl.where(v, tl.where(from_state_2d, s_2d, x_2d), 0)
+            tl.store(
+                intermediate_ptr
+                + cache_row * cache_stride0
+                + tl.full((), step, tl.int64) * cache_stride1
+                + ch[:, None] * cache_stride2
+                + state_col * cache_stride3,
+                win,
+                mask=sc_mask,
+            )
 
 
 def can_fuse_qwen4_verify_conv(
-    x, residual, weight, state, state_indices, valid, width, dilation, intermediate
-):
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    state_indices: torch.Tensor,
+    valid: torch.Tensor,
+    width: int,
+    dilation: int,
+    intermediate: torch.Tensor | None,
+    *,
+    intermediate_state_indices: torch.Tensor | None = None,
+) -> bool:
+    """Return whether target-verify conv + SiLU + residual + window save can fuse.
+
+    ``float32`` weights and states are cast to ``x.dtype`` (``bfloat16``), matching
+    the native PyTorch fallback. Callers pass valid slot indices in
+    ``[0, state.shape[0])`` and unique ``intermediate_state_indices`` in
+    ``[0, intermediate.shape[0])``; kernel bounds checks on out-of-range indices
+    are defense-in-depth memory safety.
+    """
     return (
-        x.is_cuda
+        _IS_NVIDIA_CUDA
+        and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.ndim == 2
+        and x.shape[1] > 0
         and x.is_contiguous()
         and residual.shape == x.shape
         and residual.dtype == x.dtype
         and residual.device == x.device
         and residual.is_contiguous()
+        and isinstance(width, int)
         and 0 < width <= 32
         and x.shape[0] == state_indices.numel() * width
         and state_indices.ndim == 1
@@ -527,14 +594,17 @@ def can_fuse_qwen4_verify_conv(
         and valid.device == x.device
         and valid.is_contiguous()
         and state.ndim == 3
+        and state.shape[0] > 0
         and state.shape[1] == x.shape[1]
         and state.device == x.device
         and state.dtype in (torch.bfloat16, torch.float32)
         and 0 <= state.shape[2] <= _QWEN4_MAX_SHORT_CONV_STATE_LEN
         and weight.ndim == 3
         and weight.shape[:2] == (x.shape[1], 1)
+        and weight.shape[2] >= 1
         and weight.device == x.device
-        and weight.dtype == x.dtype
+        and weight.dtype in (x.dtype, torch.float32)
+        and isinstance(dilation, int)
         and dilation > 0
         and state.shape[2] == (weight.shape[2] - 1) * dilation
         and (
@@ -546,55 +616,72 @@ def can_fuse_qwen4_verify_conv(
                 and intermediate.shape[2:] == state.shape[1:]
                 and intermediate.device == x.device
                 and intermediate.dtype in (torch.bfloat16, torch.float32)
+                and _has_valid_intermediate_strides(
+                    intermediate, width, state.shape[1], state.shape[2]
+                )
+            )
+        )
+        and (
+            intermediate_state_indices is None
+            or (
+                intermediate_state_indices.shape == state_indices.shape
+                and intermediate_state_indices.dtype in (torch.int32, torch.int64)
+                and intermediate_state_indices.device == x.device
             )
         )
     )
 
 
 def fused_qwen4_verify_conv(
-    x,
-    residual,
-    weight,
-    state,
-    state_indices,
-    valid,
-    width,
-    dilation,
-    intermediate,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    state_indices: torch.Tensor,
+    valid: torch.Tensor,
+    width: int,
+    dilation: int,
+    intermediate: torch.Tensor | None,
     *,
     intermediate_state_indices: torch.Tensor | None = None,
-):
-    """Verify a draft block and save step windows in request or batch rows."""
+) -> torch.Tensor:
+    """Verify a draft block, fuse SiLU + residual, and save step windows in one launch."""
     if not can_fuse_qwen4_verify_conv(
-        x, residual, weight, state, state_indices, valid, width, dilation, intermediate
+        x,
+        residual,
+        weight,
+        state,
+        state_indices,
+        valid,
+        width,
+        dilation,
+        intermediate,
+        intermediate_state_indices=intermediate_state_indices,
     ):
         raise ValueError("unsupported input for Qwen4 PLE verify convolution")
-    if intermediate_state_indices is not None and (
-        intermediate_state_indices.shape != state_indices.shape
-        or intermediate_state_indices.dtype not in (torch.int32, torch.int64)
-        or intermediate_state_indices.device != x.device
-    ):
-        raise ValueError("invalid intermediate state indices for Qwen4 PLE verify")
     output = torch.empty_like(x)
     if x.shape[0] == 0:
         return output
     requests = state_indices.numel()
     channels, state_len = state.shape[1:]
-    conv_input = torch.empty(
-        (requests, channels, state_len + width), dtype=x.dtype, device=x.device
-    )
-    work = channels * max(
-        state_len + width, width * state_len if intermediate is not None else 0
-    )
-    _qwen4_verify_conv_prepare_kernel[(requests, triton.cdiv(work, 256))](
+    block_channels = 64
+    _qwen4_verify_conv_kernel[(requests, triton.cdiv(channels, block_channels))](
         x,
+        residual,
+        weight,
         state,
         state_indices,
-        intermediate_state_indices,
+        intermediate_state_indices
+        if intermediate_state_indices is not None
+        else state_indices,
         valid,
-        conv_input,
         intermediate if intermediate is not None else x,
+        output,
+        state.shape[0],
+        intermediate.shape[0] if intermediate is not None else 0,
         *state.stride(),
+        weight.stride(0),
+        weight.stride(2),
         state_indices.stride(0),
         intermediate_state_indices.stride(0)
         if intermediate_state_indices is not None
@@ -602,23 +689,14 @@ def fused_qwen4_verify_conv(
         *(intermediate.stride() if intermediate is not None else (0, 0, 0, 0)),
         CHANNELS=channels,
         WIDTH=width,
+        KERNEL_SIZE=weight.shape[2],
+        DILATION=dilation,
         STATE_LEN=state_len,
         HAS_INTERMEDIATE=intermediate is not None,
         HAS_INTERMEDIATE_INDICES=intermediate_state_indices is not None,
-        BLOCK=256,
-    )
-    conv = torch.nn.functional.conv1d(
-        conv_input, weight, dilation=dilation, groups=channels
-    )
-    _qwen4_verify_conv_finish_kernel[(triton.cdiv(x.numel(), 256),)](
-        conv,
-        residual,
-        valid,
-        output,
-        x.numel(),
-        CHANNELS=channels,
-        WIDTH=width,
-        BLOCK=256,
+        BLOCK_CHANNELS=block_channels,
+        BLOCK_STATE_LEN=max(1, triton.next_power_of_2(state_len)),
+        num_warps=4,
         enable_fp_fusion=False,
     )
     return output
