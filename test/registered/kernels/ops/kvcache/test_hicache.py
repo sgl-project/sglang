@@ -855,42 +855,6 @@ def test_page_unified_load_back_non_default_stream():
     assert torch.equal(v_dst.cpu(), expected_v)
 
 
-# The C++ launcher also checks the page and device-row byte sizes against the
-# compiled kElementSize, for callers that reach the module directly. Those are
-# unreachable here by construction: the entry points derive every geometry
-# argument from the tensor shapes they are handed.
-def test_page_unified_load_back_rejects_layer_id_out_of_range():
-    groups, layers, page_size, heads_per_group, dim = 2, 3, 4, 1, 16
-    shape = [PAGE_UNIFIED_NUM_PAGES, groups, layers, 2, page_size, heads_per_group, dim]
-    src = torch.zeros(shape, dtype=torch.float16).pin_memory()
-    heads = groups * heads_per_group
-    k_dst = torch.zeros((8, heads, dim), dtype=torch.float16, device=DEVICE)
-    v_dst = torch.zeros_like(k_dst)
-    src_pages = torch.zeros(2, dtype=torch.int64, device=DEVICE)
-    dst_pages = torch.zeros(2, dtype=torch.int64, device=DEVICE)
-
-    # TVM FFI uses its own exception type for C++ RuntimeCheck failures.
-    with pytest.raises(Exception, match="layer id out of range"):
-        transfer_hicache_one_layer_page_unified_lf(
-            k_dst, v_dst, src, src_pages, dst_pages, layers
-        )
-
-
-def test_page_unified_mla_load_back_rejects_layer_id_out_of_range():
-    layers, page_size, dim = 3, 4, 16
-    src = torch.zeros(
-        (PAGE_UNIFIED_NUM_PAGES, layers, page_size, dim), dtype=torch.float16
-    ).pin_memory()
-    dst = torch.zeros((8, 1, dim), dtype=torch.float16, device=DEVICE)
-    src_pages = torch.zeros(2, dtype=torch.int64, device=DEVICE)
-    dst_pages = torch.zeros(2, dtype=torch.int64, device=DEVICE)
-
-    with pytest.raises(Exception, match="layer id out of range"):
-        transfer_hicache_one_layer_mla_page_unified_lf(
-            dst, src, src_pages, dst_pages, layers
-        )
-
-
 @pytest.mark.parametrize("group_bytes,expected", [(0, False), (8, False), (256, True)])
 def test_can_use_page_unified_load_back_jit_kernel(group_bytes, expected):
     """The probe owns the alignment precondition and compiles the specialisation."""

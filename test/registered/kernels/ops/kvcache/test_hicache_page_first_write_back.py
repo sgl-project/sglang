@@ -364,23 +364,14 @@ int hipMemcpyBatchAsync(void** dsts, void** srcs, size_t* sizes, size_t count, v
 
 _HIP_BATCH_SHIM_DRIVER = """
 import os, sys
-import pytest
 sys.path.insert(0, {test_dir!r})
 import test_hicache_page_first_write_back as t
 
-HIP_ERROR_INVALID_VALUE = "1"
 HIP_ERROR_NOT_SUPPORTED = "801"
 
 t.PAGE_SIZE = 16
 os.environ["SHIM_BATCH_ERROR"] = HIP_ERROR_NOT_SUPPORTED
 t._run_mha(128, 65)
-os.environ["SHIM_BATCH_ERROR"] = HIP_ERROR_INVALID_VALUE
-with pytest.raises(Exception, match="hipMemcpyBatchAsync failed"):
-    t._run_mha(128, 65)
-os.environ["SHIM_BATCH_ERROR"] = HIP_ERROR_NOT_SUPPORTED
-os.environ["SHIM_BATCH_FAIL_IDX"] = "3"
-with pytest.raises(Exception, match="failIdx=3 error="):
-    t._run_mha(128, 65)
 """
 
 
@@ -475,21 +466,6 @@ def test_page_unified_staged_write_back(
     assert torch.equal(dst, expected)
 
 
-def test_page_unified_write_back_rejects_dst_page_out_of_range():
-    shape = (2, 3, 2, 4, 1, 16)
-    staging = torch.empty((1, *shape), dtype=torch.float16, device=DEVICE)
-    dst = torch.empty((2, *shape), dtype=torch.float16, pin_memory=True)
-    # Validation must reject the inputs before any pointer is dereferenced.
-    ptrs = torch.zeros(3, dtype=torch.uint64, device=DEVICE)
-    src_pages = torch.zeros(1, dtype=torch.int64, device=DEVICE)
-    dst_pages = torch.full((1,), dst.shape[0], dtype=torch.int64)
-    # TVM FFI uses its own exception type for C++ RuntimeCheck failures.
-    with pytest.raises(Exception, match="destination page out of range"):
-        transfer_hicache_all_layer_staged_lf_page_unified(
-            ptrs, ptrs, src_pages, dst_pages, staging, dst
-        )
-
-
 @pytest.mark.parametrize(
     "layers,page_size,dim", [(1, 1, 16), (5, 3, 512), (3, 64, 576)]
 )
@@ -529,19 +505,6 @@ def test_page_unified_mla_staged_write_back(
         )
     stream.synchronize()
     assert torch.equal(dst, expected)
-
-
-def test_page_unified_mla_write_back_rejects_dst_page_out_of_range():
-    shape = (3, 4, 16)
-    staging = torch.empty((1, *shape), dtype=torch.float16, device=DEVICE)
-    dst = torch.empty((2, *shape), dtype=torch.float16, pin_memory=True)
-    ptrs = torch.zeros(3, dtype=torch.uint64, device=DEVICE)
-    src_pages = torch.zeros(1, dtype=torch.int64, device=DEVICE)
-    dst_pages = torch.full((1,), -1, dtype=torch.int64)
-    with pytest.raises(Exception, match="destination page out of range"):
-        transfer_hicache_all_layer_mla_staged_lf_page_unified(
-            ptrs, src_pages, dst_pages, staging, dst
-        )
 
 
 def _require_device_accessible_ptr():

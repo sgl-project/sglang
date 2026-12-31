@@ -58,6 +58,14 @@ def fixed_host_token_capacity(host_size: float, size_per_token: int) -> int:
     return int(host_size * 1e9 // size_per_token)
 
 
+def hicache_block_quota_from_env(env) -> int | None:
+    """An env field's CTA quota; None keeps the stock one."""
+    quota = env.get()
+    if quota is not None and quota <= 0:
+        raise ValueError(f"{env.name} must be a positive CTA count, got {quota}")
+    return quota
+
+
 def prepare_page_unified_write_back_staging(
     geometry: PageUnifiedLayout,
     *,
