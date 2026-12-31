@@ -10,6 +10,9 @@ from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
 )
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
+    QWEN38_GDN_HEAD_DIM,
+    QWEN38_GDN_NUM_QK_HEADS,
+    QWEN38_GDN_NUM_V_HEADS,
     can_use_qwen38_gdn_prefill_prologue,
 )
 from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
@@ -1649,6 +1652,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
             _enable_qwen38_gdn_prefill_prologue
             and is_gfx95_supported()
             and self.kernel_dispatcher.extend_supports_fused_raw_qk
+            # The producer splits Q/K/V into Qwen3.8's heads; other layouts can
+            # share its 10240 channels and 48 gates.
+            and layer.num_q_heads == layer.num_k_heads == QWEN38_GDN_NUM_QK_HEADS
+            and layer.num_v_heads == QWEN38_GDN_NUM_V_HEADS
+            and layer.head_q_dim == layer.head_k_dim == QWEN38_GDN_HEAD_DIM
+            and layer.head_v_dim == QWEN38_GDN_HEAD_DIM
             and not get_exec().deterministic.enable_deterministic_inference
             and not get_memory().enable_page_major_kv_layout
             and not needs_state_gather

@@ -603,13 +603,20 @@ class TestQwen38GDNPrefillPrologueDispatch(CustomTestCase):
     """GDNAttnBackend.forward_extend with the producer on and off."""
 
     def setUp(self):
+        self._build(
+            num_k_heads=QWEN38_GDN_NUM_QK_HEADS,
+            head_k_dim=QWEN38_GDN_HEAD_DIM,
+            head_v_dim=QWEN38_GDN_HEAD_DIM,
+        )
+
+    def _build(self, *, num_k_heads, head_k_dim, head_v_dim, runner_batch_size=None):
         # A fresh request, a fresh request resuming a retained state (as after an
         # eviction) and a request with a cached prefix.
         case = gdn_kit.GDNAttentionCase(
             name="qwen38_prologue_dispatch",
             backend="triton",
             forward_mode=ForwardMode.EXTEND,
-            num_k_heads=QWEN38_GDN_NUM_QK_HEADS,
+            num_k_heads=num_k_heads,
             num_v_heads=QWEN38_GDN_NUM_V_HEADS,
             page_size=16,
             prefix_lens=(0, 0, 48),
@@ -625,9 +632,10 @@ class TestQwen38GDNPrefillPrologueDispatch(CustomTestCase):
             self.fixture = gdn_kit.build_gdn_attention_fixture(
                 self,
                 case,
-                head_k_dim=QWEN38_GDN_HEAD_DIM,
-                head_v_dim=QWEN38_GDN_HEAD_DIM,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
                 max_context_len=128,
+                runner_batch_size=runner_batch_size,
             )
         self.addCleanup(self.fixture.runner._server_args_override.restore)
         torch.manual_seed(7)
@@ -700,6 +708,25 @@ class TestQwen38GDNPrefillPrologueDispatch(CustomTestCase):
 
         torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(ssm, ssm_ref, atol=2e-3, rtol=2e-2)
+
+    def test_other_head_layouts_take_the_unfused_path(self):
+        # Qwen3.8's 10240 channels and 48 gates split into other heads: the
+        # flag must change no output and no state slot.
+        for num_k_heads, head_k_dim, head_v_dim in ((8, 256, 128), (8, 64, 192)):
+            with self.subTest(head_k_dim=head_k_dim, head_v_dim=head_v_dim):
+                # An unowned fourth slot follows the three requests' slots.
+                self._build(
+                    num_k_heads=num_k_heads,
+                    head_k_dim=head_k_dim,
+                    head_v_dim=head_v_dim,
+                    runner_batch_size=4,
+                )
+                out_ref, conv_ref, ssm_ref, _, _ = self._forward(False)
+                out, conv, ssm, calls, _ = self._forward(True)
+                self.assertTrue(torch.equal(ssm, ssm_ref))
+                self.assertTrue(torch.equal(conv, conv_ref))
+                self.assertTrue(torch.equal(out, out_ref))
+                self.assertEqual(calls, 0)
 
 
 class TestQwen38GDNPrologueKernelSupport(CustomTestCase):
