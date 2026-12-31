@@ -17,10 +17,12 @@ def make_name(name: str) -> str:
 
 @cache_once
 def _jit_mask_topk_module():
+    args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
         make_name("mask_topk"),
+        *args,
         cuda_files=["deepseek_v4/hash_topk.cuh"],
-        cuda_wrappers=[("run", "MaskKernel::run")],
+        cuda_wrappers=[("run", f"MaskKernel<{args}>::run")],
     )
 
 

@@ -9,7 +9,7 @@
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
-#include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
+#include <sgl_kernel/quantization/fp8.cuh>
 
 #include <algorithm>
 #include <cstdint>
@@ -17,8 +17,8 @@
 
 namespace sglang {
 
-using deepseek_v4::fp8::cast_to_ue8m0;
-using deepseek_v4::fp8::pack_fp8;
+using device::fp8::cast_to_ue8m0;
+using device::fp8::pack_fp8;
 
 // CUDA block-size ceiling. One CTA per token row, so a row wider than
 // kMaxBlockThreads * 8 bf16 elements is covered in several strided chunks.
@@ -232,7 +232,7 @@ struct MegaMoEPreDispatchKernel {
   static int max_threads_per_sm(int device_id) {
     return host::init_once(device_id, [device_id] {
       int threads = 0;
-      host::RuntimeDeviceCheck(cudaDeviceGetAttribute(&threads, cudaDevAttrMaxThreadsPerMultiProcessor, device_id));
+      CHECK_CUDA(cudaDeviceGetAttribute(&threads, cudaDevAttrMaxThreadsPerMultiProcessor, device_id));
       return threads;
     });
   }
@@ -246,8 +246,8 @@ struct MegaMoEPreDispatchKernel {
       const tvm::ffi::TensorView buf_topk_idx,
       const tvm::ffi::TensorView buf_topk_weights,
       const tvm::ffi::Optional<tvm::ffi::TensorView> shared_x_sf,
-      const int64_t shared_block_m,
-      const double topk_weight_scale,
+      const int32_t shared_block_m,
+      const float topk_weight_scale,
       const tvm::ffi::Optional<tvm::ffi::TensorView> num_token_non_padded) {
     using namespace host;
 
@@ -262,6 +262,7 @@ struct MegaMoEPreDispatchKernel {
     TensorMatcher({M, H})  // input x
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(x);
     if constexpr (kCopyTopk) {
       TensorMatcher({M, K})  // topk_idx
@@ -278,6 +279,7 @@ struct MegaMoEPreDispatchKernel {
     TensorMatcher({P, H})  // buf.x
         .with_dtype<int8_t, fp8_e4m3_t>()
         .with_device(device)
+        .ensure_alignment(8)
         .verify(buf_x);
     // DeepGEMM exposes only the logical G scale bytes but may pad its physical
     // row stride to 16 bytes for TMA (for example, H=2304 is 72B -> 80B).
@@ -285,6 +287,7 @@ struct MegaMoEPreDispatchKernel {
         .with_strides({-1, 1})
         .with_dtype<int32_t>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(buf_x_sf);
     TensorMatcher({P, K})  // buf.topk_idx
         .with_dtype<int64_t>()
@@ -301,18 +304,12 @@ struct MegaMoEPreDispatchKernel {
     const auto top_k = static_cast<uint32_t>(K.unwrap());
     const auto num_groups_div_4 = static_cast<uint32_t>(G4.unwrap());
 
-    RuntimeCheck(num_tokens <= padded_max, "num_tokens must not exceed padded_max");
-    RuntimeCheck(hidden % kGroupSize == 0, "hidden must be a multiple of group_size");
+    CHECK_HOST(num_tokens <= padded_max) << num_tokens << ' ' << padded_max;
+    CHECK_HOST(hidden > 0 && hidden % kGroupSize == 0) << hidden;
     const auto num_groups = hidden / static_cast<uint32_t>(kGroupSize);
-    RuntimeCheck(num_groups == num_groups_div_4 * 4u, "num_groups must be a multiple of 4");
-    RuntimeCheck(
-        buf_x_sf.stride(0) >= static_cast<int64_t>(num_groups_div_4),
-        "buf_x_sf row stride is smaller than its logical row width");
+    CHECK_HOST(num_groups == num_groups_div_4 * 4u) << num_groups << ' ' << num_groups_div_4;
+    CHECK_HOST(buf_x_sf.stride(0) >= G4.unwrap()) << buf_x_sf.stride(0) << ' ' << G4.unwrap();
     const auto buf_x_sf_stride_bytes = static_cast<uint64_t>(buf_x_sf.stride(0)) * sizeof(int32_t);
-    RuntimeCheck(buf_x_sf_stride_bytes % 16u == 0, "buf_x_sf row stride must be 16B-aligned");
-    RuntimeCheck(
-        reinterpret_cast<uintptr_t>(buf_x_sf.data_ptr()) % 16u == 0, "buf_x_sf base address must be 16B-aligned");
-    RuntimeCheck(hidden % 8u == 0, "hidden must be a multiple of 8 (16B bf16 loads)");
     const auto num_chunks = hidden / 8u;
     const bool one_chunk_per_thread = num_chunks <= kMaxBlockThreads;
     const auto device_id = device.unwrap().device_id;
@@ -330,23 +327,20 @@ struct MegaMoEPreDispatchKernel {
     const auto block_size = std::min(num_chunks, kMaxBlockThreads) / chunks_per_thread;
     // The quant group absmax is a full-warp-mask shuffle, so either the row fits
     // one iteration or its tail iteration is entered by whole warps.
-    RuntimeCheck(
-        one_chunk_per_thread || num_chunks % device::kWarpThreads == 0,
-        "hidden above 8192 must be a multiple of 256 so the tail quant chunks fill whole warps");
-    RuntimeCheck(block_size >= top_k, "top_k must fit into one quant CTA");
+    CHECK_HOST(one_chunk_per_thread || num_chunks % device::kWarpThreads == 0) << num_chunks;
+    CHECK_HOST(block_size >= top_k) << block_size << ' ' << top_k;
 
     int32_t* shared_sf_ptr = nullptr;
     uint64_t shared_sf_stride = 0;
     if constexpr (kWriteSharedSF) {
-      RuntimeCheck(
-          kGroupSize == 32 || kGroupSize == 128, "shared MegaMoE scales require group_size 32 (MX) or 128 (blockwise)");
-      RuntimeCheck(shared_block_m > 0, "shared_block_m must be positive");
+      CHECK_HOST(kGroupSize == 32 || kGroupSize == 128) << kGroupSize;
+      CHECK_HOST(shared_block_m > 0) << shared_block_m;
       auto S = SymbolicSize{"shared_sf_rows"};
       const auto sf = shared_x_sf.value();
       TensorMatcher({S, G4}).with_strides({1, -1}).with_dtype<int32_t>().with_device(device).verify(sf);
-      const auto rows = (num_tokens + shared_block_m - 1) / shared_block_m * ((shared_block_m + 127) / 128 * 128);
-      RuntimeCheck(S.unwrap() >= rows, "shared scale buffer is too small for shared_block_m");
-      RuntimeCheck(sf.stride(1) >= S.unwrap(), "shared scale columns must not overlap");
+      const auto rows = div_ceil(M.unwrap(), shared_block_m) * (div_ceil(shared_block_m, int64_t{128}) * 128);
+      CHECK_HOST(S.unwrap() >= rows) << S.unwrap() << ' ' << rows;
+      CHECK_HOST(sf.stride(1) >= S.unwrap()) << sf.stride(1) << ' ' << S.unwrap();
       shared_sf_ptr = static_cast<int32_t*>(sf.data_ptr());
       shared_sf_stride = sf.stride(1);
     }
@@ -362,8 +356,7 @@ struct MegaMoEPreDispatchKernel {
       const auto count = num_token_non_padded.value();
       CHECK_HOST(count.numel() == 1) << "num_token_non_padded must have one element";
       CHECK_HOST(is_type<int32_t>(count.dtype())) << "num_token_non_padded must be int32";
-      CHECK_HOST(count.device().device_type == kDLCUDA && count.device().device_id == x.device().device_id)
-          << "num_token_non_padded must be on the input CUDA device";
+      device.verify(count.device());
       live_count = static_cast<const int32_t*>(count.data_ptr());
     }
 
@@ -385,7 +378,7 @@ struct MegaMoEPreDispatchKernel {
         .hidden = hidden,
         .num_groups = num_groups,
         .top_k = top_k,
-        .topk_weight_scale = static_cast<float>(topk_weight_scale),
+        .topk_weight_scale = topk_weight_scale,
     };
 
     if (num_total_blocks == 0) return;
