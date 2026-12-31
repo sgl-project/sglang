@@ -17,7 +17,14 @@ from sglang.srt.hardware_backend.npu.moe.mega_moe import _BUFFER_NAME
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.moe.mega_moe import _mega_moe_input_in_buffer
 from sglang.srt.layers.moe.utils import is_sbo_enabled, is_tbo_enabled
-from sglang.srt.runtime_context import get_buffer, get_exec, get_parallel
+from sglang.srt.runtime_context import (
+    get_buffer,
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_schedule,
+    max_speculative_num_draft_tokens,
+)
 
 if TYPE_CHECKING:
     from deep_gemm.mega.inference import SymmBuffer
@@ -30,6 +37,25 @@ if TYPE_CHECKING:
 # per source rank and expert (kNumFastSrcSlotsPerExpert).
 LOW_LATENCY_MAX_ROWS = 4096
 _COMBINE_MASK_BITS = 32
+
+
+def workspace_capacity(prefill: int, decode: int) -> int:
+    """Size one registered workspace for all phases this worker can run."""
+    pd = get_disagg()
+    role = None if pd.enable_pd_role_switch else pd.disaggregation_mode
+    schedule = get_schedule()
+    if role == "decode":
+        prefill = 0
+    elif (schedule.chunked_prefill_size or 0) <= 0:
+        # Without chunking, the first prompt can exceed max_prefill_tokens.
+        raise ValueError("DeepGEMM MegaMoE requires --chunked-prefill-size > 0")
+    if role == "prefill":
+        return prefill
+
+    # The automatic request pool is capped at 4096 per worker in resolve_max_num_reqs.
+    limit = schedule.max_running_requests
+    requests = 4096 if limit is None else max(1, limit // get_parallel().attn_dp_size)
+    return max(prefill, decode, requests * (max_speculative_num_draft_tokens() or 1))
 
 
 @cache

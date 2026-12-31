@@ -253,28 +253,18 @@ class AscendOpsDispatcher(BaseDispatcher):
             self._fused_decode_capacity = decode_capacity
 
         # Both phases share a single registered EP workspace.
-        self._update_fused_buffer_capacity()
         if self.moe_ascend_ops_config.uses_deepgemm:
-            from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
-            from sglang.srt.runtime_context import (
-                get_disagg,
-                max_speculative_num_draft_tokens,
+            from sglang.srt.hardware_backend.npu.moe.deepgemm import (
+                DeepGemmMegaMoE,
+                workspace_capacity,
             )
 
-            # Dedicated decode workers never schedule the prefill chunk.
-            pd = get_disagg()
-            requests = get_schedule().max_running_requests
-            if (
-                pd.disaggregation_mode == "decode"
-                and not pd.enable_pd_role_switch
-                and requests is not None
-            ):
-                per_rank = max(1, requests // self.ep_size)
-                self._fused_buffer_capacity = max(
-                    self._fused_decode_capacity,
-                    per_rank * (max_speculative_num_draft_tokens() or 1),
-                )
+            self._fused_buffer_capacity = workspace_capacity(
+                self._fused_prefill_capacity, self._fused_decode_capacity
+            )
             self.fused_experts = DeepGemmMegaMoE(config, self._fused_buffer_capacity)
+        else:
+            self._update_fused_buffer_capacity()
 
     def _update_fused_buffer_capacity(self) -> None:
         self._fused_buffer_capacity = max(
