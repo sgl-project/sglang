@@ -30,22 +30,23 @@ register_dspark_dp_a2a_backends(
 def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     model_config = model_config_of(server_args)
+    overrides = {}
     if sparse := getattr(model_config, "ling_sparse_config", None):
-        return _ling_csa_overrides(cfg, model_config.dtype, sparse)
+        overrides = _ling_csa_overrides(cfg, model_config.dtype, sparse)
     if (
         cfg.moe_runner_backend != "auto"
         or cfg.device != "cuda"
         or cfg.moe_a2a_backend not in (None, "none")
         or get_platform().is_hip
     ):
-        return {}
+        return overrides
     if not (
         get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
     ):
-        return {}
+        return overrides
 
     if model_config.quantization != "fp8" or not model_config.is_fp4_experts:
-        return {}
+        return overrides
 
     model_arch = hf_config.architectures[0]
     logger.info(
@@ -53,7 +54,8 @@ def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
         "moe_runner_backend=flashinfer_mxfp4 for %s.",
         model_arch,
     )
-    return {"moe_runner_backend": "flashinfer_mxfp4"}
+    overrides["moe_runner_backend"] = "flashinfer_mxfp4"
+    return overrides
 
 
 @_register_for("BailingMoeV3VLForConditionalGeneration")

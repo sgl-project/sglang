@@ -628,8 +628,19 @@ class Fp8Config(QuantizationConfig):
                 return Mxfp4HummingMoEMethod(fp8_method, prefix=prefix)
 
             if self.is_fp4_experts and get_moe_runner_backend().is_flashinfer_mxfp4():
-                # SM100 uses TRT-LLM; SM90 uses W4A16 and SM120 uses MXFP8xMXFP4.
-                if get_platform().is_sm90 or get_platform().is_sm120:
+                # TRT-LLM rejects SwigluStep for MXFP4, and the native CUDA
+                # kernels clamp before SiLU. Select CUTLASS before packing weights.
+                platform = get_platform()
+                cfg = layer.moe_runner_config
+                if (
+                    platform.is_sm90
+                    or platform.is_sm120
+                    or (
+                        platform.is_sm100
+                        and cfg.gemm1_clamp_limit is not None
+                        and cfg.gemm1_alpha is None
+                    )
+                ):
                     from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
                         Mxfp4FlashinferCutlassMoEMethod,
                     )
