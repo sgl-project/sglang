@@ -9,6 +9,7 @@
 import contextlib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Generator
+from functools import partial
 from types import MethodType
 from typing import Any
 
@@ -72,7 +73,12 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     iter_hf_to_custom_state_dict,
 )
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weight_preprocessing import (
+    Rehearsal,
+    rehearse_preprocessing,
+)
 from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    ALLOCATE_AHEAD_BYTES,
     checkpoint_metadata_check,
     filling_page_cache,
     reason_for_default_reader,
@@ -296,10 +302,20 @@ def register_fsdp_entrypoints(model: torch.nn.Module) -> None:
 
 
 def _checkpoint_target_dtype(
-    model: nn.Module, param_names_mapping: Callable[[str], tuple[str, Any, Any]]
+    model: nn.Module,
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    rehearsal: Rehearsal | None,
 ) -> Callable[[str], torch.dtype | None]:
     dtypes = {name: tensor.dtype for name, tensor in model.state_dict().items()}
-    return lambda name: dtypes.get(param_names_mapping(name)[0])
+
+    def target_dtype(name: str) -> torch.dtype | None:
+        if rehearsal is not None:
+            if name not in rehearsal.passed_on:
+                return None
+            name = rehearsal.passed_on[name]
+        return dtypes.get(param_names_mapping(name)[0])
+
+    return target_dtype
 
 
 def _loaded_keys_filter(
@@ -337,20 +353,32 @@ def _reason_for_default_reader(
     target_dtype: Callable[[str], torch.dtype | None] | None,
     device: torch.device,
     group: dist.ProcessGroup | None,
+    is_quantized: bool = False,
+    rehearsal: Rehearsal | None = None,
 ) -> str | None:
     ranks = dist.get_world_size(group) if group is not None else 1
+    model_bytes = _bytes_to_load(model)
     with (
         filling_page_cache(files, key_filter, target_dtype, group),
         checkpoint_metadata_check(device, group),
     ):
-        return reason_for_default_reader(
+        reason = reason_for_default_reader(
             files,
             key_filter=key_filter,
             target_dtype=target_dtype,
             keeps_all=True,
             ranks=ranks,
-            model_bytes=_bytes_to_load(model),
+            model_bytes=model_bytes + (rehearsal.freed_bytes if rehearsal else 0),
+            is_quantized=is_quantized,
         )
+    if (
+        reason is None
+        and rehearsal is not None
+        and rehearsal.changed
+        and rehearsal.peak_bytes + ALLOCATE_AHEAD_BYTES > model_bytes
+    ):
+        return "its preprocessing takes more memory than the model"
+    return reason
 
 
 def _reserve_device_memory(model: nn.Module, device: torch.device) -> None:
@@ -520,16 +548,6 @@ def maybe_load_fsdp_model(
     preprocess_loaded_state_dict = getattr(model, "preprocess_loaded_state_dict", None)
     is_bnb_quantized = _is_bitsandbytes_quant_config(init_params.get("quant_config"))
     target_dtype = None
-    if (
-        (
-            weight_load_plan.load_full_state_dict_on_device
-            or weight_load_plan.may_read_in_parallel
-        )
-        # A preprocessor or bitsandbytes reads the values in the file dtype.
-        and preprocess_loaded_state_dict is None
-        and not is_bnb_quantized
-    ):
-        target_dtype = _checkpoint_target_dtype(model, param_names_mapping_fn)
     # FSDP keeps a slice of each tensor, and a quantized model gets smaller.
     reads_in_parallel = bool(
         envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS
@@ -539,6 +557,24 @@ def maybe_load_fsdp_model(
     loaded_keys_filter = _loaded_keys_filter(
         model, param_names_mapping_fn, checkpoint_key_filter
     )
+    rehearsal = None
+    if (
+        weight_load_plan.load_full_state_dict_on_device
+        or weight_load_plan.may_read_in_parallel
+    ) and weights_iterator is None:
+        if preprocess_loaded_state_dict is not None:
+            rehearsal = rehearse_preprocessing(
+                preprocess_loaded_state_dict, weight_dir_list, loaded_keys_filter
+            )
+            if rehearsal is not None:
+                loaded_keys_filter = rehearsal.is_needed
+        # A preprocessor or bitsandbytes reads the values in the file dtype.
+        if not is_bnb_quantized and (
+            preprocess_loaded_state_dict is None or rehearsal is not None
+        ):
+            target_dtype = _checkpoint_target_dtype(
+                model, param_names_mapping_fn, rehearsal
+            )
     if weight_load_plan.may_read_in_parallel and weights_iterator is None:
         reason = _reason_for_default_reader(
             model,
@@ -547,7 +583,15 @@ def maybe_load_fsdp_model(
             target_dtype,
             weight_load_plan.checkpoint_load_device,
             replicated_group,
+            init_params.get("quant_config") is not None,
+            rehearsal,
         )
+        if (
+            reason is None
+            and preprocess_loaded_state_dict is not None
+            and rehearsal is None
+        ):
+            reason = "its preprocessing needs more than the shapes of the weights"
         if reason is None:
             reads_in_parallel = True
             weight_load_plan = weight_load_plan.reading_in_parallel()
@@ -597,15 +641,27 @@ def maybe_load_fsdp_model(
         elif weight_load_plan.load_full_state_dict_on_device:
             if reads_in_parallel:
                 _reserve_device_memory(model, weight_load_plan.checkpoint_load_device)
-            weight_iterator = safetensors_weights_iterator(
+            read = partial(
+                safetensors_weights_iterator,
                 weight_dir_list,
-                key_filter=(
-                    loaded_keys_filter if reads_in_parallel else checkpoint_key_filter
-                ),
                 weight_load_plan=weight_load_plan,
                 load_group=None if use_fsdp else replicated_group,
                 target_dtype=target_dtype,
             )
+            if reads_in_parallel and rehearsal is not None:
+                weight_iterator = rehearsal.perform(
+                    preprocess_loaded_state_dict,
+                    lambda key_filter: read(key_filter=key_filter),
+                )
+                preprocess_loaded_state_dict = None
+            else:
+                weight_iterator = read(
+                    key_filter=(
+                        loaded_keys_filter
+                        if reads_in_parallel
+                        else checkpoint_key_filter
+                    )
+                )
         else:
             weight_iterator = safetensors_weights_iterator(
                 weight_dir_list,

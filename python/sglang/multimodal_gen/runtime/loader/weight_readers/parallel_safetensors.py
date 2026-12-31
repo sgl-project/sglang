@@ -1000,6 +1000,7 @@ def reason_for_default_reader(
     keeps_all: bool,
     ranks: int,
     model_bytes: int | None = None,
+    is_quantized: bool = False,
 ) -> str | None:
     """Why this load would take more memory with this reader than with the default one,
     or None if it would not. Every rank gets the same answer.
@@ -1013,10 +1014,12 @@ def reason_for_default_reader(
         for name, entry in header.items()
         if key_filter is None or key_filter(name)
     }
-    if any(dtype.startswith("F8_") for dtype in dtypes):
-        return "its weights are quantized"
     if unknown := dtypes - SAFETENSORS_DTYPES.keys():
         return f"it has weights of type {', '.join(sorted(unknown))}"
+    if is_quantized and not all(
+        SAFETENSORS_DTYPES[d].is_floating_point for d in dtypes
+    ):
+        return "its weights are quantized to integers"
     tensors, ranges = plan_stream(headers, key_filter, target_dtype)
     if not tensors:
         return "it has no safetensors weights"

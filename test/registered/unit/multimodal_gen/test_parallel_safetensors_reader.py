@@ -191,6 +191,11 @@ class TestReaderSetup(CustomTestCase):
         }
         empty = {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]}
         many_tensors = {f"t{index}": empty for index in range(4000)}
+        quantized = {
+            "header": header | {"b": scale},
+            "model_bytes": 4 * gib + 8,
+            "is_quantized": True,
+        }
         for change, reason in (
             ({}, None),
             ({"ranks": 2}, None),
@@ -202,7 +207,11 @@ class TestReaderSetup(CustomTestCase):
                 {"model_bytes": 2 * gib, "target_dtype": lambda name: torch.bfloat16},
                 None,
             ),
-            ({"header": header | {"b": scale}}, "quantized"),
+            (quantized, None),
+            (
+                quantized | {"header": header | {"b": scale | {"dtype": "U8"}}},
+                "quantized to integers",
+            ),
             ({"header": header | {"b": scale | {"dtype": "C64"}}}, "type C64"),
         ):
             load = {

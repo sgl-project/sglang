@@ -68,6 +68,16 @@ class _FirstStageModel(_PreprocessedModel):
     _pp_owned = range(1)
 
 
+class _DoublingModel(_PreprocessedModel):
+    def preprocess_loaded_state_dict(self, weights):
+        return ((name, tensor * 2) for name, tensor in weights)
+
+
+class _NonzeroModel(_PreprocessedModel):
+    def preprocess_loaded_state_dict(self, weights):
+        return ((name, tensor) for name, tensor in weights if tensor.any())
+
+
 class _QuantizableModel(_ReplicatedLinearModel):
     def __init__(self, quant_config=None) -> None:
         super().__init__()
@@ -316,9 +326,21 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
         load_plan = WeightLoadPlan(
             checkpoint_load_device=torch.device("cuda:0"), may_read_in_parallel=True
         )
-        for reason in (None, "it is too small"):
+        names = ("proj.weight", "layers.0.weight", "not.in.the.model")
+        skipped = ("unused.weight", "layers.1.weight")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        file = str(Path(folder.name) / "model.safetensors")
+        save_file({name: torch.ones(4, 4) for name in names + skipped}, file)
+        for model_cls, reason, in_parallel in (
+            (_FirstStageModel, None, True),
+            (_FirstStageModel, "it is too small", False),
+            # The model is smaller than what the reader allocates ahead.
+            (_DoublingModel, None, False),
+            (_NonzeroModel, None, False),
+        ):
             with (
-                self.subTest(reason=reason),
+                self.subTest(model=model_cls.__name__, reason=reason),
                 patch.object(fsdp_load.dist, "is_initialized", return_value=True),
                 patch.object(fsdp_load.dist, "get_world_size", return_value=2),
                 patch.object(fsdp_load.current_platform, "is_mps", return_value=False),
@@ -335,14 +357,16 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
                 ) as weight_iterator,
                 patch.object(fsdp_load, "_reserve_device_memory") as reserve,
                 patch.object(
-                    fsdp_load, "load_model_from_full_model_state_dict"
+                    fsdp_load,
+                    "load_model_from_full_model_state_dict",
+                    side_effect=lambda model, weights, *args, **kwargs: list(weights),
                 ) as load_model,
                 patch.object(fsdp_load, "finalize_loaded_model"),
             ):
                 fsdp_load.maybe_load_fsdp_model(
-                    model_cls=_FirstStageModel,
+                    model_cls=model_cls,
                     init_params={},
-                    weight_dir_list=["model.safetensors"],
+                    weight_dir_list=[file],
                     device=torch.device("cuda:0"),
                     hsdp_replicate_dim=1,
                     hsdp_shard_dim=1,
@@ -350,7 +374,6 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
                     reduce_dtype=torch.float32,
                     weight_load_plan=load_plan,
                 )
-            in_parallel = reason is None
             self.assertEqual(reserve.called, in_parallel)
             self.assertEqual(
                 load_model.call_args.kwargs["allow_device_tensor_assignment"],
@@ -364,8 +387,6 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
             key_filter = weight_iterator.call_args.kwargs["key_filter"]
             self.assertEqual(key_filter is not None, in_parallel)
             if in_parallel:
-                names = ("proj.weight", "layers.0.weight", "not.in.the.model")
-                skipped = ("unused.weight", "layers.1.weight")
                 self.assertEqual(tuple(filter(key_filter, names + skipped)), names)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
