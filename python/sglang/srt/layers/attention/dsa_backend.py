@@ -6081,9 +6081,8 @@ class DeepseekSparseAttnBackend(
 
     def _is_sm90_cp_interleave(self, forward_batch: ForwardBatch) -> bool:
         return (
-            get_parallel().attn_cp_size > 1
-            and get_platform().is_cuda
-            and self.device_capability == (9, 0)
+            get_platform().is_cuda
+            and getattr(self, "device_capability", None) == (9, 0)
             and can_dsa_prefill_cp_interleave(forward_batch)
         )
 
