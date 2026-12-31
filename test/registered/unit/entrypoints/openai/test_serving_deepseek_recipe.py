@@ -2,12 +2,13 @@ import asyncio
 import json
 import re
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 REVISION = "1bae0e1088993b9b82de08f59de5be5a34e42170"
@@ -46,6 +47,7 @@ def _serving(
         served_model_name="dummy",
         server_args=args,
         tokenizer=tokenizer,
+        mm_processor=None,
         model_config=SimpleNamespace(
             is_multimodal=is_multimodal,
             vocab_size=len(tokenizer),
@@ -83,14 +85,6 @@ class TestHandlerRequestSemantics(CustomTestCase):
 
     def _token(self, token):
         return self.tokenizer.convert_tokens_to_ids(token)
-
-    def _prompt(self, chat, **fields):
-        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-
-        request = ChatCompletionRequest(
-            messages=[{"role": "user", "content": "hi"}], **fields
-        )
-        return chat._process_messages(request, False)
 
     def test_tool_result_images_follow_prompt_order(self):
         """Out-of-order tool results render in call order; their images must follow."""
@@ -137,6 +131,52 @@ class TestHandlerRequestSemantics(CustomTestCase):
         self.assertLess(prompt.index("result a"), prompt.index("result b"))
         self.assertEqual(
             [image.url for image in processed.image_data], [urls["a"], urls["b"]]
+        )
+
+    def test_quoted_image_placeholder_is_text(self):
+        """A message that quotes the image placeholder renders it as text: the request
+        is accepted, and only real images get a placeholder slot (#39274)."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        placeholder = "<｜deepseek_image｜>"
+        url = "https://example.com/a.png"
+        chat = _serving(self, self.tokenizer, is_multimodal=True)
+        request = ChatCompletionRequest(
+            messages=[
+                {"role": "system", "content": f"Never print {placeholder}."},
+                {"role": "user", "content": "run"},
+                {
+                    "role": "assistant",
+                    "content": f"It printed {placeholder}.",
+                    "tool_calls": [
+                        {
+                            "id": "c",
+                            "type": "function",
+                            "function": {"name": "get", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c", "content": f"out {placeholder}"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"Is {placeholder} this image?"},
+                        {"type": "image_url", "image_url": {"url": url}},
+                    ],
+                },
+            ],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": "get", "parameters": {"type": "object"}},
+                }
+            ],
+        )
+        processed = chat._process_messages(request, True)
+        self.assertEqual(processed.prompt_ids.count(self._token(placeholder)), 1)
+        self.assertEqual([image.url for image in processed.image_data], [url])
+        self.assertEqual(
+            self.tokenizer.decode(processed.prompt_ids).count(placeholder), 5
         )
 
     def _parse(self, chat, text, *, matched=None, **fields):
@@ -186,6 +226,145 @@ class TestHandlerRequestSemantics(CustomTestCase):
             (None, " world"),
         )
 
+    def test_chat_recipe_honors_unknown_tool_forwarding(self):
+        """An unlisted call must obey the serving flag even with token-level parsing."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        def tool(name):
+            return {
+                "type": "function",
+                "function": {"name": name, "parameters": {"type": "object"}},
+            }
+
+        engine = _Engine(self.tokenizer)
+        chat = _serving(self, self.tokenizer, engine=engine)
+        output = _dsml_calls(
+            _invoke("unlisted", city="Rome"),
+            _invoke("get_weather", city="Paris"),
+            _invoke("get_time", city="Tokyo"),
+        )
+
+        async def calls(stream):
+            engine.outputs.append(output)
+            engine.chunk_tokens = 1 if stream else None
+            request = ChatCompletionRequest(
+                model="dummy",
+                messages=[
+                    {"role": "system", "content": "", "tools": [tool("get_time")]},
+                    {"role": "user", "content": "hi"},
+                ],
+                tools=[tool("get_weather")],
+                stream=stream,
+            )
+            adapted, request = chat._convert_to_internal_request(request, None)
+            if not stream:
+                response = await chat._handle_non_streaming_request(
+                    adapted, request, None
+                )
+                return [
+                    (call.index, call.function.name)
+                    for call in response.choices[0].message.tool_calls
+                ]
+            response = await chat._handle_streaming_request(adapted, request, None)
+            return [
+                (call["index"], call["function"]["name"])
+                for event in await _sse_payloads(response.body_iterator)
+                for choice in event["choices"]
+                for call in choice["delta"].get("tool_calls") or []
+                if call.get("id")
+            ]
+
+        for stream in (False, True):
+            for forward in (False, True):
+                with self.subTest(stream=stream, forward=forward):
+                    expected = ["get_weather", "get_time"]
+                    if forward:
+                        expected.insert(0, "unlisted")
+                    with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward):
+                        self.assertEqual(
+                            asyncio.run(calls(stream)), list(enumerate(expected))
+                        )
+
+    def test_disabled_tools_do_not_leak_dsml(self):
+        """A generated call under tool_choice=none never becomes assistant text."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        text = "Checking." + _dsml_call("get_weather", city="Paris")
+        _, content, calls = self._parse(chat, text, tools=tools, tool_choice="none")
+        self.assertIsNone(calls)
+        self.assertEqual(content, "Checking.")
+
+        request = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=tools,
+            tool_choice="none",
+        )
+        parser = chat._encoding_output()._new_output_parser(request)
+        streamed = ""
+        for token in self.tokenizer.encode(text, add_special_tokens=False):
+            delta = parser.feed([token])
+            self.assertFalse(delta.tool_calls)
+            streamed += delta.content
+        delta = parser.finish([], {"type": "stop"})
+        self.assertFalse(delta.tool_calls)
+        self.assertEqual(streamed + delta.content, "Checking.")
+
+    def test_assistant_message_prefix_continues_the_prompt(self):
+        """DeepSeek's message-level prefix must render as an open assistant turn."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "Hello"},
+        ]
+        reference = chat._process_messages(
+            ChatCompletionRequest(messages=messages, continue_final_message=True), False
+        )
+        request = ChatCompletionRequest(
+            messages=[messages[0], {**messages[1], "prefix": True}]
+        )
+        self.assertEqual(
+            chat._process_messages(request, False).prompt_ids, reference.prompt_ids
+        )
+
+    def test_text_parts_continue_like_the_string(self):
+        """A prefix sent as text parts renders after `</think>`, so its continuation
+        must be parsed as the answer, not as reasoning."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+
+        def run(content, **fields):
+            fields = {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": content},
+                ],
+                "chat_template_kwargs": {"thinking": True},
+                **fields,
+            }
+            prompt = chat._process_messages(ChatCompletionRequest(**fields), False)
+            return prompt.prompt_ids, self._parse(chat, " world", **fields)[:2]
+
+        parts = [{"type": "text", "text": text} for text in ("Hello", "there")]
+        for name, fields, parsed in (
+            ("continued", {"continue_final_message": True}, (None, " world")),
+            (
+                "continued after a task token",
+                {"continue_final_message": True, "task": "action"},
+                (None, " world"),
+            ),
+            ("resent as a user turn", {}, (" world", "")),
+        ):
+            with self.subTest(name):
+                reference = run("Hello\n\nthere", **fields)
+                self.assertEqual(reference[1], parsed)
+                self.assertEqual(run(parts, **fields), reference)
+
     def test_logprob_bytes_are_the_token_bytes(self):
         """The vocabulary is byte-level even though its first ids are special tokens,
         also behind fastokens' backend, whose decoder carries no type, and when the
@@ -220,6 +399,160 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 )
                 self.assertEqual(logprob.bytes, [0xF0])
 
+    def test_standalone_tool_parser_honors_unknown_tool_forwarding(self):
+        """The standalone parser drops unlisted calls unless forwarding is enabled."""
+        from sglang.srt.entrypoints.openai.protocol import Function, Tool
+        from sglang.srt.environ import envs
+
+        chat = _serving(self, self.tokenizer)
+        tools = [Tool(type="function", function=Function(name="get_weather"))]
+        text = _dsml_calls(
+            _invoke("unlisted", city="Rome"), _invoke("get_weather", city="Paris")
+        )
+        for forward in (False, True):
+            with self.subTest(forward=forward):
+                with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward):
+                    _, calls = chat._encoding_output().parse_function_call_text(
+                        text, tools
+                    )
+                expected = [(0, "get_weather", {"city": "Paris"})]
+                if forward:
+                    expected.insert(0, (-1, "unlisted", {"city": "Rome"}))
+                self.assertEqual(
+                    [
+                        (call.tool_index, call.name, json.loads(call.parameters))
+                        for call in calls
+                    ],
+                    expected,
+                )
+
+    def test_default_thinking_sets_the_grammar_gate(self):
+        """The prompt's thinking opener must agree with the scheduler's grammar gate."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        chat = _serving(self, self.tokenizer)
+        for kwargs, expected in (
+            (None, True),
+            ({"thinking": False}, False),
+        ):
+            with (
+                self.subTest(kwargs=kwargs),
+                envs.SGLANG_DEFAULT_THINKING.override(True),
+            ):
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}],
+                    chat_template_kwargs=kwargs,
+                )
+                processed = chat._process_messages(request, False)
+                token = "<think>" if expected else "</think>"
+                self.assertEqual(processed.prompt_ids[-1], self._token(token))
+                self.assertEqual(processed.require_reasoning, expected)
+
+    def test_null_thinking_gates_like_false(self):
+        """``thinking: null`` must gate exactly like ``false``: the prompt side
+        coerces it to the chat recipe, and ``require_reasoning`` is a wire bool
+        the gate may not leak the raw kwarg value into."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        chat = _serving(self, self.tokenizer)
+        with envs.SGLANG_DEFAULT_THINKING.override(True):
+            request = ChatCompletionRequest(
+                messages=[{"role": "user", "content": "hi"}],
+                chat_template_kwargs={"thinking": None},
+            )
+            processed = chat._process_messages(request, False)
+            self.assertEqual(processed.prompt_ids[-1], self._token("</think>"))
+            self.assertIs(processed.require_reasoning, False)
+
+    def test_tasks_gate_like_their_rendering(self):
+        """A task outside TASKS_AFTER_HEADER replaces the think header with the
+        task token (answer-only output), so the grammar gate must stay closed;
+        ``action`` keeps the header and gates like a plain thinking request."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        chat = _serving(self, self.tokenizer)
+        think = self._token("<think>")
+        for task, expected in (("title", False), ("action", True)):
+            with (
+                self.subTest(task=task),
+                envs.SGLANG_DEFAULT_THINKING.override(True),
+            ):
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}],
+                    task=task,
+                )
+                processed = chat._process_messages(request, False)
+                self.assertEqual(think in processed.prompt_ids, expected)
+                self.assertEqual(processed.require_reasoning, expected)
+
+    def test_reasoning_effort_matches_across_endpoints(self):
+        from sglang.srt.entrypoints.openai.protocol import (
+            ChatCompletionRequest,
+            ResponsesRequest,
+            TokenizeRequest,
+        )
+        from sglang.srt.entrypoints.openai.serving_responses import (
+            OpenAIServingResponses,
+        )
+        from sglang.srt.entrypoints.openai.serving_tokenize import OpenAIServingTokenize
+
+        chat = _serving(self, self.tokenizer)
+        responses = OpenAIServingResponses(
+            chat.tokenizer_manager, chat.template_manager
+        )
+        tokenize = OpenAIServingTokenize.__new__(OpenAIServingTokenize)
+        tokenize.chat_serving = chat
+        tokenize.tokenizer_manager = chat.tokenizer_manager
+
+        for effort, native_effort, budget in (
+            ("low", None, 50),
+            ("max", None, 100),
+            (30, None, 30),
+            ("low", "max", 50),
+            (None, "low", 50),
+        ):
+            with self.subTest(effort=effort, native_effort=native_effort):
+                template_kwargs = {"thinking": True}
+                if effort is not None:
+                    template_kwargs["reasoning_effort"] = effort
+                body = dict(
+                    model=MODEL,
+                    messages=[{"role": "user", "content": "hi"}],
+                    reasoning_effort=native_effort,
+                    chat_template_kwargs=template_kwargs,
+                )
+                generated, _ = chat._convert_to_internal_request(
+                    ChatCompletionRequest(**deepcopy(body))
+                )
+                token_ids = asyncio.run(
+                    tokenize._tokenize_chat_request(TokenizeRequest(**deepcopy(body)))
+                )
+                _, _, engine_prompts, _ = asyncio.run(
+                    responses._make_request(
+                        ResponsesRequest(
+                            model=MODEL,
+                            input="hi",
+                            reasoning=(
+                                {"effort": native_effort} if native_effort else None
+                            ),
+                            chat_template_kwargs=template_kwargs,
+                        ),
+                        None,
+                        self.tokenizer,
+                    )
+                )
+                self.assertIn(
+                    f"Reasoning Effort: {budget} ",
+                    self.tokenizer.decode(
+                        generated.input_ids, skip_special_tokens=False
+                    ),
+                )
+                self.assertEqual(token_ids, generated.input_ids)
+                self.assertEqual(engine_prompts, [generated.input_ids])
+
 
 SEARCH_TOOL = {"type": "tool_search", "execution": "client"}
 STRING = {"type": "string"}
@@ -235,8 +568,6 @@ WEATHER_TOOL = {
 }
 DEFERRED_WEATHER = {**WEATHER_TOOL, "defer_loading": True}
 NAMED_WEATHER = {"type": "function", "name": "get_weather"}
-APPLY_PATCH_TOOL = {"type": "custom", "name": "apply_patch"}
-SHELL_TOOL = {"type": "custom", "name": "shell_exec", "description": "Run a command"}
 SEARCH_DOCS_TOOL = {
     "name": "search_docs",
     "description": "Search",
@@ -254,7 +585,6 @@ TICKET_TOOL = {
     "defer_loading": True,
 }
 ASK_TICKET = {"role": "user", "content": "Open a ticket for A-1"}
-SAID = {"role": "assistant", "content": "Done"}
 SEARCHED_DOCS = {
     "role": "assistant",
     "content": [{"type": "tool_use", "id": "t", "name": "search_docs", "input": {}}],
@@ -271,7 +601,6 @@ def _crm(*members, **fields):
 
 
 TICKET_MEMBER = {**_function("create_ticket", order=STRING), "description": "Ticket"}
-CRM_NAMESPACE = _crm(TICKET_MEMBER, description="CRM")
 
 
 def _addition(tool):
@@ -279,12 +608,6 @@ def _addition(tool):
 
 
 ADD_TICKET = _addition({"type": "tool_reference", "name": "create_ticket"})
-DEFINE_TICKET = _addition(
-    {
-        "type": "tool_definition",
-        "definition": {k: v for k, v in TICKET_TOOL.items() if k != "defer_loading"},
-    }
-)
 
 
 def _tool_result(content):
@@ -336,7 +659,7 @@ async def _sse_payloads(stream):
         json.loads(line.removeprefix("data: "))
         async for chunk in stream
         for line in chunk.splitlines()
-        if line.startswith("data: ")
+        if line.startswith("data: ") and line != "data: [DONE]"
     ]
 
 
@@ -470,12 +793,6 @@ class TestNativeToolLoading(CustomTestCase):
         return AnthropicMessagesRequest(
             model="dummy", max_tokens=64, messages=messages, **fields
         )
-
-    def _assert_rejected(self, response, param, error):
-        self.assertEqual(response.status_code, 400)
-        rejected = json.loads(response.body)["error"]
-        self.assertEqual(rejected["param"], param)
-        self.assertIn(error, rejected["message"])
 
     def test_prompt_is_recipes_rendering_in_sglang_settings(self):
         """The prompt is recipe's encoding of the request in SGLang's settings: the
@@ -735,11 +1052,20 @@ class TestNativeToolLoading(CustomTestCase):
         both = _dsml_calls(unloaded, _invoke("get_weather", city="Paris"))
         called = [("function_call", '{"city": "Paris"}')]
         json_answer = {"type": "json_schema", "name": "out", "schema": schema}
+        disabled = {"tools": [WEATHER_TOOL], "input": "hi", "tool_choice": "none"}
         for output, chunk_tokens, fields, expected in (
             (both, None, loaded, called),
             (both, 1, loaded, called),
             (unclosed, 1, {**searched, "tool_choice": "none"}, answer),
             (unclosed, None, {"tools": [DEFERRED_WEATHER], "input": "hi"}, answer),
+            (unclosed, None, disabled, answer),
+            (unclosed, 1, disabled, answer),
+            (
+                spelled,
+                1,
+                {**disabled, "text": {"format": json_answer}},
+                [("message", spelled)],
+            ),
             (
                 spelled,
                 1,
@@ -772,6 +1098,166 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertEqual(
             [d["stop_reason"] for d in deltas if "stop_reason" in d], ["end_turn"]
         )
+
+    def test_responses_honors_unknown_tool_forwarding(self):
+        """Plain function tools have no native tool state; their names still bound
+        which calls the client gets."""
+        from sglang.srt.environ import envs
+
+        output = _dsml_calls(
+            _invoke("unlisted", city="Rome"), _invoke("get_weather", city="Paris")
+        )
+        for stream in (False, True):
+            for forward in (False, True):
+                with (
+                    self.subTest(stream=stream, forward=forward),
+                    envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward),
+                ):
+                    respond, engine, _ = self._responses()
+                    engine.chunk_tokens = 1 if stream else None
+                    response = respond(
+                        output, input="hi", tools=[WEATHER_TOOL], stream=stream
+                    )
+                    final = (
+                        response[-1]["response"] if stream else response.model_dump()
+                    )
+                    self.assertEqual(
+                        [item["name"] for item in final["output"]],
+                        ["unlisted", "get_weather"] if forward else ["get_weather"],
+                    )
+
+    def test_native_responses_applies_template_effort_before_rendering(self):
+        respond, engine, _ = self._responses()
+        respond(
+            "Sunny.",
+            input="Weather in Paris?",
+            tools=[SEARCH_TOOL, DEFERRED_WEATHER],
+            reasoning={"effort": "max"},
+            chat_template_kwargs={"thinking": True, "reasoning_effort": "low"},
+        )
+        self.assertIn("Reasoning Effort: 50 ", engine.prompts[-1])
+
+    def test_strict_recursive_anyof_ref_and_defs_convert_across_protocols(self):
+        """Strict tool and json_schema output schemas using recursive `anyOf` `$ref`
+        with `$defs`/`definitions` convert across Chat, Responses, and Messages
+        without HTTP 400 and preserve normalized `$defs`/`definitions`."""
+        from unittest.mock import patch
+
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "label": STRING,
+                "child": {"anyOf": [{"$ref": "#"}, {"type": "null"}]},
+                "tag": {"anyOf": [{"$ref": "#/$defs/Tag"}, {"type": "null"}]},
+                "meta": {"anyOf": [{"$ref": "#/definitions/Meta"}, {"type": "null"}]},
+            },
+            "required": ["label", "child", "tag", "meta"],
+            "additionalProperties": False,
+            "$defs": {"Tag": {"type": "object", "properties": {"k": STRING}}},
+            "definitions": {"Meta": {"type": "object", "properties": {"v": STRING}}},
+        }
+
+        def assert_preserved(parameters):
+            self.assertEqual(
+                parameters["properties"]["child"]["anyOf"],
+                [{"$ref": "#"}, {"type": "null"}],
+            )
+            self.assertIn("Tag", parameters.get("$defs", {}))
+            self.assertIn("Meta", parameters.get("definitions", {}))
+            self.assertFalse(parameters["$defs"]["Tag"]["additionalProperties"])
+            self.assertFalse(parameters["definitions"]["Meta"]["additionalProperties"])
+
+        chat = _serving(self, self.tokenizer)
+        tool_processed = chat._process_messages(
+            ChatCompletionRequest(
+                messages=[{"role": "user", "content": "tree"}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "submit_tree",
+                            "strict": True,
+                            "parameters": schema,
+                        },
+                    }
+                ],
+            ),
+            False,
+        )
+        (rendered_tool,) = [
+            json.loads(line)
+            for line in _schemas(self.tokenizer.decode(tool_processed.prompt_ids))
+        ]
+        assert_preserved(rendered_tool["parameters"])
+        fmt_processed = chat._process_messages(
+            ChatCompletionRequest(
+                messages=[{"role": "user", "content": "tree"}],
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "tree_out",
+                        "strict": True,
+                        "schema": schema,
+                    },
+                },
+            ),
+            False,
+        )
+        fmt_prompt = self.tokenizer.decode(fmt_processed.prompt_ids)
+        self.assertIn('"$defs"', fmt_prompt)
+        self.assertIn('"definitions"', fmt_prompt)
+
+        respond, _, serving = self._responses()
+        native_prompts = []
+        prepare = serving.prepare_native_prompt
+
+        def capture_prompt(*args, **kwargs):
+            prompt = prepare(*args, **kwargs)
+            native_prompts.append(prompt)
+            return prompt
+
+        with patch.object(serving, "prepare_native_prompt", side_effect=capture_prompt):
+            response = respond(
+                "Done.",
+                tools=[
+                    SEARCH_TOOL,
+                    {
+                        "type": "function",
+                        "name": "submit_tree",
+                        "strict": True,
+                        "parameters": schema,
+                    },
+                ],
+                input="tree",
+            )
+        self.assertEqual(response.status, "completed")
+        resp_tool = next(
+            t for t in native_prompts[-1].tools if t.function.name == "submit_tree"
+        )
+        assert_preserved(resp_tool.function.parameters)
+
+        anthropic, _ = self._messages()
+        msg_tool = {
+            "name": "submit_tree",
+            "description": "Tree",
+            "input_schema": schema,
+            "strict": True,
+            "defer_loading": True,
+        }
+        found = _tool_result([{"type": "tool_reference", "tool_name": "submit_tree"}])
+        converted = anthropic._convert_to_chat_completion_request(
+            self._messages_request(
+                [ASK_TICKET, SEARCHED_DOCS, found],
+                tools=[SEARCH_DOCS_TOOL, msg_tool],
+                output_config={
+                    "format": {"type": "json_schema", "schema": schema},
+                },
+            )
+        )
+        anth_tool = next(t for t in converted.tools if t.function.name == "submit_tree")
+        assert_preserved(anth_tool.function.parameters)
 
 
 if __name__ == "__main__":

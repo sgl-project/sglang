@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import msgspec
 import torch
 
+import sglang.srt.multimodal.cache.digest as digest_module
 from sglang.srt.configs.model_config import ModelImpl
 from sglang.srt.disaggregation.kv_events import BlockStored, EventBatch
 from sglang.srt.environ import envs
@@ -29,9 +30,9 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.mem_cache import events
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.kv_cache_builder import _enable_media_prefix_tree
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.tree_cache_builder import _enable_media_prefix_tree
 from sglang.srt.mem_cache.utils import get_storage_hash_str, hash_str_to_int64
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.identity import (
@@ -57,7 +58,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 _TREE_HELPERS = runpy.run_path(
     str(
@@ -89,7 +90,8 @@ class TestMediaPrefixIdentity(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.mem_cache.kv_cache_builder.get_disagg", return_value=disagg
+                "sglang.srt.mem_cache.tree_cache_builder.get_disagg",
+                return_value=disagg,
             ),
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.override(False),
         ):
@@ -1091,6 +1093,33 @@ class TestFeatureIdentity(CustomTestCase):
             structured_digest(x.reshape(4, 4).T),
             structured_digest(x.reshape(4, 4).T.contiguous()),
         )
+
+    def test_large_leaves_keep_the_single_threaded_digest(self):
+        """Identities are cache keys shared across processes and with the GPU
+        hash kernel; hashing large leaves on more threads must not change them."""
+        x = (torch.arange(2 << 20) % 251).to(torch.uint8)
+        value = (x, x.numpy(), bytes(x.numpy()))
+        with patch.object(digest_module, "_PARALLEL_HASH_MIN_BYTES", 1 << 62):
+            single_threaded = structured_digest(value)
+        self.assertEqual(structured_digest(value), single_threaded)
+
+    def test_leaf_hashes_use_a_bounded_thread_count(self):
+        """A per-request hash must not fan out to every core: small leaves stay on
+        one thread and large ones use the fixed cap."""
+        threads = {}
+        real = digest_module.blake3.blake3
+
+        def recording(data=b"", **kwargs):
+            threads[memoryview(data).nbytes] = kwargs.get("max_threads", 1)
+            return real(data, **kwargs)
+
+        recording.AUTO = real.AUTO
+        cut = digest_module._PARALLEL_HASH_MIN_BYTES
+        with patch.object(digest_module.blake3, "blake3", recording):
+            structured_digest(torch.zeros(cut - 1, dtype=torch.uint8))
+            structured_digest(torch.zeros(cut, dtype=torch.uint8))
+        self.assertEqual(threads[cut - 1], 1)
+        self.assertEqual(threads[cut], digest_module._PARALLEL_HASH_THREADS)
 
     def test_content_not_caller_hash_is_authoritative(self):
         a, b = _item(torch.zeros(8), hash=7), _item(torch.ones(8), hash=7)

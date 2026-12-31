@@ -26,8 +26,10 @@ from sglang.srt.disaggregation import decode as decode_module
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
+from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
-from sglang.srt.disaggregation.utils import pre_alloc_fill_len, tail_transfer_input_len
+from sglang.srt.disaggregation.utils import TransferBackend, tail_transfer_input_len
+from sglang.srt.mem_cache.decode_prealloc import pre_alloc_fill_len
 from sglang.srt.managers.io_struct import GenerateReqInput, TokenizedGenerateReqInput
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -129,6 +131,7 @@ class TailModelGuardTest(CustomTestCase):
             enable_hisparse=False,
             enable_pd_role_switch=False,
             disaggregation_decode_enable_radix_cache=False,
+            allow_auto_truncate=False,
         )
         with (
             patch.object(pd_disaggregation_hook, "resolving_view", return_value=cfg),
@@ -325,7 +328,7 @@ class TailSchedulingTest(CustomTestCase):
             def get_new_prebuilt_batch(self, running_batch):
                 return None
 
-            def update_running_batch(self, batch):
+            def _try_update_running_batch(self, batch):
                 self.update_calls += 1
                 if batch.is_empty():
                     batch.batch_is_full = False
@@ -602,6 +605,16 @@ class PrefillTailClampAndGateTest(CustomTestCase):
         )
 
 
+class _RetryGrammar(BaseGrammarObject):
+    def __init__(self):
+        super().__init__()
+        self.rollback = Mock()
+        self.finished = True
+
+    def copy(self):
+        return self
+
+
 class OptimisticTailGrammarRollbackTest(CustomTestCase):
     def _retry(self, tail_tokens):
         req = Req(
@@ -611,7 +624,9 @@ class OptimisticTailGrammarRollbackTest(CustomTestCase):
             SamplingParams(max_new_tokens=1),
         )
         req.skip_radix_cache_insert = True
-        req.grammar = SimpleNamespace(rollback=Mock(), finished=True)
+        req.pending_bootstrap = True
+        req.grammar = _RetryGrammar()
+        req._save_grammar_for_retry()
         # Tail mode appends the placeholder but deliberately never accepts it
         # into the grammar, so a retry has no grammar token to roll back.
         req.output_ids.append(42)
@@ -622,16 +637,15 @@ class OptimisticTailGrammarRollbackTest(CustomTestCase):
             metrics_reporter=SimpleNamespace(enable_metrics=False),
             processed_tokens_counter=0,
         )
+        disagg = SimpleNamespace(
+            optimistic_prefill_attempts=3,
+            disaggregation_decode_allocation_policy="early",
+            disaggregation_decode_tail_tokens=tail_tokens,
+            disaggregation_mode="prefill",
+        )
         with (
-            patch.object(
-                prefill_module,
-                "get_disagg",
-                return_value=SimpleNamespace(
-                    optimistic_prefill_attempts=3,
-                    disaggregation_decode_allocation_policy="early",
-                    disaggregation_decode_tail_tokens=tail_tokens,
-                ),
-            ),
+            patch.object(prefill_module, "get_disagg", return_value=disagg),
+            patch("sglang.srt.managers.req.get_disagg", return_value=disagg),
             patch.object(prefill_module, "checkpoint_kv_cache"),
             patch.object(prefill_module, "release_kv_cache"),
         ):
@@ -748,6 +762,8 @@ class TailTerminalHandoffTest(CustomTestCase):
         )
         scheduler.enable_staging = False
         scheduler.kv_checksum_computer = None
+        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        scheduler.transfer_backend = TransferBackend.FAKE
         scheduler.disagg_metadata_buffers = SimpleNamespace(
             set_buf=lambda req: setattr(req, "published_handoff", req.output_ids[0])
         )

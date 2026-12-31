@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import atexit
 import os
 from types import SimpleNamespace
 
@@ -8,7 +7,6 @@ import pytest
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.attention import attn_res
 from sglang.kernels.ops.communication import (
@@ -24,11 +22,11 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
 from sglang.srt.layers.communication.k3_ar_fusion import _SHARDED_UP_MAX_TOKENS
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_nccl_group_once, init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=21, stage="base-c", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=44, stage="base-c", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=480, stage="nightly", runner_config="8-gpu-b200")
 
 
@@ -70,22 +68,11 @@ def _require_sm100():
         pytest.skip("Kimi K3 collectives require SM100+ (excluding SM12x)")
 
 
-@cache_once
 def _init_world():
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)),
-        local_rank=local_rank,
-        backend="nccl",
-    )
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
+    coord = init_world_group_once(non_default_stream=False, silence_logging=False)
     cpu_group = coord.cpu_group
     assert isinstance(cpu_group, dist.ProcessGroup)
-    nccl_group = dist.new_group(backend="nccl", device_id=_device())
+    nccl_group = init_nccl_group_once(non_default_stream=False, silence_logging=False)
     return cpu_group, nccl_group
 
 

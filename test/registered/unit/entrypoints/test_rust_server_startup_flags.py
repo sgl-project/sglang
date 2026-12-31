@@ -21,7 +21,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.rust_server import server as rust_server
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 
 class _FakeListener:
@@ -126,6 +126,7 @@ def _launch(
         # The stub server's fatal failure is a truthy Mock: the watcher would
         # SIGQUIT pytest's parent.
         patch.object(rust_server.RustServer, "_watch_fatal_failure"),
+        patch.object(rust_server.RustServer, "_write_request_dumps"),
         # Would SIGQUIT pytest's parent.
         patch.object(rust_server.RustServer, "_fail_fatally") as fail_startup,
         patch.object(

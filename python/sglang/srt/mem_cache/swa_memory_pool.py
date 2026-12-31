@@ -6,6 +6,7 @@ import torch
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.memory.views import LabeledCpuCopy
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -29,6 +30,13 @@ def filter_window_cpu_copy(window_pool, *, swa_kv_cpu, row_mask: torch.Tensor):
         return swa_kv_cpu
 
     chunk_size = getattr(window_pool, "cpu_offloading_chunk_size", len(row_mask))
+    if isinstance(swa_kv_cpu, LabeledCpuCopy):
+        layers = filter_window_cpu_copy(
+            window_pool, swa_kv_cpu=swa_kv_cpu.layers, row_mask=row_mask
+        )
+        labels = torch.cat(swa_kv_cpu.labels)[row_mask]
+        return LabeledCpuCopy(layers, list(labels.split(chunk_size)))
+
     filtered = []
     for layer_chunks in swa_kv_cpu:
         if len(layer_chunks) == 0:
@@ -58,6 +66,8 @@ class SWAKVPool(BaseSWAKVPool):
     without adding model-specific behavior to the pool selector.
     """
 
+    kv_label_routing = "full_and_window"
+
     def __init__(
         self,
         size: int,
@@ -75,11 +85,15 @@ class SWAKVPool(BaseSWAKVPool):
         full_kv_pool_kwargs: Optional[dict] = None,
         swa_kv_pool_kwargs: Optional[dict] = None,
         enable_memory_saver: bool = False,
+        swa_dtype: Optional[torch.dtype] = None,
         **kwargs,
     ):
         self.size = size
         self.size_swa = size_swa
+        # ``dtype`` is the full-attention sub-pool's; ``swa_dtype`` overrides it
+        # for the sliding-window sub-pool (--kv-cache-dtype-skip-layers).
         self.dtype = dtype
+        self.swa_dtype = swa_dtype if swa_dtype is not None else dtype
         self.head_num = head_num
         self.head_dim = head_dim
         self.device = device
@@ -136,7 +150,7 @@ class SWAKVPool(BaseSWAKVPool):
         )
         self.swa_kv_pool = swa_kv_pool_class(
             size=size_swa,
-            dtype=dtype,
+            dtype=swa_dtype if swa_dtype is not None else dtype,
             layer_num=self.swa_layer_nums,
             **swa_kv_pool_kwargs,
         )
@@ -182,6 +196,10 @@ class SWAKVPool(BaseSWAKVPool):
             self.full_kv_pool.post_capture_backed_bytes
             + self.swa_kv_pool.post_capture_backed_bytes
         )
+
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        self.full_kv_pool.ensure_backed_tokens(num_tokens)
+        self.swa_kv_pool.ensure_backed_tokens(num_tokens)
 
     def finalize_backing(self, config) -> None:
         """Back both sub-pools to their post-capture final sizes and record them."""

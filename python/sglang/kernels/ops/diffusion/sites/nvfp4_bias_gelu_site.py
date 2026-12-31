@@ -20,7 +20,7 @@ def _site_reject_reason(site: nn.Module) -> str | None:
     if linear is None:
         return "missing fc_in"
 
-    from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+    from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
         ModelOptFp4LinearMethod,
     )
 

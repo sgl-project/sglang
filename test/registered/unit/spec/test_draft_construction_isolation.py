@@ -18,7 +18,7 @@ from sglang.srt.runtime_context import get_context, get_model
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _draft_build():
@@ -27,14 +27,6 @@ def _draft_build():
     from sglang.srt.runtime_context import get_model
 
     return get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT))
-
-
-class _AlwaysDisables:
-    """A model class whose checkpoint can never fuse."""
-
-    @staticmethod
-    def shared_experts_fusion_disable_reason(hf_config, quant_config):
-        return "stand-in: this checkpoint cannot fuse."
 
 
 class _NoGate:
@@ -133,7 +125,7 @@ class TestSharedExpertsModelScope(CustomTestCase):
     def _runner(self, model, layout):
         runner = ModelRunner.__new__(ModelRunner)
         runner.model = model
-        runner._unresolved_role_config = ModelExecutionConfig(shared_experts=layout)
+        runner.execution_config = ModelExecutionConfig(shared_experts=layout)
         runner.device = "cpu"
         runner.attn_backend = None
         runner.decode_cuda_graph_runner = None
