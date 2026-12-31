@@ -1015,6 +1015,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     f"suffix; got spans {self.unified_chunk_spans} for "
                     f"suffixes {self.unified_suffixes}."
                 )
+            self.unified_sidecar_chunks: dict[
+                str, tuple[List[str], List[Tuple[int, int]]]
+            ] = {}
 
             self.registered_pools = {}
 
@@ -1196,6 +1199,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         except TypeError as err:
             logger.error("Failed to register buffer to Mooncake Store: %s", err)
             raise TypeError("Mooncake Store Register Buffer Error.") from err
+
+    def register_unified_sidecar(
+        self,
+        pool_name: str,
+        suffixes: List[str],
+        chunk_spans: List[Tuple[int, int]],
+    ) -> None:
+        self.unified_sidecar_chunks[str(pool_name)] = (suffixes, chunk_spans)
 
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         # KV anchor memory is already registered via register_mem_pool_host().
@@ -1410,11 +1421,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 suffixes
             )
         if self.unified_suffixes is not None:
-            # Rank-suffixed sidecar keys would break the topology-free contract.
-            raise NotImplementedError(
-                "The unified key scheme does not support hybrid pools: "
-                f"{transfer.name} has no unified keys."
-            )
+            chunks = self.unified_sidecar_chunks.get(str(transfer.name))
+            if chunks is None:
+                # Rank-suffixed sidecar keys would break the topology-free contract.
+                raise NotImplementedError(
+                    "The unified key scheme does not support hybrid pools: "
+                    f"{transfer.name} has no unified keys."
+                )
+            suffixes = chunks[0]
+            return [
+                f"{page_key}_{suffix}" for page_key in page_keys for suffix in suffixes
+            ], len(suffixes)
         host_pool = getattr(self, "registered_pools", {}).get(transfer.name)
         if host_pool is None:
             raise ValueError(f"Unregistered Mooncake hybrid pool: {transfer.name}")
@@ -1697,8 +1714,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             key_strs = self._tag_keys(key_strs)
             start = len(all_key_strs)
             all_key_strs.extend(key_strs)
+            chunk_spans = (
+                self.unified_sidecar_chunks[str(transfer.name)][1]
+                if self.unified_suffixes is not None
+                else None
+            )
             buffer_requests.append(
-                (host_pool, host_indices, key_strs, key_multiplier, start)
+                (host_pool, host_indices, key_strs, key_multiplier, start, chunk_spans)
             )
             if is_set and self._can_use_group_semantics():
                 all_group_ids.extend(
@@ -1710,12 +1732,20 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             return {}
 
         exist_result = self._batch_exist(all_key_strs) if is_set else None
-        for host_pool, host_indices, key_strs, key_multiplier, start in buffer_requests:
+        for (
+            host_pool,
+            host_indices,
+            key_strs,
+            key_multiplier,
+            start,
+            chunk_spans,
+        ) in buffer_requests:
             pool_ptrs, pool_sizes = self._build_pool_buffer_meta(
                 host_pool=host_pool,
                 host_indices=host_indices,
                 key_strs=key_strs,
                 key_multiplier=key_multiplier,
+                chunk_spans=chunk_spans,
                 exist_states=(
                     exist_result[start : start + len(key_strs)]
                     if exist_result is not None
@@ -1758,6 +1788,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             io_results = self._get_batch_zero_copy_impl(
                 all_key_strs, all_ptrs, all_sizes
             )
+            if self.unified_suffixes is not None:
+                # Mooncake succeeds when reading a shorter object into a larger buffer;
+                # reject short reads so the rest of the chunk span never keeps stale bytes.
+                io_results = [
+                    result if result == size else -1
+                    for result, size in zip(io_results, all_sizes)
+                ]
 
         results: dict = {}
         for name, key_multiplier, start, end in prepared:
@@ -1775,6 +1812,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         key_strs: List[str],
         key_multiplier: int,
         exist_states: Optional[List[int]],
+        chunk_spans: Optional[List[Tuple[int, int]]] = None,
     ) -> Tuple[List[Any], List[Any]]:
         # Only pages the store is missing need per-layer addresses. Zero
         # placeholders keep result and group offsets aligned for the rest.
@@ -1808,6 +1846,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         selected_keys = [key_strs[i] for i in object_indices]
         ptr_list, element_size_list = host_pool.get_page_buffer_meta(host_indices)
+        if chunk_spans is not None:
+            # One run per page block; each unified chunk is a span of it.
+            element_size_list = [length for _ in ptr_list for _, length in chunk_spans]
+            ptr_list = [
+                page_ptr + offset for page_ptr in ptr_list for offset, _ in chunk_spans
+            ]
         if len(ptr_list) != len(selected_keys):
             ptr_list, element_size_list = self._pack_multi_buffer_meta(
                 selected_keys, ptr_list, element_size_list

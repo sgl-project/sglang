@@ -75,6 +75,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
 )
 from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -1409,6 +1410,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             forward_batch.global_num_tokens_for_logprob_cpu = [num_tokens] * num_ranks
         return forward_batch, pp_proxy_tensors
 
+    @mark_stage(Stage.GRAPHS)
     def capture(self) -> None:
         # Foundry: SAVE archives the graphs this loop captures, LOAD restores them.
         with (
