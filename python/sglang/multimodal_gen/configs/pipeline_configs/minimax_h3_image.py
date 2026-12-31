@@ -259,10 +259,13 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
                 raise ValueError(f"MiniMax H3 image requires {name}=1")
         # tp_size and ulysses_degree * ring_degree stay with the DiT's own
         # head/alignment admission checks; Ring's FA requirement is checked above.
-        if server_args.kv_gather_degree > 1 and not server_args.sp_split_auto:
+        if server_args.kv_gather_degree > 1 and not (
+            server_args.sp_split_auto
+            and server_args.ulysses_degree == server_args.sp_degree
+        ):
             # The auto-assigned sp_degree=2 alias is fine: the H3 DiT exchanges
             # sequence shards with its own Ulysses all-to-all and never takes
-            # the K/V-gather path, so an explicit request for it cannot be met.
+            # the K/V-gather path, so an explicit or 2D request cannot be met.
             raise ValueError(
                 "MiniMax H3 image does not implement K/V-gather sequence "
                 "parallelism; use --ulysses-degree (or --ring-degree) instead"

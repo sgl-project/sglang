@@ -29,10 +29,15 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 
 
-def _tiny():
+def _tiny(
+    *,
+    num_layers: int = 2,
+    mm_layers: tuple[int, ...] = (0,),
+    moe_layers: tuple[int, ...] = (1,),
+):
     return Magi2BaseConfig(
         arch_config=Magi2BaseArchConfig(
-            num_layers=2,
+            num_layers=num_layers,
             hidden_size=64,
             num_attention_heads=4,
             num_query_groups=2,
@@ -41,8 +46,8 @@ def _tiny():
             audio_in_channels=8,
             text_in_channels=12,
             time_channel_dim=8,
-            mm_layers=(0,),
-            moe_layers=(1,),
+            mm_layers=mm_layers,
+            moe_layers=moe_layers,
             dense_intermediate_size=32,
             split_merge_intermediate_size=96,
             moe_num_heads=2,
@@ -2359,3 +2364,1189 @@ def test_magi2_sink_perm_head_gate_bitexact(use_perm, strided_lse, valid_total):
         apply_sigmoid=True,
     )
     assert torch.equal(got, ref)
+
+
+def _build_inline_magi2_base_pipeline(
+    tmp_path,
+    *,
+    num_layers: int = 2,
+    mm_layers: tuple[int, ...] = (0,),
+    moe_layers: tuple[int, ...] = (1,),
+    lora_merge_mode: str = "auto",
+    device: torch.device | None = None,
+    subdir: str = "ckpt",
+):
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.pipelines.magi2_base import Magi2BasePipeline
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+    class _InlineMagi2BasePipeline(Magi2BasePipeline):
+        def create_pipeline_stages(self, server_args):
+            return None
+
+    cfg = _tiny(num_layers=num_layers, mm_layers=mm_layers, moe_layers=moe_layers)
+    ckpt_dir = tmp_path / subdir
+    ckpt_dir.mkdir(exist_ok=True)
+    save_file(_weights(cfg), str(ckpt_dir / "model.safetensors"))
+    target_device = device or torch.device("cpu")
+    model = loader.load_magi2_base_dit(
+        component_path=str(ckpt_dir), config=cfg, device=target_device
+    )
+    pipeline_cfg = Magi2BasePipelineConfig(dit_config=cfg)
+    server_args = ServerArgs(
+        model_path=str(ckpt_dir),
+        pipeline_config=pipeline_cfg,
+        num_gpus=1,
+        lora_merge_mode=lora_merge_mode,
+        dit_layerwise_offload=True,
+        dit_offload_prefetch_size=1,
+        dit_layerwise_resident_layers=0.0,
+        pin_cpu_memory=False,
+    )
+    pipeline = _InlineMagi2BasePipeline(
+        model_path=str(ckpt_dir),
+        server_args=server_args,
+        required_config_modules=["transformer"],
+        loaded_modules={"transformer": model},
+    )
+    pipeline.device = target_device
+    return pipeline, model, cfg, server_args
+
+
+def _make_layer_lora_tensors(
+    key: str,
+    layer,
+    gen: torch.Generator,
+    *,
+    rank: int = 4,
+    scale: float = 0.2,
+) -> dict[str, torch.Tensor]:
+    out_f = layer.out_features * getattr(layer, "num_modality", 1)
+    return {
+        f"{key}.lora_A.weight": torch.randn(
+            (rank, layer.in_features), generator=gen, dtype=torch.float32
+        )
+        * scale,
+        f"{key}.lora_B.weight": torch.randn(
+            (out_f, rank), generator=gen, dtype=torch.float32
+        )
+        * scale,
+    }
+
+
+def _save_single_layer_lora(
+    path,
+    key: str,
+    layer,
+    gen: torch.Generator,
+    *,
+    rank: int = 4,
+    scale: float = 0.2,
+) -> str:
+    save_file(
+        _make_layer_lora_tensors(key, layer, gen, rank=rank, scale=scale),
+        str(path),
+    )
+    return str(path)
+
+
+def _configure_layerwise_offload_for_test(
+    monkeypatch, model, server_args, *, pin_budget=None, component_name=None
+):
+    """Enable layerwise offload on real CUDA/ROCm, or CPU fake-device when CPU-only."""
+    if not torch.cuda.is_available():
+        from contextlib import nullcontext
+
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+            manager as lw_manager,
+        )
+
+        def _noop(*_a, **_kw):
+            return None
+
+        def _fake_stream():
+            return SimpleNamespace(wait_stream=_noop, wait_event=_noop)
+
+        def _fake_event():
+            return SimpleNamespace(record=_noop, synchronize=_noop)
+
+        fake_dev = SimpleNamespace(
+            Stream=_fake_stream,
+            Event=_fake_event,
+            synchronize=_noop,
+            empty_cache=_noop,
+            is_available=lambda: True,
+            current_device=lambda: 0,
+            current_stream=_fake_stream,
+            stream=lambda _s: nullcontext(),
+        )
+        monkeypatch.setattr(lw_manager.torch, "get_device_module", lambda: fake_dev)
+        monkeypatch.setattr(lw_manager.current_platform, "device_type", "cpu")
+    model.configure_layerwise_offload(
+        server_args, pin_budget=pin_budget, component_name=component_name
+    )
+    return model.layerwise_offload_managers[0]
+
+
+def _rand_split_lora_ab(arch, gen, device, *, rank: int = 4, scale: float = 0.25):
+    lora_a = torch.randn((rank, arch.hidden_size), generator=gen, dtype=torch.bfloat16)
+    lora_b = torch.randn(
+        (arch.split_merge_intermediate_size, rank), generator=gen, dtype=torch.bfloat16
+    )
+    return (lora_a * scale).to(device), (lora_b * scale).to(device)
+
+
+def _ipc_split_lora(
+    updater, block_idx: int, lora_a, lora_b, *, rank: int = 4, shared_group=None
+):
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        LORA_MERGE_WEIGHT_UPDATE_MODE,
+    )
+
+    key = f"block.layers.{block_idx}.mlp.split_linear"
+    kwargs = {"shared_group": shared_group} if shared_group is not None else {}
+    return updater.update_weights_from_tensor(
+        named_tensors=[
+            (f"{key}.lora_A.weight", lora_a),
+            (f"{key}.lora_B.weight", lora_b),
+        ],
+        target_modules=["transformer"],
+        weight_update_mode=LORA_MERGE_WEIGHT_UPDATE_MODE,
+        lora_alpha=rank,
+        lora_rank=rank,
+        **kwargs,
+    )
+
+
+def _setup_startup_layerwise_lora(tmp_path, *, seed: int, pin_cpu_memory: bool = False):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    pipeline, model, cfg, server_args = _build_inline_magi2_base_pipeline(
+        tmp_path, lora_merge_mode="merge", device=torch.device("cpu")
+    )
+    server_args.pin_cpu_memory = pin_cpu_memory
+    gen = torch.Generator().manual_seed(seed)
+    x_cpu = torch.randn(
+        (4, cfg.arch_config.hidden_size), generator=gen, dtype=torch.bfloat16
+    )
+    ids_cpu = torch.tensor([0, 0, 1, 2], dtype=torch.long)
+    pipeline.convert_to_lora_layers()
+    qkv = pipeline.lora_layers["blocks.1.attention.linear_qkv"]
+    path_a = _save_single_layer_lora(
+        tmp_path / "startup_a.safetensors",
+        "block.layers.1.attention.linear_qkv",
+        qkv,
+        torch.Generator().manual_seed(seed + 1),
+        scale=0.25,
+    )
+    with torch.inference_mode():
+        base_out_cpu = qkv(x_cpu, ids_cpu).clone()
+    return (
+        device,
+        pipeline,
+        model,
+        server_args,
+        qkv,
+        path_a,
+        x_cpu,
+        ids_cpu,
+        base_out_cpu,
+    )
+
+
+def test_magi2_base_non_expert_lora_merged_vs_dynamic_and_expert_rejection(tmp_path):
+    """Non-expert MAGI-2 LoRA must match between merge and dynamic modes and reject MoE experts."""
+    from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+        Magi2ModalityLinearWithLoRA,
+    )
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        WeightsUpdater,
+    )
+
+    pipeline, model, cfg, _ = _build_inline_magi2_base_pipeline(tmp_path)
+    pipeline.convert_to_lora_layers()
+
+    # Every non-expert linear is wrapped; MoE router/experts are strictly excluded.
+    wrapped = set(pipeline.lora_layers)
+    assert not any(".moe_mlp." in name for name in wrapped)
+    expected_targets = {
+        "blocks.0.attention.linear_qkv",
+        "blocks.0.attention.linear_g",
+        "blocks.0.attention.linear_proj",
+        "blocks.0.mhc_attn.proj",
+        "blocks.0.mlp.gate_up_proj",
+        "blocks.0.mlp.down_proj",
+        "blocks.1.attention.linear_qkv",
+        "blocks.1.mlp.split_linear",
+        "blocks.1.mlp.merge_linear",
+        "blocks.1.mlp.shared_gate_up_proj",
+        "blocks.1.mlp.shared_down_proj",
+        "blocks.1.mlp.modality_gate_up_proj",
+        "blocks.1.mlp.modality_down_proj",
+        "pre_adapter.video_embedder",
+        "post_adapter.final_linear_video",
+    }
+    assert expected_targets <= wrapped
+    assert isinstance(
+        pipeline.lora_layers["blocks.0.attention.linear_qkv"],
+        Magi2ModalityLinearWithLoRA,
+    )
+
+    gen = torch.Generator().manual_seed(77)
+    rank = 4
+    alpha = 8
+    raw_lora: dict[str, torch.Tensor] = {}
+    for target in sorted(expected_targets):
+        layer = pipeline.lora_layers[target]
+        in_f = layer.in_features
+        out_f = layer.out_features * getattr(layer, "num_modality", 1)
+        src_key = target.replace("blocks.", "block.layers.", 1)
+        raw_lora[f"base_model.model.{src_key}.lora_A.default.weight"] = (
+            torch.randn((rank, in_f), generator=gen, dtype=torch.float32) * 0.1
+        )
+        raw_lora[f"base_model.model.{src_key}.lora_B.default.weight"] = (
+            torch.randn((out_f, rank), generator=gen, dtype=torch.float32) * 0.1
+        )
+        raw_lora[f"base_model.model.{src_key}.alpha"] = torch.tensor(float(alpha))
+    adapter_path = tmp_path / "magi2_non_expert_lora.safetensors"
+    save_file(raw_lora, str(adapter_path))
+
+    arch = cfg.arch_config
+    ids = torch.tensor([0, 0, 1, 1, 2, 2], dtype=torch.long)
+    x_bf16 = torch.randn((6, arch.hidden_size), generator=gen, dtype=torch.bfloat16)
+    x_q_out = torch.randn(
+        (6, arch.num_attention_heads * arch.head_dim),
+        generator=gen,
+        dtype=torch.bfloat16,
+    )
+    streams = torch.randn(
+        (6, arch.num_stream, arch.hidden_size), generator=gen, dtype=torch.bfloat16
+    )
+    x_vid = torch.randn(
+        (6, arch.num_channels_latents), generator=gen, dtype=torch.float32
+    )
+    x_post = torch.randn(
+        (6, arch.num_stream * arch.hidden_size), generator=gen, dtype=torch.float32
+    )
+
+    def _run_probe(runtime_scale: float = 1.0) -> dict[str, torch.Tensor]:
+        batch = SimpleNamespace(
+            sampling_params=SimpleNamespace(quality="lossless"),
+            runtime_lora_scale=runtime_scale,
+            extra={},
+        )
+        with (
+            torch.inference_mode(),
+            set_forward_context(0, None, forward_batch=batch, quality="lossless"),
+        ):
+            b0, b1 = model.blocks[0], model.blocks[1]
+            return {
+                "b0_qkv": b0.attention.linear_qkv(x_bf16, ids),
+                "b0_g": b0.attention._eval_gate(x_bf16, ids, apply_sigmoid=True),
+                "b0_proj": b0.attention.linear_proj(x_q_out, ids),
+                "b0_hc": b0.mhc_attn(streams, ids, lambda h, _ids: h),
+                "b0_dense": b0.mlp(x_bf16, ids),
+                "b1_qkv": b1.attention.linear_qkv(x_bf16, ids),
+                "b1_moe": b1.mlp(x_bf16, ids),
+                "pre_vid": model.pre_adapter.video_embedder(x_vid),
+                "post_vid": model.post_adapter.final_linear_video(x_post),
+            }
+
+    base_out = _run_probe()
+
+    pipeline.set_lora(
+        "test",
+        str(adapter_path),
+        strength=0.75,
+        merge_mode="merge",
+        cache_merged=False,
+    )
+    merged_out = _run_probe()
+
+    pipeline.set_lora(
+        "test",
+        str(adapter_path),
+        strength=0.75,
+        merge_mode="dynamic",
+        cache_merged=False,
+    )
+    dynamic_out = _run_probe()
+    zero_scale_out = _run_probe(runtime_scale=0.0)
+
+    for key in base_out:
+        assert not torch.allclose(
+            merged_out[key], base_out[key], atol=1e-4, rtol=1e-4
+        ), key
+        torch.testing.assert_close(
+            dynamic_out[key].float(),
+            merged_out[key].float(),
+            rtol=2e-2,
+            atol=2e-2,
+            msg=f"merged vs dynamic mismatch on {key}",
+        )
+        torch.testing.assert_close(zero_scale_out[key], base_out[key], rtol=0, atol=0)
+
+    pipeline.set_lora(
+        "test",
+        str(adapter_path),
+        strength=0.75,
+        merge_mode="merge",
+        cache_merged=False,
+    )
+    pipeline.unmerge_lora_weights()
+    restored_out = _run_probe()
+    for key in base_out:
+        torch.testing.assert_close(restored_out[key], base_out[key], rtol=0, atol=0)
+
+    # Expert and router LoRA targets must be rejected loudly in both serving and RL IPC.
+    bad_path = tmp_path / "bad_expert_lora.safetensors"
+    save_file(
+        {
+            "block.layers.1.mlp.moe_mlp.experts.lora_A.weight": torch.zeros((2, 32)),
+            "block.layers.1.mlp.moe_mlp.experts.lora_B.weight": torch.zeros((32, 2)),
+        },
+        str(bad_path),
+    )
+    with pytest.raises(ValueError, match="non-expert layers only"):
+        pipeline.set_lora(
+            "bad", str(bad_path), merge_mode="dynamic", cache_merged=False
+        )
+
+    # Post-training IPC LoRA update accepts official block.layers.* non-expert keys
+    # and rejects expert targets before mutating weights.
+    updater = WeightsUpdater(pipeline)
+    ok_bad, msg_bad = updater._update_lora_from_tensor(
+        named_tensors=[
+            ("block.layers.1.mlp.moe_mlp.router.lora_A.weight", torch.zeros((2, 48))),
+            ("block.layers.1.mlp.moe_mlp.router.lora_B.weight", torch.zeros((4, 2))),
+        ],
+        load_format=None,
+        target_modules=["transformer"],
+        lora_alpha=4,
+        lora_rank=2,
+    )
+    assert not ok_bad and "non-expert layers only" in msg_bad
+
+    ok_ipc, _ = updater._update_lora_from_tensor(
+        named_tensors=[
+            (
+                "block.layers.1.mlp.split_linear.lora_A.weight",
+                raw_lora[
+                    "base_model.model.block.layers.1.mlp.split_linear.lora_A.default.weight"
+                ],
+            ),
+            (
+                "block.layers.1.mlp.split_linear.lora_B.weight",
+                raw_lora[
+                    "base_model.model.block.layers.1.mlp.split_linear.lora_B.default.weight"
+                ],
+            ),
+        ],
+        load_format=None,
+        target_modules=["transformer"],
+        lora_alpha=alpha,
+        lora_rank=rank,
+    )
+    assert ok_ipc
+    ipc_out = _run_probe()
+    assert not torch.allclose(
+        ipc_out["b1_moe"], base_out["b1_moe"], atol=1e-4, rtol=1e-4
+    )
+
+
+def test_magi2_modality_lora_tp_sharding_and_quantized_guards():
+    """TP-sharded Magi2ModalityLinearWithLoRA matches unsharded output; FP8 stays dynamic-only."""
+    from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        Magi2ModalityLinear,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_denoising import (
+        Magi2BaseDenoisingStage,
+    )
+
+    gen = torch.Generator().manual_seed(101)
+    in_f, rank, tp_size = 16, 4, 2
+    parts = (8, 4, 4)  # local Q, K, V widths -> full per-modality out = 32
+    local_out, full_out = sum(parts), tp_size * sum(parts)
+    ids = torch.tensor([0, 0, 1, 2, 2], dtype=torch.long)
+    x = torch.randn((5, in_f), generator=gen, dtype=torch.float32)
+
+    # Column-parallel TP=2 parity for both multi-modality (3) and shared (1) projections,
+    # covering 2-D PEFT and 3-D per-modality LoRA in merged and dynamic modes.
+    ref_lora = None
+    for num_mod in (3, 1):
+        full_w = torch.randn(
+            (num_mod * full_out, in_f), generator=gen, dtype=torch.float32
+        )
+        ref_lin = Magi2ModalityLinear(in_f, full_out, num_modality=num_mod)
+        ref_lin.weight.data.copy_(full_w)
+        cur_ref = wrap_with_lora_layer(ref_lin, lora_rank=rank, lora_alpha=rank * 2)
+        if num_mod == 3:
+            ref_lora = cur_ref
+        sharded_loras = []
+        full_w_3d = full_w.view(num_mod, full_out, in_f)
+        for tp_rank in range(tp_size):
+            lin = Magi2ModalityLinear(in_f, local_out, num_modality=num_mod)
+            lin._tp_shard_spec = (tp_size, tp_rank, parts)
+            chunks = [
+                s.chunk(tp_size, dim=1)[tp_rank]
+                for s in full_w_3d.split([tp_size * p for p in parts], dim=1)
+            ]
+            lin.weight.data.copy_(torch.cat(chunks, dim=1).reshape(-1, in_f))
+            sharded_loras.append(
+                wrap_with_lora_layer(lin, lora_rank=rank, lora_alpha=rank * 2)
+            )
+        a_2d = torch.randn((rank, in_f), generator=gen, dtype=torch.float32) * 0.2
+        b_2d = (
+            torch.randn((num_mod * full_out, rank), generator=gen, dtype=torch.float32)
+            * 0.2
+        )
+        a_3d = (
+            a_2d.unsqueeze(0)
+            if num_mod == 1
+            else torch.randn((num_mod, rank, in_f), generator=gen, dtype=torch.float32)
+            * 0.2
+        )
+        b_3d = (
+            b_2d.unsqueeze(0)
+            if num_mod == 1
+            else torch.randn(
+                (num_mod, full_out, rank), generator=gen, dtype=torch.float32
+            )
+            * 0.2
+        )
+        mod_arg = ids if num_mod > 1 else None
+        for lora_a, lora_b in ((a_2d, b_2d), (a_3d, b_3d)):
+            for merge in (True, False):
+                cur_ref.set_lora_weights(
+                    lora_a,
+                    lora_b,
+                    strength=0.6,
+                    clear_existing=True,
+                    merge_weights=merge,
+                )
+                ref_y = cur_ref(x, mod_arg)
+                rank_ys = []
+                for sh in sharded_loras:
+                    sh.set_lora_weights(
+                        lora_a,
+                        lora_b,
+                        strength=0.6,
+                        clear_existing=True,
+                        merge_weights=merge,
+                    )
+                    rank_ys.append(sh(x, mod_arg))
+                reassembled = torch.cat(
+                    [
+                        torch.cat(
+                            [ry.split(parts, dim=-1)[sec] for ry in rank_ys], dim=-1
+                        )
+                        for sec in range(len(parts))
+                    ],
+                    dim=-1,
+                )
+                torch.testing.assert_close(reassembled, ref_y, rtol=1e-5, atol=1e-5)
+
+    # Row-parallel linear_proj / down_proj TP=2 parity with output_offset.
+    num_mod, full_row_in, row_out = 3, 16, 12
+    local_row_in = full_row_in // tp_size
+    x_row = torch.randn((5, full_row_in), generator=gen, dtype=torch.float32)
+    row_w = torch.randn(
+        (num_mod * row_out, full_row_in), generator=gen, dtype=torch.float32
+    )
+    row_a = torch.randn((rank, full_row_in), generator=gen, dtype=torch.float32) * 0.2
+    row_b = (
+        torch.randn((num_mod * row_out, rank), generator=gen, dtype=torch.float32) * 0.2
+    )
+    row_off = (
+        torch.randn((num_mod * row_out,), generator=gen, dtype=torch.float32) * 0.1
+    )
+    ref_row = wrap_with_lora_layer(
+        Magi2ModalityLinear(full_row_in, row_out, num_modality=num_mod),
+        lora_rank=rank,
+        lora_alpha=rank,
+    )
+    ref_row.base_layer.weight.data.copy_(row_w)
+    row_shards = []
+    for tp_rank in range(tp_size):
+        lin = Magi2ModalityLinear(local_row_in, row_out, num_modality=num_mod)
+        lin._tp_shard_spec = (tp_size, tp_rank, ())
+        lin.weight.data.copy_(row_w.chunk(tp_size, dim=1)[tp_rank])
+        row_shards.append(wrap_with_lora_layer(lin, lora_rank=rank, lora_alpha=rank))
+    for merge in (True, False):
+        ref_row.set_lora_weights(
+            row_a,
+            row_b,
+            output_offset=row_off,
+            clear_existing=True,
+            merge_weights=merge,
+        )
+        ref_y = ref_row(x_row, ids)
+        partials = []
+        for r, sh in enumerate(row_shards):
+            sh.set_lora_weights(
+                row_a,
+                row_b,
+                output_offset=row_off,
+                clear_existing=True,
+                merge_weights=merge,
+            )
+            partials.append(sh(x_row.chunk(tp_size, dim=-1)[r], ids))
+        torch.testing.assert_close(sum(partials), ref_y, rtol=1e-5, atol=1e-5)
+
+    # Multi-LoRA stacked dynamic vs merged parity on multi-modality layer.
+    for idx, strength in enumerate((0.7, 0.4)):
+        ref_lora.set_lora_weights(
+            torch.randn((rank, in_f), generator=gen, dtype=torch.float32) * 0.1,
+            torch.randn((num_mod * full_out, rank), generator=gen, dtype=torch.float32)
+            * 0.1,
+            strength=strength,
+            clear_existing=idx == 0,
+            merge_weights=False,
+        )
+    multi_dyn = ref_lora(x, ids)
+    ref_lora.merge_lora_weights()
+    torch.testing.assert_close(multi_dyn, ref_lora(x, ids), rtol=1e-5, atol=1e-5)
+    ref_lora.unmerge_lora_weights()
+
+    # Pre-mutation callback (QKV subgroup unpermute) + FP8 dynamic-only + BCG guard.
+    mutate_calls = 0
+
+    def _on_mutate():
+        nonlocal mutate_calls
+        mutate_calls += 1
+
+    plain = Magi2ModalityLinear(16, 16, num_modality=1)
+    plain.weight.data.normal_()
+    plain._pre_weight_mutate = _on_mutate
+    wrapped = wrap_with_lora_layer(plain, lora_rank=2, lora_alpha=2)
+    a2, b2 = torch.randn((2, 16)), torch.randn((16, 2))
+
+    def _can_bcg(m):
+        return Magi2BaseDenoisingStage._can_use_bcg(
+            m,
+            step_plan=object(),
+            enable_breakable_cuda_graph=True,
+            rollout=False,
+            quality="lossless",
+            cache_dit_enabled=False,
+            device=torch.device("cpu"),
+        )
+
+    wrapped.set_lora_weights(a2, b2, merge_weights=True, clear_existing=True)
+    assert mutate_calls >= 1 and _can_bcg(wrapped)
+    wrapped.set_lora_weights(a2, b2, merge_weights=False, clear_existing=True)
+    assert not _can_bcg(wrapped)
+
+    fp8_lin = Magi2ModalityLinear(16, 16, num_modality=1)
+    fp8_lin._w_fp8 = (torch.empty((1, 16, 16)), torch.ones((1, 1, 16)))
+    fp8_lora = wrap_with_lora_layer(fp8_lin, lora_rank=2, lora_alpha=2)
+    assert (
+        fp8_lora.can_merge_base_weight is False
+        and fp8_lora.merge_rounding_norms() is None
+    )
+    with pytest.raises(ValueError, match="dynamic mode"):
+        fp8_lora.set_lora_weights(a2, b2, merge_weights=True, clear_existing=True)
+    with patch.object(
+        fp8_lin, "forward_prequant_fp8_col_slice", return_value=torch.zeros((2, 4))
+    ) as col_slice_mock:
+        out_inactive = fp8_lora.forward_prequant_fp8_col_slice(
+            torch.zeros((2, 16)), torch.ones((2, 1)), 0, 4
+        )
+        assert out_inactive.shape == (2, 4) and col_slice_mock.call_count == 1
+    fp8_lora.set_lora_weights(a2, b2, merge_weights=False, clear_existing=True)
+    assert fp8_lora.lora_active and not fp8_lora.merged
+    with pytest.raises(RuntimeError, match="has_active_lora_delta"):
+        fp8_lora.forward_prequant_fp8_col_slice(
+            torch.zeros((2, 16)), torch.ones((2, 1)), 0, 4
+        )
+
+
+def test_magi2_two_stage_lora_resolves_compatible_stage(tmp_path):
+    """Two-stage Magi2Pipeline resolves stages by shape, clears omitted stages on target='all',
+    routes disjoint mixed adapters without dropping pairs, and rejects conflicting/ambiguous files."""
+    from sglang.multimodal_gen.configs.models.dits.magi2 import (
+        Magi2PreviewArchConfig,
+        Magi2PreviewConfig,
+        Magi2RefinerArchConfig,
+        Magi2RefinerConfig,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2PipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+        resolve_magi2_lora_target_modules,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.magi2_preview import (
+        Magi2PreviewDiT,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
+        Magi2BlockGridAttention,
+        Magi2RefinerDiT,
+    )
+    from sglang.multimodal_gen.runtime.pipelines.magi2 import Magi2Pipeline
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+    class _InlineMagi2Pipeline(Magi2Pipeline):
+        def create_pipeline_stages(self, server_args):
+            return None
+
+    # Preview has 3 layers (blocks 1..2 MoE) and Refiner has 2 dense layers, matching
+    # the real Preview (40 layers, MoE at block 2) vs Refiner (30 layers, dense at block 2).
+    preview_cfg = Magi2PreviewConfig(
+        arch_config=Magi2PreviewArchConfig(
+            num_layers=3,
+            hidden_size=32,
+            head_dim=16,
+            num_attention_heads=2,
+            num_channels_latents=4,
+            num_stream=2,
+            mm_layers=(0,),
+            dense_intermediate_size=32,
+            moe_num_heads=2,
+            moe_num_experts=4,
+            moe_top_k=2,
+            moe_expert_intermediate_size=16,
+            moe_shared_expert_intermediate_size=16,
+            moe_modality_expert_intermediate_size=16,
+            sink_token_num=1,
+            rope_bands=2,
+            rotary_dim=12,
+            time_channel_dim=8,
+            video_in_channels=4,
+            audio_in_channels=8,
+            text_in_channels=12,
+        )
+    )
+    refiner_cfg = Magi2RefinerConfig(
+        arch_config=Magi2RefinerArchConfig(
+            num_layers=2,
+            hidden_size=48,
+            head_dim=16,
+            num_attention_heads=3,
+            num_query_groups=1,
+            num_channels_latents=4,
+            mm_layers=(0,),
+            ffn_hidden_size=32,
+            rope_bands=2,
+            rotary_dim=12,
+            video_in_channels=4,
+            audio_in_channels=8,
+            text_in_channels=12,
+        )
+    )
+    gen = torch.Generator().manual_seed(202)
+    preview = Magi2PreviewDiT(preview_cfg).to(dtype=torch.bfloat16)
+    refiner = Magi2RefinerDiT(
+        refiner_cfg,
+        attention=Magi2BlockGridAttention(
+            num_heads=3, head_dim=16, num_kv_heads=1, dense_fallback=True
+        ),
+    ).to(dtype=torch.bfloat16)
+    for model in (preview, refiner):
+        for p in model.parameters():
+            p.data.copy_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.05)
+
+    pipeline_cfg = Magi2PipelineConfig(
+        dit_config=preview_cfg, refiner_dit_config=refiner_cfg, enable_refiner=True
+    )
+    server_args = ServerArgs(
+        model_path=str(tmp_path),
+        pipeline_config=pipeline_cfg,
+        num_gpus=1,
+        attention_backend="fa",
+        lora_merge_mode="auto",
+    )
+    pipeline = _InlineMagi2Pipeline(
+        model_path=str(tmp_path),
+        server_args=server_args,
+        required_config_modules=["transformer", "transformer_2"],
+        loaded_modules={"transformer": preview, "transformer_2": refiner},
+    )
+    pipeline.device = torch.device("cpu")
+    pipeline.convert_to_lora_layers()
+
+    # Same layer name (blocks.0.attention.linear_qkv) exists on both stages with
+    # incompatible widths (32 vs 48), mirroring real MAGI-2 Preview (3072) vs Refiner (4096).
+    prev_qkv = preview.blocks[0].attention.linear_qkv
+    prev_b1_split = preview.blocks[1].mlp.split_linear
+    prev_b2_qkv = preview.blocks[2].attention.linear_qkv
+    ref_qkv = refiner.blocks[0].attention.linear_qkv
+    ref_b1_up = refiner.blocks[1].mlp.up_gate_proj
+    prev_path = _save_single_layer_lora(
+        tmp_path / "preview_qkv_lora.safetensors",
+        "block.layers.0.attention.linear_qkv",
+        prev_qkv,
+        gen,
+    )
+    ref_path = _save_single_layer_lora(
+        tmp_path / "refiner_qkv_lora.safetensors",
+        "block.layers.0.attention.linear_qkv",
+        ref_qkv,
+        gen,
+    )
+
+    ids = torch.tensor([0, 1, 2], dtype=torch.long)
+    x_prev = torch.randn((3, 32), generator=gen, dtype=torch.bfloat16)
+    x_ref = torch.randn((3, 48), generator=gen, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        prev_base = prev_qkv(x_prev, ids)
+        prev_b2_base = prev_b2_qkv(x_prev)
+        ref_base = ref_qkv(x_ref, ids)
+        ref_b1_up_base = ref_b1_up(x_ref)
+
+    # Default target="all" + auto mode routes Preview adapter to transformer only.
+    pipeline.set_lora("prev", str(prev_path), merge_mode="auto", cache_merged=False)
+    assert pipeline.is_lora_set("transformer")
+    assert not pipeline.is_lora_set("transformer_2")
+    with torch.inference_mode():
+        assert not torch.allclose(prev_qkv(x_prev, ids), prev_base, atol=1e-4)
+        torch.testing.assert_close(ref_qkv(x_ref, ids), ref_base, rtol=0, atol=0)
+
+    # Explicit mismatched stage fails before mutating either transformer or caches.
+    with pytest.raises(
+        ValueError, match="incompatible with MAGI-2 target 'transformer_2'"
+    ):
+        pipeline.set_lora(
+            "bad_ref",
+            str(prev_path),
+            target="transformer_2",
+            merge_mode="auto",
+            cache_merged=False,
+        )
+    assert "bad_ref" not in pipeline.lora_adapters
+    assert not pipeline.is_lora_set("transformer_2")
+
+    # Switching from Preview to Refiner with default target="all" must clear Preview
+    # back to exact base output in both merged ("auto") and dynamic modes.
+    for mode in ("auto", "dynamic"):
+        pipeline.set_lora("prev", str(prev_path), merge_mode=mode, cache_merged=False)
+        pipeline.set_lora("ref", str(ref_path), merge_mode=mode, cache_merged=False)
+        assert not pipeline.is_lora_set("transformer")
+        assert not pipeline.is_lora_effective("transformer")
+        assert pipeline.is_lora_set("transformer_2")
+        with torch.inference_mode():
+            torch.testing.assert_close(prev_qkv(x_prev, ids), prev_base, rtol=0, atol=0)
+            assert not torch.allclose(ref_qkv(x_ref, ids), ref_base, atol=1e-4)
+
+    # Explicit single-stage target preserves the other stage's active adapter.
+    pipeline.set_lora(
+        "prev", str(prev_path), target="transformer", merge_mode="dynamic"
+    )
+    pipeline.set_lora(
+        "ref", str(ref_path), target="transformer_2", merge_mode="dynamic"
+    )
+    assert pipeline.is_lora_set("transformer") and pipeline.is_lora_set("transformer_2")
+    with torch.inference_mode():
+        assert not torch.allclose(prev_qkv(x_prev, ids), prev_base, atol=1e-4)
+        assert not torch.allclose(ref_qkv(x_ref, ids), ref_base, atol=1e-4)
+
+    # Disjoint mixed-stage file (2 Preview-only pairs + 1 Refiner-only pair) must route
+    # both stages instead of picking Preview 2-to-1 and silently dropping Refiner.
+    disjoint_path = tmp_path / "disjoint_mixed_lora.safetensors"
+    save_file(
+        {
+            **_make_layer_lora_tensors(
+                "block.layers.1.mlp.split_linear", prev_b1_split, gen, scale=0.25
+            ),
+            **_make_layer_lora_tensors(
+                "block.layers.2.attention.linear_qkv", prev_b2_qkv, gen, scale=0.25
+            ),
+            **_make_layer_lora_tensors(
+                "block.layers.1.mlp.up_gate_proj", ref_b1_up, gen, scale=0.25
+            ),
+        },
+        str(disjoint_path),
+    )
+    pipeline.set_lora(
+        "mixed_disjoint",
+        str(disjoint_path),
+        target="all",
+        merge_mode="dynamic",
+        cache_merged=False,
+    )
+    assert pipeline.cur_adapter_name["transformer"] == "mixed_disjoint"
+    assert pipeline.cur_adapter_name["transformer_2"] == "mixed_disjoint"
+    with torch.inference_mode():
+        assert not torch.allclose(prev_b2_qkv(x_prev), prev_b2_base, atol=1e-4)
+        assert not torch.allclose(ref_b1_up(x_ref), ref_b1_up_base, atol=1e-4)
+
+    # Conflicting mixed-stage file (Preview blocks.0 QKV + Refiner-only up_gate_proj)
+    # must be rejected before mutating either stage.
+    conflict_path = tmp_path / "conflict_mixed_lora.safetensors"
+    save_file(
+        {
+            **_make_layer_lora_tensors(
+                "block.layers.0.attention.linear_qkv", prev_qkv, gen, scale=0.25
+            ),
+            **_make_layer_lora_tensors(
+                "block.layers.1.mlp.up_gate_proj", ref_b1_up, gen, scale=0.25
+            ),
+        },
+        str(conflict_path),
+    )
+    with pytest.raises(ValueError, match="conflicting shapes"):
+        pipeline.set_lora(
+            "mixed_conflict",
+            str(conflict_path),
+            target="all",
+            merge_mode="dynamic",
+            cache_merged=False,
+        )
+    assert "mixed_conflict" not in pipeline.lora_adapters
+
+    # Overlapping pair matching both stages must fail explicitly even if one stage has
+    # more matched pairs (no count tie-breaking).
+    shared_a = torch.ones((2, 16), dtype=torch.float32)
+    shared_b = torch.ones((16, 2), dtype=torch.float32)
+    from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+
+    s1_layers = {
+        "shared": wrap_with_lora_layer(torch.nn.Linear(16, 16, bias=False)),
+        "only_s1": wrap_with_lora_layer(torch.nn.Linear(16, 16, bias=False)),
+    }
+    s2_layers = {
+        "shared": wrap_with_lora_layer(torch.nn.Linear(16, 16, bias=False)),
+    }
+    with pytest.raises(ValueError, match="overlapping layer"):
+        resolve_magi2_lora_target_modules(
+            {
+                "shared.lora_A": shared_a,
+                "shared.lora_B": shared_b,
+                "only_s1.lora_A": shared_a,
+                "only_s1.lora_B": shared_b,
+            },
+            "ambig",
+            "all",
+            [("transformer", s1_layers), ("transformer_2", s2_layers)],
+        )
+
+    # Multi-adapter target="all" routes both adapters to their respective stages.
+    pipeline.set_lora(
+        ["prev", "ref"],
+        [str(prev_path), str(ref_path)],
+        target="all",
+        merge_mode="dynamic",
+        cache_merged=False,
+    )
+    assert pipeline.cur_adapter_name["transformer"] == "prev"
+    assert pipeline.cur_adapter_name["transformer_2"] == "ref"
+
+    # Refiner retains IPC expert-layer validation.
+    with pytest.raises(ValueError, match="non-expert layers only"):
+        refiner.validate_lora_layers(["blocks.1.mlp.moe_mlp.router"])
+
+
+def test_magi2_ipc_dynamic_lora_takes_ownership_of_borrowed_storage(tmp_path):
+    """Mutating trainer IPC tensors after dynamic update must not change worker outputs."""
+    from sglang.multimodal_gen.runtime.post_training.weight_wire import SharedCudaWeight
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        WeightsUpdater,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    pipeline, _, cfg, _ = _build_inline_magi2_base_pipeline(
+        tmp_path, lora_merge_mode="dynamic", device=device
+    )
+    gen = torch.Generator().manual_seed(303)
+    arch = cfg.arch_config
+    src_a, src_b = _rand_split_lora_ab(arch, gen, device, scale=0.2)
+    x = torch.randn((4, arch.hidden_size), generator=gen, dtype=torch.bfloat16).to(
+        device
+    )
+    updater = WeightsUpdater(pipeline)
+
+    ok, msg = _ipc_split_lora(updater, 1, src_a, src_b)
+    assert ok, msg
+    layer = pipeline.lora_layers["blocks.1.mlp.split_linear"]
+    assert not layer.merged and layer.lora_active
+    assert layer.lora_A.data_ptr() != src_a.data_ptr()
+    assert layer.lora_B.data_ptr() != src_b.data_ptr()
+    with torch.inference_mode():
+        before = layer(x).clone()
+    src_a.fill_(99.0)
+    src_b.fill_(99.0)
+    with torch.inference_mode():
+        torch.testing.assert_close(layer(x), before, rtol=0, atol=0)
+
+    # Also guard rank-0 SharedCudaWeight whose materialize() returns the same-device handle.
+    src_a2, src_b2 = _rand_split_lora_ab(arch, gen, device, scale=0.2)
+    group = SimpleNamespace(
+        world_size=1, rank_in_group=0, cpu_group=None, broadcast=lambda _t: None
+    )
+    current_dev_patch = patch.object(
+        torch.cuda,
+        "current_device",
+        torch.cuda.current_device if torch.cuda.is_available() else (lambda: None),
+    )
+    with (
+        current_dev_patch,
+        patch(
+            "sglang.multimodal_gen.runtime.post_training.weight_wire._check_workers",
+            lambda *_a, **_kw: None,
+        ),
+    ):
+        ok2, msg2 = _ipc_split_lora(
+            updater,
+            1,
+            SharedCudaWeight(group, list(src_a2.shape), src_a2.dtype, src_a2, 0),
+            SharedCudaWeight(group, list(src_b2.shape), src_b2.dtype, src_b2, 1),
+            shared_group=group,
+        )
+    assert ok2, msg2
+    assert layer.lora_A.data_ptr() != src_a2.data_ptr()
+    assert layer.lora_B.data_ptr() != src_b2.data_ptr()
+    with torch.inference_mode():
+        before2 = layer(x).clone()
+    src_a2.fill_(-77.0)
+    src_b2.fill_(-77.0)
+    with torch.inference_mode():
+        torch.testing.assert_close(layer(x), before2, rtol=0, atol=0)
+
+
+def test_magi2_startup_merged_lora_unmerge_and_switch_after_layerwise_release(
+    tmp_path, monkeypatch
+):
+    """Startup --lora-path wrappers bound during layerwise configure must unmerge and switch after release."""
+    device, pipeline, model, server_args, qkv, path_a, x_cpu, ids_cpu, base_out_cpu = (
+        _setup_startup_layerwise_lora(tmp_path, seed=404)
+    )
+    path_b = _save_single_layer_lora(
+        tmp_path / "switch_b.safetensors",
+        "block.layers.1.attention.linear_qkv",
+        qkv,
+        torch.Generator().manual_seed(22),
+        scale=0.25,
+    )
+    pipeline.set_lora("ref_b", path_b, merge_mode="merge", cache_merged=False)
+    with torch.inference_mode():
+        expected_b_cpu = qkv(x_cpu, ids_cpu).clone()
+    pipeline.unmerge_lora_weights()
+
+    pipeline.set_lora("startup_a", path_a, merge_mode="merge", cache_merged=False)
+    assert qkv.merged
+    manager = _configure_layerwise_offload_for_test(monkeypatch, model, server_args)
+    pipeline.device = device
+    manager.release_all()
+    assert qkv.base_layer.weight.numel() == 1 and qkv.can_merge_base_weight is True
+    monkeypatch.setattr(
+        model,
+        "disable_offload",
+        lambda: pytest.fail("layerwise LoRA must not call disable_offload()"),
+    )
+
+    x_dev, ids_dev = x_cpu.to(device), ids_cpu.to(device)
+    pipeline.set_lora("switch_b", path_b, merge_mode="merge", cache_merged=False)
+    manager.prefetch_layer(1, non_blocking=False)
+    with torch.inference_mode():
+        torch.testing.assert_close(
+            qkv(x_dev, ids_dev).cpu(), expected_b_cpu, rtol=2e-2, atol=2e-2
+        )
+
+    manager.release_all()
+    assert qkv.base_layer.weight.numel() == 1
+    pipeline.unmerge_lora_weights()
+    manager.prefetch_layer(1, non_blocking=False)
+    with torch.inference_mode():
+        torch.testing.assert_close(
+            qkv(x_dev, ids_dev).cpu(), base_out_cpu, rtol=1e-2, atol=1e-2
+        )
+
+
+def test_magi2_ipc_lora_update_stays_layerwise_without_materializing_all_blocks(
+    tmp_path, monkeypatch
+):
+    """A 1-layer IPC LoRA update on an offloaded MAGI-2 DiT must not materialize all blocks."""
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        WeightsUpdater,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    pipeline, model, cfg, server_args = _build_inline_magi2_base_pipeline(
+        tmp_path,
+        num_layers=4,
+        mm_layers=(0,),
+        moe_layers=(1, 2, 3),
+        lora_merge_mode="merge",
+        device=torch.device("cpu"),
+    )
+    arch = cfg.arch_config
+    gen = torch.Generator().manual_seed(505)
+    x = torch.randn((4, arch.hidden_size), generator=gen, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        base_out = model.blocks[3].mlp.split_linear(x).clone()
+
+    assert not pipeline.lora_initialized
+    manager = _configure_layerwise_offload_for_test(monkeypatch, model, server_args)
+    pipeline.device = device
+    assert (
+        len(manager._gpu_layers) <= 1
+        and model.blocks[3].mlp.split_linear.weight.numel() == 1
+    )
+    monkeypatch.setattr(
+        model,
+        "disable_offload",
+        lambda: pytest.fail("IPC LoRA update must not disable layerwise offload"),
+    )
+    monkeypatch.setattr(
+        manager,
+        "load_all_layers",
+        lambda: pytest.fail("IPC LoRA update must not materialize all blocks"),
+    )
+
+    lora_a, lora_b = _rand_split_lora_ab(arch, gen, device)
+    updater = WeightsUpdater(pipeline)
+    for mode in ("merge", "dynamic"):
+        pipeline.server_args.lora_merge_mode = mode
+        ok, msg = _ipc_split_lora(updater, 3, lora_a, lora_b)
+        assert ok, msg
+        assert len(manager._gpu_layers) <= 1
+        assert model.blocks[1].mlp.split_linear.base_layer.weight.numel() == 1
+        assert model.blocks[2].mlp.split_linear.base_layer.weight.numel() == 1
+        manager.prefetch_layer(3, non_blocking=False)
+        with torch.inference_mode():
+            adapted = model.blocks[3].mlp.split_linear(x.to(device)).cpu()
+        assert not torch.allclose(adapted, base_out, atol=1e-4, rtol=1e-4)
+        manager.release_layer(3, force=True)
+
+
+def test_magi2_startup_lora_layerwise_repack_and_removal(tmp_path, monkeypatch):
+    """Layerwise LoRA bindings must not register parent child cycles or retain repacked host stores."""
+    import gc
+
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+        MIN_HOST_RESERVE_BYTES,
+        HostPinBudget,
+    )
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
+        has_offload_cpu_view,
+    )
+
+    use_cuda = torch.cuda.is_available()
+    device, pipeline, model, server_args, qkv, path_a, x_cpu, ids_cpu, base_out_cpu = (
+        _setup_startup_layerwise_lora(tmp_path, seed=606, pin_cpu_memory=use_cuda)
+    )
+    pipeline.set_lora("startup_a", path_a, merge_mode="merge", cache_merged=False)
+    assert qkv.merged
+
+    budget = HostPinBudget(available_bytes=MIN_HOST_RESERVE_BYTES + 128 * 1024 * 1024)
+    manager = _configure_layerwise_offload_for_test(
+        monkeypatch, model, server_args, pin_budget=budget, component_name="transformer"
+    )
+    pipeline.device = device
+    manager.release_all()
+
+    assert "_offload_root" not in qkv.base_layer._modules
+    assert model not in qkv.base_layer.modules()
+    assert "_packed_weight_cpu" not in vars(qkv.base_layer)
+    assert has_offload_cpu_view(qkv.base_layer)
+
+    old_storage = StorageWeakRef(
+        manager._consolidated_cpu_weights[1][torch.bfloat16].untyped_storage()
+    )
+    if use_cuda:
+        pinned_before = budget.committed_bytes
+        assert pinned_before > 0
+        model.set_layerwise_pinned_layers(((),))
+        gc.collect()
+        assert old_storage.expired() and budget.committed_bytes == 0
+        assert budget.request(component_name="other", weight_bytes=pinned_before)
+        budget.release(pinned_before)
+        model.set_layerwise_pinned_layers(((1,),))
+        assert budget.committed_bytes > 0
+    else:
+        manager._repack_layer_host_store(1, pinned=False)
+        gc.collect()
+        assert old_storage.expired()
+
+    manager.release_all()
+    pipeline.unmerge_lora_weights()
+    manager.prefetch_layer(1, non_blocking=False)
+    with torch.inference_mode():
+        torch.testing.assert_close(
+            qkv(x_cpu.to(device), ids_cpu.to(device)).cpu(),
+            base_out_cpu,
+            rtol=1e-2,
+            atol=1e-2,
+        )
+
+    model.remove_layerwise_offload(to_cpu=True)
+    assert "_offload_root" not in vars(qkv.base_layer)
+    assert "_offload_root" not in qkv.base_layer._modules
+    assert "_offload_param_prefix" not in vars(qkv.base_layer)
+    assert not has_offload_cpu_view(qkv.base_layer)
+    assert qkv.base_layer.weight.device.type == "cpu"
+    with torch.inference_mode():
+        torch.testing.assert_close(
+            qkv(x_cpu, ids_cpu), base_out_cpu, rtol=1e-2, atol=1e-2
+        )
+
+    pipeline.set_lora("startup_a", path_a, merge_mode="merge", cache_merged=False)
+    manager2 = _configure_layerwise_offload_for_test(
+        monkeypatch, model, server_args, pin_budget=budget, component_name="transformer"
+    )
+    manager2.release_all()
+    pipeline.unmerge_lora_weights()
+    model.remove_layerwise_offload(to_cpu=True)
+    assert "_offload_root" not in vars(qkv.base_layer)
+
+
+def test_magi2_ipc_first_conversion_restores_live_weight_snapshot(
+    tmp_path, monkeypatch
+):
+    """First IPC LoRA conversion must restore a live pre-conversion weight snapshot without KeyError."""
+    from sglang.multimodal_gen.runtime.managers.memory_managers import (
+        weight_snapshot as ws_mod,
+    )
+    from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
+        capture_weight_snapshot,
+        weight_snapshot,
+    )
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        WeightsUpdater,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if not torch.cuda.is_available():
+        monkeypatch.setattr(
+            ws_mod.torch,
+            "get_device_module",
+            lambda: SimpleNamespace(synchronize=lambda: None),
+        )
+
+    pipeline, model, cfg, _ = _build_inline_magi2_base_pipeline(
+        tmp_path, lora_merge_mode="merge", device=torch.device("cpu")
+    )
+    assert not pipeline.lora_initialized
+    arch = cfg.arch_config
+    gen = torch.Generator().manual_seed(707)
+    x = torch.randn((4, arch.hidden_size), generator=gen, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        base_out = model.blocks[1].mlp.split_linear(x).clone()
+
+    capture_weight_snapshot(model)
+    model.to(device)
+    pipeline.device = device
+    assert "blocks.1.mlp.split_linear.weight" in (weight_snapshot(model) or {})
+
+    lora_a, lora_b = _rand_split_lora_ab(arch, gen, device)
+    updater = WeightsUpdater(pipeline)
+    ok, msg = _ipc_split_lora(updater, 1, lora_a, lora_b)
+    assert ok, msg
+    assert pipeline.lora_initialized and weight_snapshot(model) is None
+    with torch.inference_mode():
+        adapted = model.blocks[1].mlp.split_linear(x).cpu()
+    assert not torch.allclose(adapted, base_out, atol=1e-4, rtol=1e-4)
+
+    # Subsequent snapshot captured after wrap uses base_layer.weight and also restores cleanly.
+    capture_weight_snapshot(model)
+    model.to(device)
+    assert "blocks.1.mlp.split_linear.base_layer.weight" in (
+        weight_snapshot(model) or {}
+    )
+    ok2, msg2 = _ipc_split_lora(updater, 1, lora_a * 2.0, lora_b)
+    assert ok2, msg2
+    assert weight_snapshot(model) is None
