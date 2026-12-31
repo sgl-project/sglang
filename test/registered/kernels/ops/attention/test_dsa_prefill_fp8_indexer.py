@@ -193,7 +193,6 @@ def check_cell(
         logits = logits[:, :keys]
         cnt = res.counts[r0:r1]
         thr = res.thresholds[r0:r1]
-        n = r1 - r0
         ar = torch.arange(CAP, device="cuda")
         valid = ar[None, :] < cnt[:, None]
         idx = res.indices[r0:r1].clamp(min=0).long()
