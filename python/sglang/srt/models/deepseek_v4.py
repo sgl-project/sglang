@@ -5822,8 +5822,6 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def prepare_presharded_weights(self) -> None:
-        if self.model is None:
-            return
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(
                 is_nextn=hasattr(self.model, "decoder"), presharded=True
@@ -5868,7 +5866,18 @@ class DeepseekV4ForCausalLM(
     def post_load_presharded_weights(self) -> None:
         """Restore runtime state without rewriting the saved weights."""
         for module in self.modules():
-            if isinstance(module, MQALayer):
+            method = getattr(module, "quant_method", None)
+            if isinstance(method, Fp8LinearMethod) and method.block_fp8_as_mxfp8:
+                # Placeholder scales can fail the power-of-two check before the copy.
+                # Only rebuild scale views on backends that leave the weight untouched.
+                backend = method.mxfp8_dense_backend
+                if (
+                    backend.is_gfx95_dot_scaled()
+                    or backend.is_flashinfer_cutlass()
+                    or backend.is_flashinfer_cutedsl()
+                ):
+                    method._prepare_block_fp8_as_mxfp8(module)
+            elif isinstance(module, MQALayer):
                 module.setup_mega_attention(presharded=True)
             elif isinstance(module, Compressor):
                 module.ape_converted = True

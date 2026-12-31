@@ -23,6 +23,7 @@ from sglang.srt.layers import engram
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
 from sglang.srt.layers.engram import EngramEmbedding
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import Mxfp8DenseGemmBackend
 from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.models import deepseek_v4
@@ -159,6 +160,46 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
         self.assertTrue(embed.host_table.dirty)
         self.assertTrue(c.ape_converted)
         torch.testing.assert_close(c.norm.fp4_weight_bf16, c.norm.weight.bfloat16())
+
+    def test_block_fp8_views_use_restored_scales(self):
+        """A failed placeholder conversion must not disable MXFP8 after reload."""
+        model = _TinyModel([])
+        layer = model.model.layers[0].proj = nn.Linear(128, 128, bias=False)
+        method = layer.quant_method = Fp8LinearMethod(
+            Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                weight_block_size=[32, 32],
+                scale_fmt="ue8m0",
+            )
+        )
+        method.block_fp8_as_mxfp8 = True
+        method.mxfp8_dense_backend = (
+            Mxfp8DenseGemmBackend.GFX95_DOT_SCALED
+            if is_hip()
+            else Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+        )
+        layer.weight_scale_inv = nn.Parameter(torch.zeros(4, 4), requires_grad=False)
+        method._prepare_block_fp8_as_mxfp8(layer)
+        self.assertFalse(layer.block_fp8_mxfp8_ready)
+        model.prepare_presharded_weights()
+        saved = layer.weight.detach().clone()
+        layer.weight_scale_inv.copy_(torch.exp2(torch.arange(-8, 8).float().view(4, 4)))
+        model.post_load_presharded_weights()
+        self.assertTrue(layer.block_fp8_mxfp8_ready)
+        torch.testing.assert_close(layer.weight, saved)
+        scales = (
+            torch.arange(119, 135, dtype=torch.uint8)
+            .view(4, 4)
+            .repeat_interleave(32, 0)
+        )
+        if is_hip():
+            torch.testing.assert_close(layer.weight_scale_inv_mx, scales)
+        else:
+            from flashinfer import block_scale_interleave
+
+            torch.testing.assert_close(
+                layer.weight_scale_inv_swizzled, block_scale_interleave(scales)
+            )
 
     def test_grouped_fp8_wo_a_layout_before_copy(self):
         model = _TinyModel([])
