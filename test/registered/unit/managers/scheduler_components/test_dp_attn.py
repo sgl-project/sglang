@@ -191,6 +191,7 @@ class TestDPBalanceStats(CustomTestCase):
             return dp_attn.prepare_mlp_sync_batch_raw(
                 batch if forward_mode is not None else None,
                 model_runner=SimpleNamespace(
+                    live_scale=None,
                     prefill_cuda_graph_runner=None,
                     spec_algorithm=SpeculativeAlgorithm.NONE,
                     model_config=object(),
@@ -554,10 +555,14 @@ class TestDPShutdownVote(CustomTestCase):
         self.addCleanup(shrink_drain_observe, False)
         local = info._get_local_tensor(device="cpu")
         self.assertEqual(local.numel(), info._get_fallback_tensor(device="cpu").numel())
-        self.assertEqual(local[-2].item(), 1)
-        self.assertEqual(info._get_fallback_tensor(device="cpu")[-2].item(), 0)
+        self.assertEqual(local[17].item(), 1)
+        self.assertEqual(info._get_fallback_tensor(device="cpu")[17].item(), 0)
+        info.live_scale_target = 5
+        live = info._get_local_tensor(device="cpu")
+        self.assertEqual((live[17].item(), live[-2].item()), (1, 5))
+        info.live_scale_target = None
         shrink_drain_mark(True)
-        self.assertEqual(info._get_local_tensor(device="cpu")[-2].item(), 0)
+        self.assertEqual(info._get_local_tensor(device="cpu")[17].item(), 0)
         info.finalize_local()
         self.assertTrue(shrink_drain_aligned())
 
@@ -570,6 +575,7 @@ class TestDPStepCounter(CustomTestCase):
     def _adapter(last_step_id: int = 0, **callbacks):
         adapter = dp_attn.SchedulerDPAttnAdapter(
             model_runner=SimpleNamespace(
+                live_scale=None,
                 prefill_cuda_graph_runner=None,
                 spec_algorithm=SpeculativeAlgorithm.NONE,
                 model_config=object(),

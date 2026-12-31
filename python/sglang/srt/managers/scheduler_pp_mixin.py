@@ -48,8 +48,8 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
-    allocate_distinct_stream,
     copy_pp_prefill_result_to_host,
+    create_pp_comm_stream,
     get_logprob_dict_from_result,
     get_logprob_from_pp_outputs,
     pp_output_rows_to_host,
@@ -90,6 +90,7 @@ _VERDICT_TAG = 1
 _COPY_ENGINE_KEY = "__copy_engine__"
 
 if TYPE_CHECKING:
+    from sglang.srt.kv_canary.prefix import PrefixObservation
     from sglang.srt.managers.io_struct import (
         ReleaseMemoryOccupationReqInput,
         ReleaseMemoryOccupationReqOutput,
@@ -203,6 +204,7 @@ class PPBatchMetadata:
     routed_experts_slots: Optional[torch.Tensor] = None
     # The step's launch record, which its processed result carries.
     forward_launch: Optional[ForwardLaunch] = None
+    prefix_observation: PrefixObservation | None = None
     # Rank-local: the unified pool's record of this forward, retired when its
     # result is processed.
     unified_forward_done: Optional[torch.cuda.Event] = None
@@ -615,15 +617,17 @@ class SchedulerPPMixin:
     ) -> Tuple[None, GenerationBatchResult, torch.Event]:
         """This stage's own result for a micro-batch off the output ring."""
         if not self.pp_group.is_last_rank:
-            # The last stage owns the draft state decode needs.
-            batch.spec_info = None
             return self._pp_make_skip_output_result(batch, mb_metadata)
         ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
         with self.copy_stream_ctx:
             self.copy_stream.wait_stream(self.schedule_stream)
             self.copy_stream.wait_event(ready_event)
             batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
-            batch_result.next_token_ids = async_d2h(batch_result.next_token_ids)
+            copy_pp_prefill_result_to_host(
+                batch_result,
+                copy_draft=self._pp_prefill_draft_async_d2h
+                and any(req is not batch.chunked_req for req in batch.reqs),
+            )
             d2h_event = self._pp_result_done_event(mb_metadata)
         return None, batch_result, d2h_event
 
@@ -738,6 +742,7 @@ class SchedulerPPMixin:
                     batch = prefill_plan.batch_to_run
                     self.running_batch = prefill_plan.running_batch
                     self.signal_prefill_start_decode_readiness(batch)
+                    self.pace_decode_readiness(batch)
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
@@ -949,6 +954,15 @@ class SchedulerPPMixin:
                     )
                 )
 
+                # Reclamation in this loop can evict SWA mappings before we
+                # retire the older microbatch. Order it after this launch's
+                # sweep. Keep the normal late barrier on all other steps.
+                late_read = (
+                    cur_batch is not None and self._consume_canary_late_shared_read()
+                )
+                if late_read:
+                    self._apply_war_barrier(canary_late_read=True)
+
                 if get_disagg().disaggregation_decode_enable_offload_kvcache:
                     self.decode_offload_manager.check_offload_progress()
 
@@ -1011,8 +1025,8 @@ class SchedulerPPMixin:
                 release_rids = next_release_rids
                 consensus_retract_rids = next_consensus_retract_rids
                 consensus_prealloc_rids = next_consensus_prealloc_rids
-                if cur_batch:
-                    self._pp_apply_war_barrier()
+                if cur_batch and not late_read:
+                    self._apply_war_barrier(canary_late_read=False)
 
                 self.running_batch.batch_is_full = False
 
@@ -1192,20 +1206,18 @@ class SchedulerPPMixin:
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
         # stream so async sends do not fence the next forward through the
         # scheduler stream. Otherwise they stay on the current stream.
-        if (
-            self.pp_comm_stream is None
-            and envs.SGLANG_PP_COMM_OVERLAP.get()
-            and torch.cuda.is_available()
-            and str(self.device).startswith("cuda")
-        ):
-            self.pp_comm_stream = allocate_distinct_stream(
-                self.device_module,
-                (self.schedule_stream, self.forward_stream, self.copy_stream),
+        if self.pp_comm_stream is None and envs.SGLANG_PP_COMM_OVERLAP.get():
+            self.pp_comm_stream = create_pp_comm_stream(
+                device=self.device,
+                device_module=self.device_module,
+                avoid_streams=(
+                    self.schedule_stream,
+                    self.forward_stream,
+                    self.copy_stream,
+                ),
             )
-            self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
-            logger.info(
-                "PP tensor communication overlap enabled on a dedicated CUDA stream"
-            )
+            if self.pp_comm_stream is not None:
+                self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
 
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
@@ -1792,6 +1804,9 @@ class SchedulerPPMixin:
         batch: ScheduleBatch,
         mb_metadata: Optional[PPBatchMetadata],
     ):
+        # A skipped result carries no draft. Drop the last stage's local
+        # proposal too so PD prefill sees the same draft on batch and result.
+        batch.spec_info = None
         # On the host: read back from the device, it would wait for the schedule
         # stream, which follows the newest forward.
         placeholder = torch.zeros(len(batch.reqs), dtype=torch.int64)
@@ -1808,6 +1823,7 @@ class SchedulerPPMixin:
             skipped_output_comm=True,
             fpm_timing=mb_metadata.fpm_timing if mb_metadata else None,
             forward_launch=mb_metadata.forward_launch if mb_metadata else None,
+            prefix_observation=mb_metadata.prefix_observation if mb_metadata else None,
             unified_forward_done=(
                 mb_metadata.unified_forward_done if mb_metadata else None
             ),
@@ -1956,6 +1972,7 @@ class SchedulerPPMixin:
                 can_run_cuda_graph=mb_metadata.can_run_cuda_graph,
                 fpm_timing=mb_metadata.fpm_timing,
                 forward_launch=mb_metadata.forward_launch,
+                prefix_observation=mb_metadata.prefix_observation,
                 unified_forward_done=mb_metadata.unified_forward_done,
             )
             return output_result
@@ -2059,6 +2076,7 @@ class SchedulerPPMixin:
                 rows=routed_experts_rows, slots=mb_metadata.routed_experts_slots
             ),
             forward_launch=mb_metadata.forward_launch,
+            prefix_observation=mb_metadata.prefix_observation,
             unified_forward_done=mb_metadata.unified_forward_done,
         )
         output_result.copy_auxiliary_output_to_cpu()
@@ -2645,6 +2663,7 @@ class SchedulerPPMixin:
                     fpm_timing=result.fpm_timing,
                     routed_experts_slots=_pp_routed_experts_slots(result),
                     forward_launch=result.forward_launch,
+                    prefix_observation=result.prefix_observation,
                     unified_forward_done=result.unified_forward_done,
                     forward_done=event,
                     pd_local_result=pd_local_result,
