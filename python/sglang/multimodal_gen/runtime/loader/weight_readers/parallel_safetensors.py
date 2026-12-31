@@ -373,17 +373,14 @@ class PendingReads:
     def __init__(self) -> None:
         self.condition = threading.Condition()
         self.unfinished = 0
-        self.copies: list[torch.cuda.Event] = []
 
     def add(self) -> None:
         with self.condition:
             self.unfinished += 1
 
-    def finish(self, copied: torch.cuda.Event | None) -> None:
+    def finish(self) -> None:
         with self.condition:
             self.unfinished -= 1
-            if copied is not None:
-                self.copies.append(copied)
             self.condition.notify_all()
 
     def wait_until_read(self) -> None:
@@ -392,42 +389,13 @@ class PendingReads:
             while self.unfinished:
                 self.condition.wait()
 
-    def order_after_copies(self) -> None:
-        """Make later work of the current stream wait for the GPU copies."""
-        stream = torch.cuda.current_stream()
-        for copied in self.copies:
-            stream.wait_event(copied)
-
-
-class Release:
-    """Tells the reader threads that GPU memory may be overwritten."""
-
-    def __init__(self) -> None:
-        self.is_set = threading.Event()
-        self.last_use: torch.cuda.Event | None = None
-
-    def set(self) -> None:
-        """Release the memory after the work queued on the current stream."""
-        self.last_use = torch.cuda.Event()
-        self.last_use.record()
-        self.is_set.set()
-
-    def cancel(self) -> None:
-        """Let waiting threads go on after a failure."""
-        self.is_set.set()
-
-    def wait(self, stream: torch.cuda.Stream) -> None:
-        self.is_set.wait()
-        if self.last_use is not None:
-            stream.wait_event(self.last_use)
-
 
 class ReadRequest(NamedTuple):
     source: FileRange
     # (GPU bytes, their offset from the start of the source in the stream), complete
     # once targets_free is set
     targets: list[tuple[torch.Tensor, int]]
-    targets_free: Release
+    targets_free: threading.Event
     pending: PendingReads
 
 
@@ -484,9 +452,11 @@ def split_targets(
 class StreamReader:
     """Threads that read byte ranges of files and copy them to the GPU.
 
-    Each thread owns one pinned chunk and one stream. It takes a request and moves it
-    piece by piece: it waits for its previous copy, reads the next piece and queues the
-    copy or the conversion.
+    Each thread owns one pinned chunk. It takes a request and moves it piece by piece: it
+    waits for its previous copy, reads the next piece and queues the copy or the
+    conversion. All GPU work of a load is queued on the stream of the caller, which keeps
+    it in order. The first stream of their own would make PyTorch create its whole pool
+    of streams, which takes 68 MiB of GPU memory for as long as the process lives.
     """
 
     def __init__(
@@ -496,6 +466,7 @@ class StreamReader:
         files: list[tuple[int, bool]],
     ):
         self.device = device
+        self.stream = torch.cuda.current_stream(device)
         self.pool = pool
         self.files = files
         self.requests: queue.SimpleQueue[ReadRequest | None] = queue.SimpleQueue()
@@ -512,33 +483,29 @@ class StreamReader:
             raise
 
     def _run(self) -> None:
-        stream = None
+        # Recording a torch.cuda.Event for each chunk holds up the other threads.
+        copied = torch.Event(self.device)
         try:
             torch.cuda.set_device(self.device)
-            stream = torch.cuda.Stream(device=self.device)
-            torch.cuda.set_stream(stream)
+            torch.cuda.set_stream(self.stream)
             chunk = PinnedChunk(self.pool.chunk_bytes, self.device)
         except BaseException as error:  # re-raised by the consumer
             self.errors.append(error)
         while (request := self.requests.get()) is not None:
-            copied = None
             try:
                 if not self.closing and not self.errors:
-                    self._transfer(request, chunk, stream)
-                    copied = torch.cuda.Event()
-                    copied.record(stream)
+                    self._transfer(request, chunk, copied)
             except BaseException as error:  # re-raised by the consumer
                 self.errors.append(error)
             pending = request.pending
             # The caller may free the targets as soon as the request is finished.
             del request
-            pending.finish(copied)
-        # The targets may be freed once the threads are joined.
-        if stream is not None:
-            stream.synchronize()
+            pending.finish()
+        # The chunk and the targets may be freed once the threads are joined.
+        self.stream.synchronize()
 
     def _transfer(
-        self, request: ReadRequest, chunk: PinnedChunk, stream: torch.cuda.Stream
+        self, request: ReadRequest, chunk: PinnedChunk, copied: torch.Event
     ) -> None:
         source = request.source
         file_dtype, itemsize = source.file_dtype, source.dtype.itemsize
@@ -547,10 +514,10 @@ class StreamReader:
         pieces = plan_reads([source], source.begin, source.end, chunk.size)
         parts = None
         for piece in pieces:
-            stream.synchronize()
+            copied.synchronize()
             lead_bytes = self._read(piece, chunk.view)
             if parts is None:
-                request.targets_free.wait(stream)
+                request.targets_free.wait()
                 parts = deque(split_targets(request.targets, source, pieces))
             if lead_bytes % file_dtype.itemsize:
                 in_file = chunk.view[lead_bytes : lead_bytes + piece.length]
@@ -566,6 +533,7 @@ class StreamReader:
                         + (part_begin - piece.begin) // itemsize
                     )
                     part.copy_(whole_chunk[first : first + count], non_blocking=True)
+            copied.record()
 
     def _read(self, piece: FileRange, view: memoryview) -> int:
         fd, is_direct = self.files[piece.file_index]
@@ -695,7 +663,9 @@ def read_into_tensors(
         while reads or queued:
             # Every thread has a next request.
             while reads and len(queued) < 2 * reader.pool.num_threads:
-                request = ReadRequest(reads.popleft(), [], Release(), PendingReads())
+                request = ReadRequest(
+                    reads.popleft(), [], threading.Event(), PendingReads()
+                )
                 reader.submit(request)
                 queued.append(request)
                 without_targets.append(request)
@@ -714,11 +684,9 @@ def read_into_tensors(
                 ready.targets.extend(
                     destinations.cover(ready.source.begin, ready.source.end)
                 )
-                # The allocator may hand out memory that queued work of this stream uses.
                 ready.targets_free.set()
             request.pending.wait_until_read()
             reader.raise_errors()
-            request.pending.order_after_copies()
             while allocated and allocated[0][0].end <= position:
                 yield as_weight(*allocated.popleft())
         # Tensors without elements after the last read
@@ -728,7 +696,7 @@ def read_into_tensors(
             yield as_weight(*allocated.popleft())
     finally:
         for request in without_targets:
-            request.targets_free.cancel()
+            request.targets_free.set()
 
 
 def allocated_bytes(tensor: StreamTensor) -> int:
@@ -815,7 +783,7 @@ def read_through_windows(
     # One more than there is memory for, because only the GPU copy of a read has to wait.
     windows_ahead = WINDOW_COUNT + 1
     # releases[i] covers the last use of the memory before the stream's window i
-    releases = [Release() for _ in range(window_count + WINDOW_COUNT)]
+    releases = [threading.Event() for _ in range(window_count + WINDOW_COUNT)]
     for release in releases[:WINDOW_COUNT]:
         release.set()
     started: deque[PendingReads] = deque()
@@ -861,7 +829,6 @@ def read_through_windows(
                 group,
                 status_buf=status_buf,
             )
-            pending.order_after_copies()
             window = windows[window_index % WINDOW_COUNT]
             if share:
                 gathered = window[: share * world_size]
@@ -877,7 +844,7 @@ def read_through_windows(
                 yield as_weight(*allocated.popleft())
     finally:
         for release in releases:
-            release.cancel()
+            release.set()
 
 
 def ranks_can_stage(

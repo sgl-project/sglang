@@ -699,12 +699,6 @@ class TestParallelSafetensorsParity(CustomTestCase):
         a thread that waits for a tensor which is never allocated must end."""
         delay_current_stream = gpu_delay()
         real_read = parallel_safetensors.StreamReader._read
-        real_stream = torch.cuda.Stream
-        streams = []
-
-        def recorded_stream(*args, **kwargs):
-            streams.append(real_stream(*args, **kwargs))
-            return streams[-1]
 
         def delayed_read(reader, source, staging_view):
             delay_current_stream()
@@ -712,14 +706,13 @@ class TestParallelSafetensorsParity(CustomTestCase):
 
         finished = []
 
-        # Freeing pinned memory can wait for the GPU, so the streams are checked first.
-        def check_streams():
-            finished.append(all(stream.query() for stream in streams))
+        # Freeing pinned memory can wait for the GPU, so the stream is checked first.
+        def check_stream():
+            finished.append(torch.cuda.current_stream().query())
 
         with (
             tiny_sizes(num_threads=32),
-            mock.patch.object(torch.accelerator, "empty_host_cache", check_streams),
-            mock.patch.object(torch.cuda, "Stream", recorded_stream),
+            mock.patch.object(torch.accelerator, "empty_host_cache", check_stream),
             mock.patch.object(parallel_safetensors.StreamReader, "_read", delayed_read),
         ):
             # more threads than the allocated tensors have chunks
