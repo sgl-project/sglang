@@ -2,7 +2,7 @@
 //!
 //! The library resolves model files, loads and applies chat templates,
 //! tokenizes rendered prompts, and parses generated output into chat events using
-//! `dynamo-renderer`, `dynamo-tokenizers`, and `dynamo-parsers`. Hosts own
+//! `dynamo-renderer`, `dynamo-tokenizers`, and Dynamo's parsers. Hosts own
 //! request types, sampling, validation, transport, and runtime.
 
 #[cfg(any(feature = "parser", feature = "openai"))]
@@ -55,17 +55,20 @@ pub use model_files::{resolve_model_file, resolve_tokenizer_file};
 #[cfg(feature = "parser")]
 pub use parser::{
     ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
-    GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions,
-    dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
-    split_reasoning, tool_call_stream, tool_constraint,
+    GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolCallOptions, ToolConstraint,
+    chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser,
+    parse_tool_calls, split_reasoning, tool_call_stream, tool_constraint,
 };
+#[cfg(all(feature = "render", feature = "tokenizer"))]
+pub use render::kimi_k3_chunks;
 #[cfg(feature = "render")]
 pub use render::{
-    ChatFormatter, ChatFormatterOptions, ChatPrepareOptions, DeepSeekTokenizer, EncodedPrompt,
-    MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, OneOrMany, PreparedChat, TemplateArgs,
-    TemplateError, ThinkingTemplates, ValidatedChat, ValidatedTokenizeChat,
-    continues_final_message, extract_images, extract_videos, has_image_parts, load_chat_formatter,
-    requested_effort, requested_thinking, select_chat_formatter,
+    ChatFormatter, ChatFormatterOptions, ChatForwardingScope, ChatPrepareOptions,
+    DeepSeekTokenizer, EncodedPrompt, MediaKind, MediaPlaceholders, MediaPrompt, MediaRef,
+    OneOrMany, PreparedChat, TemplateArgs, TemplateError, ThinkingTemplates, ValidatedChat,
+    ValidatedTokenizeChat, continues_final_message, extract_images, extract_videos,
+    has_image_parts, load_chat_formatter, requested_effort, requested_thinking,
+    select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::{ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning};

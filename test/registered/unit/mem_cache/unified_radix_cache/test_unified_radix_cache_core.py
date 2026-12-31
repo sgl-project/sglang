@@ -1421,35 +1421,6 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         cache.unlock(req.lock)
         cache.sanity_check()
 
-    def test_unpublished_advance_keeps_only_the_highest_interior_window(self):
-        """An optimistic prefill keeps window rows from its highest interior
-        resume point on, not from its lowest: holding the whole unpublished span
-        filled the window pool with a request that could not run."""
-        if ComponentType.SWA not in self.cfg.components or len(self.cfg.components) > 2:
-            self.skipTest("requires Full + SWA only")
-        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
-        ps = self.cfg.page_size
-        window = self.cfg.sliding_window_size
-        window_pages = -(-window // ps)
-        prompt = self._make_seq(1, 8 * window_pages)
-        req, _ = self._make_inflight_req(
-            cache, allocator, req_to_token_pool, prompt, [], allocated=True
-        )
-        req.output_ids = array("q")
-        req.full_untruncated_fill_ids = array("q", prompt)
-        req.extend_end = len(prompt)
-        req.kv.kv_committed_len = len(prompt)
-        interval = 2 * window_pages * ps
-        with envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval):
-            cache.advance_unpublished_req(req)
-        self.assertEqual(req.kv.cache_protected_len, 0)
-        # Interior points at 2, 4 and 6 intervals' windows; the 8-window end is
-        # the span end. Rows below the 6-window point's window are retired.
-        highest = 6 * window_pages * ps
-        evicted = req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0])
-        self.assertGreaterEqual(evicted, highest - window_pages * ps)
-        self.assertLessEqual(evicted, highest - window)
-
     def _advance_chunks_retaining_windows(self, cache, allocator, req_to_token_pool):
         """An unpublished request over three chunks with interior points every
         two windows, keeping only each point's window."""
@@ -1473,10 +1444,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             cache.advance_unpublished_req(req)
         return req, prompt, interval, window_pages * ps
 
-    def test_swa_retain_windows_only_keeps_each_point_window(self):
-        """SGLANG_SWA_RETAIN_WINDOWS_ONLY: the cursor moves with the frontier,
-        each passed interior point keeps one window, and the publishing
-        checkpoint turns every one into a resume point."""
+    def test_unpublished_request_retains_each_checkpoint_window(self):
         if ComponentType.SWA not in self.cfg.components or len(self.cfg.components) > 2:
             self.skipTest("requires Full + SWA only")
         for backend in ("python", "rust"):
@@ -1487,8 +1455,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
                 ):
                     cache, allocator, req_to_token_pool = build_fixture(self.cfg)
                 with (
-                    envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
-                    envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(
+                    envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(
                         2
                         * (-(-self.cfg.sliding_window_size // self.cfg.page_size))
                         * self.cfg.page_size
@@ -1523,7 +1490,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
                 release_kv_cache(req, cache, checkpoint=True)
                 cache.sanity_check()
 
-    def test_swa_retain_windows_only_random_chunks(self):
+    def test_swa_retained_windows_random_chunks(self):
         """Random chunk boundaries, grid intervals, published or
         aborted: the allocator gets every row back, the tree stays sane, and a
         published request resumes at every one of its points."""
@@ -1544,10 +1511,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
                 {rng.randint(1, n_windows - 1) * wp for _ in range(rng.randint(1, 4))}
             )
             publish = rng.random() < 0.7
-            with (
-                envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
-                envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
-            ):
+            with envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(interval):
                 req, _ = self._make_inflight_req(
                     cache, allocator, req_to_token_pool, prompt, [], allocated=True
                 )
@@ -1577,7 +1541,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
                     allocator.available_size(), free_before, f"trial {trial}"
                 )
 
-    def test_swa_retain_windows_only_random_cuts_with_cached_prefix(self):
+    def test_swa_retained_windows_random_cuts_with_cached_prefix(self):
         """Production-like: a cached prefix from an earlier request, then a
         request whose unpublished chunks end at arbitrary pages. Every grid point
         of the computed span more than a window above the prefix resumes."""
@@ -1595,10 +1559,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             interval = rng.choice([2, 3]) * wp
             n = rng.randint(5 * wp, min(7 * wp, self.cfg.kv_size // 2)) // ps * ps
             prompt = self._make_seq(1 + 1000 * trial, n // ps)
-            with (
-                envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
-                envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
-            ):
+            with envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(interval):
                 cached = rng.randint(1, n // 2) // ps * ps
                 self._insert(cache, allocator, req_to_token_pool, prompt[:cached])
                 req, _ = self._make_inflight_req(
@@ -1639,7 +1600,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
                     f"trial {trial}: start {start} cuts {cuts} n {n} point {point}",
                 )
 
-    def _check_branch_then_grid_points(self, *, windows_only, unpublished):
+    def _check_branch_then_grid_points(self, *, unpublished):
         """A request with a pending SWA branch (dependency miss) and interior
         grid points above it: the branch insert must not retire the windows
         of the points above it, published at once or after an unpublished
@@ -1666,10 +1627,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         match = match_prefix(cache, prompt)
         self.assertEqual(match.swa_branching_seqlen, branching_seqlen)
         interval = 2 * wp
-        with (
-            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
-            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(windows_only),
-        ):
+        with envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(interval):
             req, _ = self._make_inflight_req(
                 cache, allocator, req_to_token_pool, prompt, [], allocated=True
             )
@@ -1694,68 +1652,9 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
 
     @requires_swa_only
     def test_swa_branch_keeps_grid_points_above_it(self):
-        for windows_only in (False, True):
-            for unpublished in (False, True):
-                if unpublished and not windows_only:
-                    continue
-                with self.subTest(windows_only=windows_only, unpublished=unpublished):
-                    self._check_branch_then_grid_points(
-                        windows_only=windows_only, unpublished=unpublished
-                    )
-
-    @requires_swa_only
-    def test_swa_unpublished_tree_points_are_tree_owned(self):
-        """SGLANG_SWA_UNPUBLISHED_TREE_POINTS: an unpublished chunk inserts its
-        interior points into the tree at once, so a concurrent fork resumes at
-        them before the request publishes and SWA eviction can take them while
-        the request still runs; the request keeps no retained windows."""
-        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
-        ps = self.cfg.page_size
-        wp = -(-self.cfg.sliding_window_size // ps) * ps
-        window_pages = wp // ps
-        if 9 * wp > self.cfg.kv_size or 8 * wp > self.cfg.max_context_len:
-            self.skipTest("the pool holds too few windows for this test")
-        interval = 2 * wp
-        prompt = self._make_seq(1, 7 * window_pages)
-        with (
-            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(True),
-            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
-            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
-        ):
-            req, _ = self._make_inflight_req(
-                cache, allocator, req_to_token_pool, prompt, [], allocated=True
-            )
-            req.output_ids = array("q")
-            req.full_untruncated_fill_ids = array("q", prompt)
-            req.kv.kv_committed_len = len(prompt)
-            req.extend_end = 5 * wp
-            cache.advance_unpublished_req(req)
-            # Points at 2 and 4 windows: the tree owns up to the highest.
-            self.assertEqual(req.kv.cache_protected_len, 2 * interval)
-            for slot in cache.window_slots():
-                name = cache.components[slot].window_sub_pool
-                self.assertEqual(req.kv.retained_window_ranges(name), [])
-            for point in (interval, 2 * interval):
-                forked = prompt[: point + wp // 2] + self._make_seq(90000, 1)
-                self.assertGreaterEqual(
-                    match_prefix(cache, forked).device_prefix_len, point
-                )
-            # The lower point's window is evictable while the request runs.
-            cache.evict(
-                EvictParams(
-                    window_num_tokens={
-                        cache.window_sub_pool_of_slot(ComponentType.SWA): 10**6
-                    }
-                )
-            )
-            forked = prompt[: interval + wp // 2] + self._make_seq(91000, 1)
-            self.assertLess(match_prefix(cache, forked).device_prefix_len, interval)
-            req.extend_end = len(prompt)
-            cache.checkpoint(req, up_to=len(prompt))
-            req.finished_reason = FINISH_LENGTH(length=1)
-            release_kv_cache(req, cache, checkpoint=True)
-        cache.sanity_check()
-        self.assertEqual(match_prefix(cache, prompt).device_prefix_len, len(prompt))
+        for unpublished in (False, True):
+            with self.subTest(unpublished=unpublished):
+                self._check_branch_then_grid_points(unpublished=unpublished)
 
     def test_swa_retained_windows_freed_on_abort(self):
         """A request released without a checkpoint gives its retained windows
@@ -1765,8 +1664,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
         free_before = allocator.available_size()
         with (
-            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
-            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(
+            envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(
                 2
                 * (-(-self.cfg.sliding_window_size // self.cfg.page_size))
                 * self.cfg.page_size
@@ -2183,7 +2081,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         req.kv.kv_committed_len = len(prompt)
         interval = 2 * window_pages * ps
         cache.metrics_collector = mock.Mock()
-        with envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(
+        with envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(
             interval if interval_windows else 0
         ):
             if mode == "optimistic":
@@ -2256,10 +2154,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         req.output_ids = array("q")
         req.full_untruncated_fill_ids = array("q", prompt)
         req.kv.kv_committed_len = len(prompt)
-        with (
-            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval_chunks * chunk),
-            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(interval_chunks > 0),
-        ):
+        with envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(interval_chunks * chunk):
             for chunk_end in (chunk, 2 * chunk):
                 req.extend_end = chunk_end
                 cache.advance_unpublished_req(req)
@@ -2329,7 +2224,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         owned = len(prompt) + len(output)
         retire_window(req, owned - 1, cache)
         req.finished_reason = FINISH_LENGTH(length=len(output))
-        with envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(2 * window_pages * ps):
+        with envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(2 * window_pages * ps):
             self.assertEqual(cache._interior_resume_points(req, up_to=owned), [])
             release_kv_cache(req, cache, checkpoint=True)
         cache.sanity_check()
@@ -3033,9 +2928,8 @@ class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
                 cache.sanity_check()
 
 
-class TestSwaRetainWindowsOnlyEdgeCases(CustomTestCase):
-    def test_advance_unpublished_without_window_slots_under_retain_windows_only(self):
-        """SGLANG_SWA_RETAIN_WINDOWS_ONLY must be a no-op on a Full-only cache."""
+class TestSwaRetainedWindowEdgeCases(CustomTestCase):
+    def test_advance_unpublished_without_window_slots(self):
         from sglang.srt.managers.req import Req
 
         cfg = CacheConfig(
@@ -3063,8 +2957,7 @@ class TestSwaRetainWindowsOnlyEdgeCases(CustomTestCase):
         pool.write((req.kv.req_pool_idx, slice(0, len(prompt))), ids)
         with (
             envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
-            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
-            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(8),
+            envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(8),
         ):
             self.assertEqual(cache._unpublished_retain_ranges(req, len(prompt)), [])
             cache.advance_unpublished_req(req)
@@ -3163,8 +3056,7 @@ class TestSwaRetainWindowsOnlyEdgeCases(CustomTestCase):
                     envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(
                         True
                     ),
-                    envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
-                    envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(32),
+                    envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(32),
                 ):
                     r_pub = make_alloc_req("pub")
                     r_unpub = make_alloc_req("unpub")
