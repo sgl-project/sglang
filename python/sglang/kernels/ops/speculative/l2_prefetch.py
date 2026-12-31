@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Iterable, List, Sequence, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 
 if TYPE_CHECKING:
@@ -14,6 +15,8 @@ L2_PREFETCH_CHUNK_BYTES = 4096
 
 @cache_once
 def _l2_prefetch_module() -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("l2_prefetch requires CUDA SM90+ (Hopper or later)")
     return load_jit(
         "l2_prefetch",
         cuda_files=["speculative/l2_prefetch.cuh"],
@@ -42,11 +45,18 @@ def build_l2_prefetch_table(
 ) -> torch.Tensor:
     if not tensors:
         raise ValueError("no tensors to prefetch")
+    device = tensors[0].device
+    if device.type != "cuda":
+        raise ValueError(f"l2_prefetch tensors must be on CUDA, got {device}")
+    for t in tensors[1:]:
+        if t.device != device:
+            raise ValueError(
+                f"l2_prefetch tensors must share one CUDA device ({device}), "
+                f"got {t.device}"
+            )
     spans = [(t.data_ptr(), t.numel() * t.element_size()) for t in tensors]
     rows = l2_prefetch_chunks(spans, chunk_bytes=chunk_bytes)
-    return torch.tensor(rows, dtype=torch.int64, device=tensors[0].device).reshape(
-        -1, 2
-    )
+    return torch.tensor(rows, dtype=torch.int64, device=device).reshape(-1, 2)
 
 
 def l2_prefetch(table: torch.Tensor) -> None:

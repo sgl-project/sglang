@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 import msgspec
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.kernels.ops.speculative.cache_locs import (
     assign_extend_cache_locs_func,
@@ -1465,8 +1466,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                         runtime.draft_graph_tail_hook
                     )
                 if (
-                    is_cuda()
-                    and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
+                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
+                    and current_arch().is_sm_at_least(9)
                 ):
                     self._install_draft_l2_prefetch()
             self.draft_model_runner.init_cuda_graphs(

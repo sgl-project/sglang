@@ -49,6 +49,8 @@ class DraftL2Prefetch:
         self.tensors = tensors
         self.table = build_l2_prefetch_table(tensors)
         self._stream = torch.cuda.Stream(device=self.table.device)
+        # Prebuild and load the JIT kernel before graph capture (Foundry SAVE skips warmup).
+        l2_prefetch(self.table)
 
     def capture_head_hook(self, runner, forward_batch) -> None:
         del runner, forward_batch
