@@ -469,6 +469,53 @@ def post_load_weights(model: nn.Module) -> None:
     clear_vision_geometry_caches(model)
 
 
+def _uses_mxfp8_dense_linears(quant_config: Optional[QuantizationConfig]) -> bool:
+    if quant_config is None or envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.get():
+        return False
+    from sglang.srt.layers.quantization.fp8 import Fp8Config
+    from sglang.srt.layers.quantization.mistral5_mx import Mistral5MxConfig
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptMixedPrecisionConfig,
+    )
+    from sglang.srt.layers.quantization.quark.quark import QuarkConfig
+
+    if isinstance(quant_config, Fp8Config):
+        return bool(quant_config.use_mxfp8)
+    if isinstance(quant_config, Mistral5MxConfig):
+        return bool(quant_config.mxfp8_modules)
+    if isinstance(quant_config, ModelOptMixedPrecisionConfig):
+        return bool(
+            quant_config.mxfp8_linear_config.use_mxfp8
+            and any(
+                (cfg.get("quant_algo") if isinstance(cfg, dict) else cfg) == "MXFP8"
+                for cfg in (quant_config.quantized_layers or {}).values()
+            )
+        )
+    if isinstance(quant_config, QuarkConfig):
+        if (
+            isinstance(quant_config.excluded_fp8_config, Fp8Config)
+            and quant_config.excluded_fp8_config.use_mxfp8
+        ):
+            return True
+        qc = quant_config.quant_config
+        candidates = [
+            qc.get("global_quant_config"),
+            *(qc.get("layer_type_quant_config") or {}).values(),
+            *(qc.get("layer_quant_config") or {}).values(),
+        ]
+        return any(
+            (
+                cfg := QuarkConfig._get_block_fp8_config(
+                    c, quant_config.packed_modules_mapping
+                )
+            )
+            is not None
+            and cfg.use_mxfp8
+            for c in candidates
+        )
+    return False
+
+
 def _modules_with_quant_method(model: nn.Module):
     from sglang.srt.lora.layers import BaseLayerWithLoRA
 
@@ -2072,6 +2119,7 @@ class ShardedStateLoader(BaseModelLoader):
         model_config: ModelConfig,
         local_model_path: str,
         padded_weights: Dict[str, tuple[torch.Size, int, int]],
+        run_post_load: bool = True,
     ) -> None:
         from safetensors.torch import safe_open
 
@@ -2131,18 +2179,29 @@ class ShardedStateLoader(BaseModelLoader):
         if state_dict:
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 
-        post_load_weights(model)
+        if run_post_load:
+            post_load_weights(model)
 
     def reload_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         """Reload pre-sharded safetensors weights into an existing model in place."""
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
         local_model_path = self._prepare_weights(
             model_config.model_path, model_config.revision
         )
         # Only a model loaded from sharded state has a known, safe rollback
         # layout. Never infer the unpadded dimensions from a replacement file.
         self._load_sharded_state_files(
-            model, model_config, local_model_path, model._sharded_padded_weights
+            model,
+            model_config,
+            local_model_path,
+            model._sharded_padded_weights,
+            run_post_load=False,
         )
+        for module, qm in _modules_with_quant_method(model):
+            if isinstance(qm, Fp8LinearMethod):
+                qm.restore_sharded_layout_after_reload(module)
+        post_load_weights(model)
 
     @staticmethod
     def _copy_padded_shard(
@@ -2358,6 +2417,42 @@ class PreshardedModelLoader(DefaultModelLoader):
             # FlashInfer stores FC1 up-first and SM90-interleaved; the structural
             # signature only sees the pre-load shapes, which match native.
             shard_config["w4afp8_moe_layout"] = "flashinfer_sm90"
+        from sglang.srt.utils import is_gfx95_supported, is_hip
+
+        if (
+            model_config.quantization
+            in ("fp8", "mxfp8", "quark", "mistral5_mx", "modelopt_mixed")
+            and is_hip()
+            and is_gfx95_supported()
+        ):
+            if _uses_mxfp8_dense_linears(self.model_quant_config(model_config)):
+                from sglang.kernels.ops.gemm.mxfp8_aiter_gfx95 import (
+                    aiter_has_preshuffled_mxfp8,
+                    aiter_mxfp8_1x32_tuned_nk,
+                )
+                from sglang.srt.layers.quantization.fp8_utils import (
+                    resolve_mxfp8_dense_gemm_backend,
+                )
+
+                backend = resolve_mxfp8_dense_gemm_backend()
+                env_preshuffle = envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.get()
+                preshuffle = (
+                    backend.is_gfx95_mxfp8_aiter_1x32()
+                    and (env_preshuffle is not False)
+                    and aiter_has_preshuffled_mxfp8("1x32")
+                )
+                layout: Dict[str, Any] = {
+                    "backend": backend.value,
+                    "preshuffle": preshuffle,
+                }
+                if backend.is_gfx95_mxfp8_aiter_1x32_auto() and preshuffle:
+                    tuned_nk = sorted(aiter_mxfp8_1x32_tuned_nk())
+                    layout["tuned_nk_sha1"] = hashlib.sha1(
+                        json.dumps(tuned_nk).encode()
+                    ).hexdigest()[:16]
+                shard_config["mxfp8_dense_layout"] = layout
+            elif envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.get():
+                shard_config["block_convert_dense"] = True
         return shard_config
 
     @staticmethod

@@ -2,9 +2,11 @@
 
 import types
 import unittest
+from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.gemm import mxfp8_aiter_gfx95
 from sglang.kernels.ops.gemm.mxfp8_amd_gfx95 import bf16_dequant_blockscaled_linear
 from sglang.kernels.ops.gemm.mxfp8_native_amd_gfx95 import (
     mxfp8_gemv,
@@ -19,16 +21,17 @@ from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
     fp8_grid_quantize,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.quantization import fp8_hip
+from sglang.srt.layers.quantization import fp8_hip, fp8_utils
 from sglang.srt.layers.quantization.fp8_utils import (
     Mxfp8DenseGemmBackend,
     dispatch_block_fp8_mxfp8_linear,
+    unshuffle_aiter_fp8_weight,
 )
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=45, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 # (N, K): a TP4 projection and the TP4 shared-expert down projection (K = 576, whose tail short
@@ -159,12 +162,30 @@ def _aiter_mxfp8_gemm_available() -> bool:
     return True
 
 
-def _aiter_has_preshuffled_mxfp8() -> bool:
-    if not _aiter_mxfp8_gemm_available():
+def _can_test_preshuffled_mxfp8(w_scale_block: str = "32x32") -> bool:
+    if not (is_hip() and is_gfx95_supported() and _aiter_mxfp8_gemm_available()):
         return False
-    from sglang.kernels.ops.gemm import mxfp8_aiter_gfx95
+    return mxfp8_aiter_gfx95.aiter_has_preshuffled_mxfp8(w_scale_block)
 
-    return mxfp8_aiter_gfx95._aiter_has_preshuffled_mxfp8()
+
+def _quant_weight_1x32(w: torch.Tensor):
+    n, k = w.shape
+    blocks = w.float().view(n, k // 32, 32)
+    amax = blocks.abs().amax(dim=-1, keepdim=True).clamp(min=1e-30)
+    e = torch.ceil(torch.log2(amax / 448.0)).clamp(-127, 127)
+    q = (blocks / torch.exp2(e)).clamp(-448, 448).to(torch.float8_e4m3fn)
+    scale_u8 = (e.to(torch.int32) + 127).to(torch.uint8).view(n, k // 32)
+    return q.view(n, k), scale_u8
+
+
+def _dequant_weight_1x32(wq: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
+    n, k = wq.shape
+    scale_f32 = (scale_u8.to(torch.int32) << 23).view(torch.float32)
+    return (
+        (wq.float().view(n, k // 32, 32) * scale_f32.unsqueeze(-1))
+        .to(torch.bfloat16)
+        .view(n, k)
+    )
 
 
 # decode / verify rows and the dot_scaled buckets the native test covers
@@ -197,7 +218,7 @@ class TestMxfp8AiterRouteGfx95(CustomTestCase):
         self._check_route(AITER_MS)
 
     @unittest.skipUnless(
-        _aiter_has_preshuffled_mxfp8(), "aiter FlyDSL MXFP8 GEMM (ROCm/aiter#5896)"
+        _can_test_preshuffled_mxfp8(), "aiter FlyDSL MXFP8 GEMM (ROCm/aiter#5896)"
     )
     def test_preshuffled_weight_within_one_bf16_ulp_of_the_bf16_route(self):
         # 2049: a prefill row count, which the preshuffled weight also serves
@@ -229,6 +250,113 @@ class TestMxfp8AiterRouteGfx95(CustomTestCase):
                 xq, xs = fp8_grid_quantize(x)
                 out_q = route(Mxfp8Activation(xq, xs))
                 self.assertTrue(torch.equal(out_q, out), (n, k, m))
+
+
+@unittest.skipUnless(
+    is_hip() and is_gfx95_supported() and _can_test_preshuffled_mxfp8("1x32"),
+    "gfx950 aiter 1x32 preshuffled MXFP8 GEMM",
+)
+class TestMxfp8Aiter1x32RouteGfx95(CustomTestCase):
+    def _method(self):
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+
+        backend = Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER_1X32
+        with mock.patch.object(
+            fp8_utils, "resolve_mxfp8_dense_gemm_backend", return_value=backend
+        ):
+            return Fp8LinearMethod(
+                Fp8Config(is_checkpoint_fp8_serialized=True, use_mxfp8=True)
+            )
+
+    def _route(self, wq: torch.Tensor, scale_u8: torch.Tensor):
+        method = self._method()
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(wq.clone(), requires_grad=False)
+        layer.weight_scale_inv = torch.nn.Parameter(
+            scale_u8.clone(), requires_grad=False
+        )
+        fp8_hip.process_dense_weights(method, layer, None)
+        return method, layer
+
+    def _assert_close(self, out, ref, msg):
+        row_max = ref.float().abs().amax(dim=1, keepdim=True).clamp(min=1.0)
+        ulp = torch.exp2(torch.floor(torch.log2(row_max)) - 7)
+        diff = (out.float() - ref.float()).abs()
+        self.assertTrue(bool((diff <= ulp).all()), (msg, (diff / ulp).max().item()))
+
+    def _check_shape(self, n: int, k: int, ms: tuple[int, ...], preshuffled: bool):
+        torch.manual_seed(0)
+        wq, scale_u8 = _quant_weight_1x32(
+            torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+        )
+        w_bf16 = _dequant_weight_1x32(wq, scale_u8)
+        method, layer = self._route(wq, scale_u8)
+        self.assertEqual(layer.mxfp8_aiter_preshuffled, preshuffled, (n, k))
+        self.assertEqual(layer.aiter_bpreshuffled, preshuffled, (n, k))
+        if preshuffled:
+            self.assertTrue(
+                torch.equal(unshuffle_aiter_fp8_weight(layer.weight.data), wq), (n, k)
+            )
+        for m in ms:
+            x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+            out = fp8_hip.apply_dense(method, layer, x, None)
+            self._assert_close(
+                out, bf16_dequant_blockscaled_linear(x, w_bf16), (n, k, m)
+            )
+            grid = Fp8GridActivation(fake_quant_fp8_activation(x))
+            self.assertTrue(
+                torch.equal(fp8_hip.apply_dense(method, layer, grid, None), out)
+            )
+            act = Mxfp8Activation(*fp8_grid_quantize(x))
+            self.assertTrue(
+                torch.equal(fp8_hip.apply_dense(method, layer, act, None), out)
+            )
+
+    def test_preshuffled_1x32_tp8_decode_and_prefill(self):
+        with envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(None):
+            self._check_shape(1536, 7168, (4, 64, 256), preshuffled=True)
+
+    def test_preshuffled_1x32_reload_does_not_double_shuffle(self):
+        with envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(None):
+            torch.manual_seed(1)
+            wq, scale_u8 = _quant_weight_1x32(
+                torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+            )
+            method, layer = self._route(wq, scale_u8)
+            shuffled_once = layer.weight.data.clone()
+            fp8_hip.process_dense_weights(method, layer, None)
+            self.assertTrue(torch.equal(layer.weight.data, shuffled_once))
+            method.restore_weights_before_loading(layer)
+            self.assertFalse(layer.aiter_bpreshuffled or layer.weight.is_shuffled)
+            self.assertTrue(torch.equal(layer.weight.data, wq))
+            fp8_hip.process_dense_weights(method, layer, None)
+            self.assertTrue(torch.equal(layer.weight.data, shuffled_once))
+
+    def test_keep_plain_weight_layout_stays_unshuffled(self):
+        with envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(None):
+            torch.manual_seed(2)
+            wq, scale_u8 = _quant_weight_1x32(
+                torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+            )
+            method = self._method()
+            layer = torch.nn.Module()
+            layer.keep_plain_weight_layout = True
+            layer.weight = torch.nn.Parameter(wq.clone(), requires_grad=False)
+            layer.weight_scale_inv = torch.nn.Parameter(scale_u8, requires_grad=False)
+            fp8_hip.process_dense_weights(method, layer, None)
+            self.assertFalse(layer.aiter_bpreshuffled or layer.mxfp8_aiter_preshuffled)
+            self.assertTrue(layer.mxfp8_aiter_use_dot_scaled)
+            self.assertTrue(torch.equal(layer.weight.data, wq))
+            x = torch.randn(16, 512, device="cuda", dtype=torch.bfloat16)
+            self._assert_close(
+                fp8_hip.apply_dense(method, layer, x, None),
+                bf16_dequant_blockscaled_linear(x, _dequant_weight_1x32(wq, scale_u8)),
+                "keep_plain",
+            )
+
+    def test_unaligned_n_1x32_falls_back_to_plain(self):
+        with envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(None):
+            self._check_shape(130, 512, (4, 64), preshuffled=False)
 
 
 if __name__ == "__main__":

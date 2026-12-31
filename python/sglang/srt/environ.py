@@ -2489,9 +2489,9 @@ class Envs:
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)
-    # gfx950 aiter MXFP8 dense route: keep the weight (16, 16)-preshuffled and run aiter's FlyDSL MXFP8
-    # GEMM (needs aiter with ROCm/aiter#5896) instead of the Triton group32 GEMM on the plain weight.
-    SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE = EnvBool(False)
+    # Unset enables 1x32 preshuffling and disables 32x32 preshuffling.
+    # 32x32 requires ROCm/aiter#5896; 1x32 requires ROCm/aiter#6060.
+    SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE = EnvBool(None)
     # V4.1 low-ratio prefill indexer (64-slot pages): score with aiter's OPUS MXFP4 MQA logits
     # kernel (a wave scores several rows of a request on each key tile) instead of the FlyDSL
     # prefill kernel and its schedule; the scale pools are permuted to its layout per layer.
