@@ -116,8 +116,8 @@ def _use_gfx942_prefill_graph_default(cfg: Any) -> bool:
     """True only for the validated gfx942 Muse Spark recipe (TP4/EP4, single node, no
     prefill-graph flag). Setting a prefill backend here counts as explicit, so the graph
     compatibility and disaggregation-role rules never re-check it; every opt-out they would
-    otherwise apply (decode role, attention-DP, DCP/CP, DWDP, LoRA, two-batch overlap) is
-    therefore gated here instead."""
+    otherwise apply (decode role, attention-DP, DCP/CP, DWDP, LoRA, two-batch overlap,
+    all-to-all MoE backends) is therefore gated here instead."""
     return (
         not cfg.cuda_graph_config
         and not cfg.disable_cuda_graph
@@ -128,6 +128,7 @@ def _use_gfx942_prefill_graph_default(cfg: Any) -> bool:
         and cfg.cuda_graph_max_seq_len_prefill is None
         and cfg.cuda_graph_prefill_max_context is None
         and cfg.tp_size == cfg.ep_size == 4
+        and cfg.nnodes == 1
         and cfg.pp_size == cfg.dp_size == 1
         and cfg.attn_dp_size == 1
         and cfg.dcp_size == cfg.attn_cp_size == 1
@@ -135,6 +136,7 @@ def _use_gfx942_prefill_graph_default(cfg: Any) -> bool:
         and not cfg.enable_prefill_cp
         and cfg.disaggregation_mode != "decode"
         and not cfg.enable_two_batch_overlap
+        and cfg.moe_a2a_backend in (None, "none")
         and not (cfg.enable_lora or (cfg.enable_lora is None and cfg.lora_paths))
     )
 

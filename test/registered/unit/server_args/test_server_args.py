@@ -300,6 +300,8 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
         for options in (
             {"platform": "amd"},
             {"tp_size": 8, "ep_size": 8},
+            {"nnodes": 2},
+            {"moe_a2a_backend": "mori"},
             {"pp_size": 2},
             {"enable_two_batch_overlap": True},
             {"enable_lora": True},
