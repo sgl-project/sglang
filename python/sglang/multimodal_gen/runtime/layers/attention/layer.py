@@ -2438,12 +2438,12 @@ class USPAttention(nn.Module):
         copy runs. Returns None, having written nothing, when the call would not
         take the pipelined dense path; the caller then runs ``forward`` itself.
         """
+        sp_ws = get_sequence_parallel_world_size()
         if (
             self.skip_sequence_parallel
-            or get_sequence_parallel_world_size() == 1
+            or sp_ws == 1
             or get_ring_parallel_world_size() > 1
-            or self.sp_attention_mode == "kv_gather"
-            or _is_2d_ulysses_kv_gather()
+            or get_ulysses_ctx()[0] != sp_ws
             or self.enable_packed_qkv_input_a2a
             or get_request_skip_softmax_params() is not None
         ):

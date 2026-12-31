@@ -400,7 +400,6 @@ class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
             _check_sequence_split_strategy(strategy, seq_splits)
 
         if sequence_shard_enabled and strategy == "ulysses":
-            _validate_lingbot_causal_sp(strategy, get_sp_world_size())
             # Trade sequence for heads. Packed so this is one collective, not three.
             qkv = torch.cat([roped_query, roped_key, v], dim=-1)
             qkv = (

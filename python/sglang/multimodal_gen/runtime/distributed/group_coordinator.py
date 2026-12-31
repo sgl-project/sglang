@@ -497,12 +497,7 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if world_size == 1:
             return input_
-        assert -input_.dim() <= dim < input_.dim(), (
-            f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
-        )
-        if dim < 0:
-            # Convert negative dim to positive.
-            dim += input_.dim()
+        dim = _normalize_gather_dim(input_, dim)
 
         # Group-aware CPU SHM all-gather.
         if (
@@ -901,6 +896,13 @@ class GroupCoordinator:
             self.mq_broadcaster = None
 
 
+def _normalize_gather_dim(input_: torch.Tensor, dim: int) -> int:
+    assert -input_.dim() <= dim < input_.dim(), (
+        f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
+    )
+    return dim + input_.dim() if dim < 0 else dim
+
+
 def _all_gather_tensor(
     group: ProcessGroup,
     world_size: int,
@@ -909,13 +911,6 @@ def _all_gather_tensor(
     *,
     separate_tensors: bool = False,
 ) -> Union[torch.Tensor, List[torch.Tensor]]:
-    if world_size == 1:
-        return input_
-    assert -input_.dim() <= dim < input_.dim(), (
-        f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
-    )
-    if dim < 0:
-        dim += input_.dim()
     if not input_.is_contiguous():
         input_ = input_.contiguous()
     input_size = list(input_.size())
@@ -1027,7 +1022,10 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         if self.kv_gather_world_size == self.world_size:
             return self.all_gather(input_, dim=dim)
         return _all_gather_tensor(
-            self.kv_gather_group, self.kv_gather_world_size, input_, dim
+            self.kv_gather_group,
+            self.kv_gather_world_size,
+            input_,
+            _normalize_gather_dim(input_, dim),
         )
 
     def ulysses_all_gather(self, input_: torch.Tensor, dim: int = 1) -> torch.Tensor:
@@ -1036,5 +1034,8 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         if self.ulysses_world_size == self.world_size:
             return self.all_gather(input_, dim=dim)
         return _all_gather_tensor(
-            self.ulysses_group, self.ulysses_world_size, input_, dim
+            self.ulysses_group,
+            self.ulysses_world_size,
+            input_,
+            _normalize_gather_dim(input_, dim),
         )

@@ -225,27 +225,21 @@ def _parallel_server_args(
     tp_size: int = 1,
     ulysses_degree: int = 1,
     ring_degree: int = 1,
-    kv_gather_degree: int = 1,
-    sp_degree: int | None = None,
     enable_cfg_parallel: bool = False,
     use_fsdp_inference: bool = False,
     attention_backend: str | None = None,
     attention_backend_explicit: bool = False,
     component_attention_backends: dict[str, str] | None = None,
 ) -> SimpleNamespace:
-    """The normalized ServerArgs fields validate_server_args reads."""
+    """The normalized ServerArgs fields validate_server_args reads (sp_degree = ulysses * ring)."""
     requested = dict(component_attention_backends or {})
     explicit = {"attention_backend"} if attention_backend_explicit else set()
     return SimpleNamespace(
         tp_size=tp_size,
-        sp_degree=(
-            ulysses_degree * ring_degree * kv_gather_degree
-            if sp_degree is None
-            else sp_degree
-        ),
+        sp_degree=ulysses_degree * ring_degree,
         ulysses_degree=ulysses_degree,
         ring_degree=ring_degree,
-        kv_gather_degree=kv_gather_degree,
+        kv_gather_degree=1,
         enable_cfg_parallel=enable_cfg_parallel,
         use_fsdp_inference=use_fsdp_inference,
         attention_backend=attention_backend,

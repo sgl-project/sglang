@@ -751,7 +751,7 @@ class Test2DUlyssesKVGatherSimulation(unittest.TestCase):
         )
         torch.testing.assert_close(out_kvp, ref_kvp, atol=1e-5, rtol=1e-5)
 
-    def test_forward_qk_filled_declines_2d_and_kv_gather_before_fill(self):
+    def test_forward_qk_filled_declines_partial_ulysses_and_keeps_sp2_auto(self):
         attn = _make_attention(8)
         attn.enable_packed_qkv_input_a2a = False
         q = torch.randn(1, 4, 4, 8)
@@ -760,12 +760,14 @@ class Test2DUlyssesKVGatherSimulation(unittest.TestCase):
         def fail_if_called(*_args, **_kwargs):
             nonlocal called
             called = True
-            raise AssertionError("fill_all must not run when 2D/K-V gather declines")
+            raise AssertionError("fill_all must not run when partial Ulysses declines")
 
+        # Partial Ulysses (2D U=2,K=2 or explicit 1D K=2 with U=1) must decline
+        # before entering _pipelined_ulysses.
         for mode, sp_ws, u_ws, kv_ws in (
             ("kv_gather", 4, 2, 2),
             ("ulysses", 4, 2, 2),
-            ("kv_gather", 2, 2, 2),
+            ("kv_gather", 2, 1, 2),
         ):
             attn.sp_attention_mode = mode
             with (
@@ -785,6 +787,25 @@ class Test2DUlyssesKVGatherSimulation(unittest.TestCase):
             ):
                 self.assertIsNone(attn.forward_qk_filled(q, q, q, fail_if_called))
         self.assertFalse(called)
+
+        # Default SP=2 auto-alias (U=2 == SP=2) keeps the filled path available.
+        attn.sp_attention_mode = "kv_gather"
+        sentinel = torch.zeros_like(q)
+        with (
+            patch(f"{_LAYER}.get_sequence_parallel_world_size", return_value=2),
+            patch(f"{_LAYER}.get_ring_parallel_world_size", return_value=1),
+            patch(f"{_LAYER}.get_ulysses_ctx", return_value=(2, 0)),
+            patch(f"{_LAYER}.get_request_skip_softmax_params", return_value=None),
+            patch(
+                f"{_LAYER}.get_forward_context",
+                return_value=SimpleNamespace(attn_metadata=None),
+            ),
+            patch.object(
+                USPAttention, "_pipelined_ulysses", return_value=sentinel
+            ) as pipelined,
+        ):
+            self.assertIs(attn.forward_qk_filled(q, q, q, fail_if_called), sentinel)
+            pipelined.assert_called_once()
 
     def test_lingbot_causal_ulysses_strategy_rejects_partial_ulysses(self):
         from sglang.multimodal_gen.runtime.models.dits import (
