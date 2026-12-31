@@ -210,18 +210,20 @@ struct Nvfp4StoreTrait {
 
       const auto& pay_s = params.payload_strides[branch];
       const auto& sc_s = params.scale_strides[branch];
-      const auto payload = assume_global(pointer::offset(
-          params.payload_ptrs[branch],
-          static_cast<int64_t>(page) * pay_s[0],
-          static_cast<int64_t>(head_id) * pay_s[1],
-          static_cast<int64_t>(row) * pay_s[2],
-          static_cast<int64_t>(block_id) * kNvfp4BlockBytes));
-      scale = assume_global(pointer::offset(
-          params.scale_ptrs[branch],
-          static_cast<int64_t>(page) * sc_s[0],
-          static_cast<int64_t>(head_id) * sc_s[1],
-          static_cast<int64_t>(row) * sc_s[2],
-          static_cast<int64_t>(block_id)));
+      const auto payload = assume_global(
+          pointer::offset(
+              params.payload_ptrs[branch],
+              static_cast<int64_t>(page) * pay_s[0],
+              static_cast<int64_t>(head_id) * pay_s[1],
+              static_cast<int64_t>(row) * pay_s[2],
+              static_cast<int64_t>(block_id) * kNvfp4BlockBytes));
+      scale = assume_global(
+          pointer::offset(
+              params.scale_ptrs[branch],
+              static_cast<int64_t>(page) * sc_s[0],
+              static_cast<int64_t>(head_id) * sc_s[1],
+              static_cast<int64_t>(row) * sc_s[2],
+              static_cast<int64_t>(block_id)));
 
       Vec256 x_vec;
       if constexpr (kAlignedIn32) {
@@ -416,8 +418,7 @@ void nvfp4_store_kv_index(
   bool aligned_in32 = true;
   for (int b = 0; b < 3; ++b) {
     if ((reinterpret_cast<uintptr_t>(params.in_ptrs[b]) % 32 != 0) ||
-        (params.in_token_stride[b] % kNvfp4BlockSize != 0) ||
-        (params.in_head_stride[b] % kNvfp4BlockSize != 0)) {
+        (params.in_token_stride[b] % kNvfp4BlockSize != 0) || (params.in_head_stride[b] % kNvfp4BlockSize != 0)) {
       aligned_in32 = false;
       break;
     }
@@ -427,8 +428,8 @@ void nvfp4_store_kv_index(
   bool pack_scale32 = (Trait::kWorkerSize % 4 == 0);
   if (pack_scale32) {
     for (int b = 0; b < 3; ++b) {
-      if ((reinterpret_cast<uintptr_t>(params.scale_ptrs[b]) % 4 != 0) ||
-          (params.scale_strides[b][0] % 4 != 0) || (params.scale_strides[b][1] % 4 != 0)) {
+      if ((reinterpret_cast<uintptr_t>(params.scale_ptrs[b]) % 4 != 0) || (params.scale_strides[b][0] % 4 != 0) ||
+          (params.scale_strides[b][1] % 4 != 0) || (params.scale_strides[b][2] % 4 != 0)) {
         pack_scale32 = false;
         break;
       }
