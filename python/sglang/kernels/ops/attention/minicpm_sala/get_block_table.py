@@ -20,12 +20,11 @@ if TYPE_CHECKING:
 def _jit_get_block_table_module(
     topk: int, head_group_num: int, block_size: int
 ) -> Module:
-    """Compile and cache the JIT module for a given sparse topk value.
-
-    One module is built per topk value, replacing the original runtime
-    ``VALUE_SPLITS_SWITCH(topk, ...)`` dispatch with a compile-time template
-    argument ``kSparseTopK``.
-    """
+    if topk <= 0 or head_group_num <= 0 or block_size <= 0:
+        raise ValueError(
+            "topk, head_group_num, and block_size must be positive, got "
+            f"{topk=}, {head_group_num=}, {block_size=}"
+        )
     args = make_cpp_args(topk, head_group_num, block_size)
     wrappers = [
         (
@@ -60,28 +59,21 @@ def get_block_table(
     elementwise: bool,
 ) -> torch.Tensor:
     if topk_idx.dim() != 3:
-        raise RuntimeError(
+        raise ValueError(
             f"topk_idx must be 3D [head_group, token_num, topk], got shape {tuple(topk_idx.shape)}"
         )
     token_num = topk_idx.shape[1]
     topk = topk_idx.shape[2]
-    if topk <= 0 or block_size <= 0:
-        raise RuntimeError(
-            f"topk and block_size must be positive, got {topk=} and {block_size=}"
-        )
-    kernel_name = (
-        "get_block_table_elementwise"
-        if elementwise and block_size == 64 and topk % 16 == 0
-        else "get_block_table_blockwise"
-    )
-
+    module = _jit_get_block_table_module(topk, head_group_num, block_size)
     out = torch.empty(
         (token_num, head_group_num, topk * block_size),
         dtype=torch.int32,
         device=topk_idx.device,
     )
-    module = _jit_get_block_table_module(topk, head_group_num, block_size)
-    getattr(module, kernel_name)(
-        out, topk_idx, block_table, token_to_bs, token_pos_in_bs, seqlen_q
+    fn = (
+        module.get_block_table_elementwise
+        if elementwise and block_size == 64 and topk % 16 == 0
+        else module.get_block_table_blockwise
     )
+    fn(out, topk_idx, block_table, token_to_bs, token_pos_in_bs, seqlen_q)
     return out

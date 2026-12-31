@@ -295,8 +295,13 @@ register_op(
     spec.CUDA_OR_HIP,
     module="dsa.kpool_topk_transform",
 )
+register_op(
+    "attention.get_block_table",
+    KernelBackend.JIT,
+    spec.CUDA_OR_HIP,
+    module="minicpm_sala.get_block_table",
+)
 for _mod, _fn in (
-    ("minicpm_sala.get_block_table", "get_block_table"),
     ("dsa.flashmla_token_pack", "flashmla_token_pack_prepare"),
     ("dsv4.topk", "topk_transform_kpool_v2"),
     ("dsv4.topk", "topk_transform_kpool_ragged_v2"),
