@@ -249,17 +249,19 @@ def _cuda_host_register(
                 "registration_granularity_bytes must be positive, got "
                 f"{registration_granularity_bytes}"
             )
-        # Every internal boundary must align to both a complete copy unit and
-        # a hugepage. Rounding to either grid separately can break the other.
-        alignment_bytes = math.lcm(registration_granularity_bytes, hugepage_size or 1)
-        if alignment_bytes > chunk_limit_bytes:
-            raise ValueError(
-                "Host registration alignment exceeds the configured chunk limit: "
-                f"granularity={registration_granularity_bytes}, "
-                f"hugepage={hugepage_size}, alignment={alignment_bytes}, "
-                f"chunk_limit={chunk_limit_bytes}"
+        # Split only on boundaries shared by copy units and OS pages.
+        if total > chunk_limit_bytes:
+            alignment_bytes = math.lcm(
+                registration_granularity_bytes, hugepage_size or resource.getpagesize()
             )
-        chunk_bytes = (chunk_limit_bytes // alignment_bytes) * alignment_bytes
+            if alignment_bytes > chunk_limit_bytes:
+                raise ValueError(
+                    "Host registration alignment exceeds the configured chunk limit: "
+                    f"granularity={registration_granularity_bytes}, "
+                    f"hugepage={hugepage_size}, alignment={alignment_bytes}, "
+                    f"chunk_limit={chunk_limit_bytes}"
+                )
+            chunk_bytes = (chunk_limit_bytes // alignment_bytes) * alignment_bytes
     registered_ranges: list[tuple[int, int]] = []
     try:
         offset = 0
