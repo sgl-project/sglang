@@ -9,9 +9,6 @@ import torch
 
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.environ import envs
-
-# Registers this runner's paged-experts contract (import side effect).
-from sglang.srt.hardware_backend.npu.moe import paged_experts  # noqa: F401
 from sglang.srt.hardware_backend.npu.moe import standard_dispatch as ascend_dispatch
 from sglang.srt.hardware_backend.npu.moe.activation import (
     AllGatherActivationWrapper,
@@ -62,11 +59,9 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     ):
         return False
     if has_clamp:
-        if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
-            raise NotImplementedError(
-                "NPUW4A4MXFP4MoEMethod does not support swiglu_limit."
-            )
-        return False  # Keep main's separate MXFP8/W4A8 clamped activation.
+        if isinstance(kernel, NPUW4A4MXFP4MoEMethod) and config.activation != "silu":
+            raise NotImplementedError("W4A4 swiglu_limit requires SiLU.")
+        return False
     if config.activation == "situ":
         return False
     if isinstance(kernel, NPUMXFP8MoEMethod):
@@ -248,7 +243,11 @@ class AscendRunnerCore(MoeRunnerCore):
         ):
             self.activation = NPUSwigluMxfp8Quant(config.swiglu_limit)
         elif (
-            isinstance(kernel, (_NPUBlockFp8MoEKernel, NPUUnquantMoEMethod))
+            # W4A4 quantizes the clipped floating output immediately before W2.
+            isinstance(
+                kernel,
+                (_NPUBlockFp8MoEKernel, NPUUnquantMoEMethod, NPUW4A4MXFP4MoEMethod),
+            )
             and config.swiglu_limit is not None
             and config.swiglu_limit > 0
         ):
@@ -264,10 +263,12 @@ class AscendRunnerCore(MoeRunnerCore):
                 kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
             )
             if config.activation == "situ":
+                from sgl_kernel_npu.operators import activation
+
                 beta = config.gemm1_alpha if config.gemm1_alpha is not None else 4.0
-                if (
-                    isinstance(kernel, NPUW4A8MXFP4MoEMethod)
-                    and envs.SGLANG_NPU_MOE_SITU_MXFP8_FUSED.get()
+                # Older wheels leave MXFP8 quantization to the down projection.
+                if isinstance(kernel, NPUW4A8MXFP4MoEMethod) and hasattr(
+                    activation, "situ_mxfp8_quant"
                 ):
                     if config.gemm1_clamp_limit is None:
                         raise ValueError(

@@ -16,6 +16,8 @@ limitations under the License.
 #include <torch/all.h>
 #include <torch/library.h>
 
+#include <string>
+
 #include "sgl_kernel_ops.h"
 
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
@@ -105,9 +107,6 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "sgl_per_token_group_quant_8bit_v2(Tensor input, Tensor! output_q, Tensor! output_s, int group_size,"
       " float eps, float fp8_min, float fp8_max, bool scale_ue8m0, bool fuse_silu_and_mul, Tensor? masked_m) -> ()");
   m.impl("sgl_per_token_group_quant_8bit_v2", torch::kCUDA, &sgl_per_token_group_quant_8bit_v2);
-
-  m.def("sgl_per_token_quant_fp8(Tensor input, Tensor! output_q, Tensor! output_s) -> ()");
-  m.impl("sgl_per_token_quant_fp8", torch::kCUDA, &sgl_per_token_quant_fp8);
 
   /*
    * From csrc/moe
@@ -260,12 +259,13 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("ggml_mul_mat_a8(Tensor W, Tensor X, int type, SymInt row) -> Tensor");
   m.impl("ggml_mul_mat_a8", torch::kCUDA, &ggml_mul_mat_a8);
 
-  m.def(
-      "ggml_moe_a8(Tensor X, Tensor W, "
-      "Tensor sorted_token_ids, Tensor expert_ids, Tensor "
-      "num_tokens_post_padded, "
-      "int type, SymInt row, SymInt top_k, SymInt tokens) -> Tensor");
-  m.impl("ggml_moe_a8", torch::kCUDA, &ggml_moe_a8);
+  for (const char* name : {"ggml_moe_a8", "ggml_moe_a8.wide_expert_offsets"}) {
+    auto schema = std::string(name) +
+                  "(Tensor X, Tensor W, Tensor sorted_token_ids, Tensor expert_ids, Tensor num_tokens_post_padded, "
+                  "int type, SymInt row, SymInt top_k, SymInt tokens) -> Tensor";
+    m.def(schema.c_str());
+    m.impl(name, torch::kCUDA, &ggml_moe_a8);
+  }
 
   m.def(
       "ggml_moe_a8_vec(Tensor X, Tensor W, "
