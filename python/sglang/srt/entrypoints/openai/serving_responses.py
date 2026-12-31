@@ -21,7 +21,6 @@ from typing import (
 )
 
 import jinja2
-import meteorjson
 import msgspec
 import openai.types.responses as openai_responses_types
 from fastapi import Request
@@ -92,6 +91,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
     UsageInfo,
+    has_answer_grammar,
 )
 from sglang.srt.entrypoints.openai.responses_adapters import (
     custom_tool_description,
@@ -147,7 +147,7 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
 )
 from sglang.srt.utils import random_uuid
-from sglang.srt.utils.json_response import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse, dumps_json, loads_json
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.chat_encoding_adapters import NativePrompt
@@ -200,8 +200,8 @@ def _complete_function_arguments(raw: Any) -> bool:
     if not raw.strip():
         return True
     try:
-        return isinstance(meteorjson.loads(raw), dict)
-    except meteorjson.JSONDecodeError:
+        return isinstance(loads_json(raw), dict)
+    except json.JSONDecodeError:
         return False
 
 
@@ -981,16 +981,12 @@ class OpenAIServingResponses(OpenAIServingChat):
 
             assert len(generators) == 1
             (result_generator,) = generators
-            if (
-                processed_messages is not None
-                and processed_messages.uses_response_template
-            ):
-                try:
-                    self._set_turn_parser_context(
-                        request, adapted_request, processed_messages
-                    )
-                except ValueError as e:
-                    return self.create_error_response(str(e))
+            try:
+                self._set_turn_parser_context(
+                    request, adapted_request, processed_messages
+                )
+            except ValueError as e:
+                return self.create_error_response(str(e))
 
             # Store the input messages
             persist = self.enable_response_store and bool(request.store)
@@ -1105,6 +1101,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 and processed_messages.tool_call_constraint_covers_answer
             ),
         )
+        sampling_params = self._resolve_speculative_sampling_defaults(
+            request, sampling_params
+        )
         if processed_messages is not None:
             set_request_reasoning_end_token_ids(
                 sampling_params, processed_messages.reasoning_end_token_ids
@@ -1125,22 +1124,30 @@ class OpenAIServingResponses(OpenAIServingChat):
         self,
         request: ResponsesRequest,
         adapted_request: GenerateReqInput,
-        processed_messages: MessageProcessingResult,
+        processed_messages: Optional[MessageProcessingResult],
     ) -> None:
-        """Hand the response-template parser the grammar one turn renders under."""
-        self._set_response_parser_context(
-            request,
-            adapted_request,
-            tool_call_constraint=processed_messages.tool_call_constraint,
-            tools=(
-                self._response_tools_to_chat_tools(request)
-                if self.tool_call_parser and request.tool_choice != "none"
-                else []
-            ),
-            template_tool_call_grammar=processed_messages.template_tool_call_grammar,
-            message_start_tool_call_constraint=(
-                processed_messages.message_start_tool_call_constraint
-            ),
+        """Hand the response parsers the grammar one turn renders under."""
+        if processed_messages is not None and processed_messages.uses_response_template:
+            self._set_response_parser_context(
+                request,
+                adapted_request,
+                tool_call_constraint=processed_messages.tool_call_constraint,
+                tools=(
+                    self._response_tools_to_chat_tools(request)
+                    if self.tool_call_parser and request.tool_choice != "none"
+                    else []
+                ),
+                template_tool_call_grammar=processed_messages.template_tool_call_grammar,
+                message_start_tool_call_constraint=(
+                    processed_messages.message_start_tool_call_constraint
+                ),
+            )
+        # Match the tokenizer manager's effective sampling parameters.
+        request._answer_grammar = has_answer_grammar(
+            {
+                **(get_serving().preferred_sampling_params or {}),
+                **adapted_request.sampling_params,
+            }
         )
 
     def _adapted_request(
@@ -1432,7 +1439,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                         request,
                         final_res["text"],
                     ),
-                    tokenizer,
                     output_logprobs=output_logprobs,
                     require_reasoning=require_reasoning,
                     output_ids=final_res.get("output_ids"),
@@ -1659,7 +1665,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         self,
         request: ResponsesRequest,
         final_output: Any,
-        tokenizer: Any,
         output_logprobs: Optional[list] = None,
         *,
         require_reasoning: bool,
@@ -1680,6 +1685,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     self._tool_call_parsing_enabled(request, chat_tools)
                     and not required_json
                 ),
+                tools=chat_tools,
             )
             seg_fn = getattr(encoding_output, "parse_responses_segments", None)
             if not required_json and seg_fn is not None:
@@ -1744,9 +1750,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                eos_token_ids=self.tokenizer_manager.model_config.hf_eos_token_id,
                 tool_call_parser_active=bool(self.tool_call_parser and tool_parsing),
             )
-            reasoning_content, content = reasoning_parser.parse_non_stream(final_output)
+            reasoning_content, content = reasoning_parser.parse_non_stream(
+                final_output, finish_reason=finish_reason
+            )
             tool_parsing = tool_parsing and not self._answer_started(reasoning_parser)
         else:
             reasoning_content = None
@@ -1882,7 +1891,7 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _parse_required_tool_json(content: str) -> tuple[str, list[ToolCallItem]]:
         calls = []
         try:
-            tool_call_data = meteorjson.loads(content)
+            tool_call_data = loads_json(content)
             if isinstance(tool_call_data, dict):
                 tool_call_data = [tool_call_data]
             if isinstance(tool_call_data, list):
@@ -2503,18 +2512,18 @@ class OpenAIServingResponses(OpenAIServingChat):
         msg_type = message.get("type")
         if msg_type == "function_call":
             # Coerce ``arguments`` to a valid JSON-object string so the chat
-            # template's unconditional ``meteorjson.loads`` survives truncated or
+            # template's unconditional ``loads_json`` survives truncated or
             # dict-shaped echoes.
             raw = message.get("arguments")
             if isinstance(raw, str):
                 try:
-                    parsed = meteorjson.loads(raw) if raw else None
-                except meteorjson.JSONDecodeError:
+                    parsed = loads_json(raw) if raw else None
+                except json.JSONDecodeError:
                     parsed = None
                 if not isinstance(parsed, dict):
                     raw = "{}"
             elif isinstance(raw, dict):
-                raw = meteorjson.dumps(raw).decode("utf-8")
+                raw = dumps_json(raw).decode("utf-8")
             else:
                 raw = "{}"
             name = message.get("name")
@@ -2830,8 +2839,8 @@ class OpenAIServingResponses(OpenAIServingChat):
     @staticmethod
     def _error_from_json_response(response: ORJSONResponse) -> dict[str, str]:
         try:
-            payload = meteorjson.loads(response.body)
-        except (meteorjson.JSONDecodeError, TypeError, ValueError):
+            payload = loads_json(response.body)
+        except (TypeError, ValueError):
             return {"code": "server_error", "message": ""}
         if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
             payload = payload["error"]
@@ -2934,9 +2943,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             nonlocal sequence_number
             payload = {"type": event_type, "sequence_number": sequence_number, **fields}
             sequence_number += 1
-            return (
-                f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
-            )
+            return f"event: {event_type}\ndata: {dumps_json(payload).decode()}\n\n"
 
         def _update_item(item, *, done=False, status="completed"):
             nonlocal active_item, active_model
@@ -3179,7 +3186,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 sampling_params,
                 result_generator,
                 model_name,
-                tokenizer,
                 request_metadata,
                 created_time,
                 require_reasoning=require_reasoning,
@@ -3191,7 +3197,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if not can_call_tools:
                     yield event
                     continue
-                payload = meteorjson.loads(event.split("data: ", 1)[1])
+                payload = loads_json(event.split("data: ", 1)[1])
                 event_type = payload["type"]
                 item_type = payload.get("item", {}).get("type")
                 opens_item = event_type == "response.output_item.added"
@@ -3208,7 +3214,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         for buffered in pending:
                             if buffered.get("item", {}).get("type") == "message":
                                 buffered["item"]["phase"] = phase
-                            yield f"event: {buffered['type']}\ndata: {meteorjson.dumps(buffered).decode()}\n\n"
+                            yield f"event: {buffered['type']}\ndata: {dumps_json(buffered).decode()}\n\n"
                         pending.clear()
                 else:
                     yield event
@@ -3221,7 +3227,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         sampling_params: Any,
         result_generator: AsyncIterator[Any],
         model_name: str,
-        tokenizer: Any,
         request_metadata: RequestResponseMetadata,
         created_time: Optional[int] = None,
         *,
@@ -3257,9 +3262,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     return ""
                 event_type = payload["type"]
             sequence_number += 1
-            return (
-                f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
-            )
+            return f"event: {event_type}\ndata: {dumps_json(payload).decode()}\n\n"
 
         initial_response = ResponsesResponse.from_request(
             request,
@@ -3295,6 +3298,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     self._tool_call_parsing_enabled(request, chat_tools)
                     and not required_json
                 ),
+                tools=chat_tools,
             )
             if encoding_output is not None
             else None
@@ -3332,6 +3336,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                eos_token_ids=self.tokenizer_manager.model_config.hf_eos_token_id,
                 tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
             )
         inline_think_splitter = (
@@ -3718,7 +3723,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         )
                         if flush:
                             end_reasoning, end_normal = (
-                                reasoning_parser_obj.parse_stream_end()
+                                reasoning_parser_obj.parse_stream_end(finish_reason)
                             )
                             if end_reasoning:
                                 reasoning_chunk = (
@@ -4568,10 +4573,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             background=False,
             require_reasoning=processed_messages.require_reasoning,
         )
-        if processed_messages.uses_response_template:
-            self._set_turn_parser_context(
-                turn_request, adapted_request, processed_messages
-            )
+        self._set_turn_parser_context(turn_request, adapted_request, processed_messages)
 
         final_res = None
         async for res in self.tokenizer_manager.generate_request(
@@ -4592,7 +4594,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             self._settle_response_template_stop(
                 text, state.finish_reason, turn_request, text
             ),
-            tokenizer,
             output_logprobs=None,
             require_reasoning=processed_messages.require_reasoning,
             output_ids=final_res.get("output_ids"),
@@ -4654,7 +4655,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     return
                 event_type = payload["type"]
             sequence_number += 1
-            yield f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
+            yield f"event: {event_type}\ndata: {dumps_json(payload).decode()}\n\n"
 
         def lifecycle_response(status: str, output: list) -> ResponsesResponse:
             return ResponsesResponse.from_request(

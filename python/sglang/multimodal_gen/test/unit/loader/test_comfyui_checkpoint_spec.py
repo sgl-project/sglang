@@ -210,7 +210,7 @@ def test_flux_guidance_probe_reads_gguf_tensor_names(tmp_path):
     assert not flux._checkpoint_has_guidance_embeds(str(schnell))
 
 
-@pytest.mark.parametrize("quantization", ["fp8", "convrot_int8"])
+@pytest.mark.parametrize("quantization", ["fp8", "mxfp8", "convrot_int8"])
 def test_bf16_file_is_quantized_online(monkeypatch, quantization):
     """A BF16 file with --quantization used to load with no quant config, so the
     flag was silently ignored and the DiT stayed in BF16."""
@@ -246,5 +246,5 @@ def test_bf16_file_rejects_methods_that_need_serialized_weights(monkeypatch):
         _load(
             monkeypatch,
             _spec(quant_markers=lambda paths: {}),
-            quantization="mxfp8",
+            quantization="modelopt_fp8",
         )

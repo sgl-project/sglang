@@ -174,18 +174,26 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
         shares_prefixes: bool = True,
+        prompt_alignment: int | None = None,
+        window_growth_clip: int | None = None,
+        window_growth_floor: int | None = None,
     ) -> int | None:
         """Clip generation to the empty-pool budget; None means prompt cannot fit.
 
         token_capacity is the scheduler's configured capacity, including its
         distributed token scaling. Shared pools use their physical byte layout.
-        The window retirement inputs (`demand.window_retirement`, and the
-        cache's `window_checkpoint_interval`) matter only to pools that keep
-        windows.
+        The window retirement inputs (`demand.window_retirement`, the
+        cache's `window_checkpoint_interval`, `window_growth_clip` and
+        `window_growth_floor`) matter only to pools that keep windows; other
+        pools ignore them.
         """
-        paged_input = -(-input_tokens // self.page_size) * self.page_size
+        # Block admission charges the exact prompt plus the entire output
+        # span. The guard page already covers a partial prompt page. Rounding
+        # the prompt as well can turn a fitting last block into a short one.
+        alignment = prompt_alignment or self.page_size
+        input_tokens = -(-input_tokens // alignment) * alignment
         return max(
-            0, min(max_new_tokens, token_capacity - paged_input - self.page_size - 1)
+            0, min(max_new_tokens, token_capacity - input_tokens - self.page_size - 1)
         )
 
     def window_pool_names(self) -> Tuple[str, ...]:
@@ -496,6 +504,11 @@ def _check_cpu_copy_support(pool: KVCache) -> None:
             f"{cls.__name__} keeps compressed QSA keys and a pending key/RoPE ring "
             "that its CPU copy leaves behind, so its draft KV cannot survive "
             "CPU retraction"
+        )
+    if pool.follows_target_swa_ids:
+        raise NotImplementedError(
+            f"{cls.__name__} indexes draft KV by target SWA slots instead of "
+            "logical token slots, so its draft KV cannot survive CPU retraction"
         )
     for storage in _kv_storages(pool):
         if storage.kv_cache_layout != "nhd":

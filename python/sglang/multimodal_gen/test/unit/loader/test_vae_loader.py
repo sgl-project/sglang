@@ -45,8 +45,8 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     keep_checkpoint_mapped,
     load_model_state_dict,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    host_memory_budget,
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_memory_budget,
 )
 from sglang.multimodal_gen.runtime.models.vaes import wanvae
 from sglang.multimodal_gen.runtime.models.vaes.autoencoder_dc import AutoencoderDC
@@ -627,6 +627,8 @@ class TestVAELoader(unittest.TestCase):
                 self.assertFalse(allows())
             with patch.dict(args.component_weights_paths, vae="other"):
                 self.assertFalse(allows())
+            gpu.return_value = "NVIDIA B300 SXM6 AC"
+            self.assertTrue(allows())
             gpu.return_value = "NVIDIA GB200"
             self.assertFalse(allows())
 

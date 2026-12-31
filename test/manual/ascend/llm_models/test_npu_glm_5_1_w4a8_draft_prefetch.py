@@ -50,16 +50,13 @@ class TestGLM51W4A8GraphWithDraftPrefetch(GSM8KAscendMixin, CustomTestCase):
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "ASCEND_MF_STORE_URL": "tcp://127.0.0.1:24666",
         "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "24",
-        "USE_VLLM_CUSTOM_ALLREDUCE": "1",
         "HCCL_EXEC_TIMEOUT": "200",
         "STREAMS_PER_DEVICE": "32",
-        "SGLANG_ENBLE_TORCH_COMILE": "1",
         "AUTO_USE_UC_MEMORY": "0",
         "P2P_HCCL_BUFFSIZE": "20",
         # feature test
         "HCCL_BUFFSIZE": "1000",
         "SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS": "0",
-        "SGLANG_NPU_ENABLE_PIN_MEMORY": "1",
     }
 
 

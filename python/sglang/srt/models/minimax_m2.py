@@ -78,6 +78,7 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
     narrow_padded_param_and_loaded_weight,
 )
+from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -1065,16 +1066,7 @@ class MiniMaxM2ForCausalLM(nn.Module):
         if not get_parallel().pp_group.is_last_rank:
             return
 
-        self.capture_aux_hidden_states = True
-        if layer_ids is None:
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = [
-                2,
-                num_layers // 2,
-                num_layers - 3,
-            ]  # Specific layers for EAGLE3 support
-        else:
-            self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_eagle3_capture(self, layer_ids)
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

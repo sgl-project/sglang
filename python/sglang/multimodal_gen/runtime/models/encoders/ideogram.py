@@ -30,6 +30,7 @@ class IdeogramQwen3VLTextEncoder(TextEncoder):
 
     checkpoint_quantization_backend = "model"
     weight_updates_use_load_weights = True
+    _uses_bitsandbytes_4bit = False
     _activation_layers = (0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35)
     layer_names = ["language_model.layers"]
 
@@ -128,6 +129,22 @@ class IdeogramQwen3VLTextEncoder(TextEncoder):
             )[0].to(torch.float32)
         return features
 
+    def validate_weight_update_source(self, *, weights_path: str | None) -> None:
+        if self._uses_bitsandbytes_4bit:
+            # the quant states live on the parameters the startup load built
+            raise NotImplementedError(
+                "Live updates of a bitsandbytes 4-bit Ideogram text encoder "
+                "are not supported"
+            )
+
+    def checkpoint_parameter_name(self, name: str, params: Mapping) -> str | None:
+        """The parameter of ``params`` a checkpoint tensor fills whole, or None
+        when it is ignored or a shard of a fused parameter."""
+        if name.startswith("visual.") or "rotary_emb.inv_freq" in name:
+            return None
+        target, shard_id = srt_text_param_name(params, name)
+        return target if shard_id is None and target in params else None
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], params: Mapping | None = None
     ):
@@ -135,11 +152,7 @@ class IdeogramQwen3VLTextEncoder(TextEncoder):
         to write as ``params``."""
         if self._uses_bitsandbytes_4bit:
             if params is not None:
-                # the quant states live on the parameters the startup load built
-                raise NotImplementedError(
-                    "Live updates of a bitsandbytes 4-bit Ideogram text encoder "
-                    "are not supported"
-                )
+                self.validate_weight_update_source(weights_path=None)
             return self._load_bitsandbytes_4bit_weights(weights)
 
         loaded_params: set[str] = set()
