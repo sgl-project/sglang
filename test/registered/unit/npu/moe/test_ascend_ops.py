@@ -540,10 +540,10 @@ class TestDeepGemmMegaMoE(CustomTestCase):
             routed = 3.0 * (2.5 if fused else 1.0)
             self.assertEqual(provider._mega_moe(routed, 7.0), 14.5)
 
-    def test_one_launch_per_rank(self):
+    @patch("sglang.srt.hardware_backend.npu.moe.deepgemm._stage_activations")
+    def test_one_launch_per_rank(self, stage):
         """Idle ranks join the same collective as peers with a full prefill."""
         from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
-        from sglang.srt.layers.moe.mega_moe import MegaMoeInput
 
         def run(out, gate_up, down, buffer, **kwargs):
             calls.append(out.size(0))
@@ -565,10 +565,10 @@ class TestDeepGemmMegaMoE(CustomTestCase):
         for rows in (0, 4096, 4097, 8192):
             x = torch.full((rows, 1), rows % 7 + 1, dtype=torch.bfloat16)
             state = _MegaMoEState("ep", x.int(), x.float(), buffer_capacity=8192)
-            MegaMoeInput(buffer, rows, x, None, None, 1).mark(x)
             out = DeepGemmMegaMoE.run(provider, x, buffer, state)
             self.assertTrue(torch.equal(out, x))
         self.assertEqual(calls, [0, 4096, 4097, 8192])
+        self.assertEqual([c.args[1].size(0) for c in stage.call_args_list], calls[1:])
 
 
 class _OpRecorder(TorchDispatchMode):

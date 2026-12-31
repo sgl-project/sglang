@@ -15,7 +15,6 @@ import torch
 
 from sglang.srt.hardware_backend.npu.moe.mega_moe import _BUFFER_NAME
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-from sglang.srt.layers.moe.mega_moe import _mega_moe_input_in_buffer
 from sglang.srt.layers.moe.utils import is_sbo_enabled, is_tbo_enabled
 from sglang.srt.runtime_context import (
     get_buffer,
@@ -126,8 +125,6 @@ def _routed_fp4_pair(weight: torch.Tensor, scale: torch.Tensor) -> _WeightPair:
     """Expose packed FP4 weights and E8M0 scales in DeepGEMM's storage format."""
     if weight.ndim != 3 or weight.dtype != torch.uint8:
         raise ValueError("Packed FP4 expert weights must be a 3D uint8 tensor")
-    if weight.device != scale.device:
-        raise ValueError("FP4 weights and E8M0 scales must be on the same device")
     if scale.dtype != torch.uint8 or scale.size(-1) % 2:
         raise ValueError("Expected pairs of uint8 E8M0 scales")
 
@@ -184,16 +181,14 @@ class DeepGemmMegaMoE:
 
         self._mega_moe = inference.fp8_fp4_mega_moe
         cores = get_num_sms()
-        if "num_ai_cores" in _mega_moe_parameters(self._mega_moe):
-            # Use all available cores for EP8 MTE. The default 20-core grid
-            # can fail to reset the return buffer after a full 4K prefill.
-            if cores == 28 and parallel.moe_ep_group.world_size == 8:
-                self._mega_moe = partial(self._mega_moe, num_ai_cores=cores)
-        elif cores != 32:
+        if cores != 32 and "num_ai_cores" not in _mega_moe_parameters(self._mega_moe):
             raise ValueError(
                 f"This DeepGEMM build requires 32 AI cores, got {cores}. "
                 "Use a build with num_ai_cores support or select the CANN provider."
             )
+        # EP8 MTE's default 20-core grid can leave stale rows after a 4K prefill.
+        if cores == 28 and parallel.moe_ep_group.world_size == 8:
+            self._mega_moe = partial(self._mega_moe, num_ai_cores=cores)
 
         self.ops = inference
         self.group = parallel.tp_group.device_group
@@ -307,8 +302,7 @@ class DeepGemmMegaMoE:
         rows = x.shape[0]
         if rows:
             ids, weights = state.topk_ids, state.topk_weights
-            if not _mega_moe_input_in_buffer(x, buffer, rows):
-                _stage_activations(buffer, x)
+            _stage_activations(buffer, x)
             if ids.data_ptr() != buffer.topk_idx.data_ptr():
                 buffer.topk_idx[:rows].copy_(ids)
             if weights.data_ptr() != buffer.topk_weights.data_ptr():
