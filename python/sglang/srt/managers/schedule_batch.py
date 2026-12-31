@@ -1391,16 +1391,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     ):
         strip_beam_tail(self)
         if keep_indices is None:
+            # Req uses identity equality, so an id set makes exclusion O(1)
+            # instead of scanning the whole exclusion list for every running req.
             if isinstance(reqs_to_exclude, Req):
-                reqs_to_exclude = [reqs_to_exclude]
+                exclude_ids = {id(reqs_to_exclude)}
             elif reqs_to_exclude is None:
-                reqs_to_exclude = []
+                exclude_ids = set()
+            else:
+                exclude_ids = {id(req) for req in reqs_to_exclude}
             keep_indices = [
                 i
-                for i in range(len(self.reqs))
-                if not self.reqs[i].finished()
-                and not beam_launch_complete(self.reqs[i])
-                and self.reqs[i] not in reqs_to_exclude
+                for i, req in enumerate(self.reqs)
+                if not req.finished()
+                and not beam_launch_complete(req)
+                and id(req) not in exclude_ids
             ]
             unchanged = len(keep_indices) == len(self.reqs)
         else:
