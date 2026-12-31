@@ -50,12 +50,17 @@ def quantize_rows(
     PADDED_K: tl.constexpr,
     BLOCK: tl.constexpr,
     OUT_BF16: tl.constexpr = False,
+    GELU: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, BLOCK)
     values = tl.load(X + row.to(tl.int64) * K + columns, columns < K, other=0).to(
         tl.float32
     )
+    if GELU:
+        # Preserve the BF16 rounding between ATen GELU and input smoothing.
+        activated = 0.5 * values * (1.0 + libdevice.erf(values * 0.7071067811865476))
+        values = activated.to(X.dtype.element_ty).to(tl.float32)
     inverse = tl.load(INV_SMOOTH + columns, columns < K, other=0)
     values = values * inverse
     # Match FP32 scalar division in PyTorch CUDA, followed by round-to-even.
@@ -205,8 +210,11 @@ def unpacked_matmul_sm103_tma(
     rows = row0.to(tl.int64) + tl.arange(0, BM)
     cols = col0.to(tl.int64) + tl.arange(0, BN)
 
-    # Each K=128 BF16->FP32 dot has |sum| <= 128 * 128^2 = 2**21 < 2**24,
-    # so casting each partial dot to INT32 reproduces the exact INT32 matmul.
+    # Both operands hold signed bytes. 1024 * 128**2 == 2**24, so every
+    # partial sum in a K1024 chunk is exact in FP32, even with cancellation.
+    tl.static_assert(1024 % BK == 0)
+    CHUNK_K: tl.constexpr = 1024 if BM == 128 else BK
+    partial = tl.zeros((BM, BN), dtype=tl.float32)
     total_i32 = tl.zeros((BM, BN), dtype=tl.int32)
     for k0 in tl.range(0, K, BK, num_stages=STAGES, warp_specialize=True):
         a = a_desc.load([row0, k0])
@@ -214,8 +222,12 @@ def unpacked_matmul_sm103_tma(
         if CAST_IN_REG:
             a = a.to(tl.bfloat16)
             b = b.to(tl.bfloat16)
-        dot = tl.dot(a, b.T, out_dtype=tl.float32)
-        total_i32 += dot.to(tl.int32)
+        partial = tl.dot(a, b.T, partial, out_dtype=tl.float32)
+        if CHUNK_K == BK or (k0 + BK) % CHUNK_K == 0:
+            total_i32 += partial.to(tl.int32)
+            partial = tl.zeros((BM, BN), dtype=tl.float32)
+    if K % CHUNK_K:
+        total_i32 += partial.to(tl.int32)
 
     rs = tl.load(ROW_SCALE + rows, rows < M, other=0.0)
     cs = tl.load(CHANNEL_SCALE + cols, cols < N, other=0.0)
@@ -253,6 +265,7 @@ def w4a8_quantize_rows(
     inv_smooth: Tensor,
     *,
     out_bf16: bool = False,
+    gelu: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Quantize contiguous [M, K] on the current CUDA device to INT8/BF16 [M, Kp] and FP32 [M]."""
     m, k = flat.shape
@@ -271,7 +284,8 @@ def w4a8_quantize_rows(
             padded_k,
             block,
             out_bf16,
-            num_warps=8 if block >= 8192 else 4,
+            gelu,
+            num_warps=32 if gelu else (8 if block >= 8192 else 4),
             enable_fp_fusion=False,
         )
     return quantized, row_scale
@@ -395,6 +409,7 @@ def w4a8_linear(
     inv_smooth: Tensor,
     *,
     unpacked_weight: Tensor | None = None,
+    gelu: bool = False,
 ) -> Tensor:
     """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization.
 
@@ -442,6 +457,16 @@ def w4a8_linear(
             "Unpacked W4A8 weight must be contiguous [N, padded_K] INT8 or BF16 on x's device"
         )
 
+    # Only the wide Pro video FC2 amortizes a 32-warp GELU reduction.
+    if gelu and not (
+        k == 24576
+        and x.numel() >= 128 * k
+        and x.dtype == torch.bfloat16
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(x.device) == (10, 3)
+    ):
+        x = torch.nn.functional.gelu(x)
+        gelu = False
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
@@ -453,7 +478,7 @@ def w4a8_linear(
         )
         with torch.cuda.device(x.device):
             quantized, row_scale = w4a8_quantize_rows(
-                flat, inv_smooth, out_bf16=out_bf16
+                flat, inv_smooth, out_bf16=out_bf16, gelu=gelu
             )
             packed_matmul_into(
                 quantized,

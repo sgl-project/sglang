@@ -494,6 +494,7 @@ class Step3VLImageProcessor(SGLangBaseProcessor):
         Step3p7ForConditionalGeneration,
         Step5ForConditionalGeneration,
     ]
+    video_input_support = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         # TODO, check _processor is tokenizer or processor.

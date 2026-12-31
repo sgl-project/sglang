@@ -44,7 +44,8 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const int kFullK = 0                 // K when one CTA per (M block, N tile) reduces all of K
     >
 #ifdef SGL_MARLIN_MOE_HOST_COPY
 __global__ void Marlin(MARLIN_KERNEL_PARAMS, MARLIN_PAGED_EXPERT_PARAMS);

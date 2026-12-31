@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 import triton
 from safetensors.torch import load_file
+from torch.nn.modules import module as nn_module
 from transformers.utils import cached_file
 
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
@@ -116,7 +117,18 @@ from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
-from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.layers.utils.common import (
+    add_prefix,
+)
+from sglang.srt.layers.utils.common import (
+    linear_accepts_fp8_tuple as _linear_accepts_fp8_tuple,
+)
+from sglang.srt.layers.utils.common import (
+    select_fused_ar_input_for_linear as _select_fused_ar_input_for_linear,
+)
+from sglang.srt.layers.utils.common import (
+    set_weight_attrs,
+)
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -125,6 +137,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
@@ -327,14 +340,6 @@ if _is_npu:
     )
 
 
-def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
-    quant_method = getattr(linear, "quant_method", None)
-    return quant_method.__class__.__name__ == "Fp8LinearMethod" and (
-        getattr(quant_method, "block_quant", False)
-        or getattr(quant_method, "use_mxfp8", False)
-    )
-
-
 def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
     """Whether the producer hands ``linear`` a per-token FP8 (q, scale) pair for the gfx950 small-M FP8 GEMM."""
     scheme = getattr(linear, "scheme", None)
@@ -403,21 +408,6 @@ def _aiter_fused_decode_operands(
     """
     norm = layer.norm
     return norm.weight, norm.eps, getattr(layer, _AITER_CONV_BIAS), norm.activation
-
-
-def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
-    if not isinstance(hidden_states, tuple):
-        return hidden_states
-    if len(hidden_states) == 3:
-        hs_bf16, hs_fp8, hs_scale = hidden_states
-        if _linear_accepts_fp8_tuple(linear):
-            return (hs_fp8, hs_scale)
-        return hs_bf16
-    if len(hidden_states) == 2 and _linear_accepts_fp8_tuple(linear):
-        return hidden_states
-    raise TypeError(
-        f"{linear.__class__.__name__} cannot consume fused AR quant tuple input"
-    )
 
 
 if _is_npu:
@@ -889,7 +879,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if get_parallel().pp_size != 1:
             return False
         widths = [proj.weight.shape[1] for proj in projections]
-        if projections[0].weight.shape[0] != projections[1].weight.shape[0]:
+        input_size = projections[0].weight.shape[0]
+        if input_size % 32 != 0 or input_size != projections[1].weight.shape[0]:
             return False
         # CK's bpreshuffle GEMM requires N % 64 == 0. TP4 has BA=32,
         # so pad only the packed result, preserving the original Linear sizes.
@@ -903,7 +894,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         offset = 0
         for proj, width in zip(projections, widths):
             source = proj.weight.t()
-            if not use_aiter_bpreshuffle_gemm(width):
+            if not use_aiter_bpreshuffle_gemm(width, input_size):
                 source = shuffle_weight(source, (16, 16))
             # AITER's shuffle is local to 16 output rows; concatenating aligned
             # shuffled blocks is identical to shuffling their concatenation.
@@ -2036,6 +2027,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         )
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
+        self._has_quant_config = quant_config is not None
 
         alt_stream = get_stream("alt") if _is_cuda or _hip_use_alt_stream else None
 
@@ -2170,6 +2162,119 @@ class Qwen3_5ForCausalLM(nn.Module):
     def end_layer(self) -> int:
         return self._end_layer
 
+    def _uses_plain_eager_layers(
+        self,
+        forward_batch: ForwardBatch,
+        input_deepstack_embeds: Optional[torch.Tensor],
+    ) -> bool:
+        if (
+            not _is_cuda
+            or getattr(forward_batch, "forward_mode", None) != ForwardMode.EXTEND
+            or self.layers_to_capture
+            or (
+                input_deepstack_embeds is not None
+                and input_deepstack_embeds.numel() > 0
+            )
+            or get_is_capture_mode()
+            or torch.compiler.is_compiling()
+            or nn_module._global_forward_pre_hooks
+            or nn_module._global_forward_hooks
+        ):
+            return False
+        cached = self.__dict__.get("_plain_eager_layers")
+        if cached is None:
+            parallel = get_parallel()
+            exec_cfg = get_exec()
+            cached = (
+                type(self) is Qwen3_5ForCausalLM
+                and not self._has_quant_config
+                and self.flashinfer_mnnvl_cutedsl_fusion is None
+                and _qwen3_5_is_dense(self.config)
+                and not _qwen3_5_is_moe(self.config)
+                and self.start_layer < self.end_layer
+                and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+                and self.pp_group.world_size == 1
+                and parallel.tp_size == 1
+                and not is_dp_attention_enabled()
+                and parallel.attn_cp_size == 1
+                and parallel.dcp_size == 1
+                and not parallel.enable_layernorm_sp
+                and not (get_lora().enable_lora or get_lora().lora_paths)
+                and exec_cfg.deterministic.rl_on_policy_target is None
+                and exec_cfg.offload.cpu_offload_gb == 0
+                and exec_cfg.offload.offload_group_size <= 0
+                and type(self.norm) is GemmaRMSNorm
+                and all(
+                    type(self.layers[i])
+                    in (Qwen3_5LinearDecoderLayer, Qwen3_5AttentionDecoderLayer)
+                    and type(self.layers[i].mlp) is Qwen2MoeMLP
+                    and type(self.layers[i].input_layernorm) is GemmaRMSNorm
+                    and type(self.layers[i].post_attention_layernorm) is GemmaRMSNorm
+                    for i in range(self.start_layer, self.end_layer)
+                )
+            )
+            if cached:
+
+                def _resolve(norm):
+                    return norm.plain_cuda_norm() or norm
+
+                self._plain_eager_plan = (
+                    [
+                        (
+                            type(self.layers[i]) is Qwen3_5LinearDecoderLayer,
+                            self.layers[i],
+                            _resolve(self.layers[i].input_layernorm),
+                            _resolve(self.layers[i].post_attention_layernorm),
+                        )
+                        for i in range(self.start_layer, self.end_layer)
+                    ],
+                    _resolve(self.norm),
+                )
+            self._plain_eager_layers = cached
+        if not cached:
+            return False
+        if any(
+            layer._forward_pre_hooks
+            or layer._forward_hooks
+            or "forward" in layer.__dict__
+            for _, layer, _, _ in self._plain_eager_plan[0]
+        ):
+            return False
+        return True
+
+    def _forward_plain_eager(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        hidden_states = (
+            self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+        )
+        if hidden_states.shape[0] == 0:
+            return hidden_states
+        layer_plan, final_norm = self._plain_eager_plan
+        residual = None
+        for is_linear, layer, input_norm, post_attn_norm in layer_plan:
+            if residual is None:
+                residual = hidden_states
+                hidden_states = input_norm(hidden_states)
+            else:
+                hidden_states, residual = input_norm(hidden_states, residual, None)
+            if is_linear:
+                hidden_states = layer.linear_attn(hidden_states, forward_batch)
+            else:
+                hidden_states = layer.self_attention(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+            hidden_states, residual = post_attn_norm(hidden_states, residual)
+            hidden_states = layer.mlp(hidden_states)
+        hidden_states, _ = final_norm(hidden_states, residual)
+        return hidden_states
+
     @torch.no_grad()
     def forward(
         self,
@@ -2180,6 +2285,10 @@ class Qwen3_5ForCausalLM(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
         input_deepstack_embeds: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        if self._uses_plain_eager_layers(forward_batch, input_deepstack_embeds):
+            return self._forward_plain_eager(
+                input_ids, positions, forward_batch, input_embeds
+            )
         if (
             self.flashinfer_mnnvl_cutedsl_fusion is not None
             and input_deepstack_embeds is not None

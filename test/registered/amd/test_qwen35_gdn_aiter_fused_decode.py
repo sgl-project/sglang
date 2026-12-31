@@ -209,6 +209,7 @@ def _eager_metadata(
     with (
         envs.SGLANG_ENABLE_AITER_GDN_FUSED_DECODE.override(enabled),
         mock.patch.object(MambaAttnBackendBase, "init_forward_metadata", prepare),
+        mock.patch.object(GDNAttnBackend, "_fold_pending_spec_ring"),
         mock.patch.object(GDNAttnBackend, "_fold_decode_ring_before_extend"),
         mock.patch.object(GDNAttnBackend, "_init_target_verify_qkv_routing"),
     ):

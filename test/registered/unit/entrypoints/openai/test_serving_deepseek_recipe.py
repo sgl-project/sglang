@@ -226,6 +226,66 @@ class TestHandlerRequestSemantics(CustomTestCase):
             (None, " world"),
         )
 
+    def test_chat_recipe_honors_unknown_tool_forwarding(self):
+        """An unlisted call must obey the serving flag even with token-level parsing."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        def tool(name):
+            return {
+                "type": "function",
+                "function": {"name": name, "parameters": {"type": "object"}},
+            }
+
+        engine = _Engine(self.tokenizer)
+        chat = _serving(self, self.tokenizer, engine=engine)
+        output = _dsml_calls(
+            _invoke("unlisted", city="Rome"),
+            _invoke("get_weather", city="Paris"),
+            _invoke("get_time", city="Tokyo"),
+        )
+
+        async def calls(stream):
+            engine.outputs.append(output)
+            engine.chunk_tokens = 1 if stream else None
+            request = ChatCompletionRequest(
+                model="dummy",
+                messages=[
+                    {"role": "system", "content": "", "tools": [tool("get_time")]},
+                    {"role": "user", "content": "hi"},
+                ],
+                tools=[tool("get_weather")],
+                stream=stream,
+            )
+            adapted, request = chat._convert_to_internal_request(request, None)
+            if not stream:
+                response = await chat._handle_non_streaming_request(
+                    adapted, request, None
+                )
+                return [
+                    (call.index, call.function.name)
+                    for call in response.choices[0].message.tool_calls
+                ]
+            response = await chat._handle_streaming_request(adapted, request, None)
+            return [
+                (call["index"], call["function"]["name"])
+                for event in await _sse_payloads(response.body_iterator)
+                for choice in event["choices"]
+                for call in choice["delta"].get("tool_calls") or []
+                if call.get("id")
+            ]
+
+        for stream in (False, True):
+            for forward in (False, True):
+                with self.subTest(stream=stream, forward=forward):
+                    expected = ["get_weather", "get_time"]
+                    if forward:
+                        expected.insert(0, "unlisted")
+                    with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward):
+                        self.assertEqual(
+                            asyncio.run(calls(stream)), list(enumerate(expected))
+                        )
+
     def test_disabled_tools_do_not_leak_dsml(self):
         """A generated call under tool_choice=none never becomes assistant text."""
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
@@ -270,6 +330,75 @@ class TestHandlerRequestSemantics(CustomTestCase):
         self.assertEqual(
             chat._process_messages(request, False).prompt_ids, reference.prompt_ids
         )
+
+    def test_thinking_parts_render_as_reasoning_content(self):
+        """The request schema accepts prior reasoning as content parts; recipe's does
+        not, so an unfolded part fails the whole request."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        call = {
+            "id": "c",
+            "type": "function",
+            "function": {"name": "f", "arguments": "{}"},
+        }
+        tool = {
+            "type": "function",
+            "function": {"name": "f", "parameters": {"type": "object"}},
+        }
+        text = {"type": "text", "text": "Checking."}
+
+        def prompt(assistant):
+            request = ChatCompletionRequest(
+                messages=[
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [call], **assistant},
+                    {"role": "tool", "tool_call_id": "c", "content": "ok"},
+                ],
+                tools=[tool],
+                chat_template_kwargs={"thinking": True},
+            )
+            return self.tokenizer.decode(
+                chat._process_messages(request, False).prompt_ids
+            )
+
+        reference = prompt({"content": "Checking.", "reasoning_content": "Hmm"})
+        self.assertIn("<think>Hmm</think>Checking.", reference)
+        for part in (
+            {"type": "thinking", "thinking": "Hmm"},
+            {"type": "reasoning", "text": "Hmm"},
+        ):
+            with self.subTest(part["type"]):
+                self.assertEqual(prompt({"content": [part, text]}), reference)
+        explicit = {
+            "content": [{"type": "thinking", "thinking": "other"}, text],
+            "reasoning_content": "Hmm",
+        }
+        self.assertEqual(prompt(explicit), reference)
+
+        # Parsing a continued turn must start where its prompt ends.
+        def continue_turn(assistant):
+            fields = {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "prefix": True, **assistant},
+                ],
+                "chat_template_kwargs": {"thinking": True},
+            }
+            processed = chat._process_messages(ChatCompletionRequest(**fields), False)
+            return processed.prompt_ids, self._parse(chat, " More.", **fields)[:2]
+
+        thought = {"type": "thinking", "thinking": "Hmm"}
+        for name, parts, string, parsed in (
+            ("continued answer", [thought, text], "Checking.", (None, " More.")),
+            ("continued reasoning", [thought], "", (" More.", "")),
+        ):
+            with self.subTest(name):
+                reference = continue_turn(
+                    {"content": string, "reasoning_content": "Hmm"}
+                )
+                self.assertEqual(reference[1], parsed)
+                self.assertEqual(continue_turn({"content": parts}), reference)
 
     def test_text_parts_continue_like_the_string(self):
         """A prefix sent as text parts renders after `</think>`, so its continuation
@@ -599,7 +728,7 @@ async def _sse_payloads(stream):
         json.loads(line.removeprefix("data: "))
         async for chunk in stream
         for line in chunk.splitlines()
-        if line.startswith("data: ")
+        if line.startswith("data: ") and line != "data: [DONE]"
     ]
 
 
@@ -1038,6 +1167,33 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertEqual(
             [d["stop_reason"] for d in deltas if "stop_reason" in d], ["end_turn"]
         )
+
+    def test_responses_honors_unknown_tool_forwarding(self):
+        """Plain function tools have no native tool state; their names still bound
+        which calls the client gets."""
+        from sglang.srt.environ import envs
+
+        output = _dsml_calls(
+            _invoke("unlisted", city="Rome"), _invoke("get_weather", city="Paris")
+        )
+        for stream in (False, True):
+            for forward in (False, True):
+                with (
+                    self.subTest(stream=stream, forward=forward),
+                    envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward),
+                ):
+                    respond, engine, _ = self._responses()
+                    engine.chunk_tokens = 1 if stream else None
+                    response = respond(
+                        output, input="hi", tools=[WEATHER_TOOL], stream=stream
+                    )
+                    final = (
+                        response[-1]["response"] if stream else response.model_dump()
+                    )
+                    self.assertEqual(
+                        [item["name"] for item in final["output"]],
+                        ["unlisted", "get_weather"] if forward else ["get_weather"],
+                    )
 
     def test_native_responses_applies_template_effort_before_rendering(self):
         respond, engine, _ = self._responses()

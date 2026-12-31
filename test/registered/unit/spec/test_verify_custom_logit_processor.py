@@ -5,6 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import msgspec
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -47,8 +48,14 @@ ROOT = 1
 class TestPendingOutputIdsLeadDraftPath(CustomTestCase):
     def test_adjust_calls_the_barrier_once_before_the_grammar_mask(self):
         batch = _batch(_CountUp(), greedy=True, device="cpu")
-        batch.sampling_info.facts = SamplingFacts(
-            all_greedy=True, any_greedy=True, grammar=True, custom_logit_processor=True
+        batch.sampling_info = msgspec.structs.replace(
+            batch.sampling_info,
+            facts=SamplingFacts(
+                all_greedy=True,
+                any_greedy=True,
+                grammar=True,
+                custom_logit_processor=True,
+            ),
         )
         req = batch.reqs[0]
         events, seen = [], []
