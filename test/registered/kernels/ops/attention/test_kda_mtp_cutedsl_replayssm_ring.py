@@ -441,9 +441,7 @@ def test_cutedsl_ragged_verify_parity_and_bounds(onorm):
         ref_ic_q = torch.zeros(1, vlen, H * K, W - 1, device=DEV, dtype=torch.bfloat16)
         ref_ic_k = torch.zeros_like(ref_ic_q)
         ref_ic_v = torch.zeros_like(ref_ic_q)
-        ref_rings = {
-            name: torch.zeros_like(tensor) for name, tensor in rings.items()
-        }
+        ref_rings = {name: torch.zeros_like(tensor) for name, tensor in rings.items()}
         ref_onorm = (
             dict(
                 onorm_gate=onorm_kwargs["onorm_gate"][:, b0:b1].clone(),
@@ -479,9 +477,7 @@ def test_cutedsl_ragged_verify_parity_and_bounds(onorm):
             **{arg: ref_rings[name] for name, arg in RING_PARTS},
             **ref_onorm,
         )
-        torch.testing.assert_close(
-            out_ragged[:, b0:b1], out_ref, rtol=1e-2, atol=1e-2
-        )
+        torch.testing.assert_close(out_ragged[:, b0:b1], out_ref, rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(ic_q[j, :vlen], ref_ic_q[0], rtol=0, atol=0)
         torch.testing.assert_close(ic_k[j, :vlen], ref_ic_k[0], rtol=0, atol=0)
         torch.testing.assert_close(ic_v[j, :vlen], ref_ic_v[0], rtol=0, atol=0)

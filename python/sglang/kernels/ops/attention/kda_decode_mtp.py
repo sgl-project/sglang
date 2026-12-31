@@ -687,9 +687,9 @@ def kda_decode_mtp_kernel(
                             _vconv
                         )
                     for _w in cutlass.range_constexpr(KERNEL_WIDTH - 1):
-                        intermediate_conv_v[
-                            scratch_row, _t, head_off + _v_idx, _w
-                        ] = cutlass.BFloat16(_win[_t + 1 + _w])
+                        intermediate_conv_v[scratch_row, _t, head_off + _v_idx, _w] = (
+                            cutlass.BFloat16(_win[_t + 1 + _w])
+                        )
 
     k_grp = in_warp_tid % P2_LANES_K
     row_grp = in_warp_tid // P2_LANES_K
