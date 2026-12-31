@@ -23,7 +23,9 @@ use crate::policies::{Policy, PrefixLookupResult};
 use crate::proxy::grpc::{GrpcResponse, RoutingView};
 use crate::server::app_context::{AppContext, ChatRouting};
 use crate::server::error::ApiError;
-use crate::server::metrics::{MediaCounts, PolicySelectionFailureReason, RequestLogContext};
+use crate::server::metrics::{
+    MediaCounts, PdLocalPrefillOutcome, PolicySelectionFailureReason, RequestLogContext,
+};
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadSnapshot;
 use crate::workers::{ModalitySupport, Worker};
 use axum::body::Body;
@@ -463,6 +465,8 @@ impl<'a> ModelRouting<'a> {
         let mut excluded = Vec::new();
         let mut failed = None;
         let mut duration = None;
+        let mut allow_local_prefill = true;
+        let mut skip_backoff = false;
         for attempt in 0..ctx.config.proxy.max_attempts.get() {
             if attempt > 0 {
                 if !has_untried_worker(ctx, &request.model, &excluded) {
@@ -475,13 +479,15 @@ impl<'a> ModelRouting<'a> {
                 let Some(remaining) = deadline.checked_sub(start.elapsed()) else {
                     break;
                 };
-                tokio::time::sleep(ctx.config.proxy.backoff(attempt).min(remaining)).await;
-                if start.elapsed() >= deadline {
-                    break;
+                if !std::mem::take(&mut skip_backoff) {
+                    tokio::time::sleep(ctx.config.proxy.backoff(attempt).min(remaining)).await;
+                    if start.elapsed() >= deadline {
+                        break;
+                    }
                 }
             }
             let workers = match self
-                .select_workers(ctx, &request, &headers, &excluded, true)
+                .select_workers(ctx, &request, &headers, &excluded, allow_local_prefill)
                 .await
             {
                 Ok(workers) => workers,
@@ -496,6 +502,18 @@ impl<'a> ModelRouting<'a> {
             let attempt =
                 forward_request(ctx, &mut request, workers, headers.clone(), start, duration)
                     .await?;
+            if attempt.local_prefill_rejected {
+                // The engine refused the marker before admitting anything, so
+                // one immediate resend over ordinary bootstrap-ful PD
+                // duplicates no work; the mismatch is not worker pressure, so
+                // no backoff either.
+                ctx.metrics
+                    .record_pd_local_prefill(PdLocalPrefillOutcome::Rejected);
+                allow_local_prefill = false;
+                skip_backoff = true;
+                failed = Some(attempt.response);
+                continue;
+            }
             if attempt.retry_excluding.is_empty() {
                 return Ok(attempt.response);
             }
@@ -806,14 +824,10 @@ async fn lookup_prefix_matches(
             } else {
                 resolve_prefix_query(index.match_prefix(hashes).await, &request.model.0)?
             };
-            Some(PrefixLookupResult {
+            Some(PrefixLookupResult::from_remote_outcome(
                 outcome,
                 query_blocks,
-                pending_winners: Vec::new(),
-                block_hashes: None,
-                media_hashes: None,
-                media_winners: Vec::new(),
-            })
+            ))
         }
         // Without usable indexer inputs, try the in-process radix tree.
         None => ctx

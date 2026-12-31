@@ -1414,7 +1414,12 @@ fn build_outgoing_body(
     rid: Option<&str>,
     local_prefill: bool,
 ) -> Result<Bytes, ApiError> {
-    let needs_parse = input_ids.is_some() || bootstrap.is_some();
+    // Only the router's own selection may mark a request: a client-written
+    // marker would bypass the uncached-token bound, so any body carrying the
+    // key takes the parse path below, which owns the field.
+    let needs_parse = input_ids.is_some()
+        || bootstrap.is_some()
+        || memchr::memmem::find(body, b"disagg_local_prefill").is_some();
     if !needs_parse && sampling_defaults.is_empty() && rid.is_none() && !local_prefill {
         // Cloning Bytes shares the original allocation when no injection is needed.
         return Ok(body.clone());
@@ -1460,6 +1465,8 @@ fn build_outgoing_body(
             // The decode engine prefills the prompt itself; without
             // --disaggregation-decode-enable-local-prefill it rejects the marker.
             body_fields.insert("disagg_local_prefill".into(), Value::Bool(true));
+        } else {
+            body_fields.remove("disagg_local_prefill");
         }
         let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
@@ -2440,6 +2447,22 @@ mod tests {
         }
         let out = build_outgoing_body(&body, None, None, None, &[], None, false).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), original);
+    }
+
+    #[test]
+    fn outgoing_body_strips_a_client_written_marker() {
+        // Only pick_decode_worker may mark a request: a client's own marker
+        // would bypass the uncached-token bound and the capability check.
+        let body = Bytes::from_static(
+            br#"{"model":"x","disagg_local_prefill":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let out = build_outgoing_body(&body, None, None, None, &[], None, false).unwrap();
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert!(parsed.get("disagg_local_prefill").is_none());
+        // Selection still owns the field when it does mark the request.
+        let out = build_outgoing_body(&body, None, None, None, &[], None, true).unwrap();
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["disagg_local_prefill"], Value::Bool(true));
     }
 
     #[test]

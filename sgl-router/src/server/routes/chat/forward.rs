@@ -63,6 +63,10 @@ pub(super) struct HttpDispatched {
     /// The workers to avoid on a retry, set only when nothing beyond a
     /// failure status reached the client, so another worker may serve it.
     pub(super) retry_excluding: Vec<WorkerId>,
+    /// The engine rejected this dispatch's local-prefill marker before
+    /// admission: it no longer runs with the flag (rolled back in place).
+    /// The caller sends the request once more over ordinary PD.
+    pub(super) local_prefill_rejected: bool,
 }
 
 pub(super) async fn forward_request(
@@ -73,6 +77,7 @@ pub(super) async fn forward_request(
     request_started_at: Instant,
     duration: &Arc<RequestDurationGuard>,
 ) -> Result<HttpDispatched, ApiError> {
+    let local_prefill_worker = workers.local_prefill.then(|| Arc::clone(&workers.prefill));
     let dispatched = dispatch(
         Http,
         ctx,
@@ -83,8 +88,19 @@ pub(super) async fn forward_request(
         duration,
     )
     .await?;
+    let mut local_prefill_rejected = false;
     let mut response = match dispatched.result {
         Ok(mut response) => {
+            if let Some(worker) = &local_prefill_worker {
+                if response.status() == StatusCode::BAD_REQUEST {
+                    let (rejected, restored) = local_prefill_rejection(response).await;
+                    response = restored;
+                    if rejected {
+                        worker.clear_decode_local_prefill();
+                        local_prefill_rejected = true;
+                    }
+                }
+            }
             if let Some(hint) = dispatched.decode_url_header {
                 response.headers_mut().insert(X_SGL_DECODE_URL, hint);
             }
@@ -96,7 +112,24 @@ pub(super) async fn forward_request(
     Ok(HttpDispatched {
         response,
         retry_excluding: dispatched.retry_excluding,
+        local_prefill_rejected,
     })
+}
+
+/// Whether a local-prefill dispatch's 400 is the engine refusing the marker
+/// (`handle_generate_request` aborts it before any admission or allocation,
+/// so a resend duplicates nothing). Rebuilds the response either way.
+async fn local_prefill_rejection(response: Response<Body>) -> (bool, Response<Body>) {
+    let (parts, body) = response.into_parts();
+    match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => {
+            let rejected =
+                memchr::memmem::find(&bytes, b"disagg_local_prefill requires a decode server")
+                    .is_some();
+            (rejected, Response::from_parts(parts, Body::from(bytes)))
+        }
+        Err(_) => (false, Response::from_parts(parts, Body::empty())),
+    }
 }
 
 /// [`forward_request`] for a gRPC client: the engines are called with `rpc`.

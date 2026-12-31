@@ -260,6 +260,18 @@ def validate_decode_local_prefill(server_args: ServerArgs) -> None:
         unsupported.append("decode host KV buffering")
     if cfg.chunked_prefill_size <= 0:
         unsupported.append("disabled chunked prefill")
+    if cfg.speculative_algorithm is not None:
+        # Transferred requests seed their draft state from the prefill peer,
+        # local ones from the aggregated extend path; the mixed batch those
+        # two populations form has no spec e2e coverage yet.
+        unsupported.append(
+            f"speculative decoding (--speculative-algorithm {cfg.speculative_algorithm})"
+        )
+    if envs.SGLANG_RUST_SERVER.get():
+        # The Rust server ignores GenerateReqInput fields it has not ported,
+        # so a router-marked request would lose its marker and be mishandled
+        # as an ordinary transferred request.
+        unsupported.append("the Rust server (SGLANG_RUST_SERVER)")
     if unsupported:
         raise ValueError(
             "--disaggregation-decode-enable-local-prefill does not yet support "

@@ -9,6 +9,7 @@ from typing import Any, Optional
 import msgspec
 
 from sglang.srt.arg_groups.model_override_base import (
+    is_decode_only,
     model_config_of,
     resolving_view,
     use_mla_backend,
@@ -82,6 +83,7 @@ class AutoKVSizingInputs(msgspec.Struct, frozen=True, kw_only=True):
     dcp_size: int
     nnodes: int
     disaggregation_mode: str
+    decode_only: bool
     enable_unified_memory: bool
     architectures: tuple[str, ...]
     speculative_algorithm: Any
@@ -125,6 +127,7 @@ def _inputs_from(server_args: Any) -> AutoKVSizingInputs:
         dcp_size=cfg.dcp_size,
         nnodes=cfg.nnodes,
         disaggregation_mode=cfg.disaggregation_mode,
+        decode_only=is_decode_only(cfg),
         enable_unified_memory=cfg.enable_unified_memory,
         architectures=tuple(hf_config.architectures or ()),
         speculative_algorithm=SpeculativeAlgorithm.from_string(
@@ -247,7 +250,9 @@ def _graph_coverage_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
             > inputs.decode_graph_max_bs
         ):
             return "max_running_requests per rank exceeds the largest decode CUDA graph"
-    if inputs.disaggregation_mode != "decode":
+    # A decode server with local prefill runs prefill chunks too, so it
+    # needs the same prefill-graph coverage before KV may fill free memory.
+    if not inputs.decode_only:
         if inputs.prefill_graph_backend == Backend.DISABLED:
             return "prefill CUDA graphs are disabled; pass --cuda-graph-backend-prefill breakable"
         if inputs.chunked_prefill_size <= 0:

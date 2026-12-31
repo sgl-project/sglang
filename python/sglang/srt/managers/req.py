@@ -1243,7 +1243,10 @@ class Req(ReqDllmMixin):
             return
         if self.pending_bootstrap or (
             self.input_embeds is not None
-            and get_disagg().disaggregation_mode != "decode"
+            and (
+                get_disagg().disaggregation_mode != "decode"
+                or self.disagg_local_prefill
+            )
         ):
             # Some matchers can only roll back a bounded number of tokens.
             self._initial_grammar = self.grammar.copy()

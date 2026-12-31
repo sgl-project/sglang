@@ -18,7 +18,7 @@ use crate::policies::PrefixLookupResult;
 use crate::server::app_context::AppContext;
 use crate::server::metrics::PdLocalPrefillOutcome;
 use crate::workers::Worker;
-use sgl_kv_indexer::{PrefixMatch, PrefixOutcome};
+use sgl_kv_indexer::PrefixMatch;
 use std::sync::Arc;
 
 /// The decode worker to send `request` to alone, if one holds enough of its
@@ -41,10 +41,15 @@ pub(super) fn pick_decode_worker(
         return None;
     }
     let block_size = u64::from(ctx.block_size_oracle.get()?);
-    let matches: &[PrefixMatch] = match prefix.map(|signal| &signal.outcome) {
-        Some(PrefixOutcome::Matched { matches, .. }) => matches,
-        _ => &[],
-    };
+    // Confirmed depths only: a pending routing stake is credit for a prefill
+    // not yet done, and spending it here would send the whole prompt to decode.
+    let matches: &[PrefixMatch] = prefix.map_or(&[], |signal| signal.confirmed_matches.as_slice());
+    if matches.is_empty() {
+        // The common uncached case: skip resolving the decode pool.
+        ctx.metrics
+            .record_pd_local_prefill(PdLocalPrefillOutcome::NoPrefix);
+        return None;
+    }
     let decode_workers = resolver
         .decode_candidates(&request.model)
         .unwrap_or_default();

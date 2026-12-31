@@ -2213,6 +2213,28 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         token_type_ids: Optional[List[int]] = None,
     ) -> None:
         """Validates the input and requested token counts against the request length limits."""
+        if isinstance(obj, GenerateReqInput) and obj.disagg_local_prefill:
+            disagg = get_disagg()
+            if not (
+                disagg.disaggregation_mode == "decode"
+                and disagg.disaggregation_decode_enable_local_prefill
+            ):
+                # Wire contract with sgl-router's rollback detection
+                # (local_prefill_rejection in server/routes/chat/forward.rs):
+                # a marked request must 400 before the response commits, for
+                # streaming requests too, and the message must keep the
+                # "disagg_local_prefill requires a decode server" phrase.
+                raise ValueError(
+                    "Invalid request: disagg_local_prefill requires a decode "
+                    "server with --disaggregation-decode-enable-local-prefill."
+                )
+            if is_multimodal:
+                # A decode server skips its vision tower; the router keeps
+                # media requests on the regular PD path.
+                raise ValueError(
+                    "Invalid request: disagg_local_prefill does not support "
+                    "multimodal inputs."
+                )
         if get_exec().features.enable_encoder_swa_bounded_replay:
             if obj.image_data is not None and not get_platform().is_cuda:
                 raise ValueError(

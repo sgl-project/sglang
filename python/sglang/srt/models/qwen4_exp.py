@@ -22,6 +22,7 @@ from transformers.utils import cached_file
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.configs.model_config import load_joint_head_config
 from sglang.srt.configs.qwen4_exp import (
     QWEN4_MODEL_TYPES,
@@ -2500,7 +2501,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
 
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
         super().prepare_before_cuda_graph_capture(model_runner)
-        if get_disagg().disaggregation_mode == "decode":
+        if is_decode_only(get_disagg()):
             return
         for layer in self.layers[self.start_layer : self.end_layer]:
             if isinstance(layer, Qwen4ExpAttentionDecoderLayer) and layer.is_qsa:

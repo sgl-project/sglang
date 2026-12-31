@@ -385,6 +385,9 @@ pub enum PdLocalPrefillOutcome {
     NoPrefix,
     /// Every decode worker holding a prefix leaves more uncached tokens than the limit.
     UncachedOverLimit,
+    /// The engine refused the marker; the request was resent over normal PD
+    /// and the worker's capability was cleared.
+    Rejected,
 }
 
 impl PdLocalPrefillOutcome {
@@ -393,6 +396,7 @@ impl PdLocalPrefillOutcome {
             Self::Routed => "routed",
             Self::NoPrefix => "no_prefix",
             Self::UncachedOverLimit => "uncached_over_limit",
+            Self::Rejected => "rejected",
         }
     }
 }

@@ -1311,7 +1311,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         ) * page_size
         schedule = get_schedule()
         chunk = schedule.chunked_prefill_size or 0
-        is_decode_node = get_disagg().disaggregation_mode == "decode"
+        # Local prefill writes chunk-size SWA spans, so only a decode node
+        # that never prefills may take the one-page in-flight floor.
+        is_decode_node = is_decode_only(get_disagg())
         if (
             self._enable_unified_memory
             or not self._sliding_window_size

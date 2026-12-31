@@ -685,8 +685,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     Store the requests that are preallocating.
     """
 
-    # Set in __init__; a stand-in built without it does no local prefill.
-    local_prefill: bool = False
     corrector_context: Optional[CorrectorContext] = None
     corrector_on_wire: bool = False
 
@@ -783,7 +781,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ),
         )
         # The scheduler then also prefills requests marked disagg_local_prefill.
-        self.local_prefill = get_disagg().disaggregation_decode_enable_local_prefill
         self.transfer_backend = transfer_backend
         # Queue for requests pending pre-allocation
         self.queue = IndexedReqList(
@@ -1681,7 +1678,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             }
             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
-            if self.local_prefill:
+            if self.scheduler.disagg_decode_prebuilt_queue is not None:
                 running_loras.update(
                     req.lora_id for req in self.scheduler.disagg_decode_prebuilt_queue
                 )
@@ -2489,7 +2486,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         transfers = sum(not r.host_staged for r in self.transfer_queue.queue.items())
         local_reqs = 0
         local_chunk_tokens = 0
-        if self.local_prefill:
+        # The prebuilt queue exists iff this decode server prefills locally;
+        # role switch tears it down with the rest of the disagg queues.
+        if self.scheduler.disagg_decode_prebuilt_queue is not None:
             # After a MIXED or EXTEND step the decoding rows sit in last_batch
             # until the next merge; they still hold slots. A local chunked
             # prefill keeps the pages of its remaining chunks.
@@ -3441,12 +3440,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
 
 
-def _prebuilt_reqs(
-    *, prebuilt_queue: Optional[IndexedReqList], waiting_queue: ReqList
-) -> ReqList:
-    """Where transferred requests wait for a slot: their own list when the
-    server also prefills locally, else waiting_queue."""
-    return waiting_queue if prebuilt_queue is None else prebuilt_queue
+def _prebuilt_reqs(scheduler: Scheduler) -> ReqList:
+    # The prebuilt queue is None on a decode server that never prefills
+    # locally; transferred requests then wait in waiting_queue.
+    if scheduler.disagg_decode_prebuilt_queue is None:
+        return scheduler.waiting_queue
+    return scheduler.disagg_decode_prebuilt_queue
 
 
 def _num_local_prefill_reqs_joining(
@@ -3868,10 +3867,7 @@ class SchedulerDisaggregationDecodeMixin:
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
-        prebuilt_reqs = _prebuilt_reqs(
-            prebuilt_queue=self.disagg_decode_prebuilt_queue,
-            waiting_queue=self.waiting_queue,
-        )
+        prebuilt_reqs = _prebuilt_reqs(self)
         if len(prebuilt_reqs) == 0:
             return None
 
@@ -3977,12 +3973,7 @@ class SchedulerDisaggregationDecodeMixin:
         every rank that shares it (`_host_restores_ready`), so the scheduler does
         not wait for a copy on the host; under PP, admission waits for it there."""
         reqs = [
-            req
-            for req in _prebuilt_reqs(
-                prebuilt_queue=self.disagg_decode_prebuilt_queue,
-                waiting_queue=self.waiting_queue,
-            )
-            if req.kv.retraction_backup is not None
+            req for req in _prebuilt_reqs(self) if req.kv.retraction_backup is not None
         ]
         if not reqs:
             return
@@ -4022,12 +4013,7 @@ class SchedulerDisaggregationDecodeMixin:
         (`finish_restore_kv_cache`) waits for the copy on the host, as the
         synchronous restore did, so every stage admits the same requests."""
         pending = [
-            req
-            for req in _prebuilt_reqs(
-                prebuilt_queue=self.disagg_decode_prebuilt_queue,
-                waiting_queue=self.waiting_queue,
-            )
-            if req.kv.restore_done_event is not None
+            req for req in _prebuilt_reqs(self) if req.kv.restore_done_event is not None
         ]
         if not pending:
             return set()
@@ -4071,10 +4057,7 @@ class SchedulerDisaggregationDecodeMixin:
         self.disagg_decode_transfer_queue.publish_pending_metadata()
 
         # try to resume retracted requests if there are enough space for another `num_reserved_decode_tokens` decode steps
-        prebuilt_reqs = _prebuilt_reqs(
-            prebuilt_queue=self.disagg_decode_prebuilt_queue,
-            waiting_queue=self.waiting_queue,
-        )
+        prebuilt_reqs = _prebuilt_reqs(self)
         self.disagg_decode_prealloc_queue.move_resumed(prebuilt_reqs)
         # if there are still retracted requests, we do not allocate new requests;
         # transfers already hold their pages and are still polled, so they can finish

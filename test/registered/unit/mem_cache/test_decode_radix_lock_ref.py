@@ -518,6 +518,8 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         scheduler.enable_priority_scheduling = False
         scheduler.waiting_queue = []
         scheduler.last_batch = None
+        # No local prefill: an auto-created MagicMock queue would read truthy.
+        scheduler.disagg_decode_prebuilt_queue = None
         scheduler.output_streamer = MagicMock()
         queue.scheduler = scheduler
 

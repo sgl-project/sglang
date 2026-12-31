@@ -6,7 +6,7 @@ use crate::health::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
 use sglang_processor::openai::OpenAiSettings;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -496,7 +496,10 @@ pub struct Worker {
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
     prefill_answers_alone: bool,
-    decode_local_prefill: bool,
+    /// Cleared in place when the engine rejects a marked request: a decode
+    /// worker rolled back in place no longer runs with the flag, and its
+    /// profile refreshes only on re-registration.
+    decode_local_prefill: AtomicBool,
     media_url_policy: Option<MediaUrlPolicy>,
     modality_support: ModalitySupport,
     server_info_missing: bool,
@@ -561,7 +564,7 @@ impl Worker {
             openai,
             supports_inline_system,
             prefill_answers_alone,
-            decode_local_prefill,
+            decode_local_prefill: AtomicBool::new(decode_local_prefill),
             media_url_policy,
             modality_support,
             server_info_missing,
@@ -605,7 +608,13 @@ impl Worker {
     /// Whether this decode engine prefills router-marked requests itself, as
     /// reported by its `/server_info`.
     pub fn decode_local_prefill(&self) -> bool {
-        self.decode_local_prefill
+        self.decode_local_prefill.load(Ordering::Relaxed)
+    }
+
+    /// Stop marking requests for this worker: its engine just rejected one,
+    /// so it no longer runs with --disaggregation-decode-enable-local-prefill.
+    pub fn clear_decode_local_prefill(&self) {
+        self.decode_local_prefill.store(false, Ordering::Relaxed);
     }
 
     pub fn services(&self) -> BTreeSet<String> {

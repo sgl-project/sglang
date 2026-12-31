@@ -12,6 +12,7 @@ import sglang.srt.layers.dcp.comm as dcp_comm
 import sglang.srt.layers.dcp.layout as dcp_layout
 import sglang.srt.model_executor.forward_context as forward_context
 import sglang.srt.runtime_context as runtime_context
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.configs.model_config import get_dsa_index_topk
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.dcp import (
@@ -1057,7 +1058,7 @@ def npu_mla_preprocess(
             # MLAProlog now owns the ND replica until it packs the weight.
             m.q_b_proj_qrep_weight = None
         if (
-            get_disagg().disaggregation_mode == "decode"
+            is_decode_only(get_disagg())
             and m.mla_preprocess.uses_mlaprolog()
             and m.mla_preprocess.weight_quant_mode != 2
             and m.w_kc is not None

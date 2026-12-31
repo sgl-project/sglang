@@ -11,6 +11,7 @@ from typing import Iterable, Optional, Set, Tuple
 import torch
 from torch import nn
 
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.configs.inkling import (
     InklingAudioConfig,
     InklingMMConfig,
@@ -970,7 +971,7 @@ class InklingForConditionalGeneration(nn.Module):
         self.config = config
         self.text_config = config.text_config
 
-        if get_disagg().disaggregation_mode != "decode":
+        if not is_decode_only(get_disagg()):
             assert not get_memory().disable_radix_cache
             assert not get_schedule().disable_hybrid_swa_memory
             assert get_exec().mamba.enable_mamba_extra_buffer

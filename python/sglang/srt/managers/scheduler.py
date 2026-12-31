@@ -648,7 +648,7 @@ class Scheduler(
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
-    # Set by `maybe_init_disagg_decode_prebuilt_queue`; read on every role.
+    # Class-level default so stub schedulers built via __new__ read no prebuilt queue.
     disagg_decode_prebuilt_queue: Optional[IndexedReqList] = None
     # Class-level default so stub schedulers built via __new__ skip the GC freeze.
     gc_controller: Optional[GCController] = None
@@ -1855,10 +1855,11 @@ class Scheduler(
         )
         self.max_prefill_bs: int = 0
         if get_schedule().enable_prefill_delayer:
-            if get_disagg().disaggregation_mode == "decode":
+            if is_decode_only(get_disagg()):
                 logger.info(
-                    "Ignoring --enable-prefill-delayer on decode engine "
-                    "(no prefill scheduling path; delayer would be a no-op)."
+                    "Ignoring --enable-prefill-delayer on a decode engine "
+                    "without local prefill (no prefill scheduling path; "
+                    "delayer would be a no-op)."
                 )
             else:
                 self.prefill_delayer = PrefillDelayer(
@@ -4388,6 +4389,9 @@ class Scheduler(
                 error_msg = None
                 if req.disagg_local_prefill:
                     if self.disagg_decode_prebuilt_queue is None:
+                        # Wire contract with the router's rollback detection;
+                        # keep the "requires a decode server" phrase (see
+                        # tokenizer_manager._validate_one_request).
                         error_msg = (
                             f"Invalid request: disagg_local_prefill requires a "
                             f"decode server with "

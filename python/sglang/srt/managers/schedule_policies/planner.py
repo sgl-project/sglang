@@ -229,9 +229,8 @@ class SchedulePlanner:
         )
 
     def _may_match_prefixes(self, match_prefix: bool) -> bool:
-        """Whether this ranking pass may prefix-match its requests: the server
-        prefills them itself and the caller did not hand over transferred
-        requests whose prefix metadata prealloc owns."""
+        # Transferred requests' prefix metadata belongs to prealloc, so only
+        # requests this server prefills itself may be matched here.
         return match_prefix and not is_decode_only(get_disagg())
 
     def calc_priority(
@@ -640,7 +639,7 @@ class SchedulePlanner:
                     and len(candidates) > WAITING_QUEUE_PREFIX_MATCH_MAX
                     and self._long_lpm_head_passes
                 )
-                and get_disagg().disaggregation_mode != "decode"
+                and self._may_match_prefixes(True)
             ):
                 # Fit is judged by uncached length. Head last, as in
                 # _touch_waiting_prefixes, so LRU evicts in reverse queue order.

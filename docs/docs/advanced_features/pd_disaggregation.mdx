@@ -161,8 +161,20 @@ when it admits transferred requests. A locally prefilled request that is
 retracted is prefilled again on the decode server rather than resumed from a
 host backup.
 
+The router subscribes to a decode server's KV events when that server's
+`/server_info` advertises the engine flag, independent of
+`--pd-local-prefill-max-uncached-tokens`: with the router flag off, the tree
+still learns decode prefixes but no request is marked. With no decode engine
+advertising the flag, the router subscribes to no decode KV events and adds no
+overhead. To roll the engine flag back on a decode worker, remove
+`--pd-local-prefill-max-uncached-tokens` from the router (or deregister the
+worker) first; a worker restarted in place without the flag rejects marked
+requests before admission, which the router answers by clearing that worker's
+capability and resending the request once over the normal PD path.
+
 This version does not support pipeline parallelism, DP attention, MoE
-all-to-all backends, HiSparse, or decode host KV buffering.
+all-to-all backends, HiSparse, decode host KV buffering, speculative
+decoding, or the Rust server (`SGLANG_RUST_SERVER`).
 
 ## Profiling in PD Disaggregation Mode
 

@@ -684,7 +684,7 @@ def _intel_xpu_chunk_fits_page(cfg: Any) -> bool:
     # check_server_args asserts this divisibility on the per-rank chunk that
     # handle_data_parallelism derives after this pass.
     chunk = cfg.chunked_prefill_size
-    if chunk is None or chunk <= 0 or cfg.disaggregation_mode == "decode":
+    if chunk is None or chunk <= 0 or is_decode_only(cfg):
         return True
     page_size = cfg.page_size or _INTEL_XPU_FALLBACK_PAGE_SIZE
     return (chunk // cfg.attn_dp_size) % page_size == 0

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import torch
 
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.configs.model_config import (
     dsa_layer_skips_topk,
     get_dsa_config,
@@ -326,7 +327,7 @@ def get_sparse_kv_budget(
             running_rows, max(1, schedule.max_running_requests // attn_dp_size)
         )
     resident_rows = running_rows + 1
-    if disagg.disaggregation_mode == "decode":
+    if is_decode_only(disagg):
         request_rows = resident_rows + (disagg.disaggregation_decode_extra_slots or 0)
         prefill_rows = 0
     else:
