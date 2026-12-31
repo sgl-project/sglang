@@ -103,6 +103,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
     _shard_row_align,
     draft_folds_static_commit,
+    is_dsv41_target_worker,
     target_model_type,
 )
 from sglang.srt.speculative.dspark_components.dspark_vp_shard import (
@@ -595,7 +596,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             if is_cuda() and envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
             else None
         )
-        target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+        target_is_dsv41 = is_dsv41_target_worker(self.target_worker)
         self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
         static_pp1 = (
             self._verify_planner.mode_value == "static" and parallel.pp_size == 1
