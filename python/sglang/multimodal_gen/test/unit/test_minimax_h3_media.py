@@ -18,6 +18,7 @@ from sglang.multimodal_gen.configs.sample.minimax_h3 import (
     FastH3OmniSamplingParams,
     MiniMaxH3SamplingParams,
 )
+from sglang.multimodal_gen.configs.sample.minimax_h3_vdn import VDNH3SamplingParams
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
     keyframe_encoding,
@@ -64,6 +65,20 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
             (2048, 2048),
             "reference_image_short_edge_v1",
         ),
+        (
+            "canvas",
+            (512, 512),
+            (1344, 768),
+            (768, 768),
+            "reference_image_canvas_v1",
+        ),
+        (
+            "canvas",
+            (1080, 1920),
+            (1344, 768),
+            (768, 1376),
+            "reference_image_canvas_v1",
+        ),
     ],
 )
 def test_reference_image_resize_modes(
@@ -80,7 +95,7 @@ def test_reference_image_resize_modes(
     assert (resolved["width"], resolved["height"]) == expected_size
     assert resolved["shape_policy_version"] == policy_version
     assert resolved["reference_resize_mode"] == mode
-    assert resolved["allow_upscale"] is (mode == "diffusers")
+    assert resolved["allow_upscale"] is (mode in ("diffusers", "canvas"))
 
 
 @pytest.mark.parametrize(
@@ -111,8 +126,9 @@ def test_reference_image_resize_default_does_not_upscale(source_size, expected_s
     [
         (MiniMaxH3SamplingParams, (576, 1024)),
         (FastH3OmniSamplingParams, (2048, 3584)),
+        (VDNH3SamplingParams, (768, 1344)),
     ],
-    ids=["native-h3", "fasth3-omni"],
+    ids=["native-h3", "fasth3-omni", "vdn-h3"],
 )
 def test_checkpoint_resize_defaults_produce_expected_reference_geometry(
     sampling_params_class, expected_size
@@ -288,7 +304,10 @@ def test_video_transform_can_share_one_host_decode(monkeypatch):
         return SimpleNamespace(stderr=b"")
 
     monkeypatch.setattr(reference_encoding, "get_replica_group", FakeGroup)
-    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.reference_encoding.gather_values",
+        all_gather_object,
+    )
     monkeypatch.setattr(subprocess, "run", run)
     reference_encoding._reference_video_host_leader.cache_clear()
 
@@ -335,7 +354,10 @@ def test_shared_video_transform_falls_back_when_proc_fd_is_blocked(monkeypatch):
         return real_open(path, flags)
 
     monkeypatch.setattr(reference_encoding, "get_replica_group", FakeGroup)
-    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.reference_encoding.gather_values",
+        all_gather_object,
+    )
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(os, "open", guarded_open)
     reference_encoding._reference_video_host_leader.cache_clear()
@@ -377,7 +399,10 @@ def test_shared_video_transform_propagates_any_host_decode_failure(monkeypatch):
         gather_index += 1
 
     monkeypatch.setattr(reference_encoding, "get_replica_group", FakeGroup)
-    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.reference_encoding.gather_values",
+        all_gather_object,
+    )
     monkeypatch.setattr(
         reference_encoding,
         "_write_reference_video_to_fd",

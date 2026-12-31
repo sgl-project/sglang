@@ -19,7 +19,7 @@ export const config = {
       id: "vr",
       label: "Vera Rubin",
       vram: "288GB",
-      vendor: "blackwell",
+      vendor: "rubin",
     },
     {
       id: "dgx-station",
@@ -344,6 +344,7 @@ sgl-eval run gsm8k \\
         title: "DSpark Proposed Draft Tokens",
         showWhen: (base) => base.spec === "dspark",
         control: "slider",
+        resolvedDefault: 8,
         stripPrefixes: ["--speculative-dspark-block-size"],
         options: [
           { id: "auto", label: "Checkpoint default (8)" },

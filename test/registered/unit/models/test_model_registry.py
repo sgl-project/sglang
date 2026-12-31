@@ -32,6 +32,10 @@ class _ExternalOverride(nn.Module):
     pass
 
 
+class _RuntimeModel(nn.Module):
+    pass
+
+
 DEFAULT_PACKAGE = "sglang.srt.models"
 FAKE_PACKAGES = {
     DEFAULT_PACKAGE: {"DefaultArch": _DefaultModel, "SharedArch": _DefaultModel},
@@ -56,6 +60,16 @@ class TestLazyDefaultModels(CustomTestCase):
     def _fake_import(self, package_name, strict=False):
         self.import_calls.append(package_name)
         return dict(FAKE_PACKAGES[package_name])
+
+    def test_register_class(self):
+        self.registry.register_class("DefaultArch", _RuntimeModel, overwrite=True)
+        self.assertEqual(self.import_calls, [])
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            self.registry.register_class("ExternalArch", _RuntimeModel)
+        self.assertIs(self.registry.models["ExternalArch"], _ExternalModel)
+        # The overwrite wins over the built-in model once the defaults load.
+        self.assertIn("DefaultArch", self.registry.get_supported_archs())
+        self.assertIs(self.registry.models["DefaultArch"], _RuntimeModel)
 
     def test_external_arch_resolves_without_importing_defaults(self):
         self.assertTrue(self.registry.is_arch_supported("ExternalArch"))

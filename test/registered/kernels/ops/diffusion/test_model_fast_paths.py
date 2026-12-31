@@ -41,6 +41,7 @@ import sglang.multimodal_gen.runtime.models.dits.flux_2 as flux2
 import sglang.multimodal_gen.runtime.models.dits.glm_image as glm_image
 import sglang.multimodal_gen.runtime.models.dits.longcat_image as longcat_image
 import sglang.multimodal_gen.runtime.models.dits.ltx_2 as ltx2_module
+import sglang.multimodal_gen.runtime.models.dits.moss_image as moss_image
 import sglang.multimodal_gen.runtime.models.dits.qwen_image as qwen_image
 import sglang.multimodal_gen.runtime.models.dits.qwen_image21 as qwen_image21
 import sglang.multimodal_gen.runtime.models.dits.sana as sana
@@ -58,7 +59,6 @@ from sglang.kernels.ops.diffusion import (
     wan_rmsnorm_silu,
 )
 from sglang.kernels.ops.diffusion.common.platform import is_cuda
-from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.vaes.qwenimage21 import (
     QwenImage21VAEArchConfig,
     QwenImage21VAEConfig,
@@ -154,9 +154,6 @@ from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_qwenimage21 import
     AutoencoderKLQwenImage21,
     QwenImage21Resample,
 )
-from sglang.multimodal_gen.runtime.models.vaes.conv_fold import (
-    fold_upsample2x_conv2d_weight,
-)
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     use_vae_decode_quality,
@@ -167,6 +164,9 @@ from sglang.multimodal_gen.runtime.models.vaes.wan_vae_cuda_opt import (
     GatedChannelsLastUpsample,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanRMS_norm
+from sglang.multimodal_gen.runtime.models.vaes.weight_fold import (
+    fold_upsample2x_conv2d_weight,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
 from sglang.multimodal_gen.runtime.platforms.interface import DeviceCapability
@@ -1883,11 +1883,11 @@ def test_flux2_vae_fast_path():
     x = torch.randn(2, 32, 33, 29, device="cuda", dtype=torch.bfloat16)
     ref = up(x)
     assert torch.equal(fused_up(x), ref)
-    assert fused_up._fused_weight is None
+    assert fused_up._sgl_folded is None
 
     gate.enabled = True
     fast = fused_up(x)
-    assert fused_up._fused_weight is not None
+    assert fused_up._sgl_folded is not None
     ref_range = ref.float().max() - ref.float().min()
     relative_mse = F.mse_loss(fast.float(), ref.float()) / ref_range.square()
     assert relative_mse < 3.2e-5
@@ -1935,6 +1935,40 @@ def test_autoencoder_kl_fastpath_install():
     with use_vae_fast_path(opt, True):
         torch.testing.assert_close(opt.decode(z).float(), ref.float(), atol=0.1, rtol=0)
     assert torch.equal(opt.decode(z), ref)
+
+
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize("kind", ["upsample", "attention"])
+def test_vae_folds_follow_checkpoint_and_offload(inference, kind):
+    with torch.inference_mode(inference), torch.no_grad():
+        vae = AutoencoderKL(_small_config()).to("cuda", torch.bfloat16).eval()
+        vae_opt.maybe_optimize_autoencoder_kl(vae)
+        x = torch.randn(1, 4, 8, 8, device="cuda", dtype=torch.bfloat16)
+        if kind == "upsample":
+            module = next(
+                m for m in vae.modules() if isinstance(m, vae_opt.FusedUpsample2xConv2d)
+            )
+            expected = torch.zeros(1, 4, 16, 16, device=x.device, dtype=x.dtype)
+        else:
+            module = vae.decoder.mid_block.attentions[0]
+            expected = x  # only the residual survives a zero projection
+        keys = set(module.state_dict())
+        with use_vae_fast_path(vae, True):
+            assert not torch.equal(module(x), expected)
+            assert set(module.state_dict()) == keys
+            module.load_state_dict(
+                {k: torch.zeros_like(v) for k, v in module.state_dict().items()}
+            )
+            assert torch.equal(module(x), expected)
+            cached = module._sgl_folded
+            module(x)
+            assert cached is not None and module._sgl_folded is cached
+            del cached
+            module.cpu()
+            assert module._sgl_folded.device.type == "cpu"
+            assert all(not b.is_cuda for b in module.buffers())
+            module.cuda()
+            assert torch.equal(module(x), expected)
 
 
 @torch.no_grad()
@@ -2418,6 +2452,18 @@ def test_qwen21_vae_fold_rejects_convs_it_cannot_express():
             fold_upsample2x_conv2d_weight(bad)
 
 
+@torch.inference_mode()
+def test_qwen21_vae_fold_with_versionless_weights():
+    gate = VaeFastPathGate()
+    gate.enabled = True
+    chain = nn.Sequential(nn.Upsample(scale_factor=2), nn.Conv2d(4, 4, 3, padding=1))
+    up = qwen21_vae_opt.FusedUpsample2xConv(chain, gate).cuda()
+    x = torch.randn(1, 4, 8, 8, device="cuda")
+    assert torch.count_nonzero(up(x)) > 0
+    up.load_state_dict({k: torch.zeros_like(v) for k, v in up.state_dict().items()})
+    assert torch.count_nonzero(up(x)) == 0
+
+
 def test_qwen21_vae_optimizer_passes_other_vaes_through():
     assert (
         qwen21_vae_opt.maybe_optimize_qwen_image21_vae(torch.nn.Linear(2, 2))
@@ -2466,12 +2512,9 @@ def test_anima_rope_dispatch_and_fallback():
         assert all(torch.equal(out, ref) for out, ref in zip(outputs, expected_fp32))
 
 
-@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA PTX")
+@requires_inline_ptx
 @pytest.mark.parametrize("packed", [False, True])
 def test_moss_image_situ_fusion_is_bit_exact_and_verified(monkeypatch, packed):
-    from sglang.kernels.ops.diffusion import BitExactFusionGate
-    from sglang.multimodal_gen.runtime.models.dits import moss_image
-
     gate_state = BitExactFusionGate("MOSSImage SiTU test")
     monkeypatch.setattr(moss_image, "_SITU_FUSION", gate_state)
     torch.manual_seed(0)
@@ -2489,9 +2532,6 @@ def test_moss_image_situ_fusion_is_bit_exact_and_verified(monkeypatch, packed):
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires CUDA")
 def test_moss_image_rope_fusion_is_bit_exact_and_verified(monkeypatch):
-    from sglang.kernels.ops.diffusion import BitExactFusionGate
-    from sglang.multimodal_gen.runtime.models.dits import moss_image
-
     gate_state = BitExactFusionGate("MOSSImage RoPE test")
     monkeypatch.setattr(moss_image, "_ROPE_FUSION", gate_state)
     torch.manual_seed(0)
@@ -2505,9 +2545,6 @@ def test_moss_image_rope_fusion_is_bit_exact_and_verified(monkeypatch):
 
 
 def test_moss_image_situ_fusion_mismatch_disables_fast_path(monkeypatch):
-    from sglang.kernels.ops.diffusion import BitExactFusionGate
-    from sglang.multimodal_gen.runtime.models.dits import moss_image
-
     gate_state = BitExactFusionGate("test SiTU")
     monkeypatch.setattr(moss_image, "_SITU_FUSION", gate_state)
     monkeypatch.setattr(
@@ -2530,9 +2567,6 @@ def test_moss_image_situ_fusion_mismatch_disables_fast_path(monkeypatch):
 
 
 def test_moss_image_rope_fusion_mismatch_disables_fast_path(monkeypatch):
-    from sglang.kernels.ops.diffusion import BitExactFusionGate
-    from sglang.multimodal_gen.runtime.models.dits import moss_image
-
     gate_state = BitExactFusionGate("test RoPE")
     monkeypatch.setattr(moss_image, "_ROPE_FUSION", gate_state)
     calls = []
@@ -2554,12 +2588,9 @@ def test_moss_image_rope_fusion_mismatch_disables_fast_path(monkeypatch):
 
 
 @torch.no_grad()
-@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA PTX")
+@requires_inline_ptx
 @pytest.mark.parametrize("shape", [(1, 4096, 3072), (1, 97, 24, 128)])
 def test_moss_image_rmsnorm_fusion_is_bit_exact_and_verified(monkeypatch, shape):
-    from sglang.kernels.ops.diffusion import BitExactFusionGate
-    from sglang.multimodal_gen.runtime.models.dits import moss_image
-
     state = BitExactFusionGate("MOSSImage RMSNorm test", per_signature=True)
     monkeypatch.setattr(moss_image, "_RMSNORM_FUSION", state)
     norm = moss_image._RMSNorm(shape[-1]).to("cuda", torch.bfloat16)
@@ -2573,9 +2604,6 @@ def test_moss_image_rmsnorm_fusion_is_bit_exact_and_verified(monkeypatch, shape)
 
 @pytest.mark.parametrize("failure", ["mismatch", "exception"])
 def test_moss_image_rmsnorm_failure_disables_fast_path(monkeypatch, failure):
-    from sglang.kernels.ops.diffusion import BitExactFusionGate
-    from sglang.multimodal_gen.runtime.models.dits import moss_image
-
     state = BitExactFusionGate("MOSSImage RMSNorm test", per_signature=True)
     monkeypatch.setattr(moss_image, "_RMSNORM_FUSION", state)
     monkeypatch.setattr(
@@ -2599,9 +2627,6 @@ def test_moss_image_rmsnorm_failure_disables_fast_path(monkeypatch, failure):
 
 @torch.no_grad()
 def test_moss_image_rmsnorm_unsupported_layout_uses_native(monkeypatch):
-    from sglang.kernels.ops.diffusion import BitExactFusionGate
-    from sglang.multimodal_gen.runtime.models.dits import moss_image
-
     state = BitExactFusionGate("MOSSImage RMSNorm test", per_signature=True)
     monkeypatch.setattr(moss_image, "_RMSNORM_FUSION", state)
     norm = moss_image._RMSNorm(128).to("cuda", torch.bfloat16)
@@ -2620,7 +2645,6 @@ def test_moss_image_block_modulation_and_residual_match_eager(monkeypatch, batch
         modulate_scale_shift,
         residual_gate_add,
     )
-    from sglang.multimodal_gen.runtime.models.dits import moss_image
 
     class ValueAttention(nn.Module):
         def forward(self, q, k, v):
@@ -2660,13 +2684,10 @@ def test_moss_image_block_modulation_and_residual_match_eager(monkeypatch, batch
 
 
 @torch.no_grad()
-@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA PTX and graph capture")
+@requires_inline_ptx
 def test_moss_image_rmsnorm_verifies_each_regime_and_preserves_graph_capture(
     monkeypatch,
 ):
-    from sglang.kernels.ops.diffusion import BitExactFusionGate
-    from sglang.multimodal_gen.runtime.models.dits import moss_image
-
     state = BitExactFusionGate("MOSSImage RMSNorm test", per_signature=True)
     monkeypatch.setattr(moss_image, "_RMSNORM_FUSION", state)
     token_norm = moss_image._RMSNorm(3072).to("cuda", torch.bfloat16)
@@ -2704,15 +2725,18 @@ def test_moss_image_rmsnorm_verifies_each_regime_and_preserves_graph_capture(
         assert torch.equal(fused, head_norm.forward_native(x))
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
-@pytest.mark.parametrize("epilogue", ["modulate", "rope"])
+@requires_inline_ptx
+@pytest.mark.parametrize("epilogue", ["modulate", "cuda_modulate", "rope"])
 def test_moss_image_norm_epilogue_gate_and_graph_replay(monkeypatch, epilogue):
-    import sglang.multimodal_gen.runtime.models.dits.moss_image as moss_image
-    from sglang.kernels.ops.diffusion import BitExactFusionGate
-
     gate = BitExactFusionGate("test norm epilogue")
-    if epilogue == "modulate":
-        monkeypatch.setattr(moss_image, "_NORM_MOD_FUSION", gate)
+    if epilogue in ("modulate", "cuda_modulate"):
+        if epilogue == "modulate":
+            disabled = BitExactFusionGate("disabled")
+            disabled.disable()
+            monkeypatch.setattr(moss_image, "_CUDA_NORM_MOD_FUSION", disabled)
+            monkeypatch.setattr(moss_image, "_NORM_MOD_FUSION", gate)
+        else:
+            monkeypatch.setattr(moss_image, "_CUDA_NORM_MOD_FUSION", gate)
         norm = moss_image._RMSNorm(3072).cuda().bfloat16()
         x = torch.randn(1, 33, 3072, device="cuda", dtype=torch.bfloat16)
         scale = torch.randn(1, 3072, device="cuda", dtype=torch.bfloat16)
@@ -2753,14 +2777,11 @@ def test_moss_image_norm_epilogue_gate_and_graph_replay(monkeypatch, epilogue):
             assert torch.equal(hot_out, expected)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA PTX")
+@requires_inline_ptx
 @pytest.mark.parametrize("operation", ["situ", "rmsnorm"])
 @torch.no_grad()
 def test_moss_image_selected_kernel_rejects_mismatched_operands(monkeypatch, operation):
     """Invalid operands must not silently disable a selected fusion and run eager."""
-    from sglang.kernels.ops.diffusion import BitExactFusionGate
-    from sglang.multimodal_gen.runtime.models.dits import moss_image
-
     x = torch.ones(1, 17, 128, device="cuda", dtype=torch.bfloat16)
     if operation == "situ":
         monkeypatch.setattr(
@@ -2947,6 +2968,34 @@ class _WanTextKVModel(nn.Module):
 
 @requires_inline_ptx
 @torch.no_grad()
+def test_wan_text_kv_respects_dynamic_lora_scale():
+    from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+
+    with _wan_block_env():
+        model = _WanTextKVModel()
+        attn = model.blocks[0].attn2
+        context = torch.randn(1, 64, 1024, device="cuda", dtype=torch.bfloat16)
+        attn.to_k = wrap_with_lora_layer(attn.to_k, lora_rank=4, lora_alpha=4)
+        attn.to_k.set_lora_weights(
+            torch.randn(4, 1024, device="cuda", dtype=context.dtype) * 0.02,
+            torch.randn(1024, 4, device="cuda", dtype=context.dtype) * 0.02,
+            merge_weights=False,
+        )
+        req = Req(sampling_params=SamplingParams(prompt="test"))
+        with set_forward_context(0, None, req):
+            active = model._text_kvs(context, context)
+            assert active is not None and model._text_kvs(context, context) is active
+            assert model._text_kvs(context.clone(), context) is not active
+            req.runtime_lora_scale = 0.0
+            disabled = model._text_kvs(context, context)
+            assert not torch.equal(active[0][0], disabled[0][0])
+            torch.testing.assert_close(
+                disabled[0], attn.project_context_kv(context), atol=0, rtol=0
+            )
+
+
+@requires_inline_ptx
+@torch.no_grad()
 def test_wan_text_kv_lives_for_one_loop_of_one_request():
     """The text K/V projected once per loop live in the request for that loop only:
     the next expert, the end of the loop and the end of the request free them."""
@@ -2975,11 +3024,13 @@ def test_wan_text_kv_lives_for_one_loop_of_one_request():
 
         # another request projects its own; K/V left on another device are projected again
         assert text_kvs(expert, positive, new_req()) is not kvs
-        req.extra[DENOISING_LOOP_STATE][_TEXT_KV_STATE][(id(expert), id(positive))] = (
+        key = (id(expert), id(positive), req.runtime_lora_scale)
+        req.extra[DENOISING_LOOP_STATE][_TEXT_KV_STATE][key] = (
             positive,
             [(k.cpu(), v.cpu()) for k, v in kvs],
         )
         moved = text_kvs(expert, positive, req)
+        assert moved is not kvs
         assert moved[0][0].is_cuda and torch.equal(moved[0][0], kvs[0][0])
 
         # the second expert's first step frees the first expert's K/V
@@ -3009,6 +3060,7 @@ def test_wan_text_kv_lives_for_one_loop_of_one_request():
 @pytest.mark.parametrize("mode", ["fused", "strided", "fp32", "mismatch"])
 def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
     """Preserve GQA and batch-specific tables, including the native fallback."""
+    from sglang.kernels.ops import diffusion
     from sglang.multimodal_gen.configs.models.dits.hidream_o1_image import (
         HiDreamO1ImageArchConfig,
     )
@@ -3047,10 +3099,10 @@ def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
         side_effect=(
             (lambda x, cos, sin: torch.zeros_like(x))
             if mode == "mismatch"
-            else hidream.fused_rope_rotate_half_bitexact
+            else diffusion.fused_rope_rotate_half_bitexact
         )
     )
-    monkeypatch.setattr(hidream, "fused_rope_rotate_half_bitexact", fused)
+    monkeypatch.setattr(diffusion, "fused_rope_rotate_half_bitexact", fused)
     mask = torch.zeros(1, 1, 17, 17, device="cuda", dtype=dtype)
     for x in (qkv, qkv * 2):
         original = x.clone()
