@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch import nn
 
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import parallel_state
 from sglang.multimodal_gen.runtime.distributed.parallelism import pipeline as pp_module
 from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
@@ -15,6 +16,7 @@ from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
     run_stage_blocks,
     stage_layer_range,
 )
+from sglang.multimodal_gen.runtime.loader import replicated_weight_copy
 
 
 class _Stage:
@@ -101,6 +103,20 @@ def test_prune_is_a_no_op_without_pipeline_groups(monkeypatch):
     prune_pipeline_stage(model)
     assert not hasattr(model, "_pp_owned")
     assert all(isinstance(block, nn.Linear) for block in model.blocks)
+
+
+def test_stages_do_not_share_the_copies_of_a_load(monkeypatch):
+    """Shared copies would fill each block with bytes of another stage's block."""
+    monkeypatch.setattr(replicated_weight_copy.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(replicated_weight_copy.dist, "get_world_size", lambda: 2)
+    world = SimpleNamespace(device_group=object())
+    monkeypatch.setattr(replicated_weight_copy, "get_world_group", lambda: world)
+    args = SimpleNamespace(nnodes=1, pp_size=1, disagg_role=RoleType.MONOLITHIC)
+    group = replicated_weight_copy.replicated_load_group(args, torch.device("cuda"))
+    assert group is world.device_group
+    args.pp_size = 2
+    group = replicated_weight_copy.replicated_load_group(args, torch.device("cuda"))
+    assert group is None
 
 
 @pytest.mark.parametrize("stages", [2, 3])

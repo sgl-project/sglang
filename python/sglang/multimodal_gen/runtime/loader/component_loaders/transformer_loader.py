@@ -700,7 +700,6 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 and not component_starts_on_cpu
                 and not use_fsdp
                 and component_server_args.tp_size == 1
-                and component_server_args.pp_size == 1
                 and quant_spec.runtime_quant_config is None
                 and not quant_spec.needs_device_weight_postprocess
                 and not quant_spec.post_load_hooks
