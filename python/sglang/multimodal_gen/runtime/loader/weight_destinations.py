@@ -71,8 +71,7 @@ def record_destinations(
             load_weights(tensors_without_data())
     except Exception as error:  # the load itself reports a bad checkpoint
         logger.warning(
-            "Loading takes more GPU memory, since the destinations of the weights "
-            "are not known in advance: %s",
+            "The destinations of the weights are not known before they are read: %s",
             error,
         )
     found.sort(key=lambda item: item[:2])

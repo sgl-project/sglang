@@ -9,9 +9,6 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
 from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader import (
     TextEncoderLoader,
 )
-from sglang.multimodal_gen.runtime.loader.weight_utils import (
-    checkpoint_weights_iterator,
-)
 from sglang.multimodal_gen.runtime.loader.weights.hub import (
     get_diffusers_component_config,
 )
@@ -41,15 +38,13 @@ class MingImageEncoderLoader(TextEncoderLoader):
             component_name=component_name,
         )
 
-    def _get_all_weights(self, model, model_path, to_cpu):
-        for component in ("mllm", "connector", "mlp"):
-            for name, weight in checkpoint_weights_iterator(
-                str(Path(model_path) / component), to_cpu=to_cpu
-            ):
-                yield (
-                    (f"connector.{name}" if component == "connector" else name),
-                    weight,
-                )
+    def weight_folders(self, model_path):
+        root = Path(model_path)
+        return {
+            str(root / "mllm"): "",
+            str(root / "connector"): "connector.",
+            str(root / "mlp"): "",
+        }
 
 
 class MingImageTokenizerLoader(ComponentLoader):

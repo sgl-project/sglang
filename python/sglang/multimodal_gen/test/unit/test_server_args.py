@@ -5113,6 +5113,37 @@ class TestDirectGpuWeightLoading(_CudaPlatformTestCase):
         self.assertEqual({"video_vae": True, "audio_vae": False}, values)
         self.assertEqual(["--other-flag"], remaining)
 
+    def test_any_loading_option_decides_in_place_of_the_load(self):
+        def may_read(**changes):
+            args = self._args()
+            args.direct_gpu_weight_loading = False
+            for name, value in changes.items():
+                setattr(args, name, value)
+            return args.may_read_in_parallel("transformer")
+
+        with (
+            patch.object(current_platform, "is_cuda", return_value=True),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=False
+            ) as shares_memory,
+            patch.dict(os.environ),
+        ):
+            os.environ.pop("SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", None)
+            self.assertTrue(may_read())
+            self.assertFalse(
+                may_read(_explicit_arg_names={"direct_gpu_weight_loading"})
+            )
+            self.assertFalse(
+                may_read(component_direct_gpu_weight_loading={"transformer": False})
+            )
+            self.assertFalse(may_read(dit_cpu_offload=True))
+            shares_memory.return_value = True
+            self.assertFalse(may_read())
+            shares_memory.return_value = False
+            for switch in ("0", "1"):
+                os.environ["SGLANG_DIFFUSION_PARALLEL_SAFETENSORS"] = switch
+                self.assertFalse(may_read())
+
     def test_component_direct_gpu_rejects_nonresident_component(self):
         args = self._args()
         args.direct_gpu_weight_loading = False

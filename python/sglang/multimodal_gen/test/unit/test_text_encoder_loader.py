@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import tempfile
 import unittest
 import weakref
@@ -65,6 +66,7 @@ from sglang.multimodal_gen.runtime.loader.quantization import (
 from sglang.multimodal_gen.runtime.loader.weight_destinations import (
     record_destinations,
 )
+from sglang.multimodal_gen.runtime.loader.weight_readers import parallel_safetensors
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
@@ -92,6 +94,7 @@ from sglang.srt.layers.linear import LinearBase as SrtLinearBase
         (False, True, False, 1),
         (False, True, True, 1),
         (False, True, True, 2),
+        (False, False, None, 1),
     ],
 )
 def test_encoder_load_copies_checkpoint_into_final_parameters(
@@ -106,16 +109,43 @@ def test_encoder_load_copies_checkpoint_into_final_parameters(
     """GPU-resident encoders must not stage a second full GPU weight tensor;
     a direct GPU load reads the checkpoint on the device and fills the same
     parameters, which the parallel reader writes in place. A split encoder reads
-    through the host, where each rank takes only its slices."""
-    monkeypatch.setenv(
-        "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", str(int(parallel_reader))
-    )
+    through the host, where each rank takes only its slices. Without any option, a load
+    that costs no extra memory picks the parallel reader, and only a weight that the
+    encoder changes goes through the host. The weights may be in several folders."""
+    automatic = parallel_reader is None
+    changed_weight = "encoder.final_layer_norm.weight"
+
+    def all_but_one_destination(*args):
+        destinations = record_destinations(*args)
+        if "shared.weight" not in destinations:
+            del destinations[changed_weight.removeprefix("encoder.")]
+        return destinations
+
+    if automatic:
+        monkeypatch.delenv("SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", raising=False)
+        monkeypatch.setattr(parallel_safetensors, "BOOKKEEPING_BYTES", -(64 << 20))
+        monkeypatch.setattr(
+            text_encoder_loader, "record_destinations", all_but_one_destination
+        )
+    else:
+        monkeypatch.setenv(
+            "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", str(int(parallel_reader))
+        )
     hf_config = transformers.T5Config(
         vocab_size=64, d_model=32, d_kv=8, d_ff=64, num_layers=1, num_heads=4
     )
     reference = transformers.T5EncoderModel(hf_config)
     weights = {name: p.detach().clone() for name, p in reference.named_parameters()}
-    save_file(weights, tmp_path / "model.safetensors")
+    folders = {str(tmp_path / "shared"): "", str(tmp_path / "rest"): "encoder."}
+    for folder, prefix in folders.items():
+        os.mkdir(folder)
+        part = {
+            name.removeprefix(prefix): weight
+            for name, weight in weights.items()
+            if name.startswith("encoder.") == bool(prefix)
+        }
+        save_file(part, f"{folder}/model.safetensors")
+    monkeypatch.setattr(TextEncoderLoader, "weight_folders", lambda *args: folders)
     config = T5Config()
     config.update_model_arch(hf_config.to_dict())
     config.arch_config.architectures = ["T5EncoderModel"]
@@ -126,9 +156,10 @@ def test_encoder_load_copies_checkpoint_into_final_parameters(
     def check_checkpoint_device(self, model, *args, **kwargs):
         spans = [(p.data_ptr(), p.data_ptr() + p.nbytes) for p in model.parameters()]
         for name, tensor in read_weights(self, model, *args, **kwargs):
-            read_on_gpu = direct_gpu and tp_size == 1
+            read_on_gpu = (direct_gpu or automatic) and tp_size == 1
+            read_on_gpu &= not (automatic and name == changed_weight)
             assert tensor.device.type == ("cuda" if read_on_gpu else "cpu")
-            assert (parallel_reader and read_on_gpu) == any(
+            assert ((parallel_reader or automatic) and read_on_gpu) == any(
                 begin <= tensor.data_ptr() < end for begin, end in spans
             )
             torch.testing.assert_close(
@@ -148,7 +179,9 @@ def test_encoder_load_copies_checkpoint_into_final_parameters(
             str(tmp_path),
             config,
             SimpleNamespace(
-                pipeline_config=None, residency_mode=lambda component: None
+                pipeline_config=None,
+                residency_mode=lambda component: None,
+                may_read_in_parallel=lambda component: automatic,
             ),
             dtype="bf16",
             component_starts_on_cpu=starts_on_cpu,
@@ -286,7 +319,9 @@ def test_offloaded_encoder_builds_resident_rope_cache(
             loaded = TextEncoderLoader().load_model(
                 str(tmp_path),
                 config,
-                SimpleNamespace(pipeline_config=None),
+                SimpleNamespace(
+                    pipeline_config=None, may_read_in_parallel=lambda component: False
+                ),
                 dtype="bf16",
                 component_starts_on_cpu=starts_on_cpu,
             )

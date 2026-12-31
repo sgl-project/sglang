@@ -1,6 +1,10 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
+
+from sglang.multimodal_gen.runtime.loader.weight_readers import (
+    ParallelSafetensorsReader,
+)
 
 
 @dataclass(frozen=True)
@@ -23,6 +27,11 @@ class WeightLoadPlan:
     defer_cpu_placement: bool = False
     # keep the complete mapped checkpoint state dict on the load device
     load_full_state_dict_on_device: bool = False
+    # No option names a reader, so a load that costs no extra memory may read straight
+    # into GPU memory with parallel_safetensors.
+    may_read_in_parallel: bool = False
+    # The reader to use, None for the one that the environment prefers.
+    weight_reader: str | None = None
 
     @classmethod
     def for_component(
@@ -35,6 +44,7 @@ class WeightLoadPlan:
         mps_layerwise_cpu_staging: bool = False,
         layerwise_postprocess_device: torch.device | None = None,
         stream_online_quant_device: torch.device | None = None,
+        may_read_in_parallel: bool = False,
     ) -> "WeightLoadPlan":
         has_per_module_postprocess = (
             layerwise_postprocess_device is not None
@@ -58,4 +68,12 @@ class WeightLoadPlan:
             ),
             load_full_state_dict_on_device=load_full_state_dict_on_device,
             mps_layerwise_cpu_staging=mps_layerwise_cpu_staging,
+            may_read_in_parallel=may_read_in_parallel,
+        )
+
+    def reading_in_parallel(self) -> "WeightLoadPlan":
+        return replace(
+            self,
+            load_full_state_dict_on_device=True,
+            weight_reader=ParallelSafetensorsReader.name,
         )

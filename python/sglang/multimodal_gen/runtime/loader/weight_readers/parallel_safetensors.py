@@ -24,6 +24,7 @@ import queue
 import struct
 import threading
 import time
+import traceback
 import zlib
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
@@ -36,20 +37,22 @@ from typing import ClassVar, Literal, NamedTuple
 import torch
 import torch.distributed as dist
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
 DirectIoMode = Literal["auto", "always", "never"]
 
-MIN_THREADS = 3
+MIN_THREADS = 2
 MAX_THREADS = 8
 # Pinned memory of one thread.
-MIN_CHUNK_BYTES = 1 << 20
+MIN_CHUNK_BYTES = 512 << 10
 MAX_CHUNK_BYTES = 8 << 20
-# Private memory of a load besides the pinned chunks: headers, plans and, for each thread,
-# its stack.
-BOOKKEEPING_BYTES = 9 << 18
+# Private memory of a load besides the pinned chunks: headers and plans, which grow with
+# the number of tensors, and, for each thread, its stack.
+BOOKKEEPING_BYTES = 512 << 10
+TENSOR_BYTES = 1 << 10
 THREAD_BYTES = 1 << 17
 # A thread takes this much of the stream at once and moves it in pinned chunks.
 REQUEST_BYTES = 16 << 20
@@ -225,7 +228,8 @@ def pinned_bytes_to_spare(
     which maps the files and converts a tensor in host memory.
 
     A mapping takes 8 bytes of page tables per page. It covers all files when the caller
-    keeps every tensor, and one file at a time otherwise. `ranks` share the pages.
+    keeps every tensor, and one file at a time otherwise. `ranks` share the pages and
+    convert on the GPU.
     """
     file_bytes: Counter[int] = Counter()
     for item in ranges:
@@ -233,9 +237,14 @@ def pinned_bytes_to_spare(
     mapped_bytes = (
         file_bytes.total() if keeps_all else max(file_bytes.values(), default=0)
     )
-    converted_bytes = max((t.end - t.begin for t in tensors if t.is_cast), default=0)
+    converted_bytes = 0
+    if ranks == 1:
+        converted_bytes = max(
+            (t.end - t.begin for t in tensors if t.is_cast), default=0
+        )
     page_table_bytes = mapped_bytes // ranks // mmap.PAGESIZE * 8
-    return page_table_bytes + converted_bytes - BOOKKEEPING_BYTES
+    bookkeeping_bytes = BOOKKEEPING_BYTES + len(tensors) * TENSOR_BYTES
+    return page_table_bytes + converted_bytes - bookkeeping_bytes
 
 
 def plan_pinned_pool(room: int) -> PinnedPool:
@@ -531,25 +540,22 @@ class StreamReader:
             if parts is None:
                 request.targets_free.wait(stream)
                 parts = deque(split_targets(request.targets, source, pieces))
-            elements = whole_chunk
             if lead_bytes % file_dtype.itemsize:
-                in_bytes = whole_chunk.view(torch.uint8)
-                elements = in_bytes[lead_bytes : lead_bytes + piece.length]
-                elements = elements.view(file_dtype)
+                in_file = chunk.view[lead_bytes : lead_bytes + piece.length]
+                chunk.view[: piece.length] = in_file
                 lead_bytes = 0
             while parts and parts[0][0] < piece.end:
                 part_begin, count, part = parts.popleft()
                 if count == chunk_count:
-                    part.copy_(elements, non_blocking=True)
+                    part.copy_(whole_chunk, non_blocking=True)
                 else:
                     first = (
                         lead_bytes // file_dtype.itemsize
                         + (part_begin - piece.begin) // itemsize
                     )
-                    part.copy_(elements[first : first + count], non_blocking=True)
+                    part.copy_(whole_chunk[first : first + count], non_blocking=True)
 
     def _read(self, piece: FileRange, view: memoryview) -> int:
-        """Read the piece and return where it starts in the view."""
         fd, is_direct = self.files[piece.file_index]
         # O_DIRECT reads start on a block boundary, which a kept tensor need not
         lead_bytes = piece.file_offset % DIRECT_IO_ALIGN if is_direct else 0
@@ -575,6 +581,9 @@ class StreamReader:
             self.requests.put(None)
         for thread in self.threads:
             thread.join()
+        for error in self.errors:
+            # The frames of a failed thread hold its pinned chunk.
+            traceback.clear_frames(error.__traceback__)
         # The pinned buffers would otherwise stay allocated for the life of the server.
         torch.accelerator.empty_host_cache()
 
@@ -914,6 +923,44 @@ def read_safetensors_header(path: str) -> tuple[int, dict[str, dict]]:
     return 8 + header_bytes, header
 
 
+def reason_for_default_reader(
+    files: list[str],
+    *,
+    key_filter: Callable[[str], bool] | None,
+    target_dtype: Callable[[str], torch.dtype | None] | None,
+    keeps_all: bool,
+    ranks: int,
+    model_bytes: int | None = None,
+) -> str | None:
+    """Why this load would take more memory with this reader than with the default one,
+    or None if it would not. Every rank gets the same answer.
+
+    `model_bytes` is the memory that the caller fills with the tensors it keeps.
+    """
+    headers = [read_safetensors_header(path) for path in sorted(files)]
+    dtypes = {
+        entry["dtype"]
+        for _, header in headers
+        for name, entry in header.items()
+        if key_filter is None or key_filter(name)
+    }
+    if any(dtype.startswith("F8_") for dtype in dtypes):
+        return "its weights are quantized"
+    if unknown := dtypes - SAFETENSORS_DTYPES.keys():
+        return f"it has weights of type {', '.join(sorted(unknown))}"
+    tensors, ranges = plan_stream(headers, key_filter, target_dtype)
+    if not tensors:
+        return "it has no safetensors weights"
+    if model_bytes is not None and model_bytes < sum(
+        tensor.end - tensor.begin for tensor in tensors
+    ):
+        return "its files hold more bytes than the model"
+    room = pinned_bytes_to_spare(tensors, ranges, keeps_all, ranks)
+    if room < MIN_THREADS * (MIN_CHUNK_BYTES + THREAD_BYTES):
+        return "it is too small to read in parallel without extra host memory"
+    return None
+
+
 def stage_safetensors_on_gpu(
     hf_weights_files: list[str],
     group: dist.ProcessGroup | None,
@@ -941,7 +988,8 @@ def stage_safetensors_on_gpu(
             if destination is not None:
 
                 def target_dtype(name: str) -> torch.dtype | None:
-                    return getattr(destination(name), "dtype", None)
+                    tensor = destination(name)
+                    return None if tensor is None else tensor.dtype
 
             tensors, ranges = plan_stream(headers, key_filter, target_dtype)
             for path in hf_weights_files:
@@ -950,6 +998,7 @@ def stage_safetensors_on_gpu(
                 )
                 files.append(open_for_read(path, use_direct_io))
         total_bytes = tensors[-1].end if tensors else 0
+        ranks = dist.get_world_size(group) if group is not None else 1
         if group is not None and not ranks_share_a_plan(
             hf_weights_files, tensors, ranges, device, group
         ):
@@ -959,8 +1008,7 @@ def stage_safetensors_on_gpu(
             )
             group = None
         if group is not None:
-            world_size = dist.get_world_size(group)
-            window_bytes = plan_window(total_bytes, 0, world_size)[2] * world_size
+            window_bytes = plan_window(total_bytes, 0, ranks)[2] * ranks
             staging_bytes = WINDOW_COUNT * window_bytes
             if not ranks_can_stage(staging_bytes, total_bytes, device, group):
                 needed = total_bytes + staging_bytes
@@ -971,7 +1019,10 @@ def stage_safetensors_on_gpu(
                 )
                 group = None
         with checkpoint_metadata_check(device, group):
-            ranks = dist.get_world_size(group) if group is not None else 1
+            # The first conversion loads its GPU kernel through host memory. That is
+            # over before the pinned memory exists.
+            for file_dtype, dtype in {(r.file_dtype, r.dtype) for r in ranges}:
+                torch.empty(1, dtype=file_dtype, device=device).to(dtype)
             pool = plan_pinned_pool(
                 pinned_bytes_to_spare(tensors, ranges, destination is None, ranks)
             )
@@ -989,14 +1040,14 @@ def stage_safetensors_on_gpu(
     file_bytes = sum(item.length for item in ranges)
     logger.info(
         "parallel_safetensors: %.1f GB in %.1fs (%.1f GB/s per node), %d/%d files "
-        "with O_DIRECT, %d threads with %d MiB each, %s",
+        "with O_DIRECT, %d threads with %d KiB each, %s",
         file_bytes / 1e9,
         elapsed,
         file_bytes / 1e9 / elapsed,
         sum(is_direct for _, is_direct in files),
         len(files),
         pool.num_threads,
-        pool.chunk_bytes >> 20,
+        pool.chunk_bytes >> 10,
         "shared by the load group" if group is not None else "read alone",
     )
 
@@ -1032,4 +1083,9 @@ class ParallelSafetensorsReader:
             key_filter=key_filter,
             target_dtype=target_dtype,
             destination=destination,
+            # A load that nobody asked to bypass the page cache leaves the files cached
+            # for the next start, as the default reader does.
+            direct_io=(
+                "auto" if envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS else "never"
+            ),
         )

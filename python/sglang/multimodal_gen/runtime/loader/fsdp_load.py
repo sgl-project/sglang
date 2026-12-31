@@ -68,6 +68,10 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     iter_hf_to_custom_state_dict,
 )
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    checkpoint_metadata_check,
+    reason_for_default_reader,
+)
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
 )
@@ -280,16 +284,60 @@ def _checkpoint_target_dtype(
     return lambda name: dtypes.get(param_names_mapping(name)[0])
 
 
+def _loaded_keys_filter(
+    model: nn.Module,
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    key_filter: Callable[[str], bool] | None,
+) -> Callable[[str], bool]:
+    model_names = model.state_dict().keys()
+
+    def is_loaded(name: str) -> bool:
+        if key_filter is not None and not key_filter(name):
+            return False
+        if name in model_names:
+            return True
+        # A name that is unknown to the mapping stays, since a preprocessor may rename
+        # it and the load reports it otherwise.
+        target_name = param_names_mapping(name)[0]
+        return bool(target_name) and not owned_by_other_stage(model, target_name)
+
+    return is_loaded
+
+
+def _bytes_to_load(model: nn.Module) -> int:
+    return sum(
+        tensor.nbytes
+        for tensor in (*model.parameters(), *model.buffers())
+        if tensor.is_meta
+    )
+
+
+def _reason_for_default_reader(
+    model: nn.Module,
+    files: list[str],
+    key_filter: Callable[[str], bool] | None,
+    target_dtype: Callable[[str], torch.dtype | None] | None,
+    device: torch.device,
+    group: dist.ProcessGroup | None,
+) -> str | None:
+    ranks = dist.get_world_size(group) if group is not None else 1
+    with checkpoint_metadata_check(device, group):
+        return reason_for_default_reader(
+            files,
+            key_filter=key_filter,
+            target_dtype=target_dtype,
+            keeps_all=True,
+            ranks=ranks,
+            model_bytes=_bytes_to_load(model),
+        )
+
+
 def _reserve_device_memory(model: nn.Module, device: torch.device) -> None:
     # Tensors with a segment each leave gaps that merged tensors do not fit into. The
     # allocator carves the model out of the one block that is freed here.
     if device.type != "cuda":
         return
-    model_bytes = sum(
-        tensor.nbytes
-        for tensor in (*model.parameters(), *model.buffers())
-        if tensor.is_meta
-    )
+    model_bytes = _bytes_to_load(model)
     cached_bytes = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
         device
     )
@@ -449,9 +497,45 @@ def maybe_load_fsdp_model(
 
     # 2. load model from disk
     preprocess_loaded_state_dict = getattr(model, "preprocess_loaded_state_dict", None)
+    is_bnb_quantized = _is_bitsandbytes_quant_config(init_params.get("quant_config"))
+    target_dtype = None
+    if (
+        (
+            weight_load_plan.load_full_state_dict_on_device
+            or weight_load_plan.may_read_in_parallel
+        )
+        # A preprocessor or bitsandbytes reads the values in the file dtype.
+        and preprocess_loaded_state_dict is None
+        and not is_bnb_quantized
+    ):
+        target_dtype = _checkpoint_target_dtype(model, param_names_mapping_fn)
+    # FSDP keeps a slice of each tensor, and a quantized model gets smaller.
+    reads_in_parallel = bool(
+        envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS
+        and not use_fsdp
+        and init_params.get("quant_config") is None
+    )
+    loaded_keys_filter = _loaded_keys_filter(
+        model, param_names_mapping_fn, checkpoint_key_filter
+    )
+    if weight_load_plan.may_read_in_parallel and weights_iterator is None:
+        reason = _reason_for_default_reader(
+            model,
+            weight_dir_list,
+            loaded_keys_filter,
+            target_dtype,
+            weight_load_plan.checkpoint_load_device,
+            replicated_group,
+        )
+        if reason is None:
+            reads_in_parallel = True
+            weight_load_plan = weight_load_plan.reading_in_parallel()
+        else:
+            logger.info(
+                "Reading %s through host memory: %s", model_cls.__name__, reason
+            )
     bnb_quant_states = None
     preconverted_state_dict = None
-    is_bnb_quantized = _is_bitsandbytes_quant_config(init_params.get("quant_config"))
     if (
         not weight_load_plan.load_full_state_dict_on_device
         and use_fsdp
@@ -490,24 +574,16 @@ def maybe_load_fsdp_model(
         if weights_iterator is not None:
             weight_iterator = weights_iterator
         elif weight_load_plan.load_full_state_dict_on_device:
-            # FSDP keeps a slice of each tensor, and a quantized model gets smaller.
-            if (
-                envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS
-                and not use_fsdp
-                and init_params.get("quant_config") is None
-            ):
+            if reads_in_parallel:
                 _reserve_device_memory(model, weight_load_plan.checkpoint_load_device)
             weight_iterator = safetensors_weights_iterator(
                 weight_dir_list,
-                key_filter=checkpoint_key_filter,
+                key_filter=(
+                    loaded_keys_filter if reads_in_parallel else checkpoint_key_filter
+                ),
                 weight_load_plan=weight_load_plan,
                 load_group=None if use_fsdp else replicated_group,
-                # A preprocessor or bitsandbytes reads the values in the file dtype.
-                target_dtype=(
-                    None
-                    if preprocess_loaded_state_dict is not None or is_bnb_quantized
-                    else _checkpoint_target_dtype(model, param_names_mapping_fn)
-                ),
+                target_dtype=target_dtype,
             )
         else:
             weight_iterator = safetensors_weights_iterator(
@@ -823,9 +899,20 @@ def load_model_from_full_model_state_dict(
         custom_param_sd, reverse_param_names_mapping = preconverted_state_dict
 
     if stream is None:
-        # All ranks must process the same keys in the same order.
+        # All ranks must process the same keys in the same order. A source leaves the
+        # dict as it is read, so a parameter filled by a copy does not hold both.
+        # FP8 scales stay, since dequantization looks them up by name.
         entries = (
-            (name, custom_param_sd[name], None) for name in sorted(custom_param_sd)
+            (
+                name,
+                (
+                    custom_param_sd[name]
+                    if name.endswith(".weight_scale")
+                    else custom_param_sd.pop(name)
+                ),
+                None,
+            )
+            for name in sorted(custom_param_sd)
         )
 
     sharded_sd = {}

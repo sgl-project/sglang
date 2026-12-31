@@ -695,6 +695,17 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 "--direct-gpu-weight-loading supports only unquantized DiT checkpoints"
             )
         weight_load_plan = WeightLoadPlan.for_component(
+            may_read_in_parallel=(
+                checkpoint_load_device.type == "cuda"
+                and not component_starts_on_cpu
+                and not use_fsdp
+                and component_server_args.tp_size == 1
+                and component_server_args.pp_size == 1
+                and quant_spec.runtime_quant_config is None
+                and not quant_spec.needs_device_weight_postprocess
+                and not quant_spec.post_load_hooks
+                and component_server_args.may_read_in_parallel(component_name)
+            ),
             checkpoint_load_device=checkpoint_load_device,
             needs_device_weight_postprocess=quant_spec.needs_device_weight_postprocess,
             component_starts_on_cpu=component_starts_on_cpu,

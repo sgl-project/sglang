@@ -88,6 +88,11 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_destinations import (
     record_destinations,
 )
+from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    read_safetensors_header,
+    reason_for_default_reader,
+)
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
@@ -598,36 +603,101 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         adapter = NATIVE_LAYERWISE_ADAPTERS.get(type(model).__name__)
         return model if adapter is None else adapter(model)
 
+    def weight_folders(self, model_path: str) -> dict[str, str]:
+        """The folders with the weights of the encoder, each with the prefix that its
+        weight names get."""
+        return {model_path: ""}
+
     def _get_all_weights(
         self,
         model: EncoderTensorParallelMixin,
         model_path: str,
         to_cpu: bool,
+        may_read_in_parallel: bool = False,
+    ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        for folder, prefix in self.weight_folders(model_path).items():
+            for name, weight in self._get_folder_weights(
+                model, folder, prefix, to_cpu, may_read_in_parallel
+            ):
+                yield prefix + name, weight
+
+    def _get_folder_weights(
+        self,
+        model: EncoderTensorParallelMixin,
+        model_path: str,
+        prefix: str,
+        to_cpu: bool,
+        may_read_in_parallel: bool,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         def include_checkpoint_weight(name: str) -> bool:
             return not name.endswith(
                 ".comfy_quant"
-            ) and model.should_materialize_checkpoint_weight(name)
+            ) and model.should_materialize_checkpoint_weight(prefix + name)
 
         destinations = {}
-        if not to_cpu and envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS:
-            destinations = record_destinations(
-                model.load_weights,
-                _list_safetensors_files(
-                    model_path,
-                    index_file=SAFE_WEIGHTS_INDEX_NAME,
-                    key_filter=include_checkpoint_weight,
-                ),
-                include_checkpoint_weight,
-                torch.get_default_dtype(),
+        if may_read_in_parallel or (
+            not to_cpu and envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS
+        ):
+            files = _list_safetensors_files(
+                model_path,
+                index_file=SAFE_WEIGHTS_INDEX_NAME,
+                key_filter=include_checkpoint_weight,
             )
+            if may_read_in_parallel:
+                reason = reason_for_default_reader(
+                    files,
+                    key_filter=include_checkpoint_weight,
+                    target_dtype=None,
+                    keeps_all=False,
+                    ranks=1,
+                )
+                if reason is not None:
+                    logger.info(
+                        "Reading %s through host memory: %s",
+                        type(model).__name__,
+                        reason,
+                    )
+                    may_read_in_parallel = False
+            if may_read_in_parallel or not to_cpu:
+                destinations = record_destinations(
+                    lambda weights: model.load_weights(
+                        (prefix + name, weight) for name, weight in weights
+                    ),
+                    files,
+                    include_checkpoint_weight,
+                    torch.get_default_dtype(),
+                )
+        if not (may_read_in_parallel and destinations):
+            yield from checkpoint_weights_iterator(
+                model_path,
+                to_cpu=to_cpu,
+                key_filter=include_checkpoint_weight,
+                index_file=SAFE_WEIGHTS_INDEX_NAME,
+                destination=destinations.get,
+            )
+            return
         yield from checkpoint_weights_iterator(
             model_path,
-            to_cpu=to_cpu,
-            key_filter=include_checkpoint_weight,
+            key_filter=destinations.__contains__,
             index_file=SAFE_WEIGHTS_INDEX_NAME,
             destination=destinations.get,
+            weight_load_plan=WeightLoadPlan(
+                checkpoint_load_device=get_local_torch_device()
+            ).reading_in_parallel(),
         )
+        # On the GPU, weights that the encoder changes would need memory of their own.
+        changed = {
+            name
+            for path in files
+            for name in read_safetensors_header(path)[1]
+            if include_checkpoint_weight(name) and name not in destinations
+        }
+        if changed:
+            yield from checkpoint_weights_iterator(
+                model_path,
+                key_filter=changed.__contains__,
+                index_file=SAFE_WEIGHTS_INDEX_NAME,
+            )
 
     def load_customized(
         self,
@@ -905,6 +975,12 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                     model,
                     model_path,
                     to_cpu=component_starts_on_cpu or not direct_gpu_weight_loading,
+                    may_read_in_parallel=(
+                        not component_starts_on_cpu
+                        and quant_config is None
+                        and encoder_tp_group.world_size == 1
+                        and server_args.may_read_in_parallel(component_name)
+                    ),
                 )
             if isinstance(quant_config, QuantoInt8Config):
                 checkpoint_weights = normalize_quanto_int8_weights(checkpoint_weights)

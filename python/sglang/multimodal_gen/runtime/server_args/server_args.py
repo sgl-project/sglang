@@ -4559,6 +4559,18 @@ class ServerArgs(DisaggServerArgsMixin):
         """Return whether an exact component opted into direct GPU loading."""
         return self.component_direct_gpu_weight_loading.get(component_name, False)
 
+    def may_read_in_parallel(self, component_name: str) -> bool:
+        """Whether no option decides how the weights of a component reach its GPU, so
+        that a load may pick the parallel reader where it costs no extra memory."""
+        return (
+            envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS is None
+            and not self.is_arg_explicitly_set("direct_gpu_weight_loading")
+            and component_name not in self.component_direct_gpu_weight_loading
+            and current_platform.is_cuda()
+            and not current_platform.device_shares_host_memory()
+            and not self.should_start_component_on_cpu(component_name)
+        )
+
     def _validate_parallelism(self):
         if self.kv_gather_degree < 1:
             raise ValueError("kv_gather_degree must be >= 1")

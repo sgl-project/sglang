@@ -4,9 +4,11 @@ import errno
 import fcntl
 import gc
 import itertools
+import json
 import mmap
 import os
 import shutil
+import struct
 import tempfile
 import threading
 import time
@@ -18,7 +20,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from sglang.multimodal_gen.runtime.loader import weight_readers
+from sglang.multimodal_gen.runtime.loader import fsdp_load, weight_readers
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_readers import (
     ParallelSafetensorsReader,
@@ -150,7 +152,8 @@ class TestPlanReads(CustomTestCase):
 class TestReaderSetup(CustomTestCase):
     def test_pinned_memory_stays_below_what_a_mapping_needs(self):
         """The default reader needs page tables for the files it keeps mapped and host
-        memory for a tensor that it converts. This reader may not need more."""
+        memory for a tensor that it converts, unless a load group converts on the GPU.
+        This reader may not need more."""
         gb = 10**9
         for keeps_all, ranks, is_cast in itertools.product(
             (True, False), (1, 2), (True, False)
@@ -170,13 +173,56 @@ class TestReaderSetup(CustomTestCase):
                 )
                 mapped_bytes = file_gb * gb * (3 if keeps_all else 1) // ranks
                 default_bytes = mapped_bytes // mmap.PAGESIZE * 8
-                default_bytes += gb // 50 if is_cast else 0
+                default_bytes += gb // 50 if is_cast and ranks == 1 else 0
                 with self.subTest(pool=pool, mapped=mapped_bytes, is_cast=is_cast):
                     if pool.num_threads > parallel_safetensors.MIN_THREADS:
                         self.assertLess(
                             pool.num_threads * pool.chunk_bytes, default_bytes
                         )
                     self.assertEqual(pool.chunk_bytes.bit_count(), 1)
+
+    def test_a_load_that_would_cost_memory_keeps_the_default_reader(self):
+        gib = 1 << 30
+        header = {"a": {"dtype": "F32", "shape": [gib], "data_offsets": [0, 4 * gib]}}
+        scale = {
+            "dtype": "F8_E4M3",
+            "shape": [8],
+            "data_offsets": [4 * gib, 4 * gib + 8],
+        }
+        empty = {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]}
+        many_tensors = {f"t{index}": empty for index in range(4000)}
+        for change, reason in (
+            ({}, None),
+            ({"ranks": 2}, None),
+            ({"ranks": 2, "header": header | many_tensors}, "too small"),
+            ({"ranks": 8}, "too small"),
+            ({"key_filter": lambda name: False}, "no safetensors weights"),
+            ({"model_bytes": 2 * gib}, "more bytes than the model"),
+            (
+                {"model_bytes": 2 * gib, "target_dtype": lambda name: torch.bfloat16},
+                None,
+            ),
+            ({"header": header | {"b": scale}}, "quantized"),
+            ({"header": header | {"b": scale | {"dtype": "C64"}}}, "type C64"),
+        ):
+            load = {
+                "header": header,
+                "key_filter": None,
+                "target_dtype": None,
+                "keeps_all": True,
+                "ranks": 1,
+                "model_bytes": 4 * gib,
+            } | change
+            with (
+                self.subTest(reason=reason, change=list(change)),
+                mock.patch.object(
+                    parallel_safetensors,
+                    "read_safetensors_header",
+                    return_value=(0, load.pop("header")),
+                ),
+            ):
+                answer = parallel_safetensors.reason_for_default_reader(["f"], **load)
+                self.assertRegex(str(answer), reason or "^None$")
 
     def test_windows_leave_room_for_the_loaded_tensors(self):
         gib = 1 << 30
@@ -197,6 +243,11 @@ class TestReaderSetup(CustomTestCase):
                         ),
                         expected,
                     )
+        # Every small tensor takes 512 bytes, so two of these fit into 1024.
+        small = [
+            StreamTensor("a", torch.uint8, [1], 8 * i, 8 * i + 1) for i in range(3)
+        ]
+        self.assertEqual(parallel_safetensors.count_shared(small, 1024), 1)
 
 
 class TestSelection(CustomTestCase):
@@ -233,6 +284,7 @@ class ThreadRanks:
         self.barrier.wait()
         inputs = list(self.inputs)
         self.barrier.wait()
+        self.inputs[self.local.rank] = None
         return inputs
 
     def all_reduce(self, tensor, op, group):
@@ -284,7 +336,6 @@ class TestParallelSafetensorsParity(CustomTestCase):
         generator = torch.Generator().manual_seed(0)
         cls.files = []
         for file_index in range(4):
-            # an odd-length F16 tensor leaves the F32 after it 2-byte aligned
             tensors = {
                 f"f{file_index}.a": torch.randn(7, generator=generator).half(),
                 f"f{file_index}.b": torch.randn(1031, 517, generator=generator).float(),
@@ -296,6 +347,8 @@ class TestParallelSafetensorsParity(CustomTestCase):
                 tensors["f3.d"] = torch.empty(0)
             path = f"{cls.tmp.name}/model-{file_index}.safetensors"
             save_file(tensors, path)
+            if file_index == 0:
+                cls.shift_data(path)
             cls.files.append(path)
         cls.expected = {}
         for path in cls.files:
@@ -306,6 +359,19 @@ class TestParallelSafetensorsParity(CustomTestCase):
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
+
+    @staticmethod
+    def shift_data(path: str) -> None:
+        """Move the tensors off the alignment that save_file gives them."""
+        data_start, header = parallel_safetensors.read_safetensors_header(path)
+        with open(path, "rb") as file:
+            data = file.read()[data_start:]
+        for entry in header.values():
+            entry["data_offsets"] = [offset + 1 for offset in entry["data_offsets"]]
+        header["f0.shift"] = {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
+        text = json.dumps(header).encode()
+        with open(path, "wb") as file:
+            file.write(struct.pack("<Q", len(text)) + text + b"\0" + data)
 
     def assert_matches_safetensors(
         self,
@@ -470,7 +536,8 @@ class TestParallelSafetensorsParity(CustomTestCase):
     def test_every_rank_takes_part_in_the_plan_check(self):
         """A rank without a filter, or without files, must join the check that its peers
         run, or they wait for it; ranks with other files cannot share slabs even when
-        the byte ranges agree."""
+        the byte ranges agree. Ranks that then read alone pin no more memory than in
+        the group, where the default reader splits its mapping."""
         cases = {
             "no filter": (
                 (self.files, self.keep, self.keep),
@@ -495,7 +562,13 @@ class TestParallelSafetensorsParity(CustomTestCase):
                         stage_safetensors_on_gpu(files, ranks, key_filter=key_filter)
                     )
 
-                loaded_per_rank = ranks.run(load)
+                with mock.patch.object(
+                    parallel_safetensors,
+                    "pinned_bytes_to_spare",
+                    wraps=parallel_safetensors.pinned_bytes_to_spare,
+                ) as spare:
+                    loaded_per_rank = ranks.run(load)
+                self.assertEqual({call.args[3] for call in spare.call_args_list}, {2})
                 for (_, _, expected), loaded in zip(rank_loads, loaded_per_rank):
                     self.assertIsInstance(loaded, dict, loaded)
                     self.assert_matches_safetensors(loaded, expected)
@@ -557,6 +630,8 @@ class TestParallelSafetensorsParity(CustomTestCase):
                         parallel_safetensors.WINDOW_COUNT
                         * parallel_safetensors.WINDOW_BYTES
                     )
+                    # the last tensor with bytes takes over memory of the windows
+                    staging -= self.expected["f3.c"].nbytes
                 self.assertLess(
                     device_peak, world_size * (kept + staging + 4 * DIRECT_IO_ALIGN)
                 )
@@ -655,13 +730,25 @@ class TestParallelSafetensorsParity(CustomTestCase):
                 dict(stage_safetensors_on_gpu(self.files, None))
 
     def test_truncated_file_is_reported(self):
+        """The error may live on, but not the pinned memory of its thread."""
         path = f"{self.tmp.name}/truncated.safetensors"
         shutil.copyfile(self.files[0], path)
         os.truncate(path, os.path.getsize(path) - 100_001)
         for direct_io in ("always", "never"):
             with self.subTest(direct_io=direct_io):
-                with self.assertRaisesRegex(OSError, "short read"):
+                gc.collect()
+                pinned = torch.cuda.host_memory_stats()["allocated_bytes.current"]
+                gc.disable()
+                try:
                     dict(stage_safetensors_on_gpu([path], None, direct_io=direct_io))
+                except OSError as error:
+                    self.assertRegex(str(error), "short read")
+                    left = torch.cuda.host_memory_stats()["allocated_bytes.current"]
+                    self.assertEqual(left, pinned)
+                else:
+                    self.fail("the truncated file was not reported")
+                finally:
+                    gc.enable()
 
     def test_yielded_tensors_own_aligned_storage(self):
         """A view into a staging window pins the window for the life of the model, and
@@ -674,11 +761,10 @@ class TestParallelSafetensorsParity(CustomTestCase):
         """A rank that raised alone would leave its peers hung in the all-gather."""
         real_preadv = os.preadv
 
-        rank_1_descriptors = set()
-
         def failing_share_read(fd, buffers, offset):
-            # after the first window, once rank 0's threads wait for a free window
-            if fd in rank_1_descriptors and offset > 500_000:
+            # after the first window, once rank 0's threads wait for a free window, or
+            # in f3.c, which every rank reads itself
+            if fd in rank_1_descriptors and offset > first_failure:
                 time.sleep(0.2)
                 raise OSError(errno.EIO, "simulated read error")
             return real_preadv(fd, buffers, offset)
@@ -688,8 +774,14 @@ class TestParallelSafetensorsParity(CustomTestCase):
 
         real_open = parallel_safetensors.open_for_read
         real_header = parallel_safetensors.read_safetensors_header
-        for failure in ("read", "open", "header"):
-            with self.subTest(failure=failure):
+        for failure, failing_files, first_failure in (
+            ("read", self.files, 500_000),
+            ("read", self.files[-1:], 2_133_000),
+            ("open", [], 0),
+            ("header", [], 0),
+        ):
+            with self.subTest(failure=failure, first_failure=first_failure):
+                rank_1_descriptors = set()
                 ranks = ThreadRanks(world_size=2)
 
                 def header_for_rank(path):
@@ -704,7 +796,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
                         else real_open
                     )
                     opened = opener(path, use_direct_io)
-                    if ranks.local.rank == 1:
+                    if ranks.local.rank == 1 and path in failing_files:
                         rank_1_descriptors.add(opened[0])
                     return opened
 
@@ -764,25 +856,68 @@ class TestParallelSafetensorsParity(CustomTestCase):
         self.assertIsInstance(local, RuntimeError)
         self.assertIn(os.path.basename(self.files[0]), str(local))
 
+    def test_a_failed_choice_of_the_reader_reaches_all_ranks(self):
+        """A rank that raised alone would leave its peers waiting in the shared read."""
+        ranks = ThreadRanks(world_size=2)
+        real_header = parallel_safetensors.read_safetensors_header
+
+        def header_for_rank(path):
+            if ranks.local.rank == 1:
+                raise OSError(errno.EIO, "simulated header error")
+            return real_header(path)
+
+        with mock.patch.object(
+            parallel_safetensors, "read_safetensors_header", header_for_rank
+        ):
+            peer, local = ranks.run(
+                lambda: fsdp_load._reason_for_default_reader(
+                    torch.nn.Linear(1, 1),
+                    self.files,
+                    None,
+                    None,
+                    torch.device("cuda"),
+                    ranks,
+                )
+            )
+        self.assertIsInstance(peer, RuntimeError)
+        self.assertIn("rank 1 failed to read", str(peer))
+        self.assertIsInstance(local, OSError)
+
     def test_device_bound_load_reaches_the_reader(self):
-        """The environment switch must take effect through the loader's iterator,
-        and a loader that filters keys must not fall back to the mapping reader."""
+        """The environment switch, or the choice of the load, must take effect through
+        the loader's iterator, and a loader that filters keys must not fall back to the
+        mapping reader. Only the switch lets the reader bypass the page cache."""
         plan = WeightLoadPlan(checkpoint_load_device=torch.device("cuda"))
-        for key_filter in (None, self.keep):
-            with self.subTest(filtered=key_filter is not None):
+        for switch, key_filter in itertools.product((True, None), (None, self.keep)):
+            with self.subTest(switch=switch, filtered=key_filter is not None):
                 with (
                     mock.patch.object(
                         weight_readers.envs,
                         "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS",
-                        True,
+                        switch,
                     ),
+                    mock.patch.object(
+                        parallel_safetensors, "page_cache_is_hot", return_value=False
+                    ),
+                    mock.patch.object(
+                        parallel_safetensors,
+                        "open_for_read",
+                        wraps=parallel_safetensors.open_for_read,
+                    ) as opened,
                     self.count_read_bytes() as read_bytes,
                 ):
                     loaded = dict(
                         safetensors_weights_iterator(
-                            self.files, weight_load_plan=plan, key_filter=key_filter
+                            self.files,
+                            weight_load_plan=plan
+                            if switch
+                            else plan.reading_in_parallel(),
+                            key_filter=key_filter,
                         )
                     )
+                self.assertEqual(
+                    {call.args[1] for call in opened.call_args_list}, {bool(switch)}
+                )
                 self.assertTrue(all(tensor.is_cuda for tensor in loaded.values()))
                 self.assert_matches_safetensors(loaded, key_filter or (lambda _: True))
                 self.assertGreaterEqual(

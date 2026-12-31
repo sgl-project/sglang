@@ -92,7 +92,7 @@ Use `sglang generate --help` and `sglang serve --help` for the full argument lis
 - `--num-gpus {N}`: number of GPUs to use
 - `--numa-node {N} [N ...]`: NUMA node for each GPU worker, the i-th value for the worker on local GPU i. When unset, each worker binds its CPUs and host memory to its GPU's NUMA node on multi-socket hosts, as srt does (CPUs only without `CAP_SYS_NICE`); set `SGLANG_AUTO_NUMA_BIND=0` to turn that off. Unbound workers on a two-socket host (e.g. GB200/GB300) can drift to the other socket, which slows host-bound steps and makes latency vary run to run.
 - `--performance-mode {manual|auto|speed|memory}` / `--mode`: preset for latency/throughput and memory defaults. `auto` is the default and dispatches residency from selected-GPU headroom and workload type: image DiTs stay resident above the 45 GiB threshold, while video DiT placement remains model-specific. It uses FSDP only for validated DiT-offload replacement paths. `speed` keeps `torch.compile` disabled unless a model-specific deployment config opts in after validation; pass `--enable-torch-compile true` to enable it explicitly. Use `manual` to keep performance-related server args under explicit user control. Explicit offload, FSDP, and parallelism flags take precedence in all modes.
-- `--direct-gpu-weight-loading {true|false}`: opt into direct GPU loading for an unquantized, GPU-resident, TP=1 DiT by materializing its complete checkpoint state dict on GPU. Compatible tensors become parameter storage without another GPU copy, while tensors requiring transforms can still need temporary allocations. It is disabled by default; startup time and peak GPU memory remain model-dependent, so benchmark the target model before deployment. It is incompatible with DiT CPU/layerwise offload and FSDP.
+- `--direct-gpu-weight-loading {true|false}`: opt into direct GPU loading for an unquantized, GPU-resident, TP=1 DiT by materializing its complete checkpoint state dict on GPU. Compatible tensors become parameter storage without another GPU copy, while tensors requiring transforms can still need temporary allocations. Without this flag, the DiT is read straight into GPU memory when that takes no extra memory. See `SGLANG_DIFFUSION_PARALLEL_SAFETENSORS` in [Environment variables](/docs/sglang-diffusion/environment_variables). Set it to `true` or `false` to decide yourself. With `true`, startup time and peak GPU memory remain model-dependent, so benchmark the target model before deployment. It is incompatible with DiT CPU/layerwise offload and FSDP.
 - `--tp-size {N}`: tensor parallelism size. Depending on the pipeline, it can shard the DiT, one or more encoders, or both.
 - `--pp-size {N}`: pipeline-parallel stages for the DiT. Each stage builds and loads a contiguous share of the DiT blocks; see [Pipeline parallelism](/docs/sglang-diffusion/parallelism#pipeline-parallelism) for supported models and limits.
 - `--sp-degree {N}`: sequence parallelism size
@@ -268,9 +268,10 @@ any component-offload or layerwise-offload placement.
 Native text encoders (`text_encoder`, `text_encoder_2`, ...) accept the same
 selector for unquantized checkpoints: the loader reads each tensor on the GPU
 and copies it into its allocated parameter, so only the tensors in flight are
-held twice. With `SGLANG_DIFFUSION_PARALLEL_SAFETENSORS=1`, most tensors are
-read straight into their parameter. An encoder that is split across GPUs keeps
-loading through host memory, because each GPU then reads only its own part.
+held twice. Without the selector, or with `SGLANG_DIFFUSION_PARALLEL_SAFETENSORS=1`,
+most tensors of a large encoder are read straight into their parameter. An encoder
+that is split across GPUs keeps loading through host memory, because each GPU then
+reads only its own part.
 
 Component overrides accept a local component directory, a standalone Hub
 repository, or a Hub component subfolder written as `owner/repo/subfolder`.

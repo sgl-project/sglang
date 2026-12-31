@@ -53,6 +53,7 @@ def checkpoint_weights_iterator(
     key_filter: Callable[[str], bool] | None = None,
     index_file: str = _DEFAULT_SAFETENSORS_INDEX,
     destination: Callable[[str], torch.Tensor | None] | None = None,
+    weight_load_plan: WeightLoadPlan | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Read a materialized component checkpoint, preferring indexed safetensors."""
     files = _list_safetensors_files(
@@ -60,7 +61,11 @@ def checkpoint_weights_iterator(
     )
     if files:
         yield from safetensors_weights_iterator(
-            files, to_cpu=to_cpu, key_filter=key_filter, destination=destination
+            files,
+            to_cpu=to_cpu,
+            key_filter=key_filter,
+            destination=destination,
+            weight_load_plan=weight_load_plan,
         )
         return
     if os.path.isfile(model_path):
@@ -275,6 +280,8 @@ def safetensors_weights_iterator(
         # -- and its strengths (direct-to-GPU, remote streaming) do not apply
         # to a local file headed for the CPU.
         requested = FALLBACK_READER.name
+    elif weight_load_plan is not None:
+        requested = weight_load_plan.weight_reader
     backend = select_weight_reader(
         requested=requested, needs_key_filter=key_filter is not None
     )

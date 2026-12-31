@@ -111,8 +111,8 @@ def _worker() -> int:
     )
 
     class InMemoryTextEncoderLoader(TextEncoderLoader):
-        def _get_all_weights(self, model, model_path, to_cpu):
-            del model, model_path, to_cpu
+        def _get_all_weights(self, model, model_path, **kwargs):
+            del model, model_path, kwargs
             yield from _clip_checkpoint_weights(state_dict)
 
     config.parallel_folding_mode = "world"
