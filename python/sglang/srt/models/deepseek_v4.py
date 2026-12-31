@@ -275,6 +275,8 @@ if _is_npu:
     from sgl_kernel_npu.operators import norm as npu_norm_ops
     from sgl_kernel_npu.operators import quant as npu_quant_ops
 
+    from sglang.srt.hardware_backend.npu.dsv4 import gemm as npu_gemm
+
 
 class MhcOps(NamedTuple):
     hc_split_sinkhorn: Callable[..., Any]
@@ -2259,6 +2261,7 @@ class MQALayer(MqaAttentionBase):
         else:
             q_lora, _ = self.wq_a(x_linear)
         q_lora = self.q_norm(q_lora)
+        q_lora_quant = npu_gemm.quantize_shared_q(self, q_lora)
         q_lora_ready = current_stream.record_event()
 
         # KV block on stream_kv.
@@ -2295,12 +2298,13 @@ class MQALayer(MqaAttentionBase):
                     positions=positions,
                     forward_batch=forward_batch,
                     q_lora_ready=q_lora_ready,
+                    q_lora_quant=q_lora_quant,
                 )
 
         with nullcontext() if low_ratio_sources else torch.npu.stream(stream_aux):
             if not low_ratio_sources:
                 stream_aux.wait_event(q_lora_ready)
-            q, _ = self.wq_b(q_lora)
+            q = npu_gemm.project_wq_b(self.wq_b, q_lora, q_lora_quant)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             if self.q_head_norm:
                 q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
@@ -2324,6 +2328,7 @@ class MQALayer(MqaAttentionBase):
             self.indexer(
                 x=x,
                 q_lora=q_lora,
+                q_lora_quant=q_lora_quant,
                 forward_batch=forward_batch,
                 attn_backend=attn_backend,
             )
@@ -2665,7 +2670,9 @@ class MQALayer(MqaAttentionBase):
                 kv = None
         elif _is_npu:
             q_lora = self.q_norm(q_lora)
-            q, _ = self.wq_b(q_lora)
+            if not use_cp:
+                q_lora_quant = npu_gemm.quantize_shared_q(self, q_lora)
+            q = npu_gemm.project_wq_b(self.wq_b, q_lora, q_lora_quant)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
@@ -2793,6 +2800,15 @@ class MQALayer(MqaAttentionBase):
         ):
             if _low_ratio_sources_break(attn_backend, forward_batch):
                 bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
+            elif _is_npu and q_lora_quant is not None:
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=q_lora,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    q_lora_quant=q_lora_quant,
+                )
             else:
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
@@ -5965,6 +5981,9 @@ class DeepseekV4ForCausalLM(
                 module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
+
+        if _is_npu:
+            npu_gemm.setup_projections(self)
 
         if _is_gfx95_supported:
             # only MQALayer routes wo_b through _hip.fused_wo_b

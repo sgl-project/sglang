@@ -676,6 +676,7 @@ def lm_head_vp_max_rows_for_group(
 class LogitsProcessor(nn.Module):
     # Installed by an eligible greedy draft before graph capture.
     _draft_vocab_layout: Optional[LogitsLayout] = None
+    npu_lm_head = None
 
     # Override point: a subclass serving input candidate selectors names its
     # InputLogprobProcessor subclass here.
@@ -2071,7 +2072,14 @@ class LogitsProcessor(nn.Module):
             use_mm_out_dtype = _lm_head_uses_mm_out_dtype(hidden_states, lm_head.weight)
             # A shared FP32 buffer must not change the lm_head's output precision.
             # Keep the same rounding as the unbuffered path unless FP32 is enabled.
-            if use_mm_out_dtype and (
+            if self.npu_lm_head is not None and hidden_states.dtype == torch.bfloat16:
+                logits = self.npu_lm_head(
+                    hidden_states,
+                    lm_head.weight,
+                    self._logits_dtype(lm_head.weight.dtype),
+                    out,
+                )
+            elif use_mm_out_dtype and (
                 self.use_fp32_lm_head or self.use_fp32_lm_head_output
             ):
                 from sglang.srt.layers.quantization.unquant import (

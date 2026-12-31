@@ -36,6 +36,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
 from sglang.srt.hardware_backend.npu.dsv4.decoder_replay import build_tail, tail_lengths
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import uses_full_bf16
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
+from sglang.srt.hardware_backend.npu.dsv4.gemm import project_index_q
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
     NPUWindowLayout,
@@ -1070,8 +1071,11 @@ class C4IndexerAscendBackendMixin:
         q_lora: torch.Tensor,
         forward_batch: ForwardBatch,
         skip_compressor: bool = False,
+        q_lora_quant=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        q = self._compute_q_npu(c4_indexer, q_lora, forward_batch)
+        q = self._compute_q_npu(
+            c4_indexer, q_lora, forward_batch, q_lora_quant=q_lora_quant
+        )
         weights, _ = c4_indexer.weights_proj(x)
         weights = weights * (c4_indexer.softmax_scale * c4_indexer.n_heads**-0.5)
         if not skip_compressor:
@@ -1096,6 +1100,7 @@ class C4IndexerAscendBackendMixin:
         forward_batch: ForwardBatch,
         q_lora_ready,
         skip_compressor: bool = False,
+        q_lora_quant=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from sglang.srt.hardware_backend.npu.utils import (
             get_indexer_weight_stream,
@@ -1123,7 +1128,12 @@ class C4IndexerAscendBackendMixin:
         with torch.npu.stream(stream_q):
             if q_lora_ready is not None:
                 stream_q.wait_event(q_lora_ready)
-            q = self._compute_q_npu(c4_indexer, q_lora, forward_batch)
+            if q_lora_quant is not None:
+                q_lora_quant[0].record_stream(stream_q)
+                q_lora_quant[1].record_stream(stream_q)
+            q = self._compute_q_npu(
+                c4_indexer, q_lora, forward_batch, q_lora_quant=q_lora_quant
+            )
             q.record_stream(stream_q)
 
         cur.wait_stream(stream_w)
@@ -1240,12 +1250,16 @@ class C4IndexerAscendBackendMixin:
             c4_indexer.register_buffer("hadamard_matrix", H, persistent=False)
 
     def _compute_q_npu(
-        self, c4_indexer, q_lora: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        c4_indexer,
+        q_lora: torch.Tensor,
+        forward_batch: ForwardBatch,
+        q_lora_quant=None,
     ) -> torch.Tensor:
 
         positions = self._cp_local_positions(forward_batch)
         bs = q_lora.shape[0]
-        q, _ = c4_indexer.wq_b(q_lora)
+        q = project_index_q(c4_indexer.wq_b, q_lora, q_lora_quant)
         q = q.view(bs, c4_indexer.n_local_heads, c4_indexer.head_dim)
         qk_nope = c4_indexer.head_dim - c4_indexer.rope_head_dim
         # Per-forward memo keyed on the c4 layers' freqs_cis (the indexer
@@ -1325,6 +1339,7 @@ class C4IndexerAscendBackendMixin:
         enable_multi_stream: bool = False,
         q_lora_ready=None,
         skip_compressor: bool = False,
+        q_lora_quant=None,
     ) -> None:
         if forward_batch.forward_mode.is_idle():
             return
@@ -1333,11 +1348,22 @@ class C4IndexerAscendBackendMixin:
         self._ensure_npu_c4_indexer(c4_indexer, x.device)
         if enable_multi_stream and self._can_use_indexer_multi_stream():
             q, weights = self._forward_prepare_multi_stream(
-                c4_indexer, x, q_lora, forward_batch, q_lora_ready, skip_compressor
+                c4_indexer,
+                x,
+                q_lora,
+                forward_batch,
+                q_lora_ready,
+                skip_compressor,
+                q_lora_quant=q_lora_quant,
             )
         else:
             q, weights = self._forward_prepare(
-                c4_indexer, x, q_lora, forward_batch, skip_compressor
+                c4_indexer,
+                x,
+                q_lora,
+                forward_batch,
+                skip_compressor,
+                q_lora_quant=q_lora_quant,
             )
         topk_idxs = self._forward_indexer(c4_indexer, x, q, weights, forward_batch)
         graph_state = getattr(self.forward_metadata, "dsv4_prefill_graph_state", None)
@@ -1392,6 +1418,7 @@ class LowRatioCompressAscendBackendMixin:
         run_compressor: bool = True,
         run_indexer: bool = True,
         q_lora_ready=None,
+        q_lora_quant=None,
     ) -> None:
         """Runs on every ratio 1/2 layer before its attention."""
         if forward_batch.forward_mode.is_idle():
@@ -1426,7 +1453,14 @@ class LowRatioCompressAscendBackendMixin:
             latent = self._low_ratio_compress(layer, x, pos, forward_batch)
         if run_indexer and layer.indexer is not None:
             self._low_ratio_index_topk(
-                layer, latent, x, q_lora, pos, forward_batch, q_lora_ready=q_lora_ready
+                layer,
+                latent,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                q_lora_ready=q_lora_ready,
+                q_lora_quant=q_lora_quant,
             )
 
     def _forward_low_ratio_sources_cp(
@@ -1574,6 +1608,7 @@ class LowRatioCompressAscendBackendMixin:
         q_lora_ready=None,
         rows_per_request=None,
         store_index_k: bool = True,
+        q_lora_quant=None,
     ) -> None:
         """Store the indexer K from ``latent`` and score it with QLI.
 
@@ -1597,13 +1632,23 @@ class LowRatioCompressAscendBackendMixin:
             # Level one: the plain top-k this layer attends with, plus the
             # block candidates later indexer layers rescore inside.
             topk, blocks = self._dsv41_index_full_topk(
-                layer, x, q_lora, pos, forward_batch, candidate=True
+                layer,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                candidate=True,
+                q_lora_quant=q_lora_quant,
             )
             fm.dsv41_candidate_blocks = blocks
         elif indexer.uses_candidates:
-            topk = self._dsv41_index_qsli_topk(layer, x, q_lora, pos, forward_batch)
+            topk = self._dsv41_index_qsli_topk(
+                layer, x, q_lora, pos, forward_batch, q_lora_quant=q_lora_quant
+            )
         else:
-            topk, _ = self._dsv41_index_full_topk(layer, x, q_lora, pos, forward_batch)
+            topk, _ = self._dsv41_index_full_topk(
+                layer, x, q_lora, pos, forward_batch, q_lora_quant=q_lora_quant
+            )
         graph_state = getattr(fm, "dsv4_prefill_graph_state", None)
         if graph_state is not None:
             # One output per layer; the shared attribute only remembers the
@@ -1690,7 +1735,7 @@ class LowRatioCompressAscendBackendMixin:
             storage_mode=0,
         )
 
-    def _dsv41_index_q(self, layer, x, q_lora, pos):
+    def _dsv41_index_q(self, layer, x, q_lora, pos, q_lora_quant=None):
         """Packed MXFP4 Q, its E8M0 scales and the head weights, for both
         indexers (QLI and QSLI share the same Q side).
         """
@@ -1699,7 +1744,7 @@ class LowRatioCompressAscendBackendMixin:
         t = int(q_lora.shape[0])
         packed_dim = indexer.index_head_dim // 2
 
-        q, _ = indexer.wq_b(q_lora)
+        q = project_index_q(indexer.wq_b, q_lora, q_lora_quant)
         q = q.view(t, indexer.n_heads, indexer.index_head_dim)
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
@@ -1735,7 +1780,15 @@ class LowRatioCompressAscendBackendMixin:
         return q_packed, descale_q, w
 
     def _dsv41_index_full_topk(
-        self, layer, x, q_lora, pos, forward_batch, *, candidate: bool = False
+        self,
+        layer,
+        x,
+        q_lora,
+        pos,
+        forward_batch,
+        *,
+        candidate: bool = False,
+        q_lora_quant=None,
     ):
         """Score the compressed history with ``quant_lightning_indexer``.
 
@@ -1748,7 +1801,9 @@ class LowRatioCompressAscendBackendMixin:
         pool = self.token_to_kv_pool
         t = int(q_lora.shape[0])
         packed_dim = indexer.index_head_dim // 2
-        q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
+        q_packed, descale_q, w = self._dsv41_index_q(
+            layer, x, q_lora, pos, q_lora_quant=q_lora_quant
+        )
 
         k = pool.get_index_k(layer.layer_id)
         if not is_npu_arch35():
@@ -1849,7 +1904,9 @@ class LowRatioCompressAscendBackendMixin:
             cmp_ratio=ratio,
         )
 
-    def _dsv41_index_qsli_topk(self, layer, x, q_lora, pos, forward_batch):
+    def _dsv41_index_qsli_topk(
+        self, layer, x, q_lora, pos, forward_batch, q_lora_quant=None
+    ):
         """Level two: rescore the published candidate blocks with this layer's Q.
 
         The candidates are logical ``candidate_block_size`` blocks of
@@ -1873,7 +1930,9 @@ class LowRatioCompressAscendBackendMixin:
                 "DeepSeek-V4.1 QSLI candidate blocks are stale: "
                 f"{candidate_indices.shape[0]} rows published, {t} needed."
             )
-        q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
+        q_packed, descale_q, w = self._dsv41_index_q(
+            layer, x, q_lora, pos, q_lora_quant=q_lora_quant
+        )
         if not is_npu_arch35():
             indices, _ = _dsv41_a3_ops().sparse_indexer(
                 q_packed,

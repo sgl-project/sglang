@@ -2268,6 +2268,8 @@ def engram_gate(
 
 
 class Engram(nn.Module):
+    npu_wkv = None
+
     def __init__(
         self,
         config,
@@ -2346,6 +2348,8 @@ class Engram(nn.Module):
 
     def project(self, emb: torch.Tensor) -> torch.Tensor:
         """[T, (hc_mult + 1) * dim] keys and shared value of looked-up rows [T, cols, head_dim]."""
+        if self.npu_wkv is not None:
+            return self.npu_wkv(self.wkv, emb.flatten(-2))
         kv, _ = self.wkv(emb.flatten(-2))
         return kv
 

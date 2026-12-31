@@ -194,7 +194,12 @@ class DSparkAttention(MqaAttentionBase):
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
         _, q_for_wqb = self._normalize_q_lora(q)
-        q, _ = self.wq_b(q_for_wqb)
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import project_wq_b
+
+            q = project_wq_b(self.wq_b, q_for_wqb)
+        else:
+            q, _ = self.wq_b(q_for_wqb)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if _model_ops is not None:
             return _model_ops.rope.draft_query_rope(
@@ -685,6 +690,7 @@ def _uses_stage_local_draft_weights() -> bool:
 
 
 class DeepseekV4ForCausalLMDSpark(nn.Module):
+    npu_lm_head = None
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
 
     precompile_kernels_after_loading = (
@@ -1072,6 +1078,13 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         weight = self.lm_head.weight
         if self._use_fp32_lm_head and weight.is_floating_point():
             local_logits = F.linear(x.float(), weight.float())
+        elif (
+            self.npu_lm_head is not None
+            and x.dtype == weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and weight.shape[0] % 16 == 0
+        ):
+            local_logits = self.npu_lm_head(x, weight, torch.bfloat16)
         else:
             local_logits = project_through_lm_head(x, self.lm_head)
         if self._opt_markov_w2_tp_shard:
