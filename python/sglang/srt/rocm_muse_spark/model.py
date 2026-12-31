@@ -6,10 +6,9 @@ and a fused grouped GEMM on ROCm (``ops/muse_moe_triton.py``, or
 ``ops/muse_moe_flydsl.py`` when ``MUSE_MOE_BACKEND=flydsl``, or the vendored
 ``tlx.ops.moe`` in ``sglang.kernels.ops.moe.tlx`` when ``MUSE_MOE_BACKEND=tlx``).
 Serialized ModelOpt NVFP4 expert weights stay packed and are executed by the
-public FlashInfer TRT-LLM MoE kernel via the public ModelOpt quant method. Muse
-applies its post-expert norm between GEMM2 and the top-k combine, which that
-kernel fuses together, so the combine is finished separately by the CuTeDSL op
-in ``sglang_meta_common/ops`` (with a torch fallback).
+public FlashInfer TRT-LLM MoE kernel via the public ModelOpt quant method.
+Muse uses PyTorch to apply the post-expert norm between GEMM2 and the top-k
+combine.
 """
 
 from __future__ import annotations
