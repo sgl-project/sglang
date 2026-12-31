@@ -1004,5 +1004,62 @@ def test_vocab_shards_bonus_race_stays_in_the_support(rejected, block):
     assert (bonus == token).all(), bonus[bonus != token]
 
 
+@pytest.mark.skipif(DEVICE == "cpu", reason="the bonus race needs libdevice")
+@pytest.mark.parametrize("world", [1, 2])
+@pytest.mark.parametrize("invalid", [-float("inf"), float("nan")])
+def test_vocab_shards_take_an_invalid_draft_row_as_a_zero_proposal(invalid, world):
+    """An all-masked or NaN draft row is a zero proposal, as on the whole vocab: its token is rejected, the
+    bonus comes from w * p, and the prefix before it keeps h = w. A half-masked row is an ordinary one."""
+    batch, vocab, key = 64, 4096, 7654321
+    x, c, z = 1, 2, 3000  # z is on the second of two shards
+    offset = torch.tensor([3], device=DEVICE)
+    target = torch.full((batch, 3, vocab), -1e4, device=DEVICE)
+    draft = torch.full((batch, 2, vocab), -1e4, device=DEVICE)
+    first, last, half, masked = torch.arange(batch, device=DEVICE).chunk(4)
+
+    # An invalid first row: nothing is accepted.
+    draft[first, 0] = invalid
+    target[first, 0, z] = 0
+    # An invalid row after an accepted token with w = 1.
+    target[last, 0, x] = 0
+    draft[last, 0, x] = 0
+    draft[last, 1] = invalid
+    target[last, 1, z] = 0
+    # An invalid row after w = 1/2: the prefix is kept when its coin is below 1/2.
+    target[half, 0, x] = math.log(0.25)
+    target[half, 0, c] = math.log(0.75)
+    draft[half, 0, x] = math.log(0.5)
+    draft[half, 0, c] = math.log(0.5)
+    draft[half, 1] = invalid
+    target[half, 1, z] = 0
+    # Control: only the second half of the first row is masked.
+    draft[masked, 0, vocab // 2 :] = -float("inf")
+    draft[masked, 0, x] = math.log(0.5)
+    draft[masked, 0, c] = math.log(0.5)
+    target[masked, 0, x] = math.log(0.25)
+    target[masked, 0, c] = math.log(0.25)
+    target[masked, 0, z] = math.log(0.5)
+    target[masked, 1, z] = 0
+    draft[masked, 1, x] = 0
+
+    candidates = torch.tensor([0, x, c], device=DEVICE).repeat(batch, 1)
+    correct_len, bonus = _accept_on_ranks(
+        world, candidates, target, draft, key=key, offset=offset, block=True
+    )
+    coins = torch.zeros(batch, 4, device=DEVICE)
+    _philox_coins[(batch,)](key, offset, coins, 2, 4)
+    low = coins[:, 0].cpu() < 0.5
+    first, last, half, masked = (g.cpu() for g in (first, last, half, masked))
+    expected_len = torch.zeros(batch, dtype=torch.long)
+    expected_len[last] = 1
+    expected_len[half] = low[half].long()
+    expected_len[masked] = low[masked].long()
+    expected_bonus = torch.full((batch,), z)
+    expected_bonus[half] = torch.where(low[half], z, c)
+    assert low[half].any() and not low[half].all()
+    assert torch.equal(correct_len, expected_len)
+    assert torch.equal(bonus, expected_bonus)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

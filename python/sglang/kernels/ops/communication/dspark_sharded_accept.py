@@ -287,7 +287,12 @@ def _block_row_stats(
         tl.load(stats + 3, mask, -float("inf")), tl.load(stats + 4, mask, 0.0)
     )
     p_x = tl.exp(tl.max(tl.load(stats + 2, mask, -float("inf")), 1) - t_m) / t_s
-    q_x = tl.exp(tl.max(tl.load(stats + 5, mask, -float("inf")), 1) - d_m) / d_s
+    # A masked (d_s = 0) or NaN draft row is a zero proposal, as on the whole vocab.
+    q_x = tl.where(
+        d_s > 0.0,
+        tl.exp(tl.max(tl.load(stats + 5, mask, -float("inf")), 1) - d_m) / d_s,
+        0.0,
+    )
     return slot, t_m, t_s, d_m, d_s, p_x, q_x
 
 
@@ -353,7 +358,8 @@ def _block_mass_kernel(
         d_row = DRAFT + (b * GAMMA + tau).to(tl.int64) * PADDED
         d = tl.load(d_row + j, valid, -float("inf")).to(tl.float32)
         p = tl.exp(t * inv_t - _pick(slot, t_m, tau)) / _pick(slot, t_s, tau)
-        q = tl.exp(d * inv_d - _pick(slot, d_m, tau)) / _pick(slot, d_s, tau)
+        ds = _pick(slot, d_s, tau)
+        q = tl.where(ds > 0.0, tl.exp(d * inv_d - _pick(slot, d_m, tau)) / ds, 0.0)
         residual = tl.where(valid, tl.maximum(w * p - q, 0.0), 0.0)
         tl.store(out + tau * PARTS, tl.sum(residual, 0))
 
@@ -436,7 +442,7 @@ def _block_accept_kernel(
     d_row = DRAFT + (b * GAMMA + num_correct).to(tl.int64) * PADDED
     d = tl.load(d_row + j, valid & residual, -float("inf")).to(tl.float32)
     p = tl.exp(t * inv_t - t_m) / t_s
-    q = tl.exp(d * inv_d - d_m) / d_s
+    q = tl.where(d_s > 0.0, tl.exp(d * inv_d - d_m) / d_s, 0.0)
     mass = tl.where(residual, tl.maximum(w * p - q, 0.0), p)
     quad = (part * BLOCK + START) // 4 + tl.arange(0, BLOCK // 4)
     w0, w1, w2, w3 = _philox(KEY, quad, b, _BONUS_STEP, OFFSET)
