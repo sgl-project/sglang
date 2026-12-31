@@ -440,6 +440,7 @@ def _shared_stream(moe, num_rows: int) -> Optional[torch.cuda.Stream]:
 
 def forward(
     moe,
+    state: dict,
     hidden_states: torch.Tensor,
     forward_batch,
     input_ids_global: Optional[torch.Tensor],
@@ -485,7 +486,7 @@ def forward(
         scale = routed_scaling_factor_of(moe)
         if scale != 1.0:
             topk_weights = topk_weights * scale
-        y = run(layer_state(moe.experts), sizes, x, topk_ids, topk_weights)
+        y = run(state, sizes, x, topk_ids, topk_weights)
     if stream is not None:
         current.wait_stream(stream)
     if shared is not None:

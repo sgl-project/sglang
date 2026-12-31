@@ -1262,9 +1262,10 @@ class DeepseekV2MoE(nn.Module):
             )
             return self._finalize_normal_output(output, None)
 
-        if dsv41_fused_comm_moe.layer_state(self.experts) is not None:
+        fused_state = dsv41_fused_comm_moe.layer_state(self.experts)
+        if fused_state is not None:
             return dsv41_fused_comm_moe.forward(
-                self, hidden_states, forward_batch, input_ids_global
+                self, fused_state, hidden_states, forward_batch, input_ids_global
             )
         if should_use_mega_moe(self, hidden_states):
             return forward_mega_moe(
