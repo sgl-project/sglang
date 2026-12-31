@@ -648,6 +648,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     if (
         backend.is_auto()
         and get_platform().is_sm120
+        and get_platform().device_sm == 120
         and not get_exec().deterministic.enable_deterministic_inference
         and any(arch.startswith("Qwen") for arch in model_architectures)
     ):
