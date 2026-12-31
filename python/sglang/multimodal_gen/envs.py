@@ -227,6 +227,7 @@ if TYPE_CHECKING:
     SGLANG_MAGI2_QWEN_PREFIX_POLICY: str
     SGLANG_MAGI2_QWEN_PREFIX_CACHE_MAX_MB: float | None
     SGLANG_MAGI2_TURBO_VAE_FAST: bool
+    SGLANG_MAGI2_TURBO_VAE_SPATIAL_TILING: bool
     SGLANG_MAGI2_EAR_FAST: bool
     SGLANG_MAGI2_ASYM_KV_MAX_GIB: str | None
     SGLANG_MAGI2_ASYM_KV_HEADROOM_GIB: str | None
@@ -658,6 +659,8 @@ _register_str("SGLANG_MAGI2_QWEN_PREFIX_POLICY", "aligned")
 _register_number("SGLANG_MAGI2_QWEN_PREFIX_CACHE_MAX_MB", float, None)
 # MAGI-2 Base: Fused Triton TurboVAE decode kernels (CUDA and ROCm).
 _register_bool("SGLANG_MAGI2_TURBO_VAE_FAST", "true")
+# Trade extra halo computation for lower peak memory in CUDA BF16 TurboVAE decode.
+_register_bool("SGLANG_MAGI2_TURBO_VAE_SPATIAL_TILING", "false")
 # MAGI-2 Base: Fused Triton Snake activation in the EAR audio VAE (CUDA and ROCm).
 _register_bool("SGLANG_MAGI2_EAR_FAST", "true")
 # MAGI-2 Base asymmetric Cache-DiT video KV: GiB budget and free-memory headroom
