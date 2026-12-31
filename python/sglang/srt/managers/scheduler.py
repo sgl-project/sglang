@@ -4745,7 +4745,11 @@ class Scheduler(
             return
 
         if recv_req.token_ids_logprob_rows is not None:
-            scored = len(req.origin_input_ids) - req.logprob_start_len - 1
+            scored = (
+                len(req.multi_item_delimiter_indices)
+                if req.multi_item_delimiter_indices is not None
+                else len(req.origin_input_ids) - req.logprob_start_len - 1
+            )
             if len(recv_req.token_ids_logprob_rows) != scored:
                 req.set_finish_with_abort(
                     f"token_ids_logprob_rows needs {scored} rows for the engine's input."

@@ -138,17 +138,30 @@ class TestMultiItemScoringOptimization(CustomTestCase):
         items = ["alpha", "beta"]
         label_token_ids = [9454, 2753]
 
-        scores = self.engine.score(
+        dense = self.engine.score(
             query="",
             items=items,
             label_token_ids=label_token_ids,
             apply_softmax=True,
-        ).scores
+            return_token_logprobs=True,
+        )
 
-        self.assertEqual(len(scores), len(items))
-        for score_list in scores:
+        self.assertEqual(len(dense.scores), len(items))
+        for score_list in dense.scores:
             self.assertEqual(len(score_list), len(label_token_ids))
             self.assertAlmostEqual(sum(score_list), 1.0, places=5)
+
+        # Different candidate counts and order must not shift the item rows.
+        sparse = self.engine.score(
+            query="",
+            items=items,
+            label_token_ids=[[2753], [2753, 9454]],
+            return_token_logprobs=True,
+        )
+        self.assertEqual(
+            sparse.token_logprobs,
+            [dense.token_logprobs[0][1:], dense.token_logprobs[1][::-1]],
+        )
 
 
 class TestMultiItemScoringClassification(CustomTestCase):

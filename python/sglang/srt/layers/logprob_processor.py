@@ -172,7 +172,7 @@ def gather_token_id_logprobs(
 
 def get_token_ids_logprobs_raw(
     logprobs: torch.Tensor,
-    token_ids_logprobs_list: List[Optional[List[int]]],
+    token_ids_logprobs_list: List[Optional[Union[List[int], TokenIdRows]]],
     stage: LogprobStage,
     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None,
     no_copy_to_cpu: bool = False,
@@ -205,6 +205,14 @@ def get_token_ids_logprobs_raw(
                 # The sequence's rows still occupy logprobs; step over them.
                 vals.append([])
                 idxs.append([])
+                pt += pruned_len
+                continue
+            if isinstance(token_ids, TokenIdRows):
+                assert len(token_ids.rows) == pruned_len
+                span = _gather_token_id_rows(logprobs, pt, token_ids.rows, None, False)
+                # Keep a flat tensor for the batch's deferred device-to-host copy.
+                vals.append(span.values if no_copy_to_cpu else span.tolist())
+                idxs.append(token_ids.rows)
                 pt += pruned_len
                 continue
             pos_logprobs = gather_token_id_logprobs(
@@ -349,7 +357,7 @@ def get_top_logprobs_chunk(
 
 
 @dataclasses.dataclass(slots=True)
-class _RaggedRows:
+class RaggedRows:
     """Rows of differing length, stored as their concatenation and each row's size."""
 
     values: torch.Tensor
@@ -368,7 +376,7 @@ def _gather_token_id_rows(
     token_id_rows: List[List[int]],
     log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]],
     copy_to_pinned_cpu: bool,
-) -> _RaggedRows:
+) -> RaggedRows:
     """Gather each row's own token ids from ``logprobs`` with one host copy."""
     device = logprobs.device
     lengths = [len(row) for row in token_id_rows]
@@ -391,7 +399,7 @@ def _gather_token_id_rows(
         values = (values.float() - row_max[rows]) - row_log_sum[rows]
     if copy_to_pinned_cpu:
         values = async_d2h(values)
-    return _RaggedRows(values, lengths)
+    return RaggedRows(values, lengths)
 
 
 def get_token_ids_logprobs_chunk(

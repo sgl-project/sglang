@@ -8,13 +8,37 @@ import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.logprob_processor import (
+    LogprobStage,
     OutputLogprobProcessor,
     get_token_ids_logprobs_chunk,
+    get_token_ids_logprobs_raw,
 )
 from sglang.srt.managers.req_types import TokenIdRows
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+@pytest.mark.parametrize("defer_copy", [False, True])
+def test_mixed_delimiter_rows(defer_copy):
+    """An empty query row still consumes a position, even between dense requests."""
+    logits = torch.arange(1, 49).float().reshape(6, 8).sqrt().log_softmax(-1)
+    rows = [[], [7, 2], [2]]
+    values, indices = get_token_ids_logprobs_raw(
+        logits,
+        [[5], TokenIdRows(rows), [3, 0]],
+        stage=LogprobStage.PREFILL,
+        extend_logprob_pruned_lens_cpu=[1, 3, 2],
+        no_copy_to_cpu=defer_copy,
+    )
+    assert indices == [[[5]], rows, [[3, 0], [3, 0]]]
+    expected = [logits[i, ids].tolist() for i, ids in enumerate(rows, 1)]
+    if defer_copy:
+        assert values[1].tolist() == expected[1] + expected[2]
+        assert values[2].tolist() == logits[4:, [3, 0]].tolist()
+    else:
+        assert values[1] == expected
+        assert values[2] == logits[4:, [3, 0]].tolist()
 
 
 @pytest.mark.parametrize("normalized", [False, True])

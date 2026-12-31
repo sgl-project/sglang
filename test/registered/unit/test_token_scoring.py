@@ -46,14 +46,20 @@ class ScoringManager(TokenizerManagerScoreMixin):
             meta = {"prompt_tokens": len(ids)}
             if self.is_generation:
                 assert request.sampling_params[index]["max_new_tokens"] == 0
-                labels = request.token_ids_logprob[index]
                 values = torch.log_softmax(self.logits, dim=0)
-                logprobs = [(values[token].item(), token, None) for token in labels]
+
+                def logprobs(labels):
+                    return [(values[token].item(), token, None) for token in labels]
+
+                sub = request[index]
                 if self.server_args.enable_mis:
-                    count = len(request.multi_item_delimiter_indices[index])
-                    meta["input_token_ids_logprobs"] = [logprobs] * count
+                    count = len(sub.multi_item_delimiter_indices)
+                    rows = sub.token_ids_logprob_rows or [sub.token_ids_logprob] * count
+                    meta["input_token_ids_logprobs"] = [logprobs(ids) for ids in rows]
                 else:
-                    meta["output_token_ids_logprobs"] = [logprobs]
+                    meta["output_token_ids_logprobs"] = [
+                        logprobs(sub.token_ids_logprob)
+                    ]
                 results.append({"meta_info": meta})
             else:
                 embedding = [1.0, 3.0]

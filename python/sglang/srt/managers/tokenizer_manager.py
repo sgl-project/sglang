@@ -2587,7 +2587,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             or obj.logprob_start_len < 0
             or (obj.sampling_params or {}).get("max_new_tokens") != 0
             or obj.token_ids_logprob is not None
-            or obj.multi_item_delimiter_indices is not None
+            or (
+                obj.multi_item_delimiter_indices is not None
+                and (not get_exec().features.enable_mis or obj.logprob_start_len != 0)
+            )
             or obj.token_indices_to_pool is not None
             or obj.session_params is not None
             or self.model_config.is_encoder_decoder
@@ -2597,8 +2600,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "token_ids_logprob_rows requires input_ids, return_logprob, "
                 "max_new_tokens=0 and logprob_start_len >= 0, and no other mode."
             )
-        # The first reported position has no predecessor in the scored range.
-        scored = len(obj.input_ids) - obj.logprob_start_len - 1
+        # MIS returns every delimiter, including the discarded query boundary.
+        scored = (
+            len(obj.multi_item_delimiter_indices)
+            if obj.multi_item_delimiter_indices is not None
+            else len(obj.input_ids) - obj.logprob_start_len - 1
+        )
         vocab_size = self.model_config.token_id_vocab_size
         if (
             not isinstance(rows, list)
@@ -2611,8 +2618,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         ):
             raise ValueError(
-                f"token_ids_logprob_rows must be {scored} lists (len(input_ids) - "
-                f"logprob_start_len - 1) of token ids in [0, {vocab_size})."
+                f"token_ids_logprob_rows must be {scored} lists of token ids in [0, {vocab_size})."
             )
 
     def _validate_token_ids_logprob(self, obj: GenerateReqInput) -> None:
