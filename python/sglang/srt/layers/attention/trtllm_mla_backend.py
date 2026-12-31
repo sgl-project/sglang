@@ -48,6 +48,7 @@ from sglang.kernels.ops.attention.utils import (
     mla_quantize_and_rope_for_fp8,
     mla_quantize_without_rope_for_fp8,
 )
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.settings import megakernel_enabled
@@ -63,6 +64,7 @@ from sglang.srt.layers.attention.kv_shard_hooks import (
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.dcp.layout import get_dcp_lens, is_mla_dcp_lse_base_on_e
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_row_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -207,6 +209,24 @@ class TRTLLMMLADecodeMetadata:
     global_seq_lens_k: Optional[torch.Tensor] = None
 
 
+class MlaPrefillGraphBreakLayer:
+    """Marks a decoder layer that runs its MLA attention as one eager break of the
+    breakable prefill graph when ``mla_runs_as_prefill_graph_break`` is set on its
+    TRTLLMMLABackend, so the layer never reads the FlashInfer fallback."""
+
+
+def mla_runs_as_prefill_graph_break(
+    backend_cls: type, disable_chunked_prefix_cache: bool, model: torch.nn.Module
+) -> bool:
+    # Exact type: the CuteDSL subclasses build Q/K with a fused RoPE that takes
+    # 1-D positions only, so their MLA stays captured.
+    return (
+        backend_cls is TRTLLMMLABackend
+        and not disable_chunked_prefix_cache
+        and any(isinstance(m, MlaPrefillGraphBreakLayer) for m in model.modules())
+    )
+
+
 class TRTLLMMLABackend(FlashInferMLAAttnBackend):
     """TRTLLM MLA attention kernel from flashinfer."""
 
@@ -220,6 +240,47 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
     def update_verify_buffers_to_fill_after_draft(self, spec_info, cuda_graph_bs):
         pass
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        fm = batch.forward_mode
+        if sub_pool != IdSpaceKind.FULL:
+            return None
+        if fm.is_decode_or_idle() or fm.is_target_verify() or fm.is_draft_extend_v2():
+            return PhysicalRows.table(
+                self._decode_metadata(batch).block_kv_indices, self.page_size
+            )
+        prefill = getattr(self, "forward_prefill_metadata", None)
+        if prefill is not None and prefill.fallback_to_flashinfer_impl:
+            return super().physical_rows(batch, sub_pool=sub_pool)
+        return None
+
+    def canary_physical_rows_refusal(
+        self,
+        forward_mode: ForwardMode,
+        *,
+        sub_pool: str = IdSpaceKind.FULL,
+    ) -> Optional[str]:
+        if sub_pool != IdSpaceKind.FULL:
+            return (
+                f"{type(self).__name__} does not expose physical rows for "
+                f"{sub_pool!r} attention"
+            )
+        if (
+            forward_mode.is_decode_or_idle()
+            or forward_mode.is_target_verify()
+            or forward_mode.is_draft_extend_v2()
+        ):
+            return None
+        # Regular EXTEND / DRAFT_EXTEND only falls back to FlashInfer's paged
+        # row view when chunked prefix cache is disabled and a prefix exists, or
+        # under a captured prefill graph; uncached eager extend returns None.
+        return (
+            f"{type(self).__name__} cannot guarantee physical rows for all "
+            f"reachable {forward_mode.name} forwards (uncached eager extend "
+            "omits the cached address table). For draft extend, pass "
+            "--speculative-draft-attention-backend flashinfer or select "
+            "--speculative-attention-mode prefill with a supported prefill backend."
+        )
 
     def __init__(
         self,
@@ -314,6 +375,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         self.forward_decode_metadata: Union[TRTLLMMLADecodeMetadata, None] = None
 
         self.disable_chunked_prefix_cache = get_schedule().disable_chunked_prefix_cache
+        # Fixed before any forward, so a Foundry LOAD that runs none agrees with it.
+        self.mla_runs_as_prefill_graph_break = mla_runs_as_prefill_graph_break(
+            type(self), self.disable_chunked_prefix_cache, model_runner.model
+        )
 
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
         # (id(forward_batch), layer_id, indices, counts); a new forward restarts lower.
@@ -853,6 +918,9 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 (self.disable_chunked_prefix_cache and has_prefix)
                 or is_in_tc_piecewise_cuda_graph()
                 or is_in_breakable_cuda_graph()
+            ) and not (
+                # Skips a host-synchronizing plan that no layer reads.
+                self.mla_runs_as_prefill_graph_break and is_in_breakable_cuda_graph()
             )
             if fallback_to_flashinfer_impl:
                 super().init_forward_metadata(forward_batch)

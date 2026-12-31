@@ -105,27 +105,15 @@ def t5_postprocess_text(
     mask: torch.Tensor = outputs.attention_mask
     hidden_state: torch.Tensor = outputs.last_hidden_state
     seq_lens = mask.gt(0).sum(dim=1).long()
-    assert not torch.isnan(hidden_state).any()
-    bsz, seq_len, dim = hidden_state.shape
-    if seq_len <= 512:
-        valid_mask = (
-            torch.arange(seq_len, device=hidden_state.device) < seq_lens[:, None]
-        )
-        masked_hidden = hidden_state.masked_fill(~valid_mask.unsqueeze(-1), 0)
-        if seq_len == 512:
-            prompt_embeds_tensor = masked_hidden
-        else:
-            prompt_embeds_tensor = hidden_state.new_zeros((bsz, 512, dim))
-            prompt_embeds_tensor[:, :seq_len] = masked_hidden
-    else:
-        prompt_embeds = [u[:v] for u, v in zip(hidden_state, seq_lens, strict=True)]
-        prompt_embeds_tensor = torch.stack(
-            [
-                torch.cat([u, u.new_zeros(512 - u.size(0), u.size(1))])
-                for u in prompt_embeds
-            ],
-            dim=0,
-        )
+    assert torch.isnan(hidden_state).sum() == 0
+    prompt_embeds = [u[:v] for u, v in zip(hidden_state, seq_lens, strict=True)]
+    prompt_embeds_tensor: torch.Tensor = torch.stack(
+        [
+            torch.cat([u, u.new_zeros(512 - u.size(0), u.size(1))])
+            for u in prompt_embeds
+        ],
+        dim=0,
+    )
     prompt_embeds_mask = torch.arange(512, device=seq_lens.device) < seq_lens[:, None]
     return TextConditioningOutput(
         prompt_embeds_tensor, prompt_embeds_mask, seq_lens.tolist()
@@ -488,6 +476,14 @@ class Wan_Animate_2_14B_Config(WanI2V720PConfig):
                 f"(--ring-degree {server_args.ring_degree}); use --ulysses-degree N "
                 "with --ring-degree 1."
             )
+        if server_args.kv_gather_degree > 1 and (
+            server_args.ulysses_degree != server_args.sp_degree
+        ):
+            raise NotImplementedError(
+                "Wan-Animate-2 does not support K/V-gather sequence parallelism "
+                f"(--kv-gather-degree {server_args.kv_gather_degree}); use "
+                "--ulysses-degree N spanning the full SP group."
+            )
         num_heads = self.dit_config.num_attention_heads
         if num_heads % server_args.tp_size != 0:
             raise ValueError(
@@ -516,14 +512,6 @@ class Wan_Animate_2_14B_Config(WanI2V720PConfig):
                 "its in-context self-attention runs on torch flex_attention only. Drop "
                 "the flag; the text encoder still takes "
                 "--component-attention-backends text_encoder=<backend>."
-            )
-        # The parent block applies the offline Q/K rotation inside its own attention
-        # path; forward_ref / forward_gen never do, so a rotated checkpoint would load
-        # and produce wrong output without a message.
-        if envs.SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION:
-            raise ValueError(
-                "Wan-Animate-2 does not support SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION "
-                "(offline Q/K rotation); unset it for this model."
             )
         super().validate_server_args(server_args)
 

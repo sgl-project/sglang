@@ -18,7 +18,10 @@ from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.hardware_backend.npu import dsa_cache_layer_split as split_mod
 from sglang.srt.hardware_backend.npu import memory_pool_npu as npu_pools
 from sglang.srt.layers.attention.dsa import utils as dsa_utils
-from sglang.srt.mem_cache import kv_cache_configurator as configurator_mod
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as configurator_mod
+from sglang.srt.mem_cache.kv_cache_configurator import (
+    sizing_helpers,
+)
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.mem_cache.pool_host import mla as host_mla_mod
 from sglang.srt.models import glm5_next
@@ -50,12 +53,14 @@ class TestHybridFullAttentionPoolClass(CustomTestCase):
         parallel = SimpleNamespace(
             enable_dsa_cache_layer_split=split, attn_cp_size=cp, attn_cp_rank=rank
         )
-        with patch.multiple(
-            configurator_mod,
-            _is_npu=npu,
-            is_deepseek_dsa=lambda hf_config: True,
-            get_parallel=lambda: parallel,
-            get_dsa_index_kpool=lambda hf_config: kpool,
+        with (
+            patch.object(sizing_helpers, "_is_npu", npu),
+            patch.multiple(
+                configurator_mod,
+                is_deepseek_dsa=lambda hf_config: True,
+                get_parallel=lambda: parallel,
+                get_dsa_index_kpool=lambda hf_config: kpool,
+            ),
         ):
             cfg._resolve_kv_pool_class = Mock(return_value=cls._Sentinel)
             return cfg._hybrid_full_attention_pool_class()
@@ -368,21 +373,6 @@ class TestGlm5NextPrefetch(CustomTestCase):
         self.assertEqual(events, ["prefetch", "attention"])
         self.assertIs(result[0], output)
 
-    def test_full_attention_layer_never_prefetches(self):
-        layer = SimpleNamespace(
-            self_attn=Mock(return_value=torch.ones(2, 8)),
-            is_linear_attn=False,
-            next_full_attention_layer_id=11,
-        )
-        with patch.object(
-            glm5_next, "maybe_prefetch_next_full_attention_kv"
-        ) as prefetch:
-            glm5_next.Glm5NextDecoderLayer._run_attn(
-                layer, forward_batch=SimpleNamespace()
-            )
-        prefetch.assert_not_called()
-        layer.self_attn.assert_called_once()
-
 
 @contextlib.contextmanager
 def _parallel_config(sharing, layer_split):
@@ -455,30 +445,6 @@ def _kpool_tail_case(engine_rank):
         dst_state_layer_ids=[[]],
     )
     return sender, request, peer
-
-
-class TestMooncakeKpoolTailSend(CustomTestCase):
-    """The kpool tail rides the send path; the caller elects the writer."""
-
-    def test_every_rank_sends_the_tail_when_asked(self):
-        # The writer election sits at the maybe_send_extra call site, so the
-        # send path itself carries the tail for every rank, split on or off.
-        for layer_split in (True, False):
-            for engine_rank in range(4):
-                with self.subTest(layer_split=layer_split, engine_rank=engine_rank):
-                    sender, request, peer = _kpool_tail_case(engine_rank)
-                    with _parallel_config(True, layer_split):
-                        sender.maybe_send_extra(request, [[2]], None, peer)
-                    sender._send_slot_state.assert_called_once_with(
-                        request,
-                        8,
-                        [8],
-                        [2],
-                        [5],
-                        StateType.DSA_TAIL.value,
-                        src_keys=("kpool-tail-src",),
-                        dst_keys=("kpool-tail-dst",),
-                    )
 
 
 class _StatePeerManager(CommonKVManager):

@@ -9,6 +9,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -52,7 +53,7 @@ class TestSchedulerGracefulExit(CustomTestCase):
             patch.object(scheduler_module.os, "killpg"),
         ):
             scheduler_module.run_scheduler_process(
-                server_args=MagicMock(),
+                server_args=ServerArgs(model_path="dummy"),
                 port_args=MagicMock(),
                 gpu_id=0,
                 tp_rank=0,
@@ -126,18 +127,13 @@ class TestReleaseAllCudaGraphs(CustomTestCase):
     def test_target_and_spec_graphs_are_released_in_one_pass(self):
         """The target's runners and the spec worker's go through one release, so
         a runner both hold (an adaptive state's active verify graph) is freed
-        once. A model runner that never captured lists None for both."""
+        once, and None entries are passed through unchanged."""
         tp_worker = MagicMock(
             spec=TpModelWorker,
-            model_runner_list=[
-                SimpleNamespace(
-                    prefill_cuda_graph_runner="target prefill",
-                    decode_cuda_graph_runner="target decode",
-                ),
-                SimpleNamespace(
-                    prefill_cuda_graph_runner=None, decode_cuda_graph_runner=None
-                ),
-            ],
+            model_runner=SimpleNamespace(
+                prefill_cuda_graph_runner="target prefill",
+                decode_cuda_graph_runner="target decode",
+            ),
         )
         tp_worker.cuda_graph_runners = MethodType(
             TpModelWorker.cuda_graph_runners, tp_worker
@@ -145,8 +141,8 @@ class TestReleaseAllCudaGraphs(CustomTestCase):
         # The state release_all_cuda_graphs reads.
         scheduler = SimpleNamespace(
             tp_worker=tp_worker,
-            draft_worker=SimpleNamespace(
-                cuda_graph_runners=lambda: ["target decode", "draft decode"]
+            spec_worker=SimpleNamespace(
+                cuda_graph_runners=lambda: ["target decode", None, "draft decode"]
             ),
         )
         released = []
@@ -164,9 +160,8 @@ class TestReleaseAllCudaGraphs(CustomTestCase):
                 [
                     "target prefill",
                     "target decode",
-                    None,
-                    None,
                     "target decode",
+                    None,
                     "draft decode",
                 ]
             ],

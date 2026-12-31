@@ -28,7 +28,7 @@ from sglang.srt.kernel_plugins.megakernel.validation import (
     requirement_reasons,
 )
 from sglang.srt.plugins.hook_registry import HookRegistry, HookSource
-from sglang.srt.runtime_context import get_device, get_exec, get_parallel
+from sglang.srt.runtime_context import get_context, get_device, get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -83,10 +83,33 @@ class ProviderBinding(ABC):
         """Validate this worker and describe how to build and stage dispatch."""
 
 
+def model_forward_enabled() -> bool:
+    """Whether this process runs a model forward backend."""
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().kernel.model_forward_backend is not None
+    )
+
+
+def active_flag() -> str:
+    return (
+        "--model-forward-backend" if model_forward_enabled() else "--enable-megakernel"
+    )
+
+
 def _provider_binding(server_args: ServerArgs) -> ProviderBinding | None:
     from sglang.srt.platforms import current_platform
 
-    if not getattr(resolving_view(server_args), "enable_megakernel", False):
+    cfg = resolving_view(server_args)
+    backend = getattr(cfg, "model_forward_backend", None)
+    if backend is not None:
+        if backend != "mono":
+            raise ValueError(f"--model-forward-backend: unknown backend {backend!r}")
+        if not current_platform.is_rocm() or cfg.enable_megakernel or cfg.use_ray:
+            raise ValueError(
+                "--model-forward-backend requires ROCm without --enable-megakernel or --use-ray"
+            )
+    elif not getattr(cfg, "enable_megakernel", False):
         return None
     return current_platform.get_megakernel_binding(server_args)
 
@@ -118,6 +141,8 @@ def install_megakernel_hooks(server_args: ServerArgs, *, gpu_id: int) -> None:
 class PlatformBinding(ProviderBinding):
     """Whole-step delegate with exact device targeting and platform-owned pools."""
 
+    flag = "--enable-megakernel"
+
     def select(self, server_args: ServerArgs) -> None:
         from sglang.srt.platforms import current_platform
 
@@ -132,7 +157,7 @@ class PlatformBinding(ProviderBinding):
         registration = find_target_registration(hf_config.architectures, target=target)
         if registration is None:
             raise ValueError(
-                f"--enable-megakernel: no provider is registered for "
+                f"{self.flag}: no provider is registered for "
                 f"{hf_config.architectures} on {target}"
             )
 
@@ -140,7 +165,7 @@ class PlatformBinding(ProviderBinding):
         for name in ("enable_amd_monokernel", "enable_xpu_monokernel"):
             if getattr(cfg, name, False):
                 raise ValueError(
-                    f"--enable-megakernel cannot be used with --{name.replace('_', '-')}"
+                    f"{self.flag} cannot be used with --{name.replace('_', '-')}"
                 )
         server_args._megakernel_selection = MegakernelSelection(
             architecture, target, path, MEGAKERNEL_API_VERSION
@@ -317,6 +342,7 @@ class InstalledMegakernel:
     # wrap the model forward so eager and captured execution share that wrapper.
     dispatch: Callable | None = None
     pool_layout: Any = None
+    entries_only: bool = False
 
     def agreement(self) -> dict[str, Any]:
         return {}
@@ -459,9 +485,9 @@ def install_megakernel(model_runner: ModelRunner) -> None:
             else plan.build_override()
         )
         widths = tuple(built.widths)
-        if spec.max_rows > 0 and not widths:
-            raise ValueError(f"{spec.name} built no widths from {context.widths}")
         installed = plan.bind(built)
+        if spec.max_rows > 0 and not widths and not installed.entries_only:
+            raise ValueError(f"{spec.name} built no widths from {context.widths}")
         signature = {
             "provider": spec.name,
             "widths": widths,
@@ -483,7 +509,9 @@ def install_megakernel(model_runner: ModelRunner) -> None:
         publish()
     # Keep plugin resources outside the module and state-dict trees.
     model.__dict__["_megakernel"] = installed
-    model._derived_weight_cache_error = f"Online weight updates are not supported with --enable-megakernel ({spec.name})"
+    model._derived_weight_cache_error = (
+        f"Online weight updates are not supported with {active_flag()} ({spec.name})"
+    )
 
 
 def _platform_build(

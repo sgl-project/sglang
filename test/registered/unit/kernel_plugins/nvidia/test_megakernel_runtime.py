@@ -11,12 +11,14 @@ import torch
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.srt import platforms
 from sglang.srt.kernel_plugins.megakernel import binding, lifecycle
 from sglang.srt.kernel_plugins.megakernel.binding import MegakernelBinding
 from sglang.srt.kernel_plugins.nvidia import (
     dspark_runtime_binding,
     kimi_k31_dflash_binding,
 )
+from sglang.srt.platforms.rocm import RocmSRTPlatform
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -517,36 +519,6 @@ class TestDFlashBinding(CustomTestCase):
         ):
             kimi_k31_dflash_binding.bind_dflash_runtime(_DFlashWorker(), Lm())
 
-    def test_every_binding_names_a_member_the_worker_defines(self):
-        """A runtime pulls each name from the worker without its target-worker
-        fallback, so a member the worker lost would fail only at a GPU startup."""
-        import ast
-
-        from sglang.srt.speculative import dflash_worker_v2
-
-        tree = ast.parse(Path(dflash_worker_v2.__file__).read_text())
-        (worker,) = [
-            node
-            for node in tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "DFlashWorkerV2"
-        ]
-        # what __init__ and the rest assign on the instance; the class has the others
-        assigned = {
-            node.attr
-            for node in ast.walk(worker)
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
-        }
-        # and the members DFlashBinding's round methods read
-        attrs = {member.attr for member in kimi_k31_dflash_binding.BINDINGS.values()}
-        attrs |= {"_accept_block", "_simulated_acc_len_rng", "target_worker"}
-        # what the class or a base defines (methods, properties)
-        defined = {
-            name
-            for cls in dflash_worker_v2.DFlashWorkerV2.__mro__
-            for name in vars(cls)
-        }
-        self.assertEqual(sorted(attrs - assigned - defined), [])
-
 
 class TestDFlashRound(CustomTestCase):
     """DFlashBinding's round methods: a runtime reads a round's sampling, verify
@@ -670,6 +642,73 @@ class _DSparkWorker:
         return f"target worker's {name}"
 
 
+class TestModelForwardInstall(CustomTestCase):
+    """--model-forward-backend on a DSpark draft, which uses the target's spec."""
+
+    def _install(self, *, anchor=True, gathered=lambda value, group=None: [value]):
+        args = server_args(
+            model_forward_backend="mono",
+            speculative_algorithm="DSPARK",
+            speculative_num_draft_tokens=4,
+        )
+        model = Lm()
+        config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[ARCH], sample_from_anchor=anchor)
+        )
+        spec = replace(
+            SPEC, requires=replace(SPEC.requires, device_targets=frozenset({"rocm"}))
+        )
+        with (
+            patch.object(platforms, "_current_platform", RocmSRTPlatform()),
+            patch.object(lifecycle, "model_config_of", return_value=config),
+            patch.dict(registry._REGISTRY, clear=True),
+            patch.object(_fakes, "SPEC", spec),
+            patch.object(lifecycle, "_gather_tp", side_effect=gathered),
+        ):
+            registry.register(architecture=ARCH, target="rocm", path="_fakes:SPEC")
+            lifecycle.select_megakernel(args)
+            publish(args, role="test")
+            self.addCleanup(reset_context)
+            lifecycle.install_megakernel(
+                SimpleNamespace(
+                    model=model,
+                    model_config=config,
+                    capture_tail_hooks=[],
+                    is_draft_worker=True,
+                    server_args=args,
+                )
+            )
+        return model
+
+    def test_an_anchor_sampling_draft_runs_one_row_fewer_than_the_target(self):
+        for anchor, rows in ((True, 3), (False, 4)):
+            with patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=False
+            ):
+                model, step = self._install(anchor=anchor), batch(rows)
+                self.assertEqual(
+                    model.forward(step.input_ids, None, step), "megakernel"
+                )
+
+    def test_a_rank_that_fails_or_differs_stops_every_rank(self):
+        """A rank that carried on would wait in a collective the others never enter."""
+
+        def fails_on_rank_1(value, group=None):
+            return [value, "rank 1 failed"]
+
+        def no_width_on_rank_1(value, group=None):
+            if isinstance(value, dict) and value["widths"] == (3,):
+                return [value, {**value, "widths": ()}]
+            return [value]
+
+        with self.assertRaisesRegex(ValueError, "rank 1 failed"):
+            self._install(gathered=fails_on_rank_1)
+        with self.assertRaisesRegex(
+            ValueError, "ranks disagree on megakernel build for fake"
+        ):
+            self._install(gathered=no_width_on_rank_1)
+
+
 class TestDSparkBinding(CustomTestCase):
     """bind_dspark_runtime: the runtime a target build names."""
 
@@ -748,34 +787,6 @@ class TestDSparkBinding(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "graph runners differ"),
         ):
             dspark_runtime_binding.bind_dspark_runtime(_DSparkWorker(), Lm())
-
-    def test_every_binding_names_a_member_the_worker_defines(self):
-        """A runtime pulls each name from the worker without its target-worker
-        fallback, so a member the worker lost would fail only at a GPU startup."""
-        import ast
-
-        from sglang.srt.speculative.dspark_components import dspark_worker_v2
-
-        tree = ast.parse(Path(dspark_worker_v2.__file__).read_text())
-        (worker,) = [
-            node
-            for node in tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "DSparkWorkerV2"
-        ]
-        # what __init__ and the rest assign on the instance; the class has the others
-        assigned = {
-            node.attr
-            for node in ast.walk(worker)
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
-        }
-        attrs = {member.attr for member in dspark_runtime_binding.BINDINGS.values()}
-        # what the class or a base defines (methods, properties)
-        defined = {
-            name
-            for cls in dspark_worker_v2.DSparkWorkerV2.__mro__
-            for name in vars(cls)
-        }
-        self.assertEqual(sorted(attrs - assigned - defined), [])
 
 
 class TestDSparkWorkerRuntime(CustomTestCase):

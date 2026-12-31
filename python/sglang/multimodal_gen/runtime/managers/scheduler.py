@@ -2,7 +2,6 @@
 
 # SPDX-License-Identifier: Apache-2.0
 import dataclasses
-import pickle
 import threading
 import time
 from collections import deque
@@ -13,19 +12,21 @@ from enum import Enum
 from typing import Any, Callable, Iterator, List
 
 import msgspec
+import torch
 import zmq
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.scheduler_mixin import (
     SchedulerDisaggMixin,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
-    materialize_cuda_refs,
-    release_retained_producer_tensors,
-    spill_cuda_tensors,
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    decode_message,
+    encode_message,
+    local_types,
 )
 from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+    AutoResidencyReq,
     GetDisaggStatsReq,
     ListLorasReq,
     MergeLoraWeightsReq,
@@ -44,9 +45,14 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
     UpdateWeightFromTensorCheckerReqInput,
     UpdateWeightFromTensorReqInput,
 )
-from sglang.multimodal_gen.runtime.ipc_array import (
+from sglang.multimodal_gen.runtime.ipc.array import (
     is_local_endpoint,
     spill_large_arrays_to_file_refs,
+)
+from sglang.multimodal_gen.runtime.ipc.cuda import (
+    materialize_cuda_refs,
+    release_retained_producer_tensors,
+    spill_cuda_tensors,
 )
 from sglang.multimodal_gen.runtime.managers.cpu_worker import CPUWorker
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
@@ -157,6 +163,11 @@ class Scheduler(
         port_args: PortArgs,
         local_rank: int | None = None,
     ):
+        from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+            local_types_for_server,
+        )
+
+        self._local_types = local_types_for_server(server_args)
         self.server_args = server_args
 
         # local_rank is the physical GPU index for torch.cuda.set_device.
@@ -225,6 +236,7 @@ class Scheduler(
         self._running = True
 
         self.request_handlers = {
+            AutoResidencyReq: self._handle_auto_residency,
             SetLoraReq: self._handle_set_lora,
             MergeLoraWeightsReq: self._handle_merge_lora,
             UnmergeLoraWeightsReq: self._handle_unmerge_lora,
@@ -270,8 +282,8 @@ class Scheduler(
         self._max_consecutive_errors = 3
         self._consecutive_error_count = 0
 
-        self._async_output_save = server_args.async_output_save and isinstance(
-            self.worker, GPUWorker
+        self._async_output_save = isinstance(self.worker, GPUWorker) and (
+            server_args.async_output_save or self.worker.overlap_image_encoding
         )
         self._finalize_executor: ThreadPoolExecutor | None = None
         self._inflight_finalizes: deque[Future] = deque()
@@ -303,6 +315,14 @@ class Scheduler(
         return OutputBatch(
             output=stats or {"role": "monolithic", "message": "not in disagg mode"}
         )
+
+    def _handle_auto_residency(self, reqs: List[Any]) -> OutputBatch:
+        req = reqs[0]
+        if not isinstance(self.worker, GPUWorker):
+            return OutputBatch(error="auto residency requires a GPU worker")
+        if req.action == "rollback":
+            return self.worker.rollback_auto_residency()
+        return self.worker.apply_auto_residency(validate_only=req.action == "validate")
 
     def _handle_set_lora(self, reqs: List[Any]) -> OutputBatch:
         # TODO: return set status
@@ -626,13 +646,10 @@ class Scheduler(
     def _sampling_param_signature_items(self, req: Req) -> list[tuple[str, Any]] | None:
         """Return per-field sampling-param signature items, skipping batch_sig_exclude fields."""
         sp = req.sampling_params
-        if sp is None:
+        if sp is None or not dataclasses.is_dataclass(sp) or isinstance(sp, type):
             return None
 
-        try:
-            sp_fields = dataclasses.fields(sp)
-        except Exception:
-            return None
+        sp_fields = dataclasses.fields(sp)
 
         exclude_num_outputs = (
             self.server_args.pipeline_config.supports_sequential_dit_inference()
@@ -956,9 +973,9 @@ class Scheduler(
         replies to client, only on rank 0
         """
         if not should_not_return and self.receiver is not None and identity is not None:
-            with maybe_record_function("REPLY spill+pickle+send"):
+            with maybe_record_function("REPLY spill+msgpack+send"):
                 # if the server is local, use temp file to spill the frame array
-                # instead of leaving it in OutputBatch to be pickled later
+                # instead of leaving it in OutputBatch to be encoded later
                 if is_local_endpoint(self.server_args.scheduler_endpoint):
                     with self._record_return_stage(
                         output_batch, "Scheduler.return_result.spill_arrays"
@@ -975,9 +992,9 @@ class Scheduler(
                     release_retained_producer_tensors()
                     spill_cuda_tensors(output_batch, in_place=True)
                 with self._record_return_stage(
-                    output_batch, "Scheduler.return_result.pickle"
+                    output_batch, "Scheduler.return_result.msgpack"
                 ):
-                    payload = pickle.dumps(output_batch)
+                    payload = encode_message(output_batch)
 
                 with (
                     self._record_return_stage(
@@ -1502,11 +1519,24 @@ class Scheduler(
             return [(identity, reqs)]
         return [(identity, req) for req in reqs]
 
+    _local_types = local_types()
+
+    def _local_generator_device(self) -> torch.device | None:
+        worker = getattr(self, "worker", None)
+        local_rank = getattr(worker, "local_rank", None)
+        if local_rank is None:
+            return None
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if current_platform.is_cpu():
+            return None
+        return torch.device(f"{current_platform.device_type}:{local_rank}")
+
     def recv_reqs(self) -> List[tuple[bytes, Any]]:
         """
         For non-main schedulers, reqs are broadcasted from main using
         broadcast_pyobj. ``comfyui_mode`` multi-rank instead keeps CUDA
-        tensors on NCCL so per-step latents do not pickle onto the gloo group.
+        tensors on NCCL so per-step latents do not travel through the gloo group.
         """
         if self.receiver is not None:
             poll_cancellations()
@@ -1525,19 +1555,25 @@ class Scheduler(
                 identity, _, payload = parts
                 try:
                     items = self._normalize_received_payload(
-                        identity, pickle.loads(payload)
+                        identity, decode_message(payload, self._local_types)
                     )
                     if not items:
                         raise ValueError("request list cannot be empty")
                     # isolate decoding/IPC failures before broadcasting to other ranks
-                    items = materialize_cuda_refs(items)
+                    items = materialize_cuda_refs(
+                        items, device=self._local_generator_device()
+                    )
                 except Exception as exc:
                     error = f"Invalid scheduler request: {type(exc).__name__}: {exc}"
                     logger.warning(error)
                     try:
                         with self._socket_lock:
                             self.receiver.send_multipart(
-                                [identity, b"", pickle.dumps(OutputBatch(error=error))],
+                                [
+                                    identity,
+                                    b"",
+                                    encode_message(OutputBatch(error=error)),
+                                ],
                                 zmq.NOBLOCK,
                             )
                     except zmq.ZMQError:
@@ -1556,6 +1592,7 @@ class Scheduler(
                     recv_reqs,
                     self.worker.sp_group.rank,
                     self.worker.sp_cpu_group,
+                    types=self._local_types,
                     src=self.worker.sp_group.ranks[0],
                 )
 
@@ -1564,6 +1601,7 @@ class Scheduler(
                     recv_reqs,
                     self.worker.cfg_group.rank,
                     self.worker.cfg_cpu_group,
+                    types=self._local_types,
                     src=self.worker.cfg_group.ranks[0],
                 )
 
@@ -1572,6 +1610,7 @@ class Scheduler(
                     recv_reqs,
                     self.worker.tp_group.rank,
                     self.worker.tp_cpu_group,
+                    types=self._local_types,
                     src=self.worker.tp_group.ranks[0],
                 )
 
@@ -1580,6 +1619,7 @@ class Scheduler(
                     recv_reqs,
                     self.worker.pp_group.rank,
                     self.worker.pp_cpu_group,
+                    types=self._local_types,
                     src=self.worker.pp_group.ranks[0],
                 )
 
