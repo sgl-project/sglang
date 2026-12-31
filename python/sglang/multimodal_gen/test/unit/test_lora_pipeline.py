@@ -1,7 +1,7 @@
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -74,11 +74,48 @@ def _make_pipeline(layer: BaseLayerWithLoRA) -> _TestLoRAPipeline:
     pipeline.lora_layers_transformer_2 = {}
     pipeline.lora_layers_critic = {}
     pipeline.is_lora_merged = {}
+    pipeline.component_residency_manager = None
     pipeline._request_registry = RequestLoRARegistry({}, capacity=8)
 
     pipeline.lora_adapters["adapter"]["linear.lora_A"] = torch.ones(1, 2)
     pipeline.lora_adapters["adapter"]["linear.lora_B"] = torch.ones(2, 1)
     return pipeline
+
+
+@pytest.mark.parametrize("layerwise", [True, False])
+def test_temporary_offload_transition_reports_to_residency_manager(layerwise):
+    pipeline = _make_pipeline(_make_layer())
+    module = Mock()
+    pipeline.modules = {"transformer": module}
+    events = []
+
+    @contextmanager
+    def record_transition(names):
+        events.append(("enter", list(names)))
+        yield
+        events.append(("exit", list(names)))
+
+    pipeline.component_residency_manager = SimpleNamespace(
+        full_weight_transition=record_transition
+    )
+    module.disable_offload.side_effect = lambda: events.append(("disable", None))
+    module.enable_offload.side_effect = lambda: events.append(("enable", None))
+
+    with patch(
+        "sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline."
+        "is_layerwise_offloaded_module",
+        return_value=layerwise,
+    ):
+        with pipeline._temporarily_disable_offload(
+            target="transformer", use_module_names_only=True
+        ) as disabled:
+            assert disabled == ([module] if layerwise else [])
+
+    expected = [("enter", ["transformer"])]
+    if layerwise:
+        expected += [("disable", None), ("enable", None)]
+    expected.append(("exit", ["transformer"]))
+    assert events == expected
 
 
 def test_worker_metrics_count_individual_adapters_in_multi_lora():
@@ -90,8 +127,15 @@ def test_worker_metrics_count_individual_adapters_in_multi_lora():
     registry = CollectorRegistry()
     worker = GPUWorker.__new__(GPUWorker)
     worker.pipeline = pipeline
+    worker.server_args = SimpleNamespace()
     worker.metrics = DiffusionMetrics(role="monolithic", replica="0", registry=registry)
-    with patch(_RANK_PATCH, return_value=0):
+    with (
+        patch(_RANK_PATCH, return_value=0),
+        patch(
+            "sglang.multimodal_gen.runtime.managers.gpu_worker"
+            ".get_global_component_residency_manager"
+        ) as residency_manager,
+    ):
         worker.set_lora(
             ["adapter", "second"],
             [None, None],
@@ -99,6 +143,8 @@ def test_worker_metrics_count_individual_adapters_in_multi_lora():
             strength=[0.5, 0.5],
             merge_mode="merge",
         )
+    # the merge snapshots device weights against the worker's host pin budget
+    residency_manager.assert_called_once_with(pipeline, worker.server_args)
     assert (
         registry.get_sample_value(
             "sglang:diffusion_lora_active_adapters",

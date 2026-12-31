@@ -6,6 +6,7 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
+from sglang.kernels.ops.kv_canary.label_rows import as_label_rows
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -68,8 +69,9 @@ def launch_canary_info_kernel(
         )
         return
 
+    label_rows = as_label_rows(canary_buf)
     _jit_canary_info_module().canary_info_cuda(
-        canary_buf,
+        label_rows,
         out_cache_loc,
         next_token_ids,
         accept_lens if accept_lens is not None else next_token_ids,

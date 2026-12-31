@@ -436,12 +436,6 @@ def _legacy_npu_gdn(kernel, q, k, v, g, beta):
 
 
 def _install_npu_prefill(model):
-    mode = envs.SGLANG_MAGI2_QWEN_NPU_GDN.lower()
-    if mode == "off":
-        return
-    if mode not in ("on", "auto"):
-        raise ValueError("SGLANG_MAGI2_QWEN_NPU_GDN expects auto, off or on")
-
     from transformers.models.qwen3_5.modeling_qwen3_5 import (
         Qwen3_5GatedDeltaNet,
         apply_mask_to_padding_states,
@@ -452,8 +446,6 @@ def _install_npu_prefill(model):
     try:
         from sgl_kernel_npu.operators.mamba import causal_conv1d as conv
     except (ImportError, OSError) as exc:
-        if mode == "on":
-            raise
         logger.warning("[magi2] Qwen using native convolution: %s", exc)
     try:
         from sgl_kernel_npu.operators.attention.gdn import chunk_gated_delta_rule as gdn
@@ -461,10 +453,10 @@ def _install_npu_prefill(model):
     except (ImportError, OSError):
         gdn = None
         try:
-            from sgl_kernel_npu.fla.chunk import chunk_gated_delta_rule_npu as legacy
+            from sgl_kernel_npu.operators.attention.gdn import (
+                chunk_gated_delta_rule_npu as legacy,
+            )
         except (ImportError, OSError) as exc:
-            if mode == "on":
-                raise
             logger.warning("[magi2] Qwen using reference chunk GDN: %s", exc)
 
     if conv is None and gdn is None and legacy is None:
@@ -476,7 +468,7 @@ def _install_npu_prefill(model):
             try:
                 out = _ascend_conv(conv, layer, x)
             except (RuntimeError, TypeError) as exc:
-                if mode == "on" or "out of memory" in str(exc).lower():
+                if "out of memory" in str(exc).lower():
                     raise
                 logger.warning("[magi2] Qwen convolution fallback: %s", exc)
                 conv = None
@@ -496,7 +488,7 @@ def _install_npu_prefill(model):
                 else:
                     out = _legacy_npu_gdn(legacy, q, k, v, g, beta)
             except (RuntimeError, TypeError) as exc:
-                if mode == "on" or "out of memory" in str(exc).lower():
+                if "out of memory" in str(exc).lower():
                     raise
                 logger.warning("[magi2] Qwen chunk GDN fallback: %s", exc)
                 gdn = legacy = None
@@ -727,6 +719,8 @@ class _Magi2BaseTextEncoder(LayerwiseOffloadableModuleMixin, nn.Module):
         self._visual_offloaded = False
 
     def configure_layerwise_offload(self, server_args, **kwargs):
+        # Avoid a second, pageable copy of the decoder when weights aren't pinned.
+        self.layerwise_prefer_mapped = not server_args.pin_cpu_memory
         # Detach visual weights onto host before LayerwiseOffload's self.to(device)
         # so the ~879 MiB vision tower never occupies GPU HBM at startup or during
         # plain T2V / DiT denoising.
@@ -1041,7 +1035,7 @@ class Magi2BaseTextLoader(_Magi2WeightsLoader):
         if current_platform.is_npu():
             group = get_sp_group()
             rank = group.rank_in_group
-            size = group.world_size if envs.SGLANG_MAGI2_SHARD_TEXT else 1
+            size = group.world_size if server_args.pipeline_config.npu_shard_text else 1
             if size == 1 and rank:
                 return _Magi2TextEncoderStandIn()
             model_cls = (
