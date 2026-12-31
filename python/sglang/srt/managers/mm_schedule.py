@@ -26,6 +26,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 from sglang.srt.runtime_context import get_mm, get_parallel, get_schedule
 from sglang.srt.utils import is_hip, is_npu, is_xpu
 from sglang.srt.utils.async_probe import maybe_assert_sum
+from sglang.srt.utils.device import is_pin_memory_available
 
 logger = logging.getLogger(__name__)
 
@@ -304,9 +305,59 @@ def _move_items_to_device(
             torch.cuda.current_stream(device).wait_event(host_offload_event)
     if defer_move:
         return
-    for item in items:
-        if isinstance(item.feature, torch.Tensor) and item.feature.device != device:
+    to_move = [
+        item
+        for item in items
+        if isinstance(item.feature, torch.Tensor) and item.feature.device != device
+    ]
+    if _pack_cpu_features(to_move, device) is None:
+        for item in to_move:
             item.feature = item.feature.to(device, non_blocking=True)
+
+
+def _pack_cpu_features(
+    items: List[MultimodalDataItem], device: torch.device
+) -> Optional[torch.Tensor]:
+    """Upload pageable CPU features of one dtype and trailing shape in one copy.
+
+    A pageable copy synchronizes on its own, so the features go through one
+    pinned buffer and one asynchronous copy that the items then view. Returns
+    the upload, or None when the caller copies each item itself.
+    """
+    first = items[0].feature if items else None
+    if (
+        first is None
+        or any(
+            not item.feature.is_cpu
+            or item.feature.ndim == 0
+            or item.feature.is_pinned()
+            or item.feature.dtype != first.dtype
+            or item.feature.shape[1:] != first.shape[1:]
+            for item in items
+        )
+        or not is_pin_memory_available(device)
+    ):
+        return None
+    rows = [item.feature.shape[0] for item in items]
+    if sum(rows) == 0:
+        return None
+    try:
+        staging = torch.empty(
+            (sum(rows), *first.shape[1:]), dtype=first.dtype, pin_memory=True
+        )
+        start = 0
+        for item, n in zip(items, rows):
+            staging[start : start + n].copy_(item.feature)
+            start += n
+        packed = staging.to(device, non_blocking=True)
+    except RuntimeError:
+        # No pinned memory: the caller copies each item.
+        return None
+    start = 0
+    for item, n in zip(items, rows):
+        item.feature = packed.narrow(0, start, n)
+        start += n
+    return packed
 
 
 def _item_overlap(
