@@ -224,6 +224,15 @@ logger = init_logger(__name__)
 # How long the scheduler must stay idle before the allocator cache goes back
 # to the driver; back-to-back and concurrent requests never wait this long.
 _IDLE_CACHE_RELEASE_S = 1.0
+_NPU_IDLE_CACHE_RELEASE_S = 600.0
+
+
+def _idle_cache_release_delay_s() -> float:
+    return (
+        _NPU_IDLE_CACHE_RELEASE_S
+        if current_platform.is_npu()
+        else _IDLE_CACHE_RELEASE_S
+    )
 
 
 def _device_has_allocator_cache() -> bool:
@@ -1343,7 +1352,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if self.defer_cache_release:
                 # Between back-to-back requests a release only makes the next
                 # one grow the pool back, so wait until the scheduler idles.
-                self._cache_release_due = time.monotonic() + _IDLE_CACHE_RELEASE_S
+                self._cache_release_due = (
+                    time.monotonic() + _idle_cache_release_delay_s()
+                )
             elif not deferred:
                 # Deferred finalize keeps the allocator cache: releasing it while
                 # the next request is mid-forward causes cudaFree/cudaMalloc churn.
