@@ -13,6 +13,7 @@ from sglang.srt.managers.overlap_utils import (
     CONFIDENCE_RELAY_RING_LAG,
     ConfidenceRelay,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -99,7 +100,8 @@ def test_confidence_relay_lag_generation_and_source_fence():
         stream=lambda s: nullcontext(), current_stream=Mock(return_value=stream)
     )
     batch = SimpleNamespace(
-        spec_info=SimpleNamespace(future_indices=torch.tensor([1])),
+        forward_mode=ForwardMode.DECODE,
+        req_pool_indices=torch.tensor([1]),
         req_pool_indices_cpu=torch.tensor([1]),
     )
     with patch("torch.get_device_module", return_value=module):
@@ -169,7 +171,8 @@ def test_future_map_resolves_cpu_seq_lens(
     indices = torch.tensor([1])
     mixed_indices = torch.tensor([3])
     batch = SimpleNamespace(
-        spec_info=SimpleNamespace(future_indices=indices),
+        forward_mode=ForwardMode.DECODE,
+        req_pool_indices=indices,
         req_pool_indices_cpu=indices,
         mix_running_indices=mixed_indices,
         mix_running_indices_cpu=mixed_indices,

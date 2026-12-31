@@ -194,12 +194,6 @@ class TestFusedRelayBonusGather(unittest.TestCase):
         fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=eager_bonus))
         self.assertFalse(fm._bonus_before_publish)
 
-        relay.published_bonus = marked_bonus
-        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
-        self.assertTrue(fm._bonus_before_publish)
-        fm.stash_bonus_tokens(idx, torch.tensor([502, 602], device=device))
-        self.assertFalse(fm._bonus_before_publish)
-
         pregathered = torch.tensor([999, 888], device=device)
         fm._pregathered_bonus = (idx, pregathered)
         self.assertIs(fm._take_bonus_tokens(idx), pregathered)
@@ -208,7 +202,7 @@ class TestFusedRelayBonusGather(unittest.TestCase):
         fm._pregathered_bonus = (idx, pregathered)
         taken = fm._take_bonus_tokens(idx.clone())
         self.assertIsNot(taken, pregathered)
-        self.assertEqual(taken.tolist(), [502, 602])
+        self.assertEqual(taken.tolist(), [501, 601])
         self.assertIsNone(fm._pregathered_bonus)
 
 

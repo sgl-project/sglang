@@ -149,13 +149,13 @@ def build_eagle_disagg_draft_input(
     spec_info.capture_hidden_mode = CaptureHiddenMode.LAST
 
     if get_schedule().launches_before_result:
-        spec_info.future_dsa_topk_indices_available = dsa_topk_indices is not None
-        spec_info.future_indices = batch.req_pool_indices
-        # Seed the relay buf with the known seq_lens; publish's chained record
-        # keeps the in-flight forward's fence intact (see FutureMap.publish).
-        future_map.publish(spec_info.future_indices, batch.seq_lens)
-        future_map.stash(
-            spec_info.future_indices, RelayPayload.from_draft_input(spec_info)
-        )
+        # Seed the relay buf with the known seq_lens; publish's chained
+        # record keeps the in-flight forward's fence intact.
+        future_map.publish(batch.req_pool_indices, batch.seq_lens)
+    future_map.stash(
+        batch.req_pool_indices,
+        RelayPayload.from_draft_input(spec_info),
+        indices_cpu=batch.req_pool_indices_cpu,
+    )
 
     return spec_info
