@@ -7,9 +7,10 @@ import os
 import re
 import threading
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from typing import (
     Any,
+    AsyncIterator,
     Dict,
     Iterator,
     List,
@@ -51,6 +52,8 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.multimodal_processor_mixin import (
     MultimodalProcessorMixin,
     _tokenizer_of,
+    _TokenizerGpuRequestGate,
+    build_gpu_mm_request_gate,
 )
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
@@ -71,7 +74,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_serving,
 )
-from sglang.srt.utils import envs, is_cuda_alike, logger
+from sglang.srt.utils import envs, is_cuda_alike, logger, video_decoder
 from sglang.srt.utils.device import get_device_sm, is_cuda
 from sglang.srt.utils.process import kill_itself_when_parent_died
 
@@ -299,6 +302,10 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Placeholder tokens that the loader matches per modality; a processor without
     # them reads media its own way, so callers cannot tell which media it reads.
     mm_tokens: Optional[MultimodalSpecialTokens] = None
+    # `has_video_understanding` on /model_info. None derives the answer in
+    # `supports_video_input`; a processor that reads or rejects video its own
+    # way, invisibly to that derivation, declares the answer here.
+    video_input_support: Optional[bool] = None
     # Video decode device for the loaders; None keeps the class's video placement.
     _video_decode_device: Optional[str] = None
     # Image decode mode for the loaders; None keeps the class's decode mode.
@@ -478,6 +485,13 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                 f"{type(self._processor).__qualname__}"
             ),
             "gpu_image_decode": self.gpu_image_decode,
+            "gpu_video_decode": self.gpu_video_decode,
+            "video_decode_device": (
+                self._video_decode_device
+                if self._video_decode_device is not None
+                else self.video_preprocessing_device
+            ),
+            "video_decoder_backend": video_decoder._BACKEND,
             "apply_exif_orientation": self.apply_exif_orientation,
             "image_processor_backend": self.image_processor_backend,
             "mm_preprocessing_device": get_mm().mm_preprocessing_device,
@@ -498,10 +512,44 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
     def shutdown(self) -> None:
         """Drop cached artifacts and stop every processor-side executor."""
+        gate = self.__dict__.get("_gpu_mm_request_gate")
+        if gate is not None:
+            gate.shutdown()
         self.clear_preprocess_cache()
         self.hash_executor.shutdown()
         self.cpu_executor.shutdown(wait=False, cancel_futures=True)
         super().shutdown()
+
+    def _get_gpu_mm_request_gate(self) -> Optional[_TokenizerGpuRequestGate]:
+        if "_gpu_mm_request_gate" in self.__dict__:
+            return self.__dict__["_gpu_mm_request_gate"]
+        if (
+            not is_cuda_alike()
+            or "_processor" not in self.__dict__
+            or "_feature_transport" not in self.__dict__
+        ):
+            self.__dict__["_gpu_mm_request_gate"] = None
+            return None
+        server_args = getattr(self, "server_args", None)
+        base_gpu_id = getattr(server_args, "base_gpu_id", 0) or 0
+        gate = build_gpu_mm_request_gate(
+            keep_mm_features_on_device=self.keep_mm_features_on_device,
+            worker_num=int(getattr(self, "mm_processor_worker_num", 1)),
+            device_id=base_gpu_id,
+        )
+        self.__dict__["_gpu_mm_request_gate"] = gate
+        return gate
+
+    @asynccontextmanager
+    async def gpu_mm_request_slot(
+        self, *, enable_idle_trim: bool = True
+    ) -> AsyncIterator[None]:
+        gate = self._get_gpu_mm_request_gate()
+        if gate is None:
+            yield
+            return
+        async with gate.slot(enable_idle_trim=enable_idle_trim):
+            yield
 
     def _worker_task_setup(self):
         if not is_cuda_alike():
@@ -537,6 +585,25 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             takes_video
             and self.gpu_video_decode
             and self.video_preprocessing_device != "cpu"
+        )
+
+    def supports_video_input(self) -> bool:
+        if self.video_input_support is not None:
+            return self.video_input_support
+        # On the generic `load_mm_data` path, no declared video token means
+        # video items are never collected, so `mm_tokens` is the capability.
+        tokens = self.mm_tokens
+        if tokens is not None and (
+            tokens.video_token is not None
+            or tokens.video_token_id is not None
+            or tokens.video_token_regex is not None
+        ):
+            return True
+        # A checkpoint without video can carry `video_processor` as None.
+        processor = self._processor
+        return (
+            hasattr(processor, "video_processor")
+            and processor.video_processor is not None
         )
 
     def _on_base_gpu(self):
@@ -1481,7 +1548,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         does not implement it (e.g. Kimi) override this method.
 
         """
-        return resolve_hf_image_token_counts(self._processor, images)
+        return resolve_hf_image_token_counts(self._processor, images, self.image_config)
 
     @staticmethod
     def _expand_input_ids(

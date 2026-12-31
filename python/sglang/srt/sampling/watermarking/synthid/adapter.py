@@ -9,7 +9,7 @@ from sglang.kernels.ops.sampling.synthid import MAX_CHAIN_WIDTH
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.async_probe import sanitize_nan_logits
-from sglang.srt.utils.device import async_h2d, is_cuda, rows_where
+from sglang.srt.utils.device import async_h2d, is_cuda, is_npu, rows_where
 
 from ..batch_layout import seed_and_commit_masks
 from ..config import SYNTHID_CONFIG_FIELDS, WatermarkRequestConfig
@@ -382,8 +382,10 @@ def check_server_args(cfg: ResolvingConfig) -> None:
         raise ValueError("--watermark-algorithm synthid requires watermark config keys")
     # SynthIDConfig validates the keys and the other fields.
     _synthid_config(cfg)
-    if not is_cuda():
-        raise ValueError("--watermark-algorithm synthid requires NVIDIA CUDA")
+    if not is_cuda() and not is_npu():
+        raise ValueError(
+            "--watermark-algorithm synthid requires NVIDIA CUDA or Ascend NPU"
+        )
     if cfg.rl_on_policy_target is not None:
         raise ValueError(
             "--watermark-algorithm synthid is incompatible with "

@@ -382,6 +382,20 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 swap_w13_to_w31(layer.w13_weight_scale.data),
                 requires_grad=False,
             )
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                reserve_trtllm_moe_workspace,
+            )
+
+            reserve_trtllm_moe_workspace(
+                layer=layer,
+                hidden_size=layer.w2_weight.shape[1],
+                intermediate_size=layer.w2_weight.shape[2],
+                quant_mode="fp8_block_scale",
+                use_shuffled_weight=False,
+                weight_layout=0,
+                weight_scale_1=layer.w13_weight_scale,
+                weight_scale_2=layer.w2_weight_scale,
+            )
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
@@ -394,12 +408,20 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         use_sail_deepgemm_for_auto = False
         if _is_sail:
             from sglang.srt.hardware_backend.sail.moe.deepgemm_moe import (
+                compressed_fp8_layout,
                 deepgemm_moe_selected_for_a2a,
                 deepgemm_moe_selected_for_auto,
             )
 
             use_sail_deepgemm_for_a2a = deepgemm_moe_selected_for_a2a()
             use_sail_deepgemm_for_auto = deepgemm_moe_selected_for_auto()
+            self.use_flashinfer_trtllm, self._deepgemm_block_shape = (
+                compressed_fp8_layout(
+                    moe_runner_backend,
+                    self.weight_block_size,
+                    use_sail_deepgemm_for_a2a,
+                )
+            )
 
         if use_sail_deepgemm_for_a2a:
             moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
@@ -458,6 +480,9 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
 
             from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
+            if x.shape[0] == 0:
+                return StandardCombineInput(hidden_states=torch.empty_like(x))
+
             topk_weights, topk_ids, _ = dispatch_output.topk_output
             topk_weights, topk_ids = route_dropped_experts_to_local(
                 topk_weights=topk_weights, topk_ids=topk_ids
@@ -504,7 +529,9 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 a2_scale=layer.w2_input_scale,
             )
             return self.runner.run(dispatch_output, quant_info)
-        elif self.weight_quant.strategy == QuantizationStrategy.BLOCK:
+        elif self.weight_quant.strategy == QuantizationStrategy.BLOCK and not (
+            _is_sail and self._deepgemm_block_shape is not None
+        ):
             if self.use_flashinfer_trtllm:
                 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                     get_activation_type,
@@ -545,7 +572,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                     == QuantizationStrategy.CHANNEL,
                     w13_scale=layer.w13_weight_scale,
                     w2_scale=layer.w2_weight_scale,
-                    block_shape=None,
+                    block_shape=self._deepgemm_block_shape if _is_sail else None,
                 )
             else:
                 quant_info = self.get_triton_quant_info(layer)

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
@@ -18,6 +19,7 @@ from torch.nn.parameter import Parameter
 from sglang.kernels.ops.gemm.fused_a_gemm import (
     fp8_small_m_eligible,
     fp8_small_m_linear,
+    fp8_small_m_max_tokens,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
@@ -67,6 +69,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     _deepgemm_block_fp8_supported,
     aiter_mxfp8_gfx1250_block_fp8_linear,
     apply_fp8_linear,
+    block_fp8_mxfp8_k_alignment,
     block_fp8_scale_to_e8m0_128,
     block_fp8_scale_to_mxfp8_e8m0,
     can_auto_enable_marlin_fp8,
@@ -291,6 +294,7 @@ class Fp8Config(QuantizationConfig):
         is_fp4_experts: bool = False,
         kv_cache_quant_algo: Optional[str] = None,
         scale_fmt: Optional[str] = None,
+        require_online_shape_alignment: bool = False,
     ) -> None:
         super().__init__()
         # DSV4 mxfp4-packed (True) vs converted FP8 (False); injected by
@@ -299,6 +303,8 @@ class Fp8Config(QuantizationConfig):
         self.dequant_fp4_to_fp8 = False
         self.is_dsv4_fp4_experts = False
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
+        self.require_online_shape_alignment = require_online_shape_alignment
+        self._logged_online_shape_fallback = False
         if is_checkpoint_fp8_serialized:
             log_info_on_rank0(logger, "Detected fp8 checkpoint.")
         if activation_scheme not in ACTIVATION_SCHEMES:
@@ -341,6 +347,44 @@ class Fp8Config(QuantizationConfig):
     def get_name(self) -> str:
         return "mxfp8" if self.use_mxfp8 else "fp8"
 
+    def can_fuse_shared_expert(self) -> bool:
+        if not self.ignored_layers:
+            return True
+        prefixes = set()
+        max_id = -1
+        for raw in self.ignored_layers:
+            entry = raw.rstrip(".")
+            if entry.startswith("layers."):
+                entry = f"model.{entry}"
+            if m := re.match(r"^(.*?(?:^|\.)(?:mlp|block_sparse_moe))(?:\.|$)", entry):
+                prefixes.add(m.group(1))
+            if lm := re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", entry):
+                max_id = max(max_id, int(lm.group(1)))
+                base = entry[: lm.end()].rstrip(".")
+                prefixes.update((f"{base}.mlp", f"{base}.block_sparse_moe"))
+        prefixes.update(
+            (
+                f"model.layers.{max_id + 1}.mlp",
+                f"model.layers.{max_id + 1}.block_sparse_moe",
+            )
+        )
+        for prefix in prefixes:
+            routed = is_layer_skipped(
+                f"{prefix}.experts", self.ignored_layers, self.packed_modules_mapping
+            )
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                shared = any(
+                    is_layer_skipped(
+                        f"{prefix}.{name}.{proj}",
+                        self.ignored_layers,
+                        self.packed_modules_mapping,
+                    )
+                    for name in ("shared_experts", "shared_expert")
+                )
+                if routed != shared:
+                    return False
+        return True
+
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
         return [torch.bfloat16, torch.half]
@@ -379,7 +423,7 @@ class Fp8Config(QuantizationConfig):
             cls.get_from_keys_or(config, ["packed_modules_mapping"], {}) or {}
         )
         ignored_layers = cls.get_from_keys_or(
-            config, ["ignored_layers", "modules_to_not_convert"], None
+            config, ["ignored_layers", "modules_to_not_convert", "ignore"], None
         )
         if ignored_layers:
             # Keep both "model." and non-"model." variants for robust prefix matching.
@@ -413,6 +457,45 @@ class Fp8Config(QuantizationConfig):
             scale_fmt=scale_fmt,
         )
 
+    def _online_fp8_shape_supported(self, layer: torch.nn.Module, prefix: str) -> bool:
+        from sglang.srt.distributed.utils import get_group_rank_size
+        from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
+
+        # online FP8 CUTLASS requires 16-aligned local (K, N); unaligned shards
+        # fall onto slow triton_scaled_mm or fail K % 4 quant, and channelwise
+        # Marlin FP8 supports (thread_k, thread_n) tiles (128, 64) and (64, 128)
+        tp_rank, tp_size = get_group_rank_size(layer.tp_group)
+        if isinstance(layer, RowParallelLinear):
+            local_k = layer.input_size // tp_size
+            local_n = layer.output_size
+        elif isinstance(layer, ColumnParallelLinear):
+            local_k = layer.input_size
+            local_n = layer.output_size // tp_size
+        else:
+            local_k = layer.input_size
+            local_n = layer.output_size
+        use_marlin = _use_marlin_fp8()
+        if use_marlin:
+            supported = any(
+                local_k % tk == 0 and local_n % tn == 0
+                for tk, tn in _MARLIN_FP8_TILE_SHAPES
+            )
+        else:
+            supported = local_k % 16 == 0 and local_n % 16 == 0
+        if not supported and not self._logged_online_shape_fallback:
+            self._logged_online_shape_fallback = True
+            if tp_rank == 0:
+                backend = "Marlin FP8" if use_marlin else "online FP8"
+                logger.info(
+                    "Keeping unaligned layer %s (local K=%d, N=%d) in source "
+                    "precision for %s; subsequent unaligned layers will follow silently.",
+                    prefix or "<unnamed>",
+                    local_k,
+                    local_n,
+                    backend,
+                )
+        return supported
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
@@ -425,12 +508,35 @@ class Fp8Config(QuantizationConfig):
                 prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
             ):
                 return UnquantizedLinearMethod()
+            if (
+                self.require_online_shape_alignment
+                and not self.is_checkpoint_fp8_serialized
+                and not self.use_mxfp8
+                and self.weight_block_size is None
+                and not self._online_fp8_shape_supported(layer, prefix)
+            ):
+                return UnquantizedLinearMethod()
             if is_npu() and self.use_mxfp8:
                 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
                     NPUMXFP8LinearMethod,
                 )
 
                 return NPUMXFP8LinearMethod(self)
+            if (
+                _is_xpu
+                and not self.is_checkpoint_fp8_serialized
+                and not self.use_mxfp8
+                and self.weight_block_size is None
+                # Only models that leave their linear weights alone until
+                # process_weights_after_loading, built on the XPU.
+                and self.model_quantize_while_loading
+                and torch.get_default_device().type == "xpu"
+            ):
+                from sglang.srt.hardware_backend.xpu.quantization.fp8_online_linear import (
+                    XPUOnlineFp8LinearMethod,
+                )
+
+                return XPUOnlineFp8LinearMethod(self)
             return Fp8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
             if is_layer_skipped(
@@ -441,8 +547,11 @@ class Fp8Config(QuantizationConfig):
             if is_npu() and self.use_mxfp8:
                 from sglang.srt.hardware_backend.npu.quantization.online_moe_methods import (
                     NPUMXFP8OnlineMoEMethod,
+                    NPUMXFP8SerializedMoEMethod,
                 )
 
+                if self.is_checkpoint_fp8_serialized:
+                    return NPUMXFP8SerializedMoEMethod(self)
                 return NPUMXFP8OnlineMoEMethod(self)
 
             if (
@@ -480,6 +589,13 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return Mxfp8CuteDslMoEMethod(self)
+
+            if _is_sail and self.is_fp4_experts and get_moe_a2a_backend().is_megamoe():
+                from sglang.srt.hardware_backend.sail.quantization.mixed_fp8 import (
+                    SailFp8MoEMethod,
+                )
+
+                return SailFp8MoEMethod(self)
 
             fp8_method = Fp8MoEMethod(self)
 
@@ -550,6 +666,16 @@ class Fp8Config(QuantizationConfig):
             )
 
 
+# channelwise FP8 Marlin tiles (thread_k, thread_n) instantiated in gptq_marlin.cuh
+_MARLIN_FP8_TILE_SHAPES = ((128, 64), (64, 128))
+
+
+def _use_marlin_fp8() -> bool:
+    return _is_cuda and (
+        envs.SGLANG_FORCE_FP8_MARLIN.get() or can_auto_enable_marlin_fp8()
+    )
+
+
 def _loading_presharded() -> bool:
     """Whether the weights being processed come from a presharded cache.
 
@@ -564,6 +690,10 @@ def _loading_presharded() -> bool:
     return str(getattr(load_format, "value", load_format)).lower() == (
         LoadFormat.PRESHARDED.value
     )
+
+
+# FlashInfer's CUTLASS mm_mxfp8 rejects a weight with n or k below this.
+_FLASHINFER_CUTLASS_MXFP8_MIN_DIM = 128
 
 
 class Fp8LinearMethod(LinearMethodBase):
@@ -592,11 +722,7 @@ class Fp8LinearMethod(LinearMethodBase):
 
         # For GPUs that lack FP8 hardware support, we can leverage the Marlin
         # kernel for fast weight-only FP8 quantization
-        self.use_marlin = False
-        if _is_cuda:
-            force_marlin = envs.SGLANG_FORCE_FP8_MARLIN.get()
-            auto_enable = can_auto_enable_marlin_fp8()
-            self.use_marlin = force_marlin or auto_enable
+        self.use_marlin = _use_marlin_fp8()
 
         # On XPU devices without an FP8 matrix engine, sgl-kernel-xpu runs the
         # dense GEMM weight-only (W8A16), the XPU counterpart of Marlin.
@@ -848,6 +974,7 @@ class Fp8LinearMethod(LinearMethodBase):
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         # Per layer, not on self: a DCP q_b_proj replica shares this method.
         layer.small_m_w8a16 = False
+        layer.small_m_w8a16_max_tokens = 0
         if self.use_npu_block_fp8:
             # G-B consumes checkpoint-layout E4M3 weights and FP32 scales.
             return
@@ -1119,6 +1246,9 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.small_m_w8a16 = fp8_small_m_eligible(
             layer=layer, weight_block_size=self.weight_block_size
         )
+        layer.small_m_w8a16_max_tokens = (
+            fp8_small_m_max_tokens(layer) if layer.small_m_w8a16 else 0
+        )
 
     def _maybe_prepare_dense_mxscale(self, layer: Module) -> None:
         """SGLANG_DSV4_DENSE_MXSCALE: give a (16, 16)-preshuffled 128x128 block-fp8
@@ -1156,7 +1286,7 @@ class Fp8LinearMethod(LinearMethodBase):
             # The model reads .weight / .weight_scale_inv directly.
             return
         n, k = layer.weight.shape
-        if k % 32 != 0:
+        if k % block_fp8_mxfp8_k_alignment(self.mxfp8_dense_backend) != 0:
             return
         try:
             scale_u8 = block_fp8_scale_to_mxfp8_e8m0(
@@ -1202,10 +1332,30 @@ class Fp8LinearMethod(LinearMethodBase):
         )
         return True
 
+    def _mxfp8_below_flashinfer_min(self, layer: Module) -> bool:
+        return (
+            self.use_mxfp8
+            and self.mxfp8_dense_backend.is_flashinfer_cutlass()
+            and min(layer.weight.shape) < _FLASHINFER_CUTLASS_MXFP8_MIN_DIM
+        )
+
     def _process_mxfp8_linear_weight_scale(
         self, layer: Module, scale_u8: Optional[torch.Tensor] = None
     ) -> None:
         if not (self.use_mxfp8 or scale_u8 is not None):
+            return
+        if self._mxfp8_below_flashinfer_min(layer):
+            from sglang.srt.layers.quantization.mxfp8_block_convert import (
+                dequant_mxfp8_2d_to_bf16,
+            )
+
+            copy_or_rebind_param(
+                layer,
+                "mxfp8_dequant_weight",
+                dequant_mxfp8_2d_to_bf16(
+                    layer.weight.data, layer.weight_scale_inv.data
+                ),
+            )
             return
 
         backend = self.mxfp8_dense_backend
@@ -1420,6 +1570,21 @@ class Fp8LinearMethod(LinearMethodBase):
             layer.input_scale.data = layer.cpu_input_scales
         layer.cpu_fp8_packed = False
 
+    def _prepare_xpu_weight_scale(self, layer: Module) -> None:
+        # A scale is row-wise iff it carries exactly one value per
+        # output channel, regardless of shape ([N], [1, N], [N, 1], ...).
+        num_channels = sum(layer.logical_widths)
+        is_rowwise = layer.weight_scale.numel() == num_channels
+        if is_rowwise and (
+            layer.weight_scale.shape != (num_channels, 1)
+            or not layer.weight_scale.t().is_contiguous()
+        ):
+            with torch.no_grad():
+                layer.weight_scale.set_(
+                    layer.weight_scale.data.reshape(num_channels, 1).contiguous()
+                )
+        self.use_per_token_if_dynamic = is_rowwise
+
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
@@ -1489,26 +1654,29 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.weight_scale = Parameter(
                     layer.weight_scale.data, requires_grad=False
                 )
-                if (
+                is_static_activation = (
                     hasattr(self.quant_config, "activation_scheme")
                     and self.quant_config.activation_scheme == "static"
                 ) or (
                     hasattr(self.quant_config, "linear_activation_scheme")
                     and self.quant_config.linear_activation_scheme == "static"
-                ):
+                )
+                if is_static_activation:
                     layer.input_scale = Parameter(
                         layer.input_scale.data, requires_grad=False
                     )
 
-                # On SM120 (Blackwell RTX 50) the per-tensor FP8 path dispatches
-                # to the fast cudnn/nvjet SM120 kernel, which beats the
-                # channelwise cutlass GemmUniversal by ~1.2-2.7x across the
-                # decode/prefill M range (matches vLLM's per-tensor SM120
-                # choice). Requantize per-channel -> per-tensor (max scale)
-                # there instead.
+                # On SM120, per-tensor torch._scaled_mm beats channelwise
+                # CUTLASS, but apply_fp8_linear only takes it for static
+                # per-tensor activations and 16-aligned N, K (otherwise dynamic
+                # activations hit the FP32 fallback and unaligned dims lose the
+                # Triton fallback).
                 use_sm120_fp8_pertensor = (
                     self.cutlass_fp8_supported
                     and not self.use_marlin
+                    and is_static_activation
+                    and layer.weight.shape[0] % 16 == 0
+                    and layer.weight.shape[1] % 16 == 0
                     and get_device_capability()[0] == 12
                 )
                 # cutlass sgl-kernel and marlin only support per-channel scale; aiter supports per-channel scale
@@ -1565,36 +1733,13 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.weight = Parameter(weight.t(), requires_grad=False)
                 layer.weight_scale = Parameter(weight_scale, requires_grad=False)
                 # input_scale is None when the per-token path above dropped it.
-                if (
-                    (
-                        hasattr(self.quant_config, "activation_scheme")
-                        and self.quant_config.activation_scheme == "static"
-                    )
-                    or (
-                        hasattr(self.quant_config, "linear_activation_scheme")
-                        and self.quant_config.linear_activation_scheme == "static"
-                    )
-                ) and layer.input_scale is not None:
+                if is_static_activation and layer.input_scale is not None:
                     layer.input_scale = Parameter(
                         layer.input_scale.max(), requires_grad=False
                     )
 
             if _is_xpu:
-                # A scale is row-wise iff it carries exactly one value per
-                # output channel, regardless of shape ([N], [1, N], [N, 1], ...).
-                num_channels = sum(layer.logical_widths)
-                is_rowwise = layer.weight_scale.numel() == num_channels
-                if is_rowwise and (
-                    layer.weight_scale.shape != (num_channels, 1)
-                    or not layer.weight_scale.t().is_contiguous()
-                ):
-                    with torch.no_grad():
-                        layer.weight_scale.set_(
-                            layer.weight_scale.data.reshape(
-                                num_channels, 1
-                            ).contiguous()
-                        )
-                self.use_per_token_if_dynamic = is_rowwise
+                self._prepare_xpu_weight_scale(layer)
 
             if _is_cpu:
                 assert _is_cpu_amx_available, (
@@ -1670,6 +1815,8 @@ class Fp8LinearMethod(LinearMethodBase):
             # A legacy (q, scale) block-fp8 pair keeps the block kernel.
             mxfp8_view = False
         if mxfp8_view:
+            if self._mxfp8_below_flashinfer_min(layer):
+                return F.linear(x, layer.mxfp8_dequant_weight.to(x.dtype), bias)
             backend = self.mxfp8_dense_backend
             extra_kwargs = {}
             if self.mxfp8_prefill_autotune_min_tokens is not None:
@@ -1826,7 +1973,14 @@ def _tp_refined_moe_block_sizes(
         return None
     w13_block_n = math.gcd(block_n, shard)
     w2_block_k = math.gcd(block_k, shard)
-    if runner_backend.is_triton():
+    from sglang.srt.layers.moe.utils import is_moe_runner_backend_explicit
+
+    if runner_backend.is_triton() or (
+        runner_backend.is_flashinfer_batch_invariant()
+        and not is_moe_runner_backend_explicit(
+            MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+        )
+    ):
         # Block sizes are runtime arguments; FP8 MMA needs K >= 32.
         if w2_block_k < 32:
             return None
@@ -1880,6 +2034,19 @@ def _rocm_deterministic_fp8_moe_on_triton() -> bool:
 # runs on Triton (gfx950); other callers of create_fp8_moe_weight_, such as Quark's
 # FP8 staging for MXFP4 requantization, keep AITER's layout.
 _rocm_triton_expert_layout = False
+
+
+def zero_pad_w13_bias(layer: Module) -> None:
+    # AITER pads the w13 rows but the bias keeps the checkpoint width; the triton kernel
+    # loads the bias unmasked, so padded rows would read the next expert's bias.
+    bias = getattr(layer, "w13_weight_bias", None)
+    padded_width = layer.w13_weight.shape[1]
+    if bias is None or bias.shape[1] >= padded_width:
+        return
+    layer.w13_weight_bias = torch.nn.Parameter(
+        F.pad(bias.data, (0, padded_width - bias.shape[1])),
+        requires_grad=False,
+    )
 
 
 def _block_fp8_experts_on_triton(
@@ -1956,6 +2123,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # they never call create_moe_runner, so moe_runner_config is unset.
         self._owns_moe_runner = False
         self._moe_runner_backend = None
+        self.use_flashinfer_batch_invariant = False
+        self._bi_state = None
         # The configured MoE runner of the layer this method is built for.
         self._configured_runner_backend = get_moe_runner_backend()
         # lora_marlin: the LoRA MoE runner serves the experts W8A16 from Marlin tiles.
@@ -1965,15 +2134,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             and not self.is_fp4_expert
         )
         if self._configured_runner_backend.is_cutlass():
-            assert cutlass_fp8_supported(), (
-                "cutlass_fp8 MoE requires CUDA 12.0+ with SM90 or CUDA 12.4+ with SM89"
-            )
+            if not get_platform().is_sm90:
+                raise ValueError(
+                    "Native CUTLASS block FP8 MoE requires SM90. "
+                    "Use --moe-runner-backend auto on this GPU."
+                )
             assert self.block_quant, "cutlass_fp8 MoE requires block quantization"
-            assert (
-                get_platform().is_sm100
-                or get_platform().is_sm90
-                or get_platform().is_sm120
-            ), "cutlass_fp8 MoE requires SM90, SM100, or SM120 GPUs"
 
     @staticmethod
     def will_convert_mxfp8_to_block(quant_config: Fp8Config) -> bool:
@@ -2386,6 +2552,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         with_bias: bool = False,
         **extra_weight_attrs,
     ):
+        self.with_bias = with_bias
         if self.use_marlin:
             check_lora_marlin_fp8_moe_layer(params_dtype, with_bias=with_bias)
         a2a_backend = get_moe_a2a_backend()
@@ -2761,6 +2928,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # Only aiter-shuffle when the MoE runner is aiter; the triton runner
             # consumes un-shuffled weights (shuffling the wrong runner corrupts output).
             self._convert_mxfp8_moe_to_block_fp8(layer)
+            layer._derived_weight_cache_error = (
+                "Online weight updates are not supported for MXFP8 experts "
+                "converted to block-FP8 at load. Restart to load new weights."
+            )
             self.use_mxfp8 = False
             self.convert_mxfp8_to_block = False
             self.weight_block_size = [128, 128]
@@ -2799,7 +2970,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.w13_weight.is_shuffled = True
                 layer.w2_weight.is_shuffled = True
                 layer._aiter_gate_up_interleaved = False
-            return
+            if not _is_cuda:
+                return
         elif self.use_mxfp8 and get_moe_a2a_backend().is_megamoe():
             from sglang.srt.layers.moe.mega_moe import build_mega_moe_experts_weights
 
@@ -3034,6 +3206,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         return bool(self.use_mxfp8 and not (_is_hip or _is_xpu or mega) and dg)
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self._bi_state is not None:
+            self._bi_state.restore_before_loading(layer, self.moe_runner_config)
         if not self._stages_deepgemm_scales():
             return
         for p in ("w13", "w2"):
@@ -3053,58 +3227,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 "(gfx942 converts MXFP8 to block-fp8 at load instead)."
             )
 
-        def _quantize_and_swizzle_with_cutlass_es_kernel(weight: torch.Tensor):
-            from sgl_kernel import es_sm100_mxfp8_blockscaled_grouped_quant
-
-            weight = weight.contiguous()
-            num_experts, m, k = weight.shape
-            assert k % 32 == 0, f"{k=} must be divisible by 32 for MXFP8"
-
-            weight_flat = weight.view(-1, k).contiguous()
-            problem_sizes = torch.empty(
-                (num_experts, 3), dtype=torch.int32, device=weight.device
-            )
-            problem_sizes[:, 0] = m
-            problem_sizes[:, 1] = 0
-            problem_sizes[:, 2] = k
-            expert_offsets = torch.arange(
-                0, num_experts * m, m, dtype=torch.int32, device=weight.device
-            )
-            aligned_m = ((m + 127) // 128) * 128
-            blockscale_offsets = torch.arange(
-                0,
-                num_experts * aligned_m,
-                aligned_m,
-                dtype=torch.int32,
-                device=weight.device,
-            )
-            qweight = torch.empty_like(weight_flat, dtype=torch.float8_e4m3fn)
-            scale = torch.empty(
-                (num_experts * aligned_m, k // 32),
-                dtype=torch.uint8,
-                device=weight.device,
-            )
-            es_sm100_mxfp8_blockscaled_grouped_quant(
-                weight_flat,
-                problem_sizes,
-                expert_offsets,
-                blockscale_offsets,
-                qweight,
-                scale,
-            )
-            qweight = qweight.view_as(weight)
-            scale = scale.view(num_experts, aligned_m, k // 32)
-            if aligned_m != m:
-                scale = scale[:, :m, :]
-            return qweight, scale
-
         def _unsupported_runner_backend():
             # Mirrors the check in the Triton MoE runner, which has no NVIDIA
             # MXFP8 kernel; fail at load time instead of on the first forward.
             return NotImplementedError(
                 "NVIDIA MXFP8 MoE does not support "
                 f"--moe-runner-backend {get_moe_runner_backend().value}; use "
-                "deep_gemm, cutlass, flashinfer_trtllm, flashinfer_trtllm_routed "
+                "deep_gemm, flashinfer_trtllm, flashinfer_trtllm_routed "
                 "or flashinfer_prims_ts."
             )
 
@@ -3215,20 +3344,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     layer.w2_weight.data.shape[1],
                     layer.w2_weight.data.shape[2] // 32,
                 )
-            elif get_moe_runner_backend().is_cutlass():
-                w13_q, w13_s = _quantize_and_swizzle_with_cutlass_es_kernel(
-                    layer.w13_weight.data
-                )
-                w2_q, w2_s = _quantize_and_swizzle_with_cutlass_es_kernel(
-                    layer.w2_weight.data
-                )
             elif get_moe_runner_backend().is_deep_gemm():
                 w13_q, w13_s = _quantize_for_deepgemm(layer.w13_weight.data)
                 w2_q, w2_s = _quantize_for_deepgemm(layer.w2_weight.data)
-            elif uses_trtllm_gen_layout or get_moe_runner_backend().is_lora():
-                # Match FlashInfer TRT-LLM MoE test contracts:
+            elif (
+                uses_trtllm_gen_layout
+                or self.use_flashinfer_batch_invariant
+                or get_moe_runner_backend().is_lora()
+            ):
+                # Match FlashInfer TRT-LLM / BI MoE contracts:
                 # 1) quantize in canonical (non-swizzled) scale layout, and
-                # 2) do row/layout shuffling in align_mxfp8_moe_weights_for_flashinfer_trtllm.
+                # 2) do row/layout shuffling in the backend's post-load step.
                 w13_q, w13_s = _quantize_with_flashinfer_trtllm(layer.w13_weight.data)
                 w2_q, w2_s = _quantize_with_flashinfer_trtllm(layer.w2_weight.data)
             else:
@@ -3238,8 +3364,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 _is_hip
                 or _is_xpu
                 or get_moe_a2a_backend().is_megamoe()
-                or get_moe_runner_backend().is_cutlass()
                 or uses_trtllm_gen_layout
+                or self.use_flashinfer_batch_invariant
                 or get_moe_runner_backend().is_lora()
             ):
                 # Keep serialized per-32 UE8M0 scales. MegaMoE re-lays them out later.
@@ -3512,9 +3638,42 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             or get_moe_runner_backend().is_flashinfer_trtllm_routed()
         ) and self._owns_moe_runner:
             self._prepare_flashinfer_trtllm_activation_params(layer)
+            if layer.w13_weight.is_cuda:
+                from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                    reserve_trtllm_moe_workspace,
+                )
+
+                if self.use_mxfp8:
+                    ws_kwargs = dict(
+                        quant_mode="mxfp8",
+                        weight_scale_1=layer.w13_weight_scale_inv,
+                        weight_scale_2=layer.w2_weight_scale_inv,
+                    )
+                elif self.block_quant:
+                    ws_kwargs = dict(
+                        quant_mode="fp8_block_scale",
+                        use_shuffled_weight=False,
+                        weight_layout=0,
+                        weight_scale_1=layer.w13_weight_scale_inv,
+                        weight_scale_2=layer.w2_weight_scale_inv,
+                    )
+                else:
+                    ws_kwargs = dict(quant_mode="fp8_per_tensor")
+                reserve_trtllm_moe_workspace(
+                    layer=layer,
+                    hidden_size=layer.w2_weight.shape[1],
+                    intermediate_size=layer.w2_weight.shape[2],
+                    **ws_kwargs,
+                )
 
         if get_moe_runner_backend().is_hpc_ops():
             self._prepare_hpc_ops_weights(layer)
+
+        if self._bi_state is not None:
+            self._bi_state.prepare_after_loading(layer, self.moe_runner_config)
+            if "dispatcher" in layer.__dict__ and layer.dispatcher is not None:
+                layer.dispatcher.set_quant_config({})
+            return
 
         if hasattr(layer, "dispatcher"):
             from sglang.srt.layers.moe.token_dispatcher.base import (
@@ -3545,6 +3704,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     "use_mxfp8": self.use_mxfp8,
                 }
             )
+
+        if get_moe_runner_backend().is_gluon():
+            from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
+
+            prepare_gluon_moe_weights(layer)
 
     def _prepare_flashinfer_trtllm_activation_params(self, layer: Module) -> None:
         """Materialize optional TRT-LLM SwiGLU parameters once per expert."""
@@ -3789,8 +3953,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale1[expert_id] *= layer.w2_weight_scale[expert_id]
 
     def process_weights_hip_scale_padding(self, layer: Module):
+        zero_pad_w13_bias(layer)
         padding_size = get_moe_padding_size(_use_aiter)
-        if _use_aiter:
+        # Only aiter-shuffle when the MoE runner is aiter: on gfx1250 fp8 MoE runs on the triton
+        # runner, which reads un-shuffled weights and (with aiter enabled) expects no padding.
+        runner_backend = self.get_moe_runner_backend(layer)
+        runner_is_aiter = runner_backend is not None and runner_backend.is_aiter()
+        if _use_aiter and runner_is_aiter:
             layer.w13_weight = torch.nn.Parameter(
                 shuffle_weight(layer.w13_weight.data, (16, 16)),
                 requires_grad=False,
@@ -3810,7 +3979,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # ROCm (_use_aiter): using column-wise scaling
             layer.w13_weight_scale1 *= layer.w13_weight_scale.unsqueeze(-1)
             layer.w2_weight_scale1 *= layer.w2_weight_scale.unsqueeze(-1)
-        elif padding_size:
+        elif padding_size and not _use_aiter:
+            # padding_size is non-zero whenever aiter is on, so `not _use_aiter` is what
+            # keeps non-aiter runners (e.g. triton on gfx1250) un-padded.
             # If ROCm, apply weight padding (min. Mem channel contention) only if set
             layer.w13_weight = torch.nn.Parameter(
                 F.pad(layer.w13_weight.data, (0, padding_size), "constant", 0),
@@ -3902,6 +4073,79 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 configured_backend.name,
             )
 
+        if moe_runner_backend.is_flashinfer_batch_invariant():
+            from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+                DIRECT_WEIGHT_UPDATE_ERROR,
+                FlashInferBiLayerState,
+                flashinfer_bi_layer_unsupported_reason,
+            )
+            from sglang.srt.layers.moe.utils import is_moe_runner_backend_explicit
+
+            bi_mode = (
+                "mxfp8"
+                if self.use_mxfp8
+                else ("deepseek_fp8" if self.block_quant else "fp8_per_tensor")
+            )
+            if self.is_fp4_expert:
+                reason = "FP4-packed experts inside Fp8MoEMethod are not supported"
+            elif bi_mode == "fp8_per_tensor" and (
+                not self.quant_config.is_checkpoint_fp8_serialized
+                or self.quant_config.activation_scheme != "static"
+            ):
+                reason = (
+                    "FP8 per-tensor batch-invariant MoE requires a serialized FP8 "
+                    "checkpoint with static activation scales "
+                    "(activation_scheme='static')"
+                )
+            else:
+                reason = flashinfer_bi_layer_unsupported_reason(
+                    moe_runner_config=moe_runner_config,
+                    mode=bi_mode,
+                    with_bias=self.with_bias,
+                    device=layer.w13_weight.device,
+                    weight_block_size=self.weight_block_size,
+                )
+            if reason is None:
+                self.use_flashinfer_batch_invariant = True
+                self._bi_state = FlashInferBiLayerState(bi_mode)
+                if moe_runner_config.is_gated:
+                    layer._direct_weight_update_error = DIRECT_WEIGHT_UPDATE_ERROR
+                self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
+                self._owns_moe_runner = True
+                return
+            if is_moe_runner_backend_explicit(
+                MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+            ):
+                raise ValueError(
+                    "--moe-runner-backend flashinfer_batch_invariant cannot serve "
+                    f"this FP8 MoE layer: {reason}"
+                )
+            non_bi_triton = (
+                self.is_fp4_expert
+                or (self.use_mxfp8 and not _is_hip)
+                or (
+                    bi_mode == "fp8_per_tensor"
+                    and (
+                        not self.quant_config.is_checkpoint_fp8_serialized
+                        or self.quant_config.activation_scheme != "static"
+                    )
+                )
+            )
+            if non_bi_triton:
+                raise ValueError(
+                    "Deterministic inference selected flashinfer_batch_invariant, "
+                    f"which cannot serve this FP8 MoE layer ({reason}); no other "
+                    "batch-invariant MoE runner is available on CUDA for this layer "
+                    "configuration. Set "
+                    "SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0 or choose "
+                    "a non-deterministic --moe-runner-backend."
+                )
+            logger.warning_once(
+                "FlashInfer batch-invariant MoE does not support this FP8 layer "
+                f"({reason}); falling back to the triton MoE runner."
+            )
+            moe_runner_backend = MoeRunnerBackend.TRITON
+
         if (
             moe_runner_backend.is_deep_gemm()
             or moe_runner_backend.is_triton()
@@ -3974,7 +4218,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         w2_weight = layer.w2_weight
 
         if self.block_quant:
-            block_shape = self.quant_config.weight_block_size
+            block_shape = self.weight_block_size
             w13_scale = layer.w13_weight_scale_inv
             w2_scale = layer.w2_weight_scale_inv
         else:
@@ -4089,6 +4333,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # sgl-kernel-xpu path
             from sgl_kernel import fused_experts
 
+            if x.shape[0] == 0:
+                return StandardCombineInput(hidden_states=torch.empty_like(x))
+
             topk_weights, topk_ids, _ = dispatch_output.topk_output
             topk_weights, topk_ids = route_dropped_experts_to_local(
                 topk_weights=topk_weights,
@@ -4127,7 +4374,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 # XPU "gelu" uses the tanh approximation.
                 activation=(
                     "gelu"
-                    if use_fp8_w8a8 and moe_runner_config.activation == "gelu_tanh"
+                    if moe_runner_config.activation == "gelu_tanh"
                     else moe_runner_config.activation
                 ),
                 routed_scaling_factor=moe_runner_config.routed_scaling_factor,
@@ -4146,7 +4393,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 symm_output = torch.empty_like(x)
 
             topk_weights, topk_ids, _ = dispatch_output.topk_output
-            use_mxfp8 = getattr(self.quant_config, "use_mxfp8", False)
             output = cutlass_fused_experts_fp8(
                 x,
                 layer.w13_weight.transpose(1, 2),
@@ -4169,9 +4415,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 self.problem_sizes1,
                 self.problem_sizes2,
                 use_fp8_blockscale=True,
-                use_mxfp8=use_mxfp8,
                 output=symm_output,
-                enable_es=(use_mxfp8, use_mxfp8),
                 swiglu_limit=self.moe_runner_config.swiglu_limit,
             )
             return StandardCombineInput(hidden_states=output)
@@ -4279,6 +4523,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 num_local_experts=layer.num_local_experts,
                 intermediate_size=layer.intermediate_size_per_partition,
             )
+        elif self.runner.runner_backend.is_flashinfer_batch_invariant():
+            assert self._bi_state is not None
+            quant_info = self._bi_state.build_quant_info(layer)
         elif self.runner.runner_backend.is_hpc_ops():
             quant_info = self._get_hpc_ops_quant_info(layer)
         elif self.runner.runner_backend.is_triton():

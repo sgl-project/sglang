@@ -28,7 +28,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 from sglang.srt.configs.model_config import is_deepseek_dsa
-from sglang.srt.distributed.utils import divide
+from sglang.srt.distributed.utils import divide, get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import (
     get_global_expert_distribution_recorder,
@@ -88,6 +88,10 @@ from sglang.srt.layers.quantization.fp8_utils import (
     use_triton_w8a8_fp8_kernel,
 )
 from sglang.srt.layers.quantization.utils import is_layer_skipped
+from sglang.srt.layers.quantization.vision import (
+    VISION_ATTN_QKV_MAPPER,
+    resolve_vision_quant_config,
+)
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import (
@@ -122,6 +126,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
+    resolve_expert_param_name,
     sharded_weight_loader,
 )
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
@@ -155,12 +160,14 @@ from sglang.srt.multimodal.mm_utils import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_device,
     get_exec,
     get_forward,
     get_lora,
     get_mm,
     get_model,
     get_parallel,
+    get_platform,
     get_spec,
     linear_attn_parallel_group,
     linear_attn_tp_size,
@@ -234,15 +241,27 @@ def _kda_fp8_modules() -> frozenset:
             "SGLANG_OPT_GLM53_KDA_PTPC_MODULES must select qkv_proj, f_a_proj "
             "and g_a_proj together"
         )
-    # Measured on H200 and H20; the GPU test covers H100, H200 and H20.
-    if not cutlass_fp8_supported() or get_device_capability()[0] != 9:
-        raise ValueError(
-            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES requires a Hopper GPU (SM90)"
+    if get_device().device == "npu":
+        from sglang.srt.hardware_backend.npu.utils import (
+            is_npu_arch22,
         )
-    if envs.SGLANG_FORCE_FP8_MARLIN.get():
-        raise ValueError(
-            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES runs FP8 GEMMs; unset SGLANG_FORCE_FP8_MARLIN"
-        )
+
+        if not is_npu_arch22():
+            raise ValueError(
+                "SGLANG_OPT_GLM53_KDA_PTPC_MODULES on Ascend NPU currently supports only "
+                "arch22 (A2/A3) online W8A8 INT8 quantization"
+            )
+    else:
+        # Measured on H200 and H20; the GPU test covers H100, H200 and H20.
+        if not cutlass_fp8_supported() or get_device_capability()[0] != 9:
+            raise ValueError(
+                "SGLANG_OPT_GLM53_KDA_PTPC_MODULES requires a Hopper GPU (SM90) "
+                "or Ascend NPU (arch22)"
+            )
+        if envs.SGLANG_FORCE_FP8_MARLIN.get():
+            raise ValueError(
+                "SGLANG_OPT_GLM53_KDA_PTPC_MODULES runs FP8 GEMMs; unset SGLANG_FORCE_FP8_MARLIN"
+            )
     # LoRA wraps the projections in layers this path is not tested with.
     if get_lora().enable_lora or get_lora().lora_paths:
         raise ValueError("SGLANG_OPT_GLM53_KDA_PTPC_MODULES is not supported with LoRA")
@@ -289,6 +308,39 @@ def _warn_kda_fp8_experimental() -> None:
 class _KdaFp8Config(Fp8Config):
     def get_quant_method(self, layer: nn.Module, prefix: str) -> Fp8LinearMethod:
         return _KdaFp8LinearMethod(self)
+
+
+class _KdaNpuW8A8Int8Config(QuantizationConfig):
+    """Online per-channel symmetric INT8 weight + dynamic per-token INT8 activation config for KDA on Ascend NPU arch22 (A2/A3)."""
+
+    def get_name(self) -> str:
+        return "kda_npu_w8a8_int8"
+
+    @classmethod
+    def get_supported_act_dtypes(cls) -> List[torch.dtype]:
+        return [torch.bfloat16, torch.half]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 0
+
+    @staticmethod
+    def get_config_filenames() -> List[str]:
+        return []
+
+    @classmethod
+    def from_config(cls, config) -> "_KdaNpuW8A8Int8Config":
+        return cls()
+
+    def get_scaled_act_names(self) -> List[str]:
+        return []
+
+    def get_quant_method(self, layer: nn.Module, prefix: str):
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            NPUW8A8Int8OnlineDynamicLinearMethod,
+        )
+
+        return NPUW8A8Int8OnlineDynamicLinearMethod(self)
 
 
 class _KdaFp8LinearMethod(Fp8LinearMethod):
@@ -618,14 +670,20 @@ class Glm5NextLinearAttention(nn.Module):
             return False
         if quant_config is None:
             return True
-        if quant_config.get_name() not in {
+        quant_name = quant_config.get_name()
+        allow_modelslim = (
+            "fused_qkvbfg_a_proj" in fused_projs
+            and _KDA_FP8_INPUT_MODULES
+            <= frozenset(envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get())
+        )
+        if quant_name not in {
             "fp8",
             "mxfp8",
             "modelopt_fp8",
             "modelopt_fp4",
             "modelopt_mixed",
             "quark",
-        }:
+        } and not (allow_modelslim and quant_name == "modelslim"):
             return False
 
         source_projs = [
@@ -696,9 +754,12 @@ class Glm5NextLinearAttention(nn.Module):
                 "SGLANG_OPT_GLM53_KDA_PTPC_MODULES=o_proj needs a BF16 o_proj in the checkpoint"
             )
         # The checkpoint keeps these projections BF16; quantize them on load.
-        fp8_online_config = (
-            _KdaFp8Config(is_checkpoint_fp8_serialized=False) if fp8_modules else None
-        )
+        if not fp8_modules:
+            fp8_online_config = None
+        elif get_device().device == "npu":
+            fp8_online_config = _KdaNpuW8A8Int8Config()
+        else:
+            fp8_online_config = _KdaFp8Config(is_checkpoint_fp8_serialized=False)
         if self.do_fuse_qkvbfg:
             self.qkvb_sizes = [
                 projection_size,
@@ -1781,10 +1842,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
             "model.visual": "visual",
+            # HF transformers / compressed-tensors and ModelSlim checkpoints
+            # may nest f_a_proj / f_b_proj under a `.forget_gate.` submodule.
+            ".forget_gate.": ".",
             **(
                 {
                     # ModelSlim W8A8 checkpoint naming variants.
-                    ".forget_gate.": ".",
                     ".attn_hc.": ".hc_attn_",
                     ".ffn_hc.": ".hc_ffn_",
                 }
@@ -1805,6 +1868,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
     fall_back_to_pt_during_load = False
+
+    @classmethod
+    def _get_weights_mapper(
+        cls, quant_config: Optional[QuantizationConfig]
+    ) -> WeightsMapper:
+        if (
+            is_npu()
+            and getattr(quant_config, "requested_kv_cache_dtype", None) == "hif8"
+        ):
+            from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_hif8_per_tensor import (
+                HIF8_MLA_SCALE_MAPPER,
+            )
+
+            return cls.hf_to_sglang_mapper | HIF8_MLA_SCALE_MAPPER
+        return cls.hf_to_sglang_mapper
 
     def get_hidden_dim(self, module_name: str, layer_idx: int):
         if self.config.is_kda_layer(layer_idx):
@@ -1889,9 +1967,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.visual = None
         if not self.language_only and not should_skip_vision_tower(config):
+            vision_quant_config = resolve_vision_quant_config(
+                quant_config,
+                allow_serialized_fp8=True,
+                pass_through_other=True,
+                vision_name_mapper=VISION_ATTN_QKV_MAPPER,
+            )
             self.visual = Glm5NextVisionModel(
                 config.vision_config,
-                quant_config=quant_config,
+                quant_config=vision_quant_config,
                 prefix=add_prefix("visual", prefix),
                 use_data_parallel=self.use_data_parallel,
             )
@@ -1953,13 +2037,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         "ModelOpt FP4 keeps shared experts unquantized while routed "
                         "experts are quantized."
                     )
-        if get_parallel().moe_ep_size > 1:
+        striped = cls._striped_shared_fusion_requested()
+        if get_parallel().moe_ep_size > 1 and not striped:
             return (
                 "Shared experts fusion is not supported together with expert "
-                "parallelism yet."
+                "parallelism yet (SGLANG_HIP_GLM5_SHARED_EP_FUSION stripes it over "
+                "the EP ranks on gfx950)."
             )
 
         if _is_cuda:
+            if quant_config is not None and not quant_config.can_fuse_shared_expert():
+                return (
+                    "Quantization keeps shared experts at a higher precision than "
+                    "the routed experts, so they cannot be fused into the quantized "
+                    "routed-expert path."
+                )
             if _device_sm is not None and _device_sm < 80:
                 return "Shared experts fusion requires SM80 or newer GPUs."
             if get_moe_a2a_backend().is_deepep():
@@ -1976,7 +2068,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     "backend is enabled."
                 )
             parallel = get_parallel()
-            if (
+            if striped:
+                # one EP group over the whole TP group: every rank routes every row
+                if (
+                    parallel.tp_size not in (2, 4, 8)
+                    or parallel.moe_ep_size != parallel.tp_size
+                    or parallel.moe_tp_size != 1
+                    or get_exec().moe.ep_num_redundant_experts
+                    or get_exec().moe.ep_dispatch_algorithm is not None
+                    or not get_moe_runner_backend().is_aiter()
+                ):
+                    return (
+                        "Striped HIP shared experts fusion needs EP = TP in (2, 4, 8), "
+                        "the aiter MoE runner and no EPLB."
+                    )
+            elif (
                 parallel.tp_size not in (4, 8)
                 or parallel.moe_tp_size != parallel.tp_size
             ):
@@ -2075,6 +2181,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
             ) or not all(deep_compare(routed, cfg) for cfg in shared):
                 return reason
         return None
+
+    @staticmethod
+    def _striped_shared_fusion_requested() -> bool:
+        return (
+            not _is_cuda
+            and _use_aiter_gfx95
+            and envs.SGLANG_HIP_GLM5_SHARED_EP_FUSION.get()
+            and get_parallel().moe_ep_size > 1
+        )
+
+    @classmethod
+    def shared_experts_striped_ep_slots(cls, hf_config) -> bool:
+        """Under EP the fused shared expert is striped over the ranks (see
+        SharedExpertsConfig.striped_ep_slots); the gate above admits EP only then."""
+        return cls._striped_shared_fusion_requested()
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
@@ -2258,7 +2379,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
-        weights = Glm5NextForConditionalGeneration.hf_to_sglang_mapper.apply(weights)
+        mapper = Glm5NextForConditionalGeneration._get_weights_mapper(self.quant_config)
+        weights = mapper.apply(weights)
         if is_nextn:
             if hasattr(self.config, "num_nextn_predict_layers"):
                 num_nextn_layers = self.config.num_nextn_predict_layers
@@ -2424,6 +2546,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     is_expert_weight = True
                     name = name.replace(weight_name, param_name)
                     name = maybe_map_fp8_block_scale_name(name)
+                    if get_platform().is_sail and get_moe_a2a_backend().is_megamoe():
+                        name = resolve_expert_param_name(name, params_dict) or name
                     if name not in params_dict:
                         continue
                     param = params_dict[name]
@@ -2487,6 +2611,40 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         continue
 
                     name = maybe_map_fp8_block_scale_name(name)
+                    # if checkpoint stores fused QKV weight, split it into three parts
+                    if (
+                        ".qkv_proj." in name
+                        and name not in params_dict
+                        and (
+                            fused_name := name.replace(
+                                ".qkv_proj.", ".fused_qkvbfg_a_proj."
+                            )
+                        )
+                        in params_dict
+                    ):
+                        param = params_dict[fused_name]
+                        output_dim = param.output_dim
+                        proj = param.weight_loader.__self__
+                        _, tp_size = get_group_rank_size(proj.tp_group)
+                        expected_qkv_out = (
+                            sum(proj.output_partition_sizes[:3]) * tp_size
+                        )
+                        expected_shape = (
+                            (expected_qkv_out, proj.input_size)
+                            if output_dim == 0
+                            else (proj.input_size, expected_qkv_out)
+                        )
+                        if tuple(loaded_weight.shape) != expected_shape:
+                            raise ValueError(
+                                f"Packed QKV weight {name!r} has shape "
+                                f"{tuple(loaded_weight.shape)}, expected {expected_shape} "
+                                "for equal Q/K/V splits"
+                            )
+                        for shard_id, qkv_shard in enumerate(
+                            loaded_weight.chunk(3, dim=output_dim)
+                        ):
+                            param.weight_loader(param, qkv_shard, shard_id)
+                        continue
                     if name not in params_dict:
                         continue
 
@@ -2551,8 +2709,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
