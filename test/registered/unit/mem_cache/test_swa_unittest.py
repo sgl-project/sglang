@@ -1,10 +1,13 @@
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import patch
 
 import torch
+from triton import knobs
 
+from sglang.kernels.ops.memory.allocator import get_and_clear_swa_pages_kernel
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
@@ -22,7 +25,7 @@ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, cuda_sync_error
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd")
@@ -77,20 +80,6 @@ def _build_swa_allocator(
         req_to_token_pool=req_to_token_pool,
     )
     return allocator, req_to_token_pool
-
-
-def _sync_error(fn):
-    """The RuntimeError torch raises if `fn` synchronizes, or None."""
-    torch.cuda.synchronize()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
-        fn()
-    except RuntimeError as exc:
-        return exc
-    finally:
-        torch.cuda.set_sync_debug_mode("default")
-        torch.cuda.synchronize()
-    return None
 
 
 def _build_pure_swa_allocator(size_swa: int = 16):
@@ -175,14 +164,14 @@ class TestSWA(unittest.TestCase):
 
         # Gate on the pre-fix form: a detector blind to this sync class would pass
         # the assert below no matter how the mapping is cleared.
-        pre_fix_error = _sync_error(
+        pre_fix_error = cuda_sync_error(
             lambda: mapping.__setitem__(full_indices.to(torch.int64), 0)
         )
         if pre_fix_error is None:
             self.skipTest("sync debug mode does not flag a blocking H2D copy here")
 
         self.assertIsNone(
-            _sync_error(lambda: allocator.clear_full_to_swa_mapping(full_indices))
+            cuda_sync_error(lambda: allocator.clear_full_to_swa_mapping(full_indices))
         )
 
     def test_free_swa_group_owns_deferred_indices(self):
@@ -574,16 +563,16 @@ class TestSWAPeerMappedContract(CustomTestCase):
 
         # Gate on the pre-fix form: a detector blind to this sync class would pass
         # the asserts below no matter how free_swa derives the pages.
-        if _sync_error(lambda: torch.unique(first // ps)) is None:
+        if cuda_sync_error(lambda: torch.unique(first // ps)) is None:
             self.skipTest("sync debug mode does not flag a data-dependent shape here")
 
         with self._strict():
             self.assertIsNone(
-                _sync_error(
+                cuda_sync_error(
                     lambda: allocator.free_swa_segment(first[: 3 * ps - 1], start_pos=0)
                 )
             )
-            self.assertIsNone(_sync_error(lambda: grouped(second[: 2 * ps - 1])))
+            self.assertIsNone(cuda_sync_error(lambda: grouped(second[: 2 * ps - 1])))
 
     def test_free_swa_flags_a_slot_whose_peer_is_already_gone(self):
         allocator, _ = _build_swa_allocator()
@@ -610,11 +599,11 @@ class TestSWAPeerMappedContract(CustomTestCase):
         # Gate on the pre-fix form: a detector blind to this sync class would pass
         # the assert below no matter how free_swa reads the mapping.
         peers = mapping[indices]
-        if _sync_error(lambda: peers[peers > 0]) is None:
+        if cuda_sync_error(lambda: peers[peers > 0]) is None:
             self.skipTest("sync debug mode does not flag a data-dependent shape here")
 
         with self._strict():
-            self.assertIsNone(_sync_error(lambda: allocator.free_swa(indices)))
+            self.assertIsNone(cuda_sync_error(lambda: allocator.free_swa(indices)))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "paged allocation kernels need CUDA")
@@ -717,7 +706,7 @@ class TestSWAReqRingFree(CustomTestCase):
     def test_swa_only_frees_do_not_synchronize(self):
         allocator, indices = self._allocated_ring()
         peers = allocator.full_to_swa_index_mapping[indices]
-        if _sync_error(lambda: peers[peers > 0]) is None:
+        if cuda_sync_error(lambda: peers[peers > 0]) is None:
             self.skipTest("sync debug mode does not flag a data-dependent shape here")
 
         with envs.SGLANG_INVARIANT_CHECK.override(int(InvariantCheckLevel.STRICT)):
@@ -725,14 +714,16 @@ class TestSWAReqRingFree(CustomTestCase):
                 with self.subTest(grouped=grouped):
                     if grouped:
                         allocator.free_group_begin()
-                    self.assertIsNone(_sync_error(lambda: allocator.free_swa(indices)))
                     self.assertIsNone(
-                        _sync_error(
+                        cuda_sync_error(lambda: allocator.free_swa(indices))
+                    )
+                    self.assertIsNone(
+                        cuda_sync_error(
                             lambda: allocator.free_swa_segment(indices, start_pos=0)
                         )
                     )
                     if grouped:
-                        self.assertIsNone(_sync_error(allocator.free_group_end))
+                        self.assertIsNone(cuda_sync_error(allocator.free_group_end))
 
 
 class TestSWAPageRepsFree(CustomTestCase):
@@ -825,6 +816,49 @@ class TestSWAPageRepsFree(CustomTestCase):
                     ),
                 ):
                     allocator.free_swa_segment(full_indices[:num_tokens], start_pos=0)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and hasattr(getattr(knobs, "compilation", None), "listener"),
+        "needs CUDA and Triton's compilation listener",
+    )
+    def test_segment_free_compiles_nothing_after_init(self):
+        # The listener sees every compile and every load from Triton's disk cache.
+        compiles = []
+        previous = knobs.compilation.listener
+
+        def listener(*, src, **kwargs):
+            if src.name == get_and_clear_swa_pages_kernel.__name__:
+                compiles.append(src.name)
+
+        knobs.compilation.listener = listener
+        self.addCleanup(setattr, knobs.compilation, "listener", previous)
+        # Earlier tests in this process may have compiled the variants already.
+        get_and_clear_swa_pages_kernel.device_caches.clear()
+
+        for page_size in (1, self.PS):
+            compiles.clear()
+            allocator, _ = _build_swa_allocator(page_size=page_size)
+            self.assertTrue(compiles, "allocator init did not compile the kernel")
+            for dtype, step in itertools.product((torch.int32, torch.int64), (1, 2)):
+                with self.subTest(page_size=page_size, dtype=dtype, step=step):
+                    compiles.clear()
+                    full_indices = _swa_alloc(allocator, 2 * page_size)
+                    indices = torch.empty(
+                        full_indices.numel() * step,
+                        dtype=dtype,
+                        device=full_indices.device,
+                    )[::step]
+                    indices.copy_(full_indices)
+
+                    allocator.free_segment(indices, start_pos=0)
+
+                    self.assertTrue(
+                        torch.all(
+                            allocator.full_to_swa_index_mapping[full_indices] == 0
+                        )
+                    )
+                    self.assertEqual(compiles, [])
 
     def test_segment_free_releases_the_mapped_pages_for_every_tail(self):
         ps = self.PS

@@ -21,7 +21,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_borrow_largest_run,
 )
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils.device import async_d2h, is_pin_memory_available
+from sglang.srt.utils.device import async_d2h, async_h2d, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessorOutput
@@ -53,6 +53,8 @@ class LogprobResult:
     token_ids_logprobs_val: Optional[List] = None
     token_ids_logprobs_idx: Optional[List] = None
     input_copy_done: Optional[torch.cuda.Event] = None
+    # Per sequence, additional columns over the same prompt positions as the top-k.
+    input_logprob_columns: Optional[List[dict[str, List[torch.Tensor]]]] = None
 
     def write_input_to(self, logits_output: LogitsProcessorOutput) -> None:
         if self.token_logprobs is not None:
@@ -61,6 +63,7 @@ class LogprobResult:
             logits_output.input_top_logprobs_val = self.top_logprobs_val
             logits_output.input_top_logprobs_idx = self.top_logprobs_idx
             logits_output.input_top_logprobs_weights = self.top_logprobs_weights
+            logits_output.input_logprob_columns = self.input_logprob_columns
         if self.token_ids_logprobs_val is not None:
             logits_output.input_token_ids_logprobs_val = self.token_ids_logprobs_val
             logits_output.input_token_ids_logprobs_idx = self.token_ids_logprobs_idx
@@ -107,9 +110,11 @@ def get_top_logprobs_raw(
     stage: LogprobStage,
     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None,
     no_copy_to_cpu: bool = False,
+    log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ):
-    max_k = max(top_logprobs_nums)
-    values, indices = logprobs.topk(max_k, dim=-1)
+    values, indices = _top_logprobs(
+        logprobs, max(top_logprobs_nums), log_normalizer, None
+    )
     if not no_copy_to_cpu:
         values = values.tolist()
         indices = indices.tolist()
@@ -149,6 +154,22 @@ def get_top_logprobs(
     )
 
 
+def gather_token_id_logprobs(
+    logprobs: torch.Tensor,
+    token_ids: List[int],
+    start: int,
+    end: int,
+    log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+) -> torch.Tensor:
+    """Gather one request's columns, normalizing only those if given raw logits."""
+    index = async_h2d(token_ids, dtype=torch.long, device=logprobs.device)
+    rows = logprobs[start:end, index]
+    if log_normalizer is not None:
+        row_max, row_log_sum = log_normalizer
+        rows = (rows.float() - row_max[start:end, None]) - row_log_sum[start:end, None]
+    return rows
+
+
 def get_token_ids_logprobs_raw(
     logprobs: torch.Tensor,
     token_ids_logprobs_list: List[Optional[List[int]]],
@@ -157,7 +178,6 @@ def get_token_ids_logprobs_raw(
     no_copy_to_cpu: bool = False,
 ):
     vals, idxs = [], []
-    pin_memory = is_pin_memory_available(logprobs.device)
     if stage == LogprobStage.DECODE:
         for i, token_ids in enumerate(token_ids_logprobs_list):
             if token_ids is None:
@@ -166,9 +186,9 @@ def get_token_ids_logprobs_raw(
                 row = logprobs.new_empty((0,))
                 token_ids = []
             else:
-                token_ids_tensor = torch.tensor(
-                    token_ids, dtype=torch.long, pin_memory=pin_memory
-                ).to(logprobs.device, non_blocking=True)
+                token_ids_tensor = async_h2d(
+                    token_ids, dtype=torch.long, device=logprobs.device
+                )
                 row = logprobs[i, token_ids_tensor]
             vals.append(row if no_copy_to_cpu else row.tolist())
             idxs.append(token_ids)
@@ -187,10 +207,9 @@ def get_token_ids_logprobs_raw(
                 idxs.append([])
                 pt += pruned_len
                 continue
-            token_ids_tensor = torch.tensor(
-                token_ids, dtype=torch.long, pin_memory=pin_memory
-            ).to(logprobs.device, non_blocking=True)
-            pos_logprobs = logprobs[pt : pt + pruned_len, token_ids_tensor]
+            pos_logprobs = gather_token_id_logprobs(
+                logprobs, token_ids, pt, pt + pruned_len
+            )
             vals.append(pos_logprobs if no_copy_to_cpu else pos_logprobs.tolist())
             idxs.append([token_ids for _ in range(pruned_len)])
             pt += pruned_len
@@ -270,8 +289,11 @@ def get_top_logprobs_chunk(
         log_normalizer: Per-row (max, logsumexp - max) of the logits
         precomputed_topk: (raw fp32 top values, indices) from the fused
             logsumexp+top-k kernel, sorted with lowest-index tie-breaking
-        copy_to_pinned_cpu: Copy gathered results to pinned CPU spans;
-            finalize_input_logprobs converts them to rows after the copy completes.
+        copy_to_pinned_cpu: Copy gathered results to pinned CPU spans
+            asynchronously; otherwise copy them to CPU spans now. Either way
+            each sequence gets one ``[rows, k]`` span per chunk, which
+            finalize_input_logprobs converts to rows for the requests that
+            take rows.
         candidates: Final (values, token ids) of every row, at least
             max(top_k_nums) wide, emitted in place of the top-k
 
@@ -285,14 +307,16 @@ def get_top_logprobs_chunk(
         values_tensor, indices_tensor = _top_logprobs(
             logprobs, max(top_k_nums), log_normalizer, precomputed_topk
         )
+    # Token ids fit int32, the flat arrays' dtype: narrowed here, on the
+    # device, they copy at half the size and need no host pass.
+    indices_tensor = indices_tensor.to(torch.int32)
     if copy_to_pinned_cpu:
         values = async_d2h(values_tensor)
         indices = async_d2h(indices_tensor)
-        rows_avail = values.shape[0]
     else:
-        values = values_tensor.tolist()
-        indices = indices_tensor.tolist()
-        rows_avail = len(values)
+        values = values_tensor.cpu()
+        indices = indices_tensor.cpu()
+    rows_avail = values.shape[0]
 
     next_split_pruned_len = 0
     chunk_rows = _chunk_rows(pruned_lens, split_pruned_len, rows_avail)
@@ -307,14 +331,10 @@ def get_top_logprobs_chunk(
         if hi - lo < pruned_len - done:
             next_split_pruned_len = done + hi - lo
 
-        # Get the top-k logprobs
-        if copy_to_pinned_cpu:
-            # Keep one span per sequence to avoid per-row tensor slicing.
-            val = [values[lo:hi, :k]] if hi > lo else []
-            idx = [indices[lo:hi, :k]] if hi > lo else []
-        else:
-            val = [row[:k] for row in values[lo:hi]]
-            idx = [row[:k] for row in indices[lo:hi]]
+        # One span per sequence: no per-row work here, and none at all for a
+        # request whose rows the scheduler assembles as arrays.
+        val = [values[lo:hi, :k]] if hi > lo else []
+        idx = [indices[lo:hi, :k]] if hi > lo else []
 
         # Append or extend based on whether the sequence was split across chunks
         # Split-sequence continuations extend; everyone else owns a fresh
@@ -404,8 +424,6 @@ def get_token_ids_logprobs_chunk(
         int: Number of remaining tokens to process in next chunk
     """
     # Empty chunks still walk the slice to emit placeholder entries.
-    if log_normalizer is not None:
-        row_max, row_log_sum = log_normalizer
     pt = 0
     next_split_pruned_len = 0
     for n, (token_ids, pruned_len) in enumerate(
@@ -447,11 +465,9 @@ def get_token_ids_logprobs_chunk(
                     val.extend(span.tolist())
                 idx.extend(wanted)
         elif token_ids is not None and available_len > 0:
-            rows = logprobs[pt : pt + available_len, token_ids]
-            if log_normalizer is not None:
-                rows = (
-                    rows.float() - row_max[pt : pt + available_len, None]
-                ) - row_log_sum[pt : pt + available_len, None]
+            rows = gather_token_id_logprobs(
+                logprobs, token_ids, pt, pt + available_len, log_normalizer
+            )
             if copy_to_pinned_cpu:
                 val.append(async_d2h(rows))
             else:
@@ -474,33 +490,14 @@ def get_token_ids_logprobs_chunk(
 def compute_spec_logprobs(
     batch: ScheduleBatch,
     logits_output: LogitsProcessorOutput,
-    predict: torch.Tensor,
-    *,
-    accept_index: Optional[torch.Tensor] = None,
-    chain_stride: Optional[int] = None,
+    gathered_logits: torch.Tensor,
+    accept_tokens: torch.Tensor,
+    width: int,
 ):
-    assert (accept_index is None) != (chain_stride is None), (
-        "pass exactly one of accept_index / chain_stride"
-    )
-
+    """The logprobs of a verify's accepted tokens, into ``logits_output``:
+    ``gathered_logits`` [bs * width, vocab] holds the logits row of each
+    token in ``accept_tokens`` [bs * width]."""
     bs = len(batch.seq_lens)
-    next_token_logits = logits_output.next_token_logits
-
-    if accept_index is not None:
-        max_accept = accept_index.shape[1]
-        flat_accept_idx = accept_index.long().reshape(-1)
-        gathered_logits = next_token_logits[flat_accept_idx]
-        accepted_token_ids = predict[flat_accept_idx]
-    else:
-        max_accept = chain_stride
-        # Guards the layout contract the identity gather rests on: out token
-        # (b, j) must come from logits row b * stride + j.
-        assert next_token_logits.shape[0] == bs * max_accept, (
-            f"chain layout expects {bs * max_accept} logits rows, got "
-            f"{next_token_logits.shape[0]}"
-        )
-        gathered_logits = next_token_logits
-        accepted_token_ids = predict
 
     if (
         batch.sampling_info.facts.all_greedy
@@ -510,7 +507,7 @@ def compute_spec_logprobs(
     else:
         temperatures = torch.repeat_interleave(
             batch.sampling_info.temperatures,
-            max_accept,
+            width,
             dim=0,
         )
         gathered_logprobs = torch.nn.functional.log_softmax(
@@ -519,12 +516,12 @@ def compute_spec_logprobs(
     gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
 
     logits_output.next_token_logprobs = gathered_logprobs.gather(
-        1, accepted_token_ids.long().view(-1, 1)
-    ).view(bs, max_accept)
+        1, accept_tokens.long().view(-1, 1)
+    ).view(bs, width)
 
     top_k = batch.top_logprobs_nums[0] if batch.top_logprobs_nums else 0
     if top_k > 0 and all(x == top_k for x in batch.top_logprobs_nums):
-        # Every row asks for the same k: one [bs * max_accept, k] pair, so the
+        # Every row asks for the same k: one [bs * width, k] pair, so the
         # result is copied to the host and converted to lists once per step
         # instead of once per row.
         (
@@ -533,7 +530,7 @@ def compute_spec_logprobs(
         ) = gathered_logprobs.topk(top_k, dim=-1)
     elif batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums):
         top_logprobs_nums_expanded = [
-            num for num in batch.top_logprobs_nums for _ in range(max_accept)
+            num for num in batch.top_logprobs_nums for _ in range(width)
         ]
         (
             logits_output.next_token_top_logprobs_val,
@@ -546,7 +543,7 @@ def compute_spec_logprobs(
         x is not None for x in batch.token_ids_logprobs
     ):
         token_ids_logprobs_expanded = [
-            ids for ids in batch.token_ids_logprobs for _ in range(max_accept)
+            ids for ids in batch.token_ids_logprobs for _ in range(width)
         ]
         (
             logits_output.next_token_token_ids_logprobs_val,
@@ -587,19 +584,13 @@ class InputLogprobProcessor:
     ):
         self.vocab_size = vocab_size
         self.chunking_group = chunking_group
-        # enable chunked logprobs processing
-        self.enable_logprobs_chunk = envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
-        # chunk size for logprobs processing
         self.logprobs_chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
         # Compute input logprobs from logits + logsumexp, skipping the
         # full-vocab log-softmax materialization. Deterministic inference
         # keeps the exact log_softmax path: the fused logsumexp reduces in a
         # different order, which breaks the prefill/decode logprob
         # bit-identity that mode guarantees.
-        self.enable_fast_input_logprobs = (
-            envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.get()
-            and not _deterministic_inference_enabled()
-        )
+        self.enable_fast_input_logprobs = not _deterministic_inference_enabled()
 
     def forward(
         self,
@@ -611,24 +602,29 @@ class InputLogprobProcessor:
         get_logits_fn: Callable,
         logits_metadata: LogitsMetadata,
         skip_chunking_for_dp_attn: bool = False,
+        lm_head_scratch_bytes: Tuple[int, int] = (0, 0),
     ) -> Tuple[LogprobResult, torch.Tensor]:
+        """``lm_head_scratch_bytes``: (per call, per row) bytes ``get_logits_fn``
+        allocates beside its logits, such as a cast copy of the LM-head weight."""
         # Non-chunked = one chunk covering every row. DP-attention must stay
         # single-chunk: the collective schedule cannot depend on per-rank rows.
-        if (
-            not self.enable_logprobs_chunk
-            or pruned_states.shape[0] <= self.logprobs_chunk_size
-            or skip_chunking_for_dp_attn
-        ):
+        chunk_size = self.logprobs_chunk_size
+        if skip_chunking_for_dp_attn or not 0 < chunk_size < pruned_states.shape[0]:
             chunk_size = max(pruned_states.shape[0], 1)
-        else:
-            chunk_size = self.logprobs_chunk_size
 
         borrow_logprob_memory = False
         if pruned_states.is_cuda:
-            borrow_logprob_memory = self._can_borrow_logprob_memory(
-                chunk_size=chunk_size,
-                borrow_logits=not skip_chunking_for_dp_attn,
-            )
+            selectors = logits_metadata.input_candidate_selectors
+            if selectors and any(self.keeps_input_topk(s) for s in selectors):
+                # Supplemental kernels own additional workspace outside the stock fit
+                # estimate. A zero local capacity keeps all peers on the ordinary pool.
+                borrow_logprob_memory = self._logprob_chunk_fits(0, chunk_size)
+            else:
+                borrow_logprob_memory = self._can_borrow_logprob_memory(
+                    chunk_size=chunk_size,
+                    borrow_logits=not skip_chunking_for_dp_attn,
+                    lm_head_scratch_bytes=lm_head_scratch_bytes,
+                )
 
         return self._forward_by_chunk(
             pruned_states,
@@ -649,6 +645,7 @@ class InputLogprobProcessor:
         self,
         chunk_size: int,
         borrow_logits: bool,
+        lm_head_scratch_bytes: Tuple[int, int] = (0, 0),
     ) -> bool:
         """Borrow only when the planned chunk fits on every TP rank.
 
@@ -661,7 +658,11 @@ class InputLogprobProcessor:
         matrices_per_chunk = (
             3 if borrow_logits else (1 if self.enable_fast_input_logprobs else 2)
         )
-        bytes_per_row = matrices_per_chunk * self.vocab_size * 4
+        # The LM head's own copies share the borrow scope with the logits.
+        scratch_bytes, scratch_bytes_per_row = (
+            lm_head_scratch_bytes if borrow_logits else (0, 0)
+        )
+        bytes_per_row = matrices_per_chunk * self.vocab_size * 4 + scratch_bytes_per_row
 
         # NCCL's symmetric allocator owns its collective buffers, so they
         # cannot be counted as borrowed storage.
@@ -670,7 +671,13 @@ class InputLogprobProcessor:
             if borrow_logits and is_symmetric_memory_enabled()
             else graph_pool_borrow_largest_run()
         )
-        fit_rows = max(0, free_run - _GRAPH_POOL_BORROW_SLACK_BYTES) // bytes_per_row
+        fit_rows = (
+            max(0, free_run - _GRAPH_POOL_BORROW_SLACK_BYTES - scratch_bytes)
+            // bytes_per_row
+        )
+        return self._logprob_chunk_fits(fit_rows, chunk_size)
+
+    def _logprob_chunk_fits(self, fit_rows: int, chunk_size: int) -> bool:
         if self.chunking_group is not None:
             capacity = torch.tensor(fit_rows, dtype=torch.int64, device="cpu")
             torch.distributed.all_reduce(
@@ -715,6 +722,15 @@ class InputLogprobProcessor:
             f"got {selector!r}"
         )
 
+    def keeps_input_topk(self, selector: Any) -> bool:
+        """Whether a selector requests extra columns alongside the ordinary exact head."""
+        return False
+
+    def input_candidate_columns(
+        self, selector, logits, head_ids, first_position, log_normalizer
+    ) -> dict[str, torch.Tensor]:
+        raise NotImplementedError(f"Unsupported input logprob columns: {selector!r}")
+
     def _select_chunk_candidates(
         self,
         logprobs: torch.Tensor,
@@ -726,6 +742,7 @@ class InputLogprobProcessor:
         precomputed_topk: Optional[Tuple[torch.Tensor, torch.Tensor]],
         weight_spans: List[List[torch.Tensor]],
         copy_to_pinned_cpu: bool,
+        column_spans: Optional[List[dict[str, List[torch.Tensor]]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """The (values, token ids) of a chunk's rows, as wide as the largest
         top_logprobs_num of the requests of ``chunk_slice``: the
@@ -763,6 +780,19 @@ class InputLogprobProcessor:
                 + done
                 + 1
             )
+            if self.keeps_input_topk(selectors[n]):
+                assert column_spans is not None
+                columns = self.input_candidate_columns(
+                    selectors[n],
+                    logprobs[lo:hi],
+                    indices[lo:hi, :k],
+                    first_position,
+                    row_normalizer,
+                )
+                for name, tensor in columns.items():
+                    span = async_d2h(tensor) if copy_to_pinned_cpu else tensor.cpu()
+                    column_spans[n].setdefault(name, []).append(span)
+                continue
             row_values, row_indices, row_weights = self.select_input_candidates(
                 selectors[n],
                 logprobs[lo:hi],
@@ -817,11 +847,15 @@ class InputLogprobProcessor:
         selectors = logits_metadata.input_candidate_selectors
         plain_top_k_nums = logits_metadata.top_logprobs_nums
         top_logprobs_weights = None
+        column_spans = None
         if selectors is not None:
             plain_top_k_nums = [
-                0 if s is not None else k for k, s in zip(plain_top_k_nums, selectors)
+                k if s is None or self.keeps_input_topk(s) else 0
+                for k, s in zip(plain_top_k_nums, selectors)
             ]
             top_logprobs_weights = [[] for _ in selectors]
+            if any(self.keeps_input_topk(s) for s in selectors):
+                column_spans = [{} for _ in selectors]
 
         # If a single sequence is split into multiple chunks, we need to keep track
         # of the pruned length of the sequences in the previous chunks.
@@ -960,6 +994,7 @@ class InputLogprobProcessor:
                             chunk_precomputed_topk,
                             top_logprobs_weights,
                             copy_to_pinned_cpu=borrow_logprob_memory,
+                            column_spans=column_spans,
                         )
                     split_len_topk = get_top_logprobs_chunk(
                         chunk_logprobs,
@@ -1032,6 +1067,7 @@ class InputLogprobProcessor:
                 top_logprobs_val=top_logprobs_val,
                 top_logprobs_idx=top_logprobs_idx,
                 top_logprobs_weights=top_logprobs_weights,
+                input_logprob_columns=column_spans,
                 token_ids_logprobs_val=token_ids_logprobs_val,
                 token_ids_logprobs_idx=token_ids_logprobs_idx,
                 input_copy_done=input_copy_done,

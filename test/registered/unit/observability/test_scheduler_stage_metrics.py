@@ -15,7 +15,7 @@ from sglang.srt.utils.device_timer import DeviceTimer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestSchedulerStageMetricsRecorder(CustomTestCase):
@@ -123,9 +123,14 @@ class TestSchedulerStageMetricsRecorder(CustomTestCase):
         start.elapsed_time.return_value = 2.0
         next_start.elapsed_time.return_value = 3.0
         with patch(
-            "sglang.srt.utils.device_timer.torch.cuda.Event",
-            side_effect=[start, end, next_start, next_end],
-        ):
+            "sglang.srt.utils.device_timer.torch.get_device_module"
+        ) as get_device_module:
+            get_device_module.return_value.Event.side_effect = [
+                start,
+                end,
+                next_start,
+                next_end,
+            ]
             self.assertFalse(timer.is_active())
             with timer.wrap(metadata={"category": "extend"}):
                 self.assertFalse(timer.is_active())  # Queued, not started.

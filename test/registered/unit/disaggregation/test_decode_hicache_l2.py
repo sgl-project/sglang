@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.decode import DecodeRequest
@@ -36,11 +35,10 @@ from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 from sglang.test.tree_slots import tree_slots_of
 
-# The TP case spawns two gloo workers that each re-import torch and sglang.
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 
 class _Event:
@@ -158,9 +156,8 @@ class TestDecodeHiCacheL2(CustomTestCase):
 
     def _insert(self, length):
         key = RadixKey(self.tokens[:length])
-        slots = self.allocator.alloc(length)
-        result = self.cache.insert(InsertParams(key=key, value=slots))
-        self.allocator.free(slots[: result.prefix_len])
+        # The cache frees the duplicate prefix of the inserted value itself.
+        self.cache.insert(InsertParams(key=key, value=self.allocator.alloc(length)))
         return self.cache.match_prefix(MatchPrefixParams(key=key)).last_device_node
 
     def _backup(self, node):
@@ -304,7 +301,7 @@ class TestDecodeHiCacheL2(CustomTestCase):
 
     def test_tp_restore_readiness_is_synchronized_by_transfer_poll(self):
         with tempfile.TemporaryDirectory() as directory:
-            mp.spawn(_tp_restore_worker, args=(directory + "/store",), nprocs=2)
+            fork_ranks(_tp_restore_worker, args=(directory + "/store",), nprocs=2)
 
 
 def _tp_restore_worker(rank, store):
