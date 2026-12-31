@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
@@ -24,6 +24,10 @@ class K31DecodeGraphVariants:
         if lengths is None or lengths.numel() == 0:
             return "sparse"
         return "dense" if int(lengths.max()) <= 2048 else "sparse"
+
+    def select_for_max_seq_len(self, max_seq_len):
+        # Decode variants: no target verify stages early with them.
+        return None
 
 
 class K31DecodeHostBinding:

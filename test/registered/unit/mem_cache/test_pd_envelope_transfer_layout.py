@@ -28,7 +28,7 @@ from sglang.srt.mem_cache.layout.token_major import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _entry_bytes(row_bytes_per_layer, layer_num):
@@ -94,14 +94,9 @@ class TestMHAEnvelopeTransferAddressing(CustomTestCase):
     locally.
     """
 
-    def test_page_envelope_matches_per_layer_views(self):
-        layer_num, page_size, head_num, head_dim, num_pages = 3, 4, 2, 8, 6
-        store_dtype = torch.bfloat16
-        row_bytes = head_num * head_dim * store_dtype.itemsize
-        entry_bytes = _entry_bytes(2 * row_bytes, layer_num)
-        page_bytes = page_size * entry_bytes
-        self.assertEqual(page_bytes, page_size * 2 * layer_num * row_bytes)
-
+    def _make_kv_views(
+        self, layer_num, row_shape, dtype, row_bytes, entry_bytes, num_slots, num_bytes
+    ):
         layout = DenseEntryLayout(
             entry_bytes=entry_bytes,
             parts=(
@@ -110,29 +105,48 @@ class TestMHAEnvelopeTransferAddressing(CustomTestCase):
                     offset_bytes=0,
                     layer_stride_bytes=2 * row_bytes,
                     layer_num=layer_num,
-                    row_shape=(head_num, head_dim),
-                    dtype=store_dtype,
+                    row_shape=row_shape,
+                    dtype=dtype,
                 ),
                 DensePart(
                     name="v",
                     offset_bytes=row_bytes,
                     layer_stride_bytes=2 * row_bytes,
                     layer_num=layer_num,
-                    row_shape=(head_num, head_dim),
-                    dtype=store_dtype,
+                    row_shape=row_shape,
+                    dtype=dtype,
                 ),
             ),
         )
-        raw = torch.zeros(num_pages * page_bytes, dtype=torch.uint8)
+        raw = torch.zeros(num_bytes, dtype=torch.uint8)
         k_views, v_views = (
             build_dense_views(
                 raw,
                 layout=layout,
                 part_name=name,
-                num_slots=num_pages * page_size,
+                num_slots=num_slots,
                 anchor_bytes=0,
             )
             for name in ("k", "v")
+        )
+        return raw, k_views, v_views
+
+    def test_page_envelope_matches_per_layer_views(self):
+        layer_num, page_size, head_num, head_dim, num_pages = 3, 4, 2, 8, 6
+        store_dtype = torch.bfloat16
+        row_bytes = head_num * head_dim * store_dtype.itemsize
+        entry_bytes = _entry_bytes(2 * row_bytes, layer_num)
+        page_bytes = page_size * entry_bytes
+        self.assertEqual(page_bytes, page_size * 2 * layer_num * row_bytes)
+
+        raw, k_views, v_views = self._make_kv_views(
+            layer_num,
+            (head_num, head_dim),
+            store_dtype,
+            row_bytes,
+            entry_bytes,
+            num_slots=num_pages * page_size,
+            num_bytes=num_pages * page_bytes,
         )
 
         for page in range(num_pages):
@@ -166,37 +180,14 @@ class TestMHAEnvelopeTransferAddressing(CustomTestCase):
         row_bytes = head_num * head_dim * store_dtype.itemsize
         entry_bytes = _entry_bytes(2 * row_bytes, layer_num)
         page_bytes = page_size * entry_bytes
-        layout = DenseEntryLayout(
-            entry_bytes=entry_bytes,
-            parts=(
-                DensePart(
-                    name="k",
-                    offset_bytes=0,
-                    layer_stride_bytes=2 * row_bytes,
-                    layer_num=layer_num,
-                    row_shape=(head_num, head_dim),
-                    dtype=store_dtype,
-                ),
-                DensePart(
-                    name="v",
-                    offset_bytes=row_bytes,
-                    layer_stride_bytes=2 * row_bytes,
-                    layer_num=layer_num,
-                    row_shape=(head_num, head_dim),
-                    dtype=store_dtype,
-                ),
-            ),
-        )
-        raw = torch.zeros(num_pages * page_bytes, dtype=torch.uint8)
-        k_views, v_views = (
-            build_dense_views(
-                raw,
-                layout=layout,
-                part_name=name,
-                num_slots=num_pages * page_size,
-                anchor_bytes=0,
-            )
-            for name in ("k", "v")
+        raw, k_views, v_views = self._make_kv_views(
+            layer_num,
+            (head_num, head_dim),
+            store_dtype,
+            row_bytes,
+            entry_bytes,
+            num_slots=num_pages * page_size,
+            num_bytes=num_pages * page_bytes,
         )
         # Distinct content in source page 1, every layer, K and V.
         for layer in range(layer_num):

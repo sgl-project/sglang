@@ -338,7 +338,8 @@ struct MegaMoEPreDispatchKernel {
     int32_t* shared_sf_ptr = nullptr;
     uint64_t shared_sf_stride = 0;
     if constexpr (kWriteSharedSF) {
-      RuntimeCheck(kGroupSize == 32, "shared MegaMoE scales require group_size=32");
+      RuntimeCheck(
+          kGroupSize == 32 || kGroupSize == 128, "shared MegaMoE scales require group_size 32 (MX) or 128 (blockwise)");
       RuntimeCheck(shared_block_m > 0, "shared_block_m must be positive");
       auto S = SymbolicSize{"shared_sf_rows"};
       const auto sf = shared_x_sf.value();

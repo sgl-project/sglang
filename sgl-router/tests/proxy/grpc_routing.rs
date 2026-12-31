@@ -5,9 +5,8 @@
 //! engine's own RPC.
 
 use crate::common::cache_aware_fixture;
-use axum::http::{Request as HttpRequest, Response as HttpResponse};
-use futures::future::{ready, BoxFuture, Ready};
-use futures::stream::{self, BoxStream, StreamExt};
+use crate::common::grpc_engine::{MockEngine, Replies};
+use futures::stream::{self, StreamExt};
 use serde_json::json;
 use sgl_router::config::PolicyKind;
 use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
@@ -24,130 +23,10 @@ use sglang_api_types::api::v1::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::body::Body as GrpcBody;
-use tonic::server::{Grpc, NamedService, ServerStreamingService, UnaryService};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
-use tonic_prost::ProstCodec;
-
-type Replies<T> = BoxStream<'static, Result<T, Status>>;
-type Handler =
-    Arc<dyn Fn(HttpRequest<GrpcBody>) -> BoxFuture<'static, HttpResponse<GrpcBody>> + Send + Sync>;
-
-/// An engine serving the RPCs it is given, by method name.
-#[derive(Clone, Default)]
-struct MockEngine(HashMap<&'static str, Handler>);
-
-/// Adapts a closure to a tonic service; records nothing itself.
-struct Svc<F>(Arc<F>);
-
-impl<Req, Rep, F> ServerStreamingService<Req> for Svc<F>
-where
-    F: Fn(tonic::Request<Req>) -> Replies<Rep> + Send + Sync + 'static,
-    Rep: Send + 'static,
-{
-    type Response = Rep;
-    type ResponseStream = Replies<Rep>;
-    type Future = Ready<Result<tonic::Response<Replies<Rep>>, Status>>;
-
-    fn call(&mut self, request: tonic::Request<Req>) -> Self::Future {
-        ready(Ok(tonic::Response::new((self.0)(request))))
-    }
-}
-
-struct Unary<F>(Arc<F>);
-
-impl<Req, Rep, F> UnaryService<Req> for Unary<F>
-where
-    F: Fn(Req) -> Rep + Send + Sync + 'static,
-{
-    type Response = Rep;
-    type Future = Ready<Result<tonic::Response<Rep>, Status>>;
-
-    fn call(&mut self, request: tonic::Request<Req>) -> Self::Future {
-        ready(Ok(tonic::Response::new((self.0)(request.into_inner()))))
-    }
-}
-
-impl MockEngine {
-    fn stream<Req, Rep>(
-        mut self,
-        method: &'static str,
-        reply: impl Fn(tonic::Request<Req>) -> Replies<Rep> + Send + Sync + 'static,
-    ) -> Self
-    where
-        Req: prost::Message + Default + Send + 'static,
-        Rep: prost::Message + Send + 'static,
-    {
-        let reply = Arc::new(reply);
-        let handler: Handler = Arc::new(move |request| {
-            let svc = Svc(Arc::clone(&reply));
-            Box::pin(async move {
-                let codec = ProstCodec::<Rep, Req>::default();
-                Grpc::new(codec).server_streaming(svc, request).await
-            })
-        });
-        self.0.insert(method, handler);
-        self
-    }
-
-    fn unary<Req, Rep>(
-        mut self,
-        method: &'static str,
-        reply: impl Fn(Req) -> Rep + Send + Sync + 'static,
-    ) -> Self
-    where
-        Req: prost::Message + Default + Send + 'static,
-        Rep: prost::Message + Send + 'static,
-    {
-        let reply = Arc::new(reply);
-        let handler: Handler = Arc::new(move |request| {
-            let svc = Unary(Arc::clone(&reply));
-            Box::pin(async move {
-                let codec = ProstCodec::<Rep, Req>::default();
-                Grpc::new(codec).unary(svc, request).await
-            })
-        });
-        self.0.insert(method, handler);
-        self
-    }
-
-    /// Serve on 127.0.0.1 and return the port.
-    async fn start(self) -> u16 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tonic::transport::Server::builder().add_service(self);
-        tokio::spawn(server.serve_with_incoming(TcpListenerStream::new(listener)));
-        port
-    }
-}
-
-impl NamedService for MockEngine {
-    const NAME: &'static str = "sglang.api.v1.SglangService";
-}
-
-impl tower::Service<HttpRequest<GrpcBody>> for MockEngine {
-    type Response = HttpResponse<GrpcBody>;
-    type Error = std::convert::Infallible;
-    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, request: HttpRequest<GrpcBody>) -> Self::Future {
-        let method = request.uri().path().rsplit('/').next().unwrap_or_default();
-        let Some(handler) = self.0.get(method).cloned() else {
-            return Box::pin(async {
-                Ok(Status::unimplemented("mock RPC is not served").into_http())
-            });
-        };
-        Box::pin(async move { Ok(handler(request).await) })
-    }
-}
+use tonic_types::{ErrorDetails, StatusExt};
 
 /// Requests an engine saw, polled because a PD prefill is sent in the background.
 struct Seen<T>(Arc<Mutex<Vec<T>>>);
@@ -261,6 +140,10 @@ fn router_ctx_with(
             dp_ranks: 2,
             grpc_port,
             supports_inline_system: false,
+            prefill_answers_alone: false,
+            media_url_policy: None,
+            modality_support: Default::default(),
+            server_info_missing: false,
         };
         registry
             .add_with_cb(spec, Some(Default::default()), profile)
@@ -739,11 +622,13 @@ async fn errors_arrive_as_grpc_status() {
         })
         .start()
         .await;
-    let mut client = serve_grpc(router_ctx(&[
+    let mut ctx = router_ctx(&[
         (WorkerMode::Plain, "http://127.0.0.1:1", Some(port)),
         (WorkerMode::Plain, "http://127.0.0.1:2", None),
-    ]))
-    .await;
+    ]);
+    // Each worker's own status must reach the client, so no retry.
+    Arc::get_mut(&mut ctx).unwrap().config.proxy.max_attempts = std::num::NonZeroU32::MIN;
+    let mut client = serve_grpc(ctx).await;
     let mut codes = Vec::new();
     for _ in 0..2 {
         codes.push(
@@ -755,4 +640,108 @@ async fn errors_arrive_as_grpc_status() {
     }
     codes.sort_by_key(|code| *code as i32);
     assert_eq!(codes, [Code::Internal, Code::Unavailable]);
+}
+
+#[tokio::test]
+async fn render_fingerprint_mismatch_preserves_grpc_details() {
+    let mut expected = Status::with_error_details(
+        Code::FailedPrecondition,
+        "Caller and worker render fingerprints differ",
+        ErrorDetails::with_error_info(
+            "RENDER_FINGERPRINT_MISMATCH",
+            "sglang.api.v1",
+            HashMap::new(),
+        ),
+    );
+    expected
+        .metadata_mut()
+        .insert("x-request-id", "fingerprint-test".parse().unwrap());
+    let worker_status = expected.clone();
+    let port = MockEngine::default()
+        .stream(
+            "Generate",
+            move |_: tonic::Request<proto::GenerateRequest>| {
+                stream::iter([Err::<proto::GenerateStreamItem, _>(worker_status.clone())]).boxed()
+            },
+        )
+        .start()
+        .await;
+    let mut client = serve_grpc(router_ctx(&[(
+        WorkerMode::Plain,
+        "http://127.0.0.1:1",
+        Some(port),
+    )]))
+    .await;
+    for streaming in [false, true] {
+        let status = collect(client.generate(generate(streaming)).await)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), expected.code());
+        assert_eq!(status.message(), expected.message());
+        assert_eq!(status.details(), expected.details());
+        assert_eq!(
+            status.metadata().get("x-request-id"),
+            expected.metadata().get("x-request-id")
+        );
+    }
+}
+
+#[tokio::test]
+async fn pd_decode_failure_aborts_grpc_prefill() {
+    let (generates, aborts) = (Seen::new(), Seen::new());
+    let (record_generate, record_abort) = (generates.record(), aborts.record());
+    let release_decode = Arc::new(tokio::sync::Notify::new());
+    let prefill = MockEngine::default()
+        .stream(
+            "Generate",
+            move |request: tonic::Request<proto::GenerateRequest>| {
+                record_generate(request.into_inner());
+                stream::pending::<Result<proto::GenerateStreamItem, Status>>().boxed()
+            },
+        )
+        .unary("Abort", move |request: proto::AbortRequest| {
+            record_abort(request);
+            proto::AbortResponse::default()
+        })
+        .start()
+        .await;
+    let release = Arc::clone(&release_decode);
+    let decode = MockEngine::default()
+        .stream(
+            "Generate",
+            move |_: tonic::Request<proto::GenerateRequest>| {
+                let release = Arc::clone(&release);
+                stream::once(async move {
+                    release.notified().await;
+                    Err::<proto::GenerateStreamItem, _>(Status::resource_exhausted("queue full"))
+                })
+                .boxed()
+            },
+        )
+        .start()
+        .await;
+    let ctx = router_ctx(&[
+        (WorkerMode::Prefill, "http://127.0.0.1:1", Some(prefill)),
+        (WorkerMode::Decode, "http://127.0.0.1:2", Some(decode)),
+    ]);
+    let mut client = serve_grpc(ctx.clone()).await;
+    let call = tokio::spawn(async move { collect(client.generate(generate(false)).await).await });
+    let prefill_req = generates.last().await;
+    release_decode.notify_one();
+    let status = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(status.code(), Code::ResourceExhausted);
+    let rid = prefill_req.rid.unwrap().value.unwrap();
+    assert_eq!(rid, string_or_list::Value::One(aborts.last().await.rid));
+    let workers = ctx.registry.workers_for(&ModelId("tiny".into()));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while workers.iter().any(|w| w.router_inflight_load() != 0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
