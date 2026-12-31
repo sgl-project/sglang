@@ -3178,12 +3178,20 @@ def _run_granian_server(
     The event loop is uvloop. The default backlog and backpressure values are set
     exactly like uvicorn's defaults.
     """
-    from granian import Granian
     from granian.constants import HTTPModes, Interfaces, Loops
     from granian.http import HTTP2Settings
-    from granian.server.embed import Server as GranianEmbeddedServer
 
-    Server = GranianEmbeddedServer if tokenizer_worker_num == 1 else Granian
+    if tokenizer_worker_num == 1:
+        # Granian 3 split embedded servers by async runtime.
+        try:
+            from granian.server.embed.asyncio import Server
+        except ModuleNotFoundError as exc:
+            if exc.name != "granian.server.embed.asyncio":
+                raise
+            from granian.server.embed import Server
+    else:
+        from granian import Granian as Server
+
     target = (
         app if tokenizer_worker_num == 1 else envs.SGLANG_HTTP_SERVER_APP_PATH.get()
     )
