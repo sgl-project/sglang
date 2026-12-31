@@ -1,5 +1,13 @@
 # NVIDIA megakernel versions in Docker images
 
+## GLM-5.3-Flash GB300 runtime profiles
+
+Use Mega `ffc4fd0ee43ab6f54ec93c7b7dd4dbc95df11cac` for all four worker profiles. Both the Dockerfile and
+`docker/mega-release-ref.txt` pin this commit. The build needs a Git remote
+that serves the commit. The default is the nv-samcheng fork. Set the
+`SGL_NVIDIA_MEGA_REPO` build argument if your copy is hosted elsewhere.
+Verify the installed revision in `/sgl-workspace/sgl-nvidia-mega.commit`.
+
 ## Branch `agentx/glm53-flash-unified-20261230`
 
 This branch is `glm53-flash-agentx/gb300-lowlat` plus the merged GLM-5.3-Flash GB300 C61 and
