@@ -18,7 +18,7 @@ import logging
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
-from typing import TYPE_CHECKING, Callable, List, Optional, Union
+from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Union
 
 import torch
 
@@ -93,10 +93,12 @@ def _resolve_runner_min_positive_swa_window(
     has_radix_attn = False
     model = getattr(model_runner, "model", None)
     if model is not None and hasattr(model, "modules"):
-        for module in model.modules():
-            if isinstance(module, RadixAttention):
-                has_radix_attn = True
-                layer_windows.append(getattr(module, "sliding_window_size", None))
+        modules = model.modules()
+        if isinstance(modules, Iterable):
+            for module in modules:
+                if isinstance(module, RadixAttention):
+                    has_radix_attn = True
+                    layer_windows.append(getattr(module, "sliding_window_size", None))
     if has_radix_attn:
         return aggregate_min_positive_swa_window(windows=layer_windows)
     return aggregate_min_positive_swa_window(

@@ -7,7 +7,7 @@ environment.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -223,6 +223,8 @@ class TestMISMetadataBuild(CustomTestCase):
         self.assertIsNone(
             _resolve_runner_min_positive_swa_window(model_runner=stub_neg)
         )
+        # Non-iterable Mock model.modules() (e.g., unit tests passing Mock runners).
+        self.assertIsNone(_resolve_runner_min_positive_swa_window(model_runner=Mock()))
 
     def test_wrapper_backend_resolve_min_positive_swa_window(self):
         class _WrapperBackend(AttentionBackend):
