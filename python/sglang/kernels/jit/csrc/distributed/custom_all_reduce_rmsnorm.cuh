@@ -14,6 +14,8 @@
 //     over the whole grid as in the plain kernel; the owner fans the bf16 sum
 //     out to every rank, itself included, and one block per row (block b takes
 //     rows b, b + grid, ...) drains it from local memory and normalises it.
+#pragma once
+
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -28,6 +30,7 @@
 #include <sgl_kernel/distributed/communicator.cuh>
 
 #include <tvm/ffi/object.h>
+#include <tvm/ffi/optional.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -451,31 +454,44 @@ struct AllReduceRMSNormKernel {
       const tvm::ffi::TensorView weight,
       const tvm::ffi::TensorView out,
       const tvm::ffi::TensorView residual_out,
-      const tvm::ffi::TensorView partials,
-      const double eps,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> partials_opt,
+      const float eps,
       const std::string algo) {
     using namespace host;
     const auto& comm = *comm_ref.get();
     CHECK_HOST(algo == "1shot_push" || algo == "2shot_push") << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
-    CHECK_HOST(in.ndim() == 2 && in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
-    const auto num_rows = in.size(0);
-    const auto hidden = in.size(1);
-    for (const auto& t : {residual, out, residual_out}) {
-      CHECK_HOST(t.ndim() == 2 && t.size(0) == num_rows && t.size(1) == hidden);
-      CHECK_HOST(t.IsContiguous() && is_type<T>(t.dtype()));
+
+    auto num_rows_sym = SymbolicSize{"num_rows"};
+    auto hidden_sym = SymbolicSize{"hidden"};
+    auto device_sym = SymbolicDevice{};
+    device_sym.set_options<kDLGPU>();
+    for (const auto& t : {in, residual, out, residual_out}) {
+      TensorMatcher({num_rows_sym, hidden_sym}).with_dtype<T>().with_device(device_sym).ensure_alignment(16).verify(t);
     }
-    CHECK_HOST(weight.ndim() == 1 && weight.size(0) == hidden && weight.IsContiguous() && is_type<T>(weight.dtype()));
-    for (const auto& t : {in, residual, weight, out, residual_out}) {
-      CHECK_HOST(reinterpret_cast<intptr_t>(t.data_ptr()) % 16 == 0);
-    }
-    CHECK_HOST(hidden % kVecElems == 0 && hidden / kVecElems <= kBlockSize * kMaxVecs) << hidden;
-    CHECK_HOST(num_rows > 0 && num_rows * hidden <= INT32_MAX) << num_rows;
-    const auto row_vecs = static_cast<uint32_t>(hidden / kVecElems);
+    TensorMatcher({hidden_sym}).with_dtype<T>().with_device(device_sym).ensure_alignment(16).verify(weight);
+
+    const auto num_rows = num_rows_sym.unwrap();
+    const auto hidden = hidden_sym.unwrap();
+    const auto device = device_sym.unwrap();
+    CHECK_HOST(hidden > 0 && hidden % kVecElems == 0 && hidden / kVecElems <= kBlockSize * kMaxVecs) << hidden;
+    CHECK_HOST(num_rows > 0) << num_rows;
     const auto rows = static_cast<uint32_t>(num_rows);
+    const auto row_vecs = static_cast<uint32_t>(hidden / kVecElems);
 
     const auto& push = comm.get_push_obj();
     const auto one_shot = algo == "1shot_push";
+    const auto num_segs = div_ceil(row_vecs, device::kWarpThreads);
+    uint64_t* partials_ptr = nullptr;
+    if (one_shot) {
+      CHECK_HOST(partials_opt.has_value());
+      const auto& partials = partials_opt.value();
+      TensorMatcher({-1}).with_dtype<int64_t>().with_device(device_sym).verify(partials);
+      const auto min_partials = num_rows * num_segs;
+      CHECK_HOST(partials.size(0) >= min_partials) << partials.size(0) << ' ' << min_partials;
+      partials_ptr = static_cast<uint64_t*>(partials.data_ptr());
+    }
+
     const auto rows_per_rank = div_ceil(rows, kWorldSize);
     const auto slot_bytes = one_shot ? int64_t{rows} * row_vecs * 16 : int64_t{2} * rows_per_rank * row_vecs * 16;
     const auto params = AllReduceRMSNormParams<kWorldSize>{
@@ -488,24 +504,21 @@ struct AllReduceRMSNormKernel {
         .row_vecs = row_vecs,
         .rows_per_rank = rows_per_rank,
         .rank = push.rank,
-        .eps = static_cast<float>(eps),
+        .eps = eps,
         .inv_hidden = 1.0f / static_cast<float>(hidden),
-        .partials = static_cast<uint64_t*>(partials.data_ptr()),
+        .partials = partials_ptr,
         .ws = push.get_workspace<kWorldSize>(slot_bytes),
     };
-    const auto stream = LaunchKernel::resolve_device(in.device());
+    const auto stream = LaunchKernel::resolve_device(device);
     if (one_shot) {
-      const auto num_segs = div_ceil(row_vecs, device::kWarpThreads);
-      CHECK_HOST(partials.ndim() == 1 && partials.IsContiguous() && is_type<int64_t>(partials.dtype()));
-      CHECK_HOST(partials.size(0) >= int64_t{rows} * num_segs) << partials.size(0) << " < " << rows * num_segs;
       // A worker spins on the other segments of its row, so every block must be
       // resident at once: at most one block per CU. A kernel on another stream
       // may delay blocks while it holds CUs, but must not wait on this one.
-      const auto blocks = std::min(push.default_blocks, runtime::get_sm_count(in.device().device_id));
+      const auto blocks = std::min(push.default_blocks, runtime::get_sm_count(device.device_id));
       // a warp per segment where the grid allows: gfx1250 TP8 at 7168 is within
       // noise of a fixed 1024 threads, and a narrower block launches faster
       uint32_t threads = 128;
-      while (threads < 1024 && blocks * threads < rows * num_segs * device::kWarpThreads) {
+      while (threads < 1024 && blocks * threads < num_rows * num_segs * device::kWarpThreads) {
         threads *= 2;
       }
       // every segment of a row needs a worker of its own

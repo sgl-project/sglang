@@ -21,6 +21,8 @@
 // input in and copies the result back out. Callers that already allocate
 // from symmetric memory (the K3 fused paths) reduce in place instead and
 // borrow the plane only to barrier on.
+#pragma once
+
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -49,7 +51,6 @@
 // header's contents, so an edit there rebuilds every CUDA kernel.
 #ifdef USE_ROCM
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
-#define cudaGetDevice hipGetDevice
 #endif
 
 namespace sglang {
@@ -406,28 +407,22 @@ __global__ void memcpy_kernel(void* __restrict__ dst, const void* __restrict__ s
   }
 }
 
-inline auto choose_block_size(uint32_t num_threads) -> uint32_t {
-  static const uint32_t kNumSM = [] {
-    int device = 0;
-    CHECK_CUDA(cudaGetDevice(&device));
-    return host::runtime::get_sm_count(device);
-  }();
+inline auto choose_block_size(uint32_t num_threads, int device_id) -> uint32_t {
+  const auto num_sm = host::runtime::get_sm_count(device_id);
   for (const uint32_t block_size : {128u, 256u, 512u}) {
-    if (host::div_ceil(num_threads, block_size) <= kNumSM) return block_size;
+    if (host::div_ceil(num_threads, block_size) <= num_sm) return block_size;
   }
   return 1024u;
 }
 
 #ifdef USE_ROCM
-inline bool is_gfx1250() {
-  static const bool kIsGfx1250 = [] {
-    int device = 0;
-    CHECK_CUDA(cudaGetDevice(&device));
+inline bool is_gfx1250(int device_id) {
+  static host::runtime::DeviceCacheMap<int8_t, -1> cache;
+  return cache.get_cached(device_id, [](int32_t dev) {
     hipDeviceProp_t prop;
-    CHECK_CUDA(hipGetDeviceProperties(&prop, device));
-    return std::strncmp(prop.gcnArchName, "gfx1250", 7) == 0;
-  }();
-  return kIsGfx1250;
+    CHECK_CUDA(hipGetDeviceProperties(&prop, dev));
+    return static_cast<int8_t>(std::strncmp(prop.gcnArchName, "gfx1250", 7) == 0);
+  }) != 0;
 }
 #endif
 
@@ -457,21 +452,20 @@ struct AllReduceKernel {
         << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
-    const auto num_elems_int64 = in.numel();
-    const auto num_elems = static_cast<uint32_t>(num_elems_int64);
-    const auto nbytes = static_cast<int64_t>(num_elems_int64 * sizeof(T));
-    CHECK_HOST(static_cast<int64_t>(num_elems) == num_elems_int64) << num_elems_int64;
-    CHECK_HOST(reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 && nbytes % 16 == 0);
-    const auto num_vecs = static_cast<uint32_t>(num_elems / (16 / sizeof(T)));
-    const auto stream = LaunchKernel::resolve_device(in.device());
+    const auto nbytes = in.numel() * static_cast<int64_t>(sizeof(T));
+    CHECK_HOST(nbytes % 16 == 0 && (nbytes == 0 || reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0));
+    const auto num_vecs = static_cast<uint32_t>(nbytes / 16);
+    const auto device = in.device();
+    const auto stream = LaunchKernel::resolve_device(device);
     const auto use_graph = graph_params_opt.has_value();
 
     if (algo == "1shot_push" || algo == "2shot_push" || pairs) {
       CHECK_HOST(!use_graph && !use_multicast);
       const auto& push = comm.get_push_obj();
+      Tensor out = ffi::empty_like(in);
+      if (num_vecs == 0) return out;
       const auto two_shot = algo == "2shot_push" || pairs;
       const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
-      Tensor out = ffi::empty_like(in);
       const auto params = PushParams{
           .input = in.data_ptr(),
           .output = out.data_ptr(),
@@ -481,7 +475,7 @@ struct AllReduceKernel {
       };
       const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
                                    : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
-      auto block_size = choose_block_size(num_vecs);
+      auto block_size = choose_block_size(num_vecs, device.device_id);
 #ifdef USE_ROCM
       // MI350X: from 128 KB a full block per CU beats the narrower pick for
       // 1shot_push (TP4/6 -4..-8%, TP8 up to -22%); 2shot_push does not gain
@@ -492,11 +486,11 @@ struct AllReduceKernel {
         const bool enough_warps = push.default_blocks * (kTwoShotPushThreads / device::kWarpThreads) >= kWorldSize - 1;
         const auto unrolled_min =
             pairs ? kTwoShotPushPairsUnrolledMinBytes<kWorldSize> : kTwoShotPushUnrolledMinBytes<kWorldSize>;
-        if (two_shot && is_gfx1250() && enough_warps && nbytes >= unrolled_min) {
+        if (two_shot && is_gfx1250(device.device_id) && enough_warps && nbytes >= unrolled_min) {
           // single node: one block per CU for the large two-shot push: fewer blocks leave a late rank exposed, and
           // more than one co-resident block per CU is not guaranteed (the Lamport polls would hang)
           const auto num_blocks = kWorldSize <= 8
-                                      ? std::max(push.default_blocks, runtime::get_sm_count(in.device().device_id))
+                                      ? std::max(push.default_blocks, runtime::get_sm_count(device.device_id))
                                       : push.default_blocks;
           const auto unrolled = pairs && nbytes >= kTwoShotPushPairsGatherMinBytes<kWorldSize>
                                     ? all_reduce_2shot_push_unrolled_kernel<T, kWorldSize, kUsePDL, PushParams, true>
@@ -517,10 +511,16 @@ struct AllReduceKernel {
     }
 
     const auto& pull = comm.get_pull_obj();
+    if (use_graph) {
+      const auto& gp = graph_params_opt.value();
+      TensorMatcher({-1}).with_dtype<uint64_t, int64_t>().with_device(device).verify(gp);
+      CHECK_HOST(gp.size(0) >= kWorldSize) << gp.size(0) << ' ' << kWorldSize;
+    }
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
     // only 2shot pull + graph mode forces inplace implementation
     const auto is_inplace = use_graph && algo == "2shot_pull";
     Tensor out = is_inplace ? in : ffi::empty_like(in);
+    if (num_vecs == 0) return out;
     const auto params = PullParams{
         .output = out.data_ptr(),
         .num_vecs = num_vecs,
@@ -563,7 +563,7 @@ struct AllReduceKernel {
       const auto kernel = use_graph ? all_reduce_1shot_pull_kernel<LS_GRAPH, T, kWorldSize, kUsePDL>
                                     : all_reduce_1shot_pull_kernel<LS, T, kWorldSize, kUsePDL>;
       // then launch kernel to reduce and write to output
-      LaunchKernel(num_blocks, choose_block_size(num_vecs), stream)  //
+      LaunchKernel(num_blocks, choose_block_size(num_vecs, device.device_id), stream)  //
           .enable_pdl(kUsePDL)(kernel, params);
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
@@ -582,7 +582,7 @@ struct AllReduceKernel {
       } else {
         const auto kernel = use_graph ? all_reduce_2shot_pull_kernel<LS_GRAPH, T, kWorldSize, kUsePDL>
                                       : all_reduce_2shot_pull_kernel<LS, T, kWorldSize, kUsePDL>;
-        LaunchKernel(num_blocks, choose_block_size(avg_vecs), stream)  //
+        LaunchKernel(num_blocks, choose_block_size(avg_vecs, device.device_id), stream)  //
             .enable_pdl(kUsePDL)(kernel, params);
       }
 
