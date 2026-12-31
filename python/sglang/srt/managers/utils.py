@@ -35,6 +35,7 @@ from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
     from sglang.srt.dllm.overlap import DllmBlock
+    from sglang.srt.kv_canary.prefix import PrefixObservation
     from sglang.srt.managers.async_d2h_copy_worker import HostCopyDone
     from sglang.srt.managers.auxiliary_output import (
         DeviceAuxiliaryOutput,
@@ -68,15 +69,31 @@ def _async_d2h_top_logprobs(
 def allocate_distinct_stream(device_module, avoid_streams):
     """Draw a stream that aliases none of ``avoid_streams``.
 
-    CUDA/HIP streams come from a fixed round-robin pool, so a fresh ``Stream()``
-    may hand back one that is already in use.
+    CUDA/HIP and XPU streams come from a fixed round-robin pool, so a fresh
+    ``Stream()`` may hand back one that is already in use. ``stream_id`` names
+    the pool slot on every backend (XPU streams have no ``cuda_stream``).
     """
-    avoid = {stream.cuda_stream for stream in avoid_streams}
+    avoid = {stream.stream_id for stream in avoid_streams}
     for _ in range(65):
         stream = device_module.Stream(priority=0)
-        if stream.cuda_stream not in avoid:
+        if stream.stream_id not in avoid:
             return stream
     raise RuntimeError("Unable to allocate a distinct stream")
+
+
+def create_pp_comm_stream(*, device: str, device_module, avoid_streams):
+    """A dedicated PP communication stream, or None where overlap is unsupported."""
+    if not str(device).startswith(("cuda", "xpu")):
+        logger.warning(
+            f"SGLANG_PP_COMM_OVERLAP is ignored on {device}: PP communication "
+            "overlap runs only on CUDA, ROCm and Intel XPU."
+        )
+        return None
+    stream = allocate_distinct_stream(device_module, avoid_streams)
+    logger.info(
+        f"PP tensor communication overlap enabled on a dedicated {device} stream"
+    )
+    return stream
 
 
 def is_war_barrier_enabled() -> bool:
@@ -303,6 +320,7 @@ class GenerationBatchResult:
     routed_experts_output: Optional[TopkCaptureOutput] = None
     indexer_topk_output: Optional[TopkCaptureOutput] = None
     kv_weight_version_record: Optional[KvWeightVersionRecord] = None
+    prefix_observation: PrefixObservation | None = None
 
     # metrics
     expert_distribution_metrics: Optional[ExpertDistributionMetrics] = None
@@ -424,6 +442,7 @@ class GenerationBatchResult:
             self.routed_experts_output,
             self.indexer_topk_output,
             self.kv_weight_version_record,
+            self.prefix_observation,
             self.expert_distribution_metrics,
         ):
             if holder is not None:
