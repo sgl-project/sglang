@@ -28,14 +28,7 @@ from sglang.srt.multimodal.processors.minicpmv4_6 import (
 logger = logging.getLogger(__name__)
 
 _SCOPED_KWARGS_KEYS = ("images_kwargs", "videos_kwargs", "audio_kwargs")
-# The chat template ends a picture with "\n", which belongs to its canvas.
-_STRUCTURAL_KEYS = (
-    "im_start_id",
-    "im_end_id",
-    "slice_start_id",
-    "slice_end_id",
-    "newline_id",
-)
+_STRUCTURAL_KEYS = ("im_start_id", "im_end_id", "slice_start_id", "slice_end_id")
 
 # (start, end, index into target_sizes) of one run of visual tokens.
 _Span = Tuple[int, int, int]
@@ -98,7 +91,7 @@ def _group_frames(
     ids: List[int], bounds: List[List[int]], token_ids: dict, structural: set
 ) -> List[List[_Frame]]:
     """Pair each thumbnail with its slices, then merge frames separated only by
-    structural tokens into one video group."""
+    structural / newline tokens into one video group."""
     frames: List[_Frame] = []
     for index, (start, end) in enumerate(bounds):
         if frames and ids[start - 1] == token_ids["slice_start_id"]:
@@ -106,10 +99,11 @@ def _group_frames(
         else:
             frames.append(((start, end, index), []))
 
+    gap_ok = structural | {token_ids["newline_id"]}
     groups = [[frames[0]]]
     for prev, frame in zip(frames, frames[1:]):
         gap = range(_frame_end(ids, prev, structural, len(ids)), frame[0][0] - 1)
-        if all(ids[p] in structural for p in gap):
+        if all(ids[p] in gap_ok for p in gap):
             groups[-1].append(frame)
         else:
             groups.append([frame])
