@@ -819,7 +819,9 @@ def _sleep_state_tensors(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     return tensors
 
 
-def _snapshot_sleep_state(model: torch.nn.Module) -> dict[str, _SleepTensorDigest]:
+def _snapshot_sleep_state(
+    model: torch.nn.Module,
+) -> dict[str, Optional[_SleepTensorDigest]]:
     snapshot = {}
     for path, tensor in _sleep_state_tensors(model).items():
         try:
@@ -834,20 +836,25 @@ def _snapshot_sleep_state(model: torch.nn.Module) -> dict[str, _SleepTensorDiges
                 not bool(value.any()),
             )
         except (RuntimeError, TypeError) as exc:
-            logger.warning("Sleep state audit skipped path=%s error=%s", path, exc)
+            snapshot[path] = None
+            logger.warning(
+                "Sleep state audit path=%s status=unreadable error=%s", path, exc
+            )
     return snapshot
 
 
 def _log_sleep_state_changes(
-    model: torch.nn.Module, before: dict[str, _SleepTensorDigest]
+    model: torch.nn.Module, before: dict[str, Optional[_SleepTensorDigest]]
 ) -> None:
     after = _snapshot_sleep_state(model)
-    changed = 0
+    unchanged = 0
     for path, old in before.items():
         new = after.get(path)
-        if old == new:
+        if old is None or (new is None and path in after):
             continue
-        changed += 1
+        if old == new:
+            unchanged += 1
+            continue
         if new is None:
             status = "missing"
         elif new.all_zero and not old.all_zero:
@@ -867,5 +874,5 @@ def _log_sleep_state_changes(
             old.sha256[:12],
             new.sha256[:12] if new else None,
         )
-    if not changed:
+    if unchanged == len(before):
         logger.info("Sleep state audit checked=%d changed=0", len(before))

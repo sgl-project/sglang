@@ -749,6 +749,22 @@ class TestSleepStateAudit(_WeightUpdaterManagerTestBase):
         self.assertFalse(layer.gain.is_contiguous())
         self.assertEqual(layer.gain.count_nonzero().item(), 0)
 
+    def test_distinguishes_unreadable_buffer_from_missing_tensor(self):
+        model = nn.Module()
+        model.register_buffer("scale", torch.ones(1))
+        model.lost = torch.ones(1)
+        with (
+            self.assertLogs(updater.logger, level="WARNING") as logs,
+            self._sleep_weights(model),
+        ):
+            model.scale = torch.empty(1, device="meta")
+            del model.lost
+
+        report = "\n".join(logs.output)
+        self.assertIn("path=scale status=unreadable", report)
+        self.assertNotIn("path=scale status=missing", report)
+        self.assertIn("path=lost status=missing", report)
+
     def test_restored_buffers_and_updated_parameters_are_clean(self):
         model = nn.Linear(2, 2, bias=False)
         model.register_buffer("scale", torch.ones(1))
