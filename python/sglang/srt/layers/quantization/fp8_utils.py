@@ -916,6 +916,20 @@ def _is_h20() -> bool:
     return bool(_H20_NAME.match(name))
 
 
+@lru_cache(maxsize=1)
+def _sm90_ue8m0_mod():
+    from sglang.srt.layers.quantization import fp8_utils_sm90_ue8m0
+
+    return fp8_utils_sm90_ue8m0
+
+
+def _can_dispatch_sm90_ue8m0_fi(device=None) -> bool:
+    if not (_is_cuda and get_platform().is_sm90 and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM):
+        return False
+    supported, _ = _sm90_ue8m0_mod().probe_flashinfer_sm90_ue8m0_support(device)
+    return bool(supported)
+
+
 def dispatch_w8a8_block_fp8_linear(
     weight_block_size: Optional[List[int]] = None,
     act_scale_ue8m0: bool = False,
@@ -968,6 +982,20 @@ def dispatch_w8a8_block_fp8_linear(
         linear is deepgemm_w8a8_block_fp8_linear_with_fallback
         or (_is_cuda and linear is triton_w8a8_block_fp8_linear)
     ):
+        if (
+            linear is deepgemm_w8a8_block_fp8_linear_with_fallback
+            and backend.is_auto()
+            and weight_block_size is not None
+            and tuple(weight_block_size) == (128, 128)
+            and envs.SGLANG_ENABLE_SM90_UE8M0_FI.get()
+            and _can_dispatch_sm90_ue8m0_fi()
+            and not _h20_swapab_opt_out()
+        ):
+            return partial(
+                linear,
+                act_scale_ue8m0=True,
+                use_sm90_ue8m0_fi=True,
+            )
         return partial(linear, act_scale_ue8m0=True)
     return linear
 
@@ -2180,6 +2208,8 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     act_scale_ue8m0: bool = False,
     weight_bf16: Optional[torch.Tensor] = None,
     output: Optional[torch.Tensor] = None,
+    *,
+    use_sm90_ue8m0_fi: bool = False,
 ) -> torch.Tensor:
     """``output``: optional caller-owned storage of the result's shape. DeepGEMM
     writes a contiguous bf16 one directly; every other case computes and copies."""
@@ -2220,6 +2250,40 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
         if bias is not None:
             result += bias
         return _finish(result.view(*input.shape[:-1], weight.shape[0]))
+
+    if (
+        use_sm90_ue8m0_fi
+        and get_platform().is_sm90
+        and act_scale_ue8m0
+        and not torch.compiler.is_compiling()
+        and input.is_contiguous()
+        and (output is None or direct)
+    ):
+        mod = _sm90_ue8m0_mod()
+        if mod.can_use_sm90_ue8m0_fi(
+            input_2d,
+            weight,
+            weight_scale,
+            block_size,
+            input_scale=input_scale,
+            bias=bias,
+            output=gemm_out,
+            direct_output=direct,
+        ):
+            supported, fi_gemm_fn = mod.probe_flashinfer_sm90_ue8m0_support(input_2d.device)
+            if supported and fi_gemm_fn is not None:
+                result = mod.run_sm90_ue8m0_fi_gemm(
+                    input_2d,
+                    weight,
+                    weight_scale,
+                    fi_gemm_fn=fi_gemm_fn,
+                    bias=bias,
+                    output=gemm_out,
+                    direct_output=direct,
+                )
+                if direct:
+                    return output
+                return result.view(*input.shape[:-1], weight.shape[0])
 
     # DeepGEMM accepts a partial final K block when both operands carry ceil(K / 128)
     # scales; its TMA descriptors need 16-byte-aligned base pointers and fp8 row strides.
