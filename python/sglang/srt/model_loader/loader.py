@@ -114,7 +114,7 @@ from sglang.srt.layers.quantization.row_fp8_weights import (
     should_apply_row_fp8_w8a8_corrections,
 )
 from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
-from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.layers.radix_linear_attention import get_linear_attention_conv
 from sglang.srt.model_loader.utils import (
     get_model_architecture,
     set_default_torch_dtype,
@@ -2497,18 +2497,21 @@ class PreshardedModelLoader(DefaultModelLoader):
                 module.refresh_gemma_weight()
 
             attn = getattr(module, "attn", None)
-            conv1d = getattr(module, "conv1d", None)
             if attn is None:
                 continue
             if hasattr(module, "A_log") and hasattr(attn, "A_log"):
                 attn.A_log = module.A_log
             if hasattr(module, "dt_bias") and hasattr(attn, "dt_bias"):
                 attn.dt_bias = module.dt_bias
-            if conv1d is None:
-                continue
-            cweight = getattr(conv1d, "weight", None)
-            if cweight is not None and isinstance(attn, RadixLinearAttention):
-                attn.refresh_conv_weights(cweight)
+            pair = get_linear_attention_conv(module)
+            if pair is not None:
+                linear_attn, conv1d = pair
+                weight = getattr(conv1d, "weight", None)
+                if weight is not None:
+                    linear_attn.refresh_conv_weights(weight)
+            else:
+                # Preserve bias aliases for other attention implementations.
+                conv1d = getattr(module, "conv1d", None)
             if hasattr(conv1d, "bias") and hasattr(attn, "bias"):
                 attn.bias = conv1d.bias
 

@@ -255,17 +255,23 @@ class TestCpuOffloader(CustomTestCase):
             PreshardedModelLoader._rebind_parameter_aliases,
             WeightCacheModelLoader._rebuild_stale_views,
         ):
-            with self.subTest(loader=rebind.__qualname__), torch.no_grad():
-                model = CachedConvolution("conv1d", self.device)
-                model.conv1d.weight = nn.Parameter(torch.ones_like(model.conv1d.weight))
-                model.projection.weight.fill_(1)
+            for projection_name in ("conv1d", "qkv_conv1d"):
+                with (
+                    self.subTest(
+                        loader=rebind.__qualname__, projection=projection_name
+                    ),
+                    torch.no_grad(),
+                ):
+                    model = CachedConvolution(projection_name, self.device)
+                    conv = getattr(model, projection_name)
+                    conv.weight = nn.Parameter(torch.ones_like(conv.weight))
+                    model.projection.weight.fill_(1)
 
-                rebind(model)
-                output = model(torch.ones((1, 3, 3), device=self.device))
-
-                torch.testing.assert_close(
-                    output, torch.full((1, 2), 9.0, device=self.device)
-                )
+                    rebind(model)
+                    output = model(torch.ones((1, 3, 3), device=self.device))
+                    torch.testing.assert_close(
+                        output, torch.full((1, 2), 9.0, device=self.device)
+                    )
 
 
 if __name__ == "__main__":

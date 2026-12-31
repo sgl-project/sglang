@@ -355,26 +355,31 @@ class WeightCacheModelLoader(BaseModelLoader):
     def _rebuild_stale_views(model):
         """Rebuild tensor views that went stale after IPC weight replacement.
 
-        RadixLinearAttention.conv_weights is a view of conv1d.weight created
-        during __init__. After IPC mapping replaces conv1d.weight with a new
-        tensor, the old view still points to meta-device storage. Recreate
-        it from the now-valid parameter.
+        The GDN/KDA convolution view is created during __init__. After IPC
+        mapping replaces the parameter, the old view still points to
+        meta-device storage. Recreate it from the now-valid parameter.
         """
         try:
-            from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+            from sglang.srt.layers.radix_linear_attention import (
+                get_linear_attention_conv,
+            )
         except ImportError:
             return
 
         count = 0
-        for _, module in model.named_modules():
-            conv1d = getattr(module, "conv1d", None)
-            attn = getattr(module, "attn", None)
-            if conv1d is not None and isinstance(attn, RadixLinearAttention):
-                if hasattr(conv1d, "weight") and conv1d.weight is not None:
-                    attn.refresh_conv_weights(conv1d.weight)
-                    if hasattr(conv1d, "bias") and conv1d.bias is not None:
-                        attn.bias = conv1d.bias
-                    count += 1
+        for module in model.modules():
+            pair = get_linear_attention_conv(module)
+            if pair is None:
+                continue
+            attn, conv = pair
+            weight = getattr(conv, "weight", None)
+            if weight is None:
+                continue
+            attn.refresh_conv_weights(weight)
+            bias = getattr(conv, "bias", None)
+            if bias is not None:
+                attn.bias = bias
+            count += 1
 
         if count > 0:
             logger.info(

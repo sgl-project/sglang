@@ -162,6 +162,19 @@ class RadixLinearAttention(nn.Module):
         _linear_attention_with_output_impl(mixed_qkv, a, b, output, self, forward_batch)
 
 
+def get_linear_attention_conv(
+    module: nn.Module,
+) -> tuple[RadixLinearAttention, nn.Module] | None:
+    """Find a GDN or KDA block's attention and convolution modules."""
+    attn = getattr(module, "attn", None)
+    if not isinstance(attn, RadixLinearAttention):
+        return None
+    conv = getattr(module, "conv1d", None)
+    if conv is None:
+        conv = getattr(module, "qkv_conv1d", None)
+    return (attn, conv) if conv is not None else None
+
+
 def _linear_attention_with_output_impl(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,

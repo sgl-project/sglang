@@ -2,19 +2,7 @@
 
 import torch
 
-from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
-
-
-def _find_conv_weight_layers(model: torch.nn.Module):
-    for module in model.modules():
-        attn = getattr(module, "attn", None)
-        if not isinstance(attn, RadixLinearAttention):
-            continue
-        conv1d = getattr(module, "conv1d", None)
-        if conv1d is None:
-            conv1d = getattr(module, "qkv_conv1d", None)
-        if conv1d is not None:
-            yield attn, conv1d
+from sglang.srt.layers.radix_linear_attention import get_linear_attention_conv
 
 
 def refresh_conv_weights(model: torch.nn.Module) -> None:
@@ -22,7 +10,11 @@ def refresh_conv_weights(model: torch.nn.Module) -> None:
     # only layer references, including an empty result for other models.
     layers = getattr(model, "_npu_conv_weight_layers", None)
     if layers is None:
-        layers = model._npu_conv_weight_layers = tuple(_find_conv_weight_layers(model))
+        layers = model._npu_conv_weight_layers = tuple(
+            pair
+            for module in model.modules()
+            if (pair := get_linear_attention_conv(module)) is not None
+        )
 
     for attn, conv1d in layers:
         attn.refresh_conv_weights(conv1d.weight)
