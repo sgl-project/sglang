@@ -21,7 +21,7 @@ def supports_generation_cache(cache, num_layers, image_tokens):
         cache is not None
         and len(cache.layers) == num_layers
         and all(
-            getattr(layer, "flash_cache_layout", None) == "BSND"
+            getattr(layer, "flash_cache_layout", None) in ("BSND", "BNSD")
             and layer.flash_k_cache is not None
             and layer.flash_v_cache is not None
             and layer.flash_total_len == layer.flash_prefix_len + image_tokens
@@ -36,6 +36,14 @@ def write_generation_kv(layer, key, value):
     layer.flash_k_cache[:, start:end].copy_(key)
     layer.flash_v_cache[:, start:end].copy_(value)
     return layer.flash_k_cache[:, :end], layer.flash_v_cache[:, :end]
+
+
+def write_generation_kv_bnsd(layer, key, value):
+    start = layer.flash_prefix_len
+    end = start + key.shape[2]
+    layer.flash_k_cache[:, :, start:end].copy_(key)
+    layer.flash_v_cache[:, :, start:end].copy_(value)
+    return layer.flash_k_cache[:, :, :end], layer.flash_v_cache[:, :, :end]
 
 
 class _GenerationStack(nn.Module):
@@ -71,6 +79,21 @@ class _GenerationStack(nn.Module):
     def _attend(q, k, v, layer, scale):
         from .modeling_qwen3 import _flash_or_sdpa
 
+        if getattr(layer, "flash_cache_layout", "BSND") == "BNSD":
+            k, v = write_generation_kv_bnsd(layer, k, v)
+            return _flash_or_sdpa(
+                q,
+                k,
+                v,
+                dropout_p=0.0,
+                softmax_scale=scale,
+                causal=False,
+                attention_mask=None,
+                actual_seq_lengths_kv=layer.flash_actual_seq_lengths_kv,
+                kv_padding_size=layer.flash_kv_padding_size,
+                input_layout="BNSD",
+            )
+
         q, k, v = (tensor.transpose(1, 2).contiguous() for tensor in (q, k, v))
         k, v = write_generation_kv(layer, k, v)
         return _flash_or_sdpa(
@@ -96,20 +119,28 @@ class _GenerationStack(nn.Module):
             indexes = torch.cat(
                 (indexes.expand(batch, -1, -1), negative_indexes.expand(batch, -1, -1))
             )
-        for layer in self.model.layers[: self.model.config.num_hidden_layers]:
-            hidden_states = layer.forward_gen(
+        layers = self.model.layers[: self.model.config.num_hidden_layers]
+        from .modeling_qwen3 import _precompute_3d_rope
+
+        precomputed_rope = (
+            _precompute_3d_rope(layers[0].self_attn, hidden_states, indexes)
+            if layers
+            else None
+        )
+        residual = None
+        for layer in layers:
+            hidden_states, residual = layer.forward_gen_residual(
                 hidden_states,
-                None,
-                False,
-                True,
+                residual,
                 indexes=indexes,
                 attention_mask=None,
                 use_cache=True,
                 update_cache=False,
                 graph_attention=self.attend,
                 paired_cfg=paired_cfg,
+                precomputed_rope=precomputed_rope,
             )
-        return hidden_states
+        return hidden_states if residual is None else (residual + hidden_states)
 
 
 class _Prefix(nn.Module):

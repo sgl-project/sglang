@@ -265,7 +265,10 @@ class _TransformersHarness(TransformersMultiModalForCausalLM):
     def __init__(self, encoder):
         torch.nn.Module.__init__(self)
         self.model = torch.nn.Linear(4, 4, dtype=torch.bfloat16)
-        self._mm_feature_kwarg = {"image": "pixel_values"}
+        self._mm_feature_kwarg = {
+            "image": "pixel_values",
+            "video": "pixel_values_videos",
+        }
         self._encoder = encoder
 
     def _get_modality_encoder(self, _name):
