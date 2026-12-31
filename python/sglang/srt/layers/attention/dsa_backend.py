@@ -16,6 +16,7 @@ from typing import (
 
 import torch
 
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.model_config import (
     dsa_draft_shards_under_dcp,
@@ -924,6 +925,30 @@ class DeepseekSparseAttnBackend(
         from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
 
         return get_mla_metadata(**kwargs)
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        if sub_pool != IdSpaceKind.FULL or self.dsa_index_kpool != 1:
+            return None
+        if self.draft_decode_len:
+            return None
+        fm = batch.forward_mode
+        if fm not in (
+            ForwardMode.DECODE,
+            ForwardMode.IDLE,
+            ForwardMode.EXTEND,
+            ForwardMode.MIXED,
+        ):
+            return None
+        meta = getattr(self, "forward_metadata", None)
+        if (
+            meta is None
+            or meta.prefill_cp_sharded
+            or meta.indexer_logical_page_table is not None
+        ):
+            return None
+        if meta.page_table_1 is not None:
+            return PhysicalRows.table(meta.page_table_1, 1)
+        return PhysicalRows.table(meta.real_page_table, self.real_page_span)
 
     def __init__(
         self,
@@ -1892,6 +1917,32 @@ class DeepseekSparseAttnBackend(
             getattr(self.init_kernel_metadata, "__func__", None)
             is not DeepseekSparseAttnBackend.init_kernel_metadata
         )
+
+    def can_run_metadata_preparation_under_graph(self) -> tuple[bool, str]:
+        # The target verify replay prep (_apply_cuda_graph_metadata on a captured bs)
+        # reads only the runner's slots, the per-bs metadata buffers and the pools, with
+        # every branch fixed by the configuration; the cases below are unaudited.
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        if self.dsa_index_kpool > 1:
+            return False, "an index kpool"
+        if self.dsa_decode_impl == "flashmla_kv":
+            return False, "the flashmla_kv decode metadata"
+        if self.dsa_shards_index_k:
+            return False, "a sharded indexer"
+        if get_parallel().attn_cp_size != 1:
+            return False, "context parallelism"
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            return False, "ragged verify"
+        if self.runner_ids is not None and self.runner_ids.reads_are_translated:
+            return False, "a translated (unified) pool"
+        return True, ""
+
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        return True
 
     def init_kernel_metadata(self, forward_batch: ForwardBatch) -> None:
         """Refresh custom kernel state after eager or out-of-graph metadata setup."""

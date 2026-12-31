@@ -15,9 +15,7 @@ Usage::
 
 from __future__ import annotations
 
-import atexit
 import itertools
-import logging
 import multiprocessing
 import os
 from multiprocessing.context import SpawnProcess
@@ -27,7 +25,6 @@ import pytest
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once, get_ci_test_range
 from sglang.kernels.ops.communication.all_reduce import (
     AllReduceAlgo,
@@ -44,8 +41,8 @@ from sglang.srt.distributed.device_communicators.ring_simple_all_reduce import (
     HierRingSimpleAllReduce,
     RingSimpleAllReduce,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_nccl_group_once, init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 register_cuda_ci(
@@ -140,45 +137,8 @@ def _precompile_kernels(num_gpus: List[int]) -> None:
 
 
 @cache_once
-def _init_cpu_group_once() -> dist.ProcessGroup:
-    """Initialize gloo world group + cuda device for this rank."""
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)),
-        local_rank=local_rank,
-        backend="nccl",
-    )
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
-    cpu_group = coord.cpu_group
-    assert isinstance(cpu_group, dist.ProcessGroup)
-    # Suppress chatty internal logging for cleaner test output.
-    logging.disable(logging.INFO)
-    # Use a non-default stream (mirrors prior behavior).
-    torch.cuda.set_stream(torch.cuda.Stream())
-    return cpu_group
-
-
-@cache_once
-def _init_nccl_group_once() -> dist.ProcessGroup:
-    # Reference NCCL group allocated independently of the parallel_state
-    # world group, so the test does not couple to framework internals.
-    _init_cpu_group_once()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    device_group = dist.new_group(
-        backend="nccl",
-        device_id=torch.device(f"cuda:{local_rank}"),
-    )
-    assert isinstance(device_group, dist.ProcessGroup)
-    return device_group
-
-
-@cache_once
 def _init_comm_once(max_push_blocks: int | None = None) -> CustomAllReduceV2:
-    cpu_group = _init_cpu_group_once()
+    cpu_group = init_world_group_once().cpu_group
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     max_size = max(TEST_SIZES) * max(
         torch.tensor([], dtype=d).element_size() for d in TEST_DTYPES
@@ -360,7 +320,7 @@ def _init_hier_comm_once() -> CustomAllReduceV2 | None:
         Range,
     )
 
-    cpu_group = _init_cpu_group_once()
+    cpu_group = init_world_group_once().cpu_group
     world_size = dist.get_world_size(cpu_group)
     if world_size < 4:  # the cross plane needs at least two accelerators
         return None
@@ -416,7 +376,7 @@ def _check_custom_all_reduce(
     else:
         comm.forced_algo = algo
         reduce = comm.custom_all_reduce
-    nccl_group = _init_nccl_group_once()
+    nccl_group = init_nccl_group_once()
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
 
     if use_graph:
@@ -473,7 +433,7 @@ def _eager_all_reduce(comm: CustomAllReduceV2, x: torch.Tensor) -> torch.Tensor:
 @torch.inference_mode()
 def test_custom_all_reduce_tuned_eager(size: int, dtype: torch.dtype) -> None:
     """Without an override, eager calls launch the tuned algorithm (cached per size)."""
-    nccl_group = _init_nccl_group_once()
+    nccl_group = init_nccl_group_once()
     comm = _init_comm_once()
     comm.forced_algo = None
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
@@ -527,7 +487,8 @@ _GFX1250_ONLY = pytest.mark.skipif(
 def _init_default_comm_once() -> CustomAllReduceV2:
     """carv2 with its default workspace sizes, as serving builds it."""
     comm = CustomAllReduceV2(
-        _init_cpu_group_once(), torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+        init_world_group_once().cpu_group,
+        torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}"),
     )
     if comm.disabled:
         raise RuntimeError("JIT CustomAllReduceV2 is disabled on this system")
@@ -548,7 +509,7 @@ def test_inbox_mixed_sizes(dtype: torch.dtype, use_graph: bool) -> None:
     inbox = comm._inbox
     if inbox is None:
         pytest.skip("the inbox is on only for gfx1250 SPX / pair groups")
-    nccl_group = _init_nccl_group_once()
+    nccl_group = init_nccl_group_once()
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     top = max(inbox.one_shot_max, inbox.two_shot_max)
     sizes = [16, 4096, inbox.one_shot_max, 4112, top + 16, 528, 64 * 1024, 2 * top]
@@ -615,7 +576,7 @@ def test_all_gather(nbytes: int, dtype: torch.dtype, use_graph: bool) -> None:
     inp = words.view(dtype)
     if not comm.should_custom_ag(inp):
         pytest.skip("the carv2 all-gather is on only with a gfx1250 gather inbox")
-    nccl_group = _init_nccl_group_once()
+    nccl_group = init_nccl_group_once()
     other = torch.randint(-8, 8, (1024,), device=device).to(dtype)
     out = torch.empty(comm.world_size * inp.numel(), dtype=dtype, device=device)
     if use_graph:
@@ -658,7 +619,7 @@ def test_all_gather_replay_and_eager(dtype: torch.dtype) -> None:
     eager_in = [words(n).view(dtype) for n in (64 * 1024, 768 * 1024)]
     if not all(comm.should_custom_ag(x) for x in graph_in + eager_in):
         pytest.skip("the carv2 all-gather is on only with a gfx1250 gather inbox")
-    nccl_group = _init_nccl_group_once()
+    nccl_group = init_nccl_group_once()
     graph_out = [
         torch.empty(world * x.numel(), dtype=dtype, device=device) for x in graph_in
     ]
@@ -694,7 +655,7 @@ def test_all_gather_replay_and_eager(dtype: torch.dtype) -> None:
 @torch.inference_mode()
 def test_custom_all_reduce_eager_plan_follows_config() -> None:
     """The cached eager launch is rebuilt when the config object is replaced."""
-    nccl_group = _init_nccl_group_once()
+    nccl_group = init_nccl_group_once()
     comm = _init_comm_once()
     comm.forced_algo = None
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")

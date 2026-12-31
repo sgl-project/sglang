@@ -55,6 +55,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     flatten_extra_params,
     get_declared_request_extra_fields,
     parse_form_extra_value,
+    parse_multipart_list_values,
     process_generation_batch,
     reject_unknown_form_fields,
     reject_unknown_request_fields,
@@ -132,7 +133,6 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "skip_softmax_params",
     "step_precision",
     "ulysses_comm_quantization",
-    "use_diffusion_decoder",
     "vae_decoder",
 )
 
@@ -173,7 +173,9 @@ def _merge_multipart_extra_form_fields(
         elif key in model_fields and f"{key}[]" in raw_form:
             # The OpenAI SDK encodes list extras as repeated name[] form fields.
             if list_values := scalar_form_values(raw_form, f"{key}[]"):
-                extra_from_form[key] = list_values
+                extra_from_form[key] = parse_multipart_list_values(
+                    sampling_params_cls, key, list_values
+                )
 
 
 def _multipart_video_extras(
@@ -293,19 +295,17 @@ async def _save_multipart_media_uploads(
         )
         if saved is None:
             continue
-        register_request_upload(str(index), saved, staged=True)
+        register_request_upload(str(index), saved)
         basename = os.path.basename((upload.filename or "").replace("\\", "/"))
         if basename and basename not in {".", ".."}:
-            register_request_upload(basename, saved, allow_ambiguous=True, staged=True)
+            register_request_upload(basename, saved, allow_ambiguous=True)
 
     for extra_index, (field_name, item) in enumerate(named_uploads):
         saved = await save_first_input_image(
             item, f"{request_id}_slot_{extra_index}", staged_dir
         )
         if saved is not None:
-            register_request_upload(
-                field_name, saved, allow_ambiguous=True, staged=True
-            )
+            register_request_upload(field_name, saved, allow_ambiguous=True)
 
 
 def _build_video_sampling_params(request_id: str, request: VideoGenerationsRequest):
@@ -350,7 +350,6 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "max_sequence_length": request.max_sequence_length,
         "flow_shift": request.flow_shift,
         "enable_teacache": request.enable_teacache,
-        "use_diffusion_decoder": request_extra_value(request, "use_diffusion_decoder"),
         "enable_cache_dit": request_extra_value(request, "enable_cache_dit"),
         "vae_decoder": request_extra_value(request, "vae_decoder"),
         "preview_interval": request_extra_value(request, "preview_interval"),
