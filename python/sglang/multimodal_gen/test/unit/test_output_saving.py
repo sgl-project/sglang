@@ -1,5 +1,4 @@
 import errno
-import importlib.util
 import io
 import logging
 import shutil
@@ -18,7 +17,7 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     post_process_sample,
     save_materialized_output,
 )
-from sglang.multimodal_gen.runtime.postprocess import png_encoder
+from sglang.multimodal_gen.runtime.postprocess import png_encoder, pyav_video_encoder
 from sglang.multimodal_gen.runtime.postprocess.png_encoder import (
     encode_png_parallel,
     png_encoder_executor,
@@ -27,12 +26,9 @@ from sglang.multimodal_gen.runtime.postprocess.video import encoder as video_enc
 from sglang.multimodal_gen.runtime.postprocess.video import ffmpeg as x264
 
 
-@pytest.mark.parametrize("use_pyav", [False, True])
+@pytest.mark.parametrize("pyav_available", [False, True])
 @pytest.mark.parametrize("with_audio", [False, True])
-def test_video_encoder_selection(tmp_path, monkeypatch, use_pyav, with_audio):
-    from sglang.multimodal_gen.runtime.postprocess import pyav_video_encoder
-
-    assert output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.get() is True
+def test_video_encoder_selection(tmp_path, monkeypatch, pyav_available, with_audio):
     calls = []
 
     class FakeWavFile:
@@ -46,6 +42,7 @@ def test_video_encoder_selection(tmp_path, monkeypatch, use_pyav, with_audio):
     def ffmpeg_save(*_args, **kwargs):
         calls.append(("ffmpeg", kwargs))
 
+    monkeypatch.setattr(pyav_video_encoder, "is_pyav_available", lambda: pyav_available)
     monkeypatch.setattr(pyav_video_encoder, "save_video_pyav", pyav_save)
     monkeypatch.setattr(x264, "save_video_ffmpeg", ffmpeg_save)
     monkeypatch.setattr(video_encoder, "scipy_wavfile", FakeWavFile)
@@ -55,20 +52,19 @@ def test_video_encoder_selection(tmp_path, monkeypatch, use_pyav, with_audio):
         audio=np.zeros((320, 2), dtype=np.float32) if with_audio else None,
         fps=24,
     )
-    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(use_pyav):
-        save_materialized_output(
-            materialized,
-            DataType.VIDEO,
-            str(tmp_path / "clip.mp4"),
-            audio_sample_rate=32000,
-            x264_preset="ultrafast",
-        )
+    save_materialized_output(
+        materialized,
+        DataType.VIDEO,
+        str(tmp_path / "clip.mp4"),
+        audio_sample_rate=32000,
+        x264_preset="ultrafast",
+    )
 
     assert len(calls) == 1
     backend, kwargs = calls[0]
-    assert backend == ("pyav" if use_pyav else "ffmpeg")
+    assert backend == ("pyav" if pyav_available else "ffmpeg")
     assert kwargs["x264_preset"] == "ultrafast"
-    if use_pyav:
+    if pyav_available:
         assert (kwargs["audio"] is not None) == with_audio
         assert kwargs["audio_sample_rate"] == (32000 if with_audio else None)
     else:
@@ -76,45 +72,31 @@ def test_video_encoder_selection(tmp_path, monkeypatch, use_pyav, with_audio):
 
 
 @pytest.mark.parametrize("diagnostics", [False, True])
-@pytest.mark.parametrize("failure_mode", ["missing_av", "path_error"])
 def test_pyav_failure_falls_back_to_ffmpeg_and_redacts_paths(
-    tmp_path, monkeypatch, caplog, diagnostics, failure_mode
+    tmp_path, monkeypatch, caplog, diagnostics
 ):
     """PyAV fallback must warn with a safe category, gate path-bearing details
     behind SGLANG_DIFFUSION_CI_DIAGNOSTICS, and save via ffmpeg."""
-    from sglang.multimodal_gen.runtime.postprocess import pyav_video_encoder
-
     monkeypatch.setenv("SGLANG_DIFFUSION_CI_DIAGNOSTICS", "1" if diagnostics else "0")
     output_path = tmp_path / "private_tenant_dir" / "fallback.mp4"
     ffmpeg_calls = []
 
-    if failure_mode == "missing_av":
-        real_find_spec = importlib.util.find_spec
-        monkeypatch.setattr(
-            importlib.util,
-            "find_spec",
-            lambda name, *args, **kwargs: (
-                None if name == "av" else real_find_spec(name, *args, **kwargs)
-            ),
+    def fail_with_path(path, *_args, **_kwargs):
+        raise PermissionError(
+            errno.EACCES,
+            "Permission denied",
+            f"{path}.pyav.tmp.mp4",
+            None,
+            path,
         )
-    else:
-
-        def fail_with_path(path, *_args, **_kwargs):
-            raise PermissionError(
-                errno.EACCES,
-                "Permission denied",
-                f"{path}.pyav.tmp.mp4",
-                None,
-                path,
-            )
-
-        monkeypatch.setattr(pyav_video_encoder, "save_video_pyav", fail_with_path)
 
     def ffmpeg_save(path, *_args, **kwargs):
         with open(path, "wb") as f:
             f.write(b"ffmpeg-output")
         ffmpeg_calls.append(kwargs)
 
+    monkeypatch.setattr(pyav_video_encoder, "is_pyav_available", lambda: True)
+    monkeypatch.setattr(pyav_video_encoder, "save_video_pyav", fail_with_path)
     monkeypatch.setattr(x264, "save_video_ffmpeg", ffmpeg_save)
     materialized = MaterializedOutput(sample=None, frames=[_rgb_frame()], fps=24)
 
@@ -129,11 +111,8 @@ def test_pyav_failure_falls_back_to_ffmpeg_and_redacts_paths(
     assert len(ffmpeg_calls) == 1
     assert output_path.read_bytes() == b"ffmpeg-output"
     assert "falling back to ffmpeg" in caplog.text
-    if failure_mode == "missing_av":
-        assert "ImportError" in caplog.text
-    else:
-        assert "PermissionError, errno=EACCES" in caplog.text
-        assert ("private_tenant_dir" in caplog.text) is diagnostics
+    assert "PermissionError, errno=EACCES" in caplog.text
+    assert ("private_tenant_dir" in caplog.text) is diagnostics
 
 
 def test_pyav_failed_overwrite_preserves_existing_file(tmp_path):
@@ -376,20 +355,18 @@ def test_video_with_audio_uses_single_pass_encoder(tmp_path, monkeypatch):
         audio=np.zeros((320, 2), dtype=np.float32),
         fps=24,
     )
-    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(False):
-        save_materialized_output(
-            materialized,
-            DataType.VIDEO,
-            str(output_path),
-            audio_sample_rate=32000,
-        )
+    monkeypatch.setattr(pyav_video_encoder, "is_pyav_available", lambda: False)
+    save_materialized_output(
+        materialized,
+        DataType.VIDEO,
+        str(output_path),
+        audio_sample_rate=32000,
+    )
 
     assert len(calls) == 1
 
 
 def test_x264_preset_reaches_every_video_save_path(tmp_path, monkeypatch):
-    from sglang.multimodal_gen.runtime.postprocess import pyav_video_encoder
-
     presets = []
 
     class FakeWavFile:
@@ -414,6 +391,7 @@ def test_x264_preset_reaches_every_video_save_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(video_encoder, "_try_save_cuda_videos_direct", parallel_save)
     monkeypatch.setattr(video_encoder, "_try_save_cuda_video_direct", direct_save)
+    monkeypatch.setattr(pyav_video_encoder, "is_pyav_available", lambda: True)
     monkeypatch.setattr(pyav_video_encoder, "save_video_pyav", pyav_spy)
     monkeypatch.setattr(x264, "save_video_ffmpeg", encode_spy)
     monkeypatch.setattr(video_encoder, "scipy_wavfile", FakeWavFile)
@@ -426,27 +404,27 @@ def test_x264_preset_reaches_every_video_save_path(tmp_path, monkeypatch):
         build_output_path=lambda idx: str(tmp_path / f"pyav_{idx}.mp4"),
         x264_preset="ultrafast",
     )
-    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(False):
-        output_utils.save_outputs(
-            [torch.zeros((3, 1, 2, 3)), torch.zeros((3, 1, 2, 3))],
-            DataType.VIDEO,
+    monkeypatch.setattr(pyav_video_encoder, "is_pyav_available", lambda: False)
+    output_utils.save_outputs(
+        [torch.zeros((3, 1, 2, 3)), torch.zeros((3, 1, 2, 3))],
+        DataType.VIDEO,
+        fps=24,
+        save_output=True,
+        build_output_path=lambda idx: str(tmp_path / f"sample_{idx}.mp4"),
+        x264_preset="ultrafast",
+    )
+    save_materialized_output(
+        MaterializedOutput(
+            sample=None,
+            frames=[_rgb_frame()],
+            audio=np.zeros((320, 2), dtype=np.float32),
             fps=24,
-            save_output=True,
-            build_output_path=lambda idx: str(tmp_path / f"sample_{idx}.mp4"),
-            x264_preset="ultrafast",
-        )
-        save_materialized_output(
-            MaterializedOutput(
-                sample=None,
-                frames=[_rgb_frame()],
-                audio=np.zeros((320, 2), dtype=np.float32),
-                fps=24,
-            ),
-            DataType.VIDEO,
-            str(tmp_path / "with_audio.mp4"),
-            audio_sample_rate=32000,
-            x264_preset="ultrafast",
-        )
+        ),
+        DataType.VIDEO,
+        str(tmp_path / "with_audio.mp4"),
+        audio_sample_rate=32000,
+        x264_preset="ultrafast",
+    )
 
     assert {encoder for encoder, _ in presets} == {
         "parallel",
@@ -487,13 +465,13 @@ def test_video_audio_single_pass_failure_falls_back(tmp_path, monkeypatch):
         audio=np.zeros((320, 2), dtype=np.float32),
         fps=24,
     )
-    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(False):
-        save_materialized_output(
-            materialized,
-            DataType.VIDEO,
-            str(output_path),
-            audio_sample_rate=32000,
-        )
+    monkeypatch.setattr(pyav_video_encoder, "is_pyav_available", lambda: False)
+    save_materialized_output(
+        materialized,
+        DataType.VIDEO,
+        str(output_path),
+        audio_sample_rate=32000,
+    )
 
     assert len(calls) == 2
     assert "audio_path" in calls[0][2]
@@ -566,7 +544,6 @@ def test_nvenc_saves_cpu_tensor_with_audio(tmp_path, monkeypatch):
     output_path = tmp_path / "cpu_video_audio.mp4"
     frames = torch.full((3, 4, 256, 256), 0.5)
     audio = np.zeros(3200, dtype=np.float32)
-    from sglang.multimodal_gen.runtime.postprocess import pyav_video_encoder
 
     monkeypatch.setattr(
         x264,

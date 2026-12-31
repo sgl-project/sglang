@@ -2222,9 +2222,6 @@ class Envs:
     # For pre-tokenized (list[int]) multimodal prompts,
     # preserve the user's original tokens to avoid retokenization drift.
     SGLANG_MM_AVOID_RETOKENIZE = EnvBool(True)
-    # Encode materialized CPU MP4 video in a reusable isolated PyAV subprocess
-    # with automatic fallback to ffmpeg. Set 0 to force ffmpeg directly.
-    SGLANG_USE_PYAV_VIDEO_ENCODER = EnvBool(True)
 
     # ===================================================================
     # Unlimited-OCR v2

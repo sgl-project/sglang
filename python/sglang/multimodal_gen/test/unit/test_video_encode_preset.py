@@ -233,20 +233,20 @@ def test_materialized_video_uses_ffmpeg(tmp_path, monkeypatch, with_audio, compr
     # non-contiguous RGB and non-macroblock dimensions exercise the raw pipe and scaling
     frames = rng.integers(0, 256, (FRAMES, 30, 34, 3), dtype=np.uint8)[:, :, ::-1]
     saved = tmp_path / "materialized.mp4"
-    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(False):
-        save_materialized_output(
-            MaterializedOutput(
-                sample=None,
-                frames=list(frames),
-                audio=np.zeros((32000, 2), dtype=np.float32) if with_audio else None,
-                fps=FPS,
-            ),
-            DataType.VIDEO,
-            str(saved),
-            audio_sample_rate=32000,
-            output_compression=compression,
-            x264_preset="ultrafast",
-        )
+    monkeypatch.setattr(pyav_video_encoder, "is_pyav_available", lambda: False)
+    save_materialized_output(
+        MaterializedOutput(
+            sample=None,
+            frames=list(frames),
+            audio=np.zeros((32000, 2), dtype=np.float32) if with_audio else None,
+            fps=FPS,
+        ),
+        DataType.VIDEO,
+        str(saved),
+        audio_sample_rate=32000,
+        output_compression=compression,
+        x264_preset="ultrafast",
+    )
     streams = json.loads(
         subprocess.run(
             [
@@ -421,7 +421,8 @@ def test_pyav_preserves_frame_order_and_resampled_audio_parity(
     materialized = MaterializedOutput(sample=None, frames=frames, audio=audio, fps=FPS)
 
     ffmpeg_saved = tmp_path / f"ffmpeg_{sample_rate}.mp4"
-    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(False):
+    with monkeypatch.context() as m:
+        m.setattr(pyav_video_encoder, "is_pyav_available", lambda: False)
         save_materialized_output(
             materialized,
             DataType.VIDEO,
@@ -735,7 +736,7 @@ def test_pyav_subprocess_crash_falls_back_and_recovers(tmp_path, monkeypatch, ca
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
 def test_pyav_missing_package_falls_back_to_ffmpeg(tmp_path, monkeypatch, caplog):
-    """When av is not installed, default video saving falls back cleanly to ffmpeg."""
+    """When av is not installed, default video saving routes cleanly to ffmpeg."""
     real_find_spec = importlib.util.find_spec
     monkeypatch.setattr(
         importlib.util,
@@ -747,6 +748,9 @@ def test_pyav_missing_package_falls_back_to_ffmpeg(tmp_path, monkeypatch, caplog
     saved = tmp_path / "no_av.mp4"
     frames = [np.zeros((SIZE, SIZE, 3), dtype=np.uint8) for _ in range(4)]
 
+    with pytest.raises(ImportError, match="requires the av package"):
+        save_video_pyav(str(saved), frames, fps=FPS, quality=5)
+
     with caplog.at_level(logging.WARNING, logger=output_utils.logger.name):
         save_materialized_output(
             MaterializedOutput(sample=None, frames=frames, fps=FPS),
@@ -755,7 +759,7 @@ def test_pyav_missing_package_falls_back_to_ffmpeg(tmp_path, monkeypatch, caplog
             x264_preset="ultrafast",
         )
 
-    assert "falling back to ffmpeg" in caplog.text
+    assert not caplog.text
     assert saved.is_file() and _x264_options(saved)
 
 

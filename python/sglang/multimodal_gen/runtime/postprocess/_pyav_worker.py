@@ -406,11 +406,7 @@ def _serve(proto_out) -> None:
                 if session is not None:
                     session.abort()
                     session = None
-                response = {
-                    "ok": False,
-                    "error": f"{type(exc).__name__}: {exc}",
-                    **_error_payload(exc),
-                }
+                response = {"ok": False, "error": _error_payload(exc)}
 
             proto_out.write((json.dumps(response) + "\n").encode("utf-8"))
             proto_out.flush()

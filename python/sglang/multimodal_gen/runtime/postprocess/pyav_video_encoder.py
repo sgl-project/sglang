@@ -78,6 +78,21 @@ class PyAVTimeoutError(TimeoutError):
         self.detail = detail
 
 
+def _parse_error_payload(payload: object) -> tuple[str, int | None, str | None]:
+    if isinstance(payload, dict):
+        category = str(payload.get("error_type") or "RuntimeError")
+        err_no = payload.get("errno")
+        detail = payload.get("detail")
+        return (
+            category,
+            err_no
+            if isinstance(err_no, int) and not isinstance(err_no, bool)
+            else None,
+            str(detail) if detail else None,
+        )
+    return "RuntimeError", None, str(payload) if payload else None
+
+
 def _format_error_category(category: str, err_no: int | None = None) -> str:
     if err_no is None:
         return category
@@ -299,7 +314,7 @@ if os.name == "posix":
     os.register_at_fork(after_in_child=_reset_after_fork)
 
 
-def _pyav_available() -> bool:
+def is_pyav_available() -> bool:
     return importlib.util.find_spec("av") is not None
 
 
@@ -390,14 +405,13 @@ def _send_checked(worker: _PyAVWorker, payload: dict, *, timeout: float) -> dict
         _reset_worker(force=True)
         raise
     if not response.get("ok"):
-        error = response.get("error", "unknown worker error")
-        error_type = response.get("error_type", "RuntimeError")
-        err_no = response.get("errno")
+        category, err_no, detail = _parse_error_payload(response.get("error"))
+        formatted = f"{category}: {detail}" if detail else category
         raise PyAVEncodeError(
-            f"PyAV video encoding failed: {error}",
-            category=str(error_type),
-            err_no=err_no if isinstance(err_no, int) else None,
-            detail=str(error),
+            f"PyAV video encoding failed: {formatted}",
+            category=category,
+            err_no=err_no,
+            detail=detail,
         )
     return response
 
@@ -424,15 +438,15 @@ def _encode_via_worker(
             )
             session_open = True
             audio_warning = begin_resp.get("audio_warning")
-            if isinstance(audio_warning, dict):
-                err_no = audio_warning.get("errno")
+            if audio_warning is not None:
+                category, err_no, detail = _parse_error_payload(audio_warning)
                 _log_redacted_warning(
                     logger,
                     "Failed to encode MP4 audio, saving silent video",
                     "",
-                    category=str(audio_warning.get("error_type", "RuntimeError")),
-                    err_no=err_no if isinstance(err_no, int) else None,
-                    detail=audio_warning.get("detail"),
+                    category=category,
+                    err_no=err_no,
+                    detail=detail,
                 )
 
             for start in range(0, len(arrays), chunk_frames):
@@ -477,7 +491,7 @@ def save_video_pyav(
     process runs parallel frame conversion and libx264/AAC encoding, keeping
     C-extension state out of the GPU worker process.
     """
-    if not _pyav_available():
+    if not is_pyav_available():
         raise ImportError("PyAV video encoding requires the av package")
     if not 1 <= quality <= 10:
         raise ValueError("video quality must be between 1 and 10")

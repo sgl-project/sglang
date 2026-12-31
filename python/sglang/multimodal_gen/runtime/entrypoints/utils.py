@@ -23,7 +23,6 @@ from sglang.multimodal_gen.runtime.postprocess.video import encoder as video_enc
 from sglang.multimodal_gen.runtime.postprocess.video import ffmpeg as x264
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.srt.environ import envs as runtime_envs
 from sglang.srt.observability.trace import TraceReqContext
 
 logger = init_logger(__name__)
@@ -276,39 +275,34 @@ def _save_video_output(
     audio_sample_rate: Optional[int],
     x264_preset: Optional[str],
 ) -> None:
-    if (
-        runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.get()
-        and os.path.splitext(save_file_path)[1].lower() == ".mp4"
-    ):
-        from sglang.multimodal_gen.runtime.postprocess.pyav_video_encoder import (
-            log_pyav_fallback_warning,
-            save_video_pyav,
-        )
+    if os.path.splitext(save_file_path)[1].lower() == ".mp4":
+        from sglang.multimodal_gen.runtime.postprocess import pyav_video_encoder
 
-        audio_np = video_encoder._normalize_audio_to_numpy(audio)
-        selected_sr = (
-            video_encoder._pick_audio_sample_rate(
-                audio_np=audio_np,
-                audio_sample_rate=audio_sample_rate,
-                fps=fps,
-                num_frames=len(frames),
+        if pyav_video_encoder.is_pyav_available():
+            audio_np = video_encoder._normalize_audio_to_numpy(audio)
+            selected_sr = (
+                video_encoder._pick_audio_sample_rate(
+                    audio_np=audio_np,
+                    audio_sample_rate=audio_sample_rate,
+                    fps=fps,
+                    num_frames=len(frames),
+                )
+                if audio_np is not None
+                else None
             )
-            if audio_np is not None
-            else None
-        )
-        try:
-            save_video_pyav(
-                save_file_path,
-                frames,
-                fps=fps,
-                quality=quality,
-                x264_preset=x264_preset,
-                audio=audio_np,
-                audio_sample_rate=selected_sr,
-            )
-            return
-        except Exception as exc:
-            log_pyav_fallback_warning(logger, exc)
+            try:
+                pyav_video_encoder.save_video_pyav(
+                    save_file_path,
+                    frames,
+                    fps=fps,
+                    quality=quality,
+                    x264_preset=x264_preset,
+                    audio=audio_np,
+                    audio_sample_rate=selected_sr,
+                )
+                return
+            except Exception as exc:
+                pyav_video_encoder.log_pyav_fallback_warning(logger, exc)
 
     saved_with_audio = video_encoder._try_save_video_with_audio(
         save_file_path=save_file_path,
