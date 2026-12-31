@@ -333,8 +333,32 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         input_size: int,
         output_size: int,
         params_dtype: torch.dtype,
+        skip_block_quant_check: bool = False,
         **extra_weight_attrs,
     ):
+        if (
+            self.quant_config is not None
+            and self.quant_config.is_checkpoint_fp8_serialized
+        ):
+            from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+            Fp8LinearMethod.create_fp8_weight_(
+                layer=layer,
+                block_quant=True,
+                quant_config=self.quant_config,
+                use_mxfp8=True,
+                output_size_per_partition=sum(output_partition_sizes),
+                input_size_per_partition=input_size_per_partition,
+                output_partition_sizes=output_partition_sizes,
+                input_size=input_size,
+                output_size=output_size,
+                params_dtype=params_dtype,
+                weight_loader=extra_weight_attrs.get("weight_loader"),
+                is_checkpoint_fp8_serialized=True,
+                skip_block_quant_check=skip_block_quant_check,
+            )
+            return
+
         create_unquantized_linear_weight(
             layer,
             input_size_per_partition,
@@ -346,24 +370,17 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight = layer.weight.data
         if weight.dtype == torch.float8_e4m3fn:
-            # Offline (ModelSlim) path: weight is already MXFP8-quantised and
-            # layer.weight_scale holds one uint8 scale per 32 input elements.
-            # Pair the scales for the NPU kernel, padding an odd final count
-            # (e.g. K=4304 -> 135 scales -> 136 -> 68 pairs).
-            n_dim, k_dim = layer.weight_scale.data.shape
-            scale_data = layer.weight_scale.data
+            # ModelSlim names the same E8M0 blocks weight_scale.
+            if self.quant_config is None:
+                scale_data = layer.weight_scale.data
+                del layer.weight_scale
+            else:
+                scale_data = layer.weight_scale_inv.data
+            n_dim, k_dim = scale_data.shape
             if k_dim % 2 != 0:
                 scale_data = F.pad(scale_data, (0, 1), mode="constant", value=0)
                 k_dim += 1
             scale = scale_data.reshape(n_dim, k_dim // 2, 2)
-            layer.weight = Parameter(weight.transpose(0, 1), requires_grad=False)
-            layer.weight_scale_inv = Parameter(
-                scale.transpose(0, 1), requires_grad=False
-            )
-            # weight_scale is now folded into weight_scale_inv (which keeps the
-            # underlying storage alive via its view); drop the stale parameter so
-            # it doesn't linger in named_parameters() / state_dict().
-            del layer.weight_scale
         else:
             # Online path: quantise FP16/BF16 weights to MXFP8 at load time.
             if weight.dtype not in (torch.float16, torch.bfloat16):
@@ -378,13 +395,12 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
                 weight = weight.to(f"npu:{torch.npu.current_device()}")
             # Online MXFP8 quantisation of weights (block_size=32).
             # qw: [out, in] float8_e4m3fn, w_scale: [out, in//64, 2] uint8.
-            qw, w_scale = npu_quant_ops.dynamic_mx_quant(
+            weight, scale = npu_quant_ops.dynamic_mx_quant(
                 weight, dst_type=torch.float8_e4m3fn
             )
-            layer.weight = Parameter(qw.transpose(0, 1), requires_grad=False)
-            layer.weight_scale_inv = Parameter(
-                w_scale.transpose(0, 1), requires_grad=False
-            )
+
+        layer.weight = Parameter(weight.transpose(0, 1), requires_grad=False)
+        layer.weight_scale_inv = Parameter(scale.transpose(0, 1), requires_grad=False)
 
         # Both paths produce weight [in, out] and weight_scale_inv [in//64, out,
         # 2] as strided transpose views — DO NOT call .contiguous(). The matmul

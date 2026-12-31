@@ -40,6 +40,7 @@ from sglang.multimodal_gen.runtime.server_args import (
 )
 from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     auto_residency_args_skip_reason,
+    runtime_residency_args_skip_reason,
 )
 from sglang.multimodal_gen.runtime.utils.common import parse_size
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -657,12 +658,20 @@ def build_warmup_reqs(
         if warmup_resolutions is None
         else None
     )
-    collect_auto_residency_metrics = (
+    startup_auto_residency = (
         warmup_resolutions is None
         and server_based_warmup
         and auto_residency_args_skip_reason(server_args) is None
     )
-    if collect_auto_residency_metrics and sampling_defaults.num_inference_steps:
+    collect_auto_residency_metrics = (
+        warmup_resolutions is None
+        and server_based_warmup
+        and (
+            startup_auto_residency
+            or runtime_residency_args_skip_reason(server_args) is None
+        )
+    )
+    if startup_auto_residency and sampling_defaults.num_inference_steps:
         warmup_steps = min(
             int(sampling_defaults.num_inference_steps),
             max(warmup_steps, AUTO_RESIDENCY_TIMING_STEPS),

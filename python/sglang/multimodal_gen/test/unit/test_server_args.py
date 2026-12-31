@@ -4938,7 +4938,9 @@ class TestKVGatherDegree(unittest.TestCase):
         self.assertEqual(wan_anim_sp2.ulysses_degree, 2)
         self.assertEqual(wan_anim_sp2.kv_gather_degree, 2)
 
-        # MAGI-2 preview/base and Nomas require full-SP Ulysses (ulysses == sp).
+        # MAGI-2 preview and Nomas require full-SP Ulysses (ulysses == sp);
+        # MAGI-2 base supports Ulysses x Ring (tp * ulysses * ring == num_gpus)
+        # and rejects K/V-gather compositions via that invariant.
         for cfg, overrides, pattern in (
             (
                 Magi2PipelineConfig(),
@@ -4953,7 +4955,12 @@ class TestKVGatherDegree(unittest.TestCase):
             (
                 Magi2BasePipelineConfig(),
                 {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
-                "span the full SP group",
+                r"tp_size \* ulysses_degree \* ring_degree == num_gpus",
+            ),
+            (
+                Magi2BasePipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                r"tp_size \* ulysses_degree \* ring_degree == num_gpus",
             ),
             (
                 NomasPipelineConfig(),
