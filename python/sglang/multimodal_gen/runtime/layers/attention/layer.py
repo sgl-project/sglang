@@ -2457,8 +2457,7 @@ class USPAttention(nn.Module):
         if (
             self.skip_sequence_parallel
             or sp_ws == 1
-            or get_ring_parallel_world_size() > 1
-            or get_ulysses_ctx()[0] != sp_ws
+            or get_ulysses_parallel_world_size() != sp_ws
             or self.enable_packed_qkv_input_a2a
             or get_request_skip_softmax_params() is not None
         ):

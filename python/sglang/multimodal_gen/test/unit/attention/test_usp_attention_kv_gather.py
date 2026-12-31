@@ -762,20 +762,18 @@ class Test2DUlyssesKVGatherSimulation(unittest.TestCase):
             called = True
             raise AssertionError("fill_all must not run when partial Ulysses declines")
 
-        # Partial Ulysses (2D U=2,K=2 or explicit 1D K=2 with U=1) must decline
-        # before entering _pipelined_ulysses.
-        for mode, sp_ws, u_ws, kv_ws in (
-            ("kv_gather", 4, 2, 2),
-            ("ulysses", 4, 2, 2),
-            ("kv_gather", 2, 1, 2),
+        # Partial Ulysses (2D U=2,K=2, 2D U=2,R=2, or explicit 1D K=2 with U=1)
+        # must decline before entering _pipelined_ulysses.
+        for mode, sp_ws, u_ws in (
+            ("kv_gather", 4, 2),
+            ("ulysses", 4, 2),
+            ("kv_gather", 2, 1),
         ):
             attn.sp_attention_mode = mode
             with (
-                self.subTest(mode=mode, sp_ws=sp_ws, u_ws=u_ws, kv_ws=kv_ws),
+                self.subTest(mode=mode, sp_ws=sp_ws, u_ws=u_ws),
                 patch(f"{_LAYER}.get_sequence_parallel_world_size", return_value=sp_ws),
-                patch(f"{_LAYER}.get_ring_parallel_world_size", return_value=1),
-                patch(f"{_LAYER}.get_ulysses_ctx", return_value=(u_ws, 0)),
-                patch(f"{_LAYER}.get_kv_gather_ctx", return_value=(kv_ws, 0)),
+                patch(f"{_LAYER}.get_ulysses_parallel_world_size", return_value=u_ws),
                 patch(f"{_LAYER}.get_request_skip_softmax_params", return_value=None),
                 patch.object(
                     USPAttention,
@@ -793,8 +791,7 @@ class Test2DUlyssesKVGatherSimulation(unittest.TestCase):
         sentinel = torch.zeros_like(q)
         with (
             patch(f"{_LAYER}.get_sequence_parallel_world_size", return_value=2),
-            patch(f"{_LAYER}.get_ring_parallel_world_size", return_value=1),
-            patch(f"{_LAYER}.get_ulysses_ctx", return_value=(2, 0)),
+            patch(f"{_LAYER}.get_ulysses_parallel_world_size", return_value=2),
             patch(f"{_LAYER}.get_request_skip_softmax_params", return_value=None),
             patch(
                 f"{_LAYER}.get_forward_context",
