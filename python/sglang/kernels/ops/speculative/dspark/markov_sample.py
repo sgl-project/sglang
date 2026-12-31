@@ -591,11 +591,14 @@ class MarkovSampleStep:
 
     @classmethod
     def execute(cls, **kwargs) -> torch.Tensor:
-        if inputs_on_cuda(**kwargs):
-            if _is_npu:
-                from sgl_kernel_npu.operators.sample import markov_sample_step_triton
+        if _is_npu and any(
+            isinstance(v, torch.Tensor) and (v.device.type == "npu" or v.is_cuda)
+            for v in kwargs.values()
+        ):
+            from sgl_kernel_npu.operators.sample import markov_sample_step_triton
 
-                return markov_sample_step_triton(**kwargs)
+            return markov_sample_step_triton(**kwargs)
+        if inputs_on_cuda(**kwargs):
             return cls.triton(**kwargs)
         return cls.torch(**kwargs)
 

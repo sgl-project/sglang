@@ -257,7 +257,7 @@ def make_vocab_gather(
     if group is None or group.world_size == 1:
         return LocalVocabGather()
     nccl = NcclVocabGather(group)
-    if not prefer_nvlink:
+    if not prefer_nvlink or group.device.type == "npu":
         return nccl
     if symm_rows is None:
         symm_rows = _default_symm_rows()
