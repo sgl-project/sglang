@@ -30,14 +30,12 @@ class TestGlmShardGate(CustomTestCase):
             backend="triton",
             kpool=1,
             broadcast=False,
-            indexer_topk=False,
             fuse=True,
             mixed_chunk=False,
         )
         case.update(changes)
         execution = SimpleNamespace(
             kernel=SimpleNamespace(dsa_decode_backend=case["backend"]),
-            features=SimpleNamespace(enable_return_indexer_topk=case["indexer_topk"]),
         )
         with (
             patch.object(glm4_moe, "_is_hip", case["hip"]),
@@ -80,7 +78,6 @@ class TestGlmShardGate(CustomTestCase):
             dict(backend="flashinfer"),
             dict(kpool=4),
             dict(broadcast=True),
-            dict(indexer_topk=True),
             dict(fuse=False),
             dict(mixed_chunk=True),
         ):

@@ -1309,11 +1309,8 @@ def _dsa_index_k_shard_layout(config: PretrainedConfig) -> bool:
     if get_dsa_index_kpool(config) > 1:
         return False
     # The closing broadcast would hand every rank rank 0's slots while each kept
-    # its own counts, and the indexer top-k API returns rank-local slots that its
-    # caller cannot resolve either.
+    # its own counts.
     if envs.SGLANG_DSA_TOPK_BROADCAST.get():
-        return False
-    if get_exec().features.enable_return_indexer_topk:
         return False
     # The unfused RAGGED extend leaves the sharded page table unassigned.
     if not envs.SGLANG_DSA_FUSE_TOPK.get():
