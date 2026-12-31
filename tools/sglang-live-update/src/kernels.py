@@ -1,3 +1,5 @@
+"""Kernel build records and ownership matching for update planning."""
+
 from __future__ import annotations
 
 from typing import Protocol

@@ -21,7 +21,13 @@ def _args(over_cuda_ipc: bool = True, **overrides) -> SimpleNamespace:
             ulysses_exchange_over_cuda_ipc=lambda server_args: over_cuda_ipc
         ),
         nnodes=1,
+        num_gpus=4,
         ulysses_degree=4,
+        sp_degree=4,
+        dp_size=1,
+        tp_size=1,
+        pp_size=1,
+        enable_cfg_parallel=False,
     )
     args.update(overrides)
     return SimpleNamespace(**args)
@@ -29,16 +35,49 @@ def _args(over_cuda_ipc: bool = True, **overrides) -> SimpleNamespace:
 
 @pytest.mark.parametrize("devices", [[0, 1, 2, 3], [6, 2, 7, 1]])
 def test_a_node_wide_ulysses_group_gets_every_other_gpu(devices):
-    assert _ulysses_peer_devices(_args(), devices) == {
+    expected = {
         device: tuple(peer for peer in devices if peer != device) for device in devices
     }
+    assert _ulysses_peer_devices(_args(), devices) == expected
+    assert (
+        _ulysses_peer_devices(_args(nnodes=2, num_gpus=8, sp_degree=8), devices)
+        == expected
+    )
 
 
 def test_other_layouts_get_none():
-    assert _ulysses_peer_devices(_args(ulysses_degree=2), [0, 1, 2, 3]) == {}
-    assert _ulysses_peer_devices(_args(nnodes=2), [0, 1, 2, 3]) == {}
+    devices = [0, 1, 2, 3]
+    assert _ulysses_peer_devices(_args(ulysses_degree=2), devices) == {}
+    assert _ulysses_peer_devices(_args(nnodes=2), devices) == {}
+    assert (
+        _ulysses_peer_devices(_args(nnodes=2, num_gpus=8, sp_degree=4), devices) == {}
+    )
+    assert (
+        _ulysses_peer_devices(
+            _args(nnodes=2, num_gpus=8, sp_degree=8, dp_size=2), devices
+        )
+        == {}
+    )
+    assert (
+        _ulysses_peer_devices(
+            _args(nnodes=2, num_gpus=8, sp_degree=8, tp_size=2), devices
+        )
+        == {}
+    )
+    assert (
+        _ulysses_peer_devices(
+            _args(nnodes=2, num_gpus=8, sp_degree=8, pp_size=2), devices
+        )
+        == {}
+    )
+    assert (
+        _ulysses_peer_devices(
+            _args(nnodes=2, num_gpus=8, sp_degree=8, enable_cfg_parallel=True), devices
+        )
+        == {}
+    )
     assert _ulysses_peer_devices(_args(ulysses_degree=1), [0]) == {}
-    assert _ulysses_peer_devices(_args(over_cuda_ipc=False), [0, 1, 2, 3]) == {}
+    assert _ulysses_peer_devices(_args(over_cuda_ipc=False), devices) == {}
 
 
 def test_minimax_h3_declares_it_for_pipelined_dense_attention(monkeypatch):

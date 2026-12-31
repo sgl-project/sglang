@@ -7,8 +7,7 @@ The second needs a probe during a workload.
 ## Layout
 
 - [src/](src/) contains the Python package.
-- [tests/](tests/) checks [message serialization](tests/test_message_serialization.py)
-  against the engine contracts.
+- [tests/](tests/) covers source diffs, stage monitoring and message serialization.
 - [rules/](rules/) is reserved for future agent guidance.
 
 ## Preview an edit
@@ -60,7 +59,10 @@ the graph. Check output correctness and restoration separately.
    identifies the owner of a kernel source or header.
 3. [Monitor](src/monitor.py) controls when each process observes calls.
    [records.py](src/records.py) loads and checks the resulting records.
-   Each `StageRecord` maps `<file>::<qualname>` to observed stages.
+   Each `StageRecord` maps `<file>::<qualname>` to observed stages. Record the
+   active `base_digest`, `capability_epoch` and lifecycle `API_VERSION` as
+   `api_version` when collecting evidence. Pass the engine's current digest
+   and epoch to `has_complete_coverage` even if the process has not restarted.
    Missing records and monitoring gaps
    must remain visible to the planner.
 4. [plan](src/plan.py) matches definitions to those records,
@@ -71,8 +73,10 @@ the graph. Check output correctness and restoration separately.
 ## Scope and checks
 
 Use `diff_source(old, new)` to classify changes without executing a candidate.
-For runtime evidence, arm the monitor before constructing the scheduler,
-bind the process role, then finish warmup and read a snapshot. A missing
+Before constructing the scheduler, call
+`monitor.arm(out_dir, base_digest=digest, capability_epoch=epoch)` with the
+active revision. Without both values, coverage checks reject the record.
+Bind the process role, then finish warmup and read a snapshot. A missing
 stage or monitoring gap makes that snapshot incomplete. Recording requires
 Python 3.12+ and the decorator registry from [#63452](https://github.com/sgl-project/sglang/pull/63452).
 
@@ -84,9 +88,8 @@ The engine owns lifecycle markers, resource definitions, HTTP types and the
 scheduling loop. The tool defines [RankScheduler](src/scheduler.py) for
 coordinating updates across ranks. A preview never calls the rank adapter.
 
-With a compatible SGLang checkout installed, run these commands from the
-repository root. The editable install maps `src/` to the Python package
-`sglang_live_update`.
+With a compatible SGLang checkout installed, install the package in editable
+mode from the repository root (mapping `src/` to `sglang_live_update`):
 
 ```bash
 python -m pip install -e tools/sglang-live-update

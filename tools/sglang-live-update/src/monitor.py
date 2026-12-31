@@ -25,7 +25,9 @@ if TYPE_CHECKING:
 class Monitor(Protocol):
     """Record one process from startup through warmup, then scope later probes."""
 
-    def arm(self, out_dir: str) -> None:
+    def arm(
+        self, out_dir: str, *, base_digest: str = "", capability_epoch: str = ""
+    ) -> None:
         """Arm before scheduler construction. An empty out_dir keeps records in memory."""
         ...
 
@@ -41,8 +43,8 @@ class Monitor(Protocol):
         """Seal and flush startup evidence. Return False if coverage is incomplete."""
         ...
 
-    def capture_scope(self, stage: Stage = ...) -> AbstractContextManager[None]:
-        """Record a rebuild under the given stage, defaulting to graph capture.
+    def capture_scope(self, stage: Stage | None = None) -> AbstractContextManager[None]:
+        """Record a rebuild under the given stage, defaulting to graph capture when None.
 
         Keep enclosing resource owners visible to nested calls and restore the
         previous scope even if the rebuild raises.
@@ -50,7 +52,9 @@ class Monitor(Protocol):
         ...
 
     def watch_edits(
-        self, changes: Iterable[EditWatch], *, restore: bool = False
+        self,
+        changes: Iterable[EditWatch],
+        restore: bool = False,
     ) -> tuple[EditWatch, ...]:
         """Watch the first call to previously unobserved code after warmup.
 
@@ -84,7 +88,7 @@ _STATE: _RecorderState | None = None
 
 
 class _RecorderState:
-    def __init__(self, out_dir: str):
+    def __init__(self, out_dir: str, *, base_digest: str, capability_epoch: str):
         import sglang
         from sglang.srt.live_update import lifecycle
 
@@ -103,6 +107,8 @@ class _RecorderState:
         self.root = str(Path(sglang.__file__).parent) + os.sep
         self.root_len = len(self.root)
         self.out_dir = out_dir
+        self.base_digest = base_digest
+        self.capability_epoch = capability_epoch
         self.lock = threading.RLock()
         self.sealed = False
         self.gap = False
@@ -328,6 +334,9 @@ class _RecorderState:
             return StageRecord(
                 role=self.role or self.lifecycle.ProcessRole.HTTP,
                 pid=os.getpid(),
+                base_digest=self.base_digest,
+                capability_epoch=self.capability_epoch,
+                api_version=self.lifecycle.API_VERSION,
                 rank=self.rank,
                 missing=missing,
                 coverage_complete=self.sealed
@@ -350,14 +359,16 @@ class _RecorderState:
         return record
 
 
-def arm(out_dir: str) -> None:
+def arm(out_dir: str, *, base_digest: str = "", capability_epoch: str = "") -> None:
     """Start observing the installed package before scheduler construction."""
     global _STATE
     if sys.version_info < (3, 12):
         raise RuntimeError("Live update requires Python 3.12+")
     if _STATE is not None and _STATE.armed:
         return
-    state = _RecorderState(out_dir)
+    state = _RecorderState(
+        out_dir, base_digest=base_digest, capability_epoch=capability_epoch
+    )
     state.monitor(True)
     _STATE = state
 
@@ -410,7 +421,7 @@ def disarm() -> None:
 
 
 def watch_edits(
-    changes: Iterable[EditWatch], *, restore: bool = False
+    changes: Iterable[EditWatch], restore: bool = False
 ) -> tuple[EditWatch, ...]:
     """Track only installed functions. Save prior subscriptions for one-step undo."""
     state = _STATE

@@ -18,7 +18,6 @@ class Reporter(Protocol):
 
     def report_coverage(
         self,
-        *,
         revision: str,
         target: str,
         expected_ranks: Sequence[int],

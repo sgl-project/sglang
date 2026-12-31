@@ -269,6 +269,41 @@ class TestHiCacheAutoSize(CustomTestCase):
             resolution_result(explicit, "hicache_host_memory_fraction", 0.8)
         )
 
+    def test_fixed_mamba_budget_precedes_kv_auto_sizing(self):
+        kv = _leaf(
+            Mock(spec=MHATokenToKVPool, device="cpu", host_capacity_bytes=2_000_000_000)
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=True),
+            token_to_kv_pool_allocator=Mock(
+                get_kvcache=Mock(return_value=kv),
+                state=SimpleNamespace(pool=SimpleNamespace(host_capacity_bytes=10**9)),
+            ),
+            page_size=2,
+        )
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True, hicache_mamba_size=2
+            ),
+            patch.object(sizing, "host_memory_budget_plain_hugetlb") as budget,
+        ):
+            budget.return_value = (5_000_000_000, 0)
+            # A PP stage without KV layers keeps the requested ratio.
+            kv.host_capacity_bytes = 0
+            with sizing.auto_size_hicache(params, None, enabled=True):
+                self.assertEqual(get_memory().hicache_ratio, 2.0)
+            kv.host_capacity_bytes = 2_000_000_000
+            with sizing.auto_size_hicache(params, None, enabled=True):
+                # 80% of 5 GB minus 2 GB for state leaves 2 GB before KV slack.
+                self.assertAlmostEqual(get_memory().hicache_ratio, 0.95)
+            budget.return_value = (2_500_000_000, 0)
+            with (
+                self.assertRaisesRegex(ValueError, "--hicache-mamba-size"),
+                sizing.auto_size_hicache(params, None, enabled=True),
+            ):
+                pass
+
     def test_int8_mamba_dtype_scales_auto_size_state_bytes(self):
         """With --hicache-mamba-dtype int8, auto-sizing accounts for the
         smaller int8 Mamba host footprint so freed host budget raises the

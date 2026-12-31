@@ -68,7 +68,7 @@ def armed(tmp_path, monkeypatch):
         pytest.skip("sys.monitoring needs Python 3.12")
     markers = lifecycle.STAGE_MARKERS.copy()
     monkeypatch.setattr(monitor, "_STATE", None)
-    monitor.arm(str(tmp_path))
+    monitor.arm(str(tmp_path), base_digest="d0", capability_epoch="epoch-1")
     try:
         env = {}
         filename = str(Path(sglang.__file__).parent / PATH)
@@ -89,7 +89,13 @@ def test_rank_startup_and_recapture(armed, tmp_path):
             assert monitor.coverage_lost()
     assert not monitor.snapshot().coverage_complete
     record = monitor.serving_snapshot()
-    assert has_complete_coverage(record)
+    assert has_complete_coverage(record, base_digest="d0", capability_epoch="epoch-1")
+    assert not has_complete_coverage(
+        record, base_digest="d1", capability_epoch="epoch-1"
+    )
+    assert not has_complete_coverage(
+        record, base_digest="d0", capability_epoch="epoch-2"
+    )
     assert load_records([tmp_path]) == [record]
     assert set(record.functions[PATH + "::run_model"]) == {Stage.GRAPHS, Stage.FWD}
     assert set(record.functions[PATH + "::step"]) == {
@@ -178,7 +184,7 @@ def test_warmup_seals_inside_persistent_dispatch(armed):
         with monitor.capture_scope(stage):
             pass
     record = armed["run_loop"](monitor.serving_snapshot)
-    assert has_complete_coverage(record)
+    assert has_complete_coverage(record, base_digest="d0", capability_epoch="epoch-1")
     assert set(record.functions[PATH + "::run_loop"]) == {Stage.SCHED_INIT}
     assert set(record.functions[PATH + "::serve"]) == {Stage.SERVE}
     assert not monitor.coverage_lost()

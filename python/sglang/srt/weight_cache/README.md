@@ -175,11 +175,10 @@ directly.
 
 ## Final-state validation (Part E1, draft)
 
-Only unquantized `Qwen3ForCausalLM` targets are eligible for snapshots.
-Legacy ModelOpt requests and other model classes load raw. Before enabling
-another model, exercise its checkpoint loader and post-processing, then
-check export, installation on meta, and validation against the raw model.
-An object can be readable by the validator but impossible to replay.
+[`SNAPSHOT_MODELS`](config.py) maps each supported `LoadSpec.model_class` to
+`dense` or `moe` for layout checks. The validator looks up the exact class
+separately in [`_MODEL_HANDLERS`](walk.py). Models with the same layout
+can have different runtime objects.
 
 The owner calls `observe` after post-processing and before export. It
 checks each exported allocation against the ranges covered by the
@@ -226,14 +225,18 @@ so the layout pass resolves storage ranges after the walk. The visitor batches
 MessagePack records without changing their byte order and tracks references
 before reusing the encoding of empty hook dictionaries.
 
-### Adding handlers
+### Qualifying another model
 
-Keep handlers in [`walk.py`](walk.py). Both visitors use `COMMON_HANDLERS`.
-Validation also uses `_STATE_HANDLERS` and a lazy factory selected from
-`_MODEL_HANDLERS` by `LoadSpec.model_class`. Map an exact helper class to
-`ModelWalker.fields` if `vars(obj)` fully describes it. For runtime objects,
-write a handler that emits their logical state and calls `walk.visit` for
-children. A validation handler alone cannot make a value replayable.
+Before adding a class to `SNAPSHOT_MODELS`, verify checkpoint loading,
+post-processing, export, installation on meta and validation against the
+raw model. For MoE, also verify the dispatcher, runner and static expert
+placement. EPLB remains unsupported.
+
+Register a lazy factory in `_MODEL_HANDLERS` for any extra helper types the
+model needs. Without an entry, validation uses only `_STATE_HANDLERS`.
+Map an exact helper class to `ModelWalker.fields` if `vars(obj)` fully describes it.
+For runtime objects, write a handler that emits their logical state and calls
+`walk.visit` for children. A validation handler alone cannot make a value replayable.
 Export only follows paths it can reconstruct and keeps callable objects
 opaque. Unknown validation types raise `ValidationError` with the field path.
 
@@ -411,9 +414,21 @@ lack a load-diff and attestation and cannot be written back as snapshots.
 
 ### Local VMM snapshots
 
-With `--weight-cache-transport vmm_fd`, the daemon uses the snapshot path for
-unquantized CUDA BF16 `Qwen3ForCausalLM` with tensor parallelism and an eligible
-checkpoint format. The daemon default (`auto`) still selects `torch_ipc`.
+With `--weight-cache-transport vmm_fd`, the daemon can publish unquantized
+CUDA BF16 and FP16 Qwen3 snapshots from eligible checkpoints. Dense Qwen3
+supports TP. Qwen3 MoE also supports fixed expert placement with EP and
+static replicas. Use the standard dispatcher (`--moe-a2a-backend none`)
+and the Triton runner. FlashInfer TRT-LLM also supports BF16 with trivial
+expert placement and no replicas. For redundant or remapped experts, set
+`--moe-runner-backend triton` on both sides. PP, DP and attention CP are
+outside this path.
+
+For example, to use TP2/EP2, pass `--tp-size 2 --ep-size 2` to both the
+daemon and the engine for `Qwen/Qwen3-30B-A3B`. Both sides must agree on
+the initial expert placement. EPLB remains unsupported because rebalancing
+would rewrite shared expert weights.
+
+The daemon default (`auto`) still selects `torch_ipc`.
 Torch IPC, HIP VMM and other supported layouts retain named-tensor IPC.
 Protocol v2 distinguishes the two formats independently of the transport.
 An older client cannot consume a snapshot publication. Use a matching
@@ -444,5 +459,5 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --tp-size 2 \
 ```
 
 Check that every rank logs `Loaded model via IPC using VMM snapshot` with the
-same version. The registered dense Qwen3 VMM tests compare greedy completions
+same version. The registered dense and MoE VMM tests compare greedy completions
 with torch IPC and repeat them after daemon exit. TP2 also checks a disk load.

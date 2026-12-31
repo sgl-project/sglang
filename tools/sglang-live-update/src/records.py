@@ -7,7 +7,7 @@ from pathlib import Path
 
 import msgspec
 
-from sglang.srt.live_update.lifecycle import ProcessRole, Stage
+from sglang.srt.live_update.lifecycle import API_VERSION, ProcessRole, Stage
 
 REQUIRED_BY_ROLE = {
     ProcessRole.RANK: (
@@ -28,6 +28,9 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
 
     pid: int
     role: ProcessRole
+    base_digest: str
+    capability_epoch: str
+    api_version: int
     rank: int = 0
     generation: int = 0
     coverage_complete: bool = False
@@ -51,11 +54,27 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
         """Use the role to distinguish a worker from non-workers that also default to rank 0."""
         return self.role == ProcessRole.RANK
 
+    def matches_revision(self, *, base_digest: str, capability_epoch: str) -> bool:
+        """A live update can change the revision without changing the process."""
+        return (
+            self.api_version == API_VERSION
+            and bool(base_digest)
+            and self.base_digest == base_digest
+            and bool(capability_epoch)
+            and self.capability_epoch == capability_epoch
+        )
 
-def has_complete_coverage(record: StageRecord) -> bool:
-    """Require a sealed record with no missed stages or gaps in observation."""
-    return record.coverage_complete and not (
-        record.missing or record.monitoring_gap or record.coverage_gap
+
+def has_complete_coverage(
+    record: StageRecord, *, base_digest: str, capability_epoch: str
+) -> bool:
+    """Require gap-free, sealed observations from the active revision."""
+    return (
+        record.matches_revision(
+            base_digest=base_digest, capability_epoch=capability_epoch
+        )
+        and record.coverage_complete
+        and not (record.missing or record.monitoring_gap or record.coverage_gap)
     )
 
 
@@ -66,10 +85,15 @@ def load_records(paths: Sequence[str | Path]) -> list[StageRecord]:
     and propagate decoding errors so invalid evidence cannot disappear.
     """
     files: set[Path] = set()
-    for path in map(Path, paths):
-        files.update(path.glob("record-*.json") if path.is_dir() else [path])
+    for raw_path in paths:
+        path = Path(raw_path)
+        if path.is_dir():
+            files.update(path.glob("record-*.json"))
+        else:
+            files.add(path)
     return [
-        msgspec.json.decode(p.read_bytes(), type=StageRecord) for p in sorted(files)
+        msgspec.json.decode(path.read_bytes(), type=StageRecord)
+        for path in sorted(files)
     ]
 
 
