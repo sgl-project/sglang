@@ -167,9 +167,13 @@ class ViT(nn.Module):
             self._geometry_cache.put(key, cached)
         return cached
 
-    def forward(self, patches: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
+    def forward(
+        self, patches: torch.Tensor, n_h: int, n_w: int, inputs=None
+    ) -> torch.Tensor:
         x = self.patch_embed(patches)
-        cos, sin, metadata = self.inputs(n_h, n_w, x.device)
+        if inputs is None:
+            inputs = self.inputs(n_h, n_w, x.device)
+        cos, sin, metadata = inputs
         for block in self.blocks:
             x = block(x, cos, sin, metadata)
         return _norm(self.norm, x)

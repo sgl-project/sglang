@@ -5436,9 +5436,9 @@ class DeepseekV4ForCausalLM(
     def pad_input_ids(self, input_ids: array, mm_inputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
-    def _encode_image(self, patches, n_vit_h, n_vit_w):
+    def _encode_image(self, patches, n_vit_h, n_vit_w, inputs=None):
         features = self.aligner(
-            self.vision(patches, n_vit_h, n_vit_w), n_vit_h, n_vit_w
+            self.vision(patches, n_vit_h, n_vit_w, inputs=inputs), n_vit_h, n_vit_w
         )
         r = self.config.vision_downsample_ratio
         return assemble_image_span(

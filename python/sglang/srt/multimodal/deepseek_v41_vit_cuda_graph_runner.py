@@ -12,8 +12,8 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
-# (patches, n_vit_h, n_vit_w) -> LLM span of the image.
-EncodeFn = Callable[[torch.Tensor, int, int], torch.Tensor]
+# (patches, n_vit_h, n_vit_w, inputs=None) -> LLM span of the image.
+EncodeFn = Callable[..., torch.Tensor]
 # (n_vit_h, n_vit_w, device) -> device tensors the encoder reads for that grid.
 InputsFn = Callable[[int, int, torch.device], Any]
 
@@ -94,8 +94,8 @@ class DeepseekV41ViTCudaGraphRunner:
         n_h, n_w = key
         device = patches.device
         static_patches = patches.clone()
-        # Built before capture so no host-to-device copy is recorded; the entry
-        # keeps them alive for as long as the graph reads them.
+        # Passed into encode: if the geometry cache rejected them, a lookup inside
+        # capture would copy from the host. The entry keeps them alive for the graph.
         inputs = self.inputs(n_h, n_w, device)
         if self._pool is None:
             self._pool = torch.cuda.graph_pool_handle()
@@ -110,7 +110,7 @@ class DeepseekV41ViTCudaGraphRunner:
             with torch.cuda.graph(
                 graph, pool=self._pool, capture_error_mode="thread_local"
             ):
-                static_span = self.encode(static_patches, n_h, n_w)
+                static_span = self.encode(static_patches, n_h, n_w, inputs)
         except RuntimeError:
             # Capture, compile, OOM and device errors; anything else is a bug.
             self.failed_keys.add(key)
