@@ -7,7 +7,7 @@ import numpy as np
 import torch
 import torch_npu  # noqa: F401
 
-from sglang.srt.disaggregation.common.dcp_pack import (
+from sglang.srt.disaggregation.common.dcp.pack import (
     init_dcp_pack_buffers,
     try_pack_dcp_src,
 )
