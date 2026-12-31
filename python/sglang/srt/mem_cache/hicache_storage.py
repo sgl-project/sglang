@@ -444,6 +444,9 @@ class HiCacheStorage(ABC):
     # must back up on every rank, even where is_storage_writer elects one
     # writer for rank-replicated KV such as MLA.
     requires_rank_local_backup = False
+    # Batch reads may run on several threads at once (no shared staging
+    # buffer); needed for SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS > 1.
+    supports_concurrent_reads = False
     # Optional per-backup handler for TP writers. Its submit() returns how many
     # tokens this batch adds to the contiguous prefix, even after a local miss.
     begin_shared_backup = None
@@ -752,6 +755,10 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         self._random_delay_limit = random_delay_limit
         self._failure_prob = failure_prob
 
+    @property
+    def supports_concurrent_reads(self) -> bool:
+        return self._backend.supports_concurrent_reads
+
     def _thread_local_random(self) -> random.Random:
         # We cannot use random.uniform() or random.random() directly, because
         # TP/PP ranks have the same random seed at startup, so they would produce
@@ -963,6 +970,8 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 
 
 class HiCacheFile(HiCacheStorage):
+    supports_concurrent_reads = True
+
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
         self._unified_suffixes = None
