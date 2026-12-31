@@ -45,7 +45,7 @@ from sglang.srt.utils import (
 _MAX_SPLIT_PROGRAMS = 32
 _is_hip = is_hip()
 _is_gfx1250 = _is_hip and is_gfx1250_supported()
-# Stage 2 tree-merges up to this many FP32 values (splits x padded head dim)
+# ROCm stage 2 tree-merges up to this many FP32 values (splits x padded head dim)
 STAGE2_TREE_MAX_ELEMENTS = 16384
 
 logger = logging.getLogger(__name__)
@@ -944,10 +944,17 @@ def _decode_grouped_att_m_fwd(
         # Keep the same tiles, split boundaries and warps. Overlap the next
         # indirect KV reads with the current block's dot products.
         num_stages = 4 if tune_gqa else 1
-    elif tune_gqa:
-        # Wider KV tiles hide memory latency without the transposed V load's register pressure.
-        BLOCK = 128 if batch == 1 and kv_group_num >= 16 else 64
-        num_stages = 3
+    elif (
+        not has_mla
+        and batch <= 4
+        and kv_group_num >= 4
+        and Lk == Lv == 128
+        and q.dtype == k_buffer.dtype == v_buffer.dtype == torch.bfloat16
+    ):
+        # Pipeline indirect KV loads without changing the tiles or FP32 reduction order.
+        arch = current_arch()
+        if arch.is_sm(10, 0) or arch.is_sm(10, 3):
+            num_stages = 5
 
     if tune_mla:
         # num_warps reorders the fp32 accumulation, so whoever declined the batch-wide
@@ -1035,7 +1042,6 @@ def _decode_grouped_att_m_fwd(
         SPLIT_STRIDE=split_stride,
         # MLA ignores the flag; keep it False there so one kernel is compiled, not two.
         V_TOKENS_LAST=not has_mla
-        and not tune_gqa
         and _v_tokens_last(batch=batch, kv_dtype=v_buffer.dtype, head_dim=Lv),
         **extra_kargs,
     )
@@ -1116,7 +1122,7 @@ def _fwd_kernel_stage2(
     )
 
     if TREE_MERGE:
-        # Merge splits in parallel. Empty splits have zero weight.
+        # ROCm: merge all splits at once (max, then sums); reassociates the FP32 merge, empty splits weigh 0
         splits = tl.arange(0, SPLITS_P2)
         starts = kv_len_per_split * splits
         valid = (splits < split_end) & (
@@ -1226,7 +1232,6 @@ def _decode_softmax_reducev_fwd(
     lse_out=None,
     gate_sink=None,
     unroll_ordered: bool = False,
-    blackwell_gqa: bool = False,
 ):
     batch, head_num = q.shape[0], q.shape[1]
     gate, gate_sinks = gate_sink if gate_sink is not None else (None, None)
@@ -1273,10 +1278,8 @@ def _decode_softmax_reducev_fwd(
         GateSink=gate_sinks,
         stride_gate_b=gate.stride(0) if gate is not None else 0,
         stride_sink_b=gate_sinks.stride(0) if gate_sinks is not None else 0,
-        TREE_MERGE=(
-            (_is_hip and (lse_out is not None or gate is not None))
-            or (blackwell_gqa and splits_p2 >= 16)
-        )
+        TREE_MERGE=_is_hip
+        and (lse_out is not None or gate is not None)
         and splits_p2 * BLOCK_DV <= STAGE2_TREE_MAX_ELEMENTS,
         SPLITS_P2=splits_p2,
         UNROLL_ORDERED=unroll_ordered,
@@ -1395,21 +1398,6 @@ def decode_attention_fwd_grouped(
         and (hip := current_arch().hip) is not None
         and hip.gcn_arch == "gfx950"
     )
-    # A batch-dependent tile changes accumulation order. Keep fixed-split
-    # and deterministic requests on the original kernels in both stages.
-    blackwell_gqa = False
-    if (
-        not _is_hip
-        and not has_mla
-        and not stop_at_request_splits
-        and q.shape[0] <= 32
-        and q.shape[1] >= 4 * k_buffer.shape[-2]
-        and v_buffer.shape[-1] <= 256
-    ):
-        arch = current_arch()
-        blackwell_gqa = (
-            arch.is_sm(10, 0) or arch.is_sm(10, 3)
-        ) and not _keep_scheduler_splits()
     _decode_grouped_att_m_fwd(
         q,
         k_buffer,
@@ -1431,7 +1419,7 @@ def decode_attention_fwd_grouped(
         tune_mla=tune_mla,
         forced_kv_splits=forced_kv_splits,
         uneven_batch=uneven_batch,
-        tune_gqa=tune_gqa or blackwell_gqa,
+        tune_gqa=tune_gqa,
     )
     _decode_softmax_reducev_fwd(
         attn_logits,
@@ -1450,7 +1438,6 @@ def decode_attention_fwd_grouped(
         lse_out=lse_out,
         gate_sink=gate_sink,
         unroll_ordered=tune_gqa,
-        blackwell_gqa=blackwell_gqa,
     )
 
 
