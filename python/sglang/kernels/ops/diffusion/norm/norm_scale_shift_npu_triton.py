@@ -296,7 +296,11 @@ def can_use_norm_scale_shift_npu(
             if gate != 1:
                 return False
         elif isinstance(gate, torch.Tensor):
-            if gate.device != x.device or not gate.is_contiguous():
+            if (
+                gate.device != x.device
+                or gate.dtype != x.dtype
+                or not gate.is_contiguous()
+            ):
                 return False
             if _classify_param_mode(gate, b, seq_len, hidden) is None:
                 return False
@@ -410,8 +414,14 @@ def _launch_norm_scale_shift_npu(
             if gate != 1:
                 raise ValueError(f"Only int gate == 1 is supported, got gate={gate}")
         elif isinstance(gate, torch.Tensor):
-            if gate.device != x.device or not gate.is_contiguous():
-                raise ValueError("gate must be contiguous on the same device as x")
+            if (
+                gate.device != x.device
+                or gate.dtype != x.dtype
+                or not gate.is_contiguous()
+            ):
+                raise ValueError(
+                    "gate must be contiguous with the same dtype and device as x"
+                )
             gate_info = _classify_param_mode(gate, b, seq_len, hidden)
             if gate_info is None:
                 raise ValueError(

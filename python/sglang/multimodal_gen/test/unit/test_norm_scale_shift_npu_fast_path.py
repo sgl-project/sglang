@@ -369,3 +369,23 @@ def test_guards_and_error_handling(monkeypatch):
             norm_type="layer",
             eps=1e-6,
         )
+
+    # Mixed-dtype gate (e.g. fp32 gate with bf16 x/residual) promotes the
+    # returned residual to fp32 in the eager NPU path and must stay on fallback.
+    gate_fp32 = torch.randn(1, 1, 256, device=dev, dtype=torch.float32)
+    with torch.no_grad():
+        assert not can_use_norm_scale_shift_npu(
+            x, s, s, None, None, norm_type="layer", residual=x, gate=gate_fp32
+        )
+    with pytest.raises(ValueError, match="same dtype"):
+        fused_scale_residual_norm_scale_shift_npu(
+            residual=x,
+            x=x,
+            gate=gate_fp32,
+            shift=s,
+            scale=s,
+            weight=None,
+            bias=None,
+            norm_type="layer",
+            eps=1e-6,
+        )
