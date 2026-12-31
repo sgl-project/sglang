@@ -306,8 +306,8 @@ class KVLayerRouter:
 
     def wait_for_part(self, part: str) -> None:
         """Waits until a load-back has brought in every layer of the part on
-        this stage; layers land in order, so until its last. A part with no
-        layer on this stage (a pipeline stage without state layers) waits for
+        this stage; a part's layers land in order, so until its last. A part with
+        no layer on this stage (a pipeline stage without state layers) waits for
         nothing."""
         layer_ids = self._part_layer_ids[part]
         if layer_ids:

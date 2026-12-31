@@ -54,6 +54,9 @@ class L2Transfer(NamedTuple):
     # Controller ids -> the rows the device pool indexes (a unified sub-pool's
     # id space); None when they index it as they are.
     device_translate: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
+    # A load copies every layer of this transfer before the first layer of the others:
+    # for data a forward needs whole before it can start.
+    before_layers: bool = False
 
 
 class TransferCompletion(NamedTuple):
@@ -404,21 +407,33 @@ class L2TransferEngine:
                 (transfer, transfer.host_pool.make_host_to_device_layer_loader())
                 for transfer in transfers
             ]
-            for layer_id in range(transfer_layer_id_max):
-                if delay_cycles:
-                    torch.cuda._sleep(delay_cycles)
+
+            def loads_of(layer_id: int, before_layers: bool) -> list:
+                """(transfer, load, the pool's own layer id) of a layer."""
+                loads = []
                 for transfer, load in layer_loads:
                     local_layer_id = (
                         transfer.layer_mapper(layer_id)
                         if transfer.layer_mapper is not None
                         else layer_id
                     )
-                    if local_layer_id is None or (
-                        transfer is not primary
-                        and transfer.layer_mapper is None
-                        and layer_id >= transfer.host_pool.layer_num
+                    if (
+                        transfer.before_layers != before_layers
+                        or local_layer_id is None
+                        or (
+                            transfer is not primary
+                            and transfer.layer_mapper is None
+                            and layer_id >= transfer.host_pool.layer_num
+                        )
                     ):
                         continue
+                    loads.append((transfer, load, local_layer_id))
+                return loads
+
+            def run(loads: list) -> None:
+                if delay_cycles:
+                    torch.cuda._sleep(delay_cycles)
+                for transfer, load, local_layer_id in loads:
                     load(
                         transfer.device_pool,
                         transfer.host_indices,
@@ -427,6 +442,25 @@ class L2TransferEngine:
                         self.io_backend,
                         is_draft=transfer.is_draft,
                     )
+
+            layer_ids = range(transfer_layer_id_max)
+            if any(transfer.before_layers for transfer in transfers):
+                for layer_id in layer_ids:
+                    if loads := loads_of(layer_id, before_layers=True):
+                        run(loads)
+                # Layers with nothing else to load are in now. The last one stays last:
+                # its completion is that of the whole transfer.
+                ready = {
+                    layer_id
+                    for layer_id in layer_ids[:-1]
+                    if not loads_of(layer_id, before_layers=False)
+                }
+                if on_layer_done is not None:
+                    for layer_id in sorted(ready):
+                        on_layer_done(layer_id)
+                layer_ids = [i for i in layer_ids if i not in ready]
+            for layer_id in layer_ids:
+                run(loads_of(layer_id, before_layers=False))
                 if on_layer_done is not None:
                     on_layer_done(layer_id)
         return completion
