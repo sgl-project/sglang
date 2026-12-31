@@ -9,11 +9,6 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
-
-maybe_stub_sgl_kernel()
-
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -24,6 +19,8 @@ from sglang.srt.layers.quantization import modelopt_quant
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.models import qwen2_moe
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -186,6 +183,12 @@ class TestQwen4Router(CustomTestCase):
         config.hidden_size = 2048
         config.model_type = "qwen3_5_moe_text"
         self.assertFalse(use_reference(config, mixed))
+
+        config.model_type = "clover_moe"
+        config.moe_block_coreset_enabled = True
+        self.assertTrue(use_reference(config, None))
+        config.moe_block_coreset_enabled = False
+        self.assertFalse(use_reference(config, None))
 
 
 class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
@@ -676,9 +679,8 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 qwen2_moe.Qwen2MoeSparseMoeBlock.forward(moe, hs)
             self.assertEqual(len(eligibility), calls)
 
-        # The existing Qwen3.8 shape follows the upstream switch even in mode 0.
+        # Qwen3.8 can fuse independently of the Qwen4 mode.
         moe._finalize_gate_mode = QwenMoeFinalizeGateMode.OFF
-        moe.supports_deferred_finalize = True
         moe.topk = qwen2_moe.TopK(
             top_k=10,
             layer_id=0,
@@ -691,13 +693,14 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         def check(
             *,
             expected,
-            enabled=True,
+            supports_deferred_finalize=True,
             a2a=False,
             capture_tokens=None,
             tokens=1,
             compile_enabled=False,
         ):
             hs = torch.zeros(tokens, 2560, dtype=torch.bfloat16)
+            moe.supports_deferred_finalize = supports_deferred_finalize
             moe.topk.leave_torch_compile()
             if capture_tokens is not None:
                 moe.topk.enter_torch_compile(num_tokens=capture_tokens)
@@ -711,11 +714,6 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             moe._forward_router_experts = routed
             with (
                 patch.object(qwen2_moe, "_is_cuda", True),
-                patch.object(
-                    qwen2_moe.envs.SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION,
-                    "get",
-                    return_value=enabled,
-                ),
                 patch.object(
                     qwen2_moe,
                     "get_flags",
@@ -732,7 +730,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             self.assertEqual(observed, [expected])
 
         check(expected=True)
-        check(enabled=False, expected=False)
+        check(supports_deferred_finalize=False, expected=False)
         check(a2a=True, expected=False)
         check(capture_tokens=1, expected=False)
         check(tokens=2, capture_tokens=1, expected=False)

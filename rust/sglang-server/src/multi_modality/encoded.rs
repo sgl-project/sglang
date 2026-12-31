@@ -40,6 +40,40 @@ pub enum MmMetaValue {
     Ints(Vec<i64>),
 }
 
+/// The element type of a feature tensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeatureDtype {
+    F32,
+    I64,
+    Bf16,
+    U8,
+}
+
+impl FeatureDtype {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::I64 => "i64",
+            Self::Bf16 => "bf16",
+            Self::U8 => "u8",
+        }
+    }
+
+    fn of(data: &TensorData) -> Self {
+        match data {
+            TensorData::F32(_) => Self::F32,
+            TensorData::I64(_) => Self::I64,
+            TensorData::Bf16(_) => Self::Bf16,
+            TensorData::U8(_) => Self::U8,
+        }
+    }
+}
+
+/// An item identity computed from its feature's descriptor rather than its
+/// bytes; only [`MmEncodedItem::set_descriptor_identity`] builds one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorIdentity([u8; 32]);
+
 /// One media item: its feature tensor plus the metadata Python's
 /// `MultimodalDataItem` needs.
 pub struct MmEncodedItem {
@@ -56,6 +90,9 @@ pub struct MmEncodedItem {
     /// so a request hashes each feature at most once. Caller `mm_hashes`
     /// never touch it.
     pub identity: Option<[u8; 32]>,
+    /// The identity of an item whose feature lives elsewhere (an empty
+    /// `feature`), from [`set_descriptor_identity`](Self::set_descriptor_identity).
+    pub descriptor_identity: Option<DescriptorIdentity>,
     /// Inclusive token spans in the expanded prompt.
     pub offsets: Vec<(u32, u32)>,
     pub model_specific_data: BTreeMap<String, MmMetaValue>,
@@ -122,6 +159,16 @@ impl MmEncodedEntry {
     /// processor left it unset.
     pub(super) fn resolve_identities(&mut self) -> Result<(), String> {
         for item in &mut self.items {
+            if let Some(DescriptorIdentity(identity)) = item.descriptor_identity {
+                if !item.feature.data.is_empty() || item.identity.is_some_and(|id| id != identity) {
+                    return Err(
+                        "an item with a descriptor identity must have no feature and no other identity"
+                            .into(),
+                    );
+                }
+                item.identity = Some(identity);
+                continue;
+            }
             let identity = item.cache_identity()?;
             if cfg!(debug_assertions) && item.identity.is_some() {
                 assert_eq!(
@@ -210,22 +257,19 @@ fn feature_bytes(data: &TensorData) -> &[u8] {
         TensorData::F32(values) => bytemuck::cast_slice(values),
         TensorData::I64(values) => bytemuck::cast_slice(values),
         TensorData::Bf16(values) => bytemuck::cast_slice(values),
-    }
-}
-
-fn tensor_dtype(data: &TensorData) -> &'static str {
-    match data {
-        TensorData::F32(_) => "f32",
-        TensorData::I64(_) => "i64",
-        TensorData::Bf16(_) => "bf16",
+        TensorData::U8(values) => values,
     }
 }
 
 impl MmEncodedItem {
-    /// The item's full output identity: the precomputed one when set, else
-    /// [`hash_identity`](Self::hash_identity).
+    /// The item's full output identity: the precomputed or descriptor one
+    /// when set, else [`hash_identity`](Self::hash_identity).
     pub fn cache_identity(&self) -> Result<[u8; 32], String> {
-        self.identity.map_or_else(|| self.hash_identity(), Ok)
+        self.identity
+            .or(self
+                .descriptor_identity
+                .map(|DescriptorIdentity(identity)| identity))
+            .map_or_else(|| self.hash_identity(), Ok)
     }
 
     /// Hash the typed content and geometry of the feature and auxiliary tensors. The
@@ -238,34 +282,65 @@ impl MmEncodedItem {
     /// [`hash_identity`](Self::hash_identity) from the feature's
     /// [`feature_digest`], without reading the feature bytes again.
     pub fn identity_from_digest(&self, digest: &[u8; 32]) -> Result<[u8; 32], String> {
-        // A path-specific domain keeps different preprocessing implementations
-        // separate; the raw bytes are never copied into the metadata buffer.
-        let metadata = rmp_serde::to_vec_named(&(
-            self.modality,
-            tensor_dtype(&self.feature.data),
-            cfg!(target_endian = "little"),
+        output_identity(
+            self,
+            FeatureDtype::of(&self.feature.data),
             &self.feature.shape,
-            &self.model_specific_data,
-        ))
-        .map_err(|e| format!("mm identity encode: {e}"))?;
-        let data_len = feature_bytes(&self.feature.data).len();
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"sglang-rust-mm-output-v2");
-        hash.update(&(metadata.len() as u64).to_be_bytes());
-        hash.update(&metadata);
-        hash.update(&(data_len as u64).to_be_bytes());
-        hash.update(digest);
-        for (name, tensor) in &self.auxiliary_tensors {
-            let data = feature_bytes(&tensor.data);
-            let descriptor = rmp_serde::to_vec(&(name, tensor_dtype(&tensor.data), &tensor.shape))
-                .map_err(|e| format!("mm auxiliary tensor identity encode: {e}"))?;
-            hash.update(&(descriptor.len() as u64).to_be_bytes());
-            hash.update(&descriptor);
-            hash.update(&(data.len() as u64).to_be_bytes());
-            hash.update(data);
-        }
-        Ok(hash.finalize().into())
+            feature_bytes(&self.feature.data).len(),
+            digest,
+        )
     }
+
+    /// Set the identity [`identity_from_digest`](Self::identity_from_digest)
+    /// would give this item if its feature had this dtype, shape, byte length
+    /// and digest, for an item whose feature lives elsewhere.
+    pub fn set_descriptor_identity(
+        &mut self,
+        dtype: FeatureDtype,
+        shape: &[usize],
+        data_len: usize,
+        digest: &[u8; 32],
+    ) -> Result<(), String> {
+        let identity = output_identity(self, dtype, shape, data_len, digest)?;
+        self.descriptor_identity = Some(DescriptorIdentity(identity));
+        Ok(())
+    }
+}
+
+fn output_identity(
+    item: &MmEncodedItem,
+    dtype: FeatureDtype,
+    shape: &[usize],
+    data_len: usize,
+    digest: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    // A path-specific domain keeps different preprocessing implementations
+    // separate; the raw bytes are never copied into the metadata buffer.
+    let metadata = rmp_serde::to_vec_named(&(
+        item.modality,
+        dtype.name(),
+        cfg!(target_endian = "little"),
+        shape,
+        &item.model_specific_data,
+    ))
+    .map_err(|e| format!("mm identity encode: {e}"))?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"sglang-rust-mm-output-v2");
+    hash.update(&(metadata.len() as u64).to_be_bytes());
+    hash.update(&metadata);
+    hash.update(&(data_len as u64).to_be_bytes());
+    hash.update(digest);
+    for (name, tensor) in &item.auxiliary_tensors {
+        let data = feature_bytes(&tensor.data);
+        let descriptor =
+            rmp_serde::to_vec(&(name, FeatureDtype::of(&tensor.data).name(), &tensor.shape))
+                .map_err(|e| format!("mm auxiliary tensor identity encode: {e}"))?;
+        hash.update(&(descriptor.len() as u64).to_be_bytes());
+        hash.update(&descriptor);
+        hash.update(&(data.len() as u64).to_be_bytes());
+        hash.update(data);
+    }
+    Ok(hash.finalize().into())
 }
 
 #[cfg(test)]
@@ -281,6 +356,7 @@ mod tests {
             },
             hash: 7,
             identity: None,
+            descriptor_identity: None,
             offsets: vec![(1, 4)],
             model_specific_data: BTreeMap::from([(
                 "image_grid_thw".into(),
@@ -312,11 +388,25 @@ mod tests {
             .insert("image_grid_thw".into(), MmMetaValue::Ints(vec![1, 1, 4]));
         assert_ne!(original, changed.hash_identity().unwrap());
         let mut changed = item();
-        // Same bytes and shape, but a different element type.
-        changed.feature.data = TensorData::I64(vec![0, 0, 0, 0]);
-        let first = changed.hash_identity().unwrap();
-        changed.feature.data = TensorData::F32(vec![0.0; 8]);
-        assert_ne!(first, changed.hash_identity().unwrap());
+        // Same bytes and shape, but a different element type: every dtype's
+        // identity differs from every other's.
+        let identities: Vec<[u8; 32]> = [
+            TensorData::I64(vec![0; 4]),
+            TensorData::F32(vec![0.0; 8]),
+            TensorData::Bf16(vec![0; 16]),
+            TensorData::U8(vec![0; 32]),
+        ]
+        .into_iter()
+        .map(|data| {
+            changed.feature.data = data;
+            changed.hash_identity().unwrap()
+        })
+        .collect();
+        for (i, a) in identities.iter().enumerate() {
+            for b in &identities[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
 
         // A processor holding the feature's digest derives the same identity
         // without reading the feature again, and the digest is load-bearing.
@@ -346,6 +436,63 @@ mod tests {
         // A resolved identity is read, not hashed again.
         entry.items[0].identity = Some([7; 32]);
         assert_eq!(exported(&entry), serde_json::json!([7u8; 32].as_slice()));
+    }
+
+    /// A descriptor identity is the one `identity_from_digest` gives the item
+    /// with its feature in place, auxiliary tensors included. It resolves
+    /// only on an item with no feature and no other identity; an item with no
+    /// feature that supplies a plain identity still fails the debug check.
+    #[test]
+    fn descriptor_identity_matches_the_feature_it_describes() {
+        let with_mask = || {
+            let mut item = item();
+            item.auxiliary_tensors.insert(
+                "mask".into(),
+                Tensor {
+                    shape: vec![2],
+                    data: TensorData::I64(vec![1, 0]),
+                },
+            );
+            item
+        };
+        let full = with_mask();
+        let digest = feature_digest(&full.feature.data);
+        let expected = full.identity_from_digest(&digest).unwrap();
+        let described = |feature: Vec<f32>| {
+            let mut item = with_mask();
+            item.feature = Tensor {
+                shape: vec![feature.len()],
+                data: TensorData::F32(feature),
+            };
+            item.set_descriptor_identity(FeatureDtype::F32, &[2, 2], 16, &digest)
+                .unwrap();
+            item
+        };
+        let resolve = |item| {
+            let mut entry = MmEncodedEntry {
+                items: vec![item],
+                token_ids: None,
+                mrope: None,
+            };
+            entry.resolve_identities().map(|()| entry.items[0].identity)
+        };
+        assert_eq!(resolve(described(Vec::new())), Ok(Some(expected)));
+        assert!(resolve(described(vec![0.0])).is_err());
+
+        if cfg!(debug_assertions) {
+            let mut supplied = with_mask();
+            supplied.feature = Tensor {
+                shape: vec![0],
+                data: TensorData::F32(Vec::new()),
+            };
+            supplied.identity = Some(expected);
+            let unchecked =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| resolve(supplied)));
+            assert!(
+                unchecked.is_err(),
+                "only a descriptor identity skips the check"
+            );
+        }
     }
 
     /// A processor-supplied identity is used as is, so a feature it already

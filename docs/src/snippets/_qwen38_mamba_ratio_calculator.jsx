@@ -16,6 +16,10 @@ export const Qwen38MambaRatioCalculator = () => {
   const [requestLength, setRequestLength] = useState("5120");
   const [targetConcurrency, setTargetConcurrency] = useState("64");
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
   // Effective serving config; empty until the Playground's first broadcast
   // (the parse below then falls back to the stock defaults: fp32 state,
   // extra_buffer, no spec).
@@ -65,8 +69,14 @@ export const Qwen38MambaRatioCalculator = () => {
     return () => window.removeEventListener("sglang-deploy-sel", onSel);
   }, []);
 
-  const L = Number.parseFloat(requestLength);
-  const C = Number.parseFloat(targetConcurrency);
+  const parsePositiveInt = (raw) => {
+    const trimmed = String(raw ?? "").trim();
+    if (!/^\d+$/.test(trimmed)) return Number.NaN;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : Number.NaN;
+  };
+  const L = parsePositiveInt(requestLength);
+  const C = parsePositiveInt(targetConcurrency);
 
   // Derive the serving parameters from a flag list and evaluate the balance
   // formula, written as a per-request cost ratio:
@@ -187,7 +197,9 @@ export const Qwen38MambaRatioCalculator = () => {
   // the speculative verify buffer separately from D, so the pin is C x S,
   // not C x (S + D).
   const pin = Math.ceil(C * slots);
-  const pinValid = valid && Number.isFinite(pin) && pin > 0 && C > 0;
+  const concurrencyEntered = String(targetConcurrency ?? "").trim().length > 0;
+  const concurrencyValid = Number.isSafeInteger(C) && C > 0 && Number.isSafeInteger(pin) && pin > 0;
+  const pinValid = valid && concurrencyValid;
 
   const formatRatio = (value) => {
     if (value < 1) return Number(value.toPrecision(2)).toString();
@@ -213,14 +225,41 @@ export const Qwen38MambaRatioCalculator = () => {
         },
       })
     );
-  }, [ratioStr, valid, baseRatioStr, baseValid]);
+  }, [ratioStr, valid, baseRatioStr, baseValid, cfg]);
 
-  const copy = () => {
-    if (!valid || !navigator?.clipboard?.writeText) return;
-    navigator.clipboard.writeText(flagText).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1200);
-    }).catch(() => {});
+  const writeClipboard = async (text) => {
+    if (!text) return false;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return !!ok;
+    } catch {
+      return false;
+    }
+  };
+  useEffect(() => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setCopied(false);
+  }, [flagText]);
+  const copy = async () => {
+    if (!valid) return;
+    const ok = await writeClipboard(flagText);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setCopied(ok ? "copied" : "failed");
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1400);
   };
 
   const colors = {
@@ -237,8 +276,10 @@ export const Qwen38MambaRatioCalculator = () => {
 
   const inputStyle = {
     width: "100%",
+    height: "34px",
     boxSizing: "border-box",
-    padding: "8px 10px",
+    padding: "0 10px",
+    lineHeight: "normal",
     border: `1px solid ${colors.ctrlBorder}`,
     borderRadius: "6px",
     background: colors.input,
@@ -261,8 +302,11 @@ export const Qwen38MambaRatioCalculator = () => {
     background: colors.input,
     color: colors.text,
     fontSize: "12px",
-    lineHeight: 1.2,
-    whiteSpace: "nowrap",
+    lineHeight: 1.25,
+    whiteSpace: "normal",
+    maxWidth: "100%",
+    overflowWrap: "anywhere",
+    boxSizing: "border-box",
   };
   const codeBarStyle = {
     display: "flex",
@@ -277,12 +321,12 @@ export const Qwen38MambaRatioCalculator = () => {
   const codeBoxStyle = {
     flex: "1 1 auto",
     minWidth: 0,
-    padding: "1px 0 0",
+    padding: 0,
     margin: 0,
     border: 0,
     background: "transparent",
     color: colors.text,
-    fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+    fontFamily: "var(--sg-mono)",
     fontSize: "12px",
     fontWeight: 400,
     lineHeight: 1.35,
@@ -348,6 +392,7 @@ export const Qwen38MambaRatioCalculator = () => {
             type="number"
             min="1"
             step="1"
+            aria-invalid={L > 0 ? undefined : "true"}
             value={requestLength}
             onChange={(event) => setRequestLength(event.target.value)}
             style={inputStyle}
@@ -364,13 +409,20 @@ export const Qwen38MambaRatioCalculator = () => {
             type="number"
             min="1"
             step="1"
+            aria-invalid={concurrencyEntered && !concurrencyValid ? "true" : undefined}
             value={targetConcurrency}
             onChange={(event) => setTargetConcurrency(event.target.value)}
             style={inputStyle}
           />
-          <span style={{ color: colors.muted, fontSize: "11px", fontWeight: 400 }}>
-            Requests in flight (sizes the explicit pin)
-          </span>
+          {concurrencyEntered && !concurrencyValid ? (
+            <span role="alert" style={{ color: colors.error, fontSize: "11px", fontWeight: 400 }}>
+              Enter a positive whole number.
+            </span>
+          ) : (
+            <span style={{ color: colors.muted, fontSize: "11px", fontWeight: 400 }}>
+              Requests in flight (sizes the explicit pin)
+            </span>
+          )}
         </label>
       </div>
 
@@ -380,13 +432,13 @@ export const Qwen38MambaRatioCalculator = () => {
         </span>
         <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
           {derivedChips.map((c) => (
-            <span key={c} style={chipStyle}>{c}</span>
+            <span key={c} className="sg-mamba-chip" style={chipStyle}><span>{c}</span></span>
           ))}
         </div>
       </div>
 
       {!valid ? (
-        <div style={{ color: colors.error, fontSize: "12px" }}>
+        <div role="alert" style={{ color: colors.error, fontSize: "12px" }}>
           {tp !== 1
             ? `This calculator models the single-GPU (TP1) geometry, while the panels are at TP${tp}.`
             : "Enter a valid request length."}
@@ -406,9 +458,9 @@ export const Qwen38MambaRatioCalculator = () => {
             <div style={{ color: colors.muted, fontSize: "11px" }}>
               Balanced ratio (pinned into the commands above)
             </div>
-            <div style={{ fontSize: "26px", fontWeight: 700, lineHeight: 1.15, marginTop: "2px" }}>{ratioStr}</div>
+            <div style={{ fontSize: "26px", fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: "tabular-nums", marginTop: "2px" }}>{ratioStr}</div>
             {baseValid && baseRatioStr !== ratioStr ? (
-              <div style={{ color: colors.muted, fontSize: "11px", marginTop: "2px" }}>
+              <div style={{ color: colors.muted, fontSize: "11px", fontVariantNumeric: "tabular-nums", marginTop: "2px" }}>
                 Deploy command (without Playground overrides): {baseRatioStr}
               </div>
             ) : null}
@@ -420,23 +472,32 @@ export const Qwen38MambaRatioCalculator = () => {
             <button
               type="button"
               className="sg-command-action-btn"
-              data-copied={copied ? "true" : undefined}
+              data-copied={copied === "copied" ? "true" : undefined}
+              data-copy-failed={copied === "failed" ? "true" : undefined}
               onClick={copy}
               style={copyBtnStyle}
             >
               <span style={copyStackStyle}>
-                <span style={{ ...copyLayerStyle, visibility: copied ? "hidden" : "visible" }} aria-hidden={copied || undefined}>
-                  <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
-                    <rect x="9" y="9" width="13" height="13" rx="2" />
-                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                <span style={{ ...copyLayerStyle, visibility: !copied ? "visible" : "hidden" }} aria-hidden={!!copied || undefined}>
+                  <svg width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.15} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" />
+                    <path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" />
                   </svg>
                   <span>Copy</span>
                 </span>
-                <span style={{ ...copyLayerStyle, visibility: copied ? "visible" : "hidden" }} aria-hidden={!copied || undefined}>
-                  <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
-                    <polyline points="20 6 9 17 4 12" />
+                <span style={{ ...copyLayerStyle, visibility: copied === "copied" ? "visible" : "hidden" }} aria-hidden={copied !== "copied" || undefined}>
+                  <svg width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.3} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <path d="M2.75 8.65 6.15 12.05 13.25 3.95" />
                   </svg>
                   <span>Copied</span>
+                </span>
+                <span style={{ ...copyLayerStyle, visibility: copied === "failed" ? "visible" : "hidden" }} aria-hidden={copied !== "failed" || undefined}>
+                  <svg width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.15} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
+                    <path d="M8 6.55v2.75" />
+                    <circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" />
+                  </svg>
+                  <span>Failed</span>
                 </span>
               </span>
             </button>
