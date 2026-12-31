@@ -472,14 +472,17 @@ def test_worker_maybe_build_draft_sampler_wiring():
                 )
             ),
         )
-        for name in (
-            "_selector_reads_draft_lm_head_cache",
-            "_build_draft_lm_head_cache",
-            "refresh_weight_copies",
-        ):
-            method = getattr(worker_mod.DFlashWorkerV2, name)
-            method = getattr(method, "__wrapped__", method)
-            setattr(worker, name, MethodType(method, worker))
+        cls = worker_mod.DFlashWorkerV2
+        worker._selector_reads_draft_lm_head_cache = MethodType(
+            cls._selector_reads_draft_lm_head_cache, worker
+        )
+        worker._build_draft_lm_head_cache = MethodType(
+            cls._build_draft_lm_head_cache, worker
+        )
+        # Unwrap @in_draft_model_scope, which needs a real draft model runner.
+        worker.refresh_weight_copies = MethodType(
+            cls.refresh_weight_copies.__wrapped__, worker
+        )
         return worker
 
     def build(worker):
