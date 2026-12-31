@@ -881,6 +881,15 @@ class Magi2TurboDecoder3d(nn.Module):
         self._rocm_ndhwc_enabled = False
         self._gpu_fast_gate: VaeFastPathGate | None = None
 
+        # The spatial halo below assumes the shipped decoder's last two blocks.
+        self._supports_spatial_tiling = (
+            block_out_channels == (512, 256, 128, 64)
+            and layers_per_block[-2:] == (2, 2)
+            and upsampling == (True, True, True, False)
+            and spatio_only == (False, False, True, False)
+            and not any(is_dw_conv[-2:])
+        )
+
         dim = block_out_channels[0]
         self.conv_in = Magi2TurboConv3d(
             in_channels=arch_config.latent_channels, out_channels=dim, kernel_size=3
@@ -915,6 +924,50 @@ class Magi2TurboDecoder3d(nn.Module):
             out_channels=arch_config.out_channels * self.patch_size**2,
             kernel_size=3,
         )
+
+    def _project_ndhwc(self, x: torch.Tensor) -> torch.Tensor:
+        pad_out = (self.conv_out.kernel_t - 1) // 2
+        x = fused_rms_norm_act_pad_ndhwc(x, RESNET_INNER_NORM_EPS, 1, pad_out)
+        return self.conv_out.conv(x)
+
+    def _decode_spatial_tiles(
+        self, x: torch.Tensor, *, is_first_chunk: bool
+    ) -> torch.Tensor:
+        """Tile only the high-resolution tail, keeping the full temporal window."""
+        # Two 3x3 convolutions before nearest 2x upsampling, then the upsampler
+        # convolution, five two-convolution residual blocks and the output head.
+        # The input halo is 2 + (1 + 5 * 2 + 1) / 2 = 8. Discard it, never blend.
+        halo = 8
+        axis = 4 if x.size(4) >= x.size(3) else 3
+        length = x.size(axis)
+        # A standalone 7-latent window expands to 25 frames. Use wider tiles
+        # there to avoid a different cuDNN reduction order on small volumes.
+        tiles = 3 if x.size(2) <= 25 else 4
+        core = (length + tiles - 1) // tiles
+        span = core + 2 * halo
+        b, _, t, h, w = x.shape
+        out = torch.empty(
+            (b, self.conv_out.conv.out_channels, t, 2 * h, 2 * w),
+            device=x.device,
+            dtype=x.dtype,
+            memory_format=torch.channels_last_3d,
+        )
+        for start in range(0, length, core):
+            # Shift the edge tiles inward to keep one convolution shape throughout.
+            left = max(0, min(start - halo, length - span))
+            tile = x.narrow(axis, left, span).contiguous(
+                memory_format=torch.channels_last_3d
+            )
+            tile = self.up_blocks[2](tile, is_first_chunk=is_first_chunk)
+            tile = self.up_blocks[3](tile, is_first_chunk=is_first_chunk)
+            tile = self._project_ndhwc(
+                tile.contiguous(memory_format=torch.channels_last_3d)
+            )
+            count = 2 * min(core, length - start)
+            out.narrow(axis, 2 * start, count).copy_(
+                tile.narrow(axis, 2 * (start - left), count)
+            )
+        return out
 
     @contextmanager
     def _exact_ncdhw_if_needed(self):
@@ -966,19 +1019,30 @@ class Magi2TurboDecoder3d(nn.Module):
                 x = x.contiguous(memory_format=torch.channels_last_3d)
             x = self.conv_in(x)
             x = self.mid_block(x)
-            for up_block in self.up_blocks:
-                x = up_block(x, is_first_chunk=is_first_chunk)
+            ndhwc_head = use_rocm_ndhwc and self.conv_out.conv.weight.is_contiguous(
+                memory_format=torch.channels_last_3d
+            )
+            tiled = (
+                ndhwc_head
+                and envs.SGLANG_MAGI2_TURBO_VAE_SPATIAL_TILING
+                and self._supports_spatial_tiling
+                and current_platform.is_cuda()
+                and x.dtype == torch.bfloat16
+                and uint8_thwc_trim is not None
+                # Keep the smaller 540p buckets on the full-frame fast path.
+                and x.size(3) * x.size(4) >= 45 * 80
+            )
+            if tiled:
+                x = self.up_blocks[0](x, is_first_chunk=is_first_chunk)
+                x = self.up_blocks[1](x, is_first_chunk=is_first_chunk)
+                x = self._decode_spatial_tiles(x, is_first_chunk=is_first_chunk)
+            else:
+                for up_block in self.up_blocks:
+                    x = up_block(x, is_first_chunk=is_first_chunk)
 
-            if (
-                use_rocm_ndhwc
-                and _can_use_ndhwc_triton(x)
-                and self.conv_out.conv.weight.is_contiguous(
-                    memory_format=torch.channels_last_3d
-                )
-            ):
-                pad_out = (self.conv_out.kernel_t - 1) // 2
-                x = fused_rms_norm_act_pad_ndhwc(x, RESNET_INNER_NORM_EPS, 1, pad_out)
-                x = self.conv_out.conv(x)
+            if tiled or (ndhwc_head and _can_use_ndhwc_triton(x)):
+                if not tiled:
+                    x = self._project_ndhwc(x)
                 if (
                     uint8_thwc_trim is not None
                     and self.patch_size == 2
