@@ -2,9 +2,10 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
+import torch.distributed._symmetric_memory as symm_mem
 
 from sglang.srt.layers import attn_tp_push_comm
 from sglang.srt.runtime_context import get_resources
@@ -126,12 +127,6 @@ class TestAttnTpPushComm(CustomTestCase):
             def barrier(self, channel=0):
                 pass
 
-        fake_symm_mem = SimpleNamespace(
-            empty=lambda shape, dtype, device: torch.empty(
-                shape, dtype=dtype, device=device
-            ),
-            rendezvous=lambda buf, _group_name: _FakeHandle(buf),
-        )
         fake_group = SimpleNamespace(
             rank_in_group=1,
             device_group=SimpleNamespace(group_name="fake_tp2"),
@@ -150,13 +145,8 @@ class TestAttnTpPushComm(CustomTestCase):
                 tensor[1] = 32
 
         with (
-            patch.dict(
-                "sys.modules",
-                {"torch.distributed._symmetric_memory": fake_symm_mem},
-            ),
-            patch.object(
-                torch.distributed, "_symmetric_memory", fake_symm_mem, create=True
-            ),
+            patch.object(symm_mem, "empty", torch.empty),
+            patch.object(symm_mem, "rendezvous", lambda buf, _: _FakeHandle(buf)),
             patch.object(torch.cuda, "get_device_properties", return_value=fake_props),
             patch.object(attn_tp_push_comm, "warmup_attn_tp_push_kernel"),
             patch.object(
@@ -183,17 +173,10 @@ class TestAttnTpPushComm(CustomTestCase):
             allocations = [torch.empty(1) for _ in range(4)]
             if local_failure:
                 allocations[-1] = torch.OutOfMemoryError("scatter flags")
-            symm_mem = SimpleNamespace(
-                empty=Mock(side_effect=allocations), rendezvous=Mock()
-            )
             with (
                 self.subTest(local_failure=local_failure),
-                patch.dict(
-                    "sys.modules", {"torch.distributed._symmetric_memory": symm_mem}
-                ),
-                patch.object(
-                    torch.distributed, "_symmetric_memory", symm_mem, create=True
-                ),
+                patch.object(symm_mem, "empty", side_effect=allocations) as allocate,
+                patch.object(symm_mem, "rendezvous") as rendezvous,
                 patch.object(torch.cuda, "get_device_properties", return_value=props),
                 patch.object(attn_tp_push_comm, "warmup_attn_tp_push_kernel"),
                 patch.object(
@@ -204,9 +187,9 @@ class TestAttnTpPushComm(CustomTestCase):
                 attn_tp_push_comm._AttnTpPushComm(
                     group=group, max_rows=8, hidden=16, device=torch.device("cpu")
                 )
-            self.assertEqual(symm_mem.empty.call_count, 4)
+            self.assertEqual(allocate.call_count, 4)
             vote.assert_called_with(group, int(not local_failure))
-            symm_mem.rendezvous.assert_not_called()
+            rendezvous.assert_not_called()
 
     def test_initialize_clears_stale_comm_and_falls_back_on_error(self):
         get_resources().attn_tp_push_comm = object()
