@@ -34,7 +34,7 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 class _InMemoryVideo(VideoDecoderWrapper):
     """The wrapper's public API over in-memory NHWC uint8 frames."""
 
-    def __init__(self, frames: np.ndarray, fps: float):
+    def __init__(self, frames: np.ndarray | torch.Tensor, fps: float):
         self._frames = frames
         self._fps = fps
 
@@ -52,7 +52,7 @@ class _InMemoryVideo(VideoDecoderWrapper):
         return self._frames[indices]
 
     def get_frames_as_tensor(self, indices):
-        return torch.from_numpy(self._frames[indices])
+        return torch.as_tensor(self._frames[indices])
 
 
 def _frames(num_frames: int, height: int, width: int) -> np.ndarray:
@@ -73,8 +73,10 @@ class TestVideoDecoderWrapperCallers(CustomTestCase):
         self.assertEqual(metadata["total_num_frames"], 16)
 
     def test_gemma4_video_prompt_uses_source_timestamps(self):
-        """Pre-sampling a video must not reset the clock used in the prompt."""
-        video = _InMemoryVideo(_frames(300, 48, 48), fps=30.0)
+        """NumPy and tensor frames must yield the same pixels and source timestamps."""
+        frames = _frames(300, 48, 48)
+        video = _InMemoryVideo(frames, fps=30.0)
+        tensor_video = _InMemoryVideo(torch.from_numpy(frames), fps=30.0)
         processor = Gemma4SGLangProcessor.__new__(Gemma4SGLangProcessor)
         processor._processor = Gemma4Processor.__new__(Gemma4Processor)
         processor._processor.video_processor = Gemma4VideoProcessor(num_frames=4)
@@ -83,6 +85,7 @@ class TestVideoDecoderWrapperCallers(CustomTestCase):
         processor._processor.eoi_token = "</image>"
 
         def render(_, videos, **kwargs):
+            torch.testing.assert_close(videos[0], videos[1])
             outputs = processor._processor.video_processor(
                 videos,
                 video_metadata=kwargs.get("videos_kwargs", {}).get("video_metadata"),
@@ -100,15 +103,13 @@ class TestVideoDecoderWrapperCallers(CustomTestCase):
             BaseMultimodalProcessor, "process_mm_data", side_effect=render
         ):
             timestamps = processor.process_mm_data(
-                "<video><video>", videos=[video, raw_frames]
+                "<video><video><video>", videos=[video, tensor_video, raw_frames]
             )
 
+        source_times = ["00:00", "00:02", "00:05", "00:07"]
         self.assertEqual(
             timestamps,
-            [
-                ["00:00", "00:02", "00:05", "00:07"],
-                ["00:00", "00:00", "00:00", "00:00"],
-            ],
+            [source_times, source_times, ["00:00", "00:00", "00:00", "00:00"]],
         )
 
 

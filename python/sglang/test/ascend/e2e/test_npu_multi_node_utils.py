@@ -47,9 +47,8 @@ BOOTSTRAP_INIT_PORT = 8995
 
 # Timeouts and delays
 ROUTER_CONFIGMAP_TIMEOUT = 300
-# The router waits for every worker port before it starts serving. Building the
-# HiCache L3 sync groups over a world HCCL domain can take far longer than the
-# server-launch budget when a node lacks 1GB hugepages and falls back to 2MB.
+# The router serves only after every worker port is ready, and HiCache L3
+# sync-group setup over the world HCCL domain measured 1650-2415s, over 3600s once.
 ROUTER_READY_TIMEOUT = 4800
 PD_WORKER_READY_TIMEOUT = 600
 MOONCAKE_MASTER_READY_TIMEOUT = 300
