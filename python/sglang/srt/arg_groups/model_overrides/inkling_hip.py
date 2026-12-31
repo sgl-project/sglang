@@ -4,6 +4,7 @@ inkling calls it on HIP; it is pure Python and never imports aiter."""
 import logging
 from typing import Any
 
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,15 @@ def validate(cfg: Any) -> None:
             "the kernels are sized and tuned for gfx950, and its fast paths "
             "(Gluon MFMA-order experts, the AITER Triton GEMM) fall back to "
             "portable kernels. Expect correct results, not gfx950 performance."
+        )
+    # Only an explicit request gets here: the default stays off under determinism.
+    if cfg.cuda_graph_config.prefill.backend == Backend.FULL and (
+        cfg.enable_deterministic_inference or cfg.rl_on_policy_target is not None
+    ):
+        raise ValueError(
+            "Inkling2 on ROCm has no full prefill CUDA graph under deterministic "
+            "inference. Drop the 'full' prefill graph setting, or pass "
+            "--cuda-graph-backend-prefill disabled."
         )
     if "megamoe" in (cfg.moe_a2a_backend, cfg.moe_runner_backend):
         raise ValueError(
