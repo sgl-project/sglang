@@ -14,9 +14,10 @@ import sys
 import tempfile
 from dataclasses import field
 from enum import Enum
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 import addict
+import msgspec
 import yaml
 
 from sglang.multimodal_gen import envs
@@ -31,30 +32,25 @@ from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
 )
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.quantization.qvg_kv import QVGKVQuantArgs
-from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.configs.sample.lora import parse_lora_paths
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
     NunchakuConfig,
 )
 from sglang.multimodal_gen.runtime.loader.utils import BYTES_PER_GB
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
-    COMPONENT_OFFLOAD,
-    LAYERWISE_OFFLOAD,
-    RESIDENT,
-    SNAPSHOT_OFFLOAD,
-    normalize_component_residency,
-    resolve_component_residency_mode,
-    resolve_diffusers_pipeline_offload,
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    is_explicit_weight_file_reference,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
     LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
     LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
     LAYERWISE_OFFLOAD_VAE_GROUP,
-    RESIDENCY_LIFETIME_FORWARD,
+    RESIDENCY_LIFETIME_ALIASES,
     RESIDENCY_LIFETIME_PERMANENT,
+    RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_LIFETIMES,
     RESIDENCY_POLICIES,
     RESIDENCY_POLICY_LEADING,
@@ -68,8 +64,22 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     normalize_cpu_offload_components,
     normalize_layerwise_offload_components,
 )
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+    COMPONENT_RESIDENCY_MODES,
+    LAYERWISE_OFFLOAD,
+    RESIDENT,
+    SNAPSHOT_OFFLOAD,
+    normalize_component_residency,
+    resolve_component_residency_mode,
+    resolve_diffusers_pipeline_offload,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     parse_request_time_limits,
+)
+from sglang.multimodal_gen.runtime.observability.logging import (
+    _sanitize_for_logging,
+    configure_logger,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -78,6 +88,7 @@ from sglang.multimodal_gen.runtime.platforms import (
 from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     PERFORMANCE_MODES,
     ServerArgsAutoTuner,
+    proposed_encoder_folding,
 )
 from sglang.multimodal_gen.runtime.server_args.disagg import DisaggServerArgsMixin
 from sglang.multimodal_gen.runtime.utils.argparse import (
@@ -88,21 +99,19 @@ from sglang.multimodal_gen.runtime.utils.common import (
     is_port_available,
     normalize_gpu_ids,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    _sanitize_for_logging,
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
-from sglang.multimodal_gen.runtime.weights.source import (
-    is_explicit_weight_file_reference,
-)
 from sglang.srt.environ import envs as srt_envs
 from sglang.srt.environ import validate_env_values
 from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.utils.network import is_valid_ipv6_address
 
 logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+        HostPinBudget,
+    )
 
 LTX2_TWO_STAGE_DEVICE_MODES = ("original", "resident")
 LTX2_TWO_STAGE_DEVICE_MODE_CHOICES = LTX2_TWO_STAGE_DEVICE_MODES
@@ -114,6 +123,13 @@ MAX_SCHEDULER_RPC_TIMEOUT_S = 2_147_483
 # Mirrors AttentionBackend.supports_ring_rotation; the name-level check
 # runs before backend classes are importable on every platform.
 RING_CAPABLE_ATTENTION_BACKENDS = ("fa", "sage_attn", "aiter")
+_DIT_KV_HEAD_ATTRS = (
+    "num_key_value_heads",
+    "num_kv_heads",
+    "num_query_groups",
+    "n_kv_heads",
+    "kvheads",
+)
 
 
 def _normalize_ltx2_two_stage_device_mode(mode: str | None) -> str | None:
@@ -248,6 +264,16 @@ def _bcg_checkpoint_names(model_ref: str | None) -> set[str]:
     return names
 
 
+class _ResolvedParallelism(msgspec.Struct, frozen=True):
+    tp_size: int
+    dp_size: int
+    cfg_parallel_degree: int
+    enable_cfg_parallel: bool
+    sp_degree: int
+    auto_cfg_enabled: bool = False
+    auto_cfg_disabled: bool = False
+
+
 @dataclasses.dataclass
 class ServerArgs(DisaggServerArgsMixin):
     # Model and path configuration (for convenience)
@@ -260,6 +286,8 @@ class ServerArgs(DisaggServerArgsMixin):
 
     # served model name exposed via /v1/models and generation responses
     served_model_name: str | None = None
+
+    action_session_gpu_budget_mib: int | None = None
 
     # Model backend (sglang native or diffusers)
     backend: Backend = Backend.AUTO
@@ -357,6 +385,13 @@ class ServerArgs(DisaggServerArgsMixin):
     lora_alpha: int | None = None  # Override training alpha when metadata omits it
     lora_merge_mode: str = "auto"
     lora_weight_name: str | None = None
+    # Adapters requests may select by name (NAME=PATH); loaded on first use.
+    lora_paths: list[str] | None = None
+    # Let requests load LoRA paths nobody registered (trusted clients only).
+    allow_request_lora_paths: bool = False
+    # LoRA adapters held in device memory at once; the least recently used
+    # request adapter is evicted to load another.
+    max_device_loras: int = 8
 
     # Component path overrides (key = model_index.json component name, value = path)
     component_paths: dict[str, str] = field(default_factory=dict)
@@ -384,6 +419,10 @@ class ServerArgs(DisaggServerArgsMixin):
     minimax_h3_adaln_cache_path: str | None = None
     # None lets the model choose; False explicitly keeps resident projections.
     minimax_h3_adaln_online: bool | None = None
+    # True only when pipeline config auto-enabled minimax_h3_adaln_online from
+    # None, allowing incompatible checkpoints to fall back cleanly to resident
+    # AdaLN while explicit --minimax-h3-adaln-online true stays fail-closed.
+    minimax_h3_adaln_online_auto: bool = field(default=False, init=False, repr=False)
     # None chooses 2 for image releases, otherwise MINIMAX_H3_ADALN_MAX_PLAN_WIDTH.
     minimax_h3_adaln_plan_width: int | None = None
     # Pinned-host cache for built AdaLN plans (decimal GB, 0 disables). Plans
@@ -396,6 +435,9 @@ class ServerArgs(DisaggServerArgsMixin):
     quantization: str | None = None
     # Layer name patterns to skip during online quantization
     quantization_ignored_layers: list[str] | None = None
+    # Ordered "<layer-pattern>=<format>" rules routing named layers to a format
+    # other than --quantization. See runtime/layers/quantization/mixed_precision.
+    quantization_overrides: list[str] | None = None
 
     # can restrict layers to adapt, e.g. ["q_proj"]
     # Will adapt only q, k, v, o by default.
@@ -419,7 +461,7 @@ class ServerArgs(DisaggServerArgsMixin):
     dit_layerwise_residency_policy: str = RESIDENCY_POLICY_LEADING
     # How long they stay: while the DiT runs for a request, or for the life of
     # the server.
-    dit_layerwise_residency_lifetime: str = RESIDENCY_LIFETIME_FORWARD
+    dit_layerwise_residency_lifetime: str = RESIDENCY_LIFETIME_STAGE
     # Per-component overrides of the four knobs above; an entry wins for that
     # component.
     layerwise_prefetch_size: dict[str, float] | str | None = field(default_factory=dict)
@@ -440,8 +482,20 @@ class ServerArgs(DisaggServerArgsMixin):
     pin_cpu_memory: bool = True
     ltx2_two_stage_device_mode: str | None = None
     _explicit_arg_names: set[str] = field(default_factory=set, repr=False)
-    _required_resident_components: set[str] = field(
-        default_factory=set, init=False, repr=False
+    # component name -> feature that requires it resident; the first owner wins
+    _required_resident_components: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    # runtime placement chosen by auto residency, kept apart from the
+    # configured placement so it can be undone without touching CLI choices
+    _auto_residency_modes: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    # startup placement chosen by ServerArgsAutoTuner when a component should
+    # use a specific strategy (such as snapshot-offload) without shadowing
+    # explicit user flags or mutating auto_residency_modes.
+    _default_residency_modes: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False
     )
     _fsdp_disabled_components: set[str] = field(
         default_factory=set, init=False, repr=False
@@ -463,6 +517,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # values so the exact tier's speed is unchanged.
     allow_cudnn_tf32: bool = True
     allow_bf16_reduced_precision_reduction: bool = True
+    enable_vae_conv3d_winograd: bool | None = None
     # Breakable CUDA graph (BCG): capture the DiT forward as CUDA-graph
     # segments split at attention modules (SP all-to-all / dynamic attention
     # stay eager). Mutually exclusive with --enable-torch-compile and
@@ -498,6 +553,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # warmup and automatic residency planning. Execution remains bounded by
     # warmup_steps and the server warmup frame/area caps.
     warmup_sampling_params: dict[str, Any] | str | None = None
+    bcg_extra_warmup_sampling_params: list[dict[str, Any]] | None = None
 
     disable_autocast: bool | None = None
 
@@ -519,7 +575,7 @@ class ServerArgs(DisaggServerArgsMixin):
     host: str | None = "127.0.0.1"
     port: int | None = 30000
     http_graceful_shutdown_timeout: int | None = None
-    # Request watchdog (runtime/managers/request_watchdog.py): SECONDS or TASK=SECONDS
+    # Request watchdog (runtime/managers/scheduler_components/request_watchdog.py): SECONDS or TASK=SECONDS
     # entries; a request executing longer turns /health unhealthy. Unset: off.
     request_time_limit: list[str] | None = None
     enable_metrics: bool = False
@@ -551,6 +607,8 @@ class ServerArgs(DisaggServerArgsMixin):
 
     # Client-supplied media URL policy, as in the LLM server; the default size
     # limit is larger because requests carry videos.
+    allowed_local_media_paths: list[str] | None = None
+    allow_local_media_files: bool = True
     allowed_media_domains: list[str] = field(default_factory=list)
     allow_private_media_hosts: bool = False
     media_url_max_file_size_mb: int = 512
@@ -653,6 +711,10 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _adjust_parameters(self):
         """set defaults and normalize values."""
+        if self.admin_api_key is None:
+            # --admin-api-key wins; without it the server takes SGLANG_ADMIN_API_KEY.
+            # Resolve before auto-tuning so sizing and validation see the same key.
+            self.admin_api_key = srt_envs.SGLANG_ADMIN_API_KEY.get() or None
         self._normalize_component_residency()
         self._adjust_cpu_offload_components()
         auto_tuner = ServerArgsAutoTuner(self)
@@ -669,9 +731,6 @@ class ServerArgs(DisaggServerArgsMixin):
         self._adjust_path()
         if self.served_model_name is None:
             self.served_model_name = self.model_id or self.model_path
-        if self.admin_api_key is None:
-            # --admin-api-key wins; without it the server takes SGLANG_ADMIN_API_KEY.
-            self.admin_api_key = srt_envs.SGLANG_ADMIN_API_KEY.get() or None
         self._adjust_quant_config()
         self._adjust_breakable_cuda_graph_support()
         self._adjust_warmup()
@@ -687,6 +746,11 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _validate_parameters(self):
         """check consistency and raise errors for invalid configs"""
+        if self.action_session_gpu_budget_mib is not None and (
+            type(self.action_session_gpu_budget_mib) is not int
+            or self.action_session_gpu_budget_mib < 1
+        ):
+            raise ValueError("action_session_gpu_budget_mib must be positive")
         validate_env_values()
         self._validate_scheduler_rpc_timeout()
         timeout = self.http_graceful_shutdown_timeout
@@ -705,14 +769,27 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_direct_gpu_weight_loading()
         if self.lora_alpha is not None and self.lora_alpha <= 0:
             raise ValueError("lora_alpha must be a positive integer")
-        if not current_platform.is_cpu():
-            self._validate_parallelism()
+        self._validate_request_lora()
+        self._validate_parallelism()
         self._validate_cfg_parallel()
         self._validate_batching()
         self._validate_breakable_cuda_graph()
-        self._validate_minimax_h3_adaln()
         parse_request_time_limits(self.request_time_limit)
         self.pipeline_config.validate_server_args(self)
+        self._validate_minimax_h3_adaln()
+        self._validate_light_decoder()
+
+    def _validate_light_decoder(self) -> None:
+        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+            validate_light_decoder_config,
+        )
+
+        if (
+            self.pipeline_config.light_decoder_path
+            and self.backend == Backend.DIFFUSERS
+        ):
+            raise ValueError("Light decoders require the native SGLang backend")
+        validate_light_decoder_config(self.pipeline_config)
 
     def _validate_minimax_h3_adaln(self) -> None:
         # Warn, not raise: config-file and from_kwargs construction mark every
@@ -752,6 +829,25 @@ class ServerArgs(DisaggServerArgsMixin):
             return DEFAULT_BCG_TEXT_BUCKETS
         buckets = sorted({int(b) for b in raw if int(b) > 0})
         return tuple(buckets) or DEFAULT_BCG_TEXT_BUCKETS
+
+    def _validate_request_lora(self):
+        if self.max_device_loras < 1:
+            raise ValueError("--max-device-loras must be at least 1")
+        if self.lora_paths and self.enable_torch_compile:
+            raise ValueError(
+                "--lora-paths cannot be combined with --enable-torch-compile: "
+                "request LoRA adapters recompile the DiT and change the output "
+                "of requests without LoRA. Serve them eager or with "
+                "--enable-breakable-cuda-graph."
+            )
+        registry = parse_lora_paths(self.lora_paths)
+        if len(registry) > self.max_device_loras:
+            logger.info(
+                "%d adapters registered with --lora-paths and --max-device-loras "
+                "is %d; the least recently used ones are reloaded on demand.",
+                len(registry),
+                self.max_device_loras,
+            )
 
     def _validate_breakable_cuda_graph(self):
         if not self.enable_breakable_cuda_graph:
@@ -809,7 +905,7 @@ class ServerArgs(DisaggServerArgsMixin):
     def _bcg_default_warmup_num_frames(self):
         """Best-effort preview of the warmup frame count BCG will capture."""
         try:
-            from sglang.multimodal_gen.runtime.warmup_request_builder import (
+            from sglang.multimodal_gen.runtime.warmup.request_builder import (
                 _resolve_warmup_num_frames,
                 get_model_sampling_defaults,
             )
@@ -851,7 +947,13 @@ class ServerArgs(DisaggServerArgsMixin):
             )
         # ComfyUI requests carry the sampler's tensors, which a synthetic warmup
         # cannot build; the ComfyUI step stage captures on its first real step.
-        if not self.warmup_resolutions and not self.comfyui_mode:
+        # Pipelines that capture on repeated shapes at serve time need no
+        # warmup resolution.
+        if (
+            not self.warmup_resolutions
+            and not self.comfyui_mode
+            and not getattr(self.pipeline_config, "bcg_captures_on_repeat", False)
+        ):
             self._default_bcg_warmup_resolution()
 
     def _breakable_cuda_graph_default(self) -> bool:
@@ -913,7 +1015,7 @@ class ServerArgs(DisaggServerArgsMixin):
         warmup resolution so --enable-breakable-cuda-graph works standalone;
         requests at any other resolution fall back to eager.
         """
-        from sglang.multimodal_gen.runtime.warmup_request_builder import (
+        from sglang.multimodal_gen.runtime.warmup.request_builder import (
             _resolve_default_warmup_resolution,
             get_model_sampling_defaults,
         )
@@ -965,32 +1067,12 @@ class ServerArgs(DisaggServerArgsMixin):
         tp_size = self.tp_size or 1
         dp_size = self.dp_size or 1
         sp_degree = self.sp_degree or 1
-        # one replica = all its GPUs
         replica_size = (self.num_gpus or tp_size) // dp_size
 
-        fold_world = dp_size == 1 and not self.disagg_mode and replica_size > tp_size
-        # An explicit fold policy is honored for any multi-rank replica —
-        # pure-TP (replica == tp) and dp>1 shapes included. Encoder layout is
-        # independent of the DiT's parallelism; the replica group is simply
-        # "the ranks that share this batch". `auto` keeps its conservative
-        # proposals below and never folds a pure-TP replica.
-        fold_replica = (
-            self.encoder_parallel == "fold"
-            and not self.disagg_mode
-            and replica_size > 1
+        mode, _ = proposed_encoder_folding(
+            self, tp_size=tp_size, dp_size=dp_size, sp_degree=sp_degree
         )
-
-        if self.pipeline_config.task_type == ModelTaskType.S2V:
-            return
-
-        if fold_replica:
-            mode = "replica"
-        elif fold_world:
-            mode = "world"
-        elif tp_size == 1 and sp_degree > 1:
-            # Preserve prior behavior for dp>1 / disaggregated SP runs.
-            mode = "sp"
-        else:
+        if mode is None:
             return
 
         # propose the fold group from the parallelism alone; the loader keeps it
@@ -1031,7 +1113,7 @@ class ServerArgs(DisaggServerArgsMixin):
                 self.vae_cpu_offload = False
             return
 
-        if (
+        if (self.direct_gpu_weight_loading and self.dit_cpu_offload is None) or (
             self.use_fsdp_inference
             and self.num_gpus > 1
             # with data parallelism the FSDP mesh would span the replicas
@@ -1040,7 +1122,8 @@ class ServerArgs(DisaggServerArgsMixin):
             # a GGUF or pre-quantized override may not support FSDP
             and self.transformer_weights_path is None
         ):
-            # FSDP shards only resident components; component offload would bypass it
+            # Direct GPU loading and FSDP keep an unset DiT resident while
+            # remaining free to offload auxiliary components.
             self.dit_cpu_offload = False
 
         # TODO: to be handled by each platform
@@ -1105,7 +1188,7 @@ class ServerArgs(DisaggServerArgsMixin):
         mode = self.ltx2_two_stage_device_mode
         env_mode = None
         if mode is None:
-            env_mode = os.getenv("SGLANG_LTX2_TWO_STAGE_DEVICE_MODE")
+            env_mode = envs.SGLANG_LTX2_TWO_STAGE_DEVICE_MODE
             mode = (
                 _normalize_ltx2_two_stage_device_mode(env_mode)
                 if env_mode
@@ -1261,25 +1344,35 @@ class ServerArgs(DisaggServerArgsMixin):
                         for role, backend in sorted(text_encoder_roles.items())
                     ),
                 )
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2BasePipelineConfig,
+        )
         from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
             MiniMaxH3PipelineConfig,
         )
 
-        if (
-            self.backend != Backend.DIFFUSERS
-            and isinstance(self.pipeline_config, MiniMaxH3PipelineConfig)
-            and self.attention_backend in ("laser_attn", "ascend_sparse_attn")
-            and "text_encoder" not in self.component_attention_backends
-            and "text_encoder" not in self.component_attention_backend_roles
-        ):
-            # Laser and Ascend sparse attention target the H3 transformer. Keep the
-            # Qwen3-VL text encoder on SDPA to preserve its causal mask semantics.
-            logger.info(
-                "Automatically set torch_sdpa backend for the MiniMax H3 text "
-                "encoder; %s applies to the transformer",
-                self.attention_backend,
-            )
-            self.component_attention_backends["text_encoder"] = "torch_sdpa"
+        sparse_transformer_models = (
+            (MiniMaxH3PipelineConfig, ("laser_attn", "ascend_sparse_attn")),
+            (Magi2BasePipelineConfig, ("ascend_sparse_attn",)),
+        )
+        for pipeline_cls, sparse_backends in sparse_transformer_models:
+            if (
+                self.backend != Backend.DIFFUSERS
+                and isinstance(self.pipeline_config, pipeline_cls)
+                and self.attention_backend in sparse_backends
+                and "text_encoder" not in self.component_attention_backends
+                and "text_encoder" not in self.component_attention_backend_roles
+            ):
+                # Sparse attention targets the transformer. Keep the text
+                # encoder on SDPA to preserve its causal mask semantics.
+                logger.info(
+                    "Automatically set torch_sdpa backend for the %s text "
+                    "encoder; %s applies to the transformer",
+                    pipeline_cls.__name__,
+                    self.attention_backend,
+                )
+                self.component_attention_backends["text_encoder"] = "torch_sdpa"
+                break
 
         if self.ring_degree > 1:
             if (
@@ -1404,15 +1497,33 @@ class ServerArgs(DisaggServerArgsMixin):
             _pick(
                 lifetime_map,
                 self.dit_layerwise_residency_lifetime,
-                RESIDENCY_LIFETIME_FORWARD,
+                RESIDENCY_LIFETIME_STAGE,
             )
         )
+        if lifetime in RESIDENCY_LIFETIME_ALIASES:
+            logger.warning_once(
+                "Residency lifetime %r is now called %r; the old name still works.",
+                lifetime,
+                RESIDENCY_LIFETIME_ALIASES[lifetime],
+            )
+            lifetime = RESIDENCY_LIFETIME_ALIASES[lifetime]
         if lifetime not in RESIDENCY_LIFETIMES:
             raise ValueError(
                 f"unknown residency lifetime {lifetime!r} for component "
                 f"{component_name!r}, expected one of {RESIDENCY_LIFETIMES}"
             )
         return prefetch, resident, policy, lifetime
+
+    def is_layerwise_residency_policy_explicit(
+        self, component_name: str, *, dit_group: bool
+    ) -> bool:
+        """Whether auto placement must keep this component's residency policy."""
+        policy_map = self._parse_component_value_map(
+            self.layerwise_residency_policy, option="--layerwise-residency-policy"
+        )
+        return component_name in policy_map or (
+            dit_group and self.is_arg_explicitly_set("dit_layerwise_residency_policy")
+        )
 
     @staticmethod
     def _parse_component_attention_backend_map(
@@ -1589,6 +1700,23 @@ class ServerArgs(DisaggServerArgsMixin):
         if self.warmup_mode is None:
             self.warmup_mode = "off"
 
+        if self.bcg_extra_warmup_sampling_params:
+            if not (
+                self.enable_breakable_cuda_graph
+                and self.warmup_mode == "server"
+                and self.warmup_resolutions
+            ):
+                raise ValueError(
+                    "--bcg-extra-warmup-sampling-params requires server BCG warmup "
+                    "with --warmup-resolutions"
+                )
+            if not all(
+                isinstance(case, dict) for case in self.bcg_extra_warmup_sampling_params
+            ):
+                raise ValueError(
+                    "--bcg-extra-warmup-sampling-params expects JSON objects"
+                )
+
     @staticmethod
     def _require_port(port: int, name: str) -> None:
         """Raise if *port* is occupied (used under ``--strict-ports``)."""
@@ -1648,12 +1776,96 @@ class ServerArgs(DisaggServerArgsMixin):
                     self.master_port, 37, avoid=settled_ports
                 )
 
-    def _adjust_parallelism(self):
+    def _resolve_cfg_and_sp_degrees(self) -> "_ResolvedParallelism":
+        """Read-only resolution of effective TP/DP/PP/CFG/SP degrees, shared
+        between startup auto-tuning and ``_adjust_parallelism``."""
         sp_unspecified = self.sp_degree is None
         ulysses_unspecified = self.ulysses_degree is None
         ring_unspecified = self.ring_degree is None
         cfg_unspecified = self.enable_cfg_parallel is None
 
+        tp_size = self.tp_size or 1
+        dp_size = self.dp_size or 1
+        pp_size = max(1, self.pp_size or 1)
+        num_gpus = (
+            tp_size if (current_platform.is_cpu() and tp_size > 1) else self.num_gpus
+        )
+
+        enable_cfg = self.enable_cfg_parallel
+        cfg_degree = self.cfg_parallel_degree
+        auto_cfg_enabled = False
+        auto_cfg_disabled = False
+
+        # --cfg-parallel-size takes precedence over --enable-cfg-parallel bool.
+        if cfg_degree is not None:
+            if cfg_degree == 1:
+                enable_cfg = False
+            elif cfg_degree > 1:
+                enable_cfg = True
+            cfg_unspecified = False
+
+        # Auto-enable CFG parallel when user hasn't set any parallelism flags
+        # and there are enough GPUs. Only auto-enable for models whose default
+        # SamplingParams use classifier-free guidance (negative_prompt is not None),
+        # because non-CFG models (e.g. FLUX) crash when CFG parallel splits ranks.
+        if cfg_unspecified:
+            deployment_config = self.pipeline_config.get_model_deployment_config()
+            auto_cfg_parallel_degree = deployment_config.get_auto_cfg_parallel_degree(
+                num_gpus
+            )
+            if auto_cfg_parallel_degree < 1:
+                enable_cfg = False
+            else:
+                cfg_group_size = dp_size * tp_size * pp_size * auto_cfg_parallel_degree
+                if (
+                    (self.performance_mode or "auto").lower() != "manual"
+                    and deployment_config.auto_enable_cfg_parallel
+                    and num_gpus >= 2
+                    and num_gpus % cfg_group_size == 0
+                    and sp_unspecified
+                    and ulysses_unspecified
+                    and ring_unspecified
+                    # K/V gather must span the whole SP group left after CFG.
+                    and self.kv_gather_degree in (None, num_gpus // cfg_group_size)
+                    and self._model_default_uses_cfg()
+                ):
+                    cfg_degree = auto_cfg_parallel_degree
+                    enable_cfg = auto_cfg_parallel_degree > 1
+                    auto_cfg_enabled = enable_cfg
+                    auto_cfg_disabled = not enable_cfg
+                else:
+                    enable_cfg = False
+
+        if cfg_degree is None:
+            cfg_degree = 2 if enable_cfg else 1
+
+        # adjust sp_degree: allocate all remaining GPUs after TP, PP and DP
+        if self.sp_degree is not None:
+            sp_degree = self.sp_degree
+        elif current_platform.is_cpu():
+            # CPU supports Ulysses / KV-Gather SP (including 2D composition).
+            sp_degree = (self.ulysses_degree or 1) * (self.kv_gather_degree or 1)
+        else:
+            num_gpus_per_group = dp_size * tp_size * pp_size
+            if enable_cfg:
+                num_gpus_per_group *= cfg_degree
+            if num_gpus % num_gpus_per_group == 0:
+                sp_degree = num_gpus // num_gpus_per_group
+            else:
+                # Will be validated later
+                sp_degree = 1
+
+        return _ResolvedParallelism(
+            tp_size=tp_size,
+            dp_size=dp_size,
+            cfg_parallel_degree=cfg_degree,
+            enable_cfg_parallel=bool(enable_cfg),
+            sp_degree=max(1, sp_degree),
+            auto_cfg_enabled=auto_cfg_enabled,
+            auto_cfg_disabled=auto_cfg_disabled,
+        )
+
+    def _adjust_parallelism(self):
         if self.tp_size is None:
             self.tp_size = 1
 
@@ -1661,80 +1873,48 @@ class ServerArgs(DisaggServerArgsMixin):
             # CPU platform reuse num_gpus to represent num cpu numa nodes as devices
             self.num_gpus = self.tp_size
 
-        if self.hsdp_shard_dim is None:
-            self.hsdp_shard_dim = self.num_gpus
+        hsdp_replicate_explicit = self.is_arg_explicitly_set("hsdp_replicate_dim")
+        hsdp_shard_explicit = self.is_arg_explicitly_set("hsdp_shard_dim")
+        if (
+            self.dp_size > 1
+            and not hsdp_replicate_explicit
+            and not hsdp_shard_explicit
+            and self.num_gpus % self.dp_size == 0
+        ):
+            # Keep FSDP sharding strictly within each DP replica by default.
+            self.hsdp_replicate_dim = self.dp_size
+            self.hsdp_shard_dim = self.num_gpus // self.dp_size
+        elif self.hsdp_shard_dim is None:
+            if (
+                hsdp_replicate_explicit
+                and self.hsdp_replicate_dim > 0
+                and self.num_gpus % self.hsdp_replicate_dim == 0
+            ):
+                self.hsdp_shard_dim = self.num_gpus // self.hsdp_replicate_dim
+            else:
+                self.hsdp_shard_dim = self.num_gpus
 
-        # --cfg-parallel-size takes precedence over --enable-cfg-parallel bool.
-        if self.cfg_parallel_degree is not None:
-            if self.cfg_parallel_degree == 1:
-                self.enable_cfg_parallel = False
-            elif self.cfg_parallel_degree > 1:
-                self.enable_cfg_parallel = True
-            cfg_unspecified = False
-
-        # Auto-enable CFG parallel when user hasn't set any parallelism flags
-        # and there are enough GPUs.  Only auto-enable for models whose default
-        # SamplingParams use classifier-free guidance (negative_prompt is not None),
-        # because non-CFG models (e.g. FLUX) crash when CFG parallel splits ranks.
-        if cfg_unspecified:
-            deployment_config = self.pipeline_config.get_model_deployment_config()
-            auto_cfg_parallel_degree = deployment_config.get_auto_cfg_parallel_degree(
-                self.num_gpus
+        resolved = self._resolve_cfg_and_sp_degrees()
+        self.enable_cfg_parallel = resolved.enable_cfg_parallel
+        self.cfg_parallel_degree = resolved.cfg_parallel_degree
+        if resolved.auto_cfg_enabled:
+            logger.info(
+                "Automatically enabled CFG parallel at degree %d for %d GPUs "
+                "because this model uses classifier-free guidance by default. "
+                "A request that turns CFG off still runs, but it has one branch, "
+                "so the other CFG rank(s) recompute it redundantly. Override with "
+                "--cfg-parallel-size 1, --tp-size, or --sp-degree / --ulysses-degree.",
+                self.cfg_parallel_degree,
+                self.num_gpus,
             )
-            if auto_cfg_parallel_degree < 1:
-                self.enable_cfg_parallel = False
-            else:
-                cfg_group_size = (
-                    self.dp_size
-                    * self.tp_size
-                    * max(1, self.pp_size)
-                    * auto_cfg_parallel_degree
-                )
-                if (
-                    self.performance_mode != "manual"
-                    and deployment_config.auto_enable_cfg_parallel
-                    and self.num_gpus >= 2
-                    and self.num_gpus % cfg_group_size == 0
-                    and sp_unspecified
-                    and ulysses_unspecified
-                    and ring_unspecified
-                    and self._model_default_uses_cfg()
-                ):
-                    self.cfg_parallel_degree = auto_cfg_parallel_degree
-                    self.enable_cfg_parallel = auto_cfg_parallel_degree > 1
-                    if self.enable_cfg_parallel:
-                        logger.info(
-                            "Automatically enabled CFG parallel at degree %d for %d GPUs "
-                            "because this model uses classifier-free guidance by default. "
-                            "A request that turns CFG off still runs, but it has one branch, "
-                            "so the other CFG rank(s) recompute it redundantly. Override with "
-                            "--cfg-parallel-size 1, --tp-size, or --sp-degree / --ulysses-degree.",
-                            self.cfg_parallel_degree,
-                            self.num_gpus,
-                        )
-                    else:
-                        logger.info(
-                            "Automatically disabled CFG parallel for %d GPUs based on model deployment config.",
-                            self.num_gpus,
-                        )
-                else:
-                    self.enable_cfg_parallel = False
+        elif resolved.auto_cfg_disabled:
+            logger.info(
+                "Automatically disabled CFG parallel for %d GPUs based on model deployment config.",
+                self.num_gpus,
+            )
 
-        # Resolve cfg_parallel_degree to a concrete int now that enable_cfg_parallel is settled.
-        if self.cfg_parallel_degree is None:
-            self.cfg_parallel_degree = 2 if self.enable_cfg_parallel else 1
-
-        # adjust sp_degree: allocate all remaining GPUs after TP, PP and DP
         if self.sp_degree is None:
-            num_gpus_per_group = self.dp_size * self.tp_size * max(1, self.pp_size)
-            if self.enable_cfg_parallel:
-                num_gpus_per_group *= self.cfg_parallel_degree
-            if self.num_gpus % num_gpus_per_group == 0:
-                self.sp_degree = self.num_gpus // num_gpus_per_group
-            else:
-                # Will be validated later
-                self.sp_degree = 1
-
+            self.sp_degree = resolved.sp_degree
         if (
             self.ulysses_degree is None
             and self.ring_degree is None
@@ -1742,26 +1922,38 @@ class ServerArgs(DisaggServerArgsMixin):
             and self.sp_degree != 1
         ):
             if self.sp_degree == 2:
-                # measured-win zone for the K/V-gather exchange; layers whose
-                # calls the gather path cannot take fall back to Ulysses
+                # measured-win zone for the K/V-gather exchange; alias
+                # ulysses_degree=2 so layers/DiTs that cannot take K/V gather
+                # fall back seamlessly to Ulysses over the 2-rank SP group
                 self.kv_gather_degree = 2
+                self.ulysses_degree = 2
                 self.sp_split_auto = True
                 logger.info(
                     "Automatically set kv_gather_degree=sp_degree=2; set "
                     "--ulysses-degree explicitly to keep the Ulysses exchange"
                 )
-            elif self._dit_num_attention_heads() % self.sp_degree:
-                # Ulysses splits attention heads across the SP ranks and fails
-                # at the first all-to-all; K/V gather keeps every head local
-                self.kv_gather_degree = self.sp_degree
-                self.sp_split_auto = True
-                logger.info(
-                    "Automatically set kv_gather_degree=sp_degree=%d: the DiT's "
-                    "%d attention heads do not divide across %d Ulysses ranks",
-                    self.sp_degree,
-                    self._dit_num_attention_heads(),
-                    self.sp_degree,
-                )
+            elif (auto_u := self._auto_sp_ulysses_degree())[1] is not None:
+                u, reason = auto_u
+                if u > 1:
+                    self.ulysses_degree = u
+                    self.kv_gather_degree = self.sp_degree // u
+                    self.sp_split_auto = True
+                    logger.info(
+                        "Automatically set 2D SP ulysses_degree=%d, "
+                        "kv_gather_degree=%d (sp_degree=%d): %s",
+                        self.ulysses_degree,
+                        self.kv_gather_degree,
+                        self.sp_degree,
+                        reason,
+                    )
+                else:
+                    self.kv_gather_degree = self.sp_degree
+                    self.sp_split_auto = True
+                    logger.info(
+                        "Automatically set kv_gather_degree=sp_degree=%d: %s",
+                        self.sp_degree,
+                        reason,
+                    )
             else:
                 self.ulysses_degree = self.sp_degree
                 logger.info(
@@ -1773,12 +1965,15 @@ class ServerArgs(DisaggServerArgsMixin):
         if self.kv_gather_degree is None:
             self.kv_gather_degree = 1
 
-        if self.kv_gather_degree > 1:
-            if (self.ulysses_degree or 1) != 1 or (self.ring_degree or 1) != 1:
-                raise ValueError(
-                    "kv_gather_degree does not compose with ulysses_degree or "
-                    "ring_degree yet; set exactly one of them above 1"
-                )
+        if self.ring_degree is None:
+            self.ring_degree = 1
+            logger.debug(f"Ring degree not set, using default value {self.ring_degree}")
+
+        if self.kv_gather_degree > 1 and self.ring_degree > 1:
+            raise ValueError(
+                "kv_gather_degree does not compose with ring_degree; "
+                "both occupy the outer sequence-sharding slot"
+            )
 
         if self.ulysses_degree is None:
             self.ulysses_degree = 1
@@ -1786,22 +1981,91 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"Ulysses degree not set, using default value {self.ulysses_degree}"
             )
 
-        if self.ring_degree is None:
-            self.ring_degree = 1
-            logger.debug(f"Ring degree not set, using default value {self.ring_degree}")
+        if current_platform.is_cpu():
+            # On CPU, the number of GPUs is determined by the TP and SP degrees.
+            self.num_gpus = self.tp_size * self.sp_degree
 
-        if self.kv_gather_degree > 1:
-            # K/V-gather rows occupy the contiguous inner SP dimension; the
-            # process groups are built from ulysses_degree, so alias it until
-            # gather gets a first-class dimension (needed only once it
-            # composes with Ulysses).
-            self.ulysses_degree = self.kv_gather_degree
+    def _dit_arch_config(self):
+        dit_config = getattr(self.pipeline_config, "dit_config", None)
+        return getattr(dit_config, "arch_config", None)
 
     def _dit_num_attention_heads(self) -> int:
         """Head count from the DiT arch config, or 0 when the config does not set it."""
-        dit_config = getattr(self.pipeline_config, "dit_config", None)
-        arch_config = getattr(dit_config, "arch_config", None)
+        arch_config = self._dit_arch_config()
         return getattr(arch_config, "num_attention_heads", 0) or 0
+
+    def _dit_num_kv_heads(self) -> int:
+        arch_config = self._dit_arch_config()
+        if arch_config is None:
+            return 0
+        for attr in _DIT_KV_HEAD_ATTRS:
+            value = getattr(arch_config, attr, None)
+            if value:
+                return int(value)
+        return 0
+
+    def _auto_sp_ulysses_degree(self) -> tuple[int, str | None]:
+        """Choose Ulysses degree for auto-SP (>2 ranks) given TP-local Q/KV heads.
+
+        Returns ``(sp_degree, None)`` when full Ulysses is valid (including GQA
+        models whose TP-local KV heads are replicated via
+        ``_expand_kv_heads_for_ulysses``), ``(gcd(local_q_heads, sp_degree), reason)``
+        for 2D ``Ulysses x K/V-Gather`` when ``local_q_heads`` does not divide
+        ``sp_degree``, or ``(1, reason)`` for 1D K/V-gather fallback.
+        """
+        tp_size = self.tp_size
+        sp_degree = self.sp_degree
+        if tp_size < 1 or sp_degree <= 1:
+            return sp_degree, None
+
+        q_heads = self._dit_num_attention_heads()
+        local_q_heads = 0
+        if q_heads > 0:
+            if q_heads % tp_size != 0:
+                return (
+                    1,
+                    f"the DiT's {q_heads} query heads do not divide across "
+                    f"tp_size={tp_size}",
+                )
+            local_q_heads = q_heads // tp_size
+
+        kv_heads = self._dit_num_kv_heads()
+        if kv_heads > 0:
+            # Mirror QKVParallelLinear: replicate KV heads when tp_size >= kv_heads
+            # (1 local KV head per TP rank), otherwise shard them across TP.
+            if tp_size >= kv_heads:
+                if tp_size % kv_heads != 0:
+                    return (
+                        1,
+                        f"tp_size={tp_size} is not divisible by the DiT's "
+                        f"{kv_heads} KV heads",
+                    )
+                local_kv_heads = 1
+            else:
+                if kv_heads % tp_size != 0:
+                    return (
+                        1,
+                        f"the DiT's {kv_heads} KV heads do not divide across "
+                        f"tp_size={tp_size}",
+                    )
+                local_kv_heads = kv_heads // tp_size
+            if local_q_heads > 0 and local_q_heads % local_kv_heads != 0:
+                return (
+                    1,
+                    f"the DiT's {local_q_heads} TP-local query heads are not "
+                    f"divisible by {local_kv_heads} TP-local KV heads",
+                )
+
+        if local_q_heads > 0 and local_q_heads % sp_degree != 0:
+            u = math.gcd(local_q_heads, sp_degree)
+            return (
+                u,
+                f"the DiT's {local_q_heads} TP-local query heads "
+                f"({q_heads} / tp_size={tp_size}) share gcd={u} with "
+                f"sp_degree={sp_degree}",
+            )
+
+        return sp_degree, None
 
     def _model_default_uses_cfg(self) -> bool:
         """
@@ -1812,7 +2076,9 @@ class ServerArgs(DisaggServerArgsMixin):
         """
         from sglang.multimodal_gen.registry import get_model_info
 
-        model_info = get_model_info(self.model_path, self.backend, self.model_id)
+        model_info = get_model_info(
+            self.model_path, self.backend, self.model_id, revision=self.revision
+        )
         if model_info is None:
             return False
         default_params = model_info.sampling_param_cls()
@@ -1914,10 +2180,25 @@ class ServerArgs(DisaggServerArgsMixin):
             return RESIDENT
         if component_name in self._required_resident_components:
             return RESIDENT
+        auto_mode = self.auto_residency_mode(component_name)
+        if auto_mode is not None:
+            return auto_mode
+        return self.configured_residency_mode(component_name)
+
+    def configured_residency_mode(self, component_name: str) -> str:
+        """Placement from user options and startup defaults, ignoring runtime overrides."""
+        if current_platform.is_cpu():
+            return RESIDENT
 
         explicit_mode = self.explicit_residency_mode(component_name)
         if explicit_mode is not None:
             return explicit_mode
+
+        default_mode = self.__dict__.get("_default_residency_modes", {}).get(
+            component_name
+        )
+        if default_mode is not None:
+            return default_mode
 
         component_names = normalize_layerwise_offload_components(
             self.layerwise_offload_components
@@ -1950,6 +2231,48 @@ class ServerArgs(DisaggServerArgsMixin):
             return COMPONENT_OFFLOAD if self.vae_cpu_offload else RESIDENT
         return RESIDENT
 
+    def component_residency_requirement(self, component_name: str) -> str | None:
+        """The feature that requires this component resident, if any."""
+        return self._required_resident_components.get(component_name)
+
+    def auto_residency_mode(self, component_name: str) -> str | None:
+        return self.__dict__.get("_auto_residency_modes", {}).get(component_name)
+
+    def set_auto_residency_mode(self, component_name: str, mode: str) -> None:
+        if mode not in (RESIDENT, COMPONENT_OFFLOAD, LAYERWISE_OFFLOAD):
+            raise ValueError(f"invalid auto residency mode {mode!r}")
+        owner = self._required_resident_components.get(component_name)
+        if owner is not None and mode != RESIDENT:
+            raise ValueError(
+                f"cannot set {component_name!r} to {mode!r}; "
+                f"{owner} requires it resident"
+            )
+        self.__dict__.setdefault("_auto_residency_modes", {})[component_name] = mode
+
+    def clear_auto_residency_mode(self, component_name: str) -> None:
+        self.__dict__.get("_auto_residency_modes", {}).pop(component_name, None)
+
+    def set_default_residency_mode(self, component_name: str, mode: str) -> None:
+        if mode not in COMPONENT_RESIDENCY_MODES:
+            raise ValueError(f"invalid default residency mode {mode!r}")
+        self.__dict__.setdefault("_default_residency_modes", {})[component_name] = mode
+
+    def host_pin_budget(self) -> "HostPinBudget":
+        """This worker's HostPin ledger, shared by every pinned-host spender.
+
+        Kept out of the dataclass fields so serialization and logging of
+        ServerArgs stay unchanged.
+        """
+        from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+            HostPinBudget,
+        )
+
+        budget = self.__dict__.get("_host_pin_budget")
+        if budget is None:
+            budget = HostPinBudget(node_local_ranks=self.node_local_gpu_worker_count)
+            self.__dict__["_host_pin_budget"] = budget
+        return budget
+
     def should_cpu_offload_component(self, component_name: str) -> bool:
         return self.residency_mode(component_name) in (
             COMPONENT_OFFLOAD,
@@ -1972,7 +2295,7 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"{feature_name} requires {component_name!r} to be resident; "
                 f"got {configured_mode!r} from an explicit residency option"
             )
-        self._required_resident_components.add(component_name)
+        self._required_resident_components.setdefault(component_name, feature_name)
 
     def should_use_fsdp_for_component(self, component_name: str) -> bool:
         return bool(
@@ -2247,6 +2570,7 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"{', '.join(sorted(missing_quantization))}"
             )
         self.component_quantization_ignored_layers = normalized_ignored_layers
+        self._normalize_quantization_overrides()
 
         # Convert string disagg_role to enum (from CLI/config)
         if isinstance(self.disagg_role, str):
@@ -2278,6 +2602,12 @@ class ServerArgs(DisaggServerArgsMixin):
 
     @staticmethod
     def add_cli_args(parser: FlexibleArgumentParser) -> FlexibleArgumentParser:
+        parser.add_argument(
+            "--action-session-gpu-budget-mib",
+            type=int,
+            default=None,
+            help="Per-worker budget in MiB for retained action session tensors.",
+        )
         # Model and path configuration
         parser.add_argument(
             "--model-path",
@@ -2361,8 +2691,8 @@ class ServerArgs(DisaggServerArgsMixin):
             help=(
                 "Override the model ID used for config resolution. "
                 "Useful when --model-path is a local directory whose name does not match "
-                "any registered HF repo name. Should be the repo name portion of the HF ID "
-                "(e.g. 'Qwen-Image' for 'Qwen/Qwen-Image')."
+                "any registered HF repo name. Use a full repo ID (e.g. 'Qwen/Qwen-Image') "
+                "or a short name that identifies one config (e.g. 'Qwen-Image')."
             ),
         )
         parser.add_argument(
@@ -2589,12 +2919,14 @@ class ServerArgs(DisaggServerArgsMixin):
             help=(
                 "Sequence-parallel degree that splits rows inside attention "
                 "and exchanges with one K/V all-gather (queries stay local) "
-                "instead of Ulysses all-to-all. Non-causal attention only; "
-                "does not compose with --ulysses-degree/--ring-degree yet. "
-                "When no SP degree is set explicitly, sp_degree=2 defaults to "
-                "kv_gather_degree=2 (its measured-win zone); higher degrees "
-                "default to Ulysses when the DiT's attention heads divide by "
-                "sp_degree, and to K/V gather otherwise."
+                "instead of ring rotation. Non-causal attention only; composes "
+                "with --ulysses-degree as 2D SP (sp_degree = ulysses_degree * "
+                "kv_gather_degree), and is mutually exclusive with "
+                "--ring-degree. When no SP degree is set explicitly, "
+                "sp_degree=2 defaults to kv_gather_degree=2 (its measured-win "
+                "zone); higher degrees default to Ulysses when TP-local query "
+                "heads divide by sp_degree, or auto-factor into 2D "
+                "ulysses=gcd(local_q_heads, sp_degree) x kv_gather otherwise."
             ),
         )
         parser.add_argument(
@@ -2688,6 +3020,14 @@ class ServerArgs(DisaggServerArgsMixin):
             action=StoreBoolean,
             default=ServerArgs.offload_during_compile,
             help="Offload components during the torch.compile warmup (the DiT layerwise) so max-autotune fits on tighter-memory GPUs, then restore the configured residency for serving. Skipped when the DiT is already layerwise-offloaded, or under cache-dit / FSDP.",
+        )
+        parser.add_argument(
+            "--enable-vae-conv3d-winograd",
+            action=StoreBoolean,
+            default=ServerArgs.enable_vae_conv3d_winograd,
+            help="Allow Winograd Conv3D for high-quality-tier requests on eligible "
+            "Wan2.2 and Cosmos3 BF16 decoders. Auto on single-GPU FastWan 5B "
+            "on Hopper with at least 128 GiB outside memory mode; set false to disable.",
         )
         parser.add_argument(
             "--allow-cudnn-tf32",
@@ -2794,6 +3134,20 @@ class ServerArgs(DisaggServerArgsMixin):
                 "bounded execution caps."
             ),
         )
+        parser.add_argument(
+            "--bcg-extra-warmup-sampling-params",
+            action="extend",
+            type=json.loads,
+            nargs="+",
+            default=ServerArgs.bcg_extra_warmup_sampling_params,
+            metavar="JSON",
+            help=(
+                "Additional independent sampling-parameter objects to warm at each "
+                "explicit --warmup-resolutions size after the primary BCG warmup. "
+                "Each starts from the model defaults, for example "
+                """'{"quality":"lossless","num_outputs_per_prompt":2}' '{"quality":"high"}'."""
+            ),
+        )
         # component residency and legacy offload controls
         parser.add_argument(
             "--component-residency",
@@ -2879,7 +3233,7 @@ class ServerArgs(DisaggServerArgsMixin):
             "once per request rather than once per step, so this trades VRAM for "
             "lower denoise latency when memory is available. How long they stay on "
             "the GPU is --dit-layerwise-residency-lifetime: released when the "
-            "request finishes by default, or kept for the life of the server.",
+            "denoise stage finishes by default, or kept for the life of the server.",
         )
         parser.add_argument(
             "--layerwise-prefetch-size",
@@ -2921,8 +3275,8 @@ class ServerArgs(DisaggServerArgsMixin):
             default=None,
             help="Per-component override of --dit-layerwise-residency-lifetime, as "
             "component=value entries, e.g. --layerwise-residency-lifetime "
-            "transformer=permanent,video_vae=forward. 'forward' releases a "
-            "component's resident layers when it finishes running for a request; "
+            "transformer=permanent,video_vae=stage. 'stage' releases a "
+            "component's resident layers when its stage finishes for a request; "
             "'permanent' places them on the GPU at load time and never releases "
             "them.",
         )
@@ -2943,16 +3297,17 @@ class ServerArgs(DisaggServerArgsMixin):
         parser.add_argument(
             "--dit-layerwise-residency-lifetime",
             type=str,
-            choices=RESIDENCY_LIFETIMES,
+            choices=(*RESIDENCY_LIFETIMES, *RESIDENCY_LIFETIME_ALIASES),
+            metavar="{" + ",".join(RESIDENCY_LIFETIMES) + "}",
             default=ServerArgs.dit_layerwise_residency_lifetime,
             help="How long the DiT layers kept by --dit-layerwise-resident-layers "
-            "stay on the GPU. 'forward' (default): placed when the DiT starts its "
+            "stay on the GPU. 'stage' (default): placed when the DiT starts its "
             "denoise steps for a request and released when they finish, so they "
             "are transferred once per request and keep a copy in host memory. "
             "'permanent': placed at load time, no host copy, never released -- "
             "one transfer for the life of the server. Choose 'permanent' when the "
             "resident layers of every component fit on the GPU together; with "
-            "'forward' only the running component holds its set, so the peak is "
+            "'stage' only the running component holds its set, so the peak is "
             "the largest set rather than their sum.",
         )
 
@@ -3076,13 +3431,18 @@ class ServerArgs(DisaggServerArgsMixin):
                 "auto-detected from the checkpoint config or safetensors metadata when "
                 "possible. Use this flag to override auto-detection. "
                 "Online (post-load) quantization from a BF16/FP16 checkpoint "
-                "is supported for 'fp8', 'mxfp4' and 'convrot_int8' (ConvRot INT8 "
+                "is supported for 'fp8', 'mxfp4', 'mxfp6', 'a6w4', 'convrot_int8' "
+                "(ConvRot INT8 "
                 "W8A8; runs on SGLang's JIT-compiled fused ops on CC 9.0, 10.0, "
                 "12.0 and 12.1, else on comfy_kitchen; see "
-                "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND). Other methods "
+                "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND) and 'nvfp4' (NVFP4 W4A4, "
+                "CC 10.0+; layers outside the transformer blocks, AdaLN "
+                "modulation and the first and last block stay in BF16). "
+                "Other methods "
                 "('modelopt', 'modelopt_fp8', 'modelopt_fp4', 'mxfp8', "
                 "'mxfp4_npu', 'modelslim') require a pre-quantized checkpoint. "
-                "Note: 'mxfp4' targets ROCm + MI350+ (gfx95x); "
+                "Note: 'mxfp4', 'mxfp6' and 'a6w4' (MXFP6 activations by MXFP4 "
+                "weights) target ROCm + MI350+ (gfx95x); "
                 "'mxfp4_npu' / 'mxfp8' target Ascend NPU (Ascend 950 series for mxfp4_npu)."
             ),
         )
@@ -3093,9 +3453,28 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.quantization_ignored_layers,
             help=(
                 "Layer name patterns to keep unquantized during online quantization "
-                "(fp8/mxfp4/convrot_int8). Each pattern is matched against the "
-                "layer prefix. "
+                "(fp8/mxfp4/mxfp6/a6w4/convrot_int8/nvfp4). Each pattern is matched "
+                "against the layer prefix. "
                 "Example: --quantization-ignored-layers img_mod txt_mod to_out"
+            ),
+        )
+        parser.add_argument(
+            "--quantization-overrides",
+            type=str,
+            nargs="+",
+            default=ServerArgs.quantization_overrides,
+            help=(
+                "Run named layers in a different online format than "
+                "--quantization selects, as '<layer-pattern>=<format>' entries. "
+                "A pattern without a glob character matches on dotted path "
+                "boundaries, like --quantization-ignored-layers; one holding "
+                "'*', '?' or '[' is matched as a glob against the whole layer "
+                "prefix. Entries are tried in order and the first match wins, "
+                "so a specific rule placed before a broader one overrides it. "
+                "Both sides must be online formats "
+                "(fp8/mxfp4/convrot_int8), since a pre-quantized checkpoint "
+                "fixes each tensor's format on disk. "
+                "Example: --quantization-overrides blocks.0=fp8 '*.ffn.fc_out=fp8'"
             ),
         )
 
@@ -3255,6 +3634,17 @@ class ServerArgs(DisaggServerArgsMixin):
             help='Directory path to save uploaded input images/videos. Set to "" to disable persistent saving.',
         )
         parser.add_argument(
+            "--allowed-local-media-paths",
+            nargs="*",
+            help="Allow client media files only under these directories or at these exact paths. An empty list denies all client files.",
+        )
+        parser.add_argument(
+            "--allow-local-media-files",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help="Allow local media named by clients, subject to the local path allowlist.",
+        )
+        parser.add_argument(
             "--allowed-media-domains",
             type=str,
             nargs="*",
@@ -3339,6 +3729,38 @@ class ServerArgs(DisaggServerArgsMixin):
             type=str,
             default=ServerArgs.lora_weight_name,
             help="Specific safetensors filename to load from a multi-file LoRA repo",
+        )
+        parser.add_argument(
+            "--lora-paths",
+            type=str,
+            nargs="*",
+            default=ServerArgs.lora_paths,
+            help=(
+                "LoRA adapters requests can select in their lora field, as "
+                "NAME=PATH (local file or HF hub id) or PATH. Each loads on first "
+                "use."
+            ),
+        )
+        parser.add_argument(
+            "--allow-request-lora-paths",
+            action=StoreBoolean,
+            default=ServerArgs.allow_request_lora_paths,
+            help=(
+                "Let a request's lora field load any local path or HF hub id, "
+                "not only the adapters registered with --lora-paths or loaded by "
+                "the server. Loading an adapter otherwise takes the admin key, so "
+                "enable this only for trusted clients."
+            ),
+        )
+        parser.add_argument(
+            "--max-device-loras",
+            type=int,
+            default=ServerArgs.max_device_loras,
+            help=(
+                "Maximum LoRA adapters kept in device memory. Loading another "
+                "evicts the least recently used request adapter; the server's own "
+                "adapters (--lora-path, /v1/set_lora) and the active one stay."
+            ),
         )
         # Add pipeline configuration arguments
         PipelineConfig.add_cli_args(parser)
@@ -3514,14 +3936,9 @@ class ServerArgs(DisaggServerArgsMixin):
     def scheduler_endpoint_for(self, replica: int) -> str:
         """Ingress endpoint of one DP replica's driver rank.
 
-        The scheduler ingress is an unauthenticated pickle-RPC endpoint
-        (``managers/scheduler.py`` ``recv_reqs`` deserializes client bytes
-        with ``pickle.loads``), so it must never be derived from the public
-        ``--host``: binding it to ``0.0.0.0`` would expose unsafe
-        deserialization to the network (CVE-2026-3059 family). Wildcard hosts
-        are pinned to loopback; IPv6 hosts also use IPv4 loopback for internal
-        ZMQ compatibility. Explicit non-wildcard IPv4 hosts and hostnames
-        (used for intentional cross-machine deployments) are honored.
+        The scheduler RPC socket carries privileged control messages. Keep it
+        on loopback for wildcard and IPv6 public hosts. Explicit concrete IPv4
+        hosts and hostnames support intentional multi-host deployments.
         """
         scheduler_host = self.host
         if (
@@ -3598,6 +4015,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 and alias_suffix is not None
                 and key_part.startswith("--")
                 and key_part.endswith(alias_suffix)
+                # The retired sampling flag must not become a component path.
+                and key_part != "--moba-config-path"
             ):
                 component = key_part[2 : -len(alias_suffix)].replace("-", "_")
 
@@ -3724,6 +4143,36 @@ class ServerArgs(DisaggServerArgsMixin):
             alias_suffix=None,
             expand_values=False,
         )
+
+    def _normalize_quantization_overrides(self) -> None:
+        from sglang.multimodal_gen.runtime.layers.quantization import (
+            MIXED_PRECISION_FORMATS,
+        )
+        from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+            parse_precision_rules,
+        )
+
+        if not self.quantization_overrides:
+            self.quantization_overrides = None
+            return
+        entries = [entry.strip() for entry in self.quantization_overrides]
+        if not all(entries):
+            raise ValueError("--quantization-overrides entries cannot be empty")
+        if self.quantization is None:
+            raise ValueError(
+                "--quantization-overrides routes layers away from the format "
+                "--quantization selects, so --quantization must name an online "
+                "format: " + ", ".join(sorted(MIXED_PRECISION_FORMATS))
+            )
+        if self.quantization not in MIXED_PRECISION_FORMATS:
+            raise ValueError(
+                f"--quantization {self.quantization} does not support per-layer "
+                "overrides; supported formats are "
+                + ", ".join(sorted(MIXED_PRECISION_FORMATS))
+            )
+        # Reject malformed rules here, before any component starts to load.
+        parse_precision_rules(entries, supported_formats=MIXED_PRECISION_FORMATS)
+        self.quantization_overrides = entries
 
     @staticmethod
     def _extract_component_quantization_ignored_layers(
@@ -4131,6 +4580,15 @@ class ServerArgs(DisaggServerArgsMixin):
                     "so there is no resident set to place."
                 )
 
+        if self.dit_layerwise_residency_lifetime in RESIDENCY_LIFETIME_ALIASES:
+            renamed = RESIDENCY_LIFETIME_ALIASES[self.dit_layerwise_residency_lifetime]
+            logger.warning(
+                "--dit-layerwise-residency-lifetime %r is now called %r; the old "
+                "name still works.",
+                self.dit_layerwise_residency_lifetime,
+                renamed,
+            )
+            self.dit_layerwise_residency_lifetime = renamed
         if self.dit_layerwise_residency_lifetime not in RESIDENCY_LIFETIMES:
             raise ValueError(
                 f"Invalid --dit-layerwise-residency-lifetime "
@@ -4197,8 +4655,8 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _validate_direct_gpu_weight_loading(self) -> None:
         if self.direct_gpu_weight_loading:
-            if not current_platform.is_cuda():
-                raise ValueError("--direct-gpu-weight-loading requires CUDA")
+            if not (current_platform.is_cuda() or current_platform.is_rocm()):
+                raise ValueError("--direct-gpu-weight-loading requires CUDA or ROCm")
             if (
                 self.should_cpu_offload_component("transformer")
                 or self.residency_mode("transformer") == LAYERWISE_OFFLOAD
@@ -4217,8 +4675,10 @@ class ServerArgs(DisaggServerArgsMixin):
         for component_name, enabled in self.component_direct_gpu_weight_loading.items():
             if not enabled:
                 continue
-            if not current_platform.is_cuda():
-                raise ValueError("--component-direct-gpu-weight-loading requires CUDA")
+            if not (current_platform.is_cuda() or current_platform.is_rocm()):
+                raise ValueError(
+                    "--component-direct-gpu-weight-loading requires CUDA or ROCm"
+                )
             if self.should_start_component_on_cpu(component_name):
                 raise ValueError(
                     "--component-direct-gpu-weight-loading requires "
@@ -4232,11 +4692,14 @@ class ServerArgs(DisaggServerArgsMixin):
     def _validate_parallelism(self):
         if self.kv_gather_degree < 1:
             raise ValueError("kv_gather_degree must be >= 1")
-        if self.kv_gather_degree > 1 and self.sp_degree != self.kv_gather_degree:
+        if self.ulysses_degree < 1:
+            raise ValueError("ulysses_degree must be >= 1")
+        if self.ring_degree < 1:
+            raise ValueError("ring_degree must be >= 1")
+        if self.kv_gather_degree > 1 and self.ring_degree > 1:
             raise ValueError(
-                f"kv_gather_degree ({self.kv_gather_degree}) must equal "
-                f"sp_degree ({self.sp_degree}); check how many GPUs remain for "
-                "sequence parallelism after dp/tp/cfg"
+                "kv_gather_degree does not compose with ring_degree; "
+                "both occupy the outer sequence-sharding slot"
             )
 
         if self.nnodes < 1:
@@ -4264,7 +4727,8 @@ class ServerArgs(DisaggServerArgsMixin):
             )
 
         if (
-            self.hsdp_replicate_dim > self.num_gpus
+            self.hsdp_replicate_dim < 1
+            or self.hsdp_replicate_dim > self.num_gpus
             or self.num_gpus % self.hsdp_replicate_dim != 0
         ):
             raise ValueError(
@@ -4272,20 +4736,50 @@ class ServerArgs(DisaggServerArgsMixin):
             )
 
         if (
-            self.hsdp_shard_dim > self.num_gpus
+            self.hsdp_shard_dim < 1
+            or self.hsdp_shard_dim > self.num_gpus
             or self.num_gpus % self.hsdp_shard_dim != 0
         ):
             raise ValueError(
                 f"num_gpus ({self.num_gpus}) must be >= and divisible by hsdp_shard_dim ({self.hsdp_shard_dim})"
             )
 
+        if self.dp_size < 1:
+            raise ValueError("--dp-size must be a natural number")
+
         if self.num_gpus % self.dp_size != 0:
             raise ValueError(
                 f"num_gpus ({self.num_gpus}) must be divisible by dp_size ({self.dp_size})"
             )
 
-        if self.dp_size < 1:
-            raise ValueError("--dp-size must be a natural number")
+        if self.use_fsdp_inference and self.tp_size > 1:
+            if self.is_arg_explicitly_set("use_fsdp_inference"):
+                raise ValueError(
+                    "--use-fsdp-inference cannot be combined with --tp-size > 1 "
+                    "yet because the flat HSDP mesh would span tensor-parallel "
+                    "shards; disable --use-fsdp-inference or set --tp-size 1."
+                )
+            logger.warning(
+                "--tp-size=%d is set, automatically disabling use_fsdp_inference "
+                "because the flat HSDP mesh would span tensor-parallel shards.",
+                self.tp_size,
+            )
+            self.use_fsdp_inference = False
+
+        if self.use_fsdp_inference:
+            if self.hsdp_replicate_dim * self.hsdp_shard_dim != self.num_gpus:
+                raise ValueError(
+                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) * "
+                    f"hsdp_shard_dim ({self.hsdp_shard_dim}) must equal "
+                    f"num_gpus ({self.num_gpus}) when --use-fsdp-inference is enabled"
+                )
+            if self.hsdp_replicate_dim % self.dp_size != 0:
+                raise ValueError(
+                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) must be "
+                    f"divisible by dp_size ({self.dp_size}) when "
+                    "--use-fsdp-inference is enabled so FSDP does not shard "
+                    "across data-parallel replicas"
+                )
 
         if self.dp_size > 1 and self.disagg_role != RoleType.MONOLITHIC:
             raise ValueError(
@@ -4322,11 +4816,23 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"{f' * {self.cfg_parallel_degree}' if self.enable_cfg_parallel else ''}"
                 f") = {num_gpus_per_group}"
             )
-
-        if self.sp_degree != self.ring_degree * self.ulysses_degree:
+        if current_platform.is_cpu() and self.ring_degree != 1:
+            raise ValueError("CPU currently supports Ulysses and K/V-gather SP only")
+        is_1d_auto_kv_alias = (
+            self.sp_split_auto
+            and self.kv_gather_degree == self.sp_degree
+            and self.ulysses_degree == self.sp_degree
+            and self.ring_degree == 1
+        )
+        effective_sp_product = (
+            self.ulysses_degree * self.ring_degree * self.kv_gather_degree
+        )
+        if not is_1d_auto_kv_alias and self.sp_degree != effective_sp_product:
             raise ValueError(
-                f"sp_degree ({self.sp_degree}) must equal ring_degree * ulysses_degree "
-                f"({self.ring_degree} * {self.ulysses_degree} = {self.ring_degree * self.ulysses_degree})"
+                f"sp_degree ({self.sp_degree}) must equal "
+                f"ulysses_degree * ring_degree * kv_gather_degree "
+                f"({self.ulysses_degree} * {self.ring_degree} * "
+                f"{self.kv_gather_degree} = {effective_sp_product})"
             )
 
     def _validate_cfg_parallel(self):
@@ -4352,7 +4858,7 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _set_default_attention_backend(self) -> None:
         """Configure ROCm defaults when users do not specify an attention backend."""
-        if current_platform.is_rocm():
+        if current_platform.is_rocm() and not current_platform.is_gfx1151():
             default_backend = AttentionBackendEnum.AITER.name.lower()
             self.attention_backend = default_backend
             logger.info(
@@ -4396,10 +4902,19 @@ def set_global_server_args(server_args: ServerArgs):
 
 def configure_media_url_policy(server_args: ServerArgs) -> None:
     """Apply the client media URL policy to this process's media loaders."""
+    if not isinstance(server_args.allow_local_media_files, bool):
+        raise ValueError("allow_local_media_files must be a boolean")
+    paths = server_args.allowed_local_media_paths
+    if paths is not None and (
+        not isinstance(paths, list) or not all(isinstance(path, str) for path in paths)
+    ):
+        raise ValueError("allowed_local_media_paths must be a list of paths")
     configure_media_url_security(
         server_args.allowed_media_domains,
         server_args.media_url_max_file_size_mb,
         server_args.media_url_timeout,
+        allow_local_files=server_args.allow_local_media_files,
+        allowed_local_media_paths=server_args.allowed_local_media_paths,
         allow_private_media_hosts=server_args.allow_private_media_hosts,
     )
 

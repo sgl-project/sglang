@@ -11,6 +11,7 @@ import json
 import os
 import random
 import subprocess
+import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -29,6 +30,97 @@ STATUS_EMOJI = {
     "running": "🔄",
     "queued": "⏳",
 }
+
+
+class QuotaReserveReached(RuntimeError):
+    """The scan stopped early to leave the shared API quota to CI."""
+
+
+def read_core_quota():
+    """Return (limit, remaining, reset_epoch) for the core REST quota.
+
+    The rate_limit endpoint does not count against the quota. Returns None
+    if it can't be read, so a failed read never blocks the report.
+    """
+    try:
+        result = subprocess.run(
+            ["gh", "api", "rate_limit"], capture_output=True, text=True, timeout=30
+        )
+        if result.returncode != 0:
+            return None
+        core = json.loads(result.stdout)["resources"]["core"]
+        return int(core["limit"]), int(core["remaining"]), int(core["reset"])
+    except Exception:
+        return None
+
+
+class QuotaReserve:
+    """Keep the scan from spending the API quota that CI jobs depend on.
+
+    The workflow's GITHUB_TOKEN draws on the same installation quota as the
+    GitHub API calls in CI jobs (e.g. check-pr-test-health). A full scan
+    makes thousands of per-run job requests in a few minutes, and on busy
+    days that has exhausted the quota and failed CI jobs across the repo.
+
+    Every `check_every` requests, read the quota. When it is below
+    `reserve_fraction` of the limit, pause until it resets if the wait fits
+    in what is left of `max_wait_seconds`; otherwise stop, so the rest of
+    the scan's requests fail fast and the report carries its usual
+    completeness warning.
+    """
+
+    def __init__(
+        self,
+        reserve_fraction: float,
+        max_wait_seconds: float,
+        check_every: int = 50,
+    ):
+        self.reserve_fraction = reserve_fraction
+        self.wait_budget = max_wait_seconds
+        self.check_every = check_every
+        self.requests = 0
+        self.stopped = False
+        self.lock = threading.Lock()
+
+    def before_request(self):
+        # Holding the lock while sleeping pauses every worker thread.
+        with self.lock:
+            if self.stopped:
+                raise QuotaReserveReached("scan stopped to leave the API quota to CI")
+            self.requests += 1
+            if (self.requests - 1) % self.check_every:
+                return
+            while True:
+                quota = read_core_quota()
+                if quota is None:
+                    return
+                limit, remaining, reset = quota
+                reserve = int(limit * self.reserve_fraction)
+                if remaining >= reserve:
+                    return
+                wait = max(0.0, reset - time.time()) + 5
+                if wait > self.wait_budget:
+                    self.stopped = True
+                    print(
+                        f"WARNING: API quota at {remaining}/{limit} is below the "
+                        f"{reserve} kept for CI and resets in {wait / 60:.0f} min, "
+                        f"past the remaining wait budget. Stopping the scan early.",
+                        flush=True,
+                    )
+                    raise QuotaReserveReached(
+                        "scan stopped to leave the API quota to CI"
+                    )
+                print(
+                    f"API quota at {remaining}/{limit} is below the {reserve} "
+                    f"kept for CI. Pausing {wait:.0f}s until it resets.",
+                    flush=True,
+                )
+                self.wait_budget -= wait
+                time.sleep(wait)
+
+
+# Set by main(); None (the default, and in unit tests) disables the check.
+_quota_reserve = None
 
 
 def format_status_counts(counts: dict) -> str:
@@ -53,6 +145,13 @@ def run_gh_command(args: list[str], max_retries: int = 10) -> dict:
     last_err = "retry budget exhausted"
     attempts = 0
     for attempt in range(max_retries):
+        if _quota_reserve is not None:
+            # Retries spend quota too, so every attempt is checked. Time
+            # spent paused for the quota to reset is not request time, so
+            # it doesn't use up this call's retry budget.
+            paused_from = time.monotonic()
+            _quota_reserve.before_request()
+            deadline += time.monotonic() - paused_from
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -139,18 +238,24 @@ def get_workflow_runs(
     upper_str = None  # walking upper bound (inclusive), None = now
     pages_used = 0
     truncated = False
+    stopped_for_quota = False
     while True:
         created_q = f"{since_str}..{upper_str}" if upper_str else f">={since_str}"
         chunk = []
         chunk_total = None
         page = 1
         while True:
-            data = run_gh_command(
-                [
-                    f"repos/{repo}/actions/runs"
-                    f"?per_page=100&page={page}&created={created_q}",
-                ]
-            )
+            try:
+                data = run_gh_command(
+                    [
+                        f"repos/{repo}/actions/runs"
+                        f"?per_page=100&page={page}&created={created_q}",
+                    ]
+                )
+            except QuotaReserveReached:
+                # Keep the newest part of the window that was listed.
+                stopped_for_quota = True
+                break
             pages_used += 1
             if chunk_total is None:
                 chunk_total = data.get("total_count", 0)
@@ -172,6 +277,9 @@ def get_workflow_runs(
             new_runs.append(r)
         runs.extend(new_runs)
 
+        if stopped_for_quota:
+            truncated = True
+            break
         if chunk_total is not None and len(chunk) >= chunk_total:
             break  # saw everything matching this range -> reached `since`
         if pages_used >= max_pages:
@@ -194,8 +302,9 @@ def get_workflow_runs(
     if truncated:
         print(
             f"WARNING: run listing truncated at {len(runs)} runs "
-            f"(request budget {max_pages} pages exhausted or cursor "
-            f"stalled). The oldest part of the window is missing."
+            f"(request budget {max_pages} pages exhausted, cursor "
+            f"stalled, or API quota reserve reached). The oldest part of "
+            f"the window is missing."
         )
     return runs, truncated
 
@@ -936,6 +1045,7 @@ def format_report(
     longest_waits: list = None,
     top_n: int = 20,
     coverage_hours: float = None,
+    stopped_for_quota: bool = False,
 ) -> str:
     """One compact summary table — original schema, fixed columns.
 
@@ -956,6 +1066,16 @@ def format_report(
         f"**Generated:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         "",
     ]
+    if stopped_for_quota:
+        # Covers the case the other warnings miss: a stop before any run
+        # was listed leaves an empty table with full coverage and no
+        # failed fetches.
+        lines.append(
+            "⚠️ **Quota warning**: the scan stopped early to leave the "
+            "shared GitHub API quota to CI jobs. The numbers below cover "
+            "only what was fetched before then, which may be nothing."
+        )
+        lines.append("")
     if coverage_hours < hours - 0.05:
         lines.append(
             f"⚠️ **Coverage warning**: the run listing hit the API safety "
@@ -1110,7 +1230,31 @@ def main():
         type=str,
         help="Write the per-label hourly queue series as JSON (for the Lark card)",
     )
+    parser.add_argument(
+        "--quota-reserve",
+        type=float,
+        default=0.4,
+        help=(
+            "Share of the API quota to leave for CI jobs, which use the same "
+            "installation token. The scan pauses or stops below it (0 disables)"
+        ),
+    )
+    parser.add_argument(
+        "--quota-max-wait-minutes",
+        type=float,
+        default=120,
+        help=(
+            "Total time the scan may pause for the quota to reset. The quota "
+            "resets hourly, so the default covers two full resets"
+        ),
+    )
     args = parser.parse_args()
+
+    global _quota_reserve
+    if args.quota_reserve > 0:
+        _quota_reserve = QuotaReserve(
+            args.quota_reserve, args.quota_max_wait_minutes * 60
+        )
 
     results, fetch_failure_pct, longest_waits, coverage_hours = calculate_utilization(
         args.repo,
@@ -1130,6 +1274,7 @@ def main():
         fetch_failure_pct,
         longest_waits=longest_waits,
         coverage_hours=coverage_hours,
+        stopped_for_quota=_quota_reserve is not None and _quota_reserve.stopped,
     )
     if args.job_name_filter:
         report = report.replace(

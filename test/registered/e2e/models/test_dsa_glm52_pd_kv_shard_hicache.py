@@ -29,7 +29,7 @@ from sglang.test.simple_eval_mixed_prefix_gsm8k import (
 )
 from sglang.utils import download_and_cache_file, read_jsonl
 
-register_cuda_ci(est_time=600, stage="extra-b", runner_config="4-gpu-gb300")
+register_cuda_ci(est_time=1238, stage="extra-b", runner_config="4-gpu-gb300")
 
 PAGE_SIZE = 64
 PREFILL_POOL_TOKENS = 4096  # Per rank: CP2 has 8192 logical GPU slots.
@@ -39,7 +39,7 @@ FILLER = "The grass is green. The sky is blue. Here we go, there and back again.
 # requires exportable KV buffers from Mooncake's NVLink allocator.
 MOONCAKE_ENV = {
     "MC_FORCE_MNNVL": "true",
-    "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "NVLINK",
+    "SGLANG_CUSTOM_MEM_POOL": "NVLINK",
     "SGLANG_DISAGG_STAGING_BUFFER": "0",
 }
 COMMON_ARGS = [
@@ -50,7 +50,7 @@ COMMON_ARGS = [
     "--max-running-requests",
     "1",
     "--mem-fraction-static",
-    "0.85",
+    "0.88",
     "--kv-cache-dtype",
     "fp8_e4m3",
     "--dsa-prefill-backend",
@@ -228,7 +228,7 @@ ACCURACY_COMMON_ARGS = [
     "--max-running-requests",
     "48",
     "--mem-fraction-static",
-    "0.85",
+    "0.88",
     "--kv-cache-dtype",
     "fp8_e4m3",
     "--dsa-prefill-backend",

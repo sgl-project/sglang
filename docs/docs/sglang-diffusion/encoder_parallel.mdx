@@ -26,6 +26,9 @@ The two accelerated modes are mutually exclusive per encoder: folding shards the
 weights for the lifetime of the loaded model, so a folded encoder cannot also be
 data-parallel.
 
+On NVIDIA and AMD GPUs, MAGI-2 Base encodes text on rank 0 unless you pass `fold`.
+With `fold`, `quality="exact"` no longer matches rank-0 encoding bit for bit.
+
 ## Which Mode Wins
 
 Measured on H100 across T5 (hidden 4096), Qwen3 (2560), and CLIP-L (768) at
@@ -62,11 +65,11 @@ shape, but long video sampling can amplify small floating-point differences.
 
 Throughput serving. A single encode call must carry more than one prompt for DP
 to engage, so raise the batching ceiling too; an encoder flag deliberately does
-not change DiT batching for you:
+not change DiT batching for you. Dynamic batching only merges requests on text-to-image and text-to-video pipelines, so use one of those:
 
 ```bash
 sglang serve \
-  --model-path Wan-AI/Wan2.2-TI2V-5B-Diffusers \
+  --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers \
   --model-type diffusion \
   --num-gpus 2 \
   --tp-size 1 \
@@ -110,4 +113,4 @@ sglang serve \
 - **Sequence parallelism**: SP splits the DiT latent sequence. During encoding,
   those ranks either hold encoder copies for batch DP or join a folded encoder.
   See
-  [Sequence Parallelism](./ring_sp_performance).
+  [Sequence Parallelism](./sequence_parallelism).

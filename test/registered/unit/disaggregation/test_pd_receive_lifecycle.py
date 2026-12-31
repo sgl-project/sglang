@@ -16,14 +16,14 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.decode import (
     DecodeRequest,
     DecodeTransferQueue,
-    alloc_for_decode_prealloc,
 )
 from sglang.srt.disaggregation.utils import NetworkTransferWaiter
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
+from sglang.srt.mem_cache.decode_allocation import alloc_for_decode_prealloc
 from sglang.srt.mem_cache.kv.alloc.band import Band
 from sglang.srt.mem_cache.kv.alloc.page_usage import Consumer
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, kv_storage_of
@@ -36,7 +36,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestStaticStorageNetworkWaiter(CustomTestCase):

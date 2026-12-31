@@ -23,6 +23,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sglang_mm::common::fetch::MediaPolicy;
 
 /// Python's `--grpc-response-timeout-secs` default.
 pub const DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS: u64 = 300;
@@ -33,6 +34,8 @@ pub const DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS: u64 = 300;
 #[derive(Clone, Debug)]
 pub struct RustServerServerArgs {
     pub http_addr: SocketAddr,
+    /// The `--ssl-port` listener's address; `None` keeps it disabled.
+    pub tls_addr: Option<SocketAddr>,
     /// The gRPC transport's listen address; `None` keeps it disabled.
     pub grpc_addr: Option<SocketAddr>,
     pub http_api_worker_num: usize,
@@ -56,6 +59,7 @@ impl Default for RustServerServerArgs {
     fn default() -> Self {
         Self {
             http_addr: "127.0.0.1:30000".parse().unwrap(),
+            tls_addr: None,
             grpc_addr: None,
             http_api_worker_num: 2,
             to_scheduler_cap: 8192,
@@ -78,6 +82,8 @@ pub struct RuntimeConfig {
     pub server_args: Arc<ServerArgs>,
     /// A model package's keys for native `/generate` frames.
     pub generate_hook: Option<Arc<dyn crate::GenerateHook>>,
+    /// A model package's check or edit of native `/generate` bodies.
+    pub generate_body_hook: Option<Arc<dyn crate::GenerateBodyHook>>,
     /// A model package's admission check on every client generation.
     pub generate_validator: Option<Arc<dyn crate::GenerateValidator>>,
     /// A model package's hook on every abort that names live requests.
@@ -87,6 +93,12 @@ pub struct RuntimeConfig {
     /// scheduler field is reported: the state also carries the launch
     /// arguments, credentials included.
     pub server_info_state_keys: Vec<String>,
+    /// Keep native `/generate` bodies as received for the MM processor that
+    /// asks for them (`MmProcessor::keeps_received_body`).
+    pub keep_received_body: bool,
+    /// A model package's reader of TLS client identities; `None` reads URI
+    /// SANs (`UriSanIdentities`).
+    pub client_identity_extractor: Option<Arc<dyn crate::ClientIdentityExtractor>>,
 }
 
 impl Default for RuntimeConfig {
@@ -95,9 +107,12 @@ impl Default for RuntimeConfig {
             rust_server_args: RustServerServerArgs::default(),
             server_args: Arc::new(ServerArgs::default()),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
+            client_identity_extractor: None,
         }
     }
 }
@@ -110,7 +125,7 @@ impl Default for RuntimeConfig {
 #[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
 #[derive(Clone, Debug)]
 pub struct ServerArgs {
-    /// HF repo id / local dir of the model, reported by `/get_model_info`.
+    /// HF repo id / local dir of the model, reported by `/model_info`.
     pub model_path: String,
     /// Model name reported by `/v1/models` and `/server_info`.
     pub served_model_name: String,
@@ -120,12 +135,12 @@ pub struct ServerArgs {
     /// [`Self::public_tokenizer_path`] instead. Empty only in standalone (test)
     /// configs — then boot requires `skip_tokenizer_init`.
     pub tokenizer_path: String,
-    /// `--tokenizer-path` as launched, reported by `/get_model_info` and
+    /// `--tokenizer-path` as launched, reported by `/model_info` and
     /// `/server_info`.
     pub public_tokenizer_path: String,
     /// HF revision, used only when `tokenizer_path` is a repo id. `None` → main.
     pub revision: Option<String>,
-    /// Weight format selected by `--load-format`, reported by `/get_model_info`.
+    /// Weight format selected by `--load-format`, reported by `/model_info`.
     /// The blob carries the post-`__post_init__` value (`auto` is already
     /// narrowed to `gguf` / `mistral` / `runai_streamer` / `remote` where the
     /// checkpoint demands it). Not consumed for loading -- the scheduler owns
@@ -149,6 +164,12 @@ pub struct ServerArgs {
     /// `--enable-http2`: the HTTP listener also serves HTTP/2 over cleartext
     /// (h2c) on the same port; `None` serves HTTP/1.1 only.
     pub http2: Option<Http2Config>,
+    /// `--ssl-port`: the same app also served over TLS, beside the
+    /// plaintext `port`; `None` serves plaintext only.
+    pub tls: Option<TlsConfig>,
+    /// `--plaintext-listener-routes`: which routes the plaintext listener
+    /// serves to peers on other hosts.
+    pub plaintext_listener_routes: PlaintextListenerRoutes,
     /// Optional gRPC base port. The same per-rank offset as HTTP is applied at
     /// the Python→Rust startup boundary; `None` keeps gRPC disabled.
     pub grpc_port: Option<u16>,
@@ -182,6 +203,8 @@ pub struct ServerArgs {
     /// Pinned tokenizer threads / detok shards (Python asserts both ≥ 1).
     pub tokenizer_worker_num: usize,
     pub detokenizer_worker_num: usize,
+    /// `--tokenizer-backend`: `huggingface` or `fastokens`.
+    pub tokenizer_backend: String,
     /// Token-ids-in / token-ids-out mode: no tokenizer load, raw `output_ids`
     /// frames.
     pub skip_tokenizer_init: bool,
@@ -213,6 +236,21 @@ pub struct ServerArgs {
     /// Decompress request bodies tagged with `x-body-compressed`
     /// (`SGLANG_ENABLE_REQUEST_DECOMPRESSION`).
     pub enable_request_decompression: bool,
+    /// Family-consistent admission at the MM pool's queue: its high-water
+    /// mark as a fraction of the queue's capacity
+    /// (`SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER`). From that depth up, the queue
+    /// takes only requests whose media it admitted in the last minute (a
+    /// video's sibling prompts), so its top slots go to media already in
+    /// progress; new media is turned away there with a 429, while a full queue
+    /// answers 503 by default. 0 keeps per-request admission; any other value
+    /// outside (0, 1) fails startup.
+    pub mm_family_admission_high_water: f64,
+    /// Capacity of the MM pool's queue (`SGLANG_MM_QUEUE_CAPACITY`); 0 keeps
+    /// the capacity every stage queue shares (`stage_channel_cap`). A negative
+    /// value fails startup.
+    pub mm_queue_capacity: i64,
+    /// Return 429 instead of 503 for a full MM queue or exhausted offload permits.
+    pub mm_queue_full_shed: bool,
     /// Streamed `/generate` frames carry per-step deltas instead of cumulative
     /// text. Matches the Python `TokenizerManager`.
     pub incremental_streaming_output: bool,
@@ -222,7 +260,7 @@ pub struct ServerArgs {
     /// The resolved Python `ModelConfig`, attached at handoff time.
     pub model_config: ModelConfig,
     /// Launch-time sampling defaults merged beneath per-request values and
-    /// advertised by `/get_model_info`.
+    /// advertised by `/model_info`.
     pub preferred_sampling_params: Option<PreferredSamplingParams>,
     /// What a `/generate` request that sends no `max_new_tokens` (and gets
     /// none from `preferred_sampling_params`) asks for: Python's
@@ -236,10 +274,13 @@ pub struct ServerArgs {
     /// configured order: Python checks them in that order and reports the first
     /// one exceeded. Empty means no per-modality limit.
     pub limit_mm_data_per_request: Vec<(String, usize)>,
+    pub media_policy: MediaPolicy,
     /// Over-long inputs are truncated to fit the context instead of 400ing, and
     /// `max_new_tokens` is clamped rather than rejected (Python
     /// `TokenizerManager._validate_one_request`).
     pub allow_auto_truncate: bool,
+    /// An external router picks the encoder; this worker runs no media pipeline.
+    pub external_encoder_handoff: bool,
     /// The resolved `--enable-return-hidden-states`;
     /// decides the mode only when `return_hidden_states_mode` is unset.
     pub enable_return_hidden_states: bool,
@@ -283,6 +324,9 @@ pub struct ServerArgs {
     pub metrics: Option<MetricsConfig>,
     /// Request logging (`--log-requests`); `None` logs no requests.
     pub request_log: Option<RequestLogConfig>,
+    /// What `/configure_logging` changes the request log and turns on the
+    /// request dumps from; `None` refuses those changes.
+    pub runtime_logging: Option<RuntimeLoggingConfig>,
     /// `--crash-dump-folder` is set: keep the requests a crash dump writes
     /// (Python owns the folder and the file; see `Server::crash_dump_snapshot`).
     pub crash_dump: bool,
@@ -309,6 +353,8 @@ impl ServerArgs {
         host,
         port,
         http2,
+        tls,
+        plaintext_listener_routes,
         grpc_port,
         grpc_response_timeout_secs,
         api_key,
@@ -323,6 +369,7 @@ impl ServerArgs {
         enable_cache_report,
         tokenizer_worker_num,
         detokenizer_worker_num,
+        tokenizer_backend,
         skip_tokenizer_init,
         skip_server_warmup,
         vlm_warmup_image_base64,
@@ -333,6 +380,9 @@ impl ServerArgs {
         default_priority_value,
         enable_request_header_overrides,
         enable_request_decompression,
+        mm_family_admission_high_water,
+        mm_queue_capacity,
+        mm_queue_full_shed,
         incremental_streaming_output,
         disaggregation_mode,
         model_config,
@@ -341,7 +391,9 @@ impl ServerArgs {
         lora_ids,
         enable_strict_thinking,
         limit_mm_data_per_request,
+        allowed_media_domains, allow_private_media_hosts, allow_local_media_files, media_max_file_bytes, media_url_timeout,
         allow_auto_truncate,
+        external_encoder_handoff,
         enable_return_hidden_states,
         return_hidden_states_mode,
         num_reserved_tokens,
@@ -360,6 +412,7 @@ impl ServerArgs {
         num_accelerators,
         metrics,
         request_log,
+        runtime_logging,
         crash_dump,
         server_added_custom_params,
     ))]
@@ -380,6 +433,8 @@ impl ServerArgs {
         host: String,
         port: u16,
         http2: Option<Http2Config>,
+        tls: Option<TlsConfig>,
+        plaintext_listener_routes: PlaintextListenerRoutes,
         grpc_port: Option<u16>,
         grpc_response_timeout_secs: u64,
         api_key: Option<String>,
@@ -394,6 +449,7 @@ impl ServerArgs {
         enable_cache_report: bool,
         tokenizer_worker_num: usize,
         detokenizer_worker_num: usize,
+        tokenizer_backend: String,
         skip_tokenizer_init: bool,
         skip_server_warmup: bool,
         vlm_warmup_image_base64: Option<String>,
@@ -404,6 +460,9 @@ impl ServerArgs {
         default_priority_value: Option<i64>,
         enable_request_header_overrides: bool,
         enable_request_decompression: bool,
+        mm_family_admission_high_water: f64,
+        mm_queue_capacity: i64,
+        mm_queue_full_shed: bool,
         incremental_streaming_output: bool,
         disaggregation_mode: DisaggregationMode,
         model_config: ModelConfig,
@@ -412,7 +471,13 @@ impl ServerArgs {
         lora_ids: BTreeMap<String, String>,
         enable_strict_thinking: bool,
         limit_mm_data_per_request: Vec<(String, usize)>,
+        allowed_media_domains: Vec<String>,
+        allow_private_media_hosts: bool,
+        allow_local_media_files: bool,
+        media_max_file_bytes: u64,
+        media_url_timeout: Option<std::time::Duration>,
         allow_auto_truncate: bool,
+        external_encoder_handoff: bool,
         enable_return_hidden_states: bool,
         return_hidden_states_mode: Option<String>,
         num_reserved_tokens: u64,
@@ -431,6 +496,7 @@ impl ServerArgs {
         num_accelerators: u32,
         metrics: Option<MetricsConfig>,
         request_log: Option<RequestLogConfig>,
+        runtime_logging: Option<RuntimeLoggingConfig>,
         crash_dump: bool,
         server_added_custom_params: Vec<String>,
     ) -> Self {
@@ -449,6 +515,8 @@ impl ServerArgs {
             host,
             port,
             http2,
+            tls,
+            plaintext_listener_routes,
             grpc_port,
             grpc_response_timeout_secs,
             api_keys: ApiKeys::new(api_key, admin_api_key),
@@ -463,6 +531,7 @@ impl ServerArgs {
             enable_cache_report,
             tokenizer_worker_num,
             detokenizer_worker_num,
+            tokenizer_backend,
             skip_tokenizer_init,
             skip_server_warmup,
             vlm_warmup_image_base64,
@@ -473,6 +542,9 @@ impl ServerArgs {
             default_priority_value,
             enable_request_header_overrides,
             enable_request_decompression,
+            mm_family_admission_high_water,
+            mm_queue_capacity,
+            mm_queue_full_shed,
             incremental_streaming_output,
             disaggregation_mode,
             model_config,
@@ -481,7 +553,15 @@ impl ServerArgs {
             lora_ids,
             enable_strict_thinking,
             limit_mm_data_per_request,
+            media_policy: MediaPolicy {
+                domains: allowed_media_domains,
+                allow_private: allow_private_media_hosts,
+                allow_local: allow_local_media_files,
+                max_file_bytes: media_max_file_bytes,
+                timeout: media_url_timeout,
+            },
             allow_auto_truncate,
+            external_encoder_handoff,
             enable_return_hidden_states,
             return_hidden_states_mode,
             num_reserved_tokens,
@@ -500,6 +580,7 @@ impl ServerArgs {
             num_accelerators,
             metrics,
             request_log,
+            runtime_logging,
             crash_dump,
             server_added_custom_params,
         }
@@ -529,6 +610,8 @@ impl Default for ServerArgs {
             host: "127.0.0.1".into(),
             port: 30000,
             http2: None,
+            tls: None,
+            plaintext_listener_routes: PlaintextListenerRoutes::All,
             grpc_port: None,
             grpc_response_timeout_secs: DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS,
             api_keys: ApiKeys::default(),
@@ -542,6 +625,7 @@ impl Default for ServerArgs {
             enable_cache_report: false,
             tokenizer_worker_num: 1,
             detokenizer_worker_num: 1,
+            tokenizer_backend: "huggingface".into(),
             skip_tokenizer_init: false,
             skip_server_warmup: false,
             vlm_warmup_image_base64: None,
@@ -552,6 +636,9 @@ impl Default for ServerArgs {
             default_priority_value: None,
             enable_request_header_overrides: false,
             enable_request_decompression: false,
+            mm_family_admission_high_water: 0.0,
+            mm_queue_capacity: 0,
+            mm_queue_full_shed: false,
             incremental_streaming_output: false,
             disaggregation_mode: DisaggregationMode::Null,
             model_config,
@@ -560,7 +647,9 @@ impl Default for ServerArgs {
             lora_ids: BTreeMap::new(),
             enable_strict_thinking: false,
             limit_mm_data_per_request: Vec::new(),
+            media_policy: Default::default(),
             allow_auto_truncate: false,
+            external_encoder_handoff: false,
             enable_return_hidden_states: false,
             return_hidden_states_mode: None,
             num_reserved_tokens: 0,
@@ -579,18 +668,34 @@ impl Default for ServerArgs {
             num_accelerators: 0,
             metrics: None,
             request_log: None,
+            runtime_logging: None,
             crash_dump: false,
             server_added_custom_params: Vec::new(),
         }
     }
 }
 
+/// A route's auth level, Python's `AuthLevel` (`sglang.srt.utils.auth`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthLevel {
+    Normal,
+    AdminOptional,
+    AdminForce,
+}
+
 /// The server's API keys. An empty key is no key, as in Python, whose checks
 /// test the keys' truthiness. `Debug` does not print them.
+///
+/// `declared_levels` are an embedding package's own declarations of a route's
+/// auth level (`Server::start_with_extensions`), by the route's path. A
+/// declared level wins over the route's entry in `auth_levels.json`, as a
+/// level that a package writes to Python's `AUTH_LEVELS` at install does.
 #[derive(Clone, Default)]
 pub struct ApiKeys {
     pub api_key: Option<String>,
     pub admin_api_key: Option<String>,
+    pub declared_levels: HashMap<String, AuthLevel>,
 }
 
 impl ApiKeys {
@@ -599,6 +704,7 @@ impl ApiKeys {
         Self {
             api_key: non_empty(api_key),
             admin_api_key: non_empty(admin_api_key),
+            declared_levels: HashMap::new(),
         }
     }
 }
@@ -611,6 +717,7 @@ impl std::fmt::Debug for ApiKeys {
                 "admin_api_key",
                 &self.admin_api_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("declared_levels", &self.declared_levels)
             .finish()
     }
 }
@@ -653,9 +760,15 @@ pub struct DeploymentInfo {
     pub hicache_write_policy: Option<String>,
     pub hicache_host_total_tokens: Option<u64>,
     pub kv_event_sources: Vec<KvEventSource>,
+    /// The scheduler publisher's private PUB socket this listener relays as
+    /// `sglang.api.v1.KvEvents`; set only when it publishes and gRPC is on. Reported
+    /// only as gRPC's `grpc_kv_events_block_size`.
+    #[serde(skip_serializing)]
+    pub kv_event_relay: Option<KvEventRelaySource>,
     pub rust_server_endpoints: Vec<RustServerEndpoint>,
     /// Every Rust listener of this launch on this node; the same table on each.
     pub node_listeners: Vec<NodeRustListener>,
+    pub disaggregation_decode_allocation_policy: Option<String>,
 }
 
 impl DeploymentInfo {
@@ -674,6 +787,9 @@ impl DeploymentInfo {
 pub struct RustServerEndpoint {
     pub dp_rank: u32,
     pub endpoint: String,
+    /// The listener's `--ssl-port` twin (`https://host:port`), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_endpoint: Option<String>,
     /// The secret this listener's control relay route requires (see
     /// `api_server::core::peer`), drawn at launch by the rank that hosts the
     /// listener and shared with the other ranks only through their startup
@@ -687,6 +803,7 @@ impl std::fmt::Debug for RustServerEndpoint {
         f.debug_struct("RustServerEndpoint")
             .field("dp_rank", &self.dp_rank)
             .field("endpoint", &self.endpoint)
+            .field("tls_endpoint", &self.tls_endpoint)
             .field(
                 "peer_token",
                 &self.peer_token.as_ref().map(|_| "<redacted>"),
@@ -700,6 +817,14 @@ pub struct KvEventSource {
     pub dp_rank: u32,
     pub endpoint: String,
     pub topic: String,
+    pub block_size: u32,
+}
+
+/// The private socket the listener relays, and its events' block size, which
+/// Python computes as for `kv_event_sources`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct KvEventRelaySource {
+    pub endpoint: String,
     pub block_size: u32,
 }
 
@@ -748,6 +873,109 @@ impl Http2Config {
     }
 }
 
+/// The TLS listener (`--ssl-port`): TLS 1.3, beside the plaintext `--port`,
+/// which stays plaintext. Every `--ssl-*` flag configures this listener.
+#[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
+#[derive(Clone, Debug)]
+pub struct TlsConfig {
+    /// `--ssl-port`: the TLS listener's base port. Like the plaintext
+    /// `--port`, a DP rank's listener adds its port offset.
+    pub port: u16,
+    /// `--ssl-certfile`: the server's certificate chain, PEM.
+    pub certfile: String,
+    /// `--ssl-keyfile`: the server's private key, PEM. It may name the same
+    /// file as `certfile`.
+    pub keyfile: String,
+    /// `--ssl-client-auth required`: the client certificate every connection
+    /// must present. `None` (`--ssl-client-auth none`) requests none.
+    pub client_auth: Option<TlsClientAuth>,
+    /// `--enable-ssl-refresh`: read `certfile` and `keyfile` every 10 s in
+    /// the background, and serve their pair once their content changed and
+    /// it validates.
+    pub refresh: bool,
+}
+
+#[pyo3::pymethods]
+impl TlsConfig {
+    #[new]
+    #[pyo3(signature = (*, port, certfile, keyfile, client_auth, refresh))]
+    fn py_new(
+        port: u16,
+        certfile: String,
+        keyfile: String,
+        client_auth: Option<TlsClientAuth>,
+        refresh: bool,
+    ) -> Self {
+        Self {
+            port,
+            certfile,
+            keyfile,
+            client_auth,
+            refresh,
+        }
+    }
+}
+
+/// `--ssl-client-auth required`: a client certificate that chains to
+/// `ca_certs` and carries an allowed identity.
+#[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
+#[derive(Clone, Debug)]
+pub struct TlsClientAuth {
+    /// `--ssl-ca-certs`: the roots a client certificate must chain to, PEM.
+    /// The server's own calls to peers' TLS listeners (`tls_client_config`)
+    /// trust them too.
+    pub ca_certs: String,
+    /// `--ssl-allowed-client-identities`: a client is accepted only when its
+    /// certificate's identities (see `ClientIdentityExtractor`) include one
+    /// of these, compared byte for byte. [`ANY_CLIENT_IDENTITY`] as the only
+    /// entry accepts any certificate that chains to `ca_certs`.
+    pub allowed_client_identities: Vec<String>,
+}
+
+#[pyo3::pymethods]
+impl TlsClientAuth {
+    #[new]
+    #[pyo3(signature = (*, ca_certs, allowed_client_identities))]
+    fn py_new(ca_certs: String, allowed_client_identities: Vec<String>) -> Self {
+        Self {
+            ca_certs,
+            allowed_client_identities,
+        }
+    }
+}
+
+/// The `--ssl-allowed-client-identities` entry that, as the only one, accepts
+/// any client certificate that chains to `--ssl-ca-certs`, without reading
+/// its identities.
+pub(crate) const ANY_CLIENT_IDENTITY: &str = "*";
+
+impl TlsClientAuth {
+    /// Whether the allowlist is [`ANY_CLIENT_IDENTITY`] alone.
+    pub(crate) fn allows_any_client(&self) -> bool {
+        self.allowed_client_identities == [ANY_CLIENT_IDENTITY]
+    }
+}
+
+/// `--plaintext-listener-routes`: what the plaintext listener serves to a
+/// peer on another host once the TLS listener serves every route. Peers on
+/// this host (loopback, or the listener's own address) get every route either
+/// way.
+#[pyo3::pyclass(
+    eq,
+    frozen,
+    from_py_object,
+    module = "sglang.srt.rust_extensions._server"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaintextListenerRoutes {
+    /// Every route.
+    #[default]
+    All,
+    /// Only health probes, metrics scrapes, the PD bootstrap registry and
+    /// the token-checked DP relay; every other route answers 403.
+    Probe,
+}
+
 /// Prometheus metrics, as Python serves them with `--enable-metrics`.
 #[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
 #[derive(Clone, Debug)]
@@ -768,6 +996,11 @@ pub struct MetricsConfig {
     pub bucket_e2e_request_latency: Option<Vec<f64>>,
     pub bucket_prompt_tokens: Option<Vec<f64>>,
     pub bucket_generation_tokens: Option<Vec<f64>>,
+    /// Whether the offset-0 Rust listener mounts `/metrics`. Defaults to `true`
+    /// (unset `--metrics-server-port`); set to `false` when `--metrics-server-port`
+    /// serves `/metrics` from the Python parent while Rust listeners keep flushing
+    /// frontend samples into `multiproc_dir`.
+    pub mount_metrics_route: bool,
 }
 
 #[pyo3::pymethods]
@@ -782,6 +1015,7 @@ impl MetricsConfig {
         bucket_e2e_request_latency,
         bucket_prompt_tokens,
         bucket_generation_tokens,
+        mount_metrics_route = true,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -793,6 +1027,7 @@ impl MetricsConfig {
         bucket_e2e_request_latency: Option<Vec<f64>>,
         bucket_prompt_tokens: Option<Vec<f64>>,
         bucket_generation_tokens: Option<Vec<f64>>,
+        mount_metrics_route: bool,
     ) -> Self {
         Self {
             multiproc_dir,
@@ -803,8 +1038,23 @@ impl MetricsConfig {
             bucket_e2e_request_latency,
             bucket_prompt_tokens,
             bucket_generation_tokens,
+            mount_metrics_route,
         }
     }
+}
+
+/// Whether a Rust listener at `port_offset` mounts `/metrics`.
+///
+/// Only the offset-0 listener serves the node's `/metrics` directory, and only
+/// when `MetricsConfig::mount_metrics_route` is `true` (unset
+/// `--metrics-server-port`). Offset listeners and listeners running alongside
+/// a dedicated `--metrics-server-port` skip the route while still flushing
+/// frontend samples into `multiproc_dir`.
+pub(crate) fn should_mount_metrics_listener(
+    port_offset: Option<u16>,
+    metrics: Option<&MetricsConfig>,
+) -> bool {
+    port_offset.unwrap_or(0) == 0 && metrics.is_none_or(|m| m.mount_metrics_route)
 }
 
 #[cfg(test)]
@@ -820,6 +1070,7 @@ impl MetricsConfig {
             bucket_e2e_request_latency: None,
             bucket_prompt_tokens: None,
             bucket_generation_tokens: None,
+            mount_metrics_route: true,
         }
     }
 }
@@ -928,7 +1179,47 @@ impl RequestLogConfig {
     }
 }
 
-/// `--preferred-sampling-params`, carried verbatim: `/get_model_info` echoes
+/// What the request log and dump settings `/configure_logging` changes are
+/// built from. Python renders all of it at launch, so a change needs neither
+/// Python nor a scheduler that still answers.
+#[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
+#[derive(Clone, Debug)]
+pub struct RuntimeLoggingConfig {
+    /// `--log-requests-level` and `--log-requests-format json`, which a change
+    /// that names neither keeps.
+    pub log_requests_level: i64,
+    pub json: bool,
+    /// Each `--log-requests-level`'s settings, in both formats.
+    pub modes: Vec<(i64, RequestLogConfig)>,
+    /// The module of the request class a dump holds, and the attributes of its
+    /// instances, each with its value as JSON in a normalized request that
+    /// sets none of them. The modes carry the rest of the class.
+    pub request_module: String,
+    pub request_defaults: Vec<(String, String)>,
+}
+
+#[pyo3::pymethods]
+impl RuntimeLoggingConfig {
+    #[new]
+    #[pyo3(signature = (*, log_requests_level, json, modes, request_module, request_defaults))]
+    fn py_new(
+        log_requests_level: i64,
+        json: bool,
+        modes: Vec<(i64, RequestLogConfig)>,
+        request_module: String,
+        request_defaults: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            log_requests_level,
+            json,
+            modes,
+            request_module,
+            request_defaults,
+        }
+    }
+}
+
+/// `--preferred-sampling-params`, carried verbatim: `/model_info` echoes
 /// whatever Python advertises, and the keys are whatever `SamplingParams`
 /// accepts, so there is no fixed field list to model as a `#[pyclass]`.
 #[derive(Clone, Debug, Serialize)]
@@ -1128,13 +1419,110 @@ pub struct MmSpec {
     pub feature_shm: bool,
     /// The family pipeline and its resolved processor parameters.
     pub pipeline: sglang_processor::dynamo_multimodal::registry::ProcessorSpec,
+    /// SGLang's video sampling; `None` refuses video.
+    pub video: Option<sglang_processor::VideoSampling>,
+    /// Resolved WAV decode budget; `None` refuses audio.
+    pub audio: Option<sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits>,
+}
+
+/// Video input for an `MmSpec`, from `RustMmVideoSpec`: the token ids and HF
+/// video processor of the dynamo family, and SGLang's own sampling
+/// (`RustMmVideoSampling`). Typed keywords, as `MmSpec`.
+#[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
+#[derive(Clone, Debug)]
+pub struct MmVideoSpec {
+    family: sglang_processor::dynamo_multimodal::models::qwen_vl::QwenVlVideoSpec,
+    sampling: sglang_processor::VideoSampling,
+}
+
+#[pyo3::pymethods]
+impl MmVideoSpec {
+    #[new]
+    #[pyo3(signature = (*,
+        video_token_id,
+        vision_start_token_id,
+        vision_end_token_id,
+        patch_size,
+        merge_size,
+        temporal_patch_size,
+        min_pixels,
+        max_pixels,
+        image_mean,
+        image_std,
+        config,
+        fps,
+        min_frames,
+        max_frames,
+        frame_factor,
+        factor,
+        sampling_min_pixels,
+        sampling_max_pixels,
+        sampling_total_pixels,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn py_new(
+        video_token_id: i32,
+        vision_start_token_id: i32,
+        vision_end_token_id: i32,
+        patch_size: usize,
+        merge_size: usize,
+        temporal_patch_size: usize,
+        min_pixels: usize,
+        max_pixels: usize,
+        image_mean: [f32; 3],
+        image_std: [f32; 3],
+        config: std::collections::HashMap<String, f64>,
+        fps: f64,
+        min_frames: f64,
+        max_frames: f64,
+        frame_factor: f64,
+        factor: f64,
+        sampling_min_pixels: f64,
+        sampling_max_pixels: f64,
+        sampling_total_pixels: f64,
+    ) -> pyo3::PyResult<Self> {
+        use sglang_processor::dynamo_multimodal::models::qwen_vl::{Qwen3VlVideo, QwenVlVideoSpec};
+        let invalid = |e: String| pyo3::exceptions::PyValueError::new_err(e);
+        let processor = Qwen3VlVideo::new(
+            patch_size,
+            merge_size,
+            temporal_patch_size,
+            min_pixels,
+            max_pixels,
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        let config = serde_json::to_value(&config)
+            .and_then(serde_json::from_value)
+            .map_err(|e| invalid(format!("video config: {e}")))?;
+        Ok(Self {
+            family: QwenVlVideoSpec {
+                video_token_id,
+                vision_start_token_id,
+                vision_end_token_id,
+                processor,
+                pre_resized: false,
+                image_mean,
+                image_std,
+            },
+            sampling: sglang_processor::VideoSampling {
+                config,
+                fps,
+                min_frames,
+                max_frames,
+                frame_factor,
+                factor,
+                min_pixels: sampling_min_pixels,
+                max_pixels: sampling_max_pixels,
+                total_pixels: sampling_total_pixels,
+            },
+        })
+    }
 }
 
 #[pyo3::pymethods]
 impl MmSpec {
-    /// The parameter list is flat because every family so far shares the
-    /// Qwen-VL processor geometry; a family with different knobs adds its own
-    /// keywords and match arm here.
+    /// Typed configuration for vision families that share the Qwen-VL
+    /// processor geometry. Audio has its own constructor.
     #[new]
     #[pyo3(signature = (*,
         family,
@@ -1148,6 +1536,7 @@ impl MmSpec {
         image_mean,
         image_std,
         resample,
+        video,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -1162,6 +1551,7 @@ impl MmSpec {
         image_mean: [f32; 3],
         image_std: [f32; 3],
         resample: MmResample,
+        video: Option<MmVideoSpec>,
     ) -> Self {
         use sglang_processor::dynamo_multimodal::models::qwen_vl::QwenVlSpec;
         use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
@@ -1176,18 +1566,47 @@ impl MmSpec {
                 image_mean,
                 image_std,
                 resample: resample.into(),
+                video: video.as_ref().map(|v| v.family.clone()),
             }),
         };
         Self {
             feature_shm,
             pipeline,
+            video: video.map(|v| v.sampling),
+            audio: None,
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (*, audio_token_id, audio_start_id, audio_end_id, max_bytes, max_frames))]
+    pub(crate) fn qwen3_asr(
+        audio_token_id: i32,
+        audio_start_id: i32,
+        audio_end_id: i32,
+        max_bytes: usize,
+        max_frames: usize,
+    ) -> Self {
+        use sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits;
+        use sglang_processor::dynamo_multimodal::models::qwen3_asr::Qwen3AsrSpec;
+        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+        Self {
+            feature_shm: false,
+            video: None,
+            audio: Some(DecodeLimits {
+                max_bytes,
+                max_frames,
+            }),
+            pipeline: ProcessorSpec::Qwen3Asr(Qwen3AsrSpec {
+                audio_token_id,
+                audio_start_id,
+                audio_end_id,
+            }),
         }
     }
 }
 
-/// Which `dynamo-multimodal` family serves the model — one variant per
-/// `ProcessorSpec` arm. Exposed to Python as an enum
-/// (`MmFamily.QwenVl`); `RustMmFamily.name` maps onto it at handoff.
+/// Vision families accepted by the geometry-based constructor.
+/// Python maps `RustMmFamily.name` to this enum at handoff.
 #[pyo3::pyclass(
     eq,
     frozen,
@@ -1260,6 +1679,57 @@ impl ServerArgs {
                 ));
             }
         }
+        if let Some(tls) = &self.tls {
+            if tls.port == 0 || tls.port == self.port {
+                return Err(format!(
+                    "'ssl_port' ({}) must be between 1 and 65535 and differ from 'port' ({})",
+                    tls.port, self.port
+                ));
+            }
+            if let Some(auth) = &tls.client_auth {
+                if auth.ca_certs.is_empty() {
+                    return Err("'ssl_client_auth' required needs 'ssl_ca_certs'".into());
+                }
+                let identities = &auth.allowed_client_identities;
+                if identities.is_empty() {
+                    return Err(
+                        "'ssl_client_auth' required needs 'ssl_allowed_client_identities'".into(),
+                    );
+                }
+                if identities.len() > 1
+                    && identities
+                        .iter()
+                        .any(|identity| identity == ANY_CLIENT_IDENTITY)
+                {
+                    return Err(format!(
+                        "'ssl_allowed_client_identities' {ANY_CLIENT_IDENTITY:?} (any client \
+                         certificate that chains to 'ssl_ca_certs') must be its only entry"
+                    ));
+                }
+            }
+        }
+        if self.plaintext_listener_routes == PlaintextListenerRoutes::Probe {
+            // Probe mode sends every other route to the TLS listener, so that
+            // listener must authenticate its clients.
+            if self
+                .tls
+                .as_ref()
+                .is_none_or(|tls| tls.client_auth.is_none())
+            {
+                return Err(
+                    "'plaintext_listener_routes' probe requires 'ssl_port' with \
+                     'ssl_client_auth' required"
+                        .into(),
+                );
+            }
+            if self.grpc_port.is_some() {
+                return Err(
+                    "'plaintext_listener_routes' probe refuses 'grpc_port': the gRPC \
+                     listener serves every request without a client certificate"
+                        .into(),
+                );
+            }
+        }
         if let Some(preferred) = &self.preferred_sampling_params {
             // The wire schema is the contract: a preferred value the decoder
             // rejects would 400 every request, so reject it at boot instead.
@@ -1268,7 +1738,34 @@ impl ServerArgs {
             )
             .map_err(|e| format!("invalid preferred_sampling_params: {e}"))?;
         }
+        // A malformed media byte budget stops startup, not the first media request.
+        sglang_mm::driver::max_request_bytes()?;
+        // The only checks of these two: past here they are trusted.
+        let high_water = self.mm_family_admission_high_water;
+        if high_water != 0.0 && !(high_water > 0.0 && high_water < 1.0) {
+            return Err(format!(
+                "'mm_family_admission_high_water' (SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER) \
+                 must be 0 (off) or in (0, 1), got {high_water}"
+            ));
+        }
+        if self.mm_queue_capacity < 0 {
+            return Err(format!(
+                "'mm_queue_capacity' (SGLANG_MM_QUEUE_CAPACITY) must not be negative, got {}",
+                self.mm_queue_capacity
+            ));
+        }
         Ok(())
+    }
+
+    /// The MM pool's queue capacity: `mm_queue_capacity`, or
+    /// `stage_channel_cap` (every other stage queue's) when that is 0.
+    pub fn mm_queue_capacity_or(&self, stage_channel_cap: usize) -> usize {
+        match usize::try_from(self.mm_queue_capacity)
+            .expect("mm_queue_capacity is validated by ServerArgs::validate")
+        {
+            0 => stage_channel_cap,
+            capacity => capacity,
+        }
     }
 
     /// The most a request's `return_hidden_states` may ask for
@@ -1389,6 +1886,105 @@ mod tests {
                 .unwrap_err()
                 .contains("health_generate_headers")
         );
+    }
+
+    /// The MM queue's settings fail startup rather than turning family
+    /// admission off or sizing the queue some other way unnoticed.
+    #[test]
+    fn validate_checks_mm_queue_settings() {
+        let base = ServerArgs {
+            served_model_name: "m".into(),
+            ..Default::default()
+        };
+        let with = |high_water, capacity| ServerArgs {
+            mm_family_admission_high_water: high_water,
+            mm_queue_capacity: capacity,
+            ..base.clone()
+        };
+        for high_water in [0.0, 0.5, 0.85, 0.999] {
+            assert!(with(high_water, 0).validate().is_ok(), "{high_water}");
+        }
+        assert!(with(0.85, 512).validate().is_ok());
+        for high_water in [-0.1, 1.0, 1.5, f64::NAN, f64::INFINITY] {
+            let err = with(high_water, 0).validate().unwrap_err();
+            assert!(
+                err.contains("mm_family_admission_high_water"),
+                "{high_water}: {err}"
+            );
+        }
+        let err = with(0.0, -1).validate().unwrap_err();
+        assert!(err.contains("mm_queue_capacity"), "{err}");
+    }
+
+    /// A TLS listener needs its own port; with client auth required, a CA and
+    /// an identity allowlist (`*` only alone). The probe-only plaintext
+    /// listener needs a TLS listener that requires client certificates, to
+    /// send the other routes to, and no plaintext gRPC listener beside it.
+    #[test]
+    fn validate_checks_tls_settings() {
+        let base = ServerArgs {
+            served_model_name: "m".into(),
+            port: 30000,
+            ..Default::default()
+        };
+        let auth = |ca: &str, allowed: &[&str]| TlsClientAuth {
+            ca_certs: ca.into(),
+            allowed_client_identities: allowed.iter().map(|id| id.to_string()).collect(),
+        };
+        let tls = |port, client_auth| TlsConfig {
+            port,
+            certfile: "server.pem".into(),
+            keyfile: "server.pem".into(),
+            client_auth,
+            refresh: false,
+        };
+        let required = |allowed: &[&str]| Some(tls(31000, Some(auth("ca.pem", allowed))));
+        let with = |tls, routes| ServerArgs {
+            tls,
+            plaintext_listener_routes: routes,
+            ..base.clone()
+        };
+        use PlaintextListenerRoutes::{All, Probe};
+        assert!(with(required(&["id"]), Probe).validate().is_ok());
+        assert!(with(required(&["*"]), Probe).validate().is_ok());
+        // `--ssl-client-auth none`: plain HTTPS, but never behind probe mode.
+        assert!(with(Some(tls(31000, None)), All).validate().is_ok());
+        let err = with(Some(tls(31000, None)), Probe).validate().unwrap_err();
+        assert!(err.contains("'ssl_client_auth' required"), "{err}");
+        let err = with(None, Probe).validate().unwrap_err();
+        assert!(err.contains("requires 'ssl_port'"), "{err}");
+        for (client_auth, error) in [
+            (auth("ca.pem", &[]), "ssl_allowed_client_identities"),
+            (auth("", &["id"]), "ssl_ca_certs"),
+            (auth("ca.pem", &["*", "id"]), "must be its only entry"),
+        ] {
+            let err = with(Some(tls(31000, Some(client_auth))), All)
+                .validate()
+                .unwrap_err();
+            assert!(err.contains(error), "{err}");
+        }
+        let err = with(Some(tls(30000, None)), All).validate().unwrap_err();
+        assert!(err.contains("differ from 'port'"), "{err}");
+        let grpc = |routes| ServerArgs {
+            grpc_port: Some(50051),
+            ..with(required(&["id"]), routes)
+        };
+        assert!(grpc(All).validate().is_ok());
+        let err = grpc(Probe).validate().unwrap_err();
+        assert!(err.contains("refuses 'grpc_port'"), "{err}");
+    }
+
+    /// The MM queue has its own capacity when one is set, else every stage
+    /// queue's.
+    #[test]
+    fn mm_queue_capacity_defaults_to_the_stage_queues() {
+        let args = ServerArgs::default();
+        assert_eq!(args.mm_queue_capacity_or(8192), 8192);
+        let args = ServerArgs {
+            mm_queue_capacity: 512,
+            ..args
+        };
+        assert_eq!(args.mm_queue_capacity_or(8192), 512);
     }
 
     #[test]

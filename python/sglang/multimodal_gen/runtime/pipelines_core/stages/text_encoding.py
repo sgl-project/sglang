@@ -37,6 +37,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.models.encoders.base import (
     TextEncoder,
     encoder_dp_worthwhile,
+    encoder_group_is_node_local,
     group_has_measured_topology,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
@@ -475,9 +476,15 @@ class TextEncodingStage(ConditionEncodingStage):
         group = get_encoder_data_parallel_group()
         if group is None or group.world_size <= 1:
             return None
+        # TP partners must agree on whether to split the batch. The orthogonal
+        # DP groups alone can straddle different node boundaries.
+        if server_args.encoder_parallel == "auto" and not encoder_group_is_node_local(
+            get_replica_group(), server_args.node_local_gpu_worker_count
+        ):
+            return None
         # explicit dp trusts the operator on an unmeasured topology; auto does not
         measured = server_args.encoder_parallel == "dp" or group_has_measured_topology(
-            group, server_args.node_local_gpu_worker_count
+            group
         )
         if not encoder_dp_worthwhile(encoder_config, batch_size, measured):
             return None

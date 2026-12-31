@@ -9,6 +9,8 @@ policies. Pure logic, no GPU / distributed init.
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from sglang.multimodal_gen.configs.models.encoders import TextEncoderConfig
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     _get_encoder_data_parallel_group_ranks,
@@ -39,19 +41,25 @@ def _gate(
     group_available=True,
     measured=True,
     supports_dp=True,
+    workers_per_node=None,
+    replica_ranks=None,
 ):
     group = SimpleNamespace(world_size=world_size) if group_available else None
     monkeypatch.setattr(_te_mod, "get_encoder_data_parallel_group", lambda: group)
-    monkeypatch.setattr(
-        _te_mod, "group_has_measured_topology", lambda group, workers_per_node: measured
-    )
+    monkeypatch.setattr(_te_mod, "group_has_measured_topology", lambda group: measured)
     encoder = Mock(spec=TextEncoder)
     encoder.supports_dp_encode = supports_dp
+    if replica_ranks is None:
+        replica_ranks = list(range(world_size * tp))
+    replica = SimpleNamespace(ranks=replica_ranks)
+    monkeypatch.setattr(_te_mod, "get_replica_group", lambda: replica)
     server_args = SimpleNamespace(
         encoder_parallel=policy,
         tp_size=tp,
         dp_size=dp,
-        node_local_gpu_worker_count=world_size,
+        node_local_gpu_worker_count=(
+            len(replica_ranks) if workers_per_node is None else workers_per_node
+        ),
     )
     self = SimpleNamespace(_log_dp_choice=lambda batch, world: None)
     return _te_mod.TextEncodingStage._text_encode_dp_group(
@@ -68,6 +76,15 @@ def test_dit_tp_composes_with_encoder_dp_group(monkeypatch):
     # batch slices across those TP-sharded copies.
     assert _gate(monkeypatch, tp=4) is not None
     assert _gate(monkeypatch, policy="auto", tp=4) is not None
+
+
+def test_auto_dp_requires_a_node_local_replica(monkeypatch):
+    # With three workers per host the [0, 2] DP group is local but its TP
+    # partners [1, 3] span two hosts. Both must make the same batch decision.
+    layout = dict(tp=2, world_size=2, replica_ranks=[0, 1, 2, 3])
+    assert _gate(monkeypatch, policy="auto", workers_per_node=3, **layout) is None
+    assert _gate(monkeypatch, policy="auto", workers_per_node=4, **layout) is not None
+    assert _gate(monkeypatch, policy="dp", workers_per_node=3, **layout) is not None
 
 
 def test_pure_tp_has_no_independent_encoder_copy(monkeypatch):
@@ -124,3 +141,9 @@ def test_encoder_dp_groups_are_tp_orthogonal_and_replica_local():
         RankGenerator(tp=2, sp=2, pp=1, cfg=1, dp=2, order="tp-sp-pp-cfg-dp")
     )
     assert ranks == [[0, 2], [1, 3], [4, 6], [5, 7]]
+
+
+def test_rank_generator_reports_incomplete_order():
+    """An incomplete parallel order reports RuntimeError with the partial order."""
+    with pytest.raises(RuntimeError, match=r"haven't specified the order \(tp\)"):
+        RankGenerator(tp=2, sp=2, pp=1, cfg=1, dp=1, order="tp")

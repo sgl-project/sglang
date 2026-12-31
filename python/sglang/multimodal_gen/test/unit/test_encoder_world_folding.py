@@ -274,13 +274,15 @@ def _finalize(
     monkeypatch.setattr(
         _base_mod,
         "get_folding_tp_group",
-        lambda config: SimpleNamespace(world_size=group_size),
+        lambda config: SimpleNamespace(world_size=group_size, ranks=range(group_size)),
     )
     monkeypatch.setattr(
         _base_mod,
         "group_has_measured_topology",
-        lambda group, workers_per_node: measured,
+        lambda group: measured,
     )
+    monkeypatch.setenv("TORCHELASTIC_RUN_ID", "test")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", str(group_size))
     enc = _enc(hidden, heads, inter)
     enc.parallel_folding_mode = mode
     finalize_encoder_folding(enc, policy, prefer_dp=prefer_dp)
@@ -356,6 +358,38 @@ def test_auto_folds_only_node_local_sp_groups(
         finalize_encoder_folding(enc)
         decisions.append(enc.parallel_folding_mode)
     assert decisions == expected
+
+
+@pytest.mark.parametrize(
+    ("workers", "policy", "expected"),
+    [(3, "auto", 1), (2, "auto", 2), (6, "auto", 2), (3, "fold", 2)],
+)
+def test_encoder_placement_accounts_for_node_boundaries(
+    monkeypatch, workers, policy, expected
+):
+    from sglang.multimodal_gen.runtime.server_args.auto_tune import ServerArgsAutoTuner
+
+    args = SimpleNamespace(
+        encoder_parallel=policy,
+        node_local_gpu_worker_count=workers,
+        num_gpus=6,
+        disagg_mode=False,
+        batching_max_size=1,
+        pipeline_config=PipelineConfig(),
+        _resolve_cfg_and_sp_degrees=lambda: SimpleNamespace(
+            tp_size=1, dp_size=3, sp_degree=2
+        ),
+    )
+    tuner = SimpleNamespace(
+        server_args=args,
+        _uses_diffusers_backend=lambda: False,
+        _encoder_config_for_component=lambda name: _enc(5120, 64, 25600),
+        _get_checkpoint_component_config=lambda name: None,
+    )
+    monkeypatch.setattr(_base_mod, "group_has_measured_topology", lambda group: True)
+    assert (
+        ServerArgsAutoTuner._resolved_encoder_ranks(tuner, "text_encoder") == expected
+    )
 
 
 # --- config defaults ---------------------------------------------------------

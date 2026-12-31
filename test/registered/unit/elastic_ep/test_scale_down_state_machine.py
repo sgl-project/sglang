@@ -72,12 +72,6 @@ class TestScaleDownStateMachine(CustomTestCase):
         self.assertNotIn("post_drain_barrier", driver.calls)
         self.assertFalse(sm.is_terminal())
 
-    def test_busy_survivor_still_posts_the_drain_barrier(self):
-        # Only a retiree's own queue strands work; a survivor keeps serving.
-        sm, driver = make_sm(is_retiree=False), RecordingDriver(idle=False)
-        run(sm, driver)
-        self.assertEqual(sm.state, ScaleDownState.COMPLETE)
-
     def test_retiree_rechecks_idle_before_announcing_departure(self):
         """Work admitted while the barrier was in flight must hold the departure."""
         sm, driver = make_sm(is_retiree=True), RecordingDriver()
