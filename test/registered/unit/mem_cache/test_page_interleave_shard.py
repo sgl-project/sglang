@@ -2532,5 +2532,39 @@ class TestGatherWaitsForLayerLoad(CustomTestCase):
         self.assertEqual(events, [("wait", 1), ("gather", 1), "all_gather", "ready"])
 
 
+class TestAllocCyclicPagePlanned(CustomTestCase):
+    """Page-planned alloc_cyclic matches alloc_extend across shapes and free modes."""
+
+    def test_alloc_cyclic_matches_alloc_extend_across_shapes_and_staged_frees(self):
+        for need_sort in (False, True):
+            ref = _make_allocator(pages_per_rank=6, need_sort=need_sort)
+            dut = _make_allocator(pages_per_rank=6, need_sort=need_sort)
+            # Cover 1-page, single-row, full-matrix, and partial-last-row shapes
+            # (including ragged in-page lengths and staged-free merges) where the
+            # last column has fewer remaining free pages than `rows`.
+            freed_ref = _alloc_extend(ref, 0, 3 * PS, rotation_base=2)
+            freed_dut = dut.alloc_cyclic(2, 3 * PS)
+            self.assertTrue(torch.equal(freed_ref, freed_dut))
+            ref.free(freed_ref)
+            dut.free(freed_dut)
+            draws = [
+                (1, PS),
+                (3, 2 * PS + 3),
+                (0, 8 * PS),
+                (2, 5 * PS + 1),
+                (0, 7 * PS + 2),
+            ]
+            for start_class, need_size in draws:
+                expected = _alloc_extend(ref, 0, need_size, rotation_base=start_class)
+                actual = dut.alloc_cyclic(start_class, need_size)
+                self.assertEqual(actual is None, expected is None)
+                if expected is not None:
+                    self.assertTrue(torch.equal(actual, expected))
+                self.assertEqual(
+                    dut.class_free_page_counts(), ref.class_free_page_counts()
+                )
+            dut.debug_check_classes()
+
+
 if __name__ == "__main__":
     unittest.main()
