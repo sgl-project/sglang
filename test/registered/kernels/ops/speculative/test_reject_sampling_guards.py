@@ -34,9 +34,7 @@ def _sync(device):
         torch.xpu.synchronize()
 
 
-def _run_kernel(
-    target, draft, candidates, coins, final_coins, *, block_verification
-):
+def _run_kernel(target, draft, candidates, coins, final_coins, *, block_verification):
     device = target.device
     batch, slots = candidates.shape
     indices = torch.arange(batch * slots, device=device, dtype=torch.int64).view(
@@ -272,7 +270,9 @@ def test_mechanism1_corrupted_draft_probs_never_emits_vocab_minus_1(
 
 
 @pytest.mark.parametrize("block_verification", [False, True])
-@pytest.mark.parametrize("bad_p", [float("nan"), float("inf"), float("-inf"), -1.0, 2.0])
+@pytest.mark.parametrize(
+    "bad_p", [float("nan"), float("inf"), float("-inf"), -1.0, 2.0]
+)
 def test_mechanism1_corrupted_target_probs_in_accept_ratio(block_verification, bad_p):
     """Non-probability p at candidate draft tokens must be rejected safely."""
     device = _get_device()
