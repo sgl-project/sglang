@@ -360,7 +360,7 @@ struct FusedFp8QkvKvCache {
     const int vec_n = fits(kVecWide) ? kVecWide : (fits(kVec128) ? kVec128 : 1);
 
 #if SGL_ARCH_BLACKWELL_OR_GREATER
-    if (vec_n == kVecWide && sizeof(T) == 2) {
+    if (vec_n == kVecWide && sizeof(T) == 2 && head_dim >= 16 && head_dim % 16 == 0) {
       const uint32_t q_vecs = quantize_q ? (q_dim / 16u) : 0u;
       const uint32_t kv_vecs = kv_dim / 16u;
       const uint32_t total_vecs = q_vecs + 2u * kv_vecs;
@@ -397,10 +397,12 @@ struct FusedFp8QkvKvCache {
         auto launch_flat = [&]<typename IdxT, bool kQuantizeQ>() {
           if (page_size == 1) {
             LaunchKernel(blocks, kFlatBlockSize, device.unwrap())
-                .enable_pdl(kUsePDL)(fused_fp8_qkv_kv_cache_flat_v256_kernel<T, IdxT, kUsePDL, kQuantizeQ, true>, flat_params);
+                .enable_pdl(kUsePDL)(
+                    fused_fp8_qkv_kv_cache_flat_v256_kernel<T, IdxT, kUsePDL, kQuantizeQ, true>, flat_params);
           } else {
             LaunchKernel(blocks, kFlatBlockSize, device.unwrap())
-                .enable_pdl(kUsePDL)(fused_fp8_qkv_kv_cache_flat_v256_kernel<T, IdxT, kUsePDL, kQuantizeQ, false>, flat_params);
+                .enable_pdl(kUsePDL)(
+                    fused_fp8_qkv_kv_cache_flat_v256_kernel<T, IdxT, kUsePDL, kQuantizeQ, false>, flat_params);
           }
         };
         if (quantize_q) {
