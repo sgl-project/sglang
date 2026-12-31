@@ -37,6 +37,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
     HIDREAM_O1_T_EPS,
     HiDreamO1ImageDenoisingStage,
     _attention_schedule,
+    _maybe_attach_attention_schedule,
     _resolve_single_prompt,
     build_hidream_o1_attention_mask,
     build_hidream_o1_position_ids,
@@ -678,7 +679,6 @@ class TestHiDreamO1MixedAttention(unittest.TestCase):
                     torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
 
     def test_attention_schedule_enables_on_sm100_and_sm103(self) -> None:
-        stage = HiDreamO1ImageDenoisingStage.__new__(HiDreamO1ImageDenoisingStage)
         mask = torch.ones(1, 1, 4, 4)
         ids = torch.arange(4)
         policy = CFGPolicy(
@@ -703,15 +703,11 @@ class TestHiDreamO1MixedAttention(unittest.TestCase):
                     timesteps=[0, 1, 2],
                     extra={},
                 )
-                with (
-                    patch(
-                        "sglang.multimodal_gen.runtime.pipelines_core.stages.denoising.DenoisingStage._prepare_denoising_loop",
-                        return_value=ctx,
-                    ),
-                    patch.object(torch.cuda, "get_device_capability", return_value=cap),
+                with patch.object(
+                    torch.cuda, "get_device_capability", return_value=cap
                 ):
-                    out_ctx = stage._prepare_denoising_loop(batch, Mock())
-                self.assertEqual("attention_schedule" in out_ctx.extra, expected)
+                    _maybe_attach_attention_schedule(batch, ctx)
+                self.assertEqual("attention_schedule" in ctx.extra, expected)
 
 
 if __name__ == "__main__":
