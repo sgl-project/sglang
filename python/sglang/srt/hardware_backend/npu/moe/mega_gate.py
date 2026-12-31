@@ -13,10 +13,11 @@ from sglang.srt.hardware_backend.npu.moe.mega_moe import (
 )
 from sglang.srt.layers.moe import mega_gate
 from sglang.srt.layers.moe.topk import (
+    StandardTopKOutput,
     capture_routed_experts_if_allowed,
     routing_simulation_enabled,
 )
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_forward
 
 # Fused and regular prefill must agree on visual routing across the row limit.
 try:
@@ -100,10 +101,10 @@ def _finalize_ids(moe, ids, valid, dispatch_info):
     return ids
 
 
-def run_mega_gate(
+def try_mega_gate(
     moe, hidden_states, input_ids, forward_batch
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Return selected weights and IDs, or None for the regular AscendOps router."""
+) -> StandardTopKOutput | None:
+    """Return fused Top-K output or None to use the regular AscendOps router."""
     if not mega_gate.should_use_mega_gate(
         moe, hidden_states, forward_batch, max_rows=_MEGA_GATE_MAX_TOKENS
     ):
@@ -151,4 +152,9 @@ def run_mega_gate(
     )
     if out is None:
         ids = _finalize_ids(moe, ids, valid, dispatch_info)
-    return weights, ids
+    # Checkpoint hash routes may repeat expert IDs.
+    get_forward().set("npu_moe_valid_topk_ids", not moe.is_hash)
+    # AscendOps consumes only weights and IDs, so leave the logits empty.
+    return StandardTopKOutput(
+        weights, ids, hidden_states.new_empty((0, moe.gate.weight.shape[0]))
+    )

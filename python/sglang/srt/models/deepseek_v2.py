@@ -270,6 +270,11 @@ else:
     _hip_act = None
     _hip_moe = None
 
+if _is_npu:
+    from sglang.srt.hardware_backend.npu.moe import mega_gate as npu_mega_gate
+else:
+    npu_mega_gate = None
+
 if _is_cuda:
     from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 elif _is_npu:
@@ -283,7 +288,6 @@ elif _is_npu:
         init_modelslim_mla_kv,
         prepare_dcp_extend_metadata_npu,
     )
-    from sglang.srt.hardware_backend.npu.moe import topk as npu_topk
 else:
     pass
 
@@ -1894,8 +1898,8 @@ class DeepseekV2MoE(nn.Module):
 
         if hidden_states.shape[0] > 0:
             topk_output = None
-            if _is_npu and self.moe_a2a_backend.is_ascend_ops():
-                topk_output = npu_topk.try_mega_gate(
+            if npu_mega_gate is not None and self.moe_a2a_backend.is_ascend_ops():
+                topk_output = npu_mega_gate.try_mega_gate(
                     self, hidden_states, input_ids_global, forward_batch
                 )
             if topk_output is None:
@@ -2258,10 +2262,8 @@ class DeepseekV2MoE(nn.Module):
 
     @cached_property
     def mega_gate_supported(self) -> bool:
-        if _is_npu:
-            from sglang.srt.hardware_backend.npu.moe import mega_gate
-
-            return mega_gate.mega_gate_supported(self)
+        if npu_mega_gate is not None:
+            return npu_mega_gate.mega_gate_supported(self)
 
         from sglang.srt.layers.moe.mega_gate import mega_gate_supported
 

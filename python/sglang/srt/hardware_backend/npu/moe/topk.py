@@ -234,20 +234,3 @@ def _finalize_topk_npu(
         )
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)
-
-
-def try_mega_gate(
-    moe, hidden_states, input_ids, forward_batch
-) -> StandardTopKOutput | None:
-    from sglang.srt.hardware_backend.npu.moe.mega_gate import run_mega_gate
-
-    routes = run_mega_gate(moe, hidden_states, input_ids, forward_batch)
-    if routes is None:
-        return None
-    weights, ids = routes
-    # AscendOps consumes only the selected weights and IDs. Hash routes
-    # come from the checkpoint and need not contain distinct expert IDs.
-    get_forward().set("npu_moe_valid_topk_ids", not moe.is_hash)
-    return StandardTopKOutput(
-        weights, ids, hidden_states.new_empty((0, moe.gate.weight.shape[0]))
-    )
