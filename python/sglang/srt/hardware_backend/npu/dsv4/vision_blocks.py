@@ -28,28 +28,15 @@ from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 # Bind the registered implementations outside the per-layer hot path.
 split_qkv_rope = get_impl_by_name("multimodal.split_qkv_rope", "auto")
 packed_silu_mul = get_impl_by_name("multimodal.packed_silu_mul", "auto")
-add_residual_square = get_impl_by_name("multimodal.add_residual_square", "auto")
-rmsnorm_from_mean_square = get_impl_by_name(
-    "multimodal.rmsnorm_from_mean_square", "auto"
-)
-
-
-def _optional_impl(name):
-    # Older wheels may lack one or both optional operators.
-    try:
-        return get_impl_by_name(f"multimodal.{name}", "auto")
-    except (ImplementationNotFoundError, UnsupportedGenerationError):
-        return None
+add_rmsnorm = get_impl_by_name("multimodal.add_rmsnorm", "auto")
 
 
 try:
-    from sgl_kernel_npu.operators.multimodal.add_rmsnorm import prepare_add_rmsnorm
-except ImportError:
-    prepare_add_rmsnorm = None
-
-# Only arch22 can normalize arbitrary shards without the original image grid.
-add_rmsnorm = _optional_impl("add_rmsnorm") if is_npu_arch22() else None
-transpose_vision_groups = _optional_impl("transpose_vision_groups")
+    transpose_vision_groups = get_impl_by_name(
+        "multimodal.transpose_vision_groups", "auto"
+    )
+except (ImplementationNotFoundError, UnsupportedGenerationError):
+    transpose_vision_groups = None
 
 
 # Resolve optional wheel capabilities once, before capture.
@@ -79,63 +66,20 @@ def _transpose_groups(x, *, out):
     return transpose_vision_groups(x, out=out)
 
 
-def _select_residual_norm(x, images):
-    if add_rmsnorm is not None or prepare_add_rmsnorm is None:
-        return add_rmsnorm
-    if len(images) == 1:
-        return prepare_add_rmsnorm(x)
-
-    # The packed row count can select a different FP32 reduction. Only
-    # combine images when the kernel selected for each original grid agrees.
-    kernel = prepare_add_rmsnorm(x[images[0]])
-    for image in images[1:]:
-        if kernel is None or prepare_add_rmsnorm(x[image]) is not kernel:
-            return None
-    return kernel
-
-
 class ResidualNorm:
-    """Reuse the residual and normalized rows within a single ViT forward.
+    """Reuse two local buffers across all residual updates in a ViT forward."""
 
-    On Ascend 950 the original grid determines the FP32 reduction order.
-    On 910C, the row-sharded path passes only the local rows.
-    """
-
-    def __init__(self, x, rows, images, *, normalized=None):
-        local = x[rows]
-        self.residual = torch.empty_like(local)
-        self.normalized = torch.empty_like(local) if normalized is None else normalized
-        self.outputs = (self.residual, self.normalized)
-        self.fused = _select_residual_norm(x, images)
-        if self.fused is not None:
-            return
-
-        squares = torch.empty_like(x, dtype=torch.float32)
-        if len(local) != len(x):
-            # Only the local slice will be written before the full-grid mean.
-            squares.zero_()
-        self.add_outputs = (self.residual, squares[rows])
-        means = x.new_empty((len(x), 1), dtype=torch.float32)
-        self.stats = means[rows]
-        self.reductions = [(squares[image], means[image]) for image in images]
+    def __init__(self, x, *, normalized=None):
+        self.outputs = (
+            torch.empty_like(x),
+            torch.empty_like(x) if normalized is None else normalized,
+        )
 
     def __call__(self, x, branch, norm):
-        # After the first addition, x is the residual output buffer itself.
-        if self.fused is not None:
-            return self.fused(
-                x, branch, norm.weight, norm.variance_epsilon, out=self.outputs
-            )
-        add_residual_square(x, branch, out=self.add_outputs)
-        for squares, means in self.reductions:
-            torch.mean(squares, dim=-1, keepdim=True, out=means)
-        rmsnorm_from_mean_square(
-            self.residual,
-            self.stats,
-            norm.weight,
-            norm.variance_epsilon,
-            out=self.normalized,
+        # After the first update, x is the residual output buffer itself.
+        return add_rmsnorm(
+            x, branch, norm.weight, norm.variance_epsilon, out=self.outputs
         )
-        return self.outputs
 
 
 def _packed_linear(layer, x, sizes):
@@ -411,7 +355,7 @@ def forward_vision_blocks(
     residual = x if shard is None else x[rows]
     attn = blocks[0].attn
     query_ends = ends if shard is None else [rows.stop - rows.start]
-    context_grid = down_grid = None
+    context_grid = down_grid = normalized = None
     if local_kv:
         # Norm and attention use this full grid at disjoint times. After
         # QKV reads the local rows, context can overwrite them. The next
@@ -440,18 +384,13 @@ def forward_vision_blocks(
 
         # AllGather needs a separate source. The other paths can normalize
         # directly into their local slice of the context buffer.
-        if isinstance(project, _GatheredVisionQKV):
-            normalized = None
-        else:
+        if not isinstance(project, _GatheredVisionQKV):
             normed = normalized = normed[rows]
-        add_rms_norm = ResidualNorm(
-            residual, slice(None), [slice(None)], normalized=normalized
-        )
     else:
         project = VisionQKV(
             attn, normed, cos, sin, shard, projection_sizes=projection_sizes
         )
-        add_rms_norm = ResidualNorm(x, rows, images)
+    add_rms_norm = ResidualNorm(residual, normalized=normalized)
 
     # A row shard has only part of each query sequence. Packed images
     # also need their original boundaries to prevent cross-image attention.

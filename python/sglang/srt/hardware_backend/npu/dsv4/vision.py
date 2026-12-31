@@ -603,7 +603,7 @@ def prepare_image_groups(model, items, prepare):
 
 
 def warmup_vision_padding(tower):
-    """Prepare padding, residual normalization and rotary kernels before serving."""
+    """Prepare padding and rotary kernels before serving."""
     if tower.fused_blocks is None:
         return
 
@@ -616,18 +616,6 @@ def warmup_vision_padding(tower):
     F.pad(grid, (0, 0, 0, 1, 0, 1))
     if tower.graph_runner.capacity:
         _warmup_head_exchange(tower, weight)
-
-    if npu_utils.is_npu_arch35():
-        try:
-            from sgl_kernel_npu.operators.multimodal.add_rmsnorm import (
-                warmup_add_rmsnorm,
-            )
-        except ImportError:
-            # Older wheels use the native FP32 mean on Ascend 950.
-            return
-
-        norm = tower.blocks[0].norm2
-        warmup_add_rmsnorm(norm.weight, norm.variance_epsilon)
 
 
 def _warmup_head_exchange(tower, weight):
