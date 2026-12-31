@@ -157,6 +157,66 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
             result = Xing4_0Detector().detect_and_parse(text, tools)
             self.assertEqual(json.loads(result.calls[0].parameters), {"city": expected})
 
+    def test_string_union_behind_ref_or_all_of_keeps_non_string_values(self):
+        # The union can hide behind a $ref or an allOf wrapper; the
+        # null/list/object spellings must still decode, and a string
+        # member must still keep its whitespace.
+        maybe_str = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        str_or_list = {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}},
+            ]
+        }
+        str_or_dict = {"anyOf": [{"type": "string"}, {"type": "object"}]}
+        cases = [
+            ({"$ref": "#/$defs/MaybeStr"}, {"MaybeStr": maybe_str}, "null", None),
+            (
+                {"allOf": [{"$ref": "#/$defs/MaybeStr"}]},
+                {"MaybeStr": maybe_str},
+                "null",
+                None,
+            ),
+            ({"allOf": [maybe_str]}, None, "null", None),
+            (
+                {"$ref": "#/$defs/StrOrList"},
+                {"StrOrList": str_or_list},
+                '["a", "b"]',
+                ["a", "b"],
+            ),
+            (
+                {"allOf": [{"$ref": "#/$defs/StrOrList"}]},
+                {"StrOrList": str_or_list},
+                '["a", "b"]',
+                ["a", "b"],
+            ),
+            ({"allOf": [str_or_dict]}, None, '{"k": "v"}', {"k": "v"}),
+            (
+                {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Null"}]},
+                {"Null": {"type": "null"}},
+                "null",
+                None,
+            ),
+            (
+                {"$ref": "#/$defs/MaybeStr"},
+                {"MaybeStr": maybe_str},
+                "    Paris\n",
+                "    Paris\n",
+            ),
+        ]
+        for schema, defs, raw, expected in cases:
+            with self.subTest(schema=schema, raw=raw):
+                tools = _tools()
+                parameters = tools[0].function.parameters
+                parameters["properties"]["city"] = schema
+                if defs is not None:
+                    parameters["$defs"] = defs
+                text = _tag_call("get_weather", [("city", raw)])
+                result = Xing4_0Detector().detect_and_parse(text, tools)
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {"city": expected}
+                )
+
     def test_json_format_is_supported(self):
         text = _json_call("get_time", {"timezone": "UTC"})
 

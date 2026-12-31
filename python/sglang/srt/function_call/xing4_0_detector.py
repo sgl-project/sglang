@@ -82,6 +82,50 @@ def _schema_is_string(schema: Any, defs: Mapping[str, Any], depth: int = 0) -> b
     return False
 
 
+def _resolve_union_schema(
+    schema: Any, defs: Mapping[str, Any], depth: int = 0
+) -> Mapping[str, Any]:
+    # A union can hide behind a $ref ({"$ref": "#/$defs/MaybeStr"}) or an
+    # allOf wrapper; _schema_is_string follows both, so the union checks
+    # must resolve through them too, or a null/list/object spelling would
+    # be kept as text. Returns the schema carrying anyOf/oneOf, or the
+    # innermost schema reached when there is no union.
+    if not isinstance(schema, Mapping) or depth > 10:
+        return {}
+    if "anyOf" in schema or "oneOf" in schema:
+        return schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        target = defs.get(ref.rsplit("/", 1)[-1])
+        if isinstance(target, Mapping):
+            return _resolve_union_schema(target, defs, depth + 1)
+        return schema
+    alternatives = schema.get("allOf")
+    if isinstance(alternatives, (list, tuple)):
+        for alternative in alternatives:
+            resolved = _resolve_union_schema(alternative, defs, depth + 1)
+            if "anyOf" in resolved or "oneOf" in resolved:
+                return resolved
+    return schema
+
+
+def _schema_is_null(schema: Any, defs: Mapping[str, Any], depth: int = 0) -> bool:
+    if not isinstance(schema, Mapping) or depth > 10:
+        return False
+    if schema.get("type") == "null":
+        return True
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        return _schema_is_null(defs.get(ref.rsplit("/", 1)[-1]), defs, depth + 1)
+    alternatives = schema.get("allOf")
+    if isinstance(alternatives, (list, tuple)):
+        return any(
+            _schema_is_null(alternative, defs, depth + 1)
+            for alternative in alternatives
+        )
+    return False
+
+
 def _is_string_type(tool_name: str, arg_name: str, tools: Sequence[Tool]) -> bool:
     for tool in tools:
         if tool.function.name != tool_name:
@@ -109,13 +153,15 @@ def _string_or_union_value(
         properties = parameters.get("properties", {})
         if not isinstance(properties, Mapping):
             return value
-        schema = properties.get(arg_name, {})
-        if not isinstance(schema, Mapping):
-            return value
+        defs = parameters.get("$defs", {})
+        if not isinstance(defs, Mapping):
+            defs = {}
+        schema = _resolve_union_schema(properties.get(arg_name, {}), defs)
         alternatives = schema.get("anyOf") or schema.get("oneOf") or ()
+        if not isinstance(alternatives, (list, tuple)):
+            alternatives = ()
         if value == "null" and any(
-            isinstance(item, Mapping) and item.get("type") == "null"
-            for item in alternatives
+            _schema_is_null(item, defs) for item in alternatives
         ):
             return None
         return convert_string_union_value(value, dict(schema), dict(parameters))
