@@ -115,7 +115,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation on 
 - Model Deployment Command:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-OCR \
   --tp 1 \
   --dtype float16 \
@@ -184,7 +184,7 @@ Max ITL (ms):                            8.28
 - Model Deployment Command:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-OCR \
   --tp 1 \
   --ep 1 \
