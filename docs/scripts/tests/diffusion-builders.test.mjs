@@ -770,8 +770,7 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46" })), false);
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46fp8" })), false);
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46nf4" })), true);
-  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "dev46" })), false);
-  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "nf4" })), true);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "dev46" })), true);
   for (const checkpoint of ["dev46", "dev46fp8"]) {
     for (const mode of ["t2i", "edit"]) {
       const tp2 = resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint, mode });
@@ -784,33 +783,11 @@ test("structured prompts and realtime protocols remain model-specific", () => {
     }
   }
   assert.ok(resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46nf4" }).builder.errors.length);
-  assert.ok(resolve(ideogram, { hw: "h200", gpus_per_node: 2, checkpoint: "nf4" }).builder.errors.length);
-  // Ideogram 4.6 dev unlocks unverified 4/8-GPU 2D Ulysses x K/V-Gather & TP x K/V-Gather layouts (18 heads).
-  const h200u2k2 = resolve(ideogram, { hw: "h200", gpus_per_node: 4, checkpoint: "dev46", mode: "edit" });
-  assert.deepEqual(h200u2k2.builder.errors, []);
-  assert.equal(h200u2k2.verified, false);
-  assert.deepEqual(h200u2k2.builder.topology, { tp_size: 1, ulysses_degree: 2, ring_degree: 1, kv_gather_degree: 2 });
-  assert.ok(h200u2k2.flags.includes("--ulysses-degree 2") && h200u2k2.flags.includes("--kv-gather-degree 2"));
-  const h200u2k4 = resolve(ideogram, { hw: "h200", gpus_per_node: 8, checkpoint: "dev46fp8", mode: "t2i" });
-  assert.deepEqual(h200u2k4.builder.errors, []);
-  assert.equal(h200u2k4.verified, false);
-  assert.deepEqual(h200u2k4.builder.topology, { tp_size: 1, ulysses_degree: 2, ring_degree: 1, kv_gather_degree: 4 });
-  const rtx5090t2k2 = resolve(ideogram, { hw: "rtx5090", gpus_per_node: 4, checkpoint: "dev46", mode: "edit" });
-  assert.deepEqual(rtx5090t2k2.builder.errors, []);
-  assert.equal(rtx5090t2k2.verified, false);
-  assert.deepEqual(rtx5090t2k2.builder.topology, { tp_size: 2, ulysses_degree: 1, ring_degree: 1, kv_gather_degree: 2 });
-  assert.ok(rtx5090t2k2.flags.includes("--component-residency all=resident"));
-  // Reject non-dividing TP*Ulysses and unsupported Ring SP on Ideogram's masked attention path.
+  assert.ok(resolve(ideogram, { hw: "h200", gpus_per_node: 2, checkpoint: "dev46" }).builder.errors.length);
   assert.ok(
     resolve(ideogram, {
-      hw: "h200", gpus_per_node: 4, checkpoint: "dev46",
-      topology_mode: "manual", tp_size: 1, ulysses_degree: 4, ring_degree: 1, kv_gather_degree: 1,
-    }).builder.errors.length,
-  );
-  assert.ok(
-    resolve(ideogram, {
-      hw: "h200", gpus_per_node: 4, checkpoint: "dev46",
-      topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 2, kv_gather_degree: 1,
+      hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46",
+      topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 1,
     }).builder.errors.length,
   );
   const lingbot = JSON.parse(body(get("/LingBot-Video/LingBot-Video-MoE.mdx")).prompt);
@@ -1382,11 +1359,8 @@ test("shared deployment builder supports opt-in kv_gather_degree without changin
     /--kv-gather-degree 4[\s\\\n]+--nnodes 2[\s\\\n]+--node-rank 0[\s\\\n]+--dist-init-addr 10\.0\.0\.1:20000[\s\\\n]+--port 30000/,
   );
 
-  // Opt-in pickers expose kv_gather_degree while non-opt-in pickers stay untouched.
-  const ideogram = get("Ideogram/Ideogram4.mdx");
-  assert.equal("kv_gather_degree" in (ideogram.commandBuilder.defaultSelection || {}), true);
-  assert.equal(Boolean(ideogram.commandBuilder.resource?.supportsKvGather), true);
-  for (const page of ["SandAI/MAGI-2.mdx", "Kandinsky/Kandinsky6-SR.mdx"]) {
+  // Existing pickers stay untouched when they do not opt into kv_gather_degree.
+  for (const page of ["SandAI/MAGI-2.mdx", "Kandinsky/Kandinsky6-SR.mdx", "Ideogram/Ideogram4.mdx"]) {
     const cfg = get(page);
     assert.equal("kv_gather_degree" in (cfg.commandBuilder.defaultSelection || {}), false, page);
     assert.equal(Boolean(cfg.commandBuilder.resource?.supportsKvGather), false, page);

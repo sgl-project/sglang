@@ -53,7 +53,9 @@ See [Performance Optimization](/docs/sglang-diffusion/performance-optimization) 
 - `--sp-degree`: Sequence parallelism size (typically should match the number of GPUs)
 - `--ulysses-degree`: The degree of DeepSpeed-Ulysses-style SP in USP
 - `--ring-degree`: The degree of ring attention-style SP in USP
-- `--kv-gather-degree`: The degree of K/V-gather SP in USP (composes with `--ulysses-degree` for 2D `Ulysses × K/V-Gather`, e.g. `U2×K2` on 4 GPUs or `U2×K4` on 8 GPUs for Z-Image's 30 attention heads, auto-factored from `--sp-degree`; mutually exclusive with `--ring-degree > 1`; see [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism))
+- `--kv-gather-degree`: The degree of K/V-gather SP in USP (composes with `--ulysses-degree` for 2D `Ulysses × K/V-Gather`, e.g. `U2×K2` on 4 GPUs or `U2×K4` on 8 GPUs for Z-Image's 30 attention heads, auto-factored from `--sp-degree 4` / `8`; mutually exclusive with `--ring-degree > 1`; see [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism))
+
+**2D SP validation (MI350X ROCm `aiter`, `main @ 139be336`):** At `1024×1024`, 8 steps, seed 42 (`--warmup-mode off`), 4-GPU `--sp-degree 4` (auto `U2×K2`), explicit `U2×K2`, and 1D `K4` all completed end to end with identical **29.22 dB** pixel PSNR against 1-GPU; 8-GPU `--sp-degree 8` (auto `U2×K4`), explicit `U2×K4`, and 1D `K8` all completed end to end with identical **32.03 dB** pixel PSNR against 1-GPU.
 
 **AMD ROCm Notes**: Requires SGLang >= v0.5.8.
 
