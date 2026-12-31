@@ -795,8 +795,8 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         require_vision_tower(self.visual, type(self).__name__)
         # in qwen-vl, last dim is the same
-        pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+        pixel_values = materialize_pixel_features(
+            items, device=self.visual.device, dtype=self.visual.dtype
         )
         video_grid_thw = torch.concat([item.video_grid_thw for item in items], dim=0)
         assert pixel_values.dim() == 2, pixel_values.dim()

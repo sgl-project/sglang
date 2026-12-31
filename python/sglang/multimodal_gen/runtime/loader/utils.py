@@ -401,6 +401,28 @@ def _normalize_component_type(module_type: str) -> str:
     return re.sub(r"_\d+$", "", module_type)
 
 
+def text_encoder_index(component_name: str) -> int:
+    """
+    Map text encoder component names to zero-based indices.
+
+    Examples:
+    - text_encoder -> 0
+    - text_encoder_2 -> 1
+    - text_encoder_3 -> 2
+    """
+    match = re.search(r"_(\d+)$", component_name)
+    if match is None:
+        return 0
+
+    suffix_num = int(match.group(1))
+    if suffix_num <= 0:
+        raise ValueError(
+            f"Invalid text encoder component name '{component_name}': "
+            "numeric suffix must be >= 1."
+        )
+    return suffix_num - 1
+
+
 def _clean_hf_config_inplace(model_config: dict) -> None:
     """Remove common extraneous HF fields if present."""
     for key in (
@@ -761,6 +783,42 @@ def checkpoint_component_sizes(
             )
     except Exception as exc:
         logger.debug("Could not size the checkpoint of %s: %s", model_path, exc)
+        return None
+
+
+def checkpoint_component_config(
+    model_path: str,
+    component_name: str,
+    *,
+    subfolder: str | None,
+    revision: str | None,
+) -> dict | None:
+    """Read a locally cached component's config.json without network I/O."""
+    try:
+        model_path = os.path.expanduser(model_path)
+        if os.path.isdir(model_path):
+            config_path = os.path.join(
+                model_path, subfolder or "", component_name, "config.json"
+            )
+        elif os.path.exists(model_path) or envs.SGLANG_USE_MODELSCOPE.get():
+            return None
+        else:
+            rel_path = posixpath.join(subfolder or "", component_name, "config.json")
+            root = snapshot_download(
+                repo_id=model_path,
+                revision=revision,
+                allow_patterns=[rel_path],
+                local_files_only=True,
+            )
+            config_path = os.path.join(
+                root, subfolder or "", component_name, "config.json"
+            )
+        if not os.path.isfile(config_path):
+            return None
+        with open(config_path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (LocalEntryNotFoundError, FileNotFoundError, OSError, ValueError):
         return None
 
 

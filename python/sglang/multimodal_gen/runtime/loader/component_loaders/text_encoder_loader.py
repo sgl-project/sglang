@@ -1,6 +1,5 @@
 import gc
 import os
-import re
 from collections.abc import Generator
 
 import torch
@@ -82,6 +81,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     initialize_model,
     keep_checkpoint_mapped,
     set_default_torch_dtype,
+    text_encoder_index,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
@@ -532,7 +532,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         if override is not None:
             return override
         return server_args.pipeline_config.text_encoder_precisions[
-            self._extract_encoder_index(self.structural_component_name(component_name))
+            text_encoder_index(self.structural_component_name(component_name))
         ]
 
     def should_raise_customized_load_error(
@@ -683,7 +683,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         diffusers_pretrained_config = AutoConfig.from_pretrained(
             component_model_path, trust_remote_code=True
         )
-        encoder_index = self._extract_encoder_index(
+        encoder_index = text_encoder_index(
             self.structural_component_name(component_name)
         )
         assert encoder_index < len(
@@ -700,28 +700,6 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             for key, value in diffusers_pretrained_config.__dict__.items():
                 setattr(encoder_config.arch_config, key, value)
         return encoder_config
-
-    @staticmethod
-    def _extract_encoder_index(component_name: str) -> int:
-        """
-        Map text encoder component names to zero-based indices.
-
-        Examples:
-        - text_encoder -> 0
-        - text_encoder_2 -> 1
-        - text_encoder_3 -> 2
-        """
-        match = re.search(r"_(\d+)$", component_name)
-        if match is None:
-            return 0
-
-        suffix_num = int(match.group(1))
-        if suffix_num <= 0:
-            raise ValueError(
-                f"Invalid text encoder component name '{component_name}': "
-                "numeric suffix must be >= 1."
-            )
-        return suffix_num - 1
 
     def load_model(
         self,

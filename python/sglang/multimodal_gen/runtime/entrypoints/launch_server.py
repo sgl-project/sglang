@@ -184,10 +184,21 @@ def shutdown_scheduler_processes(
 def _ulysses_peer_devices(server_args: ServerArgs, devices: list[int]) -> dict:
     """Each local rank's Ulysses peers, when the node's GPUs form one Ulysses
     group whose exchanges run over CUDA IPC (else none)."""
+    local_num_gpus = len(devices)
     if (
-        server_args.nnodes != 1
-        or len(devices) < 2
-        or server_args.ulysses_degree != len(devices)
+        local_num_gpus < 2
+        or server_args.ulysses_degree != local_num_gpus
+        or (
+            server_args.nnodes > 1
+            and (
+                server_args.dp_size != 1
+                or server_args.tp_size != 1
+                or server_args.pp_size != 1
+                or server_args.enable_cfg_parallel
+                or server_args.sp_degree != server_args.num_gpus
+                or server_args.num_gpus != server_args.nnodes * local_num_gpus
+            )
+        )
         or not server_args.pipeline_config.ulysses_exchange_over_cuda_ipc(server_args)
     ):
         return {}

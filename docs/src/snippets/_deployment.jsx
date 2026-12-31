@@ -1607,7 +1607,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       (e) =>
         e && e.match &&
         String(e.match.hw) === String(sel.hw) &&
-        String(e.match.gpus_per_node) === String(sel.gpus_per_node),
+        String(e.match.gpus_per_node) === String(sel.gpus_per_node) &&
+        (e.match.nodes == null || String(e.match.nodes) === String(sel.nodes)),
     );
     const sameHwSecondary = sameHwGpu.filter((e) => {
       const primaryDim = Array.isArray(benchmarks.summaryDims) ? benchmarks.summaryDims[0] : null;
@@ -1664,8 +1665,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
     const summaryDimIds = Array.isArray(benchmarks.summaryDims) ? benchmarks.summaryDims : workloadDimIds;
     const omitSummary = benchmarks.omitSummaryValues || {};
+    const hwCountPrefix = Number(sel.nodes) > 1
+      ? `${sel.nodes}×${sel.gpus_per_node} ${activeHwLabel || sel.hw}`
+      : `${sel.gpus_per_node}× ${activeHwLabel || sel.hw}`;
     const selectionHumanSummary = [
-      `${sel.gpus_per_node}× ${activeHwLabel || sel.hw}`,
+      hwCountPrefix,
       ...summaryDimIds
         .filter((dimId) => sel[dimId] != null && String(sel[dimId]) !== String(omitSummary[dimId]))
         .map((dimId) => humanOptLabel(dimId)),

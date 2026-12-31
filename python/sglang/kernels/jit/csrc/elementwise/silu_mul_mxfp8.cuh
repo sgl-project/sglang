@@ -67,7 +67,10 @@ __global__ void silu_mul_mxfp8_kernel(
       for (uint32_t i = 0; i < kVecElems; ++i) {
         const float g = cast<fp32_t>(gate[i]);
         const float u = cast<fp32_t>(up[i]);
-        const bf16_t prod_bf16 = cast<bf16_t>(activation::silu<true>(g) * u);
+        // Match the unfused eager chain and the Triton producer: round the
+        // activation to bf16 before multiplying by the up projection.
+        const bf16_t act_bf16 = cast<bf16_t>(activation::silu<true>(g));
+        const bf16_t prod_bf16 = cast<bf16_t>(cast<fp32_t>(act_bf16) * u);
         const float v = cast<fp32_t>(prod_bf16);
         vals[i] = v;
         local_max = fmaxf(local_max, fabsf(v));

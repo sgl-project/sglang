@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from abc import ABC, abstractmethod
 from dataclasses import field
+from types import SimpleNamespace
 
 import torch
 from torch import nn
@@ -14,7 +15,6 @@ from sglang.multimodal_gen.configs.models.encoders import (
     ImageEncoderConfig,
     TextEncoderConfig,
 )
-from sglang.multimodal_gen.runtime.cache.conditioning import cached_encoder_call
 from sglang.multimodal_gen.runtime.distributed import (
     get_replica_group,
     get_sp_group,
@@ -22,10 +22,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_world_group,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
-    GroupCoordinator,
-    group_has_measured_topology,
-)
+from sglang.multimodal_gen.runtime.distributed.group_coordinator import GroupCoordinator
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     use_tensor_parallel_group,
 )
@@ -74,6 +71,16 @@ FOLD_MIN_HIDDEN_SIZE = 4096
 DP_MIN_HIDDEN_SIZE = 1024
 
 
+_ENCODER_HIDDEN_KEYS = ("hidden_size", "d_model")
+_ENCODER_HEAD_KEYS = ("num_attention_heads", "num_heads", "n_heads")
+_ENCODER_INTERMEDIATE_KEYS = ("intermediate_size", "d_ff", "ffn_dim")
+_ENCODER_DIM_KEYS = (
+    *_ENCODER_HIDDEN_KEYS,
+    *_ENCODER_HEAD_KEYS,
+    *_ENCODER_INTERMEDIATE_KEYS,
+)
+
+
 def _encoder_dims(config: EncoderConfig):
     """Best-effort (hidden, attention_heads, mlp_intermediate) from a config,
     spelled differently across families (hidden_size/d_model, num_heads, d_ff)."""
@@ -86,10 +93,26 @@ def _encoder_dims(config: EncoderConfig):
         return None
 
     return (
-        first(("hidden_size", "d_model")),
-        first(("num_attention_heads", "num_heads", "n_heads")),
-        first(("intermediate_size", "d_ff", "ffn_dim")),
+        first(_ENCODER_HIDDEN_KEYS),
+        first(_ENCODER_HEAD_KEYS),
+        first(_ENCODER_INTERMEDIATE_KEYS),
     )
+
+
+def resolve_encoder_dims_config(config: EncoderConfig, raw_config: dict | None = None):
+    """Overlay top-level checkpoint config.json dims on an EncoderConfig without mutating it."""
+    if not raw_config:
+        return config
+    merged = {
+        key: value
+        for key in _ENCODER_DIM_KEYS
+        if isinstance(value := getattr(config, key, None), int) and value > 0
+    }
+    for key in _ENCODER_DIM_KEYS:
+        value = raw_config.get(key)
+        if isinstance(value, int) and value > 0:
+            merged[key] = value
+    return SimpleNamespace(**merged)
 
 
 def _encoder_dims_divide(config: EncoderConfig, group_size: int) -> bool:
@@ -115,6 +138,25 @@ def encoder_folding_worthwhile(config: EncoderConfig, group_size: int) -> bool:
     )
 
 
+def group_has_measured_topology(group) -> bool:
+    """Whether the measured fold/dp verdicts transfer to this group's topology.
+
+    Both thresholds above were measured on single-node H100s over NVLink. Their
+    costs are pure interconnect: folding adds an all_reduce per layer, dp one
+    all_gather per encode. Without peer-to-peer between the ranks (multi-node, or
+    a host-routed topology) the traffic costs several times more and a rule that
+    barely paid on NVLink can invert, so `auto` treats those topologies as
+    unmeasured and stays replicated. An explicit --encoder-parallel still wins.
+    """
+    local_devices = torch.cuda.device_count()
+    if group.world_size <= 1 or group.world_size > local_devices:
+        return False
+    return all(
+        torch.cuda.can_device_access_peer(0, peer)
+        for peer in range(1, group.world_size)
+    )
+
+
 def encoder_dp_capable(config: EncoderConfig) -> bool:
     """wide enough that splitting a batched encode beats its one all_gather"""
     hidden, _, _ = _encoder_dims(config)
@@ -127,6 +169,34 @@ def encoder_dp_worthwhile(
     return measured_topology and batch_size > 1 and encoder_dp_capable(config)
 
 
+def should_keep_encoder_folding(
+    config: EncoderConfig,
+    group_size: int,
+    *,
+    policy: str = "auto",
+    prefer_dp: bool = False,
+    group=None,
+) -> bool:
+    """Shared eligibility check for keeping a proposed encoder fold group."""
+    if group_size <= 1:
+        return False
+    if policy == "fold":
+        # explicit: shard whenever the dims allow, topology is the caller's call
+        return _encoder_dims_divide(config, group_size)
+    if policy == "auto":
+        # a batched encode prefers dp (one all_gather) over folding (an
+        # all_reduce per layer), so leave a dp-capable encoder unsharded
+        if (prefer_dp and encoder_dp_capable(config)) or not encoder_folding_worthwhile(
+            config, group_size
+        ):
+            return False
+        target_group = (
+            group if group is not None else SimpleNamespace(world_size=group_size)
+        )
+        return group_has_measured_topology(target_group)
+    return False
+
+
 def finalize_encoder_folding(
     config: EncoderConfig, policy: str = "auto", prefer_dp: bool = False
 ) -> None:
@@ -136,20 +206,13 @@ def finalize_encoder_folding(
     if config.parallel_folding_mode is None:
         return
     group = get_folding_tp_group(config)
-    if policy == "fold":
-        # explicit: shard whenever the dims allow, topology is the caller's call
-        keep = _encoder_dims_divide(config, group.world_size)
-    elif policy == "auto":
-        # a batched encode prefers dp (one all_gather) over folding (an
-        # all_reduce per layer), so leave a dp-capable encoder unsharded
-        keep = (
-            not (prefer_dp and encoder_dp_capable(config))
-            and encoder_folding_worthwhile(config, group.world_size)
-            and group_has_measured_topology(group)
-        )
-    else:  # dp / replicate
-        keep = False
-    if not keep:
+    if not should_keep_encoder_folding(
+        config,
+        group.world_size,
+        policy=policy,
+        prefer_dp=prefer_dp,
+        group=group,
+    ):
         config.parallel_folding_mode = None
 
 
@@ -179,6 +242,12 @@ class EncoderTensorParallelMixin:
         return kwargs
 
     def __call__(self, *args, **kwargs):
+        # The cache package imports diffusers. The launcher reads the folding rules
+        # above to size the encoders and never calls one.
+        from sglang.multimodal_gen.runtime.cache.conditioning import (
+            cached_encoder_call,
+        )
+
         tp_group = self._encoder_tp_group
         forward = super().__call__
         cache_group = tp_group

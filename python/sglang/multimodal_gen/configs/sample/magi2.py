@@ -346,6 +346,26 @@ class Magi2BaseSamplingParams(SamplingParams):
             raise ValueError("MAGI-2 always generates synchronized audio")
 
     @staticmethod
+    def _npu_dit_quantization(server_args) -> str | None:
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if not current_platform.is_npu():
+            return None
+        return (
+            server_args.component_quantizations.get("transformer")
+            or server_args.quantization
+        )
+
+    def _adjust(self, server_args: Any) -> None:
+        quantization = self._npu_dit_quantization(server_args)
+        if quantization is not None and self.quality != "high":
+            raise ValueError(
+                f"MAGI-2 on Ascend with {quantization} DiT weights requires "
+                f"quality='high', got {self.quality!r}. Use BF16 for stricter quality."
+            )
+        super()._adjust(server_args)
+
+    @staticmethod
     def _quantized_tier() -> str | None:
         from sglang.multimodal_gen import envs
         from sglang.multimodal_gen.runtime.models.dits.magi2_base import (
@@ -405,7 +425,10 @@ class Magi2BaseSamplingParams(SamplingParams):
 
     def prepare_synthetic_warmup_request_for_queue(self, req, server_args):
         self.prepare_video_request_for_queue(req)
-        if self._quantized_tier() is not None:
+        if (
+            self._quantized_tier() is not None
+            or self._npu_dit_quantization(server_args) is not None
+        ):
             self.quality = "high"
         # The server caps video probes at an arbitrary frame count. Restore
         # the causal decoder's frame grid even when the request skips _adjust.

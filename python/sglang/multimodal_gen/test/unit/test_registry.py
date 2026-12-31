@@ -1120,8 +1120,9 @@ def test_the_launcher_resolves_h3_without_the_pipeline_stack():
     auto and speed mode, for the checkpoint partition to size. The config module
     answers all three, with and without the pipeline's name given, so none may
     import the pipeline, which brings every loader and the quantization
-    registry. The same holds for the stage constants that MAGI-2 checks and for
-    the --quantization-overrides rules."""
+    registry. The same holds for the stage constants that MAGI-2 checks, for the
+    --quantization-overrides rules and, when the checkpoint is sized, for the
+    ranks that share an encoder and the weights that H3 rebuilds."""
     code = """
 import sys
 from types import SimpleNamespace
@@ -1151,6 +1152,27 @@ for name in (None, "MiniMaxH3Pipeline"):
         )
     )
     assert tuner._checkpoint_subfolder() == "FL2VA"
+args = tuner.server_args
+vars(args).update(
+    backend="auto",
+    num_gpus=2,
+    disagg_mode=False,
+    encoder_parallel="fold",
+    batching_max_size=1,
+    performance_mode="manual",
+    transformer_weights_path=None,
+    component_quantizations={},
+    minimax_h3_adaln_online=None,
+    _resolve_cfg_and_sp_degrees=lambda: SimpleNamespace(
+        tp_size=1, dp_size=1, sp_degree=2
+    ),
+)
+tuner._checkpoint_configs["text_encoder"] = {
+    "num_attention_heads": 32,
+    "intermediate_size": 1024,
+}
+assert tuner._resolved_encoder_ranks("text_encoder") == 2
+assert args.pipeline_config.auto_resident_weight_savings_gb(args) == 0.0
 Magi2PipelineConfig().check_stage_invariants()
 ServerArgs._normalize_quantization_overrides(
     SimpleNamespace(quantization="fp8", quantization_overrides=["blocks.0=mxfp4"])
@@ -1159,6 +1181,9 @@ runtime = "sglang.multimodal_gen.runtime."
 heavy = [
     name
     for name in (
+        runtime + "cache.conditioning",
+        runtime + "loader.component_loaders.text_encoder_loader",
+        runtime + "loader.gguf_weights",
         runtime + "pipelines.minimax_h3_pipeline",
         runtime + "pipelines_core.composed_pipeline_base",
         runtime + "loader.fsdp_load",

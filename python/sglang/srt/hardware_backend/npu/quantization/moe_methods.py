@@ -24,6 +24,7 @@ from sglang.srt.hardware_backend.npu.moe.mega_moe import (
     release_mega_moe_stacked_weight,
 )
 from sglang.srt.hardware_backend.npu.moe.quant import HiddenStatesDynamicQuant
+from sglang.srt.hardware_backend.npu.moe.routing import normalize_mxfp_scale
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _get_float4_e2m1fn_x2_dtype,
     _require_e8m0_dtype,
@@ -1424,11 +1425,9 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
 
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight").data
         if weight.dtype == torch.float8_e4m3fn:
-            # Offline (ModelSlim) path: the checkpoint already holds e4m3 weights
-            # and {prefix}_weight_scale holds uint8 block scales [E, N, K//32].
-            # Only re-layout: split the flat scale axis into pairs to match what
-            # npu_dynamic_mx_quant produces online.
-            scale: torch.Tensor = getattr(layer, f"{weight_prefix}_weight_scale").data
+            scale = getattr(layer, f"{weight_prefix}_weight_scale").data
+            if scale.shape[-1] % 2:
+                scale = torch.nn.functional.pad(scale, (0, 1))
             scale = scale.reshape(scale.shape[0], -1, scale.shape[-1] // 2, 2)
         else:
             weight, scale = self._quantize_weight_online(weight, weight_prefix)
@@ -1527,14 +1526,12 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         weight_prefix: str,
         group_list_type,
     ) -> torch.Tensor:
-        if weight_prefix == "w13":
-            if pertoken_scale is None:
-                hidden_states, pertoken_scale = npu_quant_ops.dynamic_mx_quant(
-                    hidden_states, dst_type=torch.float8_e4m3fn
-                )
-            pertoken_scale = pertoken_scale.reshape(
-                hidden_states.shape[0], hidden_states.shape[1] // 64, 2
+        # Split SwiGLU-OAI returns BF16, so W2 also needs input quantization.
+        if pertoken_scale is None:
+            hidden_states, pertoken_scale = npu_quant_ops.dynamic_mx_quant(
+                hidden_states, dst_type=torch.float8_e4m3fn
             )
+        pertoken_scale = normalize_mxfp_scale(pertoken_scale)
 
         e8m0_dtype = _require_e8m0_dtype()
         scale_args: Dict[str, Any] = {
