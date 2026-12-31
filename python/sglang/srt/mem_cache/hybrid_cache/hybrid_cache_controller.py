@@ -1200,6 +1200,10 @@ class HybridCacheController(BaseHiCacheController):
                     device_indices=pool_transfer.device_indices,
                     layer_mapper=entry.layer_mapper,
                     device_translate=entry.device_translate,
+                    # A request starts from a copy of the restored slot, all layers of
+                    # it (ModelRunner's Mamba copy-on-write), so loading its KV in
+                    # between would hold up the first layer for no reason.
+                    before_layers=pool_transfer.name == PoolName.MAMBA,
                 )
             )
         return transfers
