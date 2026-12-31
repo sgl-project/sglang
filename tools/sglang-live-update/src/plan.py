@@ -96,8 +96,9 @@ def plan(
 ) -> Plan:
     """Match changed definitions to observations by '<file>::<qualname>'.
 
-    Check the staged revision, capability epoch and process roster before
-    trusting the records. Report stale inputs separately from unsupported edits.
+    Check the staged revision and process roster. Use StageRecord.matches_revision
+    with the active digest and capability epoch before trusting observations.
+    Report stale inputs separately from unsupported edits.
     Only use a default stage for a symbol that was never observed.
 
     Combine the required actions across all processes. Preserve weight refresh

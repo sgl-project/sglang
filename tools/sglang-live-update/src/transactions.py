@@ -44,7 +44,7 @@ class RankStepReply(
     generation: int
     tx_id: str
     step: RankStep
-    ok: bool = True
+    ok: bool
     busy: bool = False
     can_stash_graphs: bool = False
     stashed_graph_epoch: str = ""

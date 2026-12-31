@@ -7,7 +7,7 @@ from pathlib import Path
 
 import msgspec
 
-from sglang.srt.live_update.lifecycle import ProcessRole, Stage
+from sglang.srt.live_update.lifecycle import API_VERSION, ProcessRole, Stage
 
 
 class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
@@ -15,6 +15,9 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
 
     pid: int
     role: ProcessRole
+    base_digest: str
+    capability_epoch: str
+    api_version: int
     rank: int = 0
     generation: int = 0
     coverage_complete: bool = False
@@ -38,11 +41,27 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
         """Use the role to distinguish a worker from non-workers that also default to rank 0."""
         return self.role == ProcessRole.RANK
 
+    def matches_revision(self, *, base_digest: str, capability_epoch: str) -> bool:
+        """A live update can change the revision without changing the process."""
+        return (
+            self.api_version == API_VERSION
+            and bool(base_digest)
+            and self.base_digest == base_digest
+            and bool(capability_epoch)
+            and self.capability_epoch == capability_epoch
+        )
 
-def has_complete_coverage(record: StageRecord) -> bool:
-    """Require a sealed record with no missed stages or gaps in observation."""
-    return record.coverage_complete and not (
-        record.missing or record.monitoring_gap or record.coverage_gap
+
+def has_complete_coverage(
+    record: StageRecord, *, base_digest: str, capability_epoch: str
+) -> bool:
+    """Require gap-free, sealed observations from the active revision."""
+    return (
+        record.matches_revision(
+            base_digest=base_digest, capability_epoch=capability_epoch
+        )
+        and record.coverage_complete
+        and not (record.missing or record.monitoring_gap or record.coverage_gap)
     )
 
 

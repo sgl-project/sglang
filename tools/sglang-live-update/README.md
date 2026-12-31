@@ -58,7 +58,10 @@ the graph. Check output correctness and restoration separately.
    identifies the owner of a kernel source or header.
 3. [Monitor](src/monitor.py) controls when each process observes calls.
    [records.py](src/records.py) loads and checks the resulting records.
-   Each `StageRecord` maps `<file>::<qualname>` to observed stages.
+   Each `StageRecord` maps `<file>::<qualname>` to observed stages. Record the
+   active `base_digest`, `capability_epoch` and lifecycle `API_VERSION` as
+   `api_version` when collecting evidence. Pass the engine's current digest
+   and epoch to `has_complete_coverage` even if the process has not restarted.
    Missing records and monitoring gaps
    must remain visible to the planner.
 4. [plan](src/plan.py) matches definitions to those records,
