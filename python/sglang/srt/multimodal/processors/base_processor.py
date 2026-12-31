@@ -86,7 +86,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_serving,
 )
-from sglang.srt.utils import envs, is_cuda_alike, logger
+from sglang.srt.utils import envs, is_cuda_alike, logger, video_decoder
 from sglang.srt.utils.device import get_device_sm, is_cuda
 from sglang.srt.utils.process import kill_itself_when_parent_died
 
@@ -587,6 +587,13 @@ class BaseMultimodalProcessor(_MediaArtifactCacheCore, MultimodalProcessorMixin,
             ),
             "image_processor": _image_processor_fingerprint(self._processor),
             "gpu_image_decode": self.gpu_image_decode,
+            "gpu_video_decode": self.gpu_video_decode,
+            "video_decode_device": (
+                self._video_decode_device
+                if self._video_decode_device is not None
+                else self.video_preprocessing_device
+            ),
+            "video_decoder_backend": video_decoder._BACKEND,
             "apply_exif_orientation": self.apply_exif_orientation,
             "smart_rgb_conversion": self.smart_rgb_conversion,
             "artifact_discard_alpha_channel": self.artifact_discard_alpha_channel,
