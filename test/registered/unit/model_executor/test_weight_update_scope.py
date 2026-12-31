@@ -12,6 +12,7 @@ from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
     build_moe_backends,
+    model_execution_config,
 )
 from sglang.srt.layers.moe.utils import (
     _fp4_allgather_disabled,
@@ -76,6 +77,7 @@ class TestWeightUpdateScope(CustomTestCase):
     def _updater(self, is_draft_worker):
         runner = mr.ModelRunner.__new__(mr.ModelRunner)
         runner.is_draft_worker = is_draft_worker
+        runner.execution_config = model_execution_config(runner.model_role)
         runner.model = SimpleNamespace()
         return runner, updater_module.WeightUpdater(
             tp_rank=0,

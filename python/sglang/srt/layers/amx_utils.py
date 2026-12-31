@@ -84,16 +84,16 @@ def amx_process_weight_after_loading(weight, is_conv=False, is_conv1d=False):
     return torch.ops.sgl_kernel.convert_weight_packed(weight)
 
 
-# TODO: currently gemm kernel has the below requirements:
-# OC: OC % TILE_N == 0 or OC < TILE_N, where TILE_N = 16
-# IC: IC % TILE_K == 0, where TILE_K = 32
+# 2D BF16/FP16 linear weights support any OC > 0; 3D MoE and quantized weights
+# require OC % TILE_N == 0. All weights require IC % TILE_K == 0.
 def dim_is_supported(weight):
     TILE_N = 16
     TILE_K = 32
     ndim = weight.ndim
     OC = weight.size(1) if ndim == 3 else weight.size(0)
     IC = weight.size(2) if ndim == 3 else weight.size(1)
-    is_oc_support = OC < TILE_N or OC % TILE_N == 0
+    is_2d_reduced_float = ndim == 2 and weight.dtype in (torch.bfloat16, torch.float16)
+    is_oc_support = OC > 0 if is_2d_reduced_float else (OC % TILE_N == 0)
     is_ic_support = IC % TILE_K == 0
     return is_oc_support and is_ic_support
 
