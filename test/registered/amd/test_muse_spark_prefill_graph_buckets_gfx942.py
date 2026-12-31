@@ -42,11 +42,11 @@ class TestMuseSparkPrefillGraphBucketsGfx942(CustomTestCase):
         x = torch.randn(*shape, device="cuda", generator=self.gen) * scale
         return x.to(dtype)
 
-    def test_routing_front(self):
+    def _routing_layer(self, with_fp8_pooler=False):
         from sglang.kernels.ops.moe.router_pooler_topk import (
             pack_joint_router_pooler_weight,
+            quantize_joint_pooler,
         )
-        from sglang.srt.rocm_muse_spark import router_pooler
 
         router = self.rand(HIDDEN, EXPERTS, scale=0.02, dtype=torch.float32)
         packed = pack_joint_router_pooler_weight(
@@ -60,7 +60,7 @@ class TestMuseSparkPrefillGraphBucketsGfx942(CustomTestCase):
             local_expert_mapping=None,
             sol_topk_out=None,
         )
-        moe = SimpleNamespace(
+        return SimpleNamespace(
             layer_idx=0,
             top_k=8,
             num_experts=EXPERTS,
@@ -74,9 +74,17 @@ class TestMuseSparkPrefillGraphBucketsGfx942(CustomTestCase):
                 weight=norm, eps=EPS, _get_effective_weight=lambda: norm
             ),
             router_pooler_packed_weight=packed,
-            router_pooler_fp8_weight=None,
+            router_pooler_fp8_weight=(
+                quantize_joint_pooler(packed)[0] if with_fp8_pooler else None
+            ),
             _routing_op=lambda: op,
         )
+
+    def test_routing_front(self):
+        from sglang.srt.rocm_muse_spark import router_pooler
+
+        moe = self._routing_layer()
+        router, pooler = moe.router.weight, moe.pre_expert_proj.weight
         served = []
         for m in MUSE_SPARK_GFX942_PREFILL_GRAPH_TOKENS:
             x = self.rand(m, HIDDEN)
@@ -94,6 +102,21 @@ class TestMuseSparkPrefillGraphBucketsGfx942(CustomTestCase):
                 same = ids.long().sort(-1).values == want.sort(-1).values
                 self.assertGreater(same.float().mean().item(), 0.97)
         self.assertEqual(served, [4, 8, 16, 24, 32, 48, 64, 80, 96, 128])
+
+    def test_fp8_rows_do_not_reach_the_gfx950_kernel(self):
+        # Decode graphs capture up to 512 rows. The FP8 joint kernel is gfx950-only and
+        # the shared path stops at 128 rows, so more rows take the separate GEMMs.
+        from sglang.kernels.ops.gemm.fp8w_small_m_gemm import quantize_rows
+        from sglang.srt.rocm_muse_spark import router_pooler
+
+        moe = self._routing_layer(with_fp8_pooler=True)
+        for m in (129, 256, 512):
+            with self.subTest(rows=m):
+                x = self.rand(m, HIDDEN)
+                self.assertFalse(router_pooler.can_share_router_pooler(moe, x))
+                self.assertFalse(
+                    router_pooler.can_route_fp8_joint(moe, x, quantize_rows(x))
+                )
 
     def test_dense_gemms(self):
         from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (

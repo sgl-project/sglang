@@ -54,12 +54,14 @@ def can_share_router_pooler(moe, x: torch.Tensor) -> bool:
 
 def can_route_fp8_joint(moe, x: torch.Tensor, x_fp8) -> bool:
     """The FP8 joint form's wider admission: the same routing front for up to ``FP8_JOINT_MAX_M`` rows when the
-    boundary kernel handed over the FP8 activation and the FP8 pooler copy exists."""
+    boundary kernel handed over the FP8 activation, the FP8 pooler copy exists and this GPU runs the kernel."""
     return (
         JOINT_POOLER_FP8
         and x_fp8 is not None
         and FP8_JOINT_MIN_M <= x.shape[0] <= FP8_JOINT_MAX_M
-        and moe.router_pooler_fp8_weight is not None
+        and joint_router_pooler_fp8_applies(
+            x_fp8[0], moe.router_pooler_packed_weight, moe.router_pooler_fp8_weight
+        )
         and _routing_front_matches(moe, x)
     )
 
