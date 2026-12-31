@@ -22,10 +22,19 @@ from sglang.multimodal_gen.configs.models.dits.ideogram import Ideogram4DiTConfi
 from sglang.multimodal_gen.configs.models.fsdp import is_layer
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
+    get_ring_parallel_world_size,
+    get_sp_world_size,
     get_tp_world_size,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
+    SpShard,
+    build_shard_plan,
+    gather_seq,
+    tail_attn_meta,
+)
 from sglang.multimodal_gen.runtime.layers.attention import (
+    DynamicVarlenMaskMeta,
     USPAttention,
     build_varlen_mask_meta,
 )
@@ -57,6 +66,10 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 
 _is_cuda = current_platform.is_cuda()
 
@@ -146,6 +159,132 @@ class Ideogram4RowParallelLinear(RowParallelLinear):
 
 def _tp_size() -> int:
     return get_tp_world_size() if model_parallel_is_initialized() else 1
+
+
+def _sp_size() -> int:
+    return get_sp_world_size() if model_parallel_is_initialized() else 1
+
+
+def _slice_and_pad_sp_shard(
+    tensor: torch.Tensor,
+    shard: SpShard,
+    *,
+    pad_value: float | bool = 0,
+) -> torch.Tensor:
+    start = shard.sp_rank * shard.local_len
+    orig_len = tensor.shape[1]
+    if start >= orig_len:
+        shape = (tensor.shape[0], shard.local_len, *tensor.shape[2:])
+        return tensor.new_full(shape, pad_value)
+    end = min(start + shard.local_len, orig_len)
+    chunk = tensor.narrow(1, start, end - start)
+    pad_right = shard.local_len - (end - start)
+    if pad_right > 0:
+        pads = [0, 0] * (tensor.dim() - 2) + [0, pad_right]
+        chunk = F.pad(chunk, pads, value=pad_value)
+    return chunk.contiguous()
+
+
+def _is_all_valid_mask(
+    attn_mask: torch.Tensor,
+    attn_mask_meta: dict | DynamicVarlenMaskMeta | None,
+) -> bool:
+    if (
+        isinstance(attn_mask_meta, DynamicVarlenMaskMeta)
+        or is_in_breakable_cuda_graph()
+        or torch.cuda.is_current_stream_capturing()
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    if (
+        isinstance(attn_mask_meta, dict)
+        and "indices" in attn_mask_meta
+        and "inv_indices" in attn_mask_meta
+        and attn_mask_meta["inv_indices"].shape[0] == attn_mask.numel()
+    ):
+        return attn_mask_meta["indices"].shape[0] == attn_mask.numel()
+    return bool(attn_mask.all().item())
+
+
+def _shard_sp_inputs(
+    *,
+    x: torch.Tensor,
+    llm_cond: torch.Tensor,
+    indicator: torch.Tensor,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    attn_mask_meta: dict | DynamicVarlenMaskMeta | None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    dict | DynamicVarlenMaskMeta | None,
+    SpShard,
+]:
+    if get_ring_parallel_world_size() > 1:
+        raise NotImplementedError(
+            "Ideogram 4/4.6 sequence parallelism does not support ring_degree > 1 "
+            "on its masked attention path; use --ulysses-degree and/or "
+            "--kv-gather-degree (or --sp-degree) instead."
+        )
+    shard = build_shard_plan(x.shape[1])
+    x_local = _slice_and_pad_sp_shard(x, shard)
+    llm_cond_local = _slice_and_pad_sp_shard(llm_cond, shard)
+    indicator_local = _slice_and_pad_sp_shard(indicator, shard)
+    position_ids_local = _slice_and_pad_sp_shard(position_ids, shard)
+
+    if _is_all_valid_mask(attn_mask, attn_mask_meta):
+        if shard.num_pad == 0:
+            return (
+                x_local,
+                llm_cond_local,
+                indicator_local,
+                position_ids_local,
+                None,
+                None,
+                shard,
+            )
+        if shard.num_pad <= shard.local_len:
+            return (
+                x_local,
+                llm_cond_local,
+                indicator_local,
+                position_ids_local,
+                None,
+                tail_attn_meta(shard, x.shape[0], x.device),
+                shard,
+            )
+
+    local_mask = _slice_and_pad_sp_shard(
+        attn_mask.to(dtype=torch.bool), shard, pad_value=False
+    )
+    if isinstance(attn_mask_meta, DynamicVarlenMaskMeta):
+        local_meta: dict | DynamicVarlenMaskMeta = attn_mask_meta
+    elif is_in_breakable_cuda_graph():
+        # Rebuild varlen and K/V-gather mask caches per BCG replay.
+        local_meta = DynamicVarlenMaskMeta()
+    else:
+        local_meta = {}
+    return (
+        x_local,
+        llm_cond_local,
+        indicator_local,
+        position_ids_local,
+        local_mask,
+        local_meta,
+        shard,
+    )
+
+
+@eager_on_graph(
+    output_factory=lambda local, orig_len: local.new_empty(
+        (local.shape[0], orig_len, *local.shape[2:])
+    )
+)
+def _gather_sp_sequence_bcg(local: torch.Tensor, orig_len: int) -> torch.Tensor:
+    return gather_seq(local, orig_len, dim=1)
 
 
 def _linear(
@@ -735,6 +874,26 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         # llm_cond: project_llm_features output, which callers may compute once
         if llm_cond is None:
             llm_cond = self.project_llm_features(llm_features, indicator)
+        if attn_mask is None:
+            attn_mask = segment_ids > 0
+        shard = None
+        if _sp_size() > 1:
+            (
+                x,
+                llm_cond,
+                indicator,
+                position_ids,
+                attn_mask,
+                attn_mask_meta,
+                shard,
+            ) = _shard_sp_inputs(
+                x=x,
+                llm_cond=llm_cond,
+                indicator=indicator,
+                position_ids=position_ids,
+                attn_mask=attn_mask,
+                attn_mask_meta=attn_mask_meta,
+            )
         param_dtype = self.embed_image_indicator.weight.dtype
         x = x.to(param_dtype)
         t = t.to(param_dtype)
@@ -760,9 +919,7 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         cos = cos.unsqueeze(2)
         sin = sin.unsqueeze(2)
         # ideogram uses -1 padding; varlen meta enables fa packed attention
-        if attn_mask is None:
-            attn_mask = segment_ids > 0
-        if attn_mask_meta is None:
+        if shard is None and attn_mask_meta is None:
             attn_mask_meta = build_varlen_mask_meta(attn_mask)
         for layer in self.layers:
             h = layer(
@@ -773,7 +930,14 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 attn_mask=attn_mask,
                 attn_mask_meta=attn_mask_meta,
             )
-        return self.final_layer(h, c=adaln_input).to(torch.float32)
+        out = self.final_layer(h, c=adaln_input)
+        if shard is not None:
+            out = (
+                _gather_sp_sequence_bcg(out, shard.orig_len)
+                if is_in_breakable_cuda_graph()
+                else gather_seq(out, shard.orig_len, dim=1)
+            )
+        return out.to(torch.float32)
 
 
 class Ideogram46Transformer2DModel(Ideogram4Transformer2DModel):
