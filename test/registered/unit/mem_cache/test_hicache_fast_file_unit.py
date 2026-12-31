@@ -20,6 +20,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheFile,
     HiCacheStorageConfig,
@@ -27,6 +28,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
+from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.storage.fast_file.fast_file_store import HiCacheFastFile
 from sglang.srt.mem_cache.storage.fast_file.lru_file_evictor import (
     LRUFileEvictor,
@@ -428,6 +430,49 @@ class TestDirectIO(FastFileTestBase):
             pool.kv_buffer.zero_()
             self.assertEqual(b.batch_get_v1(["a"], indices), [True])
         self.assertTrue(torch.all(pool.kv_buffer[:, 0:2] == 7))
+
+    def test_mamba_side_states_round_trip_through_the_staged_path(self):
+        """A Mamba pool with slot side states (Qwen4 PLE) has no page buffers to
+        expose, so registering it must select staging instead of failing startup."""
+        num_layers, slots = 2, 3
+        info = MambaStateBufferInfo(
+            temporal=torch.zeros((num_layers, slots, 4), dtype=torch.float32),
+            conv=(torch.zeros((num_layers, slots, 3), dtype=torch.bfloat16),),
+            extra_checkpoint_buffers=(
+                torch.zeros((slots, 5), dtype=torch.bfloat16),
+                torch.zeros((slots, 2), dtype=torch.int64),
+            ),
+        )
+        for layout in ("page_first", "page_first_direct"):
+            with self.subTest(layout=layout):
+                pool = MambaPoolHost(
+                    info,
+                    host_to_device_ratio=1,
+                    host_size=0,
+                    device_capacity=slots,
+                    layout=layout,
+                    pin_memory=False,
+                )
+                self.addCleanup(pool.destroy)
+                b = self.make_backend(subdir=layout)
+                b.register_mem_host_pool_v2(pool, PoolName.MAMBA)
+
+                buffers = pool.get_hybrid_pool_buffer()
+                for i, buffer in enumerate(buffers):
+                    buffer.zero_()
+                    buffer[0] = i + 1
+                stored, restored = (
+                    PoolTransfer(
+                        name=PoolName.MAMBA,
+                        host_indices=torch.tensor([slot]),
+                        keys=["page"],
+                    )
+                    for slot in (0, 2)
+                )
+                self.assertEqual(b.batch_set_v2([stored]), {PoolName.MAMBA: [True]})
+                self.assertEqual(b.batch_get_v2([restored]), {PoolName.MAMBA: [True]})
+                for i, buffer in enumerate(buffers):
+                    self.assertTrue(torch.all(buffer[2] == i + 1))
 
     def test_logical_anchor_pool_round_trips_empty_marker_pages(self):
         """A logical (buffer-less) KV anchor stores zero-byte pages whose
