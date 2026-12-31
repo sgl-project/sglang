@@ -3489,6 +3489,31 @@ class TestSSLArgs(unittest.TestCase):
 
 
 class TestHiCacheArgs(CustomTestCase):
+    def test_mamba_size_requires_a_separate_host_state_pool(self):
+        for size, enabled, unified, message in (
+            (0, True, False, "positive"),
+            (-1, True, False, "positive"),
+            (30, False, False, "--enable-hierarchical-cache"),
+            (30, True, True, "--enable-unified-memory"),
+        ):
+            with (
+                self.subTest(message=message, size=size),
+                self.assertRaisesRegex(ValueError, f"--hicache-mamba-size.*{message}"),
+            ):
+                self._make_args(
+                    hicache_mamba_size=size,
+                    enable_hierarchical_cache=enabled,
+                    enable_unified_memory=unified,
+                )
+
+        args = self._make_args(enable_hierarchical_cache=True, hicache_mamba_size=30)
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=None, get_text_config=lambda: None),
+            linear_attn_registry_result=None,
+        )
+        with self.assertRaisesRegex(ValueError, "--hicache-mamba-size.*Mamba state"):
+            handle_hicache(args)
+
     def test_host_receive_speculative_uses_shared_retraction_pool(self):
         """Speculation must still resolve host receive to the shared host pool."""
         for algorithm, threshold in (
