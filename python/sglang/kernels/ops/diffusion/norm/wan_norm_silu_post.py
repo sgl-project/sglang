@@ -93,8 +93,6 @@ def _wan_norm_silu_post(
 
 
 def wan_norm_silu_post(x, denominator, gamma, bias=None, *, scale=None):
-    if not can_use_wan_norm_silu_post(x, denominator, gamma, bias):
-        raise ValueError("unsupported Wan normalization post-op inputs")
     out = torch.empty_like(x, dtype=denominator.dtype)
     _wan_norm_silu_post(
         x,

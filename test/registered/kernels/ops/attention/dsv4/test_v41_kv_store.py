@@ -629,7 +629,7 @@ class TestV41KVDequant(CustomTestCase):
                 workspace = torch.zeros(
                     305, 1, 512, dtype=torch.bfloat16, device="cuda"
                 )
-                out = dequantize_k_cache_paged_dsv4(
+                dequantize_k_cache_paged_dsv4(
                     pages, ids, page_size, out=workspace[5:], layout=layout
                 )
                 # NaN payloads (fp8 0x7F / e4m3 NaN scales) compare through their bits.
