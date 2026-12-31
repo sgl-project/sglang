@@ -1875,7 +1875,9 @@ def _placement_stub(monkeypatch, num_experts=4):
     num_local = 2
     gate = SimpleNamespace(weight=torch.empty(num_experts, 1))
     experts = SimpleNamespace(
-        w13_weight=torch.empty(num_local, 1), num_global_experts=num_experts
+        w13_weight=torch.empty(num_local, 1),
+        num_global_experts=num_experts,
+        expert_slots=None,
     )
     p = eplb.InklingExpertPlacement(
         moes=[SimpleNamespace(gate=gate, experts=experts)],
@@ -2045,6 +2047,7 @@ def _counting_gate(monkeypatch, rank):
         counts=None,
         count_rows=None,
         count_min_rows=0,
+        slot_map=None,  # the tie order is the kernel's (test_eplb_move_keeps_a_tied_winner)
     ):
         logits = partials.sum(0)
         ids = (logits.sigmoid() + bias).topk(topk, dim=1).indices.to(torch.int32)

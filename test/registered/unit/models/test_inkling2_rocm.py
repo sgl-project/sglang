@@ -785,6 +785,7 @@ def test_fused_front_forward_matches_unfused(fmt, tokens):
         _one=one,
         route_scale=2.5,
         topk=8,
+        eplb_slot_map=None,
     )
     x = torch.randn(tokens, HIDDEN, device="cuda", generator=g).bfloat16()
     fused = inkling2_moe_aiter.forward_fused_front(experts, gate, x, combine=True)

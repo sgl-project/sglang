@@ -7,7 +7,8 @@ counts every row, or, when the caller passes the step's token count under sequen
 counts its own block), and every REFIT_TOKENS counted tokens, up to MAX_REFITS times, each layer swaps expert slots
 between ranks (sglang.srt.eplb.swap_planner, shared with Muse Spark), moving its heaviest rank toward the mean. A
 swap moves the two experts' weights between their ranks, renumbers the gate's rows in place and rebinds
-expert_slots, so the model computes the same function and captured graphs keep their addresses.
+expert_slots, so the model computes the same function and captured graphs keep their addresses. The router breaks
+ties by logical expert id (the gate's slot map, updated in place), so a move cannot change which experts a row picks.
 Only a step's real rows count: the padding rows of a captured graph's bucket are no traffic.
 
 Refits stay off the serving thread's critical path: the counts are all-reduced at the trigger step and planned on a
@@ -66,6 +67,11 @@ def _expert_tensors(experts):
     return [t.data.view(torch.uint8).view(n, -1) for t in tensors]
 
 
+def _slot_map(expert_slots) -> torch.Tensor:
+    """route_topk's slot_map for a placement: the logical expert in each slot, then each expert's slot."""
+    return torch.stack([expert_slots, torch.argsort(expert_slots)]).to(torch.int32)
+
+
 class InklingExpertPlacement:
     def __init__(self, moes, group):
         self.moes = moes
@@ -82,6 +88,10 @@ class InklingExpertPlacement:
                 self.num_experts, dtype=torch.int32, device=self.device
             )
             moe.gate.eplb_counting = counting
+            logical = moe.experts.expert_slots
+            if logical is None:
+                logical = torch.arange(self.num_experts)
+            moe.gate.eplb_slot_map = _slot_map(logical).to(self.device)
         self._open_transfers()
         self.started = False
         self.passes = 0
@@ -365,7 +375,8 @@ class InklingExpertPlacement:
 
 
 def _renumber(moe, src, num_experts) -> None:
-    """Slot p now holds the expert that was in slot src[p]: permute the gate's rows, counts and expert_slots."""
+    """Slot p now holds the expert that was in slot src[p]: permute the gate's rows, counts and expert_slots, and
+    update the slot map."""
     perm_cpu = torch.tensor(src, dtype=torch.int64)
     gate = moe.gate
     perm = perm_cpu.pin_memory().to(gate.weight.device, non_blocking=True)
@@ -381,6 +392,8 @@ def _renumber(moe, src, num_experts) -> None:
     )
     experts.expert_slots = logical.cpu()[perm_cpu]
     gate.expert_slots = experts.expert_slots
+    slot_map = _slot_map(experts.expert_slots).pin_memory()
+    gate.eplb_slot_map.copy_(slot_map, non_blocking=True)
 
 
 def create(moes):

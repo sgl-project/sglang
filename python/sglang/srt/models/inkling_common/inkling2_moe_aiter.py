@@ -446,6 +446,7 @@ def forward_fused_front(experts, gate, x, combine):
         state=state.front, partials=gate.partials(x), bias=gate.bias, global_scale=gate._one,
         route_scale=gate.route_scale, x=x, start=experts.ep_rank * state.w13.shape[0],
         num_experts=experts.num_global_experts, fp8=state.gate_mode == "interleave",
+        slot_map=gate.eplb_slot_map,
     )  # fmt: skip
     out = fused_moe_2stages(
         hidden_states=x, w1=state.w13, w2=state.w2, topk=8, sorted_ids=sorted_ids, sorted_weights=sorted_w,
