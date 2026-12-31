@@ -239,6 +239,7 @@ def _parallel_server_args(
         sp_degree=ulysses_degree * ring_degree,
         ulysses_degree=ulysses_degree,
         ring_degree=ring_degree,
+        kv_gather_degree=1,
         enable_cfg_parallel=enable_cfg_parallel,
         use_fsdp_inference=use_fsdp_inference,
         attention_backend=attention_backend,

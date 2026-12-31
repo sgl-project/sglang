@@ -96,6 +96,11 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
 
         return model_ops
 
+    def get_dwdp_manager_cls(self) -> type:
+        from sglang.srt.hardware_backend.npu.dwdp.manager import NpuDwdpManager
+
+        return NpuDwdpManager
+
     def get_dispatch_key_name(self) -> str:
         return "npu"
 

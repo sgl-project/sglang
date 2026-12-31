@@ -15,7 +15,6 @@ dispatch methods are forked here as well; the shared runner keeps the upstream
 ``DeepGemmRunnerCore`` unchanged.
 """
 
-import logging
 from typing import Optional
 
 import torch
@@ -24,7 +23,6 @@ import triton
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.deep_gemm import entrypoint as sail_entrypoint
 from sglang.srt.hardware_backend.sail.moe.activations import (
     apply_oai_swiglu,
@@ -46,8 +44,6 @@ from sglang.srt.layers.moe.moe_runner.deep_gemm import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import dispose_tensor, is_sail
-
-logger = logging.getLogger(__name__)
 
 _is_sail = is_sail()
 
@@ -166,10 +162,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         hidden_states_dtype = running_state["hidden_states_dtype"]
         hidden_states_shape = running_state["hidden_states_shape"]
         m_indices = runner_input.m_indices
-        trace_deepep_v2_contig = (
-            envs.SGLANG_DEEPEP_V2_TRACE_CONTIG.get()
-            and running_state.get("deepep_v2_expanded", False)
-        )
         m_rows = running_state.get("m_rows")
 
         N = quant_info.w13_weight.size(1)
@@ -177,8 +169,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         scale_block_size = quant_info.block_shape[1] if quant_info.use_mxfp8 else 128
 
         if all_tokens == 0:
-            if trace_deepep_v2_contig:
-                logger.warning("DeepEP v2 expanded contig runner empty return")
             dispose_tensor(hidden_states)
             dispose_tensor(hidden_states_scale)
             return torch.empty(
@@ -212,9 +202,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
             m_indices,
             m_rows,
         )
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig gateup GEMM returned")
 
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
@@ -347,9 +334,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
             )
             del down_input
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig activation returned")
 
         deepep_v2_expanded = running_state.get("deepep_v2_expanded", False)
         # Folding the row weight into down_input_scale needs a non-power-of-two
@@ -390,9 +374,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
             m_indices,
             m_rows,
         )
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig down GEMM returned")
 
         return down_output
 

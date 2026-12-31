@@ -448,6 +448,129 @@ class TestKvCanaryReadFence(CustomTestCase):
             )
 
 
+class TestTargetVerifyGlueGating(CustomTestCase):
+    """DFlash target verify glues by default only when the backend declares its prep
+    capturable."""
+
+    def test_private_and_prepared_slots_follow_the_verify_metadata_runner(self):
+        from sglang.srt.model_executor.runner.verify_metadata_runner import (
+            PREPARED_SLOTS,
+        )
+
+        fb = SimpleNamespace()
+        asked = []
+
+        def prepared_for(forward_batch, **kwargs):
+            asked.append((forward_batch, kwargs))
+            return True
+
+        for ahead in (False, True):
+            r = SimpleNamespace(
+                _prepares_verify_metadata_ahead=lambda ahead=ahead: ahead,
+                verify_metadata_runner=(
+                    SimpleNamespace(prepared_for=prepared_for) if ahead else None
+                ),
+            )
+            slots = PREPARED_SLOTS if ahead else frozenset()
+            self.assertEqual(DecodeCudaGraphRunner._private_input_slots(r), slots)
+            staged = DecodeCudaGraphRunner._take_staged_inputs(
+                r, fb, raw_bs=2, bs=4, is_ragged=False, glue_key=("k",)
+            )
+            self.assertEqual(staged, slots)
+        self.assertEqual(
+            asked, [(fb, dict(key=("k",), raw_bs=2, bs=4, is_ragged=False))]
+        )
+
+    def _runner(self, *, dflash, dspark=False, draft=False, capturable=(True, "")):
+        return SimpleNamespace(
+            model_runner=SimpleNamespace(
+                is_draft_worker=draft,
+                spec_algorithm=SimpleNamespace(
+                    is_dflash=lambda: dflash, is_dspark=lambda: dspark
+                ),
+            ),
+            capture_forward_mode=mod.ForwardMode.TARGET_VERIFY,
+            attn_backend=SimpleNamespace(
+                can_run_metadata_preparation_under_graph=lambda: capturable
+            ),
+        )
+
+    def test_dflash_glues_without_a_switch_when_the_backend_declares_it(self):
+        self.assertTrue(
+            DecodeCudaGraphRunner._glues_target_verify_metadata(
+                self._runner(dflash=True)
+            )
+        )
+        for r in (
+            self._runner(dflash=True, draft=True),
+            self._runner(dflash=True, capturable=(False, "tree verify")),
+            self._runner(dflash=False),
+        ):
+            self.assertFalse(DecodeCudaGraphRunner._glues_target_verify_metadata(r))
+
+    def test_padded_metadata_prep_under_graph_opt_in_by_backend(self):
+        from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            DeepseekV4AttnBackend,
+        )
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+            MambaAttnBackendBase,
+        )
+
+        self.assertFalse(
+            AttentionBackend.supports_padded_metadata_preparation_under_graph(
+                SimpleNamespace()
+            )
+        )
+        self.assertFalse(
+            MambaAttnBackendBase.supports_padded_metadata_preparation_under_graph(
+                SimpleNamespace()
+            )
+        )
+        self.assertTrue(
+            DeepseekV4AttnBackend.supports_padded_metadata_preparation_under_graph(
+                SimpleNamespace()
+            )
+        )
+        self.assertTrue(
+            DeepseekSparseAttnBackend.supports_padded_metadata_preparation_under_graph(
+                SimpleNamespace()
+            )
+        )
+        hybrid_mixed = SimpleNamespace(
+            attn_backend_list=[
+                SimpleNamespace(
+                    supports_padded_metadata_preparation_under_graph=lambda: True
+                ),
+                SimpleNamespace(
+                    supports_padded_metadata_preparation_under_graph=lambda: False
+                ),
+            ]
+        )
+        self.assertFalse(
+            HybridLinearAttnBackend.supports_padded_metadata_preparation_under_graph(
+                hybrid_mixed
+            )
+        )
+        hybrid_all_ok = SimpleNamespace(
+            attn_backend_list=[
+                SimpleNamespace(
+                    supports_padded_metadata_preparation_under_graph=lambda: True
+                ),
+                SimpleNamespace(
+                    supports_padded_metadata_preparation_under_graph=lambda: True
+                ),
+            ]
+        )
+        self.assertTrue(
+            HybridLinearAttnBackend.supports_padded_metadata_preparation_under_graph(
+                hybrid_all_ok
+            )
+        )
+
+
 class TestInstalledRunnerClass(CustomTestCase):
     def test_an_installed_runner_class_wins(self):
         from sglang.srt.model_executor.model_runner import ModelRunner
