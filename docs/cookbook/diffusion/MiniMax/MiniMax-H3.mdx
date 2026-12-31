@@ -102,23 +102,17 @@ For single-node BF16 FL2VA serving with `lmsysorg/sglang:v1.0.1` (and newer nigh
 
 ### Experimental Sol-Attn2 on B300
 
-Install [Sol-Attn2](https://github.com/NVlabs/Sana/tree/03bd0029455e1295cd9055352c7ea67bc2adfb9d/techniques/sparse_backends/sol_attn2) and add these flags to the four-GPU FL2VA server command. The first request compiles the kernel.
+For approximate FL2VA inference, install Sol-Attn2 and apply it only to the transformer.
 
 ```bash
 python -m pip install "git+https://github.com/NVlabs/Sana.git@03bd0029455e1295cd9055352c7ea67bc2adfb9d#subdirectory=techniques/sparse_backends"
 ```
 
-```bash
+```bash Add to the four-GPU serve command
 --attention-backend fa \
 --component-attention-backends text_encoder=torch_sdpa,transformer=sol_attn \
---attention-backend-config '{"version":2,"beta":1.35,"dense_steps":3,"dense_layers":"0,1"}'
+--attention-backend-config '{"version":2,"dense_steps":3}'
 ```
-
-The first three steps and layers 0 and 1 stay dense. For a single packed
-sample, Sol-Attn2 protects the text, reference and audio prefix and approximates
-attention over the generated video. Other packed layouts use dense attention.
-Check the worker log for `MiniMax-H3 Sol-Attn2 active`. Omit `version` to use
-Sol-Attn v1.
 
 ### Grace Blackwell
 
