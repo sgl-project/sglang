@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -102,19 +104,23 @@ void sam_rel_pos_bias(tvm::ffi::TensorView output, tvm::ffi::TensorView rel_h, t
   WSK.set_value(1);
   device.set_options<kDLCUDA>();
 
-  TensorMatcher({B, H, Q, KH, One})
+  TensorMatcher({B, H, Q, KH, One})  //
       .with_strides({HSB, HSH, HSQ, HSK, -1})
       .with_dtype<bf16_t>()
       .with_device(device)
       .verify(rel_h);
   // Each thread loads eight consecutive key-width values with one 16-byte access.
-  TensorMatcher({B, H, Q, One, KW})
+  TensorMatcher({B, H, Q, One, KW})  //
       .with_strides({WSB, WSH, WSQ, -1, WSK})
       .with_dtype<bf16_t>()
       .with_device(device)
       .ensure_alignment(16)
       .verify(rel_w);
-  TensorMatcher({B, H, Q, -1}).with_dtype<bf16_t>().with_device(device).verify(output);
+  TensorMatcher({B, H, Q, -1})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(output);
   CHECK_HOST(output.size(3) == KH.unwrap() * KW.unwrap())
       << "Output key dimension does not match relative-position geometry";
 
