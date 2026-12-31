@@ -447,6 +447,7 @@ class MockDSV4ModelRunner:
         self.sliding_window_size = DSV4_SWA_WINDOW
         self.use_mla_backend = True
         self.is_draft_worker = False
+        self.execution_config = None
         self.spec_algorithm = SpeculativeAlgorithm.NONE
         self._kernel_warmed_up = True
 
