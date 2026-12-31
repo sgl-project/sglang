@@ -1,3 +1,5 @@
+#pragma once
+
 // Fused QSA (Qwen4-Exp sparse attention) indexer-prep kernels.
 // Outputs are bit-identical to the eager bf16/fp16 aten chain, mirrored step by step.
 
@@ -12,6 +14,7 @@
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
@@ -373,7 +376,7 @@ __launch_bounds__(128) void qsa_index_k_compress_kernel(const QsaIndexKCompressP
  * \brief Validate inputs and launch `qsa_index_q_prep_kernel` (one CTA per token).
  *
  * \tparam T         Input/ring element type: bf16_t | fp16_t.
- * \tparam TOut      Output storage type: T, or fp8_e4m3_t (fp8 indexer cache).
+ * \tparam TOut      Output storage type: T, or fp8_e4m3_t (fp8 indexer cache, CUDA only).
  * \tparam kHeadDim  Index head dimension: 64 | 128 | 256.
  * \tparam kIsNeox   RoPE pairing style.
  * \tparam kUsePDL   Whether to launch with PDL enabled.
@@ -386,40 +389,77 @@ void qsa_index_q_prep(
     tvm::ffi::TensorView cos_sin_cache,
     tvm::ffi::TensorView axis_map,
     tvm::ffi::TensorView positions,
-    int64_t num_axes,
     tvm::ffi::TensorView cache_loc,
     tvm::ffi::TensorView key_state_buffer,
     tvm::ffi::TensorView rope_position_buffer,
-    int64_t num_q_heads,
-    int64_t rotary_dim,
+    int32_t num_q_heads,
+    int32_t rotary_dim,
     float eps) {
   using namespace host;
+  constexpr int64_t D = kHeadDim;
+  constexpr int kPerLane = kHeadDim / device::kWarpThreads;
+  constexpr auto kInVecAlign = alignof(device::AlignedVector<T, kPerLane>);
+  // qsa_gemma_norm_row also issues AlignedVector<T, 4> (8B) loads on qk (> 4B when kHeadDim == 64).
+  constexpr auto kQkAlign = std::max(kInVecAlign, alignof(device::AlignedVector<T, 4>));
+  constexpr auto kOutAlign = alignof(device::AlignedVector<TOut, kPerLane>);
+
+  // Validate scalar dimensions before TensorMatcher so -1 cannot act as kAnySize.
+  CHECK_HOST(num_q_heads > 0) << num_q_heads;
+  CHECK_HOST(rotary_dim > 0 && rotary_dim % 2 == 0 && rotary_dim <= kHeadDim) << rotary_dim;
+
   auto tokens = SymbolicSize{"tokens"};
+  auto slots = SymbolicSize{"state_slots"};
   auto device = SymbolicDevice{};
   device.set_options<kDLGPU>();
-  constexpr int64_t D = kHeadDim;
 
-  TensorMatcher({tokens, (num_q_heads + 1) * D}).with_dtype<T>().with_device(device).verify(qk);
-  auto heads_padded = SymbolicSize{"heads_padded"};
-  TensorMatcher({tokens, heads_padded, D}).with_dtype<TOut>().with_device(device).verify(q_out);
-  TensorMatcher({D}).with_dtype<T>().with_device(device).verify(weight);
-  auto cache_rows = SymbolicSize{"cos_sin_cache_rows"};
-  TensorMatcher({cache_rows, rotary_dim}).with_dtype<fp32_t>().with_device(device).verify(cos_sin_cache);
-  TensorMatcher({rotary_dim / 2}).with_dtype<int32_t>().with_device(device).verify(axis_map);
-  TensorMatcher({num_axes, tokens}).with_dtype<int64_t>().with_device(device).with_strides({-1, 1}).verify(positions);
-  TensorMatcher({tokens}).with_dtype<int64_t>().with_device(device).verify(cache_loc);
-  auto slots = SymbolicSize{"state_slots"};
-  TensorMatcher({slots, D}).with_dtype<T>().with_device(device).verify(key_state_buffer);
-  TensorMatcher({slots, 3}).with_dtype<int64_t>().with_device(device).verify(rope_position_buffer);
+  TensorMatcher({tokens, D * num_q_heads + D})  //
+      .with_dtype<T>()
+      .with_device(device)
+      .ensure_alignment(kQkAlign)
+      .verify(qk);
+  TensorMatcher({tokens, -1, D})  //
+      .with_dtype<TOut>()
+      .with_device(device)
+      .ensure_alignment(kOutAlign)
+      .verify(q_out);
+  TensorMatcher({D})  //
+      .with_dtype<T>()
+      .with_device(device)
+      .ensure_alignment(kInVecAlign)
+      .verify(weight);
+  TensorMatcher({-1, rotary_dim})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(cos_sin_cache);
+  TensorMatcher({rotary_dim / 2})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(axis_map);
+  TensorMatcher({-1, tokens})  //
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .with_strides({-1, 1})
+      .verify(positions);
+  TensorMatcher({tokens})  //
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .verify(cache_loc);
+  TensorMatcher({slots, D})  //
+      .with_dtype<T>()
+      .with_device(device)
+      .ensure_alignment(kInVecAlign)
+      .verify(key_state_buffer);
+  TensorMatcher({slots, 3})  //
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .verify(rope_position_buffer);
 
-  const int64_t num_tokens = tokens.unwrap();
-  const int64_t q_heads_padded = heads_padded.unwrap();
-  CHECK_HOST(num_tokens > 0) << "qsa_index_q_prep: no tokens";
-  CHECK_HOST(num_axes == 1 || num_axes == 3) << "qsa_index_q_prep: positions must have 1 or 3 axes, got " << num_axes;
-  CHECK_HOST(q_heads_padded >= num_q_heads)
-      << "qsa_index_q_prep: padded heads " << q_heads_padded << " < num_q_heads " << num_q_heads;
-  CHECK_HOST(rotary_dim > 0 && rotary_dim % 2 == 0 && rotary_dim <= D)
-      << "qsa_index_q_prep: invalid rotary_dim " << rotary_dim;
+  const auto num_tokens = tokens.unwrap();
+  const auto num_axes = positions.size(0);
+  const auto q_heads_padded = q_out.size(1);
+  CHECK_HOST(num_tokens > 0);
+  CHECK_HOST(num_axes == 1 || num_axes == 3) << num_axes;
+  CHECK_HOST(q_heads_padded >= num_q_heads) << q_heads_padded << ' ' << num_q_heads;
 
   const auto params = QsaIndexQPrepParams{
       .qk = qk.data_ptr(),
@@ -433,9 +473,9 @@ void qsa_index_q_prep(
       .rope_position_buffer = static_cast<int64_t*>(rope_position_buffer.data_ptr()),
       .positions_stride = positions.stride(0),
       .num_axes = static_cast<int32_t>(num_axes),
-      .num_q_heads = static_cast<int32_t>(num_q_heads),
+      .num_q_heads = num_q_heads,
       .q_heads_padded = static_cast<int32_t>(q_heads_padded),
-      .rotary_dim = static_cast<int32_t>(rotary_dim),
+      .rotary_dim = rotary_dim,
       .eps = eps,
   };
   LaunchKernel(static_cast<uint32_t>(num_tokens), 128, device.unwrap())
@@ -455,33 +495,60 @@ void qsa_index_k_compress(
     tvm::ffi::TensorView weight,
     tvm::ffi::TensorView write_locs,
     tvm::ffi::TensorView compressed_k_buffer,
-    int64_t compress_ratio,
-    int64_t rotary_dim,
+    int32_t compress_ratio,
+    int32_t rotary_dim,
     float eps) {
   using namespace host;
+  constexpr int64_t D = kHeadDim;
+  constexpr int kPerLane = kHeadDim / device::kWarpThreads;
+  constexpr auto kInVecAlign = alignof(device::AlignedVector<T, kPerLane>);
+  constexpr auto kOutAlign = alignof(device::AlignedVector<TOut, kPerLane>);
+
+  CHECK_HOST(compress_ratio > 0 && compress_ratio <= 16) << compress_ratio;
+  CHECK_HOST(rotary_dim > 0 && rotary_dim % 2 == 0 && rotary_dim <= kHeadDim) << rotary_dim;
+
   auto device = SymbolicDevice{};
   device.set_options<kDLGPU>();
-  constexpr int64_t D = kHeadDim;
-
   auto slots = SymbolicSize{"state_slots"};
-  TensorMatcher({slots, D}).with_dtype<T>().with_device(device).verify(key_state_buffer);
   auto groups = SymbolicSize{"groups"};
-  TensorMatcher({groups, compress_ratio}).with_dtype<int32_t>().with_device(device).verify(group_locs);
-  TensorMatcher({slots, 3}).with_dtype<int64_t>().with_device(device).verify(rope_position_buffer);
-  auto cache_rows = SymbolicSize{"cos_sin_cache_rows"};
-  TensorMatcher({cache_rows, rotary_dim}).with_dtype<fp32_t>().with_device(device).verify(cos_sin_cache);
-  TensorMatcher({rotary_dim / 2}).with_dtype<int32_t>().with_device(device).verify(axis_map);
-  TensorMatcher({D}).with_dtype<T>().with_device(device).verify(weight);
-  TensorMatcher({groups}).with_dtype<int32_t>().with_device(device).verify(write_locs);
-  auto compressed_slots = SymbolicSize{"compressed_slots"};
-  TensorMatcher({compressed_slots, D}).with_dtype<TOut>().with_device(device).verify(compressed_k_buffer);
 
-  const int64_t num_groups = groups.unwrap();
-  CHECK_HOST(num_groups > 0) << "qsa_index_k_compress: no groups";
-  CHECK_HOST(compress_ratio > 0 && compress_ratio <= 16)
-      << "qsa_index_k_compress: invalid compress_ratio " << compress_ratio;
-  CHECK_HOST(rotary_dim > 0 && rotary_dim % 2 == 0 && rotary_dim <= D)
-      << "qsa_index_k_compress: invalid rotary_dim " << rotary_dim;
+  TensorMatcher({slots, D})  //
+      .with_dtype<T>()
+      .with_device(device)
+      .ensure_alignment(kInVecAlign)
+      .verify(key_state_buffer);
+  TensorMatcher({groups, compress_ratio})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(group_locs);
+  TensorMatcher({slots, 3})  //
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .verify(rope_position_buffer);
+  TensorMatcher({-1, rotary_dim})  //
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(cos_sin_cache);
+  TensorMatcher({rotary_dim / 2})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(axis_map);
+  TensorMatcher({D})  //
+      .with_dtype<T>()
+      .with_device(device)
+      .verify(weight);
+  TensorMatcher({groups})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(write_locs);
+  TensorMatcher({-1, D})  //
+      .with_dtype<TOut>()
+      .with_device(device)
+      .ensure_alignment(kOutAlign)
+      .verify(compressed_k_buffer);
+
+  const auto num_groups = groups.unwrap();
+  CHECK_HOST(num_groups > 0);
 
   const auto params = QsaIndexKCompressParams{
       .key_state_buffer = key_state_buffer.data_ptr(),
@@ -492,8 +559,8 @@ void qsa_index_k_compress(
       .weight = weight.data_ptr(),
       .write_locs = static_cast<const int32_t*>(write_locs.data_ptr()),
       .compressed_k_buffer = compressed_k_buffer.data_ptr(),
-      .compress_ratio = static_cast<int32_t>(compress_ratio),
-      .rotary_dim = static_cast<int32_t>(rotary_dim),
+      .compress_ratio = compress_ratio,
+      .rotary_dim = rotary_dim,
       .num_groups = static_cast<int32_t>(num_groups),
       .eps = eps,
   };
