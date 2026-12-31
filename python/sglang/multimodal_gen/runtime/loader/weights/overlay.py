@@ -426,6 +426,11 @@ def resolve_direct_overlay_repo(
     ):
         return None
     except Exception:
+        logger.debug(
+            "Failed to resolve direct overlay manifest for %s",
+            model_name_or_path,
+            exc_info=True,
+        )
         return None
 
     if snapshot_download_fn is not None:

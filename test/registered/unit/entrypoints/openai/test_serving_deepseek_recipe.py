@@ -445,6 +445,75 @@ class TestHandlerRequestSemantics(CustomTestCase):
             chat._process_messages(request, False).prompt_ids, reference.prompt_ids
         )
 
+    def test_thinking_parts_render_as_reasoning_content(self):
+        """The request schema accepts prior reasoning as content parts; recipe's does
+        not, so an unfolded part fails the whole request."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        call = {
+            "id": "c",
+            "type": "function",
+            "function": {"name": "f", "arguments": "{}"},
+        }
+        tool = {
+            "type": "function",
+            "function": {"name": "f", "parameters": {"type": "object"}},
+        }
+        text = {"type": "text", "text": "Checking."}
+
+        def prompt(assistant):
+            request = ChatCompletionRequest(
+                messages=[
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [call], **assistant},
+                    {"role": "tool", "tool_call_id": "c", "content": "ok"},
+                ],
+                tools=[tool],
+                chat_template_kwargs={"thinking": True},
+            )
+            return self.tokenizer.decode(
+                chat._process_messages(request, False).prompt_ids
+            )
+
+        reference = prompt({"content": "Checking.", "reasoning_content": "Hmm"})
+        self.assertIn("<think>Hmm</think>Checking.", reference)
+        for part in (
+            {"type": "thinking", "thinking": "Hmm"},
+            {"type": "reasoning", "text": "Hmm"},
+        ):
+            with self.subTest(part["type"]):
+                self.assertEqual(prompt({"content": [part, text]}), reference)
+        explicit = {
+            "content": [{"type": "thinking", "thinking": "other"}, text],
+            "reasoning_content": "Hmm",
+        }
+        self.assertEqual(prompt(explicit), reference)
+
+        # Parsing a continued turn must start where its prompt ends.
+        def continue_turn(assistant):
+            fields = {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "prefix": True, **assistant},
+                ],
+                "chat_template_kwargs": {"thinking": True},
+            }
+            processed = chat._process_messages(ChatCompletionRequest(**fields), False)
+            return processed.prompt_ids, self._parse(chat, " More.", **fields)[:2]
+
+        thought = {"type": "thinking", "thinking": "Hmm"}
+        for name, parts, string, parsed in (
+            ("continued answer", [thought, text], "Checking.", (None, " More.")),
+            ("continued reasoning", [thought], "", (" More.", "")),
+        ):
+            with self.subTest(name):
+                reference = continue_turn(
+                    {"content": string, "reasoning_content": "Hmm"}
+                )
+                self.assertEqual(reference[1], parsed)
+                self.assertEqual(continue_turn({"content": parts}), reference)
+
     def test_text_parts_continue_like_the_string(self):
         """A prefix sent as text parts renders after `</think>`, so its continuation
         must be parsed as the answer, not as reasoning."""
