@@ -31,7 +31,9 @@ def _validate_features(cfg: Any, *, page_size: int) -> None:
         raise ValueError("Step5 does not support pipeline parallelism yet")
     if cfg.attn_dp_size > 1:
         raise ValueError("Step5 does not support attention data parallelism yet")
-    if cfg.moe_a2a_backend != "none":
+    if cfg.moe_a2a_backend != "none" and not (
+        get_platform().is_sail and cfg.moe_a2a_backend == "megamoe"
+    ):
         raise ValueError("Step5 supports only --moe-a2a-backend none")
     if cfg.enable_eplb:
         raise ValueError("Step5 does not support --enable-eplb yet")
@@ -72,8 +74,15 @@ def _step5_overrides(server_args: Any, hf_config: Any) -> dict:
         "attention_backend": "triton",
         "page_size": STEP5_PAGE_SIZE,
         "boundary_reduction": "ar",
-        "moe_runner_backend": _moe_runner_backend(cfg),
     }
+    if get_platform().is_sail and cfg.moe_a2a_backend == "megamoe":
+        from sglang.srt.hardware_backend.sail.moe.step5_config import (
+            step5_mega_moe_overrides,
+        )
+
+        overrides.update(step5_mega_moe_overrides(cfg))
+    else:
+        overrides["moe_runner_backend"] = _moe_runner_backend(cfg)
     if cfg.speculative_algorithm is not None:
         _validate_mtp(
             cfg, num_mtp_layers=hf_config.get_text_config().num_nextn_predict_layers

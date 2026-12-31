@@ -5,6 +5,10 @@ import sgl_kernel
 import torch
 
 
+@pytest.mark.skipif(
+    not hasattr(sgl_kernel, "dsv4_fused_q_indexer_rope_hadamard_quant"),
+    reason="DeepSeek-V4 indexer AOT op is ROCm-only",
+)
 @pytest.mark.parametrize("batch_size", [1, 8])
 def test_fused_q_indexer_rope_hadamard_quant_runs(batch_size):
     """Basic launch coverage with finite output checks."""

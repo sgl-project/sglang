@@ -93,7 +93,11 @@ def get_realtime_model_adapter(
 def has_realtime_model_adapter(server_args: ServerArgs) -> bool:
     """Whether the resolved pipeline config has a registered adapter."""
     _register_builtin_realtime_model_adapters()
-    return any(
-        config_cls in _REALTIME_ADAPTER_REGISTRY
-        for config_cls in type(server_args.pipeline_config).__mro__
+    pipeline_config = server_args.pipeline_config
+    return (
+        any(
+            config_cls in _REALTIME_ADAPTER_REGISTRY
+            for config_cls in type(pipeline_config).__mro__
+        )
+        and pipeline_config.serves_realtime()
     )

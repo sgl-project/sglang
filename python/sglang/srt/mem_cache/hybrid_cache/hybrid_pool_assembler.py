@@ -1526,6 +1526,25 @@ def _state_host_layout() -> str:
     return layout
 
 
+def _mamba_host_sizes(
+    kv_pools: tuple[Any, ...], mamba_pool: Any
+) -> tuple[float | None, ...]:
+    """Host GB of each KV pool, then of the Mamba pool; None or 0 sizes by ratio."""
+    memory = get_memory()
+    if memory.hicache_mamba_size is None and memory.hicache_size > 0:
+        return _split_hicache_size(
+            memory.hicache_size,
+            (*kv_pools, mamba_pool),
+            mamba_dtype=memory.hicache_mamba_dtype,
+        )
+    kv_sizes = (
+        _split_hicache_size(memory.hicache_size, kv_pools)
+        if memory.hicache_size > 0
+        else (None,) * len(kv_pools)
+    )
+    return *kv_sizes, memory.hicache_mamba_size or 0
+
+
 def build_mamba_host_pool(
     mamba_pool,
     pool_info: DevicePoolInfo,
@@ -1636,14 +1655,7 @@ def build_hybrid_mamba_stack(
         packed_draft_device_pools=params.mtp_draft_device_pools,
     )
     kv_pool = config.root
-    kv_host_size, mamba_host_size = None, 0
-    memory = get_memory()
-    if memory.hicache_size > 0:
-        kv_host_size, mamba_host_size = _split_hicache_size(
-            memory.hicache_size,
-            (kv_pool, mamba_pool),
-            mamba_dtype=memory.hicache_mamba_dtype,
-        )
+    kv_host_size, mamba_host_size = _mamba_host_sizes((kv_pool,), mamba_pool)
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
         kv_bytes = sum(kv_pool.get_kv_size_bytes())
@@ -1712,14 +1724,9 @@ def build_hybrid_mamba_swa_stack(
         + 1
     )
     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
-    kv_host_size, swa_host_size, mamba_host_size = None, None, 0
-    memory = get_memory()
-    if memory.hicache_size > 0:
-        kv_host_size, swa_host_size, mamba_host_size = _split_hicache_size(
-            memory.hicache_size,
-            (full_kv_pool, swa_kv_pool, mamba_pool),
-            mamba_dtype=memory.hicache_mamba_dtype,
-        )
+    kv_host_size, swa_host_size, mamba_host_size = _mamba_host_sizes(
+        (full_kv_pool, swa_kv_pool), mamba_pool
+    )
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,
         full_kv_pool=full_kv_pool,
