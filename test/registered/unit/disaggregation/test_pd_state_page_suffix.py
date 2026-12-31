@@ -160,11 +160,16 @@ class TestPdStatePageSuffixMixedVersions(CustomTestCase):
         full, suffix = self.PAGES, [SUFFIX]
         info = self._info([full, full, suffix, suffix], prefix_len)
 
-        manager = CommonKVManager.__new__(CommonKVManager)
-        manager.kv_args = _kv_args()
-        manager.kv_layout = get_page_state_layout(manager.kv_args)
-        manager.transfer_infos = {}
-        manager._record_transfer_info_locked(7, "peer", info, required_dst_info_num=2)
+        kv_args = _kv_args()
+        manager = SimpleNamespace(
+            _closed_rooms=None,
+            kv_args=kv_args,
+            kv_layout=get_page_state_layout(kv_args),
+            transfer_infos={},
+        )
+        CommonKVManager._record_transfer_info_locked(
+            manager, 7, "peer", info, required_dst_info_num=2
+        )
         self.assertIs(manager.transfer_infos[7]["peer"], info)
 
         prefill_req, prefill_row, _ = _request(PREFILL_PAGES, prefix_len)
@@ -189,10 +194,12 @@ class TestPdStatePageSuffixMixedVersions(CustomTestCase):
 
     def test_decode_offers_no_prefix_to_a_prefill_that_sends_every_page(self):
         def skips(decode_layout, prefill_layout):
-            receiver = CommonKVReceiver.__new__(CommonKVReceiver)
-            receiver.kv_mgr = SimpleNamespace(kv_layout=decode_layout)
-            receiver.prefill_info = SimpleNamespace(kv_layout=prefill_layout)
-            return receiver.skips_cached_state_pages
+            # The property reads the two layouts and nothing else.
+            receiver = SimpleNamespace(
+                kv_mgr=SimpleNamespace(kv_layout=decode_layout),
+                prefill_info=SimpleNamespace(kv_layout=prefill_layout),
+            )
+            return CommonKVReceiver.skips_cached_state_pages.fget(receiver)
 
         self.assertEqual(get_page_state_layout(_kv_args()), PAGE_STATE_SUFFIX_LAYOUT)
         self.assertIsNone(
