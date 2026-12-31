@@ -10,7 +10,6 @@ from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.managers import mm_schedule
@@ -20,7 +19,7 @@ from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -277,7 +276,7 @@ class TestImageDPConsensus(CustomTestCase):
     def test_real_gloo_cache_drift_and_failures(self):
         with tempfile.TemporaryDirectory() as output:
             rendezvous = Path(output) / "rdzv"
-            mp.spawn(_worker, args=(rendezvous, output), nprocs=2, join=True)
+            fork_ranks(_worker, args=(rendezvous, output), nprocs=2)
             rows = [
                 json.loads((Path(output) / f"rank{r}.json").read_text()) for r in [0, 1]
             ]

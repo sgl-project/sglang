@@ -113,13 +113,13 @@ class TestKimiK3PCPVisionDP(CustomTestCase):
                     ),
                 ),
             ):
-                model = kimi_k3.KimiK3ForConditionalGeneration.__new__(
-                    kimi_k3.KimiK3ForConditionalGeneration
+                model = SimpleNamespace(
+                    use_data_parallel=True,
+                    vision_tower=_Tower(),
+                    mm_projector=torch.nn.Identity(),
                 )
-                torch.nn.Module.__init__(model)
-                model.use_data_parallel = True
-                model.vision_tower = _Tower()
-                model.mm_projector = torch.nn.Identity()
+                cls = kimi_k3.KimiK3ForConditionalGeneration
+                model.get_image_dp_group = cls.get_image_dp_group.__get__(model)
                 expected = torch.ones(1, 1)
 
                 def run_dp(*_args, parallel_group, **_kwargs):
@@ -133,7 +133,7 @@ class TestKimiK3PCPVisionDP(CustomTestCase):
                     "sglang.srt.multimodal.mm_utils.run_dp_sharded_vision_model_on_items",
                     run_dp,
                 ):
-                    assert model.get_image_feature([item]) is expected
+                    assert cls.get_image_feature(model, [item]) is expected
 
     def test_replicated_cache_cold_hot_partial_and_empty_chunks(self):
         for rank in range(2):
