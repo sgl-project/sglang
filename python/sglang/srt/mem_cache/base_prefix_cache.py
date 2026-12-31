@@ -617,6 +617,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             return
         kv.mamba_cow_src_index = None
         kv.mamba_needs_clear = False
+        kv.mamba_linker_prefix_len = 0
         if kv.holds_mamba and not scope.had_state_slot:
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator

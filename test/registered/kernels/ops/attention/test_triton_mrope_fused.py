@@ -265,6 +265,8 @@ def test_partial_rotary_boundary_positions_no_oob(
     "head_size,rotary_dim,mrope_section,mrope_interleaved,mrope_interleaved_glm,is_neox_style,dtype",
     [
         (256, 64, [11, 11, 10], True, False, True, torch.bfloat16),
+        (128, 128, [16, 24, 24], True, True, True, torch.float32),
+        (128, 64, [8, 12, 12], True, True, True, torch.float32),
         (128, 128, [16, 24, 24], False, True, False, torch.float32),
         (128, 128, [16, 24, 24], False, True, False, torch.bfloat16),
         (128, 64, [16, 8, 8], False, True, True, torch.float32),

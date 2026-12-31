@@ -26,7 +26,10 @@ from sglang.multimodal_gen.runtime.observability.logging import (  # isort: skip
 globally_suppress_loggers()
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    SamplingParams,
+    quality_allows,
+)
 from sglang.multimodal_gen.runtime.distributed import (
     get_replica_group,
     get_sp_group,
@@ -41,6 +44,9 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a impo
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
     IPC_A2A_MULTI,
     IpcPeerTimeoutError,
+)
+from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+    SdmaTransferError,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
@@ -118,6 +124,9 @@ from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
 from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
     request_gc,
 )
+from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
+    SDMA_FAILURE_EXIT_CODE,
+)
 from sglang.multimodal_gen.runtime.observability.logging import configure_logger
 from sglang.multimodal_gen.runtime.observability.metrics import (
     DiffusionMetrics,
@@ -141,6 +150,9 @@ from sglang.multimodal_gen.runtime.pipelines_core import (
     build_pipeline,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+from sglang.multimodal_gen.runtime.pipelines_core.stages.media_encode import (
+    MediaEncodeStage,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
     initialize_current_platform,
@@ -162,6 +174,9 @@ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     fixed_loading_residency_components,
 )
 from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
+from sglang.multimodal_gen.runtime.utils.device_errors import (
+    FatalDistributedForward as _FatalDistributedForward,
+)
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_out_of_memory_error,
     is_unrecoverable_device_error,
@@ -303,10 +318,6 @@ def _probe_workload_units(req: Req) -> int:
     )
 
 
-class _FatalDistributedForward(SystemExit):
-    """Escape request-level recovery when ranks can no longer run in lockstep."""
-
-
 class _FatalDeviceError(SystemExit):
     """Escape request-level recovery when the device can no longer be trusted."""
 
@@ -371,6 +382,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             max_bytes=budget * 1024**2 if budget is not None else None,
         )
         self.memory_occupation: MemoryOccupationController | None = None
+        self.overlap_image_encoding = (
+            gpus_per_replica == 1
+            and current_platform.is_cuda()
+            and getattr(self.pipeline, "overlap_image_encoding", False)
+        )
         self._async_output_save = (
             server_args.async_output_save
             and self.is_output_rank
@@ -378,6 +394,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         )
         self._deferred_finalize: Callable[[], None] | None = None
         self._deferred_save_stream = None
+        self._media_encode_stage = MediaEncodeStage(device_index=self.local_rank)
         # Set by a scheduler loop that calls release_cache_if_idle(); others
         # keep releasing the allocator cache after every request.
         self.defer_cache_release = False
@@ -969,6 +986,12 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             # this request, before its output is saved or returned
             try:
                 IPC_A2A_MULTI.check_timeout()
+                if torch.version.hip is not None:
+                    from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+                        SDMA_A2A,
+                    )
+
+                    SDMA_A2A.check_timeout()
             except IpcPeerTimeoutError:
                 # a decode that encodes while it decodes (Cosmos 3) has already
                 # written the request's file
@@ -1031,7 +1054,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 output_batch = OutputBatch()
             output_batch.error = str(e)
             output_batch.cancelled = True
+        except _FatalDistributedForward:
+            measure_server_warmup = False
+            raise
         except Exception as e:
+            if SdmaTransferError.caused(e):
+                measure_server_warmup = False
+                raise _FatalDistributedForward(SDMA_FAILURE_EXIT_CODE) from e
             if (
                 forward_failed
                 and is_out_of_memory_error(e)
@@ -1157,7 +1186,16 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # Perf-instrumented requests stay synchronous: their finalize runs a
         # replica-wide all_reduce that must not fire from a second thread.
         return (
-            self._async_output_save
+            (
+                self._async_output_save
+                or (
+                    self.overlap_image_encoding
+                    and req.return_image_bytes
+                    and not req.enable_upscaling
+                    and not req.profile
+                    and quality_allows(req.quality, "lossless")
+                )
+            )
             and not req.is_warmup
             and not req.extra.get("server_internal_prewarm")
             # Realtime chunks of adapters that opt in convert their frames to
@@ -1185,23 +1223,31 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # A dedicated stream, ordered after the producing forward via done_event,
         # keeps the D2H copies and uint8 conversions off the next request's
         # compute stream.
-        device_module = torch.get_device_module()
-        # CUDA's current device is thread-local; executor threads do not inherit
-        # the worker's device selection.
-        with device_module.device(self.local_rank):
+        media_stage = getattr(self, "_media_encode_stage", None)
+        if media_stage is None:
+            media_stage = MediaEncodeStage(device_index=self.local_rank)
+            self._media_encode_stage = media_stage
+
+        def _get_stream(device_module: Any) -> Any:
             if self._deferred_save_stream is None:
                 self._deferred_save_stream = device_module.Stream()
-            stream = self._deferred_save_stream
-            stream.wait_event(done_event)
-            with device_module.stream(stream):
-                self._finalize_output_batch(
-                    output_batch=output_batch,
-                    req=req,
-                    save_output_paths=save_output_paths,
-                    output_metrics=output_metrics,
-                    deferred=True,
-                )
-            stream.synchronize()
+            return self._deferred_save_stream
+
+        media_stage.execute_tail(
+            output_batch,
+            req,
+            finalize_fn=lambda batch, request: self._finalize_output_batch(
+                output_batch=batch,
+                req=request,
+                save_output_paths=save_output_paths,
+                output_metrics=output_metrics,
+                deferred=True,
+            ),
+            done_event=done_event,
+            device_index=self.local_rank,
+            output_metrics=output_metrics,
+            stream_getter=_get_stream,
+        )
 
     def release_cache_if_idle(self) -> float | None:
         """Release the allocator cache once no request has finished for a while.
@@ -1407,10 +1453,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         ):
             return
 
-        if (
-            os.environ.get("SGLANG_DIFFUSION_SYNC_STAGE_PROFILING", "0") == "1"
-            and _device_initialized()
-        ):
+        if envs.SGLANG_DIFFUSION_SYNC_STAGE_PROFILING and _device_initialized():
             _device_module().synchronize()
         start_time = time.perf_counter()
         output_batch.output = [
@@ -1418,10 +1461,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             for output in output_batch.output
         ]
         if output_batch.metrics is not None:
-            if (
-                os.environ.get("SGLANG_DIFFUSION_SYNC_STAGE_PROFILING", "0") == "1"
-                and _device_initialized()
-            ):
+            if envs.SGLANG_DIFFUSION_SYNC_STAGE_PROFILING and _device_initialized():
                 _device_module().synchronize()
             output_batch.metrics.record_stage(
                 "GPUWorker.frame_materialize_for_return",
@@ -1892,9 +1932,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             merged.output = torch.cat(parts.tensor_outputs, dim=0)
         elif parts.list_outputs:
             merged.output = parts.list_outputs
+        if audio_sample_rate is not None:
+            merged.audio_sample_rate = audio_sample_rate
         if parts.tensor_audio:
             merged.audio = torch.cat(parts.tensor_audio, dim=0)
-            merged.audio_sample_rate = audio_sample_rate
         if parts.trajectory_latents:
             merged.trajectory_latents = torch.cat(parts.trajectory_latents, dim=0)
         if parts.noise_preds:
@@ -2618,6 +2659,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._ensure_host_pin_budget()
             self._restore_server_lora()
             self.pipeline.set_lora(
                 lora_nickname,
@@ -2648,6 +2690,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._ensure_host_pin_budget()
             self._restore_server_lora()
             self.pipeline.merge_lora_weights(target, strength)
         finally:
@@ -2671,6 +2714,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             self._update_lora_metrics()
             self._drop_breakable_cuda_graphs("LoRA changed")
         return OutputBatch()
+
+    def _ensure_host_pin_budget(self) -> None:
+        # a merge snapshots device-resident weights against the worker's host pin
+        # budget, which the residency manager owns and the first request creates
+        get_global_component_residency_manager(self.pipeline, self.server_args)
 
     def _drop_breakable_cuda_graphs(self, reason: str) -> None:
         # captured graphs replay the weights and LoRA branches of capture time
@@ -2854,13 +2902,22 @@ def run_scheduler_process(
         logger.exception("Worker %d cannot safely continue: %s", rank, e)
         # CUDA/NCCL teardown can hang on a peer's collective and a broken
         # allocator can fail in cleanup; the HTTP worker monitor rejects new work.
-        os._exit(1)
+        os._exit(SDMA_FAILURE_EXIT_CODE if e.code == SDMA_FAILURE_EXIT_CODE else 1)
     except _oom_exceptions() as _e:
         logger.warning(OOM_MSG)
         raise
     finally:
-        # Clean up resources to speed up shutdown
+        # Drop captured breakable CUDA graphs before destroy_process_group()
+        # so live graph collectives cannot hang teardown; keep no extra local
+        # reference to scheduler.worker past del scheduler.
         if "scheduler" in locals():
+            try:
+                scheduler.worker._drop_breakable_cuda_graphs("scheduler shutdown")
+            except Exception:
+                logger.warning(
+                    "Failed to drop breakable CUDA graphs during scheduler shutdown",
+                    exc_info=True,
+                )
             del scheduler
         gc.collect()
         if _device_initialized():
