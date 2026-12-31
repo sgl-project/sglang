@@ -115,9 +115,8 @@ RUN echo "Cloning ${SG_LANG_BRANCH} from ${SG_LANG_REPO}" && \
 # rebuilds every extension with cargo on first import.
 ENV SGLANG_RUST_BUILD_MODE=never
 
-# Test-only assets for the Rust extension tests: the TreeCore inspection build of the
-# radix-tree extension (rust-ext-build supplies it to the CPU lane), and the gitignored
-# goldens that rust/sglang-mm/tests/test_golden.py reads, which no CI job generates.
+# Test-only: the TreeCore inspection build of the radix-tree extension
+# (rust-ext-build supplies it to the CPU lane).
 RUN cd /sgl-workspace/sglang && \
     SGLANG_CACHE_DIR=/tmp/sglang-rust-cache python3 -c "\
 import shutil, sysconfig; from pathlib import Path; \
@@ -126,8 +125,7 @@ from sglang.srt.mem_cache.rust_tree_core import extension; \
 envs.SGLANG_RUST_BUILD_MODE.set('auto'); \
 built = extension.load_tree_core_extension(inspection=True); \
 shutil.copy2(built.__file__, Path(extension.__file__).with_name('mem_cache_inspection' + sysconfig.get_config_var('EXT_SUFFIX')))" && \
-    rm -rf /tmp/sglang-rust-cache && \
-    python3 rust/sglang-mm/tests/generate_golden.py
+    rm -rf /tmp/sglang-rust-cache
 
 # Install torch_memory_saver for release/resume_memory_occupation ("memory saver").
 # XPU ships no prebuilt wheel: it is built from source against the local oneAPI +

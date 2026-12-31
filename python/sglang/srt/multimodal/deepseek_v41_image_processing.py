@@ -22,8 +22,8 @@ IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 GPU_PLAN_KEY = "dsv41_gpu_plan"
 PACKED_PATCHES_KEY = "dsv41_packed_patches"
 
-# exact 256-entry bf16 table matching patchify_image and the Rust LUT so GPU
-# unpacking stays bit-identical across CUDA and CPU
+# exact 256-entry bf16 table matching patchify_image so GPU unpacking stays
+# bit-identical across CUDA and CPU
 _PACKED_PATCH_LUT_CPU = (
     torch.arange(256, dtype=torch.float32)
     .div_(255)
@@ -176,30 +176,11 @@ def _plan_image_resize(image_width, image_height, args):
     return plan, lh, lw
 
 
-def prepare_image(image, args):
+def prepare_image_gpu(image, args):
     image = to_rgb(image)
     plan, lh, lw = _plan_image_resize(image.width, image.height, args)
-    return np.array(image, dtype=np.uint8), plan, lh, lw
-
-
-def patchify_image_rust(image, args, *, resize_patchify):
-    pixels, plan, lh, lw = prepare_image(image, args)
-    bits = resize_patchify(
-        pixels,
-        (plan["height"], plan["width"]),
-        (plan["resize_h"], plan["resize_w"]),
-        (plan["top"], plan["left"]),
-        plan["patch_size"],
-    )
-    p = plan["patch_size"]
-    h, w = plan["height"] // p, plan["width"] // p
-    patches = torch.from_numpy(bits).view(torch.bfloat16).view(h * w, 3, p, p)
-    return patches, h, w, lh, lw
-
-
-def prepare_image_gpu(image, args):
-    pixels, plan, lh, lw = prepare_image(image, args)
-    return torch.from_numpy(pixels).permute(2, 0, 1).contiguous(), plan, lh, lw
+    pixels = torch.from_numpy(np.array(image, dtype=np.uint8))
+    return pixels.permute(2, 0, 1).contiguous(), plan, lh, lw
 
 
 def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:

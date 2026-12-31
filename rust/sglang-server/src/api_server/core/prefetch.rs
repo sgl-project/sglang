@@ -19,7 +19,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use bytes::Bytes;
-use sglang_mm::common::fetch::{ByteBudget, MediaPolicy, fetch_with_policy};
+use sglang_media_fetch::{ByteBudget, MediaPolicy, fetch_with_policy};
 use tokio::sync::Semaphore;
 
 use crate::api_server::core::metrics::observe_fetch_slot_wait;
@@ -45,12 +45,9 @@ static PERMITS: LazyLock<Arc<Semaphore>> =
 /// (`TokenizerManager._validate_mm_limits`). Unset means no per-modality limit,
 /// as in Python. Python has no fixed item cap, and neither does this.
 ///
-/// The global [`sglang_mm::driver::max_request_bytes`] or a lower processor
-/// limit is enforced while fetching. In `sglang_mm::driver::process` every
-/// source would already be resident.
-/// It bounds buffered media bytes regardless of the item count. The driver
-/// keeps its own byte check as the backstop for callers without a prefetch
-/// layer.
+/// The global [`sglang_media_fetch::max_request_bytes`] or a lower processor
+/// limit is enforced while fetching, so it bounds buffered media bytes
+/// regardless of the item count.
 pub async fn prefetch_all(
     requests: &mut [GenerateRequest],
     modality_limits: &[(String, usize)],

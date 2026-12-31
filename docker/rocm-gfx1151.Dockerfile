@@ -67,7 +67,7 @@ ARG MAX_JOBS=12
 
 WORKDIR /sgl-workspace
 
-# setuptools-rust builds the sglang-mm extension during the pip install below.
+# Rust toolchain for the opt-in Rust server, which compiles on first use.
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
     && rustc --version

@@ -12,7 +12,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from transformers import Qwen2VLImageProcessor, Qwen3VLVideoProcessor
+from transformers import (
+    Qwen2VLImageProcessor,
+    Qwen2VLImageProcessorPil,
+    Qwen3VLVideoProcessor,
+)
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -80,6 +84,10 @@ class TestRustMmGate(CustomTestCase):
         spec = host.resolve_spec()
         self.assertIsNotNone(spec)
         self.assertIsNotNone(spec.video)
+        self.assertEqual(spec.resample, "aten_u8")
+        # `--image-processor-backend pil` resizes with other weights.
+        host._processor.image_processor = Qwen2VLImageProcessorPil(patch_size=16)
+        self.assertEqual(host.resolve_spec().resample, "pil")
 
     def test_qwen3_asr_native_launch_requires_the_resolved_audio_contract(self):
         host = RustMmProcessor.__new__(RustMmProcessor)

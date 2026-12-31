@@ -111,7 +111,6 @@ class TestNativeRustArtifactQualification(unittest.TestCase):
 
     MODULES = (
         "rust_extensions/_server",
-        "rust_extensions/_multimodal",
         "mem_cache/rust_tree_core/mem_cache",
         "mem_cache/rust_tree_core/mem_cache_inspection",
     )

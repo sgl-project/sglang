@@ -1,8 +1,6 @@
 """DeepSeek-V4.1 image preprocessing, preserving raw token IDs for Engram."""
 
 import asyncio
-import logging
-from functools import partial
 from typing import Optional
 
 import msgspec
@@ -22,7 +20,6 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     num_image_tokens,
     patchify_image,
-    patchify_image_rust,
     prepare_image_gpu,
     unpack_patches,
 )
@@ -37,9 +34,6 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 from sglang.srt.runtime_context import get_mm
-from sglang.srt.rust_extensions import load_rust_extension
-
-logger = logging.getLogger(__name__)
 
 
 def _pack_patches(patches: torch.Tensor) -> Optional[torch.Tensor]:
@@ -108,30 +102,13 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
     artifact_modality = Modality.IMAGE
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
-        self.preprocess_backend = "cpu"
-        self.cpu_patchify = patchify_image
-        backend = get_mm().image_processor_backend
-        if backend == "pil":
-            self.preprocess_backend = "cpu"
-        elif envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get():
-            self.preprocess_backend = "gpu"
-        elif backend == "auto":
-            # Resolved before super().__init__(), which fingerprints the backend;
-            # a load failure falls back to PIL, later image errors do not.
-            try:
-                extension = load_rust_extension(
-                    "sglang.srt.rust_extensions._multimodal"
-                )
-                resize_patchify = extension.dsv41.resize_patchify
-            except (ImportError, OSError, RuntimeError, AttributeError) as error:
-                logger.warning(
-                    "V4.1 Rust image processor unavailable; using PIL: %s", error
-                )
-            else:
-                self.preprocess_backend = "rust"
-                self.cpu_patchify = partial(
-                    patchify_image_rust, resize_patchify=resize_patchify
-                )
+        # Resolved before super().__init__(), which fingerprints the backend.
+        self.preprocess_backend = (
+            "gpu"
+            if get_mm().image_processor_backend != "pil"
+            and envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get()
+            else "cpu"
+        )
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
         self.image_token_id = hf_config.image_token_id
         self.mm_tokens = MultimodalSpecialTokens(
@@ -157,17 +134,11 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         return [self._patchify_image(image) for image in images]
 
     def _patchify_image(self, image):
-        plan = None
-        if self.preprocess_backend == "gpu":
-            patches, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
-            h = plan["height"] // plan["patch_size"]
-            w = plan["width"] // plan["patch_size"]
-        else:
-            patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
+        patches, *rest = self._patchify(image)
         if self.keep_mm_features_on_device:
             # Before the next image is prepared, so one host copy is live at a time.
             patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
-        return patches, plan, h, w, lh, lw
+        return patches, *rest
 
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
@@ -237,7 +208,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             pixels, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
             p = plan["patch_size"]
             return pixels, plan, plan["height"] // p, plan["width"] // p, lh, lw
-        patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
+        patches, h, w, lh, lw = patchify_image(image, self.hf_config)
         return patches, None, h, w, lh, lw
 
     def prepare_artifact_batch(
@@ -292,7 +263,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         return artifacts
 
     async def _run_preprocess_and_build_artifact_batch(self, entries):
-        # No processor pool here; the Rust resize releases the GIL.
+        # No processor pool here; the PIL resize releases the GIL.
         return await asyncio.to_thread(self._prepare_artifacts, entries)
 
     def _uses_artifact_cache(self, image_data) -> bool:

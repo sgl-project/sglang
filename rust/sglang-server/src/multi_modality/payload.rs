@@ -5,7 +5,7 @@
 //! layer's prefetch and this walk disagree.
 
 use bytes::Bytes;
-use sglang_mm::common::fetch::{ByteBudget, fetch_bytes_budgeted};
+use sglang_media_fetch::{ByteBudget, fetch_bytes_budgeted};
 
 use crate::message::multimodal::{MediaHints, MmItem};
 use crate::message::request::MmData;
@@ -37,7 +37,7 @@ pub fn resolve_media_work(
 }
 
 pub(crate) fn effective_byte_limit(limit: Option<u64>) -> Result<u64, MediaError> {
-    let server_limit = sglang_mm::driver::max_request_bytes().map_err(MediaError::Server)?;
+    let server_limit = sglang_media_fetch::max_request_bytes().map_err(MediaError::Server)?;
     Ok(limit.unwrap_or(server_limit).min(server_limit))
 }
 
@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn public_media_budget_cannot_exceed_server_limit() {
-        let server_limit = sglang_mm::driver::max_request_bytes().unwrap();
+        let server_limit = sglang_media_fetch::max_request_bytes().unwrap();
         if server_limit == u64::MAX {
             return;
         }

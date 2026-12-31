@@ -12,42 +12,23 @@ shopt -s nullglob
 # module would silently shift the archive layout.
 rm -rf rust-ext-staging
 built=()
-# Same suffix set across modules, or one ABI's Rust-server tests silently skip.
 expected_suffixes=""
-mkdir -p rust-ext-staging/rust_extensions
-for module in server multimodal; do
-    found=(python/sglang/srt/rust_extensions/_"${module}"*.so)
+for module in rust_extensions/_server mem_cache/rust_tree_core/mem_cache{,_inspection}; do
+    found=(python/sglang/srt/"${module}".*.so)
     if [ ${#found[@]} -eq 0 ]; then
         echo "::error::no extension module found for ${module}"
         exit 1
     fi
-    suffixes=$(printf '%s\n' "${found[@]##*/_${module}}" | sort)
-    if [ -z "${expected_suffixes}" ]; then
-        expected_suffixes="${suffixes}"
-    elif [ "${suffixes}" != "${expected_suffixes}" ]; then
-        echo "::error::extension modules for ${module} do not match server's interpreter set"
+    # Same suffix set across modules, or one ABI's Rust-server tests silently skip.
+    suffixes=$(printf '%s\n' "${found[@]#*.}" | sort)
+    expected_suffixes="${expected_suffixes:-${suffixes}}"
+    if [ "${suffixes}" != "${expected_suffixes}" ]; then
+        echo "::error::extension modules for ${module} do not match the server's interpreter set"
         printf 'have:\n%s\nwant:\n%s\n' "${suffixes}" "${expected_suffixes}"
         exit 1
     fi
-    cp "${found[@]}" rust-ext-staging/rust_extensions/
+    install -Dt "rust-ext-staging/${module%/*}" "${found[@]}"
     built+=("${found[@]}")
-done
-
-mkdir -p rust-ext-staging/mem_cache/rust_tree_core
-for module in mem_cache mem_cache_inspection; do
-    tree_core=(python/sglang/srt/mem_cache/rust_tree_core/"${module}".*.so)
-    if [ ${#tree_core[@]} -eq 0 ]; then
-        echo "::error::no Rust TreeCore ${module} extension module found"
-        exit 1
-    fi
-    tree_core_suffixes=$(printf '%s\n' "${tree_core[@]##*/${module}}" | sort)
-    if [ "${tree_core_suffixes}" != "${expected_suffixes}" ]; then
-        echo "::error::Rust TreeCore ${module} extension does not match the interpreter set"
-        printf 'have:\n%s\nwant:\n%s\n' "${tree_core_suffixes}" "${expected_suffixes}"
-        exit 1
-    fi
-    cp "${tree_core[@]}" rust-ext-staging/mem_cache/rust_tree_core/
-    built+=("${tree_core[@]}")
 done
 max_allowed="${MAX_GLIBC:-}"
 [ -n "${max_allowed}" ] || exit 0

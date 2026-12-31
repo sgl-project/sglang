@@ -220,5 +220,5 @@ Parity must not cost throughput.
   time, and Python falls back to decode-and-retokenize when its own
   placeholder count disagrees. The fixture records what Python finally
   produced.
-- A test image set limited to PNG hides decoder differences; `sglang-mm`'s JPEG
+- A test image set limited to PNG hides decoder differences; a Rust JPEG decode
   mismatch went unnoticed that way. Keep JPEG in every family's cases.

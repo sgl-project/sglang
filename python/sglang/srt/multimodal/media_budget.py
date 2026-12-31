@@ -8,7 +8,7 @@ from contextvars import ContextVar, copy_context
 from threading import Lock
 from typing import Any, Callable, Optional
 
-# same encoded ingress allowance as sglang-mm's MAX_REQUEST_BYTES
+# same encoded ingress allowance as sglang-media-fetch's DEFAULT_MAX_REQUEST_BYTES
 MAX_REQUEST_BYTES = 1280 << 20
 
 

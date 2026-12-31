@@ -198,7 +198,7 @@ ARG GITHUB_ARTIFACTORY
 
 WORKDIR /sgl-workspace
 
-# Rust toolchain for setuptools-rust extensions (sglang-mm, sglang-server).
+# Rust toolchain for setuptools-rust extensions.
 # Requires >= 1.85 (edition 2024). Inherited by framework via FROM torch_deps.
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
@@ -217,11 +217,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     # --no-deps prevents uv from pulling torch from default PyPI
     && uv pip install sglang-kernel==${SGL_KERNEL_VERSION} ${KERNEL_INDEX} --reinstall --no-deps
 
-# Copy the dependency spec, Rust extension sources, and shared API types.
-# Split from the pip install so changes to these build inputs invalidate the
-# dependency layer, while unrelated Python source changes do not.
+# Copy the dependency spec. Split from the pip install so a change to it
+# invalidates the dependency layer, while unrelated Python source changes do not.
 COPY python/pyproject.toml /tmp/sglang_deps/python/pyproject.toml
-COPY rust/sglang-mm        /tmp/sglang_deps/rust/sglang-mm
 
 # Install sglang dependencies (torch, transformers, etc.).
 # Generate constraints.txt to prevent reinstalling these deps in later stages.
@@ -591,7 +589,7 @@ COPY docker/configs/.zshrc /root/.zshrc
 # libtasn1-6:      CVE-2025-13151
 # dpkg:            CVE-2025-6297
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --upgrade "urllib3>=2.6.3" "pillow>=12.1.1"
+    uv pip install --upgrade "urllib3>=2.6.3" "pillow>=12.1.1,<13"
 RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
     apt-get update && apt-get install -y --only-upgrade \
     binutils binutils-common binutils-x86-64-linux-gnu libbinutils \

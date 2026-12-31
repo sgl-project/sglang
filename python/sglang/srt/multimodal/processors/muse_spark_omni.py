@@ -38,7 +38,7 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
-from sglang.srt.runtime_context import get_mm, get_model
+from sglang.srt.runtime_context import get_model
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
@@ -71,7 +71,6 @@ class PreprocessConfig:
     frame_factor: int = 2
     max_tokens_per_frame: int = 144
     timestamp_format: str = "Time: {s:.1f}s"
-    use_rust_resize: bool = True
     use_gpu_preprocess: bool = False
 
     @property
@@ -205,28 +204,12 @@ def _normalization_lut(mean: tuple, std: tuple) -> np.ndarray:
     ).numpy()
 
 
-@lru_cache(maxsize=1)
-def _rust_resize():
-    from sglang.srt.rust_extensions import load_rust_extension
-
-    try:
-        return load_rust_extension(
-            "sglang.srt.rust_extensions._multimodal", mode="never"
-        ).common.resize_rgb
-    except (ImportError, OSError, AttributeError, RuntimeError) as exc:
-        # RuntimeError covers an unusable Rust toolchain: the loader wraps the
-        # OSError from probing cargo, so mode="never" still raises here.
-        logger.debug("Muse Rust resize unavailable; using Pillow: %s", exc)
-        return None
-
-
 def _resize_and_normalize(
     image: Any,
     target_h: int,
     target_w: int,
     mean: tuple[float, float, float],
     std: tuple[float, float, float],
-    use_rust_resize: bool = True,
     use_gpu_preprocess: bool = False,
 ) -> torch.Tensor:
     if use_gpu_preprocess:
@@ -240,15 +223,7 @@ def _resize_and_normalize(
     else:
         value = _image_to_uint8(image)
         pil_image = Image.fromarray(value.permute(1, 2, 0).numpy())
-    rust_resize = _rust_resize() if use_rust_resize else None
-    if rust_resize is not None:
-        array = np.asarray(pil_image)
-        resized = rust_resize(array, target_w, target_h, "pil_lanczos")
-        array = resized.reshape(target_h, target_w, 3)
-    else:
-        array = np.asarray(
-            pil_image.resize((target_w, target_h), Image.Resampling.LANCZOS)
-        )
+    array = np.asarray(pil_image.resize((target_w, target_h), Image.Resampling.LANCZOS))
     lut = _normalization_lut(tuple(mean), tuple(std))
     # A lookup avoids full-image float conversion and three arithmetic passes.
     normalized = np.empty((3, target_h, target_w), dtype=np.float32)
@@ -278,7 +253,6 @@ def preprocess_image(image: Any, config: PreprocessConfig) -> tuple[torch.Tensor
             target_w,
             config.image_mean,
             config.image_std,
-            config.use_rust_resize,
             config.use_gpu_preprocess,
         ),
         token_count,
@@ -406,7 +380,6 @@ def preprocess_video(video: Any, config: PreprocessConfig) -> VideoFeatures:
                 target_w,
                 config.image_mean,
                 config.image_std,
-                config.use_rust_resize,
                 config.use_gpu_preprocess,
             )
             for frame in frames
@@ -449,7 +422,6 @@ def _load_video_processor_config(
 
 def make_preprocess_config(vision) -> PreprocessConfig:
     return PreprocessConfig(
-        use_rust_resize=get_mm().image_processor_backend != "pil",
         patch_size=vision.patch_size,
         patch_temporal=vision.patch_temporal,
         downsample_factor=vision.merge_size,
