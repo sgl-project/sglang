@@ -902,6 +902,47 @@ class TestEagleConfigurator(CustomTestCase):
             available,
         )
 
+    def test_sdsa_draft_is_not_charged_index_keys(self):
+        """An SDSA target keeps index keys per layer; the dense draft pool has none."""
+        num_layers = 32
+        draft_num_layers = 2
+        tp_size = 8
+        total_kv_heads = 8
+        index_head_dim = 128
+        index_bytes = index_head_dim * KV_SIZE
+
+        def num_kv_heads(tensor_parallel_size, dcp_size=1):
+            return total_kv_heads // (tensor_parallel_size // dcp_size)
+
+        for dcp_size in (1, 4):
+            with self.subTest(dcp_size=dcp_size):
+                mr = _make_model_runner(self, num_layers=num_layers)
+                mr.model_config.get_num_kv_heads = num_kv_heads
+                mr.spec_algorithm.is_eagle.return_value = True
+                mr.spec_algorithm.is_standalone.return_value = False
+                mr.spec_algorithm.is_none.return_value = False
+                mr.spec_aux_config.eagle_draft_num_layers = draft_num_layers
+
+                with (
+                    patch(
+                        "sglang.srt.configs.nemotron_shortcut.sdsa_index_head_dim",
+                        return_value=index_head_dim,
+                    ),
+                    mock_cpu_env(tp_size=tp_size),
+                    get_parallel().override(attn_dcp_size=dcp_size),
+                ):
+                    cfg = _make_configurator(mr)
+
+                mc = mr.model_config
+                head_bytes = (mc.head_dim + mc.v_head_dim) * KV_SIZE
+                target_kv = num_kv_heads(tp_size, dcp_size) * head_bytes * num_layers
+                target_index = index_bytes * num_layers * dcp_size
+                draft_kv = num_kv_heads(tp_size) * head_bytes * draft_num_layers
+                self.assertEqual(
+                    cfg._cell_size,
+                    target_kv + target_index + draft_kv * dcp_size,
+                )
+
     def test_int8_draft_reserves_the_packed_record(self):
         """An INT8 target and draft reserve packed rows and INT8 indexers."""
         import torch

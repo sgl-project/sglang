@@ -500,10 +500,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     # Under DCP a non-DSA draft pool spans the allocator's widened
                     # ids (KVCacheConfigurator.loc_space_scale) but keeps its KV
                     # heads unreplicated (ModelConfig.get_num_kv_heads).
-                    draft_cell_size = (
-                        self._compute_cell_size(kvc, num_layers, dcp_size=1)
-                        if dcp_size > 1
-                        else self._cell_size
+                    # The draft's attention is dense: no SDSA index keys.
+                    draft_cell_size = self._compute_cell_size(
+                        kvc, num_layers, dcp_size=1, include_sdsa_index=False
                     )
                     draft_kv_size = int(
                         draft_cell_size * draft_num_layers / int(num_layers)
@@ -548,6 +547,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         kvc: KVCacheConfigurator,
         num_layers: int,
         dcp_size: Optional[int] = None,
+        include_sdsa_index: bool = True,
     ) -> int:
         """Compute per-token KV cache cost in bytes.
 
@@ -788,9 +788,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             num_layers=num_layers,
             kv_shard_size=kvc.kv_shard_size,
         )
-        cell_size += self._compute_sdsa_cell_size(
-            hf_config=model_config.hf_config, num_layers=num_layers
-        )
+        if include_sdsa_index:
+            cell_size += self._compute_sdsa_cell_size(
+                hf_config=model_config.hf_config, num_layers=num_layers
+            )
         return cell_size
 
     @staticmethod
