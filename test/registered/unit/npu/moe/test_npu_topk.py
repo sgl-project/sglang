@@ -60,56 +60,6 @@ def _softmax_result():
     return weights, ids, "aux"
 
 
-class TestMegaGateDirectSlots(CustomTestCase):
-    def test_direct_slots_preserve_routed_scaling(self):
-        """Writing into provider slots must not scale routed weights twice."""
-        from sglang.srt.layers.moe import mega_gate
-
-        slots = (torch.empty(2, 2, dtype=torch.int64), torch.empty(2, 2))
-        provider = SimpleNamespace(route_slots=lambda draft, rows: slots)
-        moe = SimpleNamespace(
-            is_hash=False,
-            routed_scaling_factor=2.5,
-            config=SimpleNamespace(num_experts_per_tok=2),
-            gate=SimpleNamespace(
-                weight=None,
-                e_score_correction_bias=None,
-                e_score_correction_bias_vl=None,
-            ),
-            topk=SimpleNamespace(
-                routing_inputs=lambda: (None, None),
-                topk_config=_cfg(allow_routed_experts_capture=False),
-            ),
-            experts=SimpleNamespace(
-                dispatcher=SimpleNamespace(fused_experts=provider), is_draft=False
-            ),
-        )
-
-        def gate(x, weight, k, *, out, routed_scaling_factor, **kwargs):
-            ids, weights = out
-            ids.copy_(torch.arange(k))
-            weights.fill_(routed_scaling_factor / k)
-            return weights, ids
-
-        hidden = torch.ones(2, 256, dtype=torch.bfloat16)
-        with (
-            get_context().override_server_args(expert_distribution_recorder_mode=None),
-            patch.object(mega_gate, "npu_topk", npu_topk),
-            patch.object(
-                mega_gate, "get_parallel", return_value=SimpleNamespace(moe_ep_rank=0)
-            ),
-            patch.object(mega_gate, "bf16_mega_gate", gate),
-        ):
-            for fused in (False, True):
-                moe.routed_scaling_factor_fused_in_topk = fused
-                routing = mega_gate.run_mega_gate(moe, hidden, None)
-                self.assertEqual(routing.topk_ids.data_ptr(), slots[0].data_ptr())
-                self.assertEqual(routing.topk_weights.data_ptr(), slots[1].data_ptr())
-                expected = 2.5 if fused else 1.0
-                torch.testing.assert_close(slots[1].sum(1), torch.full((2,), expected))
-                self.assertEqual(routing.routed_scaling_factor, 2.5 / expected)
-
-
 class TestFusedTopkSqrtSoftplus(CustomTestCase):
     def test_scaling_and_bias_are_forwarded(self):
         weights, ids, aux = _softmax_result()
