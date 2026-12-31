@@ -13,6 +13,7 @@ from PIL import Image
 from torch import nn
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.sample.magi2 import MAGI2_NEGATIVE_PROMPT
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     cached_encoder_call,
@@ -1011,6 +1012,19 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                 )
         return payload["features"].to(device) if use_host else payload["features"]
 
+    def _refiner_text(self, prompt, config, device, group):
+        # Preview conditions on raw text without Base's media template.
+        kwargs = config.text_encoder_configs[0].arch_config.tokenizer_kwargs
+        return {
+            key: self._encode_inputs(
+                self.tokenizer.tokenizer([text], **kwargs), 0, device, group=group
+            )
+            for key, text in (
+                ("magi2_refiner_prompt", prompt),
+                ("magi2_refiner_negative", MAGI2_NEGATIVE_PROMPT),
+            )
+        }
+
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         group = get_tp_sp_group()
         rank = group.rank_in_group
@@ -1053,6 +1067,12 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                                 is_exact=(quality == "exact"),
                                 group=group,
                             )
+                        payload = {"mode": "done", "features": features}
+                        if batch.extra.get("magi2_enable_refiner"):
+                            config = server_args.pipeline_config
+                            payload.update(
+                                self._refiner_text(batch.prompt, config, device, group)
+                            )
                     except _AlreadySyncedRankError as synced:
                         raise synced.original from None
                     except Exception as exc:
@@ -1061,7 +1081,6 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                                 make_rank_error_payload(exc), src=0
                             )
                         raise
-                    payload = {"mode": "done", "features": features}
                     if group.world_size > 1:
                         group.broadcast_tensor_dict(payload, src=0)
                 else:
@@ -1106,6 +1125,9 @@ class Magi2BaseTextEncodingStage(PipelineStage):
             if prefetcher is not None:
                 prefetcher.close()
 
+        if batch.extra.get("magi2_enable_refiner"):
+            for key in ("magi2_refiner_prompt", "magi2_refiner_negative"):
+                batch.extra[key] = payload[key]
         batch.prompt_embeds = [payload["features"]]
         batch.do_classifier_free_guidance = False
         return batch

@@ -257,7 +257,7 @@ class Magi2PipelineConfig(PipelineConfig):
 
 @dataclass
 class Magi2BasePipelineConfig(PipelineConfig):
-    """Single-stage MAGI-2 joint audio-video generation with optional media conditioning."""
+    """MAGI-2 Base with optional media conditioning and a video-only refiner."""
 
     task_type: ModelTaskType = ModelTaskType.TI2V
     skip_input_image_preprocess: bool = True
@@ -266,11 +266,15 @@ class Magi2BasePipelineConfig(PipelineConfig):
         "text_encoder",
         "tokenizer",
         "transformer",
+        "transformer_2",
         "vae",
         "turbo_vae",
         "audio_vae",
     )
     dit_config: Magi2BaseConfig = field(default_factory=Magi2BaseConfig)
+    refiner_dit_config: Magi2RefinerConfig = field(default_factory=Magi2RefinerConfig)
+    refiner_flow_shift: float = Magi2PipelineConfig.refiner_flow_shift
+    refiner_renoise_index: int = Magi2PipelineConfig.refiner_renoise_index
     dit_precision: str = "bf16"
     vae_config: Magi2VideoVAEConfig = field(default_factory=Magi2VideoVAEConfig)
     audio_vae_precision: str = "fp32"
@@ -318,6 +322,10 @@ class Magi2BasePipelineConfig(PipelineConfig):
         super().validate_server_args(server_args)
         from sglang.multimodal_gen.runtime.platforms import current_platform
 
+        if server_args.component_paths.get("transformer_2") and (
+            current_platform.is_npu() or server_args.tp_size != 1
+        ):
+            raise ValueError("MAGI-2 Preview Refiner requires a GPU and TP=1")
         if current_platform.is_npu():
             for component in ("text_encoder", "vae", "turbo_vae", "audio_vae"):
                 if server_args.explicit_residency_mode(component) is None:

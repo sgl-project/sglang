@@ -13,7 +13,13 @@ import torch
 import torch.nn.functional as F
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.configs.sample.magi2 import base_decoded_frames
+from sglang.multimodal_gen.configs.sample.magi2 import (
+    MAGI2_BASE_SIZES,
+    MAGI2_PREVIEW_FPS,
+    MAGI2_REFINED_SIZE,
+    Magi2BaseSamplingParams,
+    base_decoded_frames,
+)
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
@@ -47,6 +53,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_rollout import (
     Magi2BaseRollout,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.denoising import (
+    Magi2StageHandoffStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.packed_sequence import (
     grid_coords,
@@ -124,6 +133,48 @@ class Magi2EulerScheduler:
                 else (self.audio[i] - self.audio[i + 1]).to(audio.device)
             )
         return video - v_video * dt_v, audio - v_audio * dt_a
+
+
+class Magi2BaseRefinerInputStage(PipelineStage):
+    """Select the Base grid before encoding the first frame and references."""
+
+    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        refine = (batch.width, batch.height) == MAGI2_REFINED_SIZE
+        batch.extra["magi2_enable_refiner"] = refine
+        if refine:
+            batch.extra["magi2_output_frames"] = batch.num_frames
+            batch.width, batch.height = MAGI2_BASE_SIZES["540p"]["16:9"]
+            batch.fps = MAGI2_PREVIEW_FPS
+            batch.num_frames = Magi2BaseSamplingParams._aligned_frames(
+                batch.num_frames / 2, batch.fps
+            )
+        return batch
+
+
+class Magi2BaseRefinerHandoffStage(Magi2StageHandoffStage):
+    """Convert the Base CTHW latent to the Preview refiner's packed rows."""
+
+    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        if not batch.extra["magi2_enable_refiner"]:
+            return batch
+        batch.width, batch.height = MAGI2_REFINED_SIZE
+        batch.num_frames = batch.extra.pop("magi2_output_frames")
+        batch.extra["magi2_preview_grid"] = batch.latents.shape[1:]
+        arch = server_args.pipeline_config.refiner_dit_config.arch_config
+        _, sy, sx = arch.vae_stride
+        batch.extra["magi2_refiner_grid"] = (
+            2 * batch.latents.shape[1] - 1,
+            math.ceil(batch.height / sy),
+            math.ceil(batch.width / sx),
+        )
+        batch.latents = batch.latents.movedim(0, -1).flatten(0, 2)
+        batch.generator = _generator(
+            _request_seed(batch), "refiner", batch.latents.device
+        )
+        batch.prompt_embeds = [batch.extra.pop("magi2_refiner_prompt")]
+        batch.negative_prompt_embeds = [batch.extra.pop("magi2_refiner_negative")]
+        batch.do_classifier_free_guidance = True
+        return super().forward(batch, server_args)
 
 
 class Magi2BasePreparationStage(PipelineStage):

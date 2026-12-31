@@ -152,7 +152,7 @@ class Magi2StageHandoffStage(PipelineStage):
 
         config = server_args.pipeline_config
         device = get_local_torch_device()
-        arch = config.dit_config.arch_config
+        arch = config.refiner_dit_config.arch_config
         frames, height, width = batch.extra["magi2_preview_grid"]
         target_frames, target_height, target_width = batch.extra["magi2_refiner_grid"]
 
@@ -274,9 +274,9 @@ class Magi2DenoisingStage(DenoisingStage):
         )
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
-        _reject_unsupported_overrides(batch)
         if self.refiner_only and not batch.extra["magi2_enable_refiner"]:
             return batch
+        _reject_unsupported_overrides(batch)
         # The request's quality tier reaches the DiT through the forward context.
         with (
             self._offload_for_torch_compile_warmup(batch),
@@ -289,7 +289,9 @@ class Magi2DenoisingStage(DenoisingStage):
     def _denoise(self, batch: Req, server_args: ServerArgs) -> Req:
         device = get_local_torch_device()
         video_scale, audio_scale, skimmed_scale = self._scales(batch)
-        use_guidance = server_args.pipeline_config.should_use_guidance
+        use_guidance = server_args.pipeline_config.should_use_guidance or (
+            self.refiner_only and batch.do_classifier_free_guidance
+        )
 
         layout = batch.extra["magi2_layout"]
         coords = batch.extra["magi2_coords"]

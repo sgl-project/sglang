@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-stage MAGI-2 audio-video generation with optional first frame and references."""
+"""MAGI-2 audio-video generation with optional Preview refinement at 1080p."""
 
 from sglang.multimodal_gen.configs.pipeline_configs.magi2 import Magi2BasePipelineConfig
 from sglang.multimodal_gen.configs.sample.magi2 import Magi2BaseSamplingParams
@@ -14,10 +14,15 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae impor
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import (
     Magi2BaseDiTLoader,
+    Magi2RefinerDiTLoader,
 )
 from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
+    Magi2DenoisingStage,
+    Magi2PackingStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_decoding import (
     Magi2BaseDecodingStage,
@@ -25,6 +30,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_denoising import (
     Magi2BaseDenoisingStage,
     Magi2BasePreparationStage,
+    Magi2BaseRefinerHandoffStage,
+    Magi2BaseRefinerInputStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_encoding import (
     Magi2BaseTextEncodingStage,
@@ -47,14 +54,15 @@ class Magi2BasePipeline(ComposedPipelineBase):
         "turbo_vae": Magi2BaseTurboLoader,
         "audio_vae": Magi2EarLoader,
         "transformer": Magi2BaseDiTLoader,
+        "transformer_2": Magi2RefinerDiTLoader,
     }
-    _required_config_modules = list(component_loaders)
+    _required_config_modules = [k for k in component_loaders if k != "transformer_2"]
 
     def _load_config(self):
         self.model_path = maybe_download_model(
             self.model_path, revision=self.server_args.revision
         )
-        return {
+        model_index = {
             "_class_name": self.pipeline_name,
             "_diffusers_version": "0.38.0",
             "tokenizer": ["transformers", "AutoProcessor"],
@@ -64,6 +72,10 @@ class Magi2BasePipeline(ComposedPipelineBase):
             "audio_vae": ["diffusers", "Magi2EarVAE"],
             "transformer": ["diffusers", "Magi2BaseDiT"],
         }
+        if self.server_args.component_paths.get("transformer_2"):
+            model_index["transformer_2"] = ["diffusers", "Magi2RefinerDiT"]
+            self.required_config_modules.append("transformer_2")
+        return model_index
 
     def _resolve_component_path(self, server_args, module_name, load_module_name):
         folder = {
@@ -74,6 +86,9 @@ class Magi2BasePipeline(ComposedPipelineBase):
         return super()._resolve_component_path(server_args, module_name, folder)
 
     def create_pipeline_stages(self, server_args):
+        refiner = self.get_module("transformer_2")
+        if refiner is not None:
+            self.add_stage(Magi2BaseRefinerInputStage())
         text_stage = Magi2BaseTextEncodingStage(
             text_encoder=self.get_module("text_encoder"),
             tokenizer=self.get_module("tokenizer"),
@@ -92,6 +107,19 @@ class Magi2BasePipeline(ComposedPipelineBase):
                 transformer=self.get_module("transformer"), pipeline=self
             )
         )
+        if refiner is not None:
+            self.add_stage(Magi2BaseRefinerHandoffStage())
+            self.add_stage(
+                Magi2PackingStage(grid_key="magi2_refiner_grid", refiner_only=True)
+            )
+            self.add_stage(
+                Magi2DenoisingStage(
+                    transformer=refiner,
+                    pipeline=self,
+                    guidance_key="refiner",
+                    refiner_only=True,
+                )
+            )
         self.add_stage(
             Magi2BaseDecodingStage(
                 turbo_vae=self.get_module("turbo_vae"),
