@@ -124,7 +124,12 @@ from sglang.srt.layers.quantization.utils import (
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_platform
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_model,
+    get_parallel,
+    get_platform,
+)
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
@@ -516,18 +521,6 @@ class Fp8Config(QuantizationConfig):
                     NPUMXFP8LinearMethod,
                 )
 
-                if self.is_checkpoint_fp8_serialized and is_npu_arch35():
-                    from sglang.srt.layers.quantization.modelslim.modelslim import (
-                        ModelSlimLinearMethod,
-                    )
-                    from sglang.srt.layers.quantization.modelslim.schemes import (
-                        ModelSlimMXFP8Scheme,
-                    )
-
-                    layer.scheme = ModelSlimMXFP8Scheme(scale_name="weight_scale_inv")
-                    # Retain native TP loading without changing other ModelSlim layers.
-                    layer.scheme.requires_weight_loader_v2 = True
-                    return ModelSlimLinearMethod(self)
                 return NPUMXFP8LinearMethod(self)
             if (
                 _is_xpu
@@ -554,8 +547,11 @@ class Fp8Config(QuantizationConfig):
             if is_npu() and self.use_mxfp8:
                 from sglang.srt.hardware_backend.npu.quantization.online_moe_methods import (
                     NPUMXFP8OnlineMoEMethod,
+                    NPUMXFP8SerializedMoEMethod,
                 )
 
+                if self.is_checkpoint_fp8_serialized:
+                    return NPUMXFP8SerializedMoEMethod(self)
                 return NPUMXFP8OnlineMoEMethod(self)
 
             if (
@@ -593,6 +589,13 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return Mxfp8CuteDslMoEMethod(self)
+
+            if _is_sail and self.is_fp4_experts and get_moe_a2a_backend().is_megamoe():
+                from sglang.srt.hardware_backend.sail.quantization.mixed_fp8 import (
+                    SailFp8MoEMethod,
+                )
+
+                return SailFp8MoEMethod(self)
 
             fp8_method = Fp8MoEMethod(self)
 

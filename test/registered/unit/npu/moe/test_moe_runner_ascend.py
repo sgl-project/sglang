@@ -1,7 +1,5 @@
 """Unit tests for sglang.srt.layers.moe.moe_runner.ascend."""
 
-import sys
-import types
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -21,7 +19,6 @@ maybe_stub_npu()
 
 import sglang.srt.layers.quantization  # noqa: F401,E402  (circular import guard)
 from sglang.srt.layers.moe.moe_runner import ascend as ma  # noqa: E402
-from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig  # noqa: E402
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (  # noqa: E402
     _AllGatherState,
     _AllToAllVState,
@@ -32,6 +29,113 @@ from sglang.srt.layers.moe.utils import MoeRunnerBackend  # noqa: E402
 def _ns(**attrs: Any) -> Any:
     """A namespace stand-in for the dispatch output / config payloads."""
     return SimpleNamespace(**attrs)
+
+
+class TestSerializedMXFP8MoE(CustomTestCase):
+    def test_serialized_expert_scale_loading(self):
+        """Gate, up and down scales must retain their expert and block order."""
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
+        )
+        from sglang.srt.runtime_context import SpawnRanks, create_context, use_context
+        from sglang.srt.server_args import ServerArgs
+
+        args = ServerArgs(model_path="dummy", device="npu", moe_runner_backend="ascend")
+        ctx = create_context(args, role="test", ranks=SpawnRanks(world_rank=0))
+        with use_context(ctx):
+            config = Fp8Config.from_config(
+                {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
+            )
+            with patch("sglang.srt.layers.quantization.fp8.is_npu", return_value=True):
+                layer = FusedMoE(
+                    num_experts=2,
+                    hidden_size=128,
+                    intermediate_size=64,
+                    layer_id=0,
+                    top_k=1,
+                    params_dtype=torch.bfloat16,
+                    quant_config=config,
+                )
+            gate = (torch.arange(512) % 127).reshape(2, 64, 4).to(torch.uint8)
+            up = gate + 31
+            down = gate.reshape(2, 128, 2) + 67
+            for expert in (1, 0):
+                for shard, name, values in (
+                    ("w1", "w13_weight_scale_inv", gate),
+                    ("w3", "w13_weight_scale_inv", up),
+                    ("w2", "w2_weight_scale_inv", down),
+                ):
+                    param = layer.get_parameter(name)
+                    param.weight_loader(param, values[expert], name, shard, expert)
+            with patch("sglang.srt.layers.quantization.unquant._is_npu", True):
+                layer.quant_method.process_weights_after_loading(layer)
+
+            expected = torch.cat((gate, up), dim=1)
+            torch.testing.assert_close(layer.w13_weight_scale[:, 0], expected[:, :, :2])
+            torch.testing.assert_close(layer.w13_weight_scale[:, 1], expected[:, :, 2:])
+            torch.testing.assert_close(layer.w2_weight_scale[:, 0], down)
+            self.assertIn(
+                "packed Ascend MXFP8", _unsupported_derived_weight_cache_error(layer)
+            )
+
+
+class TestMXFP8Activation(CustomTestCase):
+    def test_fused_gmm1_requires_plain_gated_silu(self):
+        kernel = ma.NPUMXFP8MoEMethod("w13")
+        self.assertTrue(ma._uses_fused_gmm1(kernel, ma.MoeRunnerConfig()))
+        for overrides in (
+            {"activation": "gelu"},
+            {"is_gated": False},
+            {"gemm1_alpha": 1.702},
+            {"gemm1_beta": 1.0},
+            {"gemm1_clamp_limit": 7.0},
+        ):
+            with self.subTest(**overrides):
+                config = ma.MoeRunnerConfig(**overrides)
+                self.assertFalse(ma._uses_fused_gmm1(kernel, config))
+
+    def test_split_swiglu_oai_keeps_alpha_and_clamp(self):
+        """The plain fused SwiGLU would discard MiniMax's alpha and clamp."""
+        kernel = ma.NPUMXFP8MoEMethod("w13")
+        config = ma.MoeRunnerConfig(
+            layer=_ns(w13_kernel=kernel, w2_kernel=ma.NPUMXFP8MoEMethod("w2")),
+            gemm1_alpha=1.702,
+            gemm1_beta=1.0,
+            gemm1_clamp_limit=7.0,
+            gate_up_interleaved=False,
+        )
+        self.assertFalse(ma._uses_fused_gmm1(kernel, config))
+        backend = _ns(is_deepep=lambda: False, is_ascend_ops=lambda: False)
+        with patch.object(ma, "get_moe_a2a_backend", return_value=backend):
+            activation = ma.AscendRunnerCore(config).activation
+        self.assertIsInstance(activation, ma.NPUSwigluDeepEPKernel)
+        self.assertEqual((activation.alpha, activation.limit), (1.702, 7.0))
+        self.assertFalse(activation.need_quant)
+
+    def test_w2_quantizes_bf16_and_pairs_odd_scales_per_token(self):
+        from sglang.srt.hardware_backend.npu.moe.routing import normalize_mxfp_scale
+        from sglang.srt.hardware_backend.npu.quantization import moe_methods
+
+        kernel = ma.NPUMXFP8MoEMethod("w2")
+        x = torch.ones(2, 96, dtype=torch.bfloat16)
+        quantized = x.to(torch.float8_e4m3fn)
+        scales = torch.arange(1, 7, dtype=torch.uint8).view(2, 3)
+
+        def inspect_gmm_inputs(info, prefix, inputs, *args, per_token_scale, **kwargs):
+            self.assertIs(inputs, quantized)
+            return per_token_scale[0]
+
+        quant_ops = _ns(dynamic_mx_quant=MagicMock(return_value=(quantized, scales)))
+        with (
+            patch.object(moe_methods, "npu_quant_ops", quant_ops, create=True),
+            patch.object(kernel.matmul, "forward", inspect_gmm_inputs),
+        ):
+            packed = kernel.apply(_ns(), x, torch.tensor([2]), None, x.dtype, "w2", 0)
+        expected = torch.tensor([[[1, 2], [3, 0]], [[4, 5], [6, 0]]], dtype=torch.uint8)
+        torch.testing.assert_close(normalize_mxfp_scale(scales), expected)
+        torch.testing.assert_close(packed, expected)
 
 
 class TestGroupedSitu(CustomTestCase):
@@ -87,72 +191,6 @@ class TestReshapeReceivedScale(CustomTestCase):
     def test_invalid_raises(self):
         with self.assertRaises(RuntimeError):
             ma._reshape_received_scale(torch.zeros(2, 3))
-
-
-class TestMXFP8OAISelection(CustomTestCase):
-    @staticmethod
-    def _config(**overrides):
-        values = dict(
-            activation="silu",
-            is_gated=True,
-            gate_up_interleaved=False,
-            gemm1_alpha=1.702,
-            gemm1_beta=1.0,
-            gemm1_clamp_limit=7.0,
-            swiglu_limit=None,
-        )
-        values.update(overrides)
-        return MoeRunnerConfig(**values)
-
-    def test_non_interleaved_oai_disables_plain_fused_gmm1(self):
-        kernel = ma.NPUMXFP8MoEMethod("w13")
-        config = self._config()
-        self.assertTrue(ma._uses_non_interleaved_oai(config))
-        self.assertFalse(ma._uses_fused_gmm1(kernel, config))
-
-    def test_other_mxfp8_silu_keeps_existing_fusion(self):
-        kernel = ma.NPUMXFP8MoEMethod("w13")
-        for override in (
-            {"gate_up_interleaved": True},
-            {"gemm1_alpha": None},
-            {"gemm1_beta": None},
-            {"gemm1_clamp_limit": None},
-        ):
-            with self.subTest(override=override):
-                config = self._config(**override)
-                self.assertFalse(ma._uses_non_interleaved_oai(config))
-                self.assertTrue(ma._uses_fused_gmm1(kernel, config))
-
-    def test_split_oai_mxfp8_requires_per_expert_counts(self):
-        """Cumulative expert offsets must not be interpreted as token counts."""
-        w13_kernel = ma.NPUMXFP8MoEMethod("w13")
-        w2_kernel = ma.NPUMXFP8MoEMethod("w2")
-        config = self._config(
-            layer=SimpleNamespace(w13_kernel=w13_kernel, w2_kernel=w2_kernel)
-        )
-        torch_npu = types.ModuleType("torch_npu")
-        torch_npu.npu_swiglu_mx_quant = MagicMock()
-        with (
-            patch.dict(sys.modules, {"torch_npu": torch_npu}),
-            patch.object(
-                ma.envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT,
-                "get",
-                return_value=False,
-            ),
-            patch.object(ma, "is_npu_arch35", return_value=True),
-        ):
-            runner = ma.AscendRunnerCore(config)
-        with patch.object(w13_kernel, "apply", return_value=torch.empty(3, 128)):
-            for group_list_type in (0, 2):
-                with self.subTest(group_list_type=group_list_type):
-                    inputs = ma.AscendRunnerInput(
-                        hidden_states=torch.zeros(3, 64),
-                        hidden_states_scale=None,
-                        expert_tokens=torch.tensor([1, 3]),
-                        group_list_type=group_list_type,
-                    )
-                    with self.assertRaisesRegex(ValueError, "per-expert token counts"):
-                        runner.run(inputs, quant_info=None, running_state={})
 
 
 class TestRunnerIO(CustomTestCase):
@@ -400,7 +438,9 @@ class TestPrePermuteDeepep(CustomTestCase):
         self.assertEqual(state["topk_ids"], "topk_ids")
 
     def test_ll(self):
-        from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPLLDispatchOutput
+        from sglang.srt.layers.moe.token_dispatcher.deepep import (
+            DeepEPLLDispatchOutput,
+        )
 
         dispatch: Any = DeepEPLLDispatchOutput(
             "hs",

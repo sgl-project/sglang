@@ -19,7 +19,6 @@ from sglang.srt.hardware_backend.npu.moe.activation import (
     NPUSwigluDeepEPKernel,
     NPUSwigluMxfp8Quant,
     NPUSwigluOAI,
-    NPUSwigluOAIMxfp8Quant,
     NPUSwigluQuant,
     NPUSwigluStepAndMul,
     NPUSwigluWithLimit,
@@ -47,6 +46,17 @@ from sglang.srt.hardware_backend.npu.utils import (
 from sglang.srt.runtime_context import get_parallel, process_model_config
 
 
+def _uses_split_swiglu_oai(config: MoeRunnerConfig) -> bool:
+    return (
+        config.activation == "silu"
+        and config.gemm1_alpha is not None
+        and config.gemm1_clamp_limit is not None
+        and config.gemm1_beta == 1.0
+        and config.is_gated
+        and not config.gate_up_interleaved
+    )
+
+
 def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     """Whether gmm1 runs matmul+swiglu+requant fused (no separate activation)."""
     # The fused gmm1 kernel (npu_grouped_matmul_swiglu_quant_v2) applies plain
@@ -66,9 +76,13 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     if config.activation == "situ":
         return False
     if isinstance(kernel, NPUMXFP8MoEMethod):
-        if _uses_non_interleaved_oai(config):
-            return False
-        return True
+        return (
+            config.activation == "silu"
+            and config.is_gated
+            and config.gemm1_alpha is None
+            and config.gemm1_beta is None
+            and config.gemm1_clamp_limit is None
+        )
     if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
         # Only opt in to plain, bias-free SiLU on the no-A2A path. The fused
         # operator cannot preserve expert bias or custom activation parameters.
@@ -82,18 +96,6 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
             and getattr(config.layer, "w13_scale_bias", None) is None
         )
     return kernel.use_fused_gmm1
-
-
-def _uses_non_interleaved_oai(config: MoeRunnerConfig) -> bool:
-    """Whether the layer requests split-layout SwiGLU-OAI semantics."""
-    return (
-        config.activation == "silu"
-        and config.is_gated
-        and not config.gate_up_interleaved
-        and config.gemm1_alpha is not None
-        and config.gemm1_beta is not None
-        and config.gemm1_clamp_limit is not None
-    )
 
 
 def _reshape_received_scale(received_scale: torch.Tensor) -> torch.Tensor:
@@ -257,14 +259,6 @@ class AscendRunnerCore(MoeRunnerCore):
             and config.swiglu_limit > 0
         ):
             self.activation = NPUSwigluMxfp8Quant(config.swiglu_limit)
-        elif isinstance(kernel, NPUMXFP8MoEMethod) and _uses_non_interleaved_oai(
-            config
-        ):
-            self.activation = NPUSwigluOAIMxfp8Quant(
-                alpha=config.gemm1_alpha,
-                beta=config.gemm1_beta,
-                limit=config.gemm1_clamp_limit,
-            )
         elif (
             # W4A4 quantizes the clipped floating output immediately before W2.
             isinstance(
@@ -338,13 +332,11 @@ class AscendRunnerCore(MoeRunnerCore):
                     inner = NPUSwigluOAI(moe_runner_config=config)
                 elif config.activation == "silu":
                     if (
-                        config.gemm1_alpha is not None
-                        and config.gemm1_clamp_limit is not None
-                        and config.gemm1_beta == 1.0
-                        and config.is_gated
-                        and not config.gate_up_interleaved
-                        and isinstance(w13_kernel, NPUUnquantMoEMethod)
-                        and isinstance(kernel, NPUUnquantMoEMethod)
+                        _uses_split_swiglu_oai(config)
+                        and isinstance(
+                            w13_kernel, (NPUUnquantMoEMethod, NPUMXFP8MoEMethod)
+                        )
+                        and isinstance(kernel, (NPUUnquantMoEMethod, NPUMXFP8MoEMethod))
                     ):
                         # MiniMax stores gate and up in contiguous halves. The
                         # grouped OAI kernel also accepts standard routing rows.
@@ -438,7 +430,6 @@ class AscendRunnerCore(MoeRunnerCore):
                     NPUSitu,
                     NPUSituMXFP8Quant,
                     NPUSwigluMxfp8Quant,
-                    NPUSwigluOAIMxfp8Quant,
                 ),
             ):
                 hidden_states, pertoken_scale = self.activation._apply_activation(

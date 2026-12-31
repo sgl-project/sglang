@@ -50,7 +50,9 @@ if TYPE_CHECKING:
         CombineInput,
         StandardDispatchOutput,
     )
-    from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimLinearScheme
+    from sglang.srt.layers.quantization.modelslim.schemes import (
+        ModelSlimLinearScheme,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -1139,11 +1141,7 @@ class ModelSlimKVCacheMethod(QuantizeMethodBase):
 
 
 class ModelSlimLinearMethod(SchemeLinearMethodMixin, _NPULinearMethodBase):
-    def __init__(self, quantization_config: QuantizationConfig):
-        # GLM4 MoE Lite treats the presence of quant_config as a packed weight.
-        # Keep that attribute exclusive to the native MXFP8 path.
-        if not isinstance(quantization_config, ModelSlimConfig):
-            super().__init__(quantization_config)
+    def __init__(self, quantization_config: ModelSlimConfig):
         self.quantization_config = quantization_config
 
 

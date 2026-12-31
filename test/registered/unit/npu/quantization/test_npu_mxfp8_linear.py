@@ -22,6 +22,60 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config
 
 
 class TestNPUW8A8BlockFP8Linear(CustomTestCase):
+    def test_serialized_mxfp8_preserves_weight_and_scale_bytes(self):
+        """An odd final scale block must be padded within each output row."""
+        from sglang.srt.layers.linear import ColumnParallelLinear
+
+        config = Fp8Config.from_config(
+            {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
+        )
+        with patch("sglang.srt.layers.quantization.fp8.is_npu", return_value=True):
+            layer = ColumnParallelLinear(
+                96,
+                2,
+                bias=False,
+                quant_config=config,
+                params_dtype=torch.bfloat16,
+                parallel_group="replicated",
+            )
+        self.assertIsInstance(layer.quant_method, NPUMXFP8LinearMethod)
+        weight = torch.arange(192, dtype=torch.uint8).view(2, 96)
+        layer.weight.weight_loader(layer.weight, weight.view(torch.float8_e4m3fn))
+        scale = layer.weight_scale_inv
+        self.assertEqual(scale.dtype, torch.uint8)
+        scale.weight_loader(scale, torch.arange(1, 7, dtype=torch.uint8).view(2, 3))
+        layer.quant_method.process_weights_after_loading(layer)
+
+        torch.testing.assert_close(layer.weight.T.view(torch.uint8), weight)
+        expected = torch.tensor([[[1, 2], [4, 5]], [[3, 0], [6, 0]]], dtype=torch.uint8)
+        torch.testing.assert_close(layer.weight_scale_inv, expected)
+
+    def test_tp8_qkv_preserves_e8m0_bytes_on_replicated_kv_heads(self):
+        from sglang.srt.layers import linear
+
+        config = Fp8Config.from_config(
+            {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
+        )
+        q = torch.arange(120, 136, dtype=torch.uint8).reshape(8, 2)
+        k, v = q[:4] - 8, q[:4] + 16
+        for rank in range(8):
+            group = SimpleNamespace(rank_in_group=rank, world_size=8)
+            with (
+                self.subTest(rank=rank),
+                patch("sglang.srt.layers.quantization.fp8.is_npu", return_value=True),
+                patch.object(
+                    linear, "get_parallel", return_value=SimpleNamespace(tp_group=group)
+                ),
+            ):
+                layer = linear.QKVParallelLinear(
+                    64, 1, 8, 4, bias=False, quant_config=config
+                )
+                scale = layer.weight_scale_inv
+                for shard, raw in zip("qkv", (q, k, v)):
+                    scale.weight_loader(scale, raw.view(torch.float8_e8m0fnu), shard)
+                expected = torch.stack((q[rank], k[rank // 2], v[rank // 2]))
+                torch.testing.assert_close(scale, expected)
+
     def test_fp8_config_preserves_ue8m0_scale_format(self):
         quant_config = Fp8Config.from_config(
             {
