@@ -23,6 +23,7 @@ _SKIP_REASON = "requires mlx"
 if _HAS_MLX:
     from sglang.srt.configs.model_execution import (
         ModelRole,
+        model_execution_config,
         resolve_model_execution_configs,
     )
     from sglang.srt.hardware_backend.mlx.model_runner_stub import MlxModelRunnerStub
@@ -102,6 +103,8 @@ class TestMlxRunnerPoolContract(CustomTestCase):
                     {ModelRole.TARGET: runner.model_config}
                 )
             install_model_execution_configs(entries)
+            # ModelRunner.__init__, which this test skips, selects the entry.
+            runner.execution_config = model_execution_config(runner.model_role)
             with BaseRunner.model_context(graph_runner):
                 self.assertIs(
                     get_model().shared_experts,
