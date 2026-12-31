@@ -30,13 +30,10 @@ from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.models.kimi_k25_eagle3 import Eagle3DeepseekV2ForCausalLM
 from sglang.srt.models.registry import ModelRegistry
 from sglang.srt.models.utils import keeps_no_quant_config
-from sglang.srt.runtime_context import get_parallel, reset_context
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.parallel_groups import publish
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.parallel_groups import ModelContextTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 class _Fp8KvCheckpoint(QuantizationConfig):
@@ -117,24 +114,7 @@ def _predict(model_class, hf_config, loader_quant_config):
         return loader.built_quant_config(SimpleNamespace(hf_config=hf_config), None)
 
 
-class _ContextTestCase(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        reset_context()
-        self.addCleanup(reset_context)
-        # CPU CI does not enable the CPU engine; keep RoPE on the native path.
-        self.enterContext(
-            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True)
-        )
-        publish(ServerArgs(model_path="dummy", device="cuda", tp_size=1), role="test")
-        get_parallel().override_permanently(
-            pp_group=SimpleNamespace(
-                is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
-            )
-        )
-
-
-class TestBuiltDraftKeepsPredictedQuantConfig(_ContextTestCase):
+class TestBuiltDraftKeepsPredictedQuantConfig(ModelContextTestCase):
     def test_a_draft_narrowing_the_checkpoint_keeps_what_it_declares(self):
         """A target-only NVFP4 checkpoint: the Kimi EAGLE3 draft drops it."""
         hf_config = _kimi_eagle3()
@@ -228,7 +208,7 @@ def _quant_config_writes(cls):
     return kept, departures
 
 
-class TestEveryDraftDeclaresTheQuantConfigItKeeps(_ContextTestCase):
+class TestEveryDraftDeclaresTheQuantConfigItKeeps(ModelContextTestCase):
     """Source-level check over every registered draft entry class: building
     them all is not practical on CPU, so this reads what their constructors
     assign to ``self.quant_config``."""

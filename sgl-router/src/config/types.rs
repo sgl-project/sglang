@@ -16,7 +16,7 @@ pub struct Config {
 }
 
 /// Outbound request timeout and retry settings.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ProxyConfig {
     /// Timeout for upstream response headers, and for a non-streaming body.
     /// SGLang's chat endpoint sends streaming headers with the first token.
@@ -25,6 +25,7 @@ pub struct ProxyConfig {
     /// Maximum silence between streamed upstream chunks before the stream fails.
     pub stream_idle_timeout_secs: u64,
     /// Dispatch attempts per request, including the first; 1 disables retries.
+    /// Defaults to 2: one retry on a worker the request has not tried.
     pub max_attempts: NonZeroU32,
     /// Backoff before the first retry, doubling per retry up to `max_backoff_ms`.
     pub initial_backoff_ms: u64,
@@ -37,10 +38,43 @@ pub struct ProxyConfig {
     /// PD: send a request for at most one token to prefill alone, skipping
     /// decode, when the prefill engine reports it can answer one.
     pub one_token_on_prefill_only: bool,
-    /// Replay a POST once when a worker closes its HTTP/1.1 connection before
-    /// answering. On by default (keeps idle keep-alive closes transparent);
-    /// set true to trade that resilience for never running a request twice.
+    /// When true, a closed HTTP/1.1 connection that would otherwise be resent
+    /// once is failed for a fresh dispatch instead.
     pub disable_non_idempotent_retry: bool,
+    pub mm_prefetch: MmPrefetchConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MmPrefetchConfig {
+    pub enabled: bool,
+    pub timeout_secs: u64,
+    pub retries: u32,
+    pub max_image_bytes: u64,
+    pub max_request_bytes: u64,
+    pub max_images: usize,
+    pub concurrency: usize,
+    pub global_concurrency: usize,
+    pub total_timeout_secs: u64,
+    pub cache_bytes: u64,
+    pub cache_ttl_secs: u64,
+}
+
+impl Default for MmPrefetchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            timeout_secs: 20,
+            retries: 3,
+            max_image_bytes: 64 << 20,
+            max_request_bytes: 64 << 20,
+            max_images: 256,
+            concurrency: 8,
+            global_concurrency: 256,
+            total_timeout_secs: 90,
+            cache_bytes: 512 << 20,
+            cache_ttl_secs: 3600,
+        }
+    }
 }
 
 impl ProxyConfig {
@@ -69,13 +103,14 @@ impl Default for ProxyConfig {
         Self {
             request_timeout_secs: default_proxy_request_timeout_secs(),
             stream_idle_timeout_secs: 180,
-            max_attempts: NonZeroU32::MIN,
+            max_attempts: NonZeroU32::new(2).unwrap(),
             initial_backoff_ms: 50,
             max_backoff_ms: 2000,
             decode_dispatch_limit: None,
             stream_after_prefill: false,
             one_token_on_prefill_only: false,
             disable_non_idempotent_retry: false,
+            mm_prefetch: MmPrefetchConfig::default(),
         }
     }
 }
@@ -99,10 +134,12 @@ impl Default for InflightLoadConfig {
     }
 }
 
+/// Worker selection path. `Reorg` is the bucket engine ARCHITECTURE.md
+/// describes; `Legacy` keeps the pre-bucket policies for one more release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum ChatRoutingKind {
-    #[default]
     Legacy,
+    #[default]
     Reorg,
 }
 
@@ -171,18 +208,21 @@ pub enum DecodePolicyKind {
 /// which in PD mode is every decode rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DpRankPolicy {
-    /// The rank with the fewest requests this router has in flight on it.
+    /// Fewest local in-flight requests. For PD decode with fresh reports from
+    /// all ranks, scan every rank and minimize reported requests plus
+    /// replica-scaled unreported dispatches minus local completions, with a
+    /// replica-staggered tie-break.
     #[default]
     #[value(name = "least_in_flight")]
     LeastInFlight,
-    /// The worker's ranks in turn.
+    /// The worker's ranks in turn from a random starting rank.
     #[value(name = "round_robin")]
     RoundRobin,
     /// The rank expected to hold the fewest KV tokens by the engine's
     /// `--load-publish-endpoint` feed: tokens in use plus queued, with every
     /// request the rank holds charged a typical request's KV. Ties,
     /// and a worker without a fresh reading for every rank, fall back to
-    /// `least_in_flight`.
+    /// local in-flight counts.
     #[value(name = "least_tokens")]
     LeastTokens,
 }
@@ -320,6 +360,8 @@ pub struct ServerConfig {
     pub port: u16,
     /// Native gRPC listener on `host`; `None` disables it.
     pub grpc_port: Option<u16>,
+    /// Require local lowering for HTTP requests served through OpenAI chat or completions.
+    pub strict_openai_lowering: bool,
     /// Pause after SIGTERM with `/readyz` returning 503 before stopping accepts.
     /// Allows endpoint removal or readiness-probe failures to reach load balancers.
     /// Leave time in the pod grace period for in-flight draining; 0 disables the pause.
@@ -358,6 +400,7 @@ impl Default for ServerConfig {
             host: default_host(),
             port: default_port(),
             grpc_port: None,
+            strict_openai_lowering: false,
             shutdown_drain_secs: default_shutdown_drain_secs(),
             termination_grace_secs: None,
             worker_auth: None,
@@ -371,6 +414,88 @@ pub struct ObservabilityConfig {
     pub log_level: String,
     /// Tracing output format.
     pub log_format: LogFormat,
+    pub trace: TraceConfig,
+}
+
+/// Export of the router's `tracing` spans as OpenTelemetry spans over OTLP.
+/// Off unless `--enable-trace` is passed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TraceConfig {
+    pub enable_trace: bool,
+    /// OTLP endpoint. `None` defers to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+    /// and then `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://localhost:4317`
+    /// for gRPC, `http://localhost:4318/v1/traces` for HTTP).
+    pub otlp_traces_endpoint: Option<String>,
+    /// Fraction of root spans to sample. `None` defers to `OTEL_TRACES_SAMPLER`
+    /// and `OTEL_TRACES_SAMPLER_ARG`, which sample every span when unset.
+    pub trace_sampler_ratio: Option<f64>,
+    /// How much of a request's handling becomes spans; see [`TraceLevel`].
+    /// Unset when neither the flag nor `SGLANG_TRACE_LEVEL` gave a value, in
+    /// which case [`TraceLevel::DEFAULT`] applies.
+    pub trace_level: Option<TraceLevel>,
+    /// The OTLP transport. `None` defers to `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`
+    /// and then `OTEL_EXPORTER_OTLP_PROTOCOL` (default gRPC).
+    pub otlp_traces_protocol: Option<OtlpProtocol>,
+}
+
+/// How much of a request's handling is traced. Each stage of the handling has
+/// a level and is traced when the configured level is at least as high, so a
+/// higher level traces more of the handling. The numbers mean what they mean
+/// for the engine's `SGLANG_TRACE_LEVEL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum TraceLevel {
+    /// Nothing.
+    Off,
+    /// The request's root span, and the calls and waits that reach a worker:
+    /// `router.dispatch`, `router.prefill` and `router.decode_admit`.
+    WorkerCalls,
+    /// Level 1, plus the stages around them: `router.prepare`,
+    /// `router.select`, `router.prefix_lookup` and `router.abort`.
+    Stages,
+    /// Level 2, plus the router's own conversions between API formats:
+    /// `router.convert`.
+    #[default]
+    All,
+}
+
+impl TraceLevel {
+    /// `SGLANG_TRACE_LEVEL`, as the engine reads it.
+    pub const ENV: &str = "SGLANG_TRACE_LEVEL";
+    pub const DEFAULT: Self = Self::All;
+
+    /// The level `raw` names: `0` to `3`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "0" => Some(Self::Off),
+            "1" => Some(Self::WorkerCalls),
+            "2" => Some(Self::Stages),
+            "3" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+/// The transport the spans leave on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum OtlpProtocol {
+    /// OTLP over gRPC.
+    #[default]
+    Grpc,
+    /// OTLP over HTTP with a protobuf body.
+    #[clap(name = "http/protobuf")]
+    HttpProtobuf,
+}
+
+impl OtlpProtocol {
+    /// The name the flag and the `OTEL_EXPORTER_OTLP_PROTOCOL` variables use.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "grpc" => Some(Self::Grpc),
+            "http/protobuf" => Some(Self::HttpProtobuf),
+            _ => None,
+        }
+    }
 }
 
 /// `text` for human-readable dev output, `json` for one-line-per-record
@@ -393,6 +518,7 @@ impl Default for ObservabilityConfig {
         Self {
             log_level: default_log_level(),
             log_format: LogFormat::default(),
+            trace: TraceConfig::default(),
         }
     }
 }
@@ -661,6 +787,8 @@ pub enum BalancedBy {
     PrefillTokens,
     /// Engine-reported running requests.
     RunningRequests,
+    /// Estimated prefill queue time in milliseconds. Requires fresh estimates.
+    QueueMs,
 }
 
 impl BalancedBy {
@@ -669,6 +797,7 @@ impl BalancedBy {
         match self {
             Self::PrefillTokens => 1_024,
             Self::RunningRequests => 4,
+            Self::QueueMs => 1_500,
         }
     }
 }
@@ -697,6 +826,16 @@ pub struct AffinityConfig {
     pub stable_pair: bool,
     pub mode: AffinityMode,
     pub balanced_by: BalancedBy,
+    /// Reorg balanced affinity: move a request off its prefix owner only when
+    /// the owner's load exceeds `load_factor` times the alternative's.
+    ///
+    /// With [`BalancedBy::PrefillTokens`] each side also carries this request's
+    /// own uncached tokens, which on the alternative is the whole prompt, so the
+    /// bar is roughly `load_factor * (alternative_waiting + prompt_tokens)` and
+    /// scales with prompt length, as does the cost of a wrong move: one full
+    /// re-prefill. The alternative comes from power-of-two, already the lighter
+    /// of two samples, so a low factor fires on ordinary variance rather than on
+    /// a hotspot. Tuning guidance lives in the DP/DPA router guide.
     pub load_factor: f64,
     /// `None` uses [`BalancedBy::default_gap`]; read through [`Self::load_gap`].
     pub load_gap: Option<u64>,
@@ -735,6 +874,16 @@ pub struct AffinityConfig {
     /// request without one uses every prefill worker whose bucket admits its
     /// context.
     pub route_by_uncached_tokens: bool,
+    /// This replica's 0-based position among `replica_count` identically
+    /// configured router replicas. With both set, cold prefill dispatch reads
+    /// only Router-local in-flight load and breaks ties with a rotating cursor
+    /// offset by `replica_index * pool_len / replica_count` over a URL-stable
+    /// order, so independent replicas stripe a cold burst deterministically
+    /// instead of colliding on the same workers.
+    pub replica_index: Option<usize>,
+    /// See `replica_index`; `None` on either falls back to peer-discovered
+    /// replica coordinates when available, else keeps the sampled fallback.
+    pub replica_count: Option<usize>,
 }
 
 impl Default for AffinityConfig {
@@ -746,7 +895,7 @@ impl Default for AffinityConfig {
             stable_pair: false,
             mode: AffinityMode::Soft,
             balanced_by: BalancedBy::PrefillTokens,
-            load_factor: 2.0,
+            load_factor: 4.0,
             load_gap: None,
             session_affinity_mode: SessionAffinityMode::Bucket,
             pressure_guard: true,
@@ -764,6 +913,8 @@ impl Default for AffinityConfig {
             saturation_queue_floor: None,
             min_load_choices: DEFAULT_MIN_LOAD_CHOICES,
             route_by_uncached_tokens: false,
+            replica_index: None,
+            replica_count: None,
         }
     }
 }
@@ -772,6 +923,24 @@ impl AffinityConfig {
     /// Balanced-mode minimum difference, in the `balanced_by` metric's unit.
     pub fn load_gap(&self) -> u64 {
         self.load_gap.unwrap_or(self.balanced_by.default_gap())
+    }
+
+    /// Whether a prefix match of `matched_tokens` against a prompt of
+    /// `input_tokens` passes the cache-affinity hit thresholds. A match backed
+    /// by a remembered media placement (`remembered`) is exempt from the
+    /// absolute token floor, which counts routing tokens and none of the image
+    /// KV and vision encoding the placement stands for; the ratio floor still
+    /// applies.
+    pub fn is_cache_hit(&self, input_tokens: u64, matched_tokens: u64, remembered: bool) -> bool {
+        let ratio = matched_tokens as f64 / input_tokens.max(1) as f64;
+        matched_tokens > 0
+            && (remembered
+                || self
+                    .cache_affinity_min_matched_tokens
+                    .is_none_or(|min| matched_tokens >= min))
+            && self
+                .cache_affinity_min_match_ratio
+                .is_none_or(|min| ratio >= min)
     }
 }
 
@@ -931,6 +1100,20 @@ pub enum ConfigError {
          leave the decode pool empty. The two selectors must differ."
     )]
     IdenticalPdSelectors,
+    #[error(
+        "discovery.k8s: `{selector}_selector` requires label `{key}` to equal two \
+         different values at once — equality terms are ANDed, so it can never match \
+         an EndpointSlice and the {selector} pool would stay empty. Remove or fix \
+         the conflicting term."
+    )]
+    UnsatisfiablePdSelector { selector: &'static str, key: String },
+    #[error(
+        "discovery.k8s: `prefill_selector`'s equality terms are a subset of \
+         `decode_selector`'s, so every slice matching decode also matches prefill — \
+         classify_mode checks prefill first, and the decode pool would stay empty. \
+         Add a term to `prefill_selector` that decode slices do not carry."
+    )]
+    PrefillSelectorCoversDecode,
 }
 
 /// An empty selector matches every slice, which is invalid for a PD role.
@@ -939,7 +1122,7 @@ pub(crate) fn is_selector_empty(selector: &str) -> bool {
 }
 
 /// Normalize validated equality terms for comparison, matching runtime whitespace
-/// and `=`/`==` handling. Term order does not affect matching.
+/// and `=`/`==` handling. Term order and repetition do not affect matching.
 fn canonical_selector(selector: &str) -> Vec<(&str, &str)> {
     let mut terms: Vec<_> = selector
         .split(',')
@@ -954,7 +1137,15 @@ fn canonical_selector(selector: &str) -> Vec<(&str, &str)> {
         })
         .collect();
     terms.sort_unstable();
+    terms.dedup();
     terms
+}
+
+/// A key demanded at two different values can never match: equality terms are
+/// ANDed at runtime. Takes `canonical_selector` output; sorted and deduped, a
+/// repeated key sits adjacent and only with differing values.
+fn conflicting_key<'a>(terms: &[(&'a str, &'a str)]) -> Option<&'a str> {
+    terms.windows(2).find(|w| w[0].0 == w[1].0).map(|w| w[0].0)
 }
 
 /// Check the equality-only grammar supported by client-side PD matching.
@@ -1016,9 +1207,27 @@ pub fn resolve_mode(
                     return Err(ConfigError::EmptyPdSelector { selector });
                 }
             }
+            let prefill_terms = canonical_selector(prefill);
+            let decode_terms = canonical_selector(decode);
+            for (selector, terms) in [("prefill", &prefill_terms), ("decode", &decode_terms)] {
+                if let Some(key) = conflicting_key(terms) {
+                    return Err(ConfigError::UnsatisfiablePdSelector {
+                        selector,
+                        key: key.to_string(),
+                    });
+                }
+            }
             // Prefill wins when both selectors match, leaving decode empty.
-            if canonical_selector(prefill) == canonical_selector(decode) {
+            if prefill_terms == decode_terms {
                 return Err(ConfigError::IdenticalPdSelectors);
+            }
+            // Fewer terms match more slices, so prefill terms being a subset of
+            // decode's means every decode match is also a prefill match.
+            if prefill_terms
+                .iter()
+                .all(|t| decode_terms.binary_search(t).is_ok())
+            {
+                return Err(ConfigError::PrefillSelectorCoversDecode);
             }
             Ok(K8sDiscoveryMode::PdDisaggregation {
                 prefill_selector: prefill.to_string(),
@@ -1277,6 +1486,92 @@ mod k8s_discovery_config_tests {
         assert!(
             matches!(err, ConfigError::IdenticalPdSelectors),
             "expected IdenticalPdSelectors, got {err:?}",
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_identical_selectors_with_repeated_terms() {
+        let err = resolve_mode(
+            None,
+            Some("app=sglang,role=prefill,app==sglang"),
+            Some("app=sglang,role=prefill"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::IdenticalPdSelectors),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_prefill_selector_covering_decode() {
+        // Prefill's terms are a strict subset of decode's: every decode slice
+        // also matches prefill and is classified Prefill, starving decode.
+        let err =
+            resolve_mode(None, Some("app=sglang"), Some("app=sglang,role=decode")).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::PrefillSelectorCoversDecode),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_covering_prefill_despite_alias_and_whitespace() {
+        let err = resolve_mode(
+            None,
+            Some(" app == sglang "),
+            Some("app=sglang, role=decode"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::PrefillSelectorCoversDecode),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn mode_pd_accepts_decode_selector_subset_of_prefill() {
+        // The reverse direction works: prefill-labeled slices are taken first,
+        // and slices matching only the broader decode selector reach Decode.
+        let m = resolve_mode(None, Some("app=sglang,role=prefill"), Some("app=sglang"))
+            .expect("decode subset of prefill is a working config");
+        assert_eq!(
+            m,
+            K8sDiscoveryMode::PdDisaggregation {
+                prefill_selector: "app=sglang,role=prefill".to_string(),
+                decode_selector: "app=sglang".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_unsatisfiable_prefill_selector() {
+        // app=a AND app=b can never hold, so the prefill pool would stay empty.
+        let err = resolve_mode(None, Some("app=a,app=b"), Some("app=a")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::UnsatisfiablePdSelector {
+                    selector: "prefill",
+                    ref key,
+                } if key == "app"
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_unsatisfiable_decode_selector() {
+        let err = resolve_mode(None, Some("zone=east"), Some("app=a,app=b")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::UnsatisfiablePdSelector {
+                    selector: "decode",
+                    ref key,
+                } if key == "app"
+            ),
+            "got {err:?}"
         );
     }
 

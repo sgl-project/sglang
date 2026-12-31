@@ -9,14 +9,13 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.managers import mm_utils
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _ShmModelDataOutput(MultimodalProcessorOutput):
@@ -145,11 +144,8 @@ class TestInlineMultimodalStorage(CustomTestCase):
         item = MultimodalDataItem(
             modality=Modality.IMAGE, model_specific_data={"large": view}
         )
-        with (
-            envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA.override(True),
-            patch.object(
-                mm_utils, "ShmPointerMMData", side_effect=OSError(errno.ENOSPC, "test")
-            ),
+        with patch.object(
+            mm_utils, "ShmPointerMMData", side_effect=OSError(errno.ENOSPC, "test")
         ):
             req = self._prepare(
                 self._request([item], shm_model_data=True), use_shm=True

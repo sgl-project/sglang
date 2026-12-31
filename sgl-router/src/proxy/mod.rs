@@ -12,11 +12,13 @@ pub use abort::AbortOnDrop;
 use crate::health::circuit_breaker::CircuitBreaker;
 use crate::server::error::ApiError;
 use crate::server::header_utils::should_forward_request_header;
+use crate::server::metrics::{ClosedConnectionAction, MetricsRegistry};
 use crate::workers::WireProtocol;
 use anyhow::Context;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response};
 use bytes::Bytes;
+use parking_lot::Mutex;
 use reqwest::{Client, RequestBuilder, Url};
 use std::sync::Arc;
 use std::time::Duration;
@@ -137,9 +139,11 @@ pub struct Proxy {
     pub request_timeout: Duration,
     /// Maximum silence between streamed upstream chunks; `None` waits forever.
     pub stream_idle_timeout: Option<Duration>,
-    /// Whether a POST that loses its worker connection before any response may
-    /// be replayed once (see [`Self::with_non_idempotent_retry`]).
+    /// Whether a plain closed-connection Resend may send the same POST again.
+    /// False maps that Resend to Redispatch (`--disable-non-idempotent-retry`).
     pub retry_non_idempotent: bool,
+    /// Attached by the app context, which builds the registry after the proxy.
+    metrics: Mutex<Option<Arc<MetricsRegistry>>>,
 }
 
 /// Build a forwarding client for `protocol`, sharing pool/connect tuning
@@ -149,7 +153,7 @@ pub struct Proxy {
 fn build_client(protocol: WireProtocol) -> Result<Client, anyhow::Error> {
     let builder = Client::builder()
         .pool_max_idle_per_host(64)
-        // Under SGLang's default 5 s keep-alive, so idle connections close here first.
+        // Under the engine's SGLANG_TIMEOUT_KEEP_ALIVE, so idle connections close here first.
         .pool_idle_timeout(Duration::from_secs(3))
         .connect_timeout(Duration::from_secs(5));
     // reqwest sets TCP_USER_TIMEOUT to 30 s by default, so a forwarded request is aborted
@@ -165,23 +169,29 @@ fn build_client(protocol: WireProtocol) -> Result<Client, anyhow::Error> {
     .context("build reqwest client")
 }
 
-/// Sends `req`, and once more if the worker closed an HTTP/1.1 connection before
-/// answering: an engine closing an idle keep-alive connection never read the request.
-/// Not for h2c, where one connection carries many requests. `retry` gates the
-/// replay entirely: a worker that read the request and died while producing is
-/// indistinguishable from one that never read it, so callers forwarding
-/// non-idempotent bodies can turn the replay off.
-async fn send_retrying_closed_connection(
-    req: RequestBuilder,
-    retry: Option<RequestBuilder>,
-) -> reqwest::Result<reqwest::Response> {
-    match (req.send().await, retry) {
-        (Err(e), Some(retry)) if closed_before_response(&e) => {
-            tracing::debug!(error = ?e, "worker closed the connection before answering; resending");
-            retry.send().await
-        }
-        (result, _) => result,
-    }
+/// What a forward does when the worker closes its HTTP/1.1 connection before
+/// answering. The router cannot tell an idle keep-alive connection closed under
+/// an unread request from one reset after the engine took the request in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosedConnection {
+    /// Send the same request once more on a new connection. A second copy of a
+    /// plain request costs at most duplicate work on the engine.
+    Resend,
+    /// Fail with `ApiError::UpstreamClosed`, not counted by the breaker: the
+    /// caller sends a fresh request to the same worker. A PD leg sent twice as
+    /// is registers a second receiver for its bootstrap room on the decode,
+    /// which crashes the decode scheduler once prefill's KV arrives.
+    Redispatch,
+    /// Fail like any other transport error.
+    Fail,
+}
+
+/// Every error in `e`'s source chain, outermost first.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    std::iter::successors(Some(e), |c| c.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
 }
 
 /// A reset, broken pipe or EOF on an open connection, before any response.
@@ -214,17 +224,19 @@ impl Proxy {
             request_timeout,
             stream_idle_timeout: None,
             retry_non_idempotent: true,
+            metrics: Mutex::new(None),
         })
     }
 
     /// Replay policy for POSTs whose worker connection dies before any
-    /// response (`see send_retrying_closed_connection`). Replaying is what
-    /// keeps an idle keep-alive close transparent, but a worker that read the
-    /// request and died while producing is indistinguishable from one that
-    /// never read it, so the replay can run the model twice for one request.
-    /// Operators who prefer no duplicate inference over keep-alive resilience
-    /// construct the proxy with `retry_non_idempotent = false` via
-    /// `--disable-non-idempotent-retry` (issue #50132).
+    /// response. Resending is what keeps an idle keep-alive close
+    /// transparent, but a worker that read the request and died while
+    /// producing is indistinguishable from one that never read it, so the
+    /// resend can run the model twice for one request. Operators who prefer
+    /// no duplicate inference over keep-alive resilience construct the proxy
+    /// with `retry_non_idempotent = false` via
+    /// `--disable-non-idempotent-retry` (issue #50132). A caller that already
+    /// chose Redispatch or Fail keeps that choice.
     pub fn with_non_idempotent_retry(
         request_timeout: Duration,
         retry_non_idempotent: bool,
@@ -235,26 +247,71 @@ impl Proxy {
             request_timeout,
             stream_idle_timeout: None,
             retry_non_idempotent,
+            metrics: Mutex::new(None),
         })
     }
 
-    /// `Some(clone)` when a POST replay after a closed worker connection is
-    /// allowed by this proxy's policy, on HTTP/1.1 only (h2c multiplexes, and
-    /// a lost h2c stream must not be replayed).
-    fn replay_for_closed_connection(
-        &self,
-        protocol: WireProtocol,
-        req: &RequestBuilder,
-    ) -> Option<RequestBuilder> {
-        match (self.retry_non_idempotent, protocol) {
-            (true, WireProtocol::Http1) => req.try_clone(),
-            _ => None,
+    /// Map a plain Resend to Redispatch when this proxy must not resend a
+    /// non-idempotent POST. Redispatch and Fail stay as the caller chose.
+    fn closed_connection_policy(&self, on_closed: ClosedConnection) -> ClosedConnection {
+        match (self.retry_non_idempotent, on_closed) {
+            (false, ClosedConnection::Resend) => ClosedConnection::Redispatch,
+            (_, on_closed) => on_closed,
         }
     }
 
     pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
         self.stream_idle_timeout = Some(timeout);
         self
+    }
+
+    /// Where the proxy's own counters go; without one they are only logged.
+    pub fn attach_metrics(&self, metrics: Arc<MetricsRegistry>) {
+        *self.metrics.lock() = Some(metrics);
+    }
+
+    /// Sends `req` to `worker`. When the worker closes an HTTP/1.1 connection
+    /// before answering, `on_closed` says whether to send the same request once
+    /// more; not on h2c, where one connection carries many requests.
+    async fn send_handling_closed_connection(
+        &self,
+        req: RequestBuilder,
+        worker: &str,
+        protocol: WireProtocol,
+        on_closed: ClosedConnection,
+    ) -> reqwest::Result<reqwest::Response> {
+        let retry = match (protocol, on_closed) {
+            (WireProtocol::Http1, ClosedConnection::Resend) => req.try_clone(),
+            (WireProtocol::Http1, ClosedConnection::Redispatch | ClosedConnection::Fail)
+            | (WireProtocol::H2c, _) => None,
+        };
+        let result = req.send().await;
+        let Err(error) = &result else { return result };
+        if protocol != WireProtocol::Http1 || !closed_before_response(error) {
+            return result;
+        }
+        let action = match on_closed {
+            ClosedConnection::Resend => ClosedConnectionAction::Resent,
+            ClosedConnection::Redispatch => ClosedConnectionAction::Redispatched,
+            ClosedConnection::Fail => ClosedConnectionAction::Failed,
+        };
+        tracing::warn!(
+            worker = %worker,
+            error = %error_chain(error),
+            "worker closed the connection before answering; {}",
+            match action {
+                ClosedConnectionAction::Resent => "resending",
+                ClosedConnectionAction::Redispatched => "failing for a fresh dispatch",
+                ClosedConnectionAction::Failed => "failing the request",
+            },
+        );
+        if let Some(metrics) = self.metrics.lock().clone() {
+            metrics.record_closed_connection(worker, action);
+        }
+        match retry {
+            Some(retry) => retry.send().await,
+            None => result,
+        }
     }
 
     /// The forwarding client for `protocol`, taken from the selected worker's
@@ -275,7 +332,7 @@ impl Proxy {
     ) -> AbortOnDrop {
         Url::parse(worker_url).map_or_else(
             |_| AbortOnDrop::default(),
-            |worker| AbortOnDrop::new(self.client_for(protocol), &worker, headers, rid),
+            |worker| AbortOnDrop::new(self.client_for(protocol), worker_url, &worker, headers, rid),
         )
     }
 
@@ -283,6 +340,28 @@ impl Proxy {
     /// fans out across workers and so cannot use any one worker's protocol.
     pub fn admin_client(&self) -> &Client {
         &self.default_client
+    }
+
+    /// The error of a failed send. An HTTP/1.1 connection closed before
+    /// answering under `Redispatch` is the caller's to resend afresh, so it
+    /// does not count against the breaker; every other failure does, on h2c
+    /// every failure.
+    fn send_error(
+        worker: Url,
+        e: reqwest::Error,
+        path: &str,
+        protocol: WireProtocol,
+        on_closed: ClosedConnection,
+        breaker: &CircuitBreaker,
+    ) -> ApiError {
+        if protocol == WireProtocol::Http1
+            && on_closed == ClosedConnection::Redispatch
+            && closed_before_response(&e)
+        {
+            return ApiError::UpstreamClosed { worker };
+        }
+        breaker.record_failure();
+        Self::classify_reqwest_error_for(worker, e, path)
     }
 
     /// Classify a reqwest error into the right `ApiError` variant, given an
@@ -319,42 +398,45 @@ impl Proxy {
     /// to [`reqwest::Url`] internally so we can use [`Url::join`] for clean
     /// path concatenation (no double-slash) and pass a typed URL to the
     /// split error variants (`UpstreamUnreachable` / `UpstreamTimeout` /
-    /// `UpstreamStatus`).
+    /// `UpstreamStatus`). `on_closed` is applied before any response arrives.
     #[allow(clippy::too_many_arguments)]
     pub async fn forward_json_to(
         &self,
         worker_url: &str,
         protocol: WireProtocol,
+        on_closed: ClosedConnection,
         breaker: &CircuitBreaker,
         path: &str,
         headers: &HeaderMap,
         body: Bytes,
         abort_rid: Option<&str>,
     ) -> Result<Response<Body>, ApiError> {
+        let on_closed = self.closed_connection_policy(on_closed);
         let permit = breaker.acquire().ok_or_else(|| ApiError::BreakerOpen {
             worker: worker_url.to_string(),
         })?;
-        let worker_url = parse_worker_url(worker_url, breaker)?;
+        let worker = worker_url;
+        let worker_url = parse_worker_url(worker, breaker)?;
         let url = worker_url.join(path).map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
         let mut req = self.client_for(protocol).post(url.clone()).body(body);
-        for (k, v) in headers {
-            if should_forward_request_header(k) {
-                req = req.header(k, v);
-            }
-        }
+        req = Self::forwarded_headers(req, headers);
         req = req
             .header("content-type", "application/json")
             .timeout(self.request_timeout);
-        let mut abort =
-            AbortOnDrop::new(self.client_for(protocol), &worker_url, headers, abort_rid);
-        let retry = self.replay_for_closed_connection(protocol, &req);
-        let resp = send_retrying_closed_connection(req, retry)
+        let mut abort = AbortOnDrop::new(
+            self.client_for(protocol),
+            worker,
+            &worker_url,
+            headers,
+            abort_rid,
+        );
+        let resp = self
+            .send_handling_closed_connection(req, worker, protocol, on_closed)
             .await
             .map_err(|e| {
-                breaker.record_failure();
-                Self::classify_reqwest_error_for(worker_url.clone(), e, path)
+                Self::send_error(worker_url.clone(), e, path, protocol, on_closed, breaker)
             })?;
         let status = resp.status();
         // Defer breaker recording until after the body completes — a
@@ -401,6 +483,32 @@ impl Proxy {
         Ok(out)
     }
 
+    /// `req` with the caller's allow-listed headers, under the trace context of
+    /// the span the request is sent in.
+    fn forwarded_headers(mut req: RequestBuilder, headers: &HeaderMap) -> RequestBuilder {
+        // With tracing off there is no context to inject: keep the direct,
+        // allocation-free pass the router always had.
+        if !crate::server::spans::exporting() {
+            for (name, value) in headers {
+                if should_forward_request_header(name) {
+                    req = req.header(name, value);
+                }
+            }
+            return req;
+        }
+        let mut forwarded = HeaderMap::new();
+        for (name, value) in headers {
+            if should_forward_request_header(name) {
+                forwarded.append(name, value.clone());
+            }
+        }
+        crate::server::spans::inject_trace_context(&mut forwarded);
+        for (name, value) in &forwarded {
+            req = req.header(name, value);
+        }
+        req
+    }
+
     /// Breaker-gated streaming POST: acquires a cancellation-safe permit first, classifies
     /// the response status through [`breaker_outcome`], and returns
     /// `ApiError::BreakerOpen` when Open.
@@ -422,6 +530,7 @@ impl Proxy {
         &self,
         worker_url: &str,
         protocol: WireProtocol,
+        on_closed: ClosedConnection,
         breaker: &Arc<CircuitBreaker>,
         path: &str,
         headers: &HeaderMap,
@@ -433,36 +542,39 @@ impl Proxy {
         expiration: Option<CancellationToken>,
         stream_abort: Option<CancellationToken>,
     ) -> Result<Response<Body>, ApiError> {
+        let on_closed = self.closed_connection_policy(on_closed);
         let permit = breaker.acquire().ok_or_else(|| ApiError::BreakerOpen {
             worker: worker_url.to_string(),
         })?;
-        let worker_url = parse_worker_url(worker_url, breaker)?;
+        let worker = worker_url;
+        let worker_url = parse_worker_url(worker, breaker)?;
         let url = worker_url.join(path).map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
         let mut req = self.client_for(protocol).post(url.clone()).body(body);
-        for (k, v) in headers {
-            if should_forward_request_header(k) {
-                req = req.header(k, v);
-            }
-        }
+        req = Self::forwarded_headers(req, headers);
         req = req
             .header("content-type", "application/json")
             .header("accept", "text/event-stream");
-        let mut abort =
-            AbortOnDrop::new(self.client_for(protocol), &worker_url, headers, abort_rid);
+        let mut abort = AbortOnDrop::new(
+            self.client_for(protocol),
+            worker,
+            &worker_url,
+            headers,
+            abort_rid,
+        );
         // A worker that never answers is a fault, unlike a long stream once it answers.
-        let retry = self.replay_for_closed_connection(protocol, &req);
         let resp = match tokio::time::timeout(
             self.request_timeout,
-            send_retrying_closed_connection(req, retry),
+            self.send_handling_closed_connection(req, worker, protocol, on_closed),
         )
         .await
         {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
-                breaker.record_failure();
-                return Err(Self::classify_reqwest_error_for(worker_url, e, path));
+                return Err(Self::send_error(
+                    worker_url, e, path, protocol, on_closed, breaker,
+                ));
             }
             Err(_) => {
                 breaker.record_failure();
@@ -614,6 +726,7 @@ mod tests {
             .forward_json_to(
                 &url,
                 WireProtocol::Http1,
+                ClosedConnection::Resend,
                 &breaker,
                 "/chat",
                 &headers,
@@ -627,6 +740,7 @@ mod tests {
             .forward_streaming_to(
                 &url,
                 WireProtocol::Http1,
+                ClosedConnection::Resend,
                 &breaker,
                 "/chat",
                 &headers,
@@ -733,6 +847,7 @@ mod tests {
             .forward_streaming_to(
                 url,
                 WireProtocol::Http1,
+                ClosedConnection::Resend,
                 breaker,
                 "/v1/chat/completions",
                 &HeaderMap::new(),
@@ -849,6 +964,7 @@ mod tests {
                 .forward_json_to(
                     &url,
                     WireProtocol::Http1,
+                    ClosedConnection::Resend,
                     &breaker,
                     "/v1/chat/completions",
                     &headers,
@@ -889,6 +1005,7 @@ mod tests {
                 .forward_json_to(
                     &url,
                     WireProtocol::Http1,
+                    ClosedConnection::Resend,
                     &breaker,
                     "/v1/chat/completions",
                     &headers,
@@ -925,6 +1042,7 @@ mod tests {
                 .forward_json_to(
                     &url,
                     WireProtocol::Http1,
+                    ClosedConnection::Resend,
                     &breaker,
                     "/v1/chat/completions",
                     &headers,
@@ -969,6 +1087,7 @@ mod tests {
             .forward_json_to(
                 &url,
                 WireProtocol::Http1,
+                ClosedConnection::Resend,
                 &breaker,
                 "/v1/chat/completions",
                 &headers,
@@ -1005,6 +1124,7 @@ mod tests {
                 .forward_streaming_to(
                     &url,
                     WireProtocol::Http1,
+                    ClosedConnection::Resend,
                     &breaker,
                     "/v1/chat/completions",
                     &headers,
@@ -1077,59 +1197,149 @@ mod tests {
         (url, accepted)
     }
 
-    /// A closed connection is resent once on the same worker; a timeout is not.
+    /// A closed connection is resent once on the same worker, fails without
+    /// touching the breaker for the caller to dispatch afresh, or fails like
+    /// any transport error; a timeout is never resent. Each closed connection
+    /// is counted with what was done.
     #[tokio::test]
-    async fn closed_connection_is_retried_once() {
-        for (failing, failure, status, connections) in [
-            (1, Failure::Reset, StatusCode::OK, 2),
-            (1, Failure::Close, StatusCode::OK, 2),
-            (usize::MAX, Failure::Close, StatusCode::BAD_GATEWAY, 2),
-            (1, Failure::Hang, StatusCode::GATEWAY_TIMEOUT, 1),
+    async fn closed_connection_is_resent_redispatched_or_failed() {
+        use ClosedConnection::{Fail, Redispatch, Resend};
+        for (failing, failure, on_closed, status, connections) in [
+            (1, Failure::Reset, Resend, StatusCode::OK, 2),
+            (1, Failure::Close, Resend, StatusCode::OK, 2),
+            (
+                usize::MAX,
+                Failure::Close,
+                Resend,
+                StatusCode::BAD_GATEWAY,
+                2,
+            ),
+            (1, Failure::Hang, Resend, StatusCode::GATEWAY_TIMEOUT, 1),
+            (1, Failure::Reset, Redispatch, StatusCode::BAD_GATEWAY, 1),
+            (1, Failure::Close, Redispatch, StatusCode::BAD_GATEWAY, 1),
+            (1, Failure::Hang, Redispatch, StatusCode::GATEWAY_TIMEOUT, 1),
+            (1, Failure::Reset, Fail, StatusCode::BAD_GATEWAY, 1),
+            (1, Failure::Close, Fail, StatusCode::BAD_GATEWAY, 1),
+            (1, Failure::Hang, Fail, StatusCode::GATEWAY_TIMEOUT, 1),
         ] {
             let (url, accepted) = spawn_failing_worker(failing, failure).await;
             let proxy = Proxy::new(Duration::from_millis(500)).unwrap();
+            let metrics = MetricsRegistry::new();
+            proxy.attach_metrics(Arc::clone(&metrics));
+            // One failure opens the breaker, so its state says whether one was recorded.
+            let breaker = CircuitBreaker::with_config(CircuitBreakerConfig {
+                threshold: NonZeroU32::new(1).unwrap(),
+                cool_down: Duration::from_secs(60),
+            });
             let result = proxy
                 .forward_json_to(
                     &url,
                     WireProtocol::Http1,
-                    &CircuitBreaker::new(),
+                    on_closed,
+                    &breaker,
                     "/generate",
                     &HeaderMap::new(),
                     Bytes::new(),
                     None,
                 )
                 .await;
+            let case = format!("{failure:?} {on_closed:?}");
+            let closed = matches!(result, Err(ApiError::UpstreamClosed { .. }));
             let got = result.map_or_else(|e| e.status_code(), |r| r.status());
             let conns = accepted.load(Ordering::SeqCst);
-            assert_eq!((got, conns), (status, connections), "{failure:?}");
+            assert_eq!((got, conns), (status, connections), "{case}");
+            let hung = matches!(failure, Failure::Hang);
+            assert_eq!(closed, on_closed == Redispatch && !hung, "{case}");
+            assert_eq!(breaker.would_allow(), got.is_success() || closed, "{case}");
+            let action = match on_closed {
+                Resend => "resent",
+                Redispatch => "redispatched",
+                Fail => "failed",
+            };
+            let counted = format!(
+                "sgl_router_worker_closed_connections_total{{worker_url=\"{url}\",action=\"{action}\"}} 1"
+            );
+            assert_eq!(metrics.render().contains(&counted), !hung, "{case}");
         }
     }
 
-    /// With the replay disabled, a POST whose worker read it and then closed
-    /// is not resent: one connection, and the failure surfaces as a 502.
+    /// On h2c one connection carries many requests, so a closed one is an
+    /// ordinary failure under every policy: breaker-counted and never resent.
     #[tokio::test]
-    async fn non_idempotent_replay_can_be_disabled() {
-        for (failing, failure, status, connections) in [
-            (1, Failure::Reset, StatusCode::BAD_GATEWAY, 1),
-            (1, Failure::Close, StatusCode::BAD_GATEWAY, 1),
-        ] {
-            let (url, accepted) = spawn_failing_worker(failing, failure).await;
-            let proxy =
-                Proxy::with_non_idempotent_retry(Duration::from_millis(500), false).unwrap();
+    async fn h2c_closed_connection_is_an_ordinary_failure() {
+        use ClosedConnection::{Fail, Redispatch, Resend};
+        for on_closed in [Resend, Redispatch, Fail] {
+            let (url, accepted) = spawn_failing_worker(usize::MAX, Failure::Close).await;
+            let proxy = Proxy::new(Duration::from_millis(500)).unwrap();
+            let metrics = MetricsRegistry::new();
+            proxy.attach_metrics(Arc::clone(&metrics));
+            let breaker = CircuitBreaker::with_config(CircuitBreakerConfig {
+                threshold: NonZeroU32::new(1).unwrap(),
+                cool_down: Duration::from_secs(60),
+            });
             let result = proxy
                 .forward_json_to(
                     &url,
-                    WireProtocol::Http1,
-                    &CircuitBreaker::new(),
+                    WireProtocol::H2c,
+                    on_closed,
+                    &breaker,
                     "/generate",
                     &HeaderMap::new(),
                     Bytes::new(),
                     None,
                 )
                 .await;
-            let got = result.map_or_else(|e| e.status_code(), |r| r.status());
-            let conns = accepted.load(Ordering::SeqCst);
-            assert_eq!((got, conns), (status, connections), "{failure:?}");
+            let case = format!("{on_closed:?}: {result:?}");
+            assert!(
+                matches!(result, Err(ApiError::UpstreamUnreachable { .. })),
+                "{case}"
+            );
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "{case}");
+            assert!(!breaker.would_allow(), "{case}");
+            assert!(
+                !metrics
+                    .render()
+                    .contains("sgl_router_worker_closed_connections_total{worker_url"),
+                "{case}"
+            );
+        }
+    }
+
+    /// `--disable-non-idempotent-retry` maps a plain Resend to Redispatch:
+    /// one connection, UpstreamClosed, breaker untouched. Redispatch and Fail
+    /// keep the caller's choice.
+    #[tokio::test]
+    async fn disable_non_idempotent_retry_redispatches_a_plain_resend() {
+        use ClosedConnection::{Fail, Redispatch, Resend};
+        for (on_closed, expect_closed, connections) in [
+            (Resend, true, 1),
+            (Redispatch, true, 1),
+            (Fail, false, 1),
+        ] {
+            let (url, accepted) = spawn_failing_worker(usize::MAX, Failure::Close).await;
+            let proxy =
+                Proxy::with_non_idempotent_retry(Duration::from_millis(500), false).unwrap();
+            let breaker = CircuitBreaker::with_config(CircuitBreakerConfig {
+                threshold: NonZeroU32::new(1).unwrap(),
+                cool_down: Duration::from_secs(60),
+            });
+            let result = proxy
+                .forward_json_to(
+                    &url,
+                    WireProtocol::Http1,
+                    on_closed,
+                    &breaker,
+                    "/generate",
+                    &HeaderMap::new(),
+                    Bytes::new(),
+                    None,
+                )
+                .await;
+            let case = format!("{on_closed:?}: {result:?}");
+            let closed = matches!(result, Err(ApiError::UpstreamClosed { .. }));
+            assert_eq!(closed, expect_closed, "{case}");
+            assert_eq!(accepted.load(Ordering::SeqCst), connections, "{case}");
+            assert_eq!(breaker.would_allow(), closed, "{case}");
         }
     }
 }

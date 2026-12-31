@@ -17,9 +17,10 @@ use crate::config::{
     CacheAwareConfig, CachePrefixProvider, ChatRoutingKind, CircuitBreakerConfig, Config,
     DecodePolicyKind, DiscoveryBackend, DpRankPolicy, EligibilityConfig, FilterKind, FusedTerm,
     InflightLoadConfig, K8sDiscoveryConfig, K8sDiscoveryMode, KvIndexerEndpointConfig, LogFormat,
-    ModelConfig, ObservabilityConfig, PolicyKind, ProxyConfig, ServerConfig, SessionAffinityMode,
-    StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind, TokenizerBackend, TokenizerConfig,
-    DEFAULT_FUSE, DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS, DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
+    MmPrefetchConfig, ModelConfig, ObservabilityConfig, OtlpProtocol, PolicyKind, ProxyConfig,
+    ServerConfig, SessionAffinityMode, StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind,
+    TokenizerBackend, TokenizerConfig, TraceConfig, TraceLevel, DEFAULT_FUSE,
+    DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS, DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
 };
 use crate::policies_reorg::admission::AdmissionLimits;
 use crate::policies_reorg::factory::AffinitySpec;
@@ -32,7 +33,7 @@ const DEFAULT_KV_INDEXER_QUERY_MAX_INFLIGHT: usize = sgl_kv_indexer::DEFAULT_QUE
     name = "sgl-router",
     version,
     about = "Slim KV-aware OpenAI-compatible router for SGLang workers",
-    after_help = "Examples:\n  sgl-router --model-id Qwen/Qwen3-0.6B --worker-urls http://localhost:30001\n  sgl-router --model-id Qwen/Qwen3-0.6B --service-discovery --selector app=sglang\n\nChoose exactly one discovery backend. Policy-specific options name their required policy in the descriptions."
+    after_help = "Examples:\n  sgl-router --model-id Qwen/Qwen3-0.6B --worker-urls http://localhost:30001\n  sgl-router --model-id Qwen/Qwen3-0.6B --service-discovery --selector app=sglang\n\nWorker URLs are optional; omit discovery options to manage workers through the Worker API. Policy-specific options name their required policy in the descriptions."
 )]
 pub struct Cli {
     #[command(flatten, next_help_heading = "Model, tokenizer and sampling")]
@@ -136,6 +137,11 @@ pub struct ServerArgs {
     #[arg(long)]
     pub grpc_port: Option<u16>,
 
+    /// Require the router to lower OpenAI generation requests to /generate locally.
+    /// Reject requests that would otherwise be sent to a worker's OpenAI route.
+    #[arg(long)]
+    pub strict_openai_lowering: bool,
+
     /// Keep serving after SIGTERM with /readyz returning 503 before stopping accepts.
     /// Leave time in the pod grace period for in-flight requests; cover readiness
     /// probe failureThreshold * periodSeconds when probe-driven. 0 disables the pause.
@@ -162,21 +168,13 @@ pub struct ServerArgs {
     /// first token, queueing included. Must be greater than zero.
     #[arg(long, default_value_t = default_proxy_request_timeout_secs())]
     pub request_timeout_secs: u64,
-    /// Do not replay a POST whose worker connection closed before any
-    /// response. The default replay keeps an idle keep-alive close
-    /// transparent, but a worker that read the request and died while
-    /// producing is indistinguishable from one that never read it, so the
-    /// replay can run the model twice for one request — set this flag when
-    /// duplicate compute/billing is the bigger risk (issue #50132).
-    #[arg(long, default_value_t = false)]
-    pub disable_non_idempotent_retry: bool,
     /// Maximum silence between upstream stream chunks, in seconds.
     #[arg(long, default_value_t = ProxyConfig::default().stream_idle_timeout_secs)]
     pub stream_idle_timeout_secs: u64,
 
     /// Dispatch attempts per request, including the first. A request that fails
     /// before any response reaches the client (transport error, 5xx, 429) is
-    /// retried on a worker it has not tried yet. 1 disables retries; 3 is typical.
+    /// retried on a worker it has not tried yet. 1 disables retries.
     #[arg(long, default_value_t = ProxyConfig::default().max_attempts)]
     pub retry_max_attempts: NonZeroU32,
     /// Backoff before the first retry, in milliseconds; doubles per retry, with
@@ -200,9 +198,65 @@ pub struct ServerArgs {
     /// PD: at most N requests per prefill DP rank go to decode before their
     /// first token; the rest wait and get their decode DP rank when sent.
     /// Needs prefill engines with --optimistic-prefill-attempts above 0 or
-    /// --disaggregation-decode-allocation-policy prefill_complete; others are refused.
+    /// --disaggregation-decode-allocation-policy set to prefill_complete, prefill_start
+    /// or just_in_time.
     #[arg(long)]
     pub decode_dispatch_limit: Option<NonZeroU32>,
+
+    /// Do not prefetch chat images in the router. By default the router
+    /// downloads every http(s) `image_url` of a chat request once, rewrites it
+    /// to a `data:` URL and sends that body to every engine (prefill and decode
+    /// in PD), so the engines do not download it themselves. It applies the
+    /// media URL policy that every engine of the model reports, and prefetches
+    /// nothing while they report none or disagree. An image that cannot be
+    /// loaded answers the request 400 before dispatch.
+    #[arg(long)]
+    pub disable_mm_prefetch: bool,
+    /// Do not resend a POST whose worker connection closed before any
+    /// response. The default resend keeps an idle keep-alive close
+    /// transparent, but a worker that read the request and died while
+    /// producing is indistinguishable from one that never read it, so the
+    /// resend can run the model twice for one request. Set this flag to
+    /// fail that close for a fresh dispatch instead (issue #50132).
+    #[arg(long, default_value_t = false)]
+    pub disable_non_idempotent_retry: bool,
+    /// Seconds for one image download attempt: connect, headers and body.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().timeout_secs)]
+    pub mm_prefetch_timeout_secs: u64,
+    /// Extra download attempts after the first, each on a new connection, for
+    /// connection, timeout and body errors and HTTP 5xx, 408 and 429.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().retries)]
+    pub mm_prefetch_retries: u32,
+    /// Largest image, in bytes, the router downloads; a larger one answers 400.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().max_image_bytes)]
+    pub mm_prefetch_max_image_bytes: u64,
+    /// Largest total of image bytes in one request, counted once per
+    /// reference; a larger total answers 400.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().max_request_bytes)]
+    pub mm_prefetch_max_request_bytes: u64,
+    /// Most images one request may make the router download (cache hits do
+    /// not count); more answers 400.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().max_images)]
+    pub mm_prefetch_max_images: usize,
+    /// Parallel image downloads per request.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().concurrency)]
+    pub mm_prefetch_concurrency: usize,
+    /// Image downloads in flight across the router. One image host may hold at
+    /// most a quarter of them, so a slow host cannot stall the others.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().global_concurrency)]
+    pub mm_prefetch_global_concurrency: usize,
+    /// Seconds for the whole prefetch of one request: waiting for download
+    /// slots, every attempt and backoff. Past it the request answers 400.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().total_timeout_secs)]
+    pub mm_prefetch_total_timeout_secs: u64,
+    /// Byte budget for cached base64 data URLs and keys. Leave extra memory
+    /// for cache metadata, concurrent downloads and rewritten request bodies.
+    /// Set to 0 to disable caching while keeping prefetch enabled.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().cache_bytes)]
+    pub mm_prefetch_cache_bytes: u64,
+    /// Seconds a cached image is served.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().cache_ttl_secs)]
+    pub mm_prefetch_cache_ttl_secs: u64,
 
     /// Maximum in-flight request lifetime in seconds, including streaming responses.
     /// Expiry returns 504 `stale_request_expired` before response headers are sent;
@@ -217,6 +271,82 @@ pub struct ServerArgs {
     /// Log output format.
     #[arg(long, value_enum, default_value = "text")]
     pub log_format: LogFormat,
+
+    /// Export the router's request spans to an OpenTelemetry collector over
+    /// OTLP gRPC or OTLP/HTTP, continuing the W3C trace context of inbound
+    /// requests.
+    #[arg(long)]
+    pub enable_trace: bool,
+
+    /// OTLP endpoint for exported spans, e.g. `http://otel-collector:4317` for
+    /// gRPC or `http://otel-collector:4318/v1/traces` for OTLP/HTTP. An
+    /// `https://` endpoint is TLS. Unset, the exporter reads
+    /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT`,
+    /// then defaults to `http://localhost:4317` for gRPC and
+    /// `http://localhost:4318/v1/traces` for OTLP/HTTP.
+    #[arg(long)]
+    pub otlp_traces_endpoint: Option<String>,
+
+    /// Fraction of requests whose spans are exported, from 0.0 to 1.0. A request
+    /// whose inbound trace context was sampled is always exported. Unset, the
+    /// sampler comes from `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`.
+    #[arg(long)]
+    pub trace_sampler_ratio: Option<f64>,
+
+    /// How much of a request's handling is traced, from 0 to 3: 0 traces
+    /// nothing; 1 the request and its calls to the workers; 2 the routing stages
+    /// as well, which are preparing the request, selecting the workers, looking
+    /// up the cached prefix and aborting a request; 3 the conversions between
+    /// API formats as well. Unset, the level comes from `SGLANG_TRACE_LEVEL`
+    /// (blank or invalid values are taken as unset, as the engine takes them)
+    /// and then defaults to 3.
+    #[arg(long, value_parser = parse_trace_level)]
+    pub trace_level: Option<TraceLevel>,
+
+    /// Transport for exported spans. Unset, it comes from
+    /// `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, then
+    /// `OTEL_EXPORTER_OTLP_PROTOCOL`, and defaults to `grpc`.
+    #[arg(long, value_enum)]
+    pub otlp_traces_protocol: Option<OtlpProtocol>,
+}
+
+fn parse_trace_level(raw: &str) -> Result<TraceLevel, String> {
+    TraceLevel::parse(raw)
+        .ok_or_else(|| format!("invalid trace level '{raw}': expected 0, 1, 2 or 3"))
+}
+
+/// `SGLANG_TRACE_LEVEL`, read as the engine reads it: a blank or invalid
+/// value is taken as unset, so an environment the engine tolerates never
+/// stops the router from starting. `--trace-level` stays strict, because a
+/// flag is typed on purpose.
+fn trace_level_from_env() -> Option<TraceLevel> {
+    env_trace_level(std::env::var(TraceLevel::ENV).ok()?)
+}
+
+fn env_trace_level(raw: String) -> Option<TraceLevel> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let level = TraceLevel::parse(&raw);
+    if level.is_none() {
+        eprintln!(
+            "warning: ignoring {}='{raw}': expected 0, 1, 2 or 3",
+            TraceLevel::ENV
+        );
+    }
+    level
+}
+
+impl ServerArgs {
+    pub fn trace_config(&self) -> TraceConfig {
+        TraceConfig {
+            enable_trace: self.enable_trace,
+            otlp_traces_endpoint: self.otlp_traces_endpoint.clone(),
+            trace_sampler_ratio: self.trace_sampler_ratio,
+            trace_level: self.trace_level.or_else(trace_level_from_env),
+            otlp_traces_protocol: self.otlp_traces_protocol,
+        }
+    }
 }
 
 #[derive(clap::Args, Debug)]
@@ -263,16 +393,18 @@ pub struct DiscoveryArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct RoutingArgs {
-    /// Chat routing implementation; --policy selects a policy within it.
-    #[arg(long, value_enum, default_value = "legacy")]
+    /// Worker selection path. The default is the bucket routing ARCHITECTURE.md
+    /// describes; `legacy` keeps the pre-bucket policies (round_robin, random,
+    /// load_based, fused_score, score_policy, sticky) and their flags.
+    #[arg(long, value_enum, default_value = "reorg")]
     pub chat_routing: ChatRoutingKind,
 
-    /// Routing policy (defaults to power_of_two with reorg routing).
+    /// Routing policy; defaults to power_of_two (round_robin with --chat-routing legacy).
     #[arg(
         long,
         value_enum,
-        default_value = "round_robin",
-        default_value_if("chat_routing", "reorg", "power_of_two")
+        default_value = "power_of_two",
+        default_value_if("chat_routing", "legacy", "round_robin")
     )]
     pub policy: PolicyKind,
 
@@ -296,8 +428,8 @@ pub struct RoutingArgs {
     #[arg(long, value_enum, requires = "dp_aware")]
     pub decode_dp_rank_policy: Option<DpRankPolicy>,
 
-    /// Static bucket configuration JSON; the reorg schema with --chat-routing reorg.
-    /// Omit to use the global candidate domain (default buckets with reorg).
+    /// Static bucket configuration JSON in the ARCHITECTURE.md schema; the
+    /// legacy schema with --chat-routing legacy. Omit for the default buckets.
     #[arg(long)]
     pub bucket_config: Option<String>,
 
@@ -510,13 +642,27 @@ pub struct AffinityArgs {
     #[arg(long, value_enum)]
     pub affinity_balanced_by: Option<BalancedBy>,
 
-    /// Reorg balanced affinity: switch only above this load ratio (>= 1, default 2).
+    /// Reorg balanced affinity: switch only above this load ratio (>= 1, default 4).
+    /// The alternative's load includes the whole prompt, so the bar scales with
+    /// prompt length; long-prompt or agentic traffic wants a higher value.
     #[arg(long)]
     pub affinity_load_factor: Option<f64>,
 
-    /// Reorg balanced affinity: minimum load difference (default 1024 tokens or 4 requests).
+    /// Reorg balanced affinity: minimum load difference (default 1024 tokens, 4 requests or 1500 ms).
     #[arg(long)]
     pub affinity_load_gap: Option<u64>,
+
+    /// This router replica's 0-based position among --replica-count identical
+    /// replicas. Cold prefill dispatch then stripes across workers from an
+    /// offset of replica-index * pool / replica-count on Router-local load
+    /// alone, so independent replicas spread a cold burst deterministically
+    /// instead of colliding on the same workers.
+    #[arg(long, requires = "replica_count")]
+    pub replica_index: Option<usize>,
+
+    /// How many identical router replicas share this fleet; see --replica-index.
+    #[arg(long, requires = "replica_index")]
+    pub replica_count: Option<usize>,
 
     /// Session lookup mode (--policy session_aware). Defaults to bucket (search the target bucket).
     #[arg(long, value_enum)]
@@ -570,17 +716,23 @@ impl Cli {
                     mode,
                     AffinityMode::Prefer | AffinityMode::Balanced
                 )),
-                "reorg --affinity-mode must be prefer or balanced"
+                "--affinity-mode strict and soft require --chat-routing legacy; use prefer or balanced"
             );
             ensure!(
                 self.affinity.pressure_abs_threshold_tokens.is_none()
-                        && self.affinity.pressure_abs_threshold_ms.is_none()
-                        && self.affinity.pressure_rel_threshold.is_none()
-                        && !self.affinity.disable_pressure_guard
-                        && self.cache.worker_queue_limit.is_none()
-                        && self.cache.saturation_queue_floor.is_none()
-                        && self.cache.cache_switch_margin_tokens.is_none(),
-                "reorg uses --affinity-mode and --affinity-load-* instead of pressure guards and cache queue gates"
+                    && self.affinity.pressure_abs_threshold_ms.is_none()
+                    && self.affinity.pressure_rel_threshold.is_none()
+                    && !self.affinity.disable_pressure_guard
+                    && self.cache.worker_queue_limit.is_none()
+                    && self.cache.saturation_queue_floor.is_none()
+                    && self.cache.cache_switch_margin_tokens.is_none(),
+                "pressure guards and cache queue gates require --chat-routing legacy; \
+                 use --affinity-mode and --affinity-load-* instead"
+            );
+            ensure!(
+                !self.affinity.route_by_uncached_tokens,
+                "--route-by-uncached-tokens requires --chat-routing legacy; the default \
+                 routing matches prefill buckets on total input length"
             );
             if matches!(
                 self.routing.policy,
@@ -598,7 +750,13 @@ impl Cli {
                     && self.affinity.affinity_balanced_by.is_none()
                     && self.affinity.affinity_load_factor.is_none()
                     && self.affinity.affinity_load_gap.is_none(),
-                "prefer, balanced, --affinity-balanced-by and --affinity-load-* require --chat-routing reorg"
+                "prefer, balanced, --affinity-balanced-by and --affinity-load-* are not \
+                 available with --chat-routing legacy"
+            );
+            ensure!(
+                self.affinity.replica_index.is_none(),
+                "--replica-index/--replica-count stripe cold prefill in the default \
+                 routing and are not available with --chat-routing legacy"
             );
             ensure!(
                 self.routing.max_kv_usage.is_none()
@@ -606,7 +764,7 @@ impl Cli {
                     && self.routing.max_waiting_requests.is_none()
                     && self.routing.max_pending_prefill_tokens.is_none(),
                 "--max-kv-usage, --max-running-usage, --max-waiting-requests and \
-                 --max-pending-prefill-tokens require --chat-routing reorg"
+                 --max-pending-prefill-tokens are not available with --chat-routing legacy"
             );
             ensure!(
                 self.affinity.affinity_mode.is_none()
@@ -696,17 +854,20 @@ impl Cli {
             .as_deref()
             .map(|key| bearer(key, "--worker-management-api-key"))
             .transpose()?;
+        let trace = self.server.trace_config();
         let config = Config {
             server: ServerConfig {
                 host: self.server.host,
                 port: self.server.port,
                 grpc_port: self.server.grpc_port,
+                strict_openai_lowering: self.server.strict_openai_lowering,
                 shutdown_drain_secs: self.server.shutdown_drain_secs,
                 termination_grace_secs: self.server.termination_grace_secs,
                 worker_auth,
                 worker_management_auth,
             },
             observability: ObservabilityConfig {
+                trace,
                 log_level: self.server.log_level,
                 log_format: self.server.log_format,
             },
@@ -751,6 +912,19 @@ impl Cli {
                 stream_after_prefill: self.server.pd_stream_after_prefill,
                 one_token_on_prefill_only: self.server.pd_one_token_on_prefill_only,
                 disable_non_idempotent_retry: self.server.disable_non_idempotent_retry,
+                mm_prefetch: MmPrefetchConfig {
+                    enabled: !self.server.disable_mm_prefetch,
+                    timeout_secs: self.server.mm_prefetch_timeout_secs,
+                    retries: self.server.mm_prefetch_retries,
+                    max_image_bytes: self.server.mm_prefetch_max_image_bytes,
+                    max_request_bytes: self.server.mm_prefetch_max_request_bytes,
+                    max_images: self.server.mm_prefetch_max_images,
+                    concurrency: self.server.mm_prefetch_concurrency,
+                    global_concurrency: self.server.mm_prefetch_global_concurrency,
+                    total_timeout_secs: self.server.mm_prefetch_total_timeout_secs,
+                    cache_bytes: self.server.mm_prefetch_cache_bytes,
+                    cache_ttl_secs: self.server.mm_prefetch_cache_ttl_secs,
+                },
             },
             router_inflight_load: InflightLoadConfig {
                 stale_request_timeout_secs: self.server.stale_request_timeout_secs,
@@ -773,13 +947,7 @@ impl DiscoveryArgs {
                     "--worker-urls and --service-discovery are mutually exclusive; pass exactly one"
                 ));
             }
-            (false, false) => {
-                return Err(anyhow!(
-                    "no discovery backend selected; pass --worker-urls <URL...> (static) \
-                     or --service-discovery (kubernetes)"
-                ));
-            }
-            (true, false) => {
+            (_, false) => {
                 ensure!(
                     self.service_discovery_namespace.is_none()
                         && self.selector.is_empty()
@@ -892,7 +1060,7 @@ impl RoutingArgs {
         // Reorg applies --max-inflight-requests as admission; legacy only through the filter.
         ensure!(
             reorg || self.max_inflight_requests.is_none() || has(FilterKind::Overloaded),
-            "--max-inflight-requests requires `--filter overloaded` or --chat-routing reorg"
+            "--max-inflight-requests requires `--filter overloaded` with --chat-routing legacy"
         );
         ensure!(
             self.max_inflight_requests != Some(0),
@@ -1107,6 +1275,11 @@ impl AffinityArgs {
             "cache candidate tuning flags require --policy cache_aware"
         );
         ensure!(
+            self.replica_index.is_none() || policy == PolicyKind::CacheAware,
+            "--replica-index/--replica-count stripe cold prefill and require \
+             --policy cache_aware"
+        );
+        ensure!(
             affinity_policy
                 || (self.pressure_abs_threshold_tokens.is_none()
                     && self.pressure_abs_threshold_ms.is_none()
@@ -1117,6 +1290,12 @@ impl AffinityArgs {
             return Ok(None);
         }
         let defaults = AffinityConfig::default();
+        ensure!(
+            self.replica_index
+                .zip(self.replica_count)
+                .is_none_or(|(index, count)| index < count),
+            "--replica-index must be less than --replica-count"
+        );
         let load_factor = self.affinity_load_factor.unwrap_or(defaults.load_factor);
         let session_id_header = self
             .session_id_header
@@ -1215,6 +1394,8 @@ impl AffinityArgs {
                 .or(defaults.saturation_queue_floor),
             min_load_choices: cache.min_load_choices.unwrap_or(defaults.min_load_choices),
             route_by_uncached_tokens: self.route_by_uncached_tokens,
+            replica_index: self.replica_index,
+            replica_count: self.replica_count,
         }))
     }
 
@@ -1290,6 +1471,21 @@ mod tests {
     };
 
     #[test]
+    fn a_blank_or_invalid_trace_level_env_is_taken_as_unset() {
+        for raw in ["", "  ", "bogus", "4"] {
+            assert_eq!(env_trace_level(raw.into()), None, "{raw:?}");
+        }
+        assert_eq!(env_trace_level("2".into()), Some(TraceLevel::Stages));
+    }
+
+    #[test]
+    fn an_invalid_trace_level_flag_is_still_rejected() {
+        assert!(parse_trace_level("bogus").is_err());
+        assert!(parse_trace_level("4").is_err());
+        assert!(parse_trace_level("").is_err());
+    }
+
+    #[test]
     fn chat_routing_selects_policy_implementation_without_another_config() {
         let base = [
             "router",
@@ -1298,19 +1494,24 @@ mod tests {
             "--worker-urls",
             "http://localhost:30000",
         ];
-        let legacy = Cli::try_parse_from(base).unwrap();
+        let bare = Cli::try_parse_from(base).unwrap();
+        assert_eq!(bare.routing.chat_routing, ChatRoutingKind::Reorg);
+        assert_eq!(
+            bare.into_config().unwrap().model.policy,
+            PolicyKind::PowerOfTwo
+        );
+        let legacy =
+            Cli::try_parse_from(base.iter().chain(["--chat-routing", "legacy"].iter())).unwrap();
         assert_eq!(legacy.routing.chat_routing, ChatRoutingKind::Legacy);
         assert_eq!(
             legacy.into_config().unwrap().model.policy,
             PolicyKind::RoundRobin
         );
-        let reorg = ["--chat-routing", "reorg"];
         let parse = |args: &[&str]| {
-            Cli::try_parse_from(base.iter().chain(reorg.iter()).chain(args))
+            Cli::try_parse_from(base.iter().chain(args))
                 .unwrap()
                 .into_config()
         };
-        assert_eq!(parse(&[]).unwrap().model.policy, PolicyKind::PowerOfTwo);
         let cache = parse(&[
             "--policy",
             "cache_aware",
@@ -1384,7 +1585,11 @@ mod tests {
             ["--max-pending-prefill-tokens", "32768"],
             ["--max-inflight-requests", "96"],
         ] {
-            let legacy = Cli::try_parse_from(base.iter().chain(&args));
+            let legacy = Cli::try_parse_from(
+                base.iter()
+                    .chain(["--chat-routing", "legacy"].iter())
+                    .chain(&args),
+            );
             assert!(
                 legacy.unwrap().into_config().is_err(),
                 "legacy accepted {args:?}"
@@ -1400,7 +1605,6 @@ mod tests {
             vec!["--policy", "session_aware", "--stable-pair"],
             vec!["--policy", "session_aware", "--affinity-mode", "soft"],
             vec!["--policy", "session_aware", "--pressure-rel-threshold", "2"],
-            vec!["--policy", "cache_aware", "--min-load-choices", "4"],
             vec!["--policy", "cache_aware", "--worker-queue-limit", "3"],
             vec![
                 "--filter",
@@ -1433,6 +1637,11 @@ mod tests {
             for (metric, balanced_by, gap) in [
                 ("", BalancedBy::PrefillTokens, 1_024),
                 (
+                    "--affinity-balanced-by queue-ms",
+                    BalancedBy::QueueMs,
+                    1_500,
+                ),
+                (
                     "--affinity-balanced-by running-requests",
                     BalancedBy::RunningRequests,
                     4,
@@ -1447,11 +1656,11 @@ mod tests {
             }
             assert!(cfg_of(&format!("{base} --affinity-load-gap 10")).is_err());
             assert!(cfg_of(&format!("{base} --affinity-balanced-by running-requests")).is_err());
-            assert!(cfg_of(&format!(
+            assert!(legacy_cfg_of(&format!(
                 "--policy {policy} --affinity-balanced-by running-requests"
             ))
             .is_err());
-            assert!(cfg_of(&format!("--policy {policy} --affinity-mode balanced")).is_err());
+            assert!(legacy_cfg_of(&format!("--policy {policy} --affinity-mode balanced")).is_err());
         }
     }
 
@@ -1531,7 +1740,7 @@ mod tests {
                 }
             }
             assert!(help.contains("Examples:"));
-            assert!(help.contains("Choose exactly one discovery backend"));
+            assert!(help.contains("Worker URLs are optional"));
         }
     }
 
@@ -1540,12 +1749,25 @@ mod tests {
         let c = into_config_owned(with_model(&["--worker-urls", "http://10.0.0.1:30000"])).unwrap();
         assert_eq!(c.server.host, "127.0.0.1");
         assert_eq!(c.server.port, 30000);
-        assert_eq!(c.model.policy, PolicyKind::RoundRobin);
+        assert_eq!(c.model.policy, PolicyKind::PowerOfTwo);
         assert_eq!(c.model.id, "qwen3-0.6b");
         assert_eq!(c.proxy.request_timeout_secs, 300);
+        assert_eq!(c.proxy.max_attempts.get(), 2);
         assert_eq!(c.router_inflight_load.stale_request_timeout_secs, 600);
         assert_eq!(c.server.shutdown_drain_secs, 30);
         assert!(c.server.worker_management_auth.is_none());
+    }
+
+    #[test]
+    fn route_by_uncached_tokens_requires_the_legacy_path() {
+        let err = cfg_of("--policy cache_aware --route-by-uncached-tokens")
+            .expect_err("the default buckets match on total input length")
+            .to_string();
+        assert!(
+            err.contains("--route-by-uncached-tokens requires --chat-routing legacy"),
+            "got: {err}"
+        );
+        legacy_cfg_of("--policy cache_aware --route-by-uncached-tokens").unwrap();
     }
 
     #[test]
@@ -1703,9 +1925,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_no_discovery_backend() {
-        let err = into_config_owned(with_model(&[])).unwrap_err().to_string();
-        assert!(err.contains("no discovery backend"), "got: {err}");
+    fn defaults_to_empty_static_discovery() {
+        let config = into_config_owned(with_model(&[])).unwrap();
+        let DiscoveryBackend::StaticUrls(static_urls) = config.discovery else {
+            panic!("expected static discovery");
+        };
+        assert!(static_urls.urls.is_empty());
     }
 
     #[test]
@@ -1722,15 +1947,20 @@ mod tests {
 
     #[test]
     fn rejects_k8s_flags_without_service_discovery() {
-        let err = into_config_owned(with_model(&[
-            "--worker-urls",
-            "http://x:30000",
-            "--selector",
-            "app=sglang",
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("require --service-discovery"), "got: {err}");
+        for args in [
+            vec![
+                "--worker-urls",
+                "http://x:30000",
+                "--selector",
+                "app=sglang",
+            ],
+            vec!["--selector", "app=sglang"],
+        ] {
+            let err = into_config_owned(with_model(&args))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("require --service-discovery"), "got: {err}");
+        }
     }
 
     // ---- peer bootstrap ----
@@ -2217,6 +2447,8 @@ mod tests {
         let c = into_config_owned(with_model(&[
             "--worker-urls",
             "http://10.0.0.1:30000",
+            "--chat-routing",
+            "legacy",
             "--policy",
             "load_based",
         ]))
@@ -2420,6 +2652,82 @@ mod tests {
     }
 
     #[test]
+    fn trace_flags_land_in_the_observability_config() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--enable-trace",
+            "--otlp-traces-endpoint",
+            "http://otel-collector:4317",
+            "--trace-sampler-ratio",
+            "0.25",
+        ]))
+        .unwrap();
+        let trace = &c.observability.trace;
+        assert!(trace.enable_trace);
+        assert_eq!(
+            trace.otlp_traces_endpoint.as_deref(),
+            Some("http://otel-collector:4317")
+        );
+        assert_eq!(trace.trace_sampler_ratio, Some(0.25));
+    }
+
+    #[test]
+    fn trace_level_and_protocol_flags_land_in_the_observability_config() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--trace-level",
+            "1",
+            "--otlp-traces-protocol",
+            "http/protobuf",
+        ]))
+        .unwrap();
+        let trace = &c.observability.trace;
+        assert_eq!(trace.trace_level, Some(TraceLevel::WorkerCalls));
+        assert_eq!(trace.otlp_traces_protocol, Some(OtlpProtocol::HttpProtobuf));
+    }
+
+    #[test]
+    fn trace_level_out_of_range_is_rejected() {
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--trace-level",
+            "4",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--trace-level"), "got: {err}");
+    }
+
+    #[test]
+    fn trace_is_off_unless_enabled() {
+        let c = into_config_owned(with_model(&["--worker-urls", "http://x:30000"])).unwrap();
+        assert_eq!(
+            c.observability.trace,
+            TraceConfig::default(),
+            "nothing may be exported until the operator opts in"
+        );
+    }
+
+    #[test]
+    fn trace_sampler_ratio_must_be_a_fraction() {
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--trace-sampler-ratio",
+            "1.5",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("--trace-sampler-ratio must be between 0.0 and 1.0"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
     fn timeout_overrides_land_in_distinct_fields() {
         let c = into_config_owned(with_model(&[
             "--worker-urls",
@@ -2439,6 +2747,8 @@ mod tests {
         let c = into_config_owned(with_model(&[
             "--worker-urls",
             "http://x:30000",
+            "--chat-routing",
+            "legacy",
             "--policy",
             "sticky",
         ]))
@@ -2489,6 +2799,8 @@ mod tests {
         let c = into_config_owned(with_model(&[
             "--worker-urls",
             "http://x:30000",
+            "--chat-routing",
+            "legacy",
             "--policy",
             "sticky",
             "--routing-key-header",
@@ -2513,6 +2825,8 @@ mod tests {
         let c = into_config_owned(with_model(&[
             "--worker-urls",
             "http://x:30000",
+            "--chat-routing",
+            "legacy",
             "--policy",
             "round_robin",
             "--filter",
@@ -2549,7 +2863,7 @@ mod tests {
             ),
             (
                 &["--max-inflight-requests", "64"],
-                "or --chat-routing reorg",
+                "with --chat-routing legacy",
             ),
             (&["--filter", "prefix_cache"], "require each other"),
             (&["--prefix-cache-min-share", "0.6"], "require each other"),
@@ -2588,7 +2902,12 @@ mod tests {
             ),
         ];
         for (extra, want) in cases {
-            let mut args = vec!["--worker-urls", "http://x:30000"];
+            let mut args = vec![
+                "--worker-urls",
+                "http://x:30000",
+                "--chat-routing",
+                "legacy",
+            ];
             args.extend_from_slice(extra);
             let err = into_config_owned(with_model(&args))
                 .unwrap_err()
@@ -2602,6 +2921,8 @@ mod tests {
         let c = into_config_owned(with_model(&[
             "--worker-urls",
             "http://x:30000",
+            "--chat-routing",
+            "legacy",
             "--policy",
             "round_robin",
         ]))
@@ -2715,14 +3036,19 @@ mod tests {
         ))
     }
 
+    /// `cfg_of` on the legacy routing path, for flags only it accepts.
+    fn legacy_cfg_of(argv: &str) -> Result<Config> {
+        cfg_of(&format!("--chat-routing legacy {argv}"))
+    }
+
     fn fuse_err(argv: &str) -> String {
-        cfg_of(argv).unwrap_err().to_string()
+        legacy_cfg_of(argv).unwrap_err().to_string()
     }
 
     /// Resolved terms as `(kind, weight)` pairs; `None` when the policy is
     /// not `fused_score` and so builds no term list at all.
     fn fused_of(argv: &str) -> Option<Vec<(ScoreTermKind, Option<f32>)>> {
-        let ts = cfg_of(argv).unwrap().model.fused?;
+        let ts = legacy_cfg_of(argv).unwrap().model.fused?;
         Some(ts.iter().map(|t| (t.kind, t.weight)).collect())
     }
 
@@ -2736,7 +3062,7 @@ mod tests {
         use PolicyKind::ScorePolicy;
         use ScoreTermKind::{LoadBased, PrefixCache};
         let pair = [(PrefixCache, None), (LoadBased, None)];
-        let config = cfg_of("--policy score_policy").unwrap();
+        let config = legacy_cfg_of("--policy score_policy").unwrap();
         assert_eq!(config.model.policy, ScorePolicy);
         assert_eq!(
             config
@@ -2819,7 +3145,7 @@ mod tests {
 
     #[test]
     fn session_aware_builds_affinity_config_from_its_cli_knobs() {
-        let config = cfg_of(
+        let config = legacy_cfg_of(
             "--policy session_aware --session-id-header x-agent-session --stable-pair \
              --affinity-mode strict --session-affinity-mode global-rebind",
         )
@@ -2841,7 +3167,7 @@ mod tests {
 
     #[test]
     fn native_cache_pressure_flags_build_the_guard_contract() {
-        let config = cfg_of(
+        let config = legacy_cfg_of(
             "--policy cache_aware --kv-indexer-endpoint http://indexer:50051 \
              --disable-pressure-guard --pressure-abs-threshold-tokens 2048 \
              --pressure-abs-threshold-ms 3.5 --pressure-rel-threshold 2.0",
@@ -2872,7 +3198,7 @@ mod tests {
             ("global-rebind", SessionAffinityMode::GlobalRebind),
             ("global-preserve", SessionAffinityMode::GlobalPreserve),
         ] {
-            let config = cfg_of(&format!(
+            let config = legacy_cfg_of(&format!(
                 "--policy session_aware --session-affinity-mode {value}"
             ))
             .unwrap();
@@ -2897,7 +3223,7 @@ mod tests {
 
     #[test]
     fn cache_aware_accepts_indexer_endpoint_and_rejects_affinity_knobs_elsewhere() {
-        let config = cfg_of(
+        let config = legacy_cfg_of(
             "--policy cache_aware --kv-indexer-endpoint http://indexer:50051 \
              --kv-indexer-query-timeout-ms 40 \
              --cache-affinity-min-matched-tokens 512 --cache-affinity-min-match-ratio 0.25 \
@@ -2937,7 +3263,8 @@ mod tests {
         assert_eq!(indexer_timeout_ms, 40);
 
         let defaults =
-            cfg_of("--policy cache_aware --kv-indexer-endpoint http://indexer:50051").unwrap();
+            legacy_cfg_of("--policy cache_aware --kv-indexer-endpoint http://indexer:50051")
+                .unwrap();
         let defaults_indexer_timeout_ms = defaults
             .model
             .cache_aware
@@ -2959,7 +3286,7 @@ mod tests {
             DEFAULT_KV_INDEXER_QUERY_TIMEOUT_MS
         );
 
-        let err = cfg_of("--policy power_of_two --stable-pair")
+        let err = legacy_cfg_of("--policy power_of_two --stable-pair")
             .unwrap_err()
             .to_string();
         assert!(
@@ -2967,16 +3294,17 @@ mod tests {
             "got: {err}"
         );
 
-        let err =
-            cfg_of("--policy cache_aware --kv-indexer-endpoint http://indexer:50051 --stable-pair")
-                .expect_err("Cache-Aware has no stable backup")
-                .to_string();
+        let err = legacy_cfg_of(
+            "--policy cache_aware --kv-indexer-endpoint http://indexer:50051 --stable-pair",
+        )
+        .expect_err("Cache-Aware has no stable backup")
+        .to_string();
         assert!(err.contains("--stable-pair"), "got: {err}");
     }
 
     #[test]
     fn worker_queue_limit_requires_cache_aware_and_a_positive_value() {
-        let config = cfg_of(
+        let config = legacy_cfg_of(
             "--policy cache_aware --kv-indexer-endpoint http://indexer:50051 \
              --worker-queue-limit 4",
         )
@@ -2992,7 +3320,8 @@ mod tests {
 
         // Unset, the gate is disabled.
         let defaults =
-            cfg_of("--policy cache_aware --kv-indexer-endpoint http://indexer:50051").unwrap();
+            legacy_cfg_of("--policy cache_aware --kv-indexer-endpoint http://indexer:50051")
+                .unwrap();
         assert_eq!(
             defaults
                 .model
@@ -3002,14 +3331,14 @@ mod tests {
             None
         );
 
-        let err = cfg_of("--policy power_of_two --worker-queue-limit 4")
+        let err = legacy_cfg_of("--policy power_of_two --worker-queue-limit 4")
             .expect_err("the gate only governs cache-affinity selection")
             .to_string();
         assert!(
             err.contains("cache candidate tuning flags require --policy cache_aware"),
             "got: {err}"
         );
-        let err = cfg_of("--policy session_aware --route-by-uncached-tokens")
+        let err = legacy_cfg_of("--policy session_aware --route-by-uncached-tokens")
             .expect_err("bucket matching on E only runs under cache_aware")
             .to_string();
         assert!(
@@ -3017,7 +3346,7 @@ mod tests {
             "got: {err}"
         );
 
-        let err = cfg_of(
+        let err = legacy_cfg_of(
             "--policy cache_aware --kv-indexer-endpoint http://indexer:50051 \
              --worker-queue-limit 0",
         )
@@ -3027,7 +3356,7 @@ mod tests {
 
         // A zero limit is wrong under every policy, so the value error must
         // win over the policy error rather than being masked by it.
-        let err = cfg_of("--policy power_of_two --worker-queue-limit 0")
+        let err = legacy_cfg_of("--policy power_of_two --worker-queue-limit 0")
             .expect_err("a zero limit is rejected regardless of policy")
             .to_string();
         assert!(err.contains("--worker-queue-limit"), "got: {err}");
@@ -3035,7 +3364,7 @@ mod tests {
 
     #[test]
     fn saturation_queue_floor_requires_the_queue_gate_and_stays_below_it() {
-        let config = cfg_of(
+        let config = legacy_cfg_of(
             "--policy cache_aware --kv-indexer-endpoint http://indexer:50051 \
              --worker-queue-limit 4 --saturation-queue-floor 2",
         )
@@ -3050,7 +3379,7 @@ mod tests {
         );
 
         // Unset, the pin is disabled and the gate behaves as before.
-        let defaults = cfg_of(
+        let defaults = legacy_cfg_of(
             "--policy cache_aware --kv-indexer-endpoint http://indexer:50051 \
              --worker-queue-limit 4",
         )
@@ -3065,7 +3394,7 @@ mod tests {
         );
 
         // Without the gate there is no diversion to cancel.
-        let err = cfg_of(
+        let err = legacy_cfg_of(
             "--policy cache_aware --kv-indexer-endpoint http://indexer:50051 \
              --saturation-queue-floor 2",
         )
@@ -3076,7 +3405,7 @@ mod tests {
 
         // A floor above the limit would declare saturation while workers
         // the gate still admits exist.
-        let err = cfg_of(
+        let err = legacy_cfg_of(
             "--policy cache_aware --kv-indexer-endpoint http://indexer:50051 \
              --worker-queue-limit 4 --saturation-queue-floor 5",
         )
@@ -3084,7 +3413,7 @@ mod tests {
         .to_string();
         assert!(err.contains("at most"), "got: {err}");
 
-        let err = cfg_of(
+        let err = legacy_cfg_of(
             "--policy cache_aware --kv-indexer-endpoint http://indexer:50051 \
              --worker-queue-limit 4 --saturation-queue-floor 0",
         )
@@ -3092,9 +3421,11 @@ mod tests {
         .to_string();
         assert!(err.contains("--saturation-queue-floor"), "got: {err}");
 
-        let err = cfg_of("--policy power_of_two --worker-queue-limit 4 --saturation-queue-floor 2")
-            .expect_err("the pin only governs cache-affinity selection")
-            .to_string();
+        let err = legacy_cfg_of(
+            "--policy power_of_two --worker-queue-limit 4 --saturation-queue-floor 2",
+        )
+        .expect_err("the pin only governs cache-affinity selection")
+        .to_string();
         assert!(
             err.contains("cache candidate tuning flags require --policy cache_aware"),
             "got: {err}"
@@ -3250,7 +3581,7 @@ mod tests {
             DecodePolicyKind::PowerOfTwo
         );
 
-        let legacy_config = cfg_of("--decode-policy legacy_host_affinity").unwrap();
+        let legacy_config = legacy_cfg_of("--decode-policy legacy_host_affinity").unwrap();
         assert_eq!(
             legacy_config.model.decode_policy,
             DecodePolicyKind::LegacyHostAffinity
@@ -3319,6 +3650,8 @@ mod tests {
         let config = into_config_owned(with_model(&[
             "--worker-urls",
             "http://worker:30000",
+            "--chat-routing",
+            "legacy",
             "--bucket-config",
             &path,
         ]))
@@ -3563,8 +3896,60 @@ mod tests {
     }
 
     #[test]
+    fn replica_coordinates_are_plumbed_and_validated() {
+        let affinity = cfg_of("--policy cache_aware --replica-index 1 --replica-count 3")
+            .unwrap()
+            .model
+            .affinity
+            .expect("cache-aware needs affinity config");
+        assert_eq!(affinity.replica_index, Some(1));
+        assert_eq!(affinity.replica_count, Some(3));
+
+        // Unset keeps the sampled fallback (unless peer discovery positions it).
+        let defaults = cfg_of("--policy cache_aware").unwrap();
+        let affinity = defaults.model.affinity.expect("default affinity config");
+        assert_eq!(affinity.replica_index, None);
+        assert_eq!(affinity.replica_count, None);
+
+        let err = cfg_of("--policy cache_aware --replica-index 3 --replica-count 3")
+            .expect_err("an index at the count has no stripe")
+            .to_string();
+        assert!(err.contains("--replica-index"), "got: {err}");
+
+        let err = cfg_of("--policy power_of_two --replica-index 0 --replica-count 2")
+            .expect_err("replica coordinates require cache_aware")
+            .to_string();
+        assert!(err.contains("--policy cache_aware"), "got: {err}");
+
+        // Either flag alone is refused by clap.
+        for flags in [
+            "--policy cache_aware --replica-index 0",
+            "--policy cache_aware --replica-count 3",
+        ] {
+            cfg_of(flags).expect_err("the flags require each other");
+        }
+
+        // Only the default (reorg) routing implements the stripe: legacy
+        // routing must refuse the flags rather than accept-and-ignore them.
+        let err = legacy_cfg_of("--policy cache_aware --replica-index 1 --replica-count 3")
+            .expect_err("legacy routing never reads the replica coordinates")
+            .to_string();
+        assert!(err.contains("--chat-routing legacy"), "got: {err}");
+    }
+
+    #[test]
     fn min_load_choices_is_plumbed_and_validated() {
-        let config = cfg_of("--policy cache_aware --min-load-choices 5").unwrap();
+        let reorg = cfg_of("--policy cache_aware --min-load-choices 8").unwrap();
+        assert_eq!(
+            reorg
+                .model
+                .affinity
+                .expect("reorg cache-aware needs affinity config")
+                .min_load_choices,
+            8
+        );
+
+        let config = legacy_cfg_of("--policy cache_aware --min-load-choices 5").unwrap();
         assert_eq!(
             config
                 .model
@@ -3575,7 +3960,7 @@ mod tests {
         );
 
         // Unset keeps the pre-existing power-of-2 behavior.
-        let defaults = cfg_of("--policy cache_aware").unwrap();
+        let defaults = legacy_cfg_of("--policy cache_aware").unwrap();
         assert_eq!(
             defaults
                 .model
@@ -3585,12 +3970,12 @@ mod tests {
             2
         );
 
-        let err = cfg_of("--policy cache_aware --min-load-choices 0")
+        let err = legacy_cfg_of("--policy cache_aware --min-load-choices 0")
             .expect_err("a zero sample size would select nothing")
             .to_string();
         assert!(err.contains("--min-load-choices"), "got: {err}");
 
-        let err = cfg_of("--policy power_of_two --min-load-choices 3")
+        let err = legacy_cfg_of("--policy power_of_two --min-load-choices 3")
             .expect_err("the knob only tunes the cache-aware fallback")
             .to_string();
         assert!(
