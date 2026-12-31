@@ -223,15 +223,20 @@ def _parse_request_extra_container(value: Any) -> dict[str, Any]:
     return flatten_extra_params(dict(value))
 
 
-def _request_extra_sources(request: Any) -> list[dict[str, Any]]:
-    """Parse the request's extra containers once, in precedence order."""
+def _request_direct_extra(request: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return flattened direct extras plus the raw extra containers."""
     extra = dict(getattr(request, "model_extra", None) or {})
     direct = {
         key: value
         for key, value in extra.items()
         if key not in _REQUEST_EXTRA_CONTAINERS
     }
-    sources = [flatten_extra_params(direct)]
+    return flatten_extra_params(direct), extra
+
+
+def _request_extra_sources(extra: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parse the request's extra containers once, in precedence order."""
+    sources = []
     for container_name in _REQUEST_EXTRA_CONTAINERS:
         nested = _parse_request_extra_container(extra.get(container_name))
         if nested:
@@ -254,17 +259,30 @@ def request_extra_value(request: Any, field_name: str) -> Any:
     the active SamplingParams subclass to decide which model-owned fields are
     valid; transport helpers must not introduce per-model allowlists.
     """
-    return _extra_value_from_sources(_request_extra_sources(request), field_name)
+    direct, extra = _request_direct_extra(request)
+    value = direct.get(field_name)
+    if value is not None:
+        return value
+    return _extra_value_from_sources(_request_extra_sources(extra), field_name)
 
 
 def request_extra_values(request: Any, field_names: Iterable[str]) -> dict[str, Any]:
     """Resolve multiple extension fields with a single parse of the request."""
-    sources = _request_extra_sources(request)
+    direct, extra = _request_direct_extra(request)
     resolved = {}
+    missing = []
     for field_name in field_names:
-        value = _extra_value_from_sources(sources, field_name)
+        value = direct.get(field_name)
         if value is not None:
             resolved[field_name] = value
+        else:
+            missing.append(field_name)
+    if missing:
+        sources = _request_extra_sources(extra)
+        for field_name in missing:
+            value = _extra_value_from_sources(sources, field_name)
+            if value is not None:
+                resolved[field_name] = value
     return resolved
 
 
