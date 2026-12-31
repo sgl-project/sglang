@@ -11,6 +11,7 @@ import socket
 from typing import Any
 
 from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
+from sglang.srt.arg_groups.hicache_hook import optimistic_prefill_supports_hicache
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
@@ -533,21 +534,8 @@ def handle_other_validations(server_args: Any):
                 "_handle_other_validations",
                 optimistic_prefill_attempts=0,
             )
-        elif cfg.enable_hierarchical_cache and not (
-            (
-                cfg.hicache_storage_backend is None
-                and cfg.hicache_write_policy in ("write_back", "write_through")
-            )
-            or (
-                cfg.hicache_storage_backend is not None
-                and cfg.hicache_host_memory_mode == "buffer_only"
-                and cfg.hicache_write_policy == "write_through"
-            )
-            or (
-                cfg.hicache_storage_backend is not None
-                and cfg.hicache_host_memory_mode == "cache"
-                and cfg.hicache_write_policy == "write_back"
-            )
+        elif cfg.enable_hierarchical_cache and not optimistic_prefill_supports_hicache(
+            server_args
         ):
             logger.warning(
                 "Optimistic prefill supports L2 write-back/write-through, "

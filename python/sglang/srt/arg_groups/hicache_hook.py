@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
@@ -177,6 +178,31 @@ def handle_hicache_ratio_default(server_args: Any):
         fields["hicache_host_memory_fraction"] = None
     if fields:
         declare_resolution(server_args, "_handle_hicache_ratio_default", **fields)
+
+
+def optimistic_prefill_supports_hicache(server_args: Any) -> bool:
+    """Whether optimistic prefill can run over the configured HiCache.
+
+    Cache-mode write_back copies nothing at insert, so an attempt can end early
+    with or without L3. The deferred decode allocation policies accept only that.
+    """
+    cfg = resolving_view(server_args)
+    if (
+        cfg.hicache_host_memory_mode == "cache"
+        and cfg.hicache_write_policy == "write_back"
+    ):
+        return True
+    if (
+        cfg.disaggregation_decode_allocation_policy
+        in DEFERRED_DECODE_ALLOCATION_POLICIES
+    ):
+        return False
+    if cfg.hicache_storage_backend is None:
+        return cfg.hicache_write_policy in ("write_back", "write_through")
+    return (
+        cfg.hicache_host_memory_mode == "buffer_only"
+        and cfg.hicache_write_policy == "write_through"
+    )
 
 
 def _gpu_shares_host_memory(server_args: Any) -> bool:

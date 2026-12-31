@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from sglang.srt.arg_groups.arg_utils import record_fields
 from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
+from sglang.srt.arg_groups.hicache_hook import optimistic_prefill_supports_hicache
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -306,10 +307,7 @@ def _validate_deferred_decode_allocation(server_args: ServerArgs) -> None:
     if (
         cfg.disaggregation_mode == "prefill"
         and cfg.enable_hierarchical_cache
-        and not (
-            cfg.hicache_write_policy == "write_back"
-            and cfg.hicache_host_memory_mode == "cache"
-        )
+        and not optimistic_prefill_supports_hicache(server_args)
     ):
         unsupported.append("prefill HiCache other than cache-mode write_back")
     if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
