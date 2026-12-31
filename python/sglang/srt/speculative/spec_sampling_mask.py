@@ -8,6 +8,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import SamplingMaskOutput, SamplingMaskStatus
 from sglang.srt.runtime_context import get_spec
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
     is_dflash_sampling_verify_available,
@@ -28,6 +29,10 @@ def validate_spec_sampling_mask_request(
 
     if req.sampling_params.min_p > 0:
         return "return_sampling_mask with speculative decoding does not support min_p."
+
+    # These verifiers size capture from the request's finite top-k.
+    if req.sampling_params.top_k == TOP_K_ALL:
+        return "DFlash/DSpark sampling masks require a finite top_k."
 
     if envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:
         return (
@@ -97,12 +102,12 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
     def build_output(
         self,
         *,
-        out_tokens: torch.Tensor,
-        commit_lens: torch.Tensor,
+        accept_tokens: torch.Tensor,
+        accept_lens: torch.Tensor,
     ) -> SamplingMaskOutput:
         batch_indices = self.batch_indices
-        output_tokens = out_tokens.index_select(0, batch_indices).clone()
-        num_accept_tokens = commit_lens.index_select(0, batch_indices).clone()
+        output_tokens = accept_tokens.index_select(0, batch_indices).clone()
+        num_accept_tokens = accept_lens.index_select(0, batch_indices).clone()
         greedy_mask = (
             None
             if self.greedy_mask is None

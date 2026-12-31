@@ -31,10 +31,10 @@
 //!
 //! Each call to [`KvEventSubscriberRegistry::add_worker`] takes an
 //! [`EventConfig`] describing where the worker publishes:
-//! `tcp://{cfg.host}:{cfg.port_base + dp_rank}` per rank in
+//! `tcp://{cfg.host_for_rank(dp_rank)}:{cfg.port_base + dp_rank}` per rank in
 //! `0..cfg.dp_size`. The host comes from the worker's `/server_info`
-//! introspection in production (so wildcard bind hosts resolve to the
-//! address the router can reach) or from the worker URL as a fallback.
+//! introspection in production (per-rank `dp_rank_hosts` on multi-node
+//! deployments, or wildcard substitution from the worker URL on single-node).
 //!
 //! # Reconnect
 //!
@@ -211,7 +211,7 @@ impl KvEventSubscriberRegistry {
     }
 
     /// Open one SUB connection per `dp_rank` in `0..cfg.dp_size`,
-    /// connecting to `tcp://{cfg.host}:{cfg.port_base + dp_rank}`. Spawns
+    /// connecting to `tcp://{cfg.host_for_rank(dp_rank)}:{cfg.port_base + dp_rank}`. Spawns
     /// background tasks. Idempotent: a second `add_worker` for the same
     /// `(worker_url, dp_rank)` pair is a no-op.
     ///
@@ -226,15 +226,15 @@ impl KvEventSubscriberRegistry {
     /// If `cfg.port_base + dp_rank` overflows `u16`, that rank is skipped
     /// with a `warn!` log and the remaining ranks proceed.
     pub async fn add_worker(&self, worker_url: &str, cfg: &EventConfig) {
-        // (port_base, topic) depend on this registry's kind. KV uses the cache
-        // socket + configured topic; Load uses its own advertised socket +
-        // topic. Refuse an incomplete load descriptor rather than subscribe-all:
+        // The endpoint and topic depend on this registry's kind. KV uses the
+        // cache socket + configured topic; Load uses its own advertised socket
+        // + topic. Refuse an incomplete load descriptor rather than subscribe-all:
         // the load wire is a distinct contract and a future mixed-use socket
         // must not feed unrelated payloads into the load decoder.
-        let (port_base, topic) = match self.kind {
-            SubKind::Kv => (cfg.port_base, cfg.topic.clone()),
-            SubKind::Load => match (&cfg.load_port_base, &cfg.load_topic) {
-                (Some(port), Some(topic)) => (*port, topic.clone()),
+        let topic = match self.kind {
+            SubKind::Kv => cfg.topic.clone(),
+            SubKind::Load => match &cfg.load_topic {
+                Some(topic) if cfg.has_load_stream() => topic.clone(),
                 _ => {
                     debug!(
                         worker_url = %worker_url,
@@ -258,9 +258,19 @@ impl KvEventSubscriberRegistry {
                 );
                 continue;
             }
-            let port = match u16::try_from(port_base as u32 + dp_rank) {
-                Ok(p) => p,
-                Err(_) => {
+            let endpoint = match self.kind {
+                SubKind::Kv => cfg.kv_endpoint(dp_rank),
+                SubKind::Load => cfg.load_endpoint(dp_rank),
+            };
+            let Some(endpoint) = endpoint else {
+                // With `rank_endpoints` an absent rank is authoritative and
+                // already logged at resolve time; only the scalar derivation
+                // can lose a rank here, to port overflow.
+                if cfg.rank_endpoints.is_none() {
+                    let port_base = match self.kind {
+                        SubKind::Kv => cfg.port_base,
+                        SubKind::Load => cfg.load_port_base.unwrap_or(0),
+                    };
                     warn!(
                         worker_url = %worker_url,
                         dp_rank,
@@ -268,15 +278,12 @@ impl KvEventSubscriberRegistry {
                         kind = ?self.kind,
                         "ZMQ event port overflows u16; skipping this rank"
                     );
-                    continue;
                 }
+                continue;
             };
-            let endpoint = format!("tcp://{}:{}", cfg.host, port);
             let replay = cfg
-                .replay_port_base
-                .filter(|_| self.kind == SubKind::Kv)
-                .and_then(|base| u16::try_from(base as u32 + dp_rank).ok())
-                .map(|port| format!("tcp://{}:{}", cfg.host, port));
+                .replay_endpoint(dp_rank)
+                .filter(|_| self.kind == SubKind::Kv);
             let cancel = CancellationToken::new();
             let join = spawn_subscriber_task(
                 id.clone(),
@@ -885,6 +892,8 @@ mod tests {
                 block_size: 64,
                 dp_size,
                 is_bigram: false,
+                rank_endpoints: None,
+                dp_rank_hosts: Vec::new(),
             }
         }
 
@@ -1893,5 +1902,164 @@ mod tests {
         }
         assert_eq!(kinds, [5, 9, -1, 2, 0]);
         assert_eq!(tally.replays(ReplayOutcome::Failed), 0);
+    }
+
+    /// Multi-node `dp_rank_hosts` dials each DP rank's distinct host for both KV and load streams.
+    #[tokio::test]
+    async fn multinode_dp_rank_hosts_delivers_kv_and_load_from_distinct_hosts() {
+        async fn bind_two_host_pair() -> (PubSocket, PubSocket, u16, String) {
+            for second_host in ["127.0.0.2", "[::1]"] {
+                for _ in 0..32 {
+                    let (pub0, p0) = helpers::make_pub_bound().await;
+                    let Some(p1) = p0.checked_add(1) else {
+                        continue;
+                    };
+                    let mut pub1 = PubSocket::new();
+                    if pub1
+                        .bind(&format!("tcp://{second_host}:{p1}"))
+                        .await
+                        .is_ok()
+                    {
+                        return (pub0, pub1, p0, second_host.to_string());
+                    }
+                }
+            }
+            panic!("could not bind a distinct secondary loopback address (127.0.0.2 or [::1])");
+        }
+
+        let (mut kv_pub0, mut kv_pub1, kv_base, rank1_host) = bind_two_host_pair().await;
+        let (mut load_pub0, mut load_pub1, load_base, load_rank1_host) = bind_two_host_pair().await;
+        assert_eq!(
+            rank1_host, load_rank1_host,
+            "secondary loopback address should be consistent across binds"
+        );
+
+        let (tx, mut rx) = mpsc::channel::<WorkerEvent>(16);
+        let kv_reg = KvEventSubscriberRegistry::new(tx.clone());
+        let load_reg = KvEventSubscriberRegistry::with_kind(tx, SubKind::Load);
+
+        let worker_url = "http://127.0.0.1:30000";
+        let mut cfg = helpers::cfg_for(worker_url, kv_base, 2);
+        cfg.load_port_base = Some(load_base);
+        cfg.load_topic = Some("load".into());
+        cfg.dp_rank_hosts = vec!["127.0.0.1".into(), rank1_host];
+
+        kv_reg.add_worker(worker_url, &cfg).await;
+        load_reg.add_worker(worker_url, &cfg).await;
+        helpers::settle().await;
+
+        kv_pub0
+            .send(helpers::build_multipart(
+                10,
+                helpers::encode_all_blocks_cleared_batch(1.0, Some(0)),
+            ))
+            .await
+            .unwrap();
+        kv_pub1
+            .send(helpers::build_multipart(
+                20,
+                helpers::encode_all_blocks_cleared_batch(2.0, Some(1)),
+            ))
+            .await
+            .unwrap();
+        load_pub0
+            .send(helpers::build_multipart_with_topic(
+                b"load",
+                1,
+                helpers::encode_load_stat(4, 0, 100, 1000, 0),
+            ))
+            .await
+            .unwrap();
+        load_pub1
+            .send(helpers::build_multipart_with_topic(
+                b"load",
+                2,
+                helpers::encode_load_stat(9, 1, 200, 1000, 1),
+            ))
+            .await
+            .unwrap();
+
+        let mut kv_seqs = HashMap::new();
+        let mut load_running = HashMap::new();
+        for _ in 0..4 {
+            let ev = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("timed out waiting for multi-host event")
+                .expect("channel closed");
+            match ev {
+                WorkerEvent::Batch { worker, seq, .. } => {
+                    kv_seqs.insert(worker.dp_rank, seq);
+                }
+                WorkerEvent::Load { worker, load } => {
+                    load_running.insert(worker.dp_rank, load.num_running_reqs);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(kv_seqs.get(&0), Some(&10));
+        assert_eq!(kv_seqs.get(&1), Some(&20));
+        assert_eq!(load_running.get(&0), Some(&4));
+        assert_eq!(load_running.get(&1), Some(&9));
+    }
+
+    /// With `rank_endpoints`, each DP rank's KV and load SUB sockets dial
+    /// that rank's own advertised address instead of `host:port_base + rank`,
+    /// so ranks hosted on other nodes are actually reached.
+    #[tokio::test]
+    async fn rank_endpoints_dial_distinct_per_rank_kv_and_load_sockets() {
+        use super::super::discovery::RankEndpoints;
+        use std::collections::BTreeMap;
+        let (mut pubs, mut ranks) = (Vec::new(), BTreeMap::new());
+        for r in 0..2u32 {
+            let (kv, kp) = helpers::make_pub_bound().await;
+            let (ld, lp) = helpers::make_pub_bound().await;
+            ranks.insert(
+                r,
+                RankEndpoints {
+                    endpoint: Some(format!("tcp://127.0.0.1:{kp}")),
+                    replay_endpoint: None,
+                    load_endpoint: Some(format!("tcp://127.0.0.1:{lp}")),
+                },
+            );
+            pubs.push((r, kv, ld));
+        }
+        let (tx, mut rx) = mpsc::channel::<WorkerEvent>(16);
+        let kv_reg = KvEventSubscriberRegistry::new(tx.clone());
+        let load_reg = KvEventSubscriberRegistry::with_kind(tx, SubKind::Load);
+        let url = "http://127.0.0.1:30000";
+        let mut cfg = helpers::cfg_for(url, 1, 2);
+        cfg.topic = "kv".into();
+        cfg.load_topic = Some("load".into());
+        cfg.rank_endpoints = Some(ranks);
+        kv_reg.add_worker(url, &cfg).await;
+        load_reg.add_worker(url, &cfg).await;
+        helpers::settle().await;
+        for (r, kv, ld) in &mut pubs {
+            let k = helpers::encode_all_blocks_cleared_batch(0.0, Some(*r));
+            kv.send(helpers::build_multipart_with_topic(b"kv", 0, k))
+                .await
+                .unwrap();
+            let l = helpers::encode_load_stat(1, 0, 10, 100, *r);
+            ld.send(helpers::build_multipart_with_topic(b"load", 0, l))
+                .await
+                .unwrap();
+        }
+        let (mut kv_seen, mut load_seen) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            match timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                WorkerEvent::Batch { worker, .. } => kv_seen.push(worker.dp_rank),
+                WorkerEvent::Load { worker, .. } => load_seen.push(worker.dp_rank),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        kv_seen.sort_unstable();
+        load_seen.sort_unstable();
+        assert_eq!((kv_seen, load_seen), (vec![0, 1], vec![0, 1]));
+        kv_reg.shutdown().await;
+        load_reg.shutdown().await;
     }
 }

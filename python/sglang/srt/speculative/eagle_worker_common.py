@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -23,28 +24,78 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    get_schedule,
+    mamba_track_grid,
+)
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
+    compact_verify_max_top_k,
     eagle_prepare_for_verify,
     eagle_sample,
 )
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.spec_utils import (
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
     record_stream_each,
     record_stream_for_v2_verify,
+    simulated_acc_len_generator,
 )
 from sglang.srt.utils import is_cpu
 from sglang.srt.utils.async_probe import maybe_detect_oob
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_cuda, is_npu
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
 _is_npu = is_npu()
+
+logger = logging.getLogger(__name__)
+
+
+def qsa_index_share_requested(hf_config) -> bool:
+    """--json-model-override-args writes top-level hf_config attributes, while
+    checkpoint configs carry the flag on the nested text_config; read both."""
+    text_config = getattr(hf_config, "text_config", hf_config)
+    return bool(
+        getattr(
+            text_config,
+            "index_share_for_mtp_iteration",
+            getattr(hf_config, "index_share_for_mtp_iteration", False),
+        )
+    )
+
+
+def init_eagle_post_verify_graphs(
+    target_worker: TpModelWorker,
+    *,
+    topk: int,
+    speculative_runtime_hooks: Any,
+) -> tuple[Optional[EaglePostVerifyGraphs], Optional[torch.Generator]]:
+    """Build post-verify CUDA graphs and their shared forced-length RNG."""
+    # A key is captured at its first rounds, which attention-DP ranks do not reach
+    # together, and a capture may end in a collective over the TP group.
+    if not _is_cuda or topk != 1 or get_parallel().attn_dp_enabled:
+        logger.warning(
+            "The EAGLE post-verify graphs are disabled: they need CUDA, a chain "
+            "draft (topk 1) and no DP attention"
+        )
+        return None, None
+    # One stream of forced acceptance lengths, from which the post-verify
+    # graphs and the eager verify both draw; the global CPU RNG otherwise.
+    simulated_acc_len_rng = simulated_acc_len_generator(target_worker.random_seed)
+    post_verify_graphs = EaglePostVerifyGraphs(
+        target_worker=target_worker,
+        simulated_acc_len_rng=simulated_acc_len_rng,
+        speculative_runtime_hooks=speculative_runtime_hooks,
+    )
+    return post_verify_graphs, simulated_acc_len_rng
 
 
 _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
@@ -94,55 +145,28 @@ def bind_eagle_runtime_hooks(
     return hooks
 
 
-def accept_draft_tree(
-    batch: ScheduleBatch,
-    logits: torch.Tensor,
-    sampling_info: SamplingBatchInfo,
+def init_eagle_verify_runtime(
+    target_worker: TpModelWorker,
     *,
-    watermark: bool,
-    verify_input: Any,
-    logits_output: Any,
-    speculative_runtime_hooks: Any,
-    post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
-    uno_target_max_top_k: Optional[int] = None,
-    simulated_acc_len_rng: Optional[torch.Generator] = None,
-    sparse_bonus_argmax: bool = False,
-) -> TreeAccept:
-    """eagle_sample, with the runtime hooks' local keys under the NV mega runtime."""
-    local_keys = None
-    simulated_acc_len = None
-    # Custom logit processor rounds keep the forced length drawn on the host, and
-    # need no local keys: verify gathers the logits a stage edits.
+    topk: int,
+    enable_post_verify_graphs: bool,
+) -> tuple[Any, Optional[EaglePostVerifyGraphs], Optional[torch.Generator]]:
+    hooks = bind_eagle_runtime_hooks(target_worker, supports_sharded_verify=topk == 1)
     if (
-        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-        and not sampling_info.facts.custom_logit_processor
+        enable_post_verify_graphs
+        and envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get()
     ):
-        local_keys = speculative_runtime_hooks.local_keys
-        # Without its forced length on the device, eagle_sample would leave the fused
-        # chain for the tree kernels and draw the length on the host instead.
-        if post_verify_graphs is not None and not batch.forward_mode.is_idle():
-            simulated_acc_len = post_verify_graphs.eager_simulated_accept_length(
-                max_tree_depth=verify_input.max_tree_depth, device=batch.device
-            )
-    predict, accept_lens, accept_index = eagle_sample(
-        verify_input,
-        batch,
-        logits_output,
-        logits,
-        sampling_info,
-        watermark=watermark,
-        uno_target_max_top_k=uno_target_max_top_k,
-        simulated_acc_len=simulated_acc_len,
-        simulated_acc_len_rng=simulated_acc_len_rng,
-        sparse_bonus_argmax=sparse_bonus_argmax,
-        local_keys=local_keys,
-    )
-    return TreeAccept(
-        tokens=predict, accept_lens=accept_lens, accept_index=accept_index
-    )
+        post_verify_graphs, simulated_acc_len_rng = init_eagle_post_verify_graphs(
+            target_worker,
+            topk=topk,
+            speculative_runtime_hooks=hooks,
+        )
+        return hooks, post_verify_graphs, simulated_acc_len_rng
+    return hooks, None, None
 
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
@@ -165,6 +189,45 @@ def check_draft_branch_tail_copy(token_to_kv_pool, topk: int, page_size: int) ->
             "a draft KV pool with DCP-collapsed rows; run with "
             "--speculative-eagle-topk 1."
         )
+
+
+def build_topk1_chain_buffers(
+    *,
+    topk: int,
+    num_steps: int,
+    num_draft_tokens: int,
+    device: torch.device | str,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    # For topk=1 the tree is a runtime-invariant chain; callers must
+    # rebuild after any change to num_steps / num_draft_tokens.
+    if topk != 1:
+        return None, None
+    # _override_worker_state can set both directly, bypassing the hook that
+    # pins this relation; the fast path is only valid when it holds.
+    assert num_draft_tokens == num_steps + 1, (
+        "topk=1 requires speculative_num_draft_tokens == speculative_num_steps + 1, "
+        f"got {num_draft_tokens} and {num_steps}"
+    )
+    decode_max_bs = (
+        get_exec().graph.cuda_graph_config.decode.max_bs
+        if get_exec().graph.cuda_graph_config is not None
+        else None
+    )
+    max_bs = max(
+        decode_max_bs or 0,
+        get_schedule().max_running_requests or 0,
+        1,
+    )
+    # A single-step chain has no parent entries (slow path drops the last
+    # step). repeat (not expand): the kernel reads these as contiguous.
+    parent_width = num_steps if num_steps > 1 else 0
+    parents_prealloc = torch.arange(
+        -1, parent_width - 1, dtype=torch.long, device=device
+    ).repeat(max_bs, 1)
+    score_indices_prealloc = torch.arange(
+        num_steps, dtype=torch.long, device=device
+    ).repeat(max_bs, 1)
+    return parents_prealloc, score_indices_prealloc
 
 
 def duplicate_prefix_tail_to_draft_branches(
@@ -212,6 +275,27 @@ def duplicate_prefix_tail_to_draft_branches(
     )[vmask]
     if src_slots.numel() > 0:
         token_to_kv_pool.move_kv_cache(tgt_slots, src_slots)
+
+
+def init_draft_extend_metadata(
+    forward_batch: ForwardBatch, backend: AttentionBackend
+) -> None:
+    """Plan eager draft extend before DP padding, including any wrapper sidecars."""
+    backend.init_forward_metadata(forward_batch)
+    if is_npu():
+        # NPU rebuilds the block table in the post-padding forward.
+        return
+
+    # A wrapper can own per-token metadata independently of SWA write locations.
+    # Keep DSA's pre-pad indexer schedule intact (#27091).
+    replan = getattr(backend, "replan_draft_extend_after_padding", False)
+    if hasattr(backend, "resolve"):
+        backend = backend.resolve(forward_batch.forward_mode)
+    forward_batch.mark_forward_metadata_ready(
+        replan_equivalent=bool(
+            replan or getattr(backend, "use_sliding_window_kv_pool", False)
+        )
+    )
 
 
 def prepare_for_draft_extend(
@@ -329,17 +413,7 @@ def prepare_for_draft_extend(
         forward_batch
     )
     if not batch.forward_mode.is_idle() and not can_run_decode_cuda_graph:
-        draft_model_runner.attn_backend.init_forward_metadata(forward_batch)
-        # Planned pre-pad; do NOT opt into post-pad re-plan. DSA's indexer
-        # cannot rebuild its deep_gemm schedule_meta on a DP-padded batch
-        # (the `_batch_size == batch_size` assertion, see #27091); the
-        # marked pre-pad metadata is used as-is, matching the proven
-        # skip_attn_backend_init=True behavior.
-        # On NPU with --disable-decode-cuda-graph --disable-prefill-cuda-graph, block_table shape won't match
-        # after prepare_mlp_sync_batch padding; defer re-init to
-        # forward_extend (post-pad) instead.
-        if not is_npu() or can_run_decode_cuda_graph:
-            forward_batch.mark_forward_metadata_ready()
+        init_draft_extend_metadata(forward_batch, draft_model_runner.attn_backend)
     return forward_batch
 
 
@@ -347,7 +421,7 @@ def prepare_for_draft(
     draft_input: EagleDraftInput,
     req_to_token_pool: ReqToTokenPool,
     batch: ScheduleBatch,
-    cuda_graph_runner: EAGLEDraftCudaGraphRunner,
+    cuda_graph_runner: Optional[EAGLEDraftCudaGraphRunner],
     draft_model_runner: ModelRunner,
     topk: int,
     num_steps: int,
@@ -493,12 +567,14 @@ def build_eagle_verify_input(
     num_draft_tokens: int,
     tree_mask_mode: TreeMaskMode,
     device: str,
+    skip_cache_loc: bool = False,
 ) -> EagleVerifyInput:
     """Shared draft() tail: idle input, tree-mask build, EagleVerifyInput assembly.
 
     ``draft_probs`` is the caller's source of draft distributions (single-layer
     eagle: this round's draft_forward output; multi-layer eagle: the ones the
     draft input carried).
+    Set ``skip_cache_loc`` when the caller supplies the draft's planned verify slots.
     """
     if batch.forward_mode.is_idle():
         return EagleVerifyInput.create_idle_input(
@@ -532,7 +608,7 @@ def build_eagle_verify_input(
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
     if (
-        batch.seq_lens.is_cuda
+        (batch.seq_lens.is_cuda or batch.seq_lens.device.type == "mlu")
         and topk == 1
         and num_draft_tokens == num_steps + 1
         and draft_tokens.shape == (bs, num_steps)
@@ -544,7 +620,9 @@ def build_eagle_verify_input(
             batch.seq_lens,
             tree_mask_buf,
             req_pool_indices=batch.req_pool_indices,
-            req_to_token=batch.req_to_token_pool.req_to_token,
+            req_to_token=(
+                None if skip_cache_loc else batch.req_to_token_pool.req_to_token
+            ),
             with_mrope=target_worker.model_runner.model_config.model_is_mrope
             and all(x is None for x in batch.multimodal_inputs),
         )
@@ -591,6 +669,69 @@ def build_eagle_verify_input(
         draft_probs=draft_probs,
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
+    )
+
+
+def build_trivial_verify_input(
+    batch: ScheduleBatch,
+    *,
+    attn_backend: Any,
+    topk: int,
+    device: torch.device | str,
+    req_to_token_pool: Optional[ReqToTokenPool] = None,
+) -> EagleVerifyInput:
+    """Build a 1-node EagleVerifyInput rooted at the previous bonus token.
+
+    Used when ``speculative_num_steps == 0`` to skip drafting while still
+    routing through the existing TARGET_VERIFY graph captured at
+    ``draft_token_num=1``: the kernel always accepts the root and samples
+    one new bonus token from target logits -- functionally a plain decode.
+    """
+    if batch.forward_mode.is_idle():
+        return EagleVerifyInput.create_idle_input(
+            topk=topk, spec_steps=0, num_verify_tokens=1, device=device
+        )
+
+    draft_input: EagleDraftInput = batch.spec_info
+    bs = batch.seq_lens.shape[0]
+
+    retrieve_index = torch.arange(bs, dtype=torch.long, device=device).unsqueeze(1)
+    retrieve_next_token = torch.full((bs, 1), -1, dtype=torch.long, device=device)
+    retrieve_next_sibling = torch.full((bs, 1), -1, dtype=torch.long, device=device)
+
+    verify_mask = attn_backend.verify_mask
+    # Every position in a 1-node tree is visible, so an all-True fill is
+    # correct under either layout.
+    if verify_mask is not None and verify_mask.fits(bs):
+        custom_mask = verify_mask.buffer
+        custom_mask.fill_(True)
+    else:
+        if batch.seq_lens_sum is not None:
+            seq_lens_sum = batch.seq_lens_sum
+        elif batch.seq_lens_cpu is not None:
+            seq_lens_sum = int(batch.seq_lens_cpu.sum())
+        else:
+            assert req_to_token_pool is not None
+            seq_lens_sum = bs * req_to_token_pool.row_width
+        custom_mask = torch.ones(seq_lens_sum + bs, dtype=torch.bool, device=device)
+
+    positions = batch.seq_lens.to(torch.int64)
+
+    return EagleVerifyInput(
+        # bonus_tokens is int32; both verify kernels take int64 candidates.
+        draft_token=draft_input.bonus_tokens.to(torch.int64),
+        custom_mask=custom_mask,
+        positions=positions,
+        retrieve_index=retrieve_index,
+        retrieve_next_token=retrieve_next_token,
+        retrieve_next_sibling=retrieve_next_sibling,
+        retrieve_cum_len=None,
+        spec_steps=0,
+        topk=topk,
+        draft_token_num=1,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+        seq_lens_sum=None,
+        seq_lens_cpu=None,
     )
 
 
@@ -649,6 +790,54 @@ def _compact_accept_to_front(
     return out
 
 
+def accept_draft_tree(
+    batch: ScheduleBatch,
+    logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    *,
+    watermark: bool,
+    verify_input: Any,
+    logits_output: Any,
+    speculative_runtime_hooks: Any,
+    post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
+    uno_target_max_top_k: Optional[int] = None,
+    simulated_acc_len_rng: Optional[torch.Generator] = None,
+    sparse_bonus_argmax: bool = False,
+) -> TreeAccept:
+    """eagle_sample, with the runtime hooks' local keys under the NV mega runtime."""
+    local_keys = None
+    simulated_acc_len = None
+    # Custom logit processor rounds keep the forced length drawn on the host, and
+    # need no local keys: verify gathers the logits a stage edits.
+    if (
+        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+        and not sampling_info.facts.custom_logit_processor
+    ):
+        local_keys = speculative_runtime_hooks.local_keys
+        # Without its forced length on the device, eagle_sample would leave the fused
+        # chain for the tree kernels and draw the length on the host instead.
+        if post_verify_graphs is not None and not batch.forward_mode.is_idle():
+            simulated_acc_len = post_verify_graphs.eager_simulated_accept_length(
+                max_tree_depth=verify_input.max_tree_depth, device=batch.device
+            )
+    predict, accept_lens, accept_index = eagle_sample(
+        verify_input,
+        batch,
+        logits_output,
+        logits,
+        sampling_info,
+        watermark=watermark,
+        uno_target_max_top_k=uno_target_max_top_k,
+        simulated_acc_len=simulated_acc_len,
+        simulated_acc_len_rng=simulated_acc_len_rng,
+        sparse_bonus_argmax=sparse_bonus_argmax,
+        local_keys=local_keys,
+    )
+    return TreeAccept(
+        tokens=predict, accept_lens=accept_lens, accept_index=accept_index
+    )
+
+
 def run_eagle_verify(
     batch: ScheduleBatch,
     *,
@@ -663,7 +852,7 @@ def run_eagle_verify(
     device: str,
     finalize_tree_path: bool,
     pp_proxy_tensors: Optional[PPProxyTensors] = None,
-    grammar_barrier=None,
+    sampling_barrier=None,
     uno_target_max_top_k: Optional[int] = None,
     post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
@@ -685,10 +874,14 @@ def run_eagle_verify(
     bs = len(batch.seq_lens)
 
     attn_verify_mask = target_worker.model_runner.attn_backend.verify_mask
-    verify = target_worker.model_runner.sampling_pipeline.plan_verify(
+    verify = target_worker.model_runner.sampling_pipeline.bind_verify(
         batch,
-        watermark_full_mask=(
-            attn_verify_mask is None or attn_verify_mask.mode == TreeMaskMode.FULL_MASK
+        VerifyRows.tree(
+            verify_input,
+            full_mask=(
+                attn_verify_mask is None
+                or attn_verify_mask.mode == TreeMaskMode.FULL_MASK
+            ),
         ),
     )
 
@@ -765,11 +958,7 @@ def run_eagle_verify(
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
 
     logits, sampling_info = verify.adjust(
-        logits_output,
-        draft_tokens=verify_input.draft_token.reshape(bs, verify_input.draft_token_num),
-        tree=verify_input,
-        host_tree=host_tree,
-        barrier=grammar_barrier,
+        logits_output, host_tree=host_tree, barrier=sampling_barrier
     )
     # The post-verify graphs skip the c128 cleanup below. They replay only rounds
     # no stage edits, so commit never cuts their accept.
@@ -784,7 +973,7 @@ def run_eagle_verify(
         )
     if post is not None:
         predict, accept_lens, accept_index, new_seq_lens, bonus_tokens, extend = post
-        assert not verify.facts.edits_logits
+        assert not batch.sampling_info.facts.edits_logits
         accept = verify.commit(
             TreeAccept(
                 tokens=predict, accept_lens=accept_lens, accept_index=accept_index
@@ -944,4 +1133,36 @@ def run_eagle_verify(
         kv_weight_version_record=forward_batch_output.kv_weight_version_record,
         extra_keep_alive_refs=[verify_forward_batch],
         prepared_draft_extend_inputs=prepared_draft_inputs,
+    )
+
+
+def run_eagle_worker_verify(
+    worker: Any,
+    batch: ScheduleBatch,
+    *,
+    pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    finalize_tree_path: bool = True,
+    use_compact_verify: bool = True,
+    post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
+    simulated_acc_len_rng: Optional[torch.Generator] = None,
+) -> GenerationBatchResult:
+    max_top_k = compact_verify_max_top_k(batch) if use_compact_verify else None
+    return run_eagle_verify(
+        batch,
+        speculative_runtime_hooks=worker._speculative_runtime_hooks,
+        pp_proxy_tensors=pp_proxy_tensors,
+        target_worker=worker.target_worker,
+        req_to_token_pool=worker.req_to_token_pool,
+        token_to_kv_pool_allocator=worker.token_to_kv_pool_allocator,
+        plan_stream=worker.plan_stream,
+        plan_stream_ctx=worker.plan_stream_ctx,
+        topk=worker.topk,
+        num_draft_tokens=worker.speculative_num_draft_tokens,
+        device=worker.device,
+        finalize_tree_path=finalize_tree_path,
+        sampling_barrier=worker.target_worker.sampling_barrier,
+        uno_target_max_top_k=max_top_k,
+        post_verify_graphs=post_verify_graphs,
+        simulated_acc_len_rng=simulated_acc_len_rng,
+        sparse_bonus_argmax=max_top_k is not None,
     )
