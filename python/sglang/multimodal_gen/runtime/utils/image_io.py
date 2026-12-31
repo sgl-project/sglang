@@ -5,7 +5,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from sglang.srt.multimodal.media_budget import charge_base64
+from sglang.srt.multimodal.media_budget import MediaBudgetExceeded, charge_base64
 
 
 def inline_local_image_paths(image_paths):
@@ -40,7 +40,8 @@ def ensure_path_within_root(target_path: str, root_dir: str) -> str:
 def save_image_bytes_to_path(content: bytes, target_path: str) -> str:
     """Publish a complete input without truncating an existing file on failure."""
     directory = os.path.dirname(target_path)
-    os.makedirs(directory, exist_ok=True)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
     fd, part_path = tempfile.mkstemp(dir=directory)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -84,7 +85,9 @@ def save_base64_image_to_path(
         data = "".join(data.split())
         charge_base64(data)
         image_data = base64.b64decode(data, validate=True)
+    except MediaBudgetExceeded:
+        raise
     except Exception as exc:
-        raise Exception(f"Failed to decode base64 image: {str(exc)}") from exc
+        raise ValueError(f"Failed to decode base64 image: {str(exc)}") from exc
 
     return save_image_bytes_to_path(image_data, target_path)

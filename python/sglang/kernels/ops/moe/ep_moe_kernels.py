@@ -1995,58 +1995,63 @@ def _check_out_buffer(tensor, shape, device, name: str) -> None:
         )
 
 
+@lru_cache(maxsize=None)
+def _cached_max_num_blocks(device: torch.device) -> int:
+    props = torch.cuda.get_device_properties(device)
+    return props.multi_processor_count * props.max_threads_per_multi_processor // 1024
+
+
 @triton.jit
 def post_reorder_deepgemm_triton_kernel(
     down_output_ptr,
     lora_delta_ptr,
     output_ptr,
     src2dst_ptr,
-    topk_ids_ptr,
     topk_weights_ptr,
-    topk,
-    num_tokens,
     hidden_size,
     routed_scaling_factor: float,
+    TOPK: tl.constexpr,
     HAS_LORA_DELTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    NUM_STAGES: tl.constexpr,
 ):
     """Sum weight * (base + delta) over valid pairs, then apply routed scaling.
     Delta is unweighted and indexed by [token, top-k, hidden].
     """
     OutDtype = output_ptr.dtype.element_ty
 
-    offset = BLOCK_SIZE * tl.program_id(1) + tl.arange(0, BLOCK_SIZE)
+    src_idx = tl.program_id(0).to(tl.int64)
+    offset = tl.program_id(1).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(
+        tl.int64
+    )
     mask = offset < hidden_size
 
-    down_output_ptr_offs = down_output_ptr + offset
-    output_ptr_offs = output_ptr + offset
+    token_src2dst_ptr = src2dst_ptr + src_idx * TOPK
+    token_topk_weights_ptr = topk_weights_ptr + src_idx * TOPK
 
-    start_src_idx = tl.program_id(0)
-    step = tl.num_programs(0)
-
-    for src_idx_int32 in tl.range(
-        start_src_idx, num_tokens, step, num_stages=NUM_STAGES
-    ):
-        src_idx = src_idx_int32.to(tl.int64)
-        token_src2dst_ptr = src2dst_ptr + src_idx * topk
-        token_topk_weights_ptr = topk_weights_ptr + src_idx * topk
-
-        sum_vec = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-        for idx in range(topk):
-            dst_idx = tl.load(token_src2dst_ptr + idx).to(tl.int64)
-            if dst_idx >= 0:
-                weight_scale = tl.load(token_topk_weights_ptr + idx).to(tl.float32)
-                load_ptr_offs = down_output_ptr_offs + dst_idx * hidden_size
-                in_data = tl.load(load_ptr_offs, mask=mask).to(tl.float32)
-                if HAS_LORA_DELTA:
-                    slot_idx = src_idx * topk + idx
-                    delta_ptr_offs = lora_delta_ptr + slot_idx * hidden_size + offset
-                    in_data += tl.load(delta_ptr_offs, mask=mask).to(tl.float32)
-                sum_vec += in_data * weight_scale
-        sum_vec *= routed_scaling_factor
-        store_ptr_offs = output_ptr_offs + src_idx * hidden_size
-        tl.store(store_ptr_offs, sum_vec.to(OutDtype), mask=mask)
+    sum_vec = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for idx in tl.static_range(TOPK):
+        dst_idx = tl.load(token_src2dst_ptr + idx).to(tl.int64)
+        if dst_idx >= 0:
+            weight_scale = tl.load(token_topk_weights_ptr + idx).to(tl.float32)
+            in_data = tl.load(
+                down_output_ptr + dst_idx * hidden_size + offset,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            if HAS_LORA_DELTA:
+                slot_idx = src_idx * TOPK + idx
+                in_data += tl.load(
+                    lora_delta_ptr + slot_idx * hidden_size + offset,
+                    mask=mask,
+                    other=0.0,
+                ).to(tl.float32)
+            sum_vec += in_data * weight_scale
+    sum_vec *= routed_scaling_factor
+    tl.store(
+        output_ptr + src_idx * hidden_size + offset,
+        sum_vec.to(OutDtype),
+        mask=mask,
+    )
 
 
 def post_reorder_deepgemm(
@@ -2068,21 +2073,29 @@ def post_reorder_deepgemm(
             down_output.device,
             "lora_delta",
         )
-    grid, block_dim = _get_launch_config_2d(down_output.device, num_tokens, hidden_size)
+    if num_tokens == 0:
+        return
+    block_dim = (
+        512
+        if hidden_size <= 512
+        or num_tokens * triton.cdiv(hidden_size, 512)
+        <= _cached_max_num_blocks(down_output.device)
+        else 1024
+    )
+    grid = (num_tokens, triton.cdiv(hidden_size, block_dim))
     post_reorder_deepgemm_triton_kernel[grid](
         down_output,
         down_output if lora_delta is None else lora_delta,
         output,
         src2dst,
-        topk_ids,
         topk_weights,
-        topk,
-        num_tokens,
         hidden_size,
         float(routed_scaling_factor),
+        TOPK=topk,
         HAS_LORA_DELTA=lora_delta is not None,
         BLOCK_SIZE=block_dim,
-        NUM_STAGES=3,
+        num_warps=4,
+        num_stages=2,
     )
 
 
@@ -3015,7 +3028,7 @@ def fill_gateup_input_triton_kernel(
     topk_ids_ptr,
     topk,
     hidden_size,
-    scale_size,
+    scale_size: tl.constexpr,
     m_max,
     scale_row_stride,
     scale_col_stride,
@@ -3031,6 +3044,11 @@ def fill_gateup_input_triton_kernel(
     src_ptr = input_ptr + src_idx * hidden_size
     if IS_FP8:
         scale_src_ptr = scale_ptr + src_idx * scale_row_stride
+        scale_cols = tl.arange(0, triton.next_power_of_2(scale_size))
+        scale_mask = scale_cols < scale_size
+        in_scale = tl.load(
+            scale_src_ptr + scale_cols * scale_col_stride, mask=scale_mask
+        )
 
     vec = tl.arange(0, BLOCK_SIZE)
     for idx in range(topk):
@@ -3051,22 +3069,12 @@ def fill_gateup_input_triton_kernel(
                     scale_dst_ptr = (
                         gateup_input_scale_ptr + expert * scale_size * m_max + m
                     )
-                    for start_offset in tl.range(0, scale_size, BLOCK_SIZE):
-                        offset = start_offset + vec
-                        mask = offset < scale_size
-                        in_scale = tl.load(
-                            scale_src_ptr + offset * scale_col_stride, mask=mask
-                        )
-                        tl.store(scale_dst_ptr + offset * m_max, in_scale, mask=mask)
+                    tl.store(
+                        scale_dst_ptr + scale_cols * m_max, in_scale, mask=scale_mask
+                    )
                 else:
                     scale_dst_ptr = gateup_input_scale_ptr + dst_idx * scale_size
-                    for start_offset in tl.range(0, scale_size, BLOCK_SIZE):
-                        offset = start_offset + vec
-                        mask = offset < scale_size
-                        in_scale = tl.load(
-                            scale_src_ptr + offset * scale_col_stride, mask=mask
-                        )
-                        tl.store(scale_dst_ptr + offset, in_scale, mask=mask)
+                    tl.store(scale_dst_ptr + scale_cols, in_scale, mask=scale_mask)
 
 
 def moe_ep_deepgemm_preprocess(
@@ -3117,7 +3125,7 @@ def moe_ep_deepgemm_preprocess(
     if block_shape is None:
         block_shape = [128, 128]
     assert len(block_shape) == 2
-    block_n, block_k = block_shape[0], block_shape[1]
+    _, block_k = block_shape
     is_fp8 = output_dtype == torch.float8_e4m3fn
     # Quantize FP8 values with the UE8M0 scale directly. Rounding only the
     # scale afterward can change the represented activation by up to 2x.

@@ -66,6 +66,7 @@ from sglang.srt.layers.moe.utils import (
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
@@ -358,6 +359,7 @@ class TopKConfig:
     def num_shared_topk_slots(self) -> int:
         return self.shared_experts.num_shared_topk_slots
 
+    @mark_stage(Stage.WEIGHTS)
     def correction_bias_for_dtype(self, dtype: torch.dtype) -> Optional[torch.Tensor]:
         """Return correction bias in ``dtype``, reusing a per-TopK lazy copy."""
         correction_bias = self.correction_bias
@@ -2139,7 +2141,15 @@ def _mask_topk_ids_padded_region(
         return
     # TODO: let the kernel support other dtypes
     if _is_cuda and topk_ids.dtype == torch.int32 and fill_value == -1:
-        mask_topk_ids(topk_ids, num_token_non_padded)
+        # Shared columns can widen the row beyond MaskKernel's single warp.
+        if topk_ids.shape[1] <= 32:
+            mask_topk_ids(topk_ids, num_token_non_padded)
+        elif not num_token_non_padded.is_cuda:
+            topk_ids[int(num_token_non_padded) :].fill_(fill_value)
+        elif _can_fuse_padded_region(topk_ids):
+            _fill_padded_rows(topk_ids, num_token_non_padded, fill_value)
+        else:
+            topk_ids[_padded_row_mask(topk_ids, num_token_non_padded), :] = fill_value
     elif _is_npu:
         return
     elif _can_fuse_padded_region(topk_ids):
@@ -2977,10 +2987,12 @@ def _post_process_topk_ids(
             shared_cols = topk_ids[:, -num_shared_topk_slots:]
             routed_cols = topk_ids[:, :-num_shared_topk_slots]
             routed_cols = _biased_grouped_topk_postprocess(
-                routed_cols, expert_location_dispatch_info, num_token_non_padded
+                routed_cols, expert_location_dispatch_info, num_token_non_padded=None
             )
             topk_ids = torch.cat([routed_cols, shared_cols], dim=-1)
+            _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
             # ExpertDistributionRecorder tracks only EPLB physical routed experts.
+            routed_cols = topk_ids[:, :-num_shared_topk_slots]
             recorder_topk_ids = routed_cols
         else:
             cast_to_int64 = _is_sail and _sail_topk_ids_need_int64_masking(topk_ids)

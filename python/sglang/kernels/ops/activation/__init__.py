@@ -250,6 +250,12 @@ for _fn in ("silu_and_mul_clamp", "silu_and_mul_contig_post_quant"):
 del _fn
 
 register_op(
+    "activation.silu_and_mul_quant_320",
+    KernelBackend.TRITON,
+    spec.CUDA_SM89_PLUS,
+    module="silu_and_mul_block_quant",
+)
+register_op(
     "activation.silu_and_mul_block_quant_two_group",
     KernelBackend.TRITON,
     spec.CUDA_SM89_PLUS,

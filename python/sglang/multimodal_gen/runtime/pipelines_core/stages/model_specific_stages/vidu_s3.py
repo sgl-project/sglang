@@ -488,7 +488,7 @@ class ViduS3BackboneStage(_ViduS3DenoisingStage):
         # One live chunk: the first also prefills the portrait with a silent
         # head. The backbone keeps its caches until the session is released.
         extra = batch.extra
-        state = batch.session.get_or_create_state(ViduS3RealtimeState)
+        batch.session.get_or_create_state(ViduS3RealtimeState)
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
         first = batch.block_idx == 0
         base = ViduS3AvatarBackboneRequest(

@@ -214,11 +214,22 @@ def test_dfly_bundled_draft_and_strict_thinking(tmp_path, monkeypatch):
         text_config=_dfly_text_config().to_dict(), vision_config=VISION_OVERRIDES
     ).save_pretrained(tmp_path)
     path = str(tmp_path)
+    monkeypatch.setattr(
+        "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+        lambda _device: None,
+    )
     args = _dfly_server_args(path)
     handle_speculative_decoding(args)
     assert resolution_result(args, "speculative_draft_model_path") == path
     assert resolution_result(args, "speculative_num_draft_tokens") == 4
     assert resolution_result(args, "max_running_requests") == 48
+    monkeypatch.setattr(
+        "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+        lambda _device: 143771,
+    )
+    large_vram_args = _dfly_server_args(path)
+    handle_speculative_decoding(large_vram_args)
+    assert resolution_result(large_vram_args, "max_running_requests") == 128
     with pytest.raises(ValueError, match="--enable-strict-thinking"):
         handle_speculative_decoding(
             _dfly_server_args(path, enable_strict_thinking=True)

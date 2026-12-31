@@ -4,10 +4,16 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from contextlib import ExitStack
 
 import torch
 from safetensors import safe_open
+
+from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    read_safetensors_header,
+)
 
 
 def _untile(scales: torch.Tensor, k: int) -> torch.Tensor:
@@ -55,21 +61,48 @@ def _decode_dense(
         dest[sl].copy_(values.reshape(-1, k))
 
 
+def _map_dense_projection(dest: torch.Tensor) -> None:
+    # Decoded projections have no BF16 span in an NVFP4 checkpoint. Reserve
+    # disk space before mapping so a full scratch volume cannot SIGBUS a worker.
+    with tempfile.NamedTemporaryFile() as f:
+        os.posix_fallocate(f.fileno(), 0, dest.nbytes)
+        storage = torch.from_file(
+            f.name, shared=True, size=dest.numel(), dtype=dest.dtype, device="cpu"
+        )
+        dest.set_(storage.view(dest.shape))
+
+
 class Magi2PackedCheckpoint:
     def __init__(self, files, shard, device):
         self.files = files.copy()
         self.stack = ExitStack()
         self.handles = {}
+        self.expert_files: dict[torch.Tensor, tuple[str, int]] | None = None
+        self._headers = {}
         self.rows = slice(*shard.row_range) if shard.row_range else slice(None)
         self.total = shard.num_heads * shard.num_experts
         self.shard = shard
         self.device = device
-        self.stream_heads = shard.ep_size == 1
+        self.stream_heads = shard.ep_size in (1, 2)
         self.compute = (
             device
             if device.type == "cuda"
             else torch.device("cuda", torch.cuda.current_device())
         )
+
+    def use_bf16_dense(self, files: dict[str, str]) -> None:
+        # Only override quantized projections. The regular loader checks BF16 shapes
+        # and dtypes, and still reads the experts and routers from the NVFP4 index.
+        for key in tuple(self.files):
+            if not key.endswith(".comfy_quant") or ".moe_mlp." in key:
+                continue
+            prefix = key.removesuffix("comfy_quant")
+            weight = prefix + "weight"
+            if weight not in files:
+                raise ValueError(f"Missing MAGI-2 BF16 projection {weight}")
+            self.files[weight] = files[weight]
+            for suffix in ("comfy_quant", "weight_scale", "weight_scale_2"):
+                del self.files[prefix + suffix]
 
     def _file(self, key):
         path = self.files.pop(key)
@@ -79,9 +112,10 @@ class Magi2PackedCheckpoint:
             )
         return self.handles[path]
 
-    def _read(self, key, *, shape, dtype, sharded=False):
+    def _read(self, key, *, shape, dtype, expert=False, rows=None):
         if key not in self.files:
             raise ValueError(f"Missing MAGI-2 packed tensor {key}")
+        path = self.files[key]
         handle = self._file(key)
         src = handle.get_slice(key)
         scalar = not shape and src.get_shape() in ([], [1])
@@ -91,7 +125,25 @@ class Magi2PackedCheckpoint:
             )
         if scalar:
             return handle.get_tensor(key).reshape(())
-        return src[self.rows if sharded else slice(None)]
+        if expert and rows is None:
+            rows = self.rows
+        tensor = src[rows if rows is not None else slice(None)]
+        if expert and self.expert_files is not None:
+            # Both layouts shard contiguous rows, but GPTQ stores a full head per row.
+            if path not in self._headers:
+                self._headers[path] = read_safetensors_header(path)
+            start, header = self._headers[path]
+            begin, end = header[key]["data_offsets"]
+            if (
+                not tensor.is_contiguous()
+                or end - begin != tensor.nbytes * self.shard.ep_size
+            ):
+                raise ValueError(f"Invalid packed expert span for {key}")
+            self.expert_files[tensor] = (
+                path,
+                start + begin + self.shard.ep_rank * tensor.nbytes,
+            )
+        return tensor
 
     def _projection(self, name, m, k, *, expert):
         if m % 128 or k % 64:
@@ -112,16 +164,16 @@ class Magi2PackedCheckpoint:
             raise ValueError(f"Invalid NVFP4 format or expert count for {name}")
         batch = (count,) if expert else ()
         q = self._read(
-            name + ".weight", shape=(*batch, m, k // 2), dtype="U8", sharded=expert
+            name + ".weight", shape=(*batch, m, k // 2), dtype="U8", expert=expert
         )
         sf = self._read(
             name + ".weight_scale",
             shape=(*batch, m, k // 16),
             dtype="F8_E4M3",
-            sharded=expert,
+            expert=expert,
         )
         alpha = self._read(
-            name + ".weight_scale_2", shape=batch, dtype="F32", sharded=expert
+            name + ".weight_scale_2", shape=batch, dtype="F32", expert=expert
         )
         if not (torch.isfinite(alpha) & (alpha > 0)).all():
             raise ValueError(f"{name}: invalid NVFP4 global scale")
@@ -151,7 +203,9 @@ class Magi2PackedCheckpoint:
                     f"{prefix}experts.{name}_{suffix}",
                     shape=(self.shard.num_heads, *shape),
                     dtype=dtype,
-                )[heads]
+                    expert=True,
+                    rows=heads,
+                )
                 packed.append(
                     t if self.stream_heads else t.to(self.compute, non_blocking=True)
                 )
@@ -162,7 +216,7 @@ class Magi2PackedCheckpoint:
         packed = []
         for suffix, m, k in (("W_gate_up", 2 * i, d), ("W_down", d, i)):
             name = prefix + suffix
-            if self.stream_heads and name in self.files:
+            if self.shard.ep_size == 1 and name in self.files:
                 from sglang.kernels.ops.diffusion.gemm.magi2_moe_fp4_sm120 import (
                     Magi2Sm120Experts,
                 )
@@ -181,8 +235,11 @@ class Magi2PackedCheckpoint:
         # Keep zero-length parameters for the same released-weight contract as BF16 loading.
         for idx in model.config.moe_layers:
             model.blocks[idx].mlp.moe_mlp.experts._maybe_release_bf16_weights(True)
-        mapped_gptq = tier.expert_fmt == "gptq_int4" and self.device.type == "cpu"
-        if mapped_gptq:
+        mapped = self.device.type == "cpu" and (
+            tier.expert_fmt == "gptq_int4"
+            or (self.shard.ep_size == 1 and self.expert_files is not None)
+        )
+        if mapped:
             model.layerwise_prefer_mapped = True
         model.to_empty(device=self.device)
         model.post_load_weights()
@@ -190,7 +247,7 @@ class Magi2PackedCheckpoint:
             self._gptq_experts if tier.expert_fmt == "gptq_int4" else self._experts
         )
         with self.stack:
-            for target, dest in model.state_dict(keep_vars=mapped_gptq).items():
+            for target, dest in model.state_dict(keep_vars=mapped).items():
                 if ".moe_mlp.experts." in target:
                     continue
                 key = checkpoint_key(target)
@@ -198,6 +255,8 @@ class Magi2PackedCheckpoint:
                 if key.endswith(".weight") and prefix + ".comfy_quant" in self.files:
                     if dest.ndim != 2 or dest.dtype != torch.bfloat16:
                         raise ValueError(f"Unsupported packed MAGI-2 projection {key}")
+                    if mapped:
+                        _map_dense_projection(dest)
                     _decode_dense(
                         dest, *self._projection(prefix, *dest.shape, expert=False)
                     )
@@ -205,8 +264,13 @@ class Magi2PackedCheckpoint:
                     router = ".moe_mlp.router." in key
                     shape = (self.total, *dest.shape[1:]) if router else dest.shape
                     dtype = {torch.float32: "F32", torch.bfloat16: "BF16"}[dest.dtype]
-                    source = self._read(key, shape=shape, dtype=dtype, sharded=router)
-                    if mapped_gptq:
+                    source = self._read(
+                        key,
+                        shape=shape,
+                        dtype=dtype,
+                        rows=self.rows if router else None,
+                    )
+                    if mapped:
                         if source.shape != dest.shape or source.dtype != dest.dtype:
                             raise ValueError(f"Mapped weight mismatch for {key}")
                         dest.set_(source)

@@ -42,10 +42,10 @@ ESTIMATED_PINNED_H2D_BYTES_PER_SECOND = 24 * GIB_BYTES
 # their effective layer-streaming cost near 3x the pinned path.
 PAGEABLE_H2D_COST_MULTIPLIER = 3
 AUTO_PLACEMENT_LATENCY_TOLERANCE_NS = 0
-# Allow normal measurement noise, but undo a round whose calibrated request is
-# materially slower than the original layout.
-MIN_POST_ADJUSTMENT_REGRESSION_NS = 100_000_000
-POST_ADJUSTMENT_REGRESSION_FRACTION = 0.05
+# Allow normal measurement noise, but undo a round whose same-shape probe wall
+# time is materially slower than the original layout.
+MIN_POST_ADJUSTMENT_REGRESSION_NS = 5_000_000_000
+POST_ADJUSTMENT_REGRESSION_FRACTION = 0.15
 
 # Layerwise residency is a startup-time search, not an exhaustive knapsack
 # benchmark. Large heterogeneous models can otherwise create millions of
@@ -265,6 +265,11 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
     device_transition_allocated_bytes: int = 0
     estimated_request_duration_ns: int = 0
     measured_request_duration_ns: int = 0
+    # Wall time of this round's full-shape probe and of the first probe at the
+    # same shape. The regression check compares these directly so noise on a
+    # short step sample is not amplified by the target step count.
+    probe_duration_ns: int = 0
+    reference_probe_duration_ns: int = 0
     candidate_latency_savings_ns: dict[str, int] = {}
     candidates: list[ResidencyTarget] = []
     # The current placement could not execute the default workload. Its phase
@@ -273,6 +278,9 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
     # measured zero-delta placement as feasible.
     warmup_oom: bool = False
     require_feasible_placement: bool = False
+    # Free VRAM shrank after startup: enforce the live budget on measured
+    # phases without adding synthetic full-weight phases for observed components.
+    enforce_measured_budget: bool = False
     skip_reason: str | None = None
 
 

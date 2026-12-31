@@ -32,6 +32,7 @@ _VALID = dict(
     architectures=("GptOssForCausalLM",),
     speculative_algorithm=SpeculativeAlgorithm.NONE,
     enable_kv_cache_sharding=False,
+    kv_canary="none",
     enable_memory_saver=False,
     prefill_only_disable_kv_cache=False,
     mla_enabled=False,
