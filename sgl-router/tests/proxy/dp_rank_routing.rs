@@ -104,11 +104,12 @@ fn context_for_urls(
         let profile = EngineProfile {
             protocol: WireProtocol::default(),
             dp_ranks,
-            openai: None,
+            openai: crate::common::chat_worker_profile().openai,
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
             media_url_policy: None,
+            modality_support: Default::default(),
             server_info_missing: false,
         };
         registry.add_with_cb(spec, None, profile).unwrap();
