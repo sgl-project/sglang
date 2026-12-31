@@ -176,6 +176,9 @@ def _emit_row_fp8_projection(
 _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
     "BOOL": torch.bool,
     "U8": torch.uint8,
+    "U16": torch.uint16,
+    "U32": torch.uint32,
+    "U64": torch.uint64,
     "I8": torch.int8,
     "I16": torch.int16,
     "I32": torch.int32,
@@ -184,26 +187,36 @@ _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
     "BF16": torch.bfloat16,
     "F32": torch.float32,
     "F64": torch.float64,
+    "C64": torch.complex64,
     "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E4M3FNUZ": torch.float8_e4m3fnuz,
     "F8_E5M2": torch.float8_e5m2,
+    "F8_E5M2FNUZ": torch.float8_e5m2fnuz,
+    **({"F8_E8M0": torch.float8_e8m0fnu} if hasattr(torch, "float8_e8m0fnu") else {}),
 }
+
+
+def _read_safetensors_tensor_from_file(
+    f: Any, path: str, data_base: int, name: str, meta: Mapping[str, Any]
+) -> torch.Tensor:
+    dtype = _SAFETENSORS_DTYPES.get(meta["dtype"])
+    if dtype is None:
+        with safetensors.safe_open(path, framework="pt", device="cpu") as sf:
+            return sf.get_tensor(name)
+    start, end = meta["data_offsets"]
+    shape = tuple(meta["shape"])
+    if start == end:
+        return torch.empty(shape, dtype=dtype)
+    f.seek(data_base + start)
+    raw = bytearray(f.read(end - start))
+    return torch.frombuffer(raw, dtype=dtype).reshape(shape)
 
 
 def _read_safetensors_tensor_nommap(
     path: str, data_base: int, name: str, meta: Mapping[str, Any]
 ) -> torch.Tensor:
-    dtype = _SAFETENSORS_DTYPES.get(meta["dtype"])
-    if dtype is None:
-        with safetensors.safe_open(path, framework="pt", device="cpu") as f:
-            return f.get_tensor(name)
-    start, end = meta["data_offsets"]
-    shape = tuple(meta["shape"])
-    if start == end:
-        return torch.empty(shape, dtype=dtype)
     with open(path, "rb") as f:
-        f.seek(data_base + start)
-        raw = bytearray(f.read(end - start))
-    return torch.frombuffer(raw, dtype=dtype).reshape(shape)
+        return _read_safetensors_tensor_from_file(f, path, data_base, name, meta)
 
 
 def read_safetensors_tensor_names(hf_weights_files: Sequence[str]) -> set[str]:
@@ -221,22 +234,30 @@ def load_safetensors_file_nommap(
     st_file: str,
     is_unused_weight: Optional[Callable[[str], bool]] = None,
 ) -> dict[str, torch.Tensor]:
-    if is_unused_weight is None:
-        with open(st_file, "rb") as f:
-            return safetensors.torch.load(f.read())
     with open(st_file, "rb") as f:
         hdr_len = struct.unpack("<Q", f.read(8))[0]
         header = json.loads(f.read(hdr_len).decode("utf-8"))
-    all_names = [k for k in header if k != "__metadata__"]
-    kept_names = [k for k in all_names if not is_unused_weight(k)]
-    if len(kept_names) == len(all_names):
-        with open(st_file, "rb") as f:
-            return safetensors.torch.load(f.read())
-    data_base = 8 + hdr_len
-    return {
-        name: _read_safetensors_tensor_nommap(st_file, data_base, name, header[name])
-        for name in kept_names
-    }
+        all_names = [k for k in header if k != "__metadata__"]
+        kept_names = (
+            all_names
+            if is_unused_weight is None
+            else [k for k in all_names if not is_unused_weight(k)]
+        )
+        data_base = 8 + hdr_len
+        if len(kept_names) == len(all_names) and all(
+            header[name]["dtype"] != "F8_E8M0" for name in kept_names
+        ):
+            f.seek(0)
+            try:
+                return safetensors.torch.load(f.read())
+            except KeyError:
+                pass
+        return {
+            name: _read_safetensors_tensor_from_file(
+                f, st_file, data_base, name, header[name]
+            )
+            for name in kept_names
+        }
 
 
 def row_fp8_safetensors_weights_iterator(

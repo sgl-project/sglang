@@ -248,7 +248,6 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     materialize_image_gpu,
     num_image_tokens,
-    patchify_image,
     prepare_image_gpu,
     resolve_cpu_patchify,
     unpack_patches,
@@ -5350,11 +5349,6 @@ class DeepseekV4ForCausalLM(
         self.use_data_parallel = (
             self.vision is not None and get_mm().mm_enable_dp_encoder
         )
-        self._cpu_patchify = (
-            resolve_cpu_patchify(get_mm().image_processor_backend)[1]
-            if self.vision is not None
-            else patchify_image
-        )
         self._can_receive_pooled_embeddings = (
             language_only
             and get_disagg().encoder_transfer_backend != "zmq_to_tokenizer"
@@ -5367,6 +5361,9 @@ class DeepseekV4ForCausalLM(
                     "--encoder-only requires a vision-enabled DeepSeek-V4.1 model "
                     "(model_type='deepseek_v41' and vision_n_layers > 0)"
                 )
+            self._cpu_patchify = resolve_cpu_patchify(get_mm().image_processor_backend)[
+                1
+            ]
             self.model = None
             self.lm_head = None
             self.logits_processor = None

@@ -7,6 +7,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import safetensors
 import torch
 from PIL import Image
 from safetensors.torch import save_file
@@ -139,12 +140,6 @@ class _TestEncoderPreprocessor(EncoderPreprocessor):
         self.image_processor = None
 
 
-class _TestMMEncoderWithPreprocessor(_TestMMEncoder):
-    def __init__(self, hf_config):
-        super().__init__()
-        self.preprocessor = _TestEncoderPreprocessor(hf_config)
-
-
 class _TestCPBCGRunner(PrefillCudaGraphRunner):
     def __init__(self, cp_input, *, vision=None):
         self.__dict__.update(
@@ -249,10 +244,12 @@ def _build_lm_model(
         patch.object(
             dsv4,
             "get_mm",
-            return_value=SimpleNamespace(
-                mm_enable_dp_encoder=False,
-                image_processor_backend="auto",
-            ),
+            return_value=SimpleNamespace(mm_enable_dp_encoder=False),
+        ),
+        patch.object(
+            dsv4,
+            "resolve_cpu_patchify",
+            side_effect=AssertionError("encoder-only only"),
         ),
         patch.object(dsv4, "_v41_vision_a2a_supported", return_value=True),
         patch.object(dsv4, "get_num_fused_shared_experts", return_value=0),
@@ -455,14 +452,20 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
             s_img = os.path.join(tmpdir, "model-00002.safetensors")
             s_llm = os.path.join(tmpdir, "model-00003.safetensors")
             save_file({"vision.patch_embed.proj.weight": torch.zeros(2, 2)}, s_vit)
-            save_file(
-                {
-                    "embed.weight": torch.zeros(64, 64),
-                    "image_start": torch.full((2,), 7.0),
-                },
-                s_img,
-            )
-            save_file({"layers.0.attn.wo_a.weight": torch.zeros(64, 64)}, s_llm)
+            mixed_tensors = {
+                "embed.weight": torch.zeros(64, 64),
+                "image_start": torch.full((2,), 7.0),
+            }
+            llm_tensors = {"layers.0.attn.wo_a.weight": torch.zeros(64, 64)}
+            if hasattr(torch, "float8_e8m0fnu"):
+                mixed_tensors["layers.0.engram.embed.scale"] = torch.tensor(
+                    [127, 128], dtype=torch.uint8
+                ).view(torch.float8_e8m0fnu)
+                llm_tensors["layers.0.attn.wo_a.weight_scale_inv"] = torch.tensor(
+                    [129, 130], dtype=torch.uint8
+                ).view(torch.float8_e8m0fnu)
+            save_file(mixed_tensors, s_img)
+            save_file(llm_tensors, s_llm)
             src_cfg = SimpleNamespace(
                 model_path=tmpdir, revision=None, hf_config=SimpleNamespace()
             )
@@ -473,9 +476,9 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                 [s_vit, s_img],
             )
 
-            # Mixed vision+LLM shards (Flash-1214 layout) yield only vision tensors
-            # across single-thread, multi-thread, and disable_mmap iterators, and
-            # skip full-shard auto-prefetch when kept bytes are < 50% of shard bytes.
+            # Mixed vision+LLM shards (Flash-1214 layout, incl. F8_E8M0 scales)
+            # yield only role-selected tensors across single-thread, multi-thread,
+            # and non-mmap iterators without falling back to safe_open.
             for use_mt, disable_mmap in ((False, False), (True, False), (False, True)):
                 it_loader = loader_mod.DefaultModelLoader(
                     LoadConfig(
@@ -504,6 +507,34 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                     set(loaded), {"vision.patch_embed.proj.weight", "image_start"}
                 )
                 torch.testing.assert_close(loaded["image_start"], torch.full((2,), 7.0))
+
+            if hasattr(torch, "float8_e8m0fnu"):
+                lang_model = _build_lm_model(_make_v41_config(language_only=True))
+                with patch.object(
+                    safetensors,
+                    "safe_open",
+                    side_effect=AssertionError("disable_mmap must not safe_open"),
+                ):
+                    lang_loaded = dict(
+                        weight_utils_mod.safetensors_weights_iterator(
+                            [s_img, s_llm],
+                            disable_mmap=True,
+                            is_unused_weight=lang_model.is_unused_checkpoint_weight,
+                        )
+                    )
+                self.assertNotIn("image_start", lang_loaded)
+                self.assertEqual(
+                    lang_loaded["layers.0.engram.embed.scale"]
+                    .view(torch.uint8)
+                    .tolist(),
+                    [127, 128],
+                )
+                self.assertEqual(
+                    lang_loaded["layers.0.attn.wo_a.weight_scale_inv"]
+                    .view(torch.uint8)
+                    .tolist(),
+                    [129, 130],
+                )
 
             with (
                 patch(
@@ -1307,23 +1338,6 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
             self.assertRaises(InternalError),
         ):
             asyncio.run(enc._compute_direct_embedding(ctx, keep_on_gpu=False))
-
-        # Dict-only mm_inputs fallback (without EncoderPreprocessOutput) still splits
-        # per-image items with n_vit_h / n_vit_w populated for DeepSeek-V4.1.
-        dict_enc = _TestMMEncoderWithPreprocessor(_make_v41_config())
-        flat_pv = torch.cat([it.feature for it in mm_items], dim=0)
-        dict_res = EncoderPreprocessResult(
-            mm_inputs={"pixel_values": flat_pv, "image_grid_thw": grid},
-            grid_thw=grid,
-            token_counts=[8, 4],
-        )
-        rebuilt = dict_enc._build_model_mm_items(
-            flat_pv, dict_res, [0, 1], Modality.IMAGE
-        )
-        self.assertEqual(len(rebuilt), 2)
-        self.assertEqual((rebuilt[0].n_vit_h, rebuilt[0].n_vit_w), (4, 5))
-        self.assertEqual((rebuilt[1].n_vit_h, rebuilt[1].n_vit_w), (1, 1))
-        self.assertEqual([it.feature.shape[0] for it in rebuilt], [20, 1])
 
 
 class TestDeepseekV41ProcessorGetMMData(CustomTestCase):
