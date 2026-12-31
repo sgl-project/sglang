@@ -27,7 +27,6 @@ from sglang.srt.weight_cache import (
 )
 from sglang.srt.weight_cache.config import build_load_spec
 from sglang.srt.weight_cache.coordinator import RankMessage, decode_payloads, sync_ranks
-from sglang.srt.weight_cache.peer_registry import PeerRegistry
 from sglang.srt.weight_cache.protocol import weight_cache_incompatibility
 from sglang.srt.weight_cache.schema import (
     SNAPSHOT_REVISION,
@@ -717,7 +716,9 @@ class TestWeightSnapshotLoader(CustomTestCase):
             manifest = msgspec.structs.replace(manifest, source=regions)
             publisher.stage(tag=tag, manifest=manifest)
             publisher.commit(group_tag=tag, version=manifest.version)
-            registry = PeerRegistry.from_shards([publisher.startup_shard()], tp_size=1)
+            registry = peer_mod.PeerRegistry.from_shards(
+                [publisher.startup_shard()], tp_size=1
+            )
             seed_regions = engine.registered.copy()
             storages["buf"].zero_()
 
