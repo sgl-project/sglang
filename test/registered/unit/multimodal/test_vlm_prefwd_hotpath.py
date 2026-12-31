@@ -656,6 +656,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
             model_path="dummy",
             disable_radix_cache=True,
             mm_preprocess_cache_size_mb=32,
+            mm_preprocess_cache_admission="all",
             mm_process_config={},
             mm_feature_transport="cpu",
             mm_processor_worker_num=1,
@@ -1011,6 +1012,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
                     return_value=(
                         [art_pil[0].feature],
                         art_pil[0].model_specific_data["image_grid_thw"],
+                        [("gpu", False)],
                     ),
                 ),
             ):
@@ -1036,6 +1038,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
                     return_value=(
                         [snap_pil[0].feature],
                         snap_pil[0].model_specific_data["image_grid_thw"],
+                        [("gpu", False)],
                     ),
                 ),
             ):
@@ -1082,7 +1085,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
                 feat_diff if int(e.media.flatten()[0].item()) == 99 else feat_a
                 for e in entries
             ]
-            return feats, grid.repeat(len(entries), 1)
+            return feats, grid.repeat(len(entries), 1), [("cpu", False)] * len(entries)
 
         two_img_prompt = (
             "cam0 <|vision_start|><|image_pad|><|vision_end|> "

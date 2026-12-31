@@ -9,6 +9,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.numerics import silu_approx_f32
 from sglang.kernels.ops.moe.fused_moe_triton_host_copy import (
@@ -40,7 +41,7 @@ try:
     from triton.tools.tensor_descriptor import TensorDescriptor
 
     _support_tensor_descriptor = True
-except:
+except ImportError:
     _support_tensor_descriptor = False
 
 _is_hip = is_hip()
@@ -390,6 +391,8 @@ def fused_moe_kernel(
     b_host_ptr=None,
     expert_slot_ptr=None,
     missing_expert_count_ptr=None,
+    SWAP_AB: tl.constexpr = None,
+    STATIC_LAYOUT: tl.constexpr = None,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -418,6 +421,11 @@ def fused_moe_kernel(
     BLOCK_SIZE_M, which is necessary to maintain consistency in block matrix
     multiplication across different blocks processed by the same expert.
     """
+    # The tuned tile can override the default operand order via **config.
+    use_swap_ab: tl.constexpr = swap_ab if SWAP_AB is None else SWAP_AB
+    if STATIC_LAYOUT is not None:
+        N, K, stride_am, stride_bn, stride_be, stride_asm = STATIC_LAYOUT
+
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
         if GDC_EARLY:
@@ -567,7 +575,7 @@ def fused_moe_kernel(
     # We accumulate into a `[BLOCK_SIZE_M, BLOCK_SIZE_N]` block
     # of fp32 values for higher accuracy.
     # `accumulator` will be converted back to fp16 after the loop.
-    if swap_ab:
+    if use_swap_ab:
         accumulator = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
     else:
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
@@ -633,12 +641,12 @@ def fused_moe_kernel(
                 b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk)
                 if use_fp8_w8a8 and b_scale.dtype == tl.uint8:
                     b_scale = ue8m0_to_fp32(b_scale)
-                if swap_ab:
+                if use_swap_ab:
                     a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
                     a_scale, b_scale = b_scale, a_scale
                 if BLOCK_SIZE_N > group_n:
                     accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
-                elif swap_ab:
+                elif use_swap_ab:
                     # After the swap, a_scale is the scalar weight block scale
                     # and b_scale contains per-token scales along the last axis.
                     accumulator += tl.dot(a, b) * (a_scale * b_scale[None, :])
@@ -646,7 +654,7 @@ def fused_moe_kernel(
                     accumulator += tl.dot(a, b) * (a_scale[:, None] * b_scale)
             else:
                 if use_fp8_w8a8:
-                    if swap_ab:
+                    if use_swap_ab:
                         a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
                     accumulator = tl.dot(a, b, acc=accumulator)
                 else:
@@ -659,7 +667,7 @@ def fused_moe_kernel(
         if b_desc is None:
             b_ptrs += BLOCK_SIZE_K * stride_bk
 
-    if swap_ab:
+    if use_swap_ab:
         accumulator = tl.trans(accumulator, (1, 0))
 
     if use_int8_w8a16:
@@ -991,16 +999,17 @@ def invoke_fused_moe_kernel(
         assert A_scale is None
         assert B_scale is None
 
+    shape = B.shape
+    N, K = shape[1], shape[2] - padded_size
     grid = lambda META: (
         triton.cdiv(sorted_token_ids.shape[0], META["BLOCK_SIZE_M"])
         * (
-            triton.cdiv(B.shape[1], META["BLOCK_SIZE_N"])
+            triton.cdiv(N, META["BLOCK_SIZE_N"])
             if a_output_slices == 1
             else 2 * triton.cdiv(a_output_slice_width, META["BLOCK_SIZE_N"])
         ),
     )
 
-    K = B.shape[2] - padded_size
     if K % config["BLOCK_SIZE_K"] == 0:
         even_Ks = True
     else:
@@ -1118,14 +1127,39 @@ def invoke_fused_moe_kernel(
             if is_arch_support_pdl()
             else {}
         )
-        paged_expert_kwargs = {}
+        extra_kwargs = {}
         if paged_expert_info is not None:
             assert not b_use_tma and bias is None and B_scale is None and not swap_ab, (
                 "Paged experts: fused host copy supports only unquantized weights, "
                 "without bias, TMA or swapped operands"
             )
-            paged_expert_kwargs = paged_expert_kernel_kwargs(
+            extra_kwargs = paged_expert_kernel_kwargs(
                 B=B, paged_expert_info=paged_expert_info
+            )
+        stride_am = A.stride(0)
+        stride_be, stride_bn = B.stride(0), B.stride(1)
+        stride_asm = (
+            A_scale.stride(0) if A_scale is not None and A_scale.ndim == 2 else 0
+        )
+        # Specialize the three-block down projection without padding the weights.
+        if (
+            K == 320
+            and N == 4096
+            and shape[0] == 513
+            and use_fp8_w8a8
+            and block_shape is not None
+            and block_n == block_k == 128
+            and A_scale.ndim == 2
+            and topk_ids.shape[0] >= 16
+            and current_arch().is_sm(10, 3)
+        ):
+            extra_kwargs["STATIC_LAYOUT"] = (
+                N,
+                K,
+                stride_am,
+                stride_bn,
+                stride_be,
+                stride_asm,
             )
         fused_moe_kernel[grid](
             A,
@@ -1141,20 +1175,20 @@ def invoke_fused_moe_kernel(
             expert_ids,
             num_tokens_post_padded,
             add_output_mask,
-            B.shape[1],
-            B.shape[2] - padded_size,
+            N,
+            K,
             sorted_token_ids.shape[0],
             topk_ids.numel(),
-            A.stride(0),
+            stride_am,
             A.stride(1),
-            B.stride(0),
+            stride_be,
             B.stride(2),
-            B.stride(1),
+            stride_bn,
             bias.stride(0) if bias is not None else 0,
             bias.stride(1) if bias is not None else 0,
             C.stride(-2),
             C.stride(-1),
-            A_scale.stride(0) if A_scale is not None and A_scale.ndim == 2 else 0,
+            stride_asm,
             A_scale.stride(1) if A_scale is not None and A_scale.ndim == 2 else 0,
             B_scale.stride(0) if B_scale is not None and B_scale.ndim >= 2 else 0,
             B_scale.stride(2) if B_scale is not None and B_scale.ndim == 3 else 0,
@@ -1182,7 +1216,7 @@ def invoke_fused_moe_kernel(
             SWIGLU_ALPHA=float(swiglu_alpha or 0.0),
             SWIGLU_LIMIT=float(swiglu_limit or 0.0),
             HAS_SWIGLU_ALPHA=swiglu_alpha is not None,
-            **paged_expert_kwargs,
+            **extra_kwargs,
             **pdl_kwargs,
             **config,
         )
