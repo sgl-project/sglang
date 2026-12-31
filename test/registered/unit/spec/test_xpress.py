@@ -9,7 +9,7 @@ from torch import nn
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 # The worker can import the optional accelerator extension during collection.
 maybe_stub_sgl_kernel()
 

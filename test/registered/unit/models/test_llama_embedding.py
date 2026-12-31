@@ -9,7 +9,7 @@ from sglang.srt.models.llama_embedding import LlamaEmbeddingModel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import ModelContextTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestLlamaEmbeddingLoadWeights(ModelContextTestCase):

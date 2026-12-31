@@ -29,7 +29,7 @@ from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWork
 from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 ROWS, WIDTH, TP, VALID_LAST = 8, 24, 4, 20

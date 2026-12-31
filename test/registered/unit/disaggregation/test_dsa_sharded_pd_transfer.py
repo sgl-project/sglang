@@ -37,7 +37,7 @@ from sglang.test.mooncake_utils import (
 from sglang.test.nixl_utils import nixl_peer, nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase, enter_scope, find_available_port
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _ROOM = 7
 _INDEX_PAGE_BYTES = 64 * (128 + 4)

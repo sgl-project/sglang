@@ -26,7 +26,7 @@ from sglang.test.kernels.multigpu import init_nccl_group_once, init_world_group_
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 register_cuda_ci(
-    est_time=300,
+    est_time=128,
     stage="extra-b",
     runner_config="8-gpu-h200",
 )

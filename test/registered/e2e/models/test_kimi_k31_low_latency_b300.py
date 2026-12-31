@@ -15,7 +15,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=1908, stage="extra-b", runner_config="8-gpu-b300")
+register_cuda_ci(est_time=1356, stage="extra-b", runner_config="8-gpu-b300")
 # mmmu_pro_load_preset_from_model_id names moonshotai/Kimi-K3 only for the
 # sgl-eval preset; skip prefetching legacy K3 weights on B300 CI runners.
 declare_models(skip_models=["moonshotai/Kimi-K3"])

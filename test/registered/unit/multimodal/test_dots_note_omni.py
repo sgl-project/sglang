@@ -10,7 +10,7 @@ from sglang.srt.multimodal.processors.dots_note_omni import DotsNoteOmniProcesso
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # The dots.note chat template renders a video content part as this single token.
 _VIDEO_PLACEHOLDER = "<|video_pad|>"

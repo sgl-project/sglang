@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mha_rocm
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu", nightly=False, disabled=None)
+register_cpu_ci(est_time=4, suite="base-a-test-cpu", nightly=False, disabled=None)
 
 
 def _lora_wrapped_serialized_fp8(project, rank):

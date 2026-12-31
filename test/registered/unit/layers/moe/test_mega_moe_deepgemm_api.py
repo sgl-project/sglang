@@ -40,7 +40,7 @@ from sglang.srt.runtime_context import (
     snapshot_context,
 )
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 def _draft_build():

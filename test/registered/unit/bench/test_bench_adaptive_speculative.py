@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 benchmark = runpy.run_path(
     str(Path(__file__).resolve().parents[4] / "benchmark/bench_adaptive_speculative.py")

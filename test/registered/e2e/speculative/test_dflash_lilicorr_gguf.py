@@ -15,7 +15,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=600, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=396, stage="extra-a", runner_config="1-gpu-large")
 
 
 class TestLiLiCorrGGUFServer(CustomTestCase, GSM8KMixin):

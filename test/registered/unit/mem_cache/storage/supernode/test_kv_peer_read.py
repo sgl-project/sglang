@@ -41,8 +41,8 @@ from sglang.srt.utils.cuda_vmm_utils import (
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-register_cuda_ci(est_time=40, stage="base-c", runner_config="2-gpu-gb300")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cuda_ci(est_time=48, stage="base-c", runner_config="2-gpu-gb300")
 
 PAGE = 256
 OWNER_DEV, READER_DEV = 0, 1

@@ -28,7 +28,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.multigpu import init_nccl_group_once, init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=60, stage="base-c", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=99, stage="base-c", runner_config="4-gpu-b200")
 
 HIDDEN = 8192  # Muse Spark
 TOKENS = [1, 8, 64, gather.MAX_TOKENS]

@@ -8,7 +8,7 @@ from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNe
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestGlm5NextModelOpt(CustomTestCase):

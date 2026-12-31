@@ -107,7 +107,7 @@ from sglang.test.tree_slots import (
     window_protected,
 )
 
-register_cuda_ci(est_time=24, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=24, suite="base-b-test-1-gpu-small-amd")
 
 

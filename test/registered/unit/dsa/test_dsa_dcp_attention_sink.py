@@ -13,7 +13,7 @@ from sglang.srt.layers.attention.dsa.dsa_dcp import fold_attention_sink
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kernels.dcp import lse_weighted_combine_cpu
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _sink_softmax(logits, values, valid, sink):

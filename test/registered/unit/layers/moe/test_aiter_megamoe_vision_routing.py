@@ -19,7 +19,7 @@ from sglang.srt.layers.moe.topk import TopKConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 IMAGE_TOKEN_ID = 99
 NUM_ROUTED_EXPERTS = 4

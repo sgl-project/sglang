@@ -7,7 +7,7 @@ import torch
 from sglang.srt.mem_cache import allocation
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 def test_speculative_cache_indices_on_host_with_a_device_platform(monkeypatch):

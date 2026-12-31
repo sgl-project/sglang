@@ -10,7 +10,7 @@ import torch
 from sglang.kernels.ops.moe.nvfp4_moe_lowm_sm120 import nvfp4_moe_lowm_sm120
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 
 if not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)):
     pytest.skip("SM120 required", allow_module_level=True)

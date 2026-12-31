@@ -11,7 +11,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import ModelContextTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # A multiple of 64, so the embedding table carries no padding rows.
 _VOCAB_SIZE = 64

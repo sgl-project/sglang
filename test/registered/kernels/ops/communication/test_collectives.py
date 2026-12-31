@@ -26,7 +26,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.multigpu import init_nccl_group_once, init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=44, stage="base-c", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=118, stage="base-c", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=480, stage="nightly", runner_config="8-gpu-b200")
 
 

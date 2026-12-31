@@ -26,7 +26,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=360, stage="base-c", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=193, stage="base-c", runner_config="4-gpu-h100")
 
 INITIAL_EP_SIZE = 2
 MAX_EP_SIZE = 4

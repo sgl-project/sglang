@@ -29,7 +29,7 @@ if _VLM_TEST_DIR not in sys.path:
     sys.path.insert(0, _VLM_TEST_DIR)
 from _vlm_input_format_utils import VLMInputTestBase  # noqa: E402
 
-register_cuda_ci(est_time=240, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=181, stage="extra-a", runner_config="1-gpu-small")
 # Skip prefetching weights for the temporarily skipped MiniCPM-V test class.
 declare_models(skip_models=["openbmb/MiniCPM-V-4"])
 

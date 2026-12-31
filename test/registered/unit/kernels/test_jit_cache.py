@@ -43,7 +43,7 @@ def _fresh_digests():
     cache.clear_digest_cache()
 
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _write(path: pathlib.Path, text: str) -> pathlib.Path:

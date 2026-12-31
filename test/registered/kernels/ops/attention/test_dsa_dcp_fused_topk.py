@@ -34,7 +34,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.multigpu import init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=47, stage="extra-b", runner_config="8-gpu-b300")
+register_cuda_ci(est_time=50, stage="extra-b", runner_config="8-gpu-b300")
 
 TOPK = 2048
 PAGE_SIZE = 64

@@ -6,7 +6,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.spec_server_kits import SpecAccuracyKit, SpecCorrectnessKit
 from sglang.test.server_fixtures.spec_eagle_fixture import Eagle3Base
 
-register_cuda_ci(est_time=280, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=134, stage="extra-a", runner_config="1-gpu-large")
 
 
 class TestEagle3MixedChunk(

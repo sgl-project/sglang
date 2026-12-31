@@ -29,7 +29,7 @@ from sglang.srt.layers.communication.shard_q_exchange import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=90, stage="extra-b", runner_config="8-gpu-h200")
+register_cuda_ci(est_time=48, stage="extra-b", runner_config="8-gpu-h200")
 
 HEADS = 12  # Kimi-K3.1 MLA heads per rank at TP8
 Q_DIM = 576  # fp8 nope + rope

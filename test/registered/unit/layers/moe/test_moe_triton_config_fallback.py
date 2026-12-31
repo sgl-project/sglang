@@ -16,7 +16,7 @@ from sglang.srt.layers.moe.moe_runner.triton_utils import (  # noqa: E402
 from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestMoETritonConfigFallback(CustomTestCase):

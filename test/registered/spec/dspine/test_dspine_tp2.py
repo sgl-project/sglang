@@ -7,7 +7,7 @@ import test_dspine
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=600, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=72, stage="extra-a", runner_config="2-gpu-large")
 
 
 class TestDSpineTP2(test_dspine.TestDSpine):

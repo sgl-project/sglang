@@ -41,7 +41,7 @@ from sglang.srt.speculative.dfly_validation import validate_dfly_request
 from sglang.srt.utils.async_probe import sanitize_nan_logits
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 TEXT_OVERRIDES = dict(
     vocab_size=256,

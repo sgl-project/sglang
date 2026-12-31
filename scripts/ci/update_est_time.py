@@ -82,6 +82,12 @@ def update_files(model, dry_run=False):
     by_file = defaultdict(list)
     for suite, files in model.get("est", {}).items():
         for relpath, p90 in files.items():
+            # auto_partition uses this cold SM90 JIT estimate as a placement floor.
+            if (suite, relpath) == (
+                "extra-a-test-1-gpu-large",
+                "test/registered/kernels/ops/moe/test_moe_wna16_marlin.py",
+            ):
+                continue
             by_file[relpath].append((suite, p90))
 
     changes = []

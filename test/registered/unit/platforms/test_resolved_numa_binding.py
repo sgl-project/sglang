@@ -7,7 +7,7 @@ import pytest
 from sglang.srt.utils import numa_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 def test_numa_binding_uses_the_resolved_node():

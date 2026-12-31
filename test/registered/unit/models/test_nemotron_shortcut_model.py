@@ -67,7 +67,7 @@ from sglang.srt.runtime_context import get_flags  # noqa: E402
 
 _MODEL = "sglang.srt.models.nemotron_shortcut"
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 # The checkpoint's normalized block vocabulary, one of each plus a repeat.

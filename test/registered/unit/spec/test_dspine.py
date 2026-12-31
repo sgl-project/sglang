@@ -27,7 +27,7 @@ from sglang.test.dspine_test_utils import (
     check_refinement_with_nearly_cancelled_residual,
 )
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=0, suite="base-a-test-cpu")
 
 
 def bridge_config(**overrides):

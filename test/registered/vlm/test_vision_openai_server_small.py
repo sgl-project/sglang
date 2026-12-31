@@ -29,7 +29,7 @@ from sglang.test.vlm_utils import (
 )
 from sglang.utils import encode_image_base64
 
-register_cuda_ci(est_time=683, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=454, stage="extra-a", runner_config="1-gpu-small")
 # Skip prefetching weights for temporarily skipped test classes below.
 declare_models(
     skip_models=[

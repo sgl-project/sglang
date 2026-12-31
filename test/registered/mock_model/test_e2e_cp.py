@@ -13,7 +13,7 @@ from sglang.test.mock_model.utils import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=46, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=47, stage="extra-a", runner_config="2-gpu-large")
 
 
 class TestE2EContextParallel(CustomTestCase):

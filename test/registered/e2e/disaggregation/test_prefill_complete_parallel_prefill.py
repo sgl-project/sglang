@@ -11,7 +11,7 @@ import test_prefill_complete_allocation as single_gpu
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import DEFAULT_MLA_MODEL_NAME_FOR_TEST
 
-register_cuda_ci(est_time=600, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=142, stage="extra-b", runner_config="4-gpu-h100")
 
 
 class _PipelineParallelPrefill:

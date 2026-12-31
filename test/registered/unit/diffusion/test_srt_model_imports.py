@@ -23,7 +23,7 @@ from sglang.test.ci.path_routing import (
     under,
 )
 
-register_cpu_ci(est_time=25, suite="base-a-test-cpu")
+register_cpu_ci(est_time=39, suite="base-a-test-cpu")
 
 ROUTED_PACKAGES = ("sglang.srt.models", "sglang.srt.layers.attention")
 

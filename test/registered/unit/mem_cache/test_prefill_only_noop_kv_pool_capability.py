@@ -15,7 +15,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc  # noqa: E402
 from sglang.srt.platforms.interface import PlatformCapabilities  # noqa: E402
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _platform(*, out_of_tree, **capabilities):

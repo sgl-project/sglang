@@ -15,7 +15,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.mem_cache.sdsa_kv_pool import index_key_pool_info  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import route_logit_space  # noqa: E402
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestLogitSpaceRouting(CustomTestCase):

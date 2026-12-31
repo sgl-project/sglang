@@ -18,7 +18,7 @@ from pathlib import Path
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _SCRIPT = Path(__file__).resolve().parents[4] / "scripts" / "convert_otel_2_perfetto.py"
 

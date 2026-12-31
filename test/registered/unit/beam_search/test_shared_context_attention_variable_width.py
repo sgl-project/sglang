@@ -58,7 +58,7 @@ from sglang.test.kernels.beam_shared_context_variable_width import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 _TRIE_CONFIG = TrieOutputHeadConfig(
     tensor_path="/unused/trie_output_head.safetensors",
