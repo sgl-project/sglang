@@ -49,12 +49,21 @@ if TYPE_CHECKING:
     SGLANG_TEST_NUM_INFERENCE_STEPS: int | None
     SGLANG_DIFFUSION_CI_DIAGNOSTICS: bool
     SGLANG_DIFFUSION_STAGE_LOGGING: bool
+    SGLANG_DIFFUSION_SYNC_STAGE_PROFILING: bool
+    SGLANG_PERF_LOG_DIR: str | None
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU: bool
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS: int
     SGLANG_DIFFUSION_CONVROT_INT8_BACKEND: str
+    SGLANG_KITCHEN_INT8_MAX_ROWS: int
+    SGLANG_KITCHEN_INT8_MIN_SPLIT_N: int
+    SGLANG_DISABLE_COSMOS3_GUARDRAILS: bool
+    SGLANG_SANA_WM_SKIP_REFINER: bool
+    SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST: bool
+    SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV: bool
+    SGLANG_LTX2_TWO_STAGE_DEVICE_MODE: str | None
     SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS: str | None
     SGLANG_DIFFUSION_FLUX3_NATTEN_BACKEND: str | None
     SGLANG_DIFFUSION_CFG_GATE_STEP: float
@@ -205,6 +214,7 @@ if TYPE_CHECKING:
     SGLANG_MAGI2_SOL_ATTN_BETA: str
     SGLANG_MAGI2_SM103_EP_OVERLAP: bool
     SGLANG_MAGI2_BASE_TIER: str
+    SGLANG_MAGI2_EXPERT_MXFP4: str
     SGLANG_MAGI2_SM103_FP8_MOE: bool
     SGLANG_MAGI2_FAST_LOAD: bool
     SGLANG_MAGI2_CPU_PARALLEL_LOAD: bool
@@ -219,18 +229,6 @@ if TYPE_CHECKING:
     SGLANG_MAGI2_TURBO_VAE_FAST: bool
     SGLANG_MAGI2_EAR_FAST: bool
     SGLANG_MAGI2_ASYM_KV_MAX_GIB: str | None
-    SGLANG_MAGI2_EXPERT_MXFP4: str
-    SGLANG_MAGI2_MHMOE: str
-    SGLANG_MAGI2_MXFP8_ULYSSES: bool
-    SGLANG_MAGI2_NPU_MHC_BACKEND: str
-    SGLANG_MAGI2_NPU_PACKED_QKV: bool
-    SGLANG_MAGI2_NPU_QKV_FUSION: bool
-    SGLANG_MAGI2_PROJECTION_PREFETCH: bool
-    SGLANG_MAGI2_QWEN_NPU_GDN: str
-    SGLANG_MAGI2_SHARD_TEXT: bool
-    SGLANG_MAGI2_SHARED_EXPERT_OVERLAP: bool
-    SGLANG_MAGI2_STRIPED_PREFETCH: bool
-    SGLANG_MAGI2_W4A8: bool
     SGLANG_MAGI2_ASYM_KV_HEADROOM_GIB: str | None
     SGLANG_MAGI2_ASYM_KV_OFFLOAD: str
     SGLANG_USE_ROCM_FLYDSL: bool
@@ -376,6 +374,14 @@ _register_number("SGLANG_TEST_NUM_INFERENCE_STEPS", int)
 # taken for each stage
 _register_bool("SGLANG_DIFFUSION_CI_DIAGNOSTICS")
 _register_bool("SGLANG_DIFFUSION_STAGE_LOGGING")
+# Synchronize the device at stage/step profiler boundaries so queued GPU work
+# is attributed to the stage that launched it.
+environment_variables["SGLANG_DIFFUSION_SYNC_STAGE_PROFILING"] = lambda: (
+    os.getenv("SGLANG_DIFFUSION_SYNC_STAGE_PROFILING", "0") == "1"
+)
+# Output directory for performance.log; empty string disables logging, unset
+# falls back to the repository .cache/logs directory.
+_register_str("SGLANG_PERF_LOG_DIR")
 # Kill-switch for the warmup-calibrated auto residency promotion that runs
 # under `--performance-mode auto` with server warmup. Set to disable the
 # promotion without giving up the rest of the auto performance policy.
@@ -408,6 +414,30 @@ _register_str("SGLANG_DIFFUSION_WAN_TEXT_PADDING", "max")
 # and run (CC 9.0, 10.0, 12.0, 12.1 with nvcc) and falls back to
 # comfy_kitchen; "jit" or "comfy_kitchen" forces one backend.
 _register_str("SGLANG_DIFFUSION_CONVROT_INT8_BACKEND", "auto")
+# Row-splitting thresholds for comfy_kitchen int8_linear calls.
+_register_number("SGLANG_KITCHEN_INT8_MAX_ROWS", int, 0)
+_register_number("SGLANG_KITCHEN_INT8_MIN_SPLIT_N", int, 8192)
+# Disable Cosmos3 text/video guardrails when set to "1".
+environment_variables["SGLANG_DISABLE_COSMOS3_GUARDRAILS"] = lambda: (
+    os.getenv("SGLANG_DISABLE_COSMOS3_GUARDRAILS", "0") == "1"
+)
+# Skip the SANA-WM stage-2 LTX-2 refiner when truthy.
+environment_variables["SGLANG_SANA_WM_SKIP_REFINER"] = lambda: (
+    os.getenv("SGLANG_SANA_WM_SKIP_REFINER", "").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
+# MiniMax-H3 prepared Sage SubBlock attention fused pre/post kernels (set "0"
+# to run the unfused reference path).
+environment_variables["SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST"] = lambda: (
+    os.getenv("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
+)
+# Disable prepared Sage QKV Ulysses routing when set to "1" or "true".
+environment_variables["SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV"] = lambda: (
+    os.getenv("SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV", "0").lower()
+    in ("1", "true")
+)
+# Override the LTX-2.3 two-stage device residency mode ("original" or "resident").
+_register_str("SGLANG_LTX2_TWO_STAGE_DEVICE_MODE")
 # Path to a Parallel Decoding Distillation head stack (one fused output head
 # per denoise step, produced by fuse_minimax_h3_pdd_heads.py). Set only when serving a
 # PDD-distilled checkpoint; an ordinary run leaves the projection alone.
@@ -556,19 +586,6 @@ _register_bool("SGLANG_DIFFUSION_ENABLE_COSMOS3_STEP_MIXED_PRECISION", "true")
 # below). When neither is set, the checkpoint fully owns the behavior.
 _register_number("SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_FIRST_STEPS", int, 3)
 _register_number("SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_LAST_STEPS", int, 3)
-# MAGI-2 Ascend loading, precision and kernel selection.
-_register_str("SGLANG_MAGI2_EXPERT_MXFP4", "off")
-_register_str("SGLANG_MAGI2_MHMOE", "auto")
-_register_bool("SGLANG_MAGI2_MXFP8_ULYSSES")
-_register_str("SGLANG_MAGI2_NPU_MHC_BACKEND", "torch")
-_register_bool("SGLANG_MAGI2_NPU_PACKED_QKV")
-_register_bool("SGLANG_MAGI2_NPU_QKV_FUSION")
-_register_bool("SGLANG_MAGI2_PROJECTION_PREFETCH")
-_register_str("SGLANG_MAGI2_QWEN_NPU_GDN", "auto")
-_register_bool("SGLANG_MAGI2_SHARD_TEXT", "true")
-_register_bool("SGLANG_MAGI2_SHARED_EXPERT_OVERLAP")
-_register_bool("SGLANG_MAGI2_STRIPED_PREFETCH")
-_register_bool("SGLANG_MAGI2_W4A8")
 
 # MAGI-2 Base high quality only. Gate reduction order and expert selection may differ.
 _register_bool("SGLANG_MAGI2_SM103_BF16X3_ROUTER", default=False)
@@ -608,6 +625,8 @@ _register_bool("SGLANG_MAGI2_SM103_EP_OVERLAP")
 # B300 fp8_experts streams FP8 experts. fp8_experts_fast also enables BF16x3
 # gating, which can change top-k selection. Both require high quality requests.
 _register_str("SGLANG_MAGI2_BASE_TIER", "")
+# TODO: Move routed expert precision into the shared config after the online quantization redesign.
+_register_str("SGLANG_MAGI2_EXPERT_MXFP4", "off")
 # Experimental W8A8 for high-quality Base requests. Retains BF16 weights and
 # caches FP8 per block (~109 GiB/rank extra at EP4). Requires immutable weights.
 _register_bool("SGLANG_MAGI2_SM103_FP8_MOE", default=False)

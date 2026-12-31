@@ -647,6 +647,7 @@ POSITIONAL_FIELD_ORDER = (
     "hicache_mamba_dtype",
     "elastic_ep_live_scale",
     "model_forward_backend",
+    "hicache_mamba_size",
     "streaming_session_default_timeout",
     "streaming_session_max_timeout",
     "max_streaming_sessions",

@@ -305,6 +305,29 @@ def jinja_template_reads_reasoning_content(chat_template: str) -> bool:
     )
 
 
+def fold_thinking_parts(message: dict) -> dict:
+    """``message`` with the thinking parts of an assistant's content moved to
+    ``reasoning_content``, where prompt renderers read prior-turn reasoning. A
+    ``reasoning_content`` already set, even to "", wins over the parts."""
+    content = message.get("content")
+    if message.get("role") != "assistant" or not isinstance(content, list):
+        return message
+    thinking = []
+    rest = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") in ("thinking", "reasoning"):
+            text = part.get("thinking")
+            thinking.append(text if text is not None else part["text"])
+        else:
+            rest.append(part)
+    if not thinking:
+        return message
+    folded = {**message, "content": rest}
+    if message.get("reasoning_content") is None:
+        folded["reasoning_content"] = "".join(thinking)
+    return folded
+
+
 def process_content_for_template_format(
     msg_dict: dict,
     content_format: str,
@@ -336,20 +359,7 @@ def process_content_for_template_format(
         # Already a string or None, no processing needed
         return {k: v for k, v in msg_dict.items() if v is not None}
 
-    # Templates read prior-turn reasoning from reasoning_content, not from content
-    # parts, so fold assistant thinking parts into it unless it is set, even to "".
-    if (
-        msg_dict.get("role") == "assistant"
-        and msg_dict.get("reasoning_content") is None
-    ):
-        thinking = [
-            chunk["thinking"] if chunk.get("thinking") is not None else chunk["text"]
-            for chunk in msg_dict["content"]
-            if isinstance(chunk, dict)
-            and chunk.get("type") in ("thinking", "reasoning")
-        ]
-        if thinking:
-            msg_dict = {**msg_dict, "reasoning_content": "".join(thinking)}
+    msg_dict = fold_thinking_parts(msg_dict)
 
     if content_format == "openai" or use_dpsk_v32_encoding:
         # OpenAI format: preserve structured content list, normalize types
