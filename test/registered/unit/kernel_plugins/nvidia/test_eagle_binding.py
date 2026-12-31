@@ -893,39 +893,43 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
 class TestSpecRelayBypass(CustomTestCase):
     @staticmethod
     def _future_map():
-        future_map = overlap_utils.FutureMap.__new__(overlap_utils.FutureMap)
-        future_map._deferred_relay = None
-        future_map.output_tokens_buf = torch.empty(8, dtype=torch.int64)
-        future_map.spec_algo = SimpleNamespace(is_ngram=lambda: False)
-        return future_map
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        return overlap_utils.FutureMap(
+            device=torch.device("cpu"),
+            spec_algo=SpeculativeAlgorithm.EAGLE,
+            req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros((8, 4))),
+        )
 
     @staticmethod
-    def _draft_input(indices):
+    def _draft_input():
         return SimpleNamespace(
-            future_indices=indices,
             bonus_tokens=torch.tensor([7, 8], dtype=torch.int32),
             topk_p=torch.tensor([[0.7], [0.8]]),
             topk_index=torch.tensor([[3], [4]]),
             hidden_states=torch.arange(8, dtype=torch.float32).view(2, 4),
             draft_probs=None,
             dsa_topk_indices=None,
-            future_dsa_topk_indices_available=False,
+            cuda_graph_compatible=True,
         )
 
     def test_unchanged_batch_consumes_the_draft_input_in_place(self):
         future_map = self._future_map()
         future_map._stash = MagicMock()
         indices = torch.tensor([2, 5])
-        draft_input = self._draft_input(indices)
+        draft_input = self._draft_input()
         payload = overlap_utils.RelayPayload.from_draft_input(draft_input)
         topk_p, topk_index, hidden = (
             draft_input.topk_p,
             draft_input.topk_index,
             draft_input.hidden_states,
         )
-        future_map.defer_relay(indices, payload, draft_input)
+        future_map.defer_relay(indices, payload, draft_input, indices_cpu=indices)
         batch = SimpleNamespace(
-            spec_info=draft_input,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=indices,
+            req_pool_indices_cpu=indices,
+            spec_info=None,
             prefill_input_ids_cpu=None,
             input_ids=torch.tensor([0]),
             spec_algorithm=SimpleNamespace(is_none=lambda: False),
@@ -936,6 +940,7 @@ class TestSpecRelayBypass(CustomTestCase):
 
         future_map._stash.assert_not_called()
         self.assertIsNone(future_map._deferred_relay)
+        self.assertIs(batch.spec_info, draft_input)
         self.assertIs(draft_input.topk_p, topk_p)
         self.assertIs(draft_input.topk_index, topk_index)
         self.assertIs(draft_input.hidden_states, hidden)
@@ -946,12 +951,14 @@ class TestSpecRelayBypass(CustomTestCase):
         future_map = self._future_map()
         future_map._stash = MagicMock()
         indices = torch.tensor([2, 5])
-        draft_input = self._draft_input(indices)
+        draft_input = self._draft_input()
         payload = overlap_utils.RelayPayload.from_draft_input(draft_input)
-        future_map.defer_relay(indices, payload, draft_input)
-        other = self._draft_input(indices.clone())
+        future_map.defer_relay(indices, payload, draft_input, indices_cpu=indices)
         batch = SimpleNamespace(
-            spec_info=other,
+            forward_mode=ForwardMode.EXTEND,
+            req_pool_indices=indices.clone(),
+            req_pool_indices_cpu=indices.clone(),
+            spec_info=None,
             prefill_input_ids_cpu=None,
             input_ids=torch.tensor([0]),
             spec_algorithm=SimpleNamespace(is_none=lambda: False),
