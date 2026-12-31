@@ -1,6 +1,7 @@
 """The MLA layout: one latent row per layer in a token-major entry, and the
 typed view that reads and stores it over a band of a `KVArena`."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
@@ -648,6 +649,17 @@ class LayerMajorMLAView(MLAView):
 
 class DraftMLAView(MLAView):
     """Latent views of a draft's lanes; the host owns their allocation and IO."""
+
+    @property
+    def backing_owner(self):
+        return self._arena
+
+    @property
+    def post_capture_active(self) -> bool:
+        return self._arena.backed_after_capture
+
+    def backed_prefix_view(self, num_tokens: int):
+        return nullcontext()
 
     def __init__(self, *, arena, host_spec, layer_lanes, page_size):
         part = host_spec.draft_part

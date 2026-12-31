@@ -58,7 +58,7 @@ from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
 from sglang.srt.utils import get_device_module
 from sglang.srt.utils.device import async_h2d_tensor
 
@@ -250,6 +250,8 @@ class PrefetchAck:
 
 class StorageOperation:
     counter = 0
+    # Assigned only to backups with shared TP pages.
+    shared_backup = None
 
     def __init__(
         self,
@@ -375,8 +377,10 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
-    # Default for controllers built without __init__ (unit tests read backup_skip).
+    # Some unit tests construct controllers without running __init__.
     storage_backend = None
+    attn_tp_group = None
+    tp_group = None
 
     def __init__(
         self,
@@ -699,6 +703,8 @@ class HiCacheController:
         prefetch_threshold: int = 256,
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
+        *,
+        _early_host_pools=(),
     ):
         """Attach (enable) storage backend at runtime.
 
@@ -714,6 +720,28 @@ class HiCacheController:
             raise ValueError(
                 "Hybrid host caching currently supports mooncake and file storage"
             )
+        initialize = partial(
+            self._attach_storage_backend,
+            storage_backend,
+            prefetch_threshold,
+            model_name,
+            storage_backend_extra_config,
+        )
+        if storage_backend == "mooncake":
+            from sglang.srt.mem_cache.storage.mooncake_store import pieceput
+
+            group = self.attn_tp_group or self.tp_group
+            return pieceput.attach(initialize, group, _early_host_pools)
+        initialize()
+
+    def _attach_storage_backend(
+        self,
+        storage_backend,
+        prefetch_threshold,
+        model_name,
+        storage_backend_extra_config,
+        finish_registration=None,
+    ):
         key_scheme = get_memory().hicache_storage_key_scheme
         if key_scheme != "unified" and self.storage_host_pool.layout == "page_unified":
             raise ValueError(
@@ -797,6 +825,7 @@ class HiCacheController:
         self.storage_config = self._generate_storage_config(
             model_name,
             storage_backend_extra_config,
+            storage_backend=storage_backend,
             kv_sharded_store=kv_sharded_store,
         )
         self.storage_backend_type = storage_backend
@@ -821,7 +850,9 @@ class HiCacheController:
                     / memory.hicache_ratio,
                 )
             self.storage_backend.register_mem_pool_host(self.storage_host_pool)
-            if not self._registers_host_pools_after_super_attach:
+            if finish_registration is not None:
+                finish_registration(self.storage_backend)
+            elif not self._registers_host_pools_after_super_attach:
                 self.storage_backend.on_host_pools_registered()
 
             self.enable_storage = True
@@ -970,10 +1001,16 @@ class HiCacheController:
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
         *,
+        storage_backend: Optional[str] = None,
         kv_sharded_store: bool = False,
     ):
-        if storage_backend_extra_config is None:
-            storage_backend_extra_config = {}
+        storage_backend_extra_config = dict(storage_backend_extra_config or {})
+        if storage_backend in ("file", "fast_file"):
+            file_storage_path = get_serving().file_storage_path
+            if file_storage_path:
+                storage_backend_extra_config.setdefault(
+                    "file_storage_path", file_storage_path
+                )
 
         parallel = get_parallel()
         if is_dp_attention_enabled():
@@ -1095,6 +1132,7 @@ class HiCacheController:
             logical_page_size=self.page_size if dcp_size > 1 else None,
             kv_sharded_store=kv_sharded_store,
             storage_writer_override=storage_writer_override,
+            kv_cache_dtype=anchor.dtype,
         )
 
     def _build_unified_plan(
@@ -1792,6 +1830,14 @@ class HiCacheController:
         operation = StorageOperation(
             host_indices, token_ids, hash_value=hash_value, prefix_keys=prefix_keys
         )
+        return self._enqueue_storage_backup(operation)
+
+    def _enqueue_storage_backup(self, operation: StorageOperation) -> int:
+        # TP ranks enqueue backups in lockstep. The generic operation ID also
+        # counts rank-local prefetches, so it cannot identify a shared write.
+        begin = getattr(self.storage_backend, "begin_shared_backup", None)
+        if begin is not None:
+            operation.shared_backup = begin()
         self.backup_queue.put(operation)
         return operation.id
 
@@ -1835,6 +1881,11 @@ class HiCacheController:
             batch_host_indices = operation.host_indices[
                 i * self.page_size : (i + len(batch_hashes)) * self.page_size
             ]
+            if operation.shared_backup is not None:
+                operation.completed_tokens += operation.shared_backup.submit(
+                    self.page_set_func, batch_hashes, batch_host_indices
+                )
+                continue
             # Set one batch token, and record if success.
             # todo: allow partial success
             extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
