@@ -73,7 +73,6 @@ class KVDemand(msgspec.Struct, frozen=True):
 class PrefillWrite(msgspec.Struct, frozen=True):
     """One selected write. Raw lengths determine locks and window coverage.
     Storage can differ from the page ceiling when a shard reuses padding.
-    A capacity check counts remaining decode, a reservation the admitted span.
     """
 
     extend_input_len: int
@@ -91,19 +90,10 @@ class PrefillWrite(msgspec.Struct, frozen=True):
     deferred_max_new_tokens: int = 0
     is_chunked_continuation: bool = False
     commit_unfinished: bool = False
-    decode_check_override: int | None = None
     # The gate counts host rows at the scheduler's page width. A DCP
     # allocation can reserve a wider group after that check.
     checked_input_tokens: int | None = None
     window_host_hit_lengths: Mapping[str, int] | None = None
-
-    @property
-    def decode_to_check(self) -> int:
-        return (
-            self.max_new_tokens
-            if self.decode_check_override is None
-            else self.decode_check_override
-        )
 
 
 class PrefillCost(msgspec.Struct, frozen=True, kw_only=True):
@@ -574,15 +564,17 @@ class RunningWindowPricing(msgspec.Struct, frozen=True):
     shares_prefixes: bool
     windows: tuple[_RunningWindow, ...]
 
-    def add_window_tokens(
+    def adjust_window_tokens(
         self,
         offsets: Dict[str, float],
         max_new_tokens: float,
         held_window_tokens: Mapping[str, int],
+        *,
+        sign: int = 1,
     ) -> None:
-        """Add to ``offsets`` (by window) what a running request holding
-        ``held_window_tokens`` may still add decoding ``max_new_tokens``, the
-        decode estimate (`decode_estimate_tokens`) applied already."""
+        """Apply (``sign=1``) or release (``sign=-1``) on ``offsets`` what a
+        running request holding ``held_window_tokens`` may still add decoding
+        ``max_new_tokens``, with decode clipping already applied."""
         page = self.page_size
         decodes = max_new_tokens > 0
         ahead = self.decode_retire_lag if decodes else 0
@@ -604,7 +596,7 @@ class RunningWindowPricing(msgspec.Struct, frozen=True):
                     )
                 else:
                     held = min(held, max(0, w.prefill_idle - own))
-            offsets[w.name] += held + page
+            offsets[w.name] += sign * (held + page)
 
 
 @functools.lru_cache(maxsize=64)

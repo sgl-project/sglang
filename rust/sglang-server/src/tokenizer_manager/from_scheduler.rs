@@ -10,7 +10,7 @@ use crate::message::detok::DetokMsg;
 use crate::message::ids::Rid;
 use crate::message::response::{
     ChunkEvent, DISPATCH_TAG_BATCH, DISPATCH_TAG_ERROR, DISPATCH_TAG_HEALTH_ACK,
-    DISPATCH_TAG_RESULT, for_each_chunk,
+    DISPATCH_TAG_PREFILL_STARTED, DISPATCH_TAG_RESULT, for_each_chunk,
 };
 use crate::runtime::Runnable;
 use crate::tokenizer_manager::channel::FromSchedulerRx;
@@ -150,6 +150,16 @@ impl Runnable for Dispatcher {
                 DISPATCH_TAG_HEALTH_ACK => {
                     self.activity.fetch_add(1, Ordering::Relaxed);
                 }
+                DISPATCH_TAG_PREFILL_STARTED => {
+                    if let Ok(rids) = rmp_serde::from_slice::<Vec<String>>(body) {
+                        for rid in rids {
+                            let rid = Rid::from(rid);
+                            let key = rid.clone();
+                            self.route(&key, DetokMsg::PrefillStarted { rid });
+                        }
+                        self.activity.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 #[cfg(test)]
                 DISPATCH_TAG_TEST_PANIC => panic!("injected from-scheduler panic"),
                 other => tracing::warn!(tag = other, "from_scheduler: unknown frame tag"),
@@ -205,7 +215,18 @@ fn decode_error(body: &[u8]) -> Option<(Rid, DetokMsg)> {
 mod tests {
     use super::*;
     use crate::message::detok::DetokMsg;
-    use crate::message::response::frame_error;
+    use crate::message::response::{frame_error, frame_prefill_started};
+
+    #[test]
+    fn prefill_started_frame_roundtrips() {
+        let rids = vec!["req-a".to_string(), "req-b".to_string()];
+        let framed = frame_prefill_started(&rids);
+        assert_eq!(framed[0], DISPATCH_TAG_PREFILL_STARTED);
+        assert_eq!(
+            rmp_serde::from_slice::<Vec<String>>(&framed[1..]).unwrap(),
+            rids
+        );
+    }
 
     /// A framed error round-trips: `frame_error` → tag stripped →
     /// `decode_error` yields the rid + a `Fail` carrying the message.
