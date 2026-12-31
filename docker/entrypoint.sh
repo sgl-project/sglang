@@ -10,14 +10,24 @@
 #     exec "$@" unchanged.
 #   - Positional model path (non-flag, non-executable):
 #     exec python3 -m sglang.launch_server --model-path "$@"
+#
+# On CUDA images the resolved command is exec'd through the NVIDIA base image's
+# /opt/nvidia/nvidia_entrypoint.sh when present, so its entrypoint.d hooks run.
 
 set -euo pipefail
 
+exec_command() {
+    if [ -x /opt/nvidia/nvidia_entrypoint.sh ]; then
+        exec /opt/nvidia/nvidia_entrypoint.sh "$@"
+    fi
+    exec "$@"
+}
+
 if [ $# -eq 0 ]; then
     if [ -x /bin/bash ]; then
-        exec /bin/bash
+        exec_command /bin/bash
     fi
-    exec /bin/sh
+    exec_command /bin/sh
 fi
 
 is_legacy_launch_server() {
@@ -48,10 +58,10 @@ is_legacy_launch_server() {
 
 case "$1" in
     -*)
-        exec python3 -m sglang.launch_server "$@"
+        exec_command python3 -m sglang.launch_server "$@"
         ;;
     "")
-        exec "$@"
+        exec_command "$@"
         ;;
 esac
 
@@ -59,7 +69,7 @@ if type -P -- "$1" >/dev/null 2>&1; then
     if is_legacy_launch_server "$@"; then
         echo "Notice: passing 'python3 -m sglang.launch_server' explicitly is deprecated; pass server flags or a model path directly to the image." >&2
     fi
-    exec "$@"
+    exec_command "$@"
 fi
 
-exec python3 -m sglang.launch_server --model-path "$@"
+exec_command python3 -m sglang.launch_server --model-path "$@"
