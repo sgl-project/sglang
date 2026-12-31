@@ -67,7 +67,7 @@ class _FakeGraph:
 @pytest.fixture
 def fake_cuda_graph(monkeypatch):
     """CPU stand-in: encode() registers what replay() recomputes in place."""
-    state = {"graph": None}
+    state = {"graph": None, "stream": "caller"}
 
     @contextmanager
     def graph_context(graph, pool=None, capture_error_mode=None):
@@ -82,6 +82,10 @@ def fake_cuda_graph(monkeypatch):
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: state["stream"])
+    monkeypatch.setattr(
+        torch.cuda, "set_stream", lambda stream: state.update(stream=stream)
+    )
 
     calls = {"eager": 0, "capture": 0}
 
@@ -149,6 +153,41 @@ def test_graph_runner_failed_capture_stays_eager(fake_cuda_graph, monkeypatch):
     assert runner.failed_keys == {(2, 3)}
     assert not runner.graphs
     assert all(torch.equal(span, patches * 2) for span in spans)
+
+
+@pytest.mark.parametrize("error", [RuntimeError, TypeError])
+def test_graph_runner_restores_stream_when_capture_exit_raises(
+    fake_cuda_graph, monkeypatch, error
+):
+    encode, _ = fake_cuda_graph
+    streams = []
+
+    def traced_encode(*args):
+        streams.append(torch.cuda.current_stream())
+        return encode(*args)
+
+    @contextmanager
+    def graph_failing_on_exit(graph, pool=None, capture_error_mode=None):
+        # torch.cuda.graph restores the stream only after capture_end() returns.
+        torch.cuda.set_stream("capture")
+        yield
+        raise error("capture_end failed")
+
+    monkeypatch.setattr(torch.cuda, "graph", graph_failing_on_exit)
+    runner = DeepseekV41ViTCudaGraphRunner(traced_encode, lambda *_: None, min_hits=1)
+    patches = torch.randn(6, 4)
+
+    if error is RuntimeError:
+        assert torch.equal(runner.run(patches, 2, 3), patches * 2)
+        assert streams == ["capture", "caller"]
+        assert runner.failed_keys == {(2, 3)}
+    else:
+        # Not a capture or device failure: no eager retry.
+        with pytest.raises(error):
+            runner.run(patches, 2, 3)
+        assert streams == ["capture"]
+    assert torch.cuda.current_stream() == "caller"
+    assert not runner.graphs
 
 
 def test_graph_runner_full_cache_keeps_other_grids_eager(fake_cuda_graph):

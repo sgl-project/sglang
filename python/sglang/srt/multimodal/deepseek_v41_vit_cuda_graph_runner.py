@@ -91,6 +91,9 @@ class DeepseekV41ViTCudaGraphRunner:
             self._pool = torch.cuda.graph_pool_handle()
         reserved_before = torch.cuda.memory_reserved(device)
         graph = torch.cuda.CUDAGraph()
+        # torch.cuda.graph leaves its capture stream current if capture_begin or
+        # capture_end raises.
+        caller_stream = torch.cuda.current_stream()
         try:
             # thread_local: other threads (e.g. the TP watchdog) keep running
             # CUDA calls during capture.
@@ -98,7 +101,8 @@ class DeepseekV41ViTCudaGraphRunner:
                 graph, pool=self._pool, capture_error_mode="thread_local"
             ):
                 static_span = self.encode(static_patches, n_h, n_w)
-        except Exception:
+        except RuntimeError:
+            # Capture, compile, OOM and device errors; anything else is a bug.
             self.failed_keys.add(key)
             logger.exception(
                 "DeepSeek-V4.1 ViT CUDA graph capture failed for grid %s; "
@@ -106,6 +110,8 @@ class DeepseekV41ViTCudaGraphRunner:
                 key,
             )
             return None
+        finally:
+            torch.cuda.set_stream(caller_stream)
         entry = (graph, static_patches, static_span, inputs)
         self.graphs[key] = entry
         self.seen.pop(key, None)
