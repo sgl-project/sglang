@@ -419,7 +419,7 @@ With `--weight-cache-transport vmm_fd`, the daemon uses the snapshot path for
 unquantized CUDA BF16 `Qwen3ForCausalLM` with tensor parallelism and an eligible
 checkpoint format. The daemon default (`auto`) still selects `torch_ipc`.
 Torch IPC, HIP VMM and other supported layouts retain named-tensor IPC.
-Protocol v2 distinguishes the two formats independently of the transport.
+The protocol distinguishes the two formats independently of the transport.
 An older client cannot consume a snapshot publication. Use a matching
 client and daemon to exercise the snapshot path.
 

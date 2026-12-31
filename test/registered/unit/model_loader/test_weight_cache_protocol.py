@@ -143,17 +143,20 @@ class TestProtocolFraming(CustomTestCase):
 
     def test_round_trip(self):
         a, b = socket.socketpair()
-        try:
-            payload = {
-                "status": "ok",
-                "entries": {"x": {"shape": [1, 2, 3], "is_param": True}},
-                "allocation_sizes": [4096],
-            }
-            send_msg(a, payload)
-            self.assertEqual(recv_msg(b), payload)
-        finally:
-            a.close()
-            b.close()
+        with a, b:
+            for payload in (
+                {"type": "query_config", "accept_snapshot": True},
+                {"type": "fetch_state", "accept_snapshot": False},
+                {"status": "ok", "snapshot": True, "manifest": b"\x81\x00\xff"},
+                {
+                    "status": "ok",
+                    "entries": {"x": {"shape": [1, 2, 3], "is_param": True}},
+                    "allocation_sizes": [4096],
+                },
+            ):
+                with self.subTest(payload=payload):
+                    send_msg(a, payload)
+                    self.assertEqual(recv_msg(b), payload)
 
     def test_multiple_messages_are_framed_independently(self):
         a, b = socket.socketpair()
@@ -172,6 +175,10 @@ class TestProtocolFraming(CustomTestCase):
             for data in (
                 pickle.dumps({"type": "ping"}),
                 msgspec.msgpack.encode({"status": "ok", "allocation_sizes": ["4"]}),
+                msgspec.msgpack.encode({"type": "query_config", "accept_snapshot": 1}),
+                msgspec.msgpack.encode({"status": "ok", "snapshot": "false"}),
+                msgspec.msgpack.encode({"status": "ok", "manifest": {}}),
+                msgspec.msgpack.encode({"status": "ok", "unknown": True}),
             ):
                 with self.subTest(data=data):
                     a.sendall(struct.pack("!I", len(data)) + data)
@@ -864,13 +871,18 @@ class TestDaemonProtocolVersion(CustomTestCase):
             self.assertNotIn("manifest", self._exchange({"type": "query_config"}))
             # Invalid owner metadata must fail before decoding or fetching.
             publisher.encoded_manifest = b"unread"
-            for pid in (None, True, 0, -1):
+            for pid, error in (
+                (None, r"ValidationError.*\$\.pid"),
+                (True, r"ValidationError.*\$\.pid"),
+                (0, "invalid snapshot owner PID"),
+                (-1, "invalid snapshot owner PID"),
+            ):
                 with (
                     self.subTest(pid=pid),
                     mock.patch(
                         "sglang.srt.weight_cache.daemon.os.getpid", return_value=pid
                     ),
-                    self.assertRaisesRegex(RuntimeError, "invalid snapshot owner PID"),
+                    self.assertRaisesRegex(RuntimeError, error),
                 ):
                     loader.load_model(
                         model_config=_model_config(), device_config=device
