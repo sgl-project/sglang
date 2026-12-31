@@ -8,7 +8,12 @@ This package contains the various stages that can be composed to create
 complete diffusion pipelines.
 """
 
-from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
+    PipelineStage,
+    StageExecutionDomain,
+    StageExecutionMode,
+    StageParallelismType,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.causal_denoising import (
     CausalDMDDenoisingStage,
 )
@@ -24,6 +29,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import Denois
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising_dmd import (
     DmdDenoisingStage,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.execution import (
+    StageChannelCancelledError,
+    StageChunkChannel,
+    execute_ordered_on_stream,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
     ImageEncodingStage,
     ImageVAEEncodingStage,
@@ -33,6 +43,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.input_validation import
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
     LatentPreparationStage,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.media_encode import (
+    MediaEncodeStage,
+    MediaEncodeStreamSession,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
     TextEncodingStage,
@@ -50,6 +64,14 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
 
 __all__ = [
     "PipelineStage",
+    "StageExecutionDomain",
+    "StageExecutionMode",
+    "StageParallelismType",
+    "StageChunkChannel",
+    "StageChannelCancelledError",
+    "execute_ordered_on_stream",
+    "MediaEncodeStage",
+    "MediaEncodeStreamSession",
     "InputValidationStage",
     "TimestepPreparationStage",
     "DMDTimestepPreparationStage",
