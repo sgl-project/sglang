@@ -31,7 +31,9 @@ def _takes_one_value(action: argparse.Action) -> bool:
 def _is_boolean_flag(action: argparse.Action) -> bool:
     from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 
-    return isinstance(action, argparse._StoreTrueAction) or (
+    return isinstance(
+        action, (argparse._StoreTrueAction, argparse._StoreFalseAction)
+    ) or (
         isinstance(action, DeprecatedAction)
         and action.nargs == 0
         and action.error_message is None
@@ -47,44 +49,31 @@ def _is_removed_flag(action: argparse.Action) -> bool:
 class ConfigArgumentMerger:
     """Handles merging of configuration file arguments with command-line arguments."""
 
-    def __init__(
-        self,
-        parser: argparse.ArgumentParser = None,
-        boolean_actions: List[str] = None,
-    ):
-        """Initialize with list of store_true action names."""
+    def __init__(self, parser: argparse.ArgumentParser):
         # NOTE: Only boolean flags, store and other single-value actions are supported.
-        if parser is not None:
-            self.parser = parser
-            self.store_true_actions = [
-                key
-                for action in parser._actions
-                if _is_boolean_flag(action)
-                for key in _config_keys(action)
-            ]
-            supported = [
-                a for a in parser._actions if _is_boolean_flag(a) or _takes_one_value(a)
-            ]
-            supported_keys = {key for a in supported for key in _config_keys(a)}
-            self.unsupported_actions = {
-                key: a
-                for a in parser._actions
-                if a.option_strings
-                and a not in supported
-                and "--config" not in a.option_strings
-                and "--help" not in a.option_strings
-                and "-h" not in a.option_strings
-                for key in _config_keys(a)
-                # a key a supported flag also reads, e.g. a shared dest, stays usable
-                if key not in supported_keys
-            }
-        elif boolean_actions is not None:
-            # Legacy interface for compatibility
-            self.store_true_actions = boolean_actions
-            self.unsupported_actions = {}
-        else:
-            self.store_true_actions = []
-            self.unsupported_actions = {}
+        self.parser = parser
+        self.boolean_flags = [
+            key
+            for action in parser._actions
+            if _is_boolean_flag(action)
+            for key in _config_keys(action)
+        ]
+        supported = [
+            a for a in parser._actions if _is_boolean_flag(a) or _takes_one_value(a)
+        ]
+        supported_keys = {key for a in supported for key in _config_keys(a)}
+        self.unsupported_actions = {
+            key: a
+            for a in parser._actions
+            if a.option_strings
+            and a not in supported
+            and "--config" not in a.option_strings
+            and "--help" not in a.option_strings
+            and "-h" not in a.option_strings
+            for key in _config_keys(a)
+            # a key a supported flag also reads, e.g. a shared dest, stays usable
+            if key not in supported_keys
+        }
 
     def merge_config_with_args(self, cli_args: List[str]) -> List[str]:
         """
@@ -203,14 +192,15 @@ class ConfigArgumentMerger:
         """
         Add boolean argument to the list.
 
-        Store_true and retired no-op flags:
+        For store_true, store_false and retired no-op flags, the YAML value
+        controls whether the named flag appears on the command line.
             - value True -> add flag
             - value False -> skip
         Regular booleans:
             - always add --key true/false
         """
         key_norm = key.replace("-", "_")
-        if key_norm in self.store_true_actions:
+        if key_norm in self.boolean_flags:
             if value:
                 args.append(f"--{key}")
         else:

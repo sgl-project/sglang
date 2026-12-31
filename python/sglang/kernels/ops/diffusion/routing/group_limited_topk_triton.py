@@ -23,6 +23,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 from sglang.srt.utils.custom_op import register_custom_op
 
 
@@ -137,6 +138,7 @@ def _fake_group_limited_topk(
     mutates_args=[],
     fake_impl=_fake_group_limited_topk,
 )
+@replay_launches
 def _group_limited_topk_cuda(
     scores_for_choice: torch.Tensor,
     n_group: int,
@@ -177,11 +179,4 @@ def group_limited_topk(
     the reference two-stage group-limited selection; output order is not part
     of the contract.
     """
-    if not can_use_group_limited_topk(scores_for_choice, n_group, topk_group, top_k):
-        raise ValueError(
-            "group_limited_topk requires a nonempty contiguous CUDA float32 "
-            "[tokens, experts] tensor, at least two power-of-two experts per "
-            "group, 1 < n_group, 0 < topk_group <= n_group, and top_k no "
-            "larger than the selected-group capacity"
-        )
     return _group_limited_topk_cuda(scores_for_choice, n_group, topk_group, top_k)

@@ -11,6 +11,10 @@
 #include <cstdint>
 #ifdef USE_ROCM
 static constexpr unsigned long long kWarpSyncMask = 0xFFFFFFFFFFFFFFFFull;
+// The JIT passes the wave size on wave32 GPUs (gfx1250); wave64 keeps this default.
+#ifndef SGL_ROCM_WARP_SIZE
+#define SGL_ROCM_WARP_SIZE 64
+#endif
 #else
 #include <math_constants.h>
 static constexpr unsigned int kWarpSyncMask = 0xFFFFFFFFu;
@@ -53,10 +57,10 @@ struct TopKTraitImpl {
   static constexpr uint32_t kRadixSize = 1 << kRadixBits;
   static constexpr float kNegInf = -std::numeric_limits<float>::infinity();
 #ifdef USE_ROCM
-  static constexpr uint32_t kWaveSize = 64;  // physical wave64, not the logical-32 kWarpThreads
+  static constexpr uint32_t kWaveSize = SGL_ROCM_WARP_SIZE;  // physical wave, not the logical-32 kWarpThreads
   static constexpr uint32_t kNumWaves = kCTASize / kWaveSize;
-  static constexpr uint32_t kRocmBins = 2048;  // refine rounds (11-bit); round 1 may use 256
-  static constexpr uint32_t kRocmCap = 128;    // max candidates for the bitonic-sort finish
+  static constexpr uint32_t kRocmBins = 2048;          // refine rounds (11-bit); round 1 may use 256
+  static constexpr uint32_t kRocmCap = 2 * kWaveSize;  // max candidates for the bitonic-sort finish
 #endif
 
   struct Smem {
@@ -189,8 +193,8 @@ struct TopKTraitImpl {
     __syncthreads();
   }
 
-  // Stage the <= kRocmCap survivors to LDS; wave 0 bitonic-sorts all 128
-  // slots (element e = lane + 64*r held as v0/v1, descending, sentinel-0
+  // Stage the <= kRocmCap survivors to LDS; wave 0 bitonic-sorts all kRocmCap
+  // slots (element e = lane + kWaveSize*r held as v0/v1, descending, sentinel-0
   // padded) and emits the first topk_remain elements in parallel.
   template <uint32_t kSlots>
   SGL_DEVICE static void rocm_sort_finish(
@@ -223,8 +227,8 @@ struct TopKTraitImpl {
 #pragma unroll
         for (uint32_t j = kWaveSize; j >= 1; j >>= 1) {
           if (j >= kk) continue;
-          // element e is in a descending run iff (e & kk) == 0 (final pass kk=128: all descending)
-          if (j == kWaveSize) {  // stride-64 exchange pairs v0 (e=lane) with v1 (e=lane+64)
+          // element e is in a descending run iff (e & kk) == 0 (final pass kk=kRocmCap: all descending)
+          if (j == kWaveSize) {  // widest exchange pairs v0 (e=lane) with v1 (e=lane+kWaveSize)
             const bool desc = ((lane & kk) == 0) || kk == 2 * kWaveSize;
             const uint64_t hi = v0 > v1 ? v0 : v1;
             const uint64_t lo = v0 > v1 ? v1 : v0;
@@ -243,9 +247,13 @@ struct TopKTraitImpl {
           }
         }
       }
-      // descending order: e-th largest at e = lane (r = 0); topk_remain <= 64
+      // descending order: e-th largest at e = lane (r = 0); topk_remain <= kMaxTopK
       const uint32_t base = topk - topk_remain;
       if (lane < topk_remain) topk_out[base + lane] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(v0));
+      if constexpr (kWaveSize < kMaxTopK) {  // wave32 holds the rest in v1
+        const uint32_t e = lane + kWaveSize;
+        if (e < topk_remain) topk_out[base + e] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(v1));
+      }
     }
   }
 
@@ -590,7 +598,19 @@ inline uint32_t topk_bucket_for(int max_seqblock) {
 // ascending), [k_eff:topk) = -1. Ascending order is a hard requirement of the
 // MSA fmha_sm100 consumer (kv_block_indexes must be strictly ascending; its
 // sorted-order early-exit otherwise mis-masks the partial last block).
-template <typename SeqLenT, bool kUsePDL, typename TopKTrait, uint32_t kMaxBlocks = TopKTrait::kMaxNumBlocks>
+//
+// kEarlyRelease (block-id output only): a trivial row reads no score, so it emits
+// its identity list and exits before waiting on the score producer; a selecting
+// CTA triggers its programmatic dependents right after that wait, so a PDL-launched
+// consumer starts its producer-independent prologue while the selection runs (its
+// griddepcontrol.wait still waits for this whole grid). Requires that seq_lens is
+// not written by the score producer.
+template <
+    typename SeqLenT,
+    bool kUsePDL,
+    typename TopKTrait,
+    uint32_t kMaxBlocks = TopKTrait::kMaxNumBlocks,
+    bool kEarlyRelease = false>
 __global__ void minimax_decode_topk_block_kernel(
     const float* __restrict__ score,
     const SeqLenT* __restrict__ seq_lens,
@@ -611,12 +631,16 @@ __global__ void minimax_decode_topk_block_kernel(
   // Never scan past the materialized score columns.
   const int num_blocks = num_blocks_raw < max_seqblock ? num_blocks_raw : max_seqblock;
   int32_t* __restrict__ out = topk_idx + (static_cast<int64_t>(h) * batch + b) * topk;
-  device::PDLWaitPrimary<kUsePDL>();
+  if constexpr (!kEarlyRelease) device::PDLWaitPrimary<kUsePDL>();
 
   if (num_blocks <= topk) {  // trivial: identity, -1 padded
     for (int i = tx; i < topk; i += TopKTrait::kCTASize)
       out[i] = (i < num_blocks) ? i : -1;
     return;
+  }
+  if constexpr (kEarlyRelease) {
+    device::PDLWaitPrimary<kUsePDL>();
+    device::PDLTriggerSecondary<kUsePDL>();
   }
 
   const float* __restrict__ row = score + (static_cast<int64_t>(h) * batch + b) * max_seqblock;
@@ -633,17 +657,22 @@ __global__ void minimax_decode_topk_block_kernel(
   // w ranks targets {w, w + kNumWarps, ...} via ballot+popc, lane 0 emits.
   static_assert(TopKTrait::kMaxTopK <= 2 * device::kWarpThreads);
 #ifdef USE_ROCM
-  // One 64-lane ballot covers topk <= kMaxTopK = 64; physical waves (not
-  // logical-32 warps) stride the targets.
-  static_assert(TopKTrait::kMaxTopK <= 64);
+  // Physical waves (not logical-32 warps) stride the targets. One ballot covers
+  // topk <= kMaxTopK = 64 on wave64; on wave32 each lane holds two elements.
   {
-    const uint32_t wave = tx / 64u;
-    const uint32_t lane64 = tx % 64u;
-    const int32_t tie = (lane64 < static_cast<uint32_t>(topk)) ? s_topk[lane64] : INT32_MAX;
-    for (uint32_t t = wave; t < static_cast<uint32_t>(topk); t += TopKTrait::kCTASize / 64u) {
+    constexpr uint32_t kWave = TopKTrait::kWaveSize;
+    static_assert(TopKTrait::kMaxTopK <= 64 && kWave >= 32);
+    const uint32_t wave = tx / kWave;
+    const uint32_t lane = tx % kWave;
+    const int32_t tie = (lane < static_cast<uint32_t>(topk)) ? s_topk[lane] : INT32_MAX;
+    for (uint32_t t = wave; t < static_cast<uint32_t>(topk); t += TopKTrait::kCTASize / kWave) {
       const int32_t target = s_topk[t];
-      const auto rank = __popcll(__ballot(tie < target));
-      if (lane64 == 0) out[rank] = target;
+      auto rank = __popcll(__ballot(tie < target));
+      if constexpr (kWave < 64) {
+        const int32_t tie_1 = (lane + kWave < static_cast<uint32_t>(topk)) ? s_topk[lane + kWave] : INT32_MAX;
+        rank += __popcll(__ballot(tie_1 < target));
+      }
+      if (lane == 0) out[rank] = target;
     }
   }
 #else
@@ -774,7 +803,7 @@ __global__ void minimax_decode_topk_page_table_kernel(
 // -------------------------------------------------------------------------
 // Launchers
 // -------------------------------------------------------------------------
-template <typename SeqLenT, bool kUsePDL>
+template <typename SeqLenT, bool kUsePDL, bool kEarlyRelease = false>
 void minimax_decode_topk(
     tvm::ffi::TensorView score,     // [H, B, S] fp32
     tvm::ffi::TensorView seq_lens,  // [B] int32/int64
@@ -825,7 +854,12 @@ void minimax_decode_topk(
   if (max_seqblock > 1024) {
     LaunchKernel(grid, TopKTraitWide::kCTASize, device, 0)
         .enable_pdl(kUsePDL)(
-            minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTraitWide>,
+            minimax_decode_topk_block_kernel<
+                SeqLenT,
+                kUsePDL,
+                TopKTraitWide,
+                TopKTraitWide::kMaxNumBlocks,
+                kEarlyRelease>,
             static_cast<const float*>(score.data_ptr()),
             static_cast<const SeqLenT*>(seq_lens.data_ptr()),
             static_cast<int32_t*>(topk_idx.data_ptr()),
@@ -851,17 +885,24 @@ void minimax_decode_topk(
             topk_i);
   };
 #ifdef USE_ROCM
-  launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait>);
+  launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMaxNumBlocks, kEarlyRelease>);
 #else
   switch (topk_bucket_for(max_seqblock)) {
     case TopKTrait::kMinNumBlocksBucket:
-      launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMinNumBlocksBucket>);
+      launch(
+          minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMinNumBlocksBucket, kEarlyRelease>);
       break;
     case 2 * TopKTrait::kMinNumBlocksBucket:
-      launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, 2 * TopKTrait::kMinNumBlocksBucket>);
+      launch(
+          minimax_decode_topk_block_kernel<
+              SeqLenT,
+              kUsePDL,
+              TopKTrait,
+              2 * TopKTrait::kMinNumBlocksBucket,
+              kEarlyRelease>);
       break;
     default:
-      launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMaxNumBlocks>);
+      launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMaxNumBlocks, kEarlyRelease>);
       break;
   }
 #endif

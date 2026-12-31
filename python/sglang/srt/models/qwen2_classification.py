@@ -47,8 +47,6 @@ class Qwen2ForSequenceClassification(nn.Module):
         self.score = nn.Linear(config.hidden_size, config.num_labels, bias=False)
         self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=False)
 
-        self.eos_token_id = config.eos_token_id
-
     @torch.no_grad()
     def forward(
         self,
@@ -78,7 +76,7 @@ class Qwen2ForSequenceClassification(nn.Module):
                 )
             if not name.startswith("lm_head"):
                 filtered_weights.append((name, w))
-        return Qwen2ForCausalLM._legacy_load_weights(self, filtered_weights)
+        return Qwen2ForCausalLM.load_weights(self, filtered_weights)
 
 
 EntryClass = [

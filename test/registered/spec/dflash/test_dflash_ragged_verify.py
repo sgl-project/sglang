@@ -8,6 +8,8 @@ import unittest
 import torch
 
 from sglang.srt.managers import overlap_utils
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import dflash_worker_v2 as worker_mod
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -35,7 +37,8 @@ def _selector_accept(candidates, target_tokens, cutoff_verify_lens):
         _draft_probs_buf=None,
         _block_verification=False,
         _tp_sync=types.SimpleNamespace(sync=lambda site, tensor: tensor),
-        _megakernel_bcast=None,
+        _use_triton_accept_bonus=False,
+        _split_accept_group=None,
         block_size=block,
     )
     worker._selector_sampling_accept = types.MethodType(
@@ -47,8 +50,7 @@ def _selector_accept(candidates, target_tokens, cutoff_verify_lens):
         next_token_logits=target_logits,
         sampling_info=types.SimpleNamespace(
             temperatures=torch.ones(bs, 1, device=DEVICE),
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
+            facts=SamplingFacts(),
         ),
         draft_input=None,
         prefix_lens=torch.zeros(bs, dtype=torch.int64, device=DEVICE),
@@ -69,21 +71,21 @@ class TestDFlashRaggedVerify(CustomTestCase):
         )
 
         full = _selector_accept(candidates, target_tokens, None)
-        self.assertEqual(full[0].tolist(), [4, 1, 4])
-        self.assertEqual(full[2].tolist(), [20, 21, 23])
+        self.assertEqual(full.num_correct_drafts.tolist(), [4, 1, 4])
+        self.assertEqual(full.bonus_tokens.tolist(), [20, 21, 23])
 
-        accept_len, commit_lens, bonus, out_tokens, _, cap_trim_lens = _selector_accept(
+        accept = _selector_accept(
             candidates,
             target_tokens,
             torch.tensor([3, 5, 1], dtype=torch.int32, device=DEVICE),
         )
         # Each request accepts at most verify_len - 1 drafts and takes its bonus
         # from its last verified row; the cutoff trims the rest.
-        self.assertEqual(accept_len.tolist(), [2, 1, 0])
-        self.assertEqual(bonus.tolist(), [3, 21, 10])
-        self.assertEqual(cap_trim_lens.tolist(), [2, 0, 4])
-        self.assertEqual(commit_lens.tolist(), [3, 2, 1])
-        self.assertEqual(out_tokens[0, :3].tolist(), [1, 2, 3])
+        self.assertEqual(accept.num_correct_drafts.tolist(), [2, 1, 0])
+        self.assertEqual(accept.bonus_tokens.tolist(), [3, 21, 10])
+        self.assertEqual(accept.cap_trim_lens.tolist(), [2, 0, 4])
+        self.assertEqual(accept.accept_lens.tolist(), [3, 2, 1])
+        self.assertEqual(accept.tokens[0, :3].tolist(), [1, 2, 3])
 
     def test_relay_resolves_the_lagged_copy_while_it_is_in_flight(self):
         lag = overlap_utils.CONFIDENCE_RELAY_RING_LAG
@@ -107,7 +109,8 @@ class TestDFlashRaggedVerify(CustomTestCase):
             relay.issue_ring_copy(stream=side, publish_ready=ready)
 
         batch = types.SimpleNamespace(
-            spec_info=types.SimpleNamespace(future_indices=torch.tensor([0])),
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=indices,
             req_pool_indices_cpu=torch.tensor([1, 2]),
         )
         # The copy of the first step is still queued: resolving waits for it

@@ -55,10 +55,6 @@ def fp8_rowwise(x: torch.Tensor, row_alignment: int = 1):
     rows contain zeros with scale 1e-12. No intermediate FP32 tensor or
     padded BF16 copy is materialized.
     """
-    if not can_use_fp8_rowwise(x):
-        raise ValueError(
-            "fp8_rowwise requires contiguous 2D FP32/FP16/BF16 on SM89+, K in [1, 16384]"
-        )
     if not isinstance(row_alignment, int) or row_alignment <= 0:
         raise ValueError("row_alignment must be a positive integer")
     m, k = x.shape
