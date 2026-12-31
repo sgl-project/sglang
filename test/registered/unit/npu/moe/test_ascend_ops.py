@@ -519,6 +519,58 @@ class TestMegaMoEStateContract(CustomTestCase):
         self.assertFalse(out.forward_state.valid_topk_ids)
 
 
+class TestDeepGemmMegaMoE(CustomTestCase):
+    def test_combine_scales_only_the_routed_sum(self):
+        from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
+
+        def combine(routed, shared, shared_routed_post_scale=1.0):
+            return routed * shared_routed_post_scale + shared
+
+        for fused in (False, True):
+            provider = SimpleNamespace(geometry={}, capacity=128, _mega_moe=combine)
+            moe = SimpleNamespace(
+                config=SimpleNamespace(),
+                _shared_expert_tp1=True,
+                n_shared_experts=1,
+                shared_experts=object(),
+                routed_scaling_factor=2.5,
+                routed_scaling_factor_fused_in_topk=fused,
+            )
+            DeepGemmMegaMoE.configure_layer(provider, moe)
+            routed = 3.0 * (2.5 if fused else 1.0)
+            self.assertEqual(provider._mega_moe(routed, 7.0), 14.5)
+
+    def test_one_launch_per_rank(self):
+        """Idle ranks join the same collective as peers with a full prefill."""
+        from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
+        from sglang.srt.layers.moe.mega_moe import MegaMoeInput
+
+        def run(out, gate_up, down, buffer, **kwargs):
+            calls.append(out.size(0))
+            out.copy_(buffer.topk_weights[: out.size(0)])
+
+        provider = SimpleNamespace(
+            geometry={"hidden": 1},
+            routed=(None, None),
+            shared=(None, None),
+            _mega_moe=run,
+            swiglu_limit=None,
+            low_latency=False,
+        )
+        buffer = SimpleNamespace(
+            topk_idx=torch.empty(8192, 1, dtype=torch.int32),
+            topk_weights=torch.empty(8192, 1),
+        )
+        calls = []
+        for rows in (0, 4096, 4097, 8192):
+            x = torch.full((rows, 1), rows % 7 + 1, dtype=torch.bfloat16)
+            state = _MegaMoEState("ep", x.int(), x.float(), buffer_capacity=8192)
+            MegaMoeInput(buffer, rows, x, None, None, 1).mark(x)
+            out = DeepGemmMegaMoE.run(provider, x, buffer, state)
+            self.assertTrue(torch.equal(out, x))
+        self.assertEqual(calls, [0, 4096, 4097, 8192])
+
+
 class _OpRecorder(TorchDispatchMode):
     def __init__(self):
         super().__init__()
