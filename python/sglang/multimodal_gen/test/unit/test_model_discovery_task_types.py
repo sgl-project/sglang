@@ -1,16 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from sglang.multimodal_gen import registry
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.entrypoints import http_server
 from sglang.multimodal_gen.runtime.entrypoints.openai import common_api
 
 
-def test_explicit_pipeline_discovery_does_not_require_diffusers_index(monkeypatch):
+@pytest.mark.parametrize(
+    "name, class_name",
+    [("CustomPipeline", "CustomPipeline"), ("AnimaModularPipeline", "AnimaPipeline")],
+)
+def test_explicit_pipeline_discovery_does_not_require_diffusers_index(
+    monkeypatch, name, class_name
+):
     class CustomPipeline:
         pipeline_name = "CustomPipeline"
 
@@ -19,7 +27,7 @@ def test_explicit_pipeline_discovery_does_not_require_diffusers_index(monkeypatc
 
     args = SimpleNamespace(
         model_path="/models/custom/dit.safetensors",
-        pipeline_class_name="CustomPipeline",
+        pipeline_class_name=name,
         pipeline_config=MultiConfig(task_type=ModelTaskType.T2V),
         num_gpus=1,
         served_model_name="custom",
@@ -32,8 +40,14 @@ def test_explicit_pipeline_discovery_does_not_require_diffusers_index(monkeypatc
             "Explicit pipeline must bypass Diffusers model_index lookup"
         )
 
+    def unexpected_import(module_name):
+        raise AssertionError(f"A request handler must not import {module_name}")
+
     monkeypatch.setattr(common_api, "get_model_info", unexpected_lookup)
-    monkeypatch.setattr(common_api, "get_pipeline_class", lambda name: CustomPipeline)
+    monkeypatch.setattr(
+        registry, "_PIPELINE_REGISTRY", {"CustomPipeline": CustomPipeline}
+    )
+    monkeypatch.setattr(registry, "_register_pipeline_module", unexpected_import)
     monkeypatch.setattr(common_api, "get_global_server_args", lambda: args)
     app = FastAPI()
     app.state.server_args = args
@@ -49,6 +63,8 @@ def test_explicit_pipeline_discovery_does_not_require_diffusers_index(monkeypatc
             assert data["task_type"] == "T2V"
             assert data["supported_task_types"] == ["T2V", "I2I"]
         info = client.get("/model_info").json()
-        assert info["architectures"] == ["CustomPipeline"]
+        assert info["architectures"] == [class_name]
+        card = client.get("/v1/models").json()["data"][0]
+        assert (card["pipeline_name"], card["pipeline_class"]) == (name, class_name)
         assert info["output_types"] == ["IMAGE", "VIDEO"]
         assert info["has_image_understanding"] is True

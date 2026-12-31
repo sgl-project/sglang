@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import zmq
 
@@ -85,6 +85,7 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.registry import (
     _get_config_info,
     get_non_diffusers_pipeline_name,
+    is_pipeline_import_deferred,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.cli import generate as cli_generate
@@ -2915,6 +2916,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 "prompt": "a cat",
                 **flags,
             }
+            deferred = []
             with (
                 patch.object(ServerArgs, "from_cli_args", side_effect=from_cli_args),
                 patch.object(
@@ -2924,7 +2926,12 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 ),
                 patch.object(cli_generate.DiffGenerator, "from_pretrained") as load,
             ):
+                load.side_effect = lambda **_: (
+                    deferred.append(is_pipeline_import_deferred()) or DEFAULT
+                )
                 cli_generate.generate_cmd(cli_args)
+            # only the workers may import the pipeline
+            self.assertEqual(deferred, [True])
             server_args = load.call_args.kwargs["server_args"]
             self.assertTrue(server_args.load_diffusion_decoder)
             return server_args.residency_mode("text_encoder")
@@ -3209,7 +3216,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         # without it each rank would hold the whole 62 GiB TE, so speed places
         # like auto
         target = (
-            "sglang.multimodal_gen.runtime.models.encoders.base."
+            "sglang.multimodal_gen.runtime.server_args.auto_tune."
             "group_has_measured_topology"
         )
         for p2p, mode in ((True, RESIDENT), (False, LAYERWISE_OFFLOAD)):
@@ -3260,7 +3267,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         # fit a 96 GB card whatever another process holds; free memory is never
         # read (reading it would leave a CUDA context on every GPU)
         target = (
-            "sglang.multimodal_gen.runtime.models.encoders.base."
+            "sglang.multimodal_gen.runtime.server_args.auto_tune."
             "group_has_measured_topology"
         )
         with patch(target, return_value=True):

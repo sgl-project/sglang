@@ -1,15 +1,19 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
-from importlib import import_module
-from typing import Literal, get_args
+from __future__ import annotations
 
-from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
-    QuantizationConfig,
-)
+from importlib import import_module
+from typing import TYPE_CHECKING, Literal, get_args
+
+if TYPE_CHECKING:
+    from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
+        QuantizationConfig,
+    )
 
 # Importing linear loads this package before LinearBase has been defined.
 # Resolve implementations only when requested, after that import can finish.
 _CONFIG_IMPORTS = {
+    "QuantizationConfig": ("configs.base_config", "QuantizationConfig"),
     "A6W4Config": ("a6w4", "A6W4Config"),
     "Mxfp6Config": ("mxfp6", "Mxfp6Config"),
     "AutoRoundConfig": ("auto_round", "AutoRoundConfig"),

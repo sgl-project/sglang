@@ -7,16 +7,13 @@ import os
 from collections.abc import Sequence
 from typing import cast
 
-from sglang.multimodal_gen.registry import defer_pipeline_import
 from sglang.multimodal_gen.runtime.entrypoints.cli.cli_types import CLISubcommand
 from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
     add_resolved_pipeline_config_cli_args,
 )
 from sglang.multimodal_gen.runtime.entrypoints.launch_server import (
     dispatch_launch,
-)
-from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
-    WorkerPipelineImportError,
+    launch_by_pipeline_name,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
@@ -74,28 +71,7 @@ def _launch(server_args: ServerArgs) -> None:
 
 def execute_serve_cmd(args: argparse.Namespace, unknown_args: list[str] | None = None):
     """The entry point for the serve command."""
-    environ = set(os.environ)
-    # variables that resolving for the native pipeline set, such as auto-tune's
-    # PYTORCH_CUDA_ALLOC_CONF
-    resolved_environ: set[str] = set()
-    try:
-        # The workers import the pipeline, so the model is resolved by the
-        # pipeline's name here and they start before that import.
-        with defer_pipeline_import():
-            server_args = _resolve_server_args(args, unknown_args)
-            resolved_environ = set(os.environ) - environ
-            _launch(server_args)
-        return
-    except WorkerPipelineImportError:
-        logger.warning(
-            "A worker could not import the model's pipeline. Resolving the model "
-            "again with the pipeline imported in the launcher."
-        )
-    # Resolve as if for the first time. Importing the pipeline here falls back
-    # to Diffusers under --backend auto, or reports why the model cannot be served.
-    for name in resolved_environ:
-        os.environ.pop(name, None)
-    _launch(_resolve_server_args(args, unknown_args))
+    launch_by_pipeline_name(lambda: _resolve_server_args(args, unknown_args), _launch)
 
 
 class ServeSubcommand(CLISubcommand):

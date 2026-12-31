@@ -100,9 +100,12 @@ def specs():
 
 
 @pytest.mark.parametrize(
-    "argv, expected", [([], 8), (["--disagg-max-slots-per-instance", "3"], 3)]
+    "argv, expected, stages",
+    [([], 8, ()), (["--disagg-max-slots-per-instance", "3"], 3, specs())],
 )
-def test_stage_launch_uses_real_server_args_capacity(monkeypatch, argv, expected):
+def test_stage_launch_uses_real_server_args_capacity(
+    monkeypatch, argv, expected, stages
+):
     parser = FlexibleArgumentParser()
     ServerArgs.add_disagg_cli_args(parser)
     options = parser.parse_args(argv)
@@ -118,14 +121,16 @@ def test_stage_launch_uses_real_server_args_capacity(monkeypatch, argv, expected
         {
             stage.name: RoleSpec((stage.name,), (f"tcp://127.0.0.1:{19100 + i}",))
             for i, stage in enumerate(specs())
-        }
+        },
+        stages=stages,
     )
     monkeypatch.setattr(Deployment, "load", lambda _: deployment)
     monkeypatch.setattr(
         deployment_launch,
         "get_model_info",
+        # a deployment that names its stages needs no pipeline
         lambda *args, **kwargs: SimpleNamespace(
-            pipeline_cls=SimpleNamespace(stage_specs=specs())
+            pipeline_cls=None if stages else SimpleNamespace(stage_specs=specs())
         ),
     )
     monkeypatch.setattr(

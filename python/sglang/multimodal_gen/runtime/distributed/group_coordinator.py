@@ -62,6 +62,26 @@ def get_local_torch_device() -> torch.device:
     return current_platform.get_local_torch_device()
 
 
+def group_has_measured_topology(group) -> bool:
+    """Whether the measured fold/dp verdicts transfer to this group's topology.
+
+    The encoders' fold and dp thresholds were measured on single-node H100s over
+    NVLink. Their costs are pure interconnect: folding adds an all_reduce per
+    layer, dp one all_gather per encode. Without peer-to-peer between the ranks
+    (multi-node, or a host-routed topology) the traffic costs several times more
+    and a rule that barely paid on NVLink can invert, so `auto` treats those
+    topologies as unmeasured and stays replicated. An explicit
+    --encoder-parallel still wins.
+    """
+    local_devices = torch.cuda.device_count()
+    if group.world_size <= 1 or group.world_size > local_devices:
+        return False
+    return all(
+        torch.cuda.can_device_access_peer(0, peer)
+        for peer in range(1, group.world_size)
+    )
+
+
 def _resolve_all_to_all_communicator_cls() -> type[DeviceCommunicatorBase]:
     qualname = current_platform.get_all_to_all_communicator_cls()
     communicator_cls = resolve_name(qualname)

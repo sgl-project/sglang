@@ -67,6 +67,7 @@ def build_pipeline(
     # Check if pipeline class is explicitly specified
     if server_args.pipeline_class_name:
         from sglang.multimodal_gen.registry import (
+            PipelineImportError,
             get_declared_pipeline_names,
             get_pipeline_class,
         )
@@ -74,10 +75,17 @@ def build_pipeline(
         logger.info(f"Requested pipeline_class_name: {server_args.pipeline_class_name}")
         pipeline_cls = get_pipeline_class(server_args.pipeline_class_name)
         if pipeline_cls is None:
-            # Listing every pipeline imports them all, so only on failure.
-            raise ValueError(
+            known = get_declared_pipeline_names()
+            # The launcher resolves the model again for a pipeline that exists
+            # and cannot be imported.
+            error = (
+                PipelineImportError
+                if server_args.pipeline_class_name in known
+                else ValueError
+            )
+            raise error(
                 f"Pipeline class '{server_args.pipeline_class_name}' not found in registry. "
-                f"Known pipelines: {get_declared_pipeline_names()}"
+                f"Known pipelines: {known}"
             )
         logger.info(
             f"✓ Using explicitly specified pipeline: {server_args.pipeline_class_name} (class: {pipeline_cls.__name__})"

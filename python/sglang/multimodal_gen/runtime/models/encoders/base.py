@@ -22,7 +22,10 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_world_group,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.group_coordinator import GroupCoordinator
+from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
+    GroupCoordinator,
+    group_has_measured_topology,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     use_tensor_parallel_group,
 )
@@ -109,25 +112,6 @@ def encoder_folding_worthwhile(config: EncoderConfig, group_size: int) -> bool:
         _encoder_dims_divide(config, group_size)
         and hidden is not None
         and hidden >= FOLD_MIN_HIDDEN_SIZE
-    )
-
-
-def group_has_measured_topology(group) -> bool:
-    """Whether the measured fold/dp verdicts transfer to this group's topology.
-
-    Both thresholds above were measured on single-node H100s over NVLink. Their
-    costs are pure interconnect: folding adds an all_reduce per layer, dp one
-    all_gather per encode. Without peer-to-peer between the ranks (multi-node, or
-    a host-routed topology) the traffic costs several times more and a rule that
-    barely paid on NVLink can invert, so `auto` treats those topologies as
-    unmeasured and stays replicated. An explicit --encoder-parallel still wins.
-    """
-    local_devices = torch.cuda.device_count()
-    if group.world_size <= 1 or group.world_size > local_devices:
-        return False
-    return all(
-        torch.cuda.can_device_access_peer(0, peer)
-        for peer in range(1, group.world_size)
     )
 
 

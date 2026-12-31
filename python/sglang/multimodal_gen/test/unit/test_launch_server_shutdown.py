@@ -136,6 +136,7 @@ class TestLaunchServerShutdown(unittest.TestCase):
             "error",
             "eof",
             "ready_exit",
+            "preload_error",
             "spawn_error",
             "interrupt",
         ):
@@ -154,6 +155,14 @@ class TestLaunchServerShutdown(unittest.TestCase):
                     process.start = Mock(side_effect=OSError("cannot spawn"))
                 processes.append(process)
                 return process
+
+            preloaded = []
+
+            def preload():
+                time.sleep(0.2)
+                if outcome == "preload_error":
+                    raise ImportError("no HTTP stack")
+                preloaded.append(outcome)
 
             previous = signal.signal(signal.SIGALRM, timed_out)
             try:
@@ -177,10 +186,16 @@ class TestLaunchServerShutdown(unittest.TestCase):
                         numa_spawns.clear()
                         self.assertEqual(
                             ls._start_scheduler_processes(
-                                payload, [(3, 10), (4, 11)], "test-r", numa_node=[0, 1]
+                                payload,
+                                [(3, 10), (4, 11)],
+                                "test-r",
+                                numa_node=[0, 1],
+                                preload=preload,
                             ),
                             processes,
                         )
+                        # No request may be served before the import has ended.
+                        self.assertEqual(preloaded, ["ready"])
                         self.assertTrue(all(p.is_alive() for p in processes))
                         # Each rank starts on its own GPU's NUMA node.
                         self.assertEqual(numa_spawns, [([0, 1], 3), ([0, 1], 4)])
@@ -198,7 +213,12 @@ class TestLaunchServerShutdown(unittest.TestCase):
                                 stack.enter_context(registry.defer_pipeline_import())
                             with self.assertRaises(error) as raised:
                                 ls._start_scheduler_processes(
-                                    payload, [(3, 10), (4, 11)], "test-r"
+                                    payload,
+                                    [(3, 10), (4, 11)],
+                                    "test-r",
+                                    preload=(
+                                        preload if outcome == "preload_error" else None
+                                    ),
                                 )
                         self.assertIs(type(raised.exception), error)
                         self.assertFalse(any(p.is_alive() for p in processes))

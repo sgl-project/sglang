@@ -77,17 +77,15 @@ def add_resolved_pipeline_config_cli_args(
             return
     try:
         from sglang.multimodal_gen.registry import (
-            get_declared_pipeline_config_classes,
             get_non_diffusers_pipeline_name,
+            get_pipeline_config_classes,
         )
 
         if not pipeline_class_name and model_path:
             pipeline_class_name = get_non_diffusers_pipeline_name(model_path)
         if not pipeline_class_name:
             return
-        # A config that adds flags declares its pipelines in its own module, so
-        # this does not import the pipeline, which brings every loader.
-        classes = get_declared_pipeline_config_classes(pipeline_class_name)
+        classes = get_pipeline_config_classes(pipeline_class_name)
     except Exception as exc:  # pragma: no cover - registry hiccup shouldn't break CLI
         logger.debug("Skipping resolved-config CLI args: %s", exc)
         return

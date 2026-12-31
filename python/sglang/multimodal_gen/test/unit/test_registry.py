@@ -26,6 +26,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.wan import (
 )
 from sglang.multimodal_gen.configs.sample.qwenimage import QwenImageSamplingParams
 from sglang.multimodal_gen.runtime.models import registry as model_registry
+from sglang.multimodal_gen.runtime.pipelines_core import build_pipeline
 
 
 @pytest.fixture(autouse=True)
@@ -185,6 +186,13 @@ def test_a_deferred_pipeline_that_fails_to_import_is_resolved_again(
             assert deferred.pipeline == "QwenImagePipeline"
             with pytest.raises(registry.PipelineImportError):
                 deferred.pipeline_cls
+            # and for a worker that is given the pipeline by name
+            with pytest.raises(registry.PipelineImportError):
+                build_pipeline(
+                    SimpleNamespace(
+                        pipeline_class_name="QwenImagePipeline", model_path=path
+                    )
+                )
         resolved = registry.get_model_info(path, backend=backend)
         if backend == "auto":
             assert resolved.pipeline_cls.__name__ == "DiffusersPipeline"
@@ -194,7 +202,10 @@ def test_a_deferred_pipeline_that_fails_to_import_is_resolved_again(
 
 def test_every_importable_builtin_pipeline_matches_the_index(undiscovered_pipelines):
     indexed = {
-        name: registry.get_pipeline_config_classes(name)
+        name: (
+            registry.get_pipeline_names(name),
+            registry.get_pipeline_config_classes(name),
+        )
         for name in registry._BUILTIN_MODULES
     }
     assert not registry._PIPELINE_REGISTRY
@@ -208,7 +219,10 @@ def test_every_importable_builtin_pipeline_matches_the_index(undiscovered_pipeli
     assert builtins
     for name, cls in builtins.items():
         assert registry._BUILTIN_MODULES[name] == cls.__module__, name
-        assert registry._PIPELINE_CONFIG_REGISTRY.get(name) == indexed[name], name
+        assert indexed[name] == (
+            (name, cls.__name__),
+            registry._PIPELINE_CONFIG_REGISTRY.get(name),
+        ), name
 
 
 def test_unknown_pipeline_does_not_import_builtins(undiscovered_pipelines):
@@ -1090,7 +1104,7 @@ heavy = [
         runtime + "pipelines.minimax_h3_pipeline",
         runtime + "pipelines_core.composed_pipeline_base",
         runtime + "loader.fsdp_load",
-        runtime + "layers.quantization",
+        runtime + "layers.quantization.configs.base_config",
     )
     if name in sys.modules
 ]
@@ -1114,13 +1128,14 @@ def test_the_launcher_reads_configs_not_pipelines(model_path, pipeline_class_nam
     """Neither the parser's model-specific flags, nor the checkpoint partition,
     nor whether the model is served in realtime need the pipeline or a stage,
     with --pipeline-class-name or for a model that is not in the Diffusers
-    layout."""
+    layout. Nor does telling a diffusion model by that flag."""
     argv = ["--model-path", model_path]
     if pipeline_class_name:
         argv += ["--pipeline-class-name", pipeline_class_name]
     code = f"""
 import argparse, sys
 from types import SimpleNamespace
+from sglang.cli.utils import is_registered_native_pipeline
 from sglang.multimodal_gen import registry
 from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
     add_resolved_pipeline_config_cli_args,
@@ -1131,6 +1146,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
 from sglang.multimodal_gen.runtime.server_args.auto_tune import ServerArgsAutoTuner
 
 argv = {argv!r}
+assert is_registered_native_pipeline({pipeline_class_name!r}) is {bool(pipeline_class_name)}
 add_resolved_pipeline_config_cli_args(argparse.ArgumentParser(), argv=argv)
 config_info = registry._get_config_info(argv[1])
 assert config_info is not None, argv

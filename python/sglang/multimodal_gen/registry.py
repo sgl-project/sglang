@@ -96,8 +96,13 @@ _PIPELINE_CONFIG_REGISTRY: Dict[str, Tuple[Type[PipelineConfig], Type[Any]]] = {
 
 _BUILTIN_MODULES = {
     name: f"{pipelines.__name__}.{module}"
-    for module, names in pipelines.PIPELINES_BY_MODULE.items()
-    for name in names
+    for module, classes in pipelines.PIPELINES_BY_MODULE.items()
+    for name in classes
+}
+_BUILTIN_CLASS_NAMES = {
+    name: class_name
+    for classes in pipelines.PIPELINES_BY_MODULE.values()
+    for name, class_name in classes.items()
 }
 
 
@@ -186,22 +191,14 @@ def get_pipeline_config_classes(
     """
     Get the configuration classes for a pipeline.
     """
-    classes = get_declared_pipeline_config_classes(pipeline_class_name)
+    load_external_model_package()
+    classes = _PIPELINE_CONFIG_REGISTRY.get(pipeline_class_name)
     # The index answers for every builtin pipeline, also that it names no
     # classes. Importing the pipeline would bring its model and loader stack.
     if classes is None and pipeline_class_name not in _BUILTIN_MODULES:
         _ensure_pipeline_registered(pipeline_class_name)
         classes = _PIPELINE_CONFIG_REGISTRY.get(pipeline_class_name)
     return classes
-
-
-def get_declared_pipeline_config_classes(
-    pipeline_class_name: str,
-) -> Tuple[Type[PipelineConfig], Type[Any]] | None:
-    """The configuration classes that the pipeline index, a config module or an
-    external package declares for a pipeline, without importing it."""
-    load_external_model_package()
-    return _PIPELINE_CONFIG_REGISTRY.get(pipeline_class_name)
 
 
 def get_pipeline_class(
@@ -221,7 +218,22 @@ def get_imported_pipeline_class(
     return _PIPELINE_REGISTRY.get(pipeline_class_name)
 
 
-def _has_pipeline(pipeline_class_name: str) -> bool:
+def get_pipeline_names(
+    pipeline: Union[Type["ComposedPipelineBase"], str],
+) -> Tuple[str, str] | None:
+    """The registered name and the class name of a pipeline, which may be given
+    by name. A builtin pipeline is not imported for it."""
+    if isinstance(pipeline, str):
+        pipeline_cls = get_imported_pipeline_class(pipeline)
+        if pipeline_cls is None and pipeline in _BUILTIN_CLASS_NAMES:
+            return pipeline, _BUILTIN_CLASS_NAMES[pipeline]
+        pipeline_cls = pipeline_cls or get_pipeline_class(pipeline)
+    else:
+        pipeline_cls = pipeline
+    return pipeline_cls and (pipeline_cls.pipeline_name, pipeline_cls.__name__)
+
+
+def has_pipeline(pipeline_class_name: str) -> bool:
     """Whether a pipeline is registered or declared by a builtin module, without
     importing a builtin module that only declares it."""
     load_external_model_package()
@@ -935,7 +947,7 @@ def get_model_info(
 
     pipeline: Union[Type[ComposedPipelineBase], str, None]
     if _PIPELINE_IMPORT_DEFERRED:
-        pipeline = pipeline_class_name if _has_pipeline(pipeline_class_name) else None
+        pipeline = pipeline_class_name if has_pipeline(pipeline_class_name) else None
     else:
         pipeline = get_pipeline_class(pipeline_class_name)
     if not pipeline:

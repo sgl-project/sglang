@@ -19,9 +19,13 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
 )
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
+    group_has_measured_topology,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     has_realtime_model_adapter,
 )
+from sglang.multimodal_gen.runtime.layers.quantization import ONLINE_QUANTIZATIONS
 from sglang.multimodal_gen.runtime.loader.utils import (
     BYTES_PER_GB,
     _normalize_component_type,
@@ -1067,12 +1071,6 @@ class ServerArgsAutoTuner:
             return True
         if speed:
             return False
-        # The registry imports every quantization backend, which would delay the
-        # launcher's worker start.
-        from sglang.multimodal_gen.runtime.layers.quantization import (
-            ONLINE_QUANTIZATIONS,
-        )
-
         if (
             args.quantization is not None
             and args.quantization not in ONLINE_QUANTIZATIONS
@@ -1144,11 +1142,6 @@ class ServerArgsAutoTuner:
             # whole replica only over P2P
             folds = replica > tp_size and args.encoder_parallel == "fold"
             if replica > tp_size and args.encoder_parallel == "auto":
-                # the encoder module imports the model stack; ask it only here
-                from sglang.multimodal_gen.runtime.models.encoders.base import (
-                    group_has_measured_topology,
-                )
-
                 folds = group_has_measured_topology(SimpleNamespace(world_size=replica))
             encoder_ranks = replica if folds else tp_size
         encoders = [
@@ -1263,10 +1256,6 @@ class ServerArgsAutoTuner:
         available_gb = self._get_min_device_capacity_gb()
         if available_gb is None:
             return
-
-        from sglang.multimodal_gen.runtime.models.encoders.base import (
-            group_has_measured_topology,
-        )
 
         tp_size = args.tp_size or 1
         replica = max(1, args.num_gpus // max(1, args.dp_size or 1))

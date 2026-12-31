@@ -6,8 +6,11 @@ import os
 import sys
 import threading
 import time
-from contextlib import ExitStack
-from multiprocessing.connection import wait
+import traceback
+from collections.abc import Callable
+from contextlib import ExitStack, suppress
+from functools import partial
+from multiprocessing.connection import Connection, wait
 from typing import TYPE_CHECKING
 
 import uvicorn
@@ -16,7 +19,6 @@ from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import ShutdownReq
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     get_realtime_model_adapter_cls,
-    has_realtime_model_adapter,
 )
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
@@ -189,12 +191,33 @@ def _ulysses_peer_devices(server_args: ServerArgs, local_num_gpus: int) -> dict:
     return {i: tuple(d for d in devices if d != i) for i in devices}
 
 
+def _import_http_server(server_args: ServerArgs) -> None:
+    # In sequence: two threads that import at once can see each other's modules
+    # half loaded.
+    importlib.import_module("sglang.multimodal_gen.runtime.entrypoints.http_server")
+    # A realtime adapter imports its pipeline's stages, and they the loaders.
+    # Loaded here, the first session does not wait for it.
+    get_realtime_model_adapter_cls(server_args)
+
+
+def _report_preload(preload: Callable[[], None], writer: Connection) -> None:
+    # The launch may have failed meanwhile, which closes the other end.
+    with writer, suppress(OSError):
+        try:
+            preload()
+        except Exception:
+            writer.send({"status": "error", "error": traceback.format_exc()})
+        else:
+            writer.send({"status": "ready"})
+
+
 def _start_scheduler_processes(
     server_args: ServerArgsPayload,
     ranks: list[tuple[int, int]],
     name_prefix: str,
     ulysses_peer_devices: dict | None = None,
     numa_node: list[int] | None = None,
+    preload: Callable[[], None] | None = None,
 ) -> list[mp.Process]:
     """Spawn a worker group, owning its pipes and children until all ranks are ready.
 
@@ -235,12 +258,18 @@ def _start_scheduler_processes(
                 writer.close()
                 pending[reader] = process
 
-            # The HTTP stack takes seconds to import; load it while the workers start.
-            threading.Thread(
-                target=importlib.import_module,
-                args=("sglang.multimodal_gen.runtime.entrypoints.http_server",),
-                daemon=True,
-            ).start()
+            # It counts as one more participant, so its failure stops the launch while
+            # the workers load, and nothing is served before it has ended.
+            if preload is not None:
+                reader, writer = context.Pipe(duplex=False)
+                pipes.enter_context(reader)
+                pending[reader] = threading.Thread(
+                    target=_report_preload,
+                    args=(preload, writer),
+                    name="HTTP server import",
+                    daemon=True,
+                )
+                pending[reader].start()
             # watch every child, including ready ranks, while its peers initialize
             sentinels = {p.sentinel: p for p in processes}
             while pending:
@@ -303,16 +332,6 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
     local_num_gpus = num_gpus // nnodes
     rank_offset = node_rank * local_num_gpus
     server_args_payload = ServerArgsPayload.capture(server_args)
-    if (
-        launch_http_server
-        and node_rank == 0
-        and has_realtime_model_adapter(server_args)
-    ):
-        # The adapter imports its pipeline's stages, and they the loaders; load it
-        # while the workers start, so that the first session does not wait for it.
-        threading.Thread(
-            target=get_realtime_model_adapter_cls, args=(server_args,), daemon=True
-        ).start()
     processes = _start_scheduler_processes(
         server_args_payload,
         [
@@ -325,6 +344,11 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
         "sglang-diffusionWorker-",
         _ulysses_peer_devices(server_args, local_num_gpus),
         numa_node=server_args.numa_node,
+        preload=(
+            partial(_import_http_server, server_args)
+            if launch_http_server and node_rank == 0
+            else None
+        ),
     )
 
     if local_num_gpus > 1:
@@ -518,6 +542,11 @@ def launch_pool_disagg_server(
                         [(gpu_id, rank) for rank, gpu_id in enumerate(gpu_ids)],
                         f"sglang-pool-{role_type.value}-{inst_idx}-r",
                         numa_node=role_args.numa_node,
+                        preload=(
+                            partial(_import_http_server, server_args)
+                            if launch_http_server and not all_processes
+                            else None
+                        ),
                     )
                 )
 
@@ -816,6 +845,38 @@ def launch_disagg_role(server_args: ServerArgs):
         shutdown_scheduler_processes(role_args, processes, request_shutdown=False)
 
 
+def launch_by_pipeline_name(
+    resolve: Callable[[], ServerArgs], launch: Callable[[ServerArgs], None]
+) -> None:
+    """Launch with the model resolved by its pipeline's name, so that the workers
+    start before the pipeline is imported. Only they import it.
+
+    If a worker cannot import it, both callables run again with the pipeline
+    imported here, which falls back to Diffusers under ``--backend auto``, or
+    reports why the model cannot be served.
+    """
+    from sglang.multimodal_gen.registry import defer_pipeline_import
+
+    environ = set(os.environ)
+    # variables that resolving for the native pipeline set, such as auto-tune's
+    # PYTORCH_CUDA_ALLOC_CONF
+    resolved_environ: set[str] = set()
+    try:
+        with defer_pipeline_import():
+            server_args = resolve()
+            resolved_environ = set(os.environ) - environ
+            launch(server_args)
+        return
+    except WorkerPipelineImportError:
+        logger.warning(
+            "A worker could not import the model's pipeline. Resolving the model "
+            "again with the pipeline imported in the launcher."
+        )
+    for name in resolved_environ:
+        os.environ.pop(name, None)
+    launch(resolve())
+
+
 def dispatch_launch(server_args: ServerArgs):
     """Route to the correct launch function based on --disagg-role."""
     apply_plugin_hooks()
@@ -844,9 +905,10 @@ def dispatch_launch(server_args: ServerArgs):
 
 if __name__ == "__main__":
     apply_plugin_hooks()
-    server_args = prepare_server_args(sys.argv[1:])
 
     try:
-        dispatch_launch(server_args)
+        launch_by_pipeline_name(
+            lambda: prepare_server_args(sys.argv[1:]), dispatch_launch
+        )
     finally:
         kill_process_tree(os.getpid(), include_parent=False)

@@ -55,16 +55,12 @@ def is_registered_native_pipeline(pipeline_class_name: str | None) -> bool:
     if not pipeline_class_name:
         return False
     try:
-        from sglang.multimodal_gen.registry import (
-            _PIPELINE_REGISTRY,
-            _discover_and_register_pipelines,
-        )
+        from sglang.multimodal_gen.registry import has_pipeline
     except ImportError:
         # if diffusion dependencies are not installed
         return False
 
-    _discover_and_register_pipelines()
-    return pipeline_class_name in _PIPELINE_REGISTRY
+    return has_pipeline(pipeline_class_name)
 
 
 def _is_diffusers_model_dir(model_dir: str) -> bool:
