@@ -41,7 +41,7 @@ _MAX_TABULATED_ROWS = 4096
 _EXACT_ROWS = 64
 # The sample kernel runs 256 threads per CTA
 _SAMPLE_THREADS = 256
-_MAX_SUPPORTED_VOCAB_SIZE = _MAX_CLUSTER * max(_THREADS_OPTIONS) * _MAX_ELEMS_PER_THREAD
+_MAX_GRID_DIM_Y = 65535
 
 
 class _Config(NamedTuple):
@@ -104,6 +104,9 @@ _INPUT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
 def can_softmax(logits: torch.Tensor, out: Optional[torch.Tensor] = None) -> bool:
+    cuda = current_arch().cuda
+    if cuda is None or not logits.is_cuda or logits.ndim != 2:
+        return False
     if out is logits:
         if logits.dtype != torch.float32:
             return False
@@ -111,17 +114,19 @@ def can_softmax(logits: torch.Tensor, out: Optional[torch.Tensor] = None) -> boo
         if out is not None and (
             out.dtype != torch.float32
             or out.shape != logits.shape
+            or out.device != logits.device
             or not can_softmax(out)
         ):
             return False
         if logits.dtype not in _INPUT_DTYPES:
             return False
-    if logits.ndim != 2:
-        return False
     vec_size = _vec_size()
-    vocab_size = logits.shape[1]
+    max_cluster = _MAX_CLUSTER if cuda.supports_cluster else 1
+    max_vocab_size = max_cluster * max(_THREADS_OPTIONS) * _MAX_ELEMS_PER_THREAD
+    num_rows, vocab_size = logits.shape
     return (
-        0 < vocab_size <= _MAX_SUPPORTED_VOCAB_SIZE
+        num_rows <= _MAX_GRID_DIM_Y
+        and 0 < vocab_size <= max_vocab_size
         and vocab_size % vec_size == 0
         and logits.stride(1) == 1
         and logits.stride(0) % vec_size == 0
@@ -146,7 +151,11 @@ def _cluster_capacity(cluster_size: int, blocks_per_sm: int) -> int:
 
 
 def can_softmax_sample(vocab_size: int) -> bool:
-    max_vocab_size = _MAX_CLUSTER * _SAMPLE_THREADS * _MAX_ELEMS_PER_THREAD
+    cuda = current_arch().cuda
+    if cuda is None:
+        return False
+    max_cluster = _MAX_CLUSTER if cuda.supports_cluster else 1
+    max_vocab_size = max_cluster * _SAMPLE_THREADS * _MAX_ELEMS_PER_THREAD
     return 0 < vocab_size <= max_vocab_size and vocab_size % _vec_size() == 0
 
 
@@ -154,9 +163,14 @@ def _candidates(vocab_size: int, threads_options: tuple[int, ...]) -> list[_Conf
     """Every (threads, cluster size) whose CTAs hold the row in registers with no idle thread."""
     cuda = current_arch().cuda
     assert cuda is not None, "only support CUDA implementation for now"
+    vec_size = _vec_size()
+    if vocab_size <= 0 or vocab_size % vec_size != 0:
+        raise ValueError(
+            f"softmax: vocab_size {vocab_size} must be a positive multiple of {vec_size}"
+        )
     max_cluster = _MAX_CLUSTER if cuda.supports_cluster else 1
-    num_vecs = vocab_size // _vec_size()
-    max_vecs_per_thread = _MAX_ELEMS_PER_THREAD // _vec_size()
+    num_vecs = vocab_size // vec_size
+    max_vecs_per_thread = _MAX_ELEMS_PER_THREAD // vec_size
     configs = []
     for threads in threads_options:
         for cluster in range(1, max_cluster + 1):
