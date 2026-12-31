@@ -1199,6 +1199,13 @@ assert not heavy, heavy
     assert result.returncode == 0, result.stderr[-2000:]
 
 
+def test_an_encoder_layer_does_not_import_the_model_runner():
+    """The runner brings about a thousand modules that a diffusion worker never uses."""
+    code = "import sys, sglang.srt.layers.qk_norm\n"
+    code += "assert 'sglang.srt.model_executor.runner' not in sys.modules"
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=600)
+
+
 @pytest.mark.parametrize(
     "model_path, pipeline_class_name",
     [
