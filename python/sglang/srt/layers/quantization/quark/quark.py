@@ -740,7 +740,12 @@ class QuarkConfig(QuantizationConfig):
         elif layer_quant_config is None:
             # Exclusion for accuracy adapted from
             # https://huggingface.co/amd/DeepSeek-V3.2-mxfp4/blob/main/config.json
-            if model_type in ("deepseek_v3", "deepseek_v32", "deepseek_v4"):
+            if model_type in (
+                "deepseek_v3",
+                "deepseek_v32",
+                "deepseek_v4",
+                "xing4_1_flash",
+            ):
                 exclude.extend(
                     [
                         "re:.*model.layers.61.*",

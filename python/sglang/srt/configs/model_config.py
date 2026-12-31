@@ -918,12 +918,6 @@ class ModelConfig:
                 **config_kwargs,
             )
         )
-        # Vendor checkpoints sometimes rename the architecture of a model that is
-        # otherwise a supported family (Xing4.1-Flash is DeepSeek-V3.2 under its
-        # own name). Normalize before any architecture-keyed logic below so the
-        # existing family code paths apply unchanged.
-        if self.hf_config.architectures == ["Xing4_1FlashForCausalLM"]:
-            self.hf_config.architectures = ["DeepseekV32ForCausalLM"]
         if (
             get_platform().is_npu
             and self.hf_config.model_type == "longcat_flash"

@@ -247,9 +247,15 @@ class TestVendorArchNormalization(CustomTestCase):
                 num_nextn_predict_layers=1,
                 max_position_embeddings=4096,
             ).save_pretrained(checkpoint)
+            from sglang.srt.hf_transformers import get_config
+
+            raw = get_config(checkpoint, trust_remote_code=False)
             config = ModelConfig(model_path=checkpoint)
             draft = ModelConfig(model_path=checkpoint, is_draft_model=True)
 
+        # Normalization happens in the config parser, so direct get_config()
+        # consumers (e.g. template auto-detection) also see the in-tree arch.
+        self.assertEqual(raw.architectures, ["DeepseekV32ForCausalLM"])
         self.assertEqual(config.hf_config.architectures, ["DeepseekV32ForCausalLM"])
         self.assertTrue(is_deepseek_dsa(config.hf_config))
         self.assertEqual(config.head_dim, 256)

@@ -421,6 +421,9 @@ class HfModelConfigParser(ModelConfigParserBase):
         if config.model_type == "longcat_flash":
             _set_architectures(config, "LongcatFlashForCausalLM")
 
+        if config.architectures == ["Xing4_1FlashForCausalLM"]:
+            config.architectures = ["DeepseekV32ForCausalLM"]
+
         return config
 
 
