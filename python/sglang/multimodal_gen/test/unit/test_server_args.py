@@ -30,6 +30,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import FastHunyuanCo
 from sglang.multimodal_gen.configs.pipeline_configs.joy_image import (
     JoyImageEditPipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.krea2 import Krea2PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_world import (
     LingBotWorldCausalDMDConfig,
 )
@@ -4341,6 +4342,139 @@ class TestKVGatherDegree(unittest.TestCase):
                         **extra,
                     }
                 )
+
+    def test_tp_local_query_heads_non_divisible_selects_kv_gather(self):
+        """Auto-SP must check TP-local query heads rather than global heads."""
+        # MiniMax-H3 has 56 query heads: 56 % 4 == 0, but (56 // 4) = 14 % 4 != 0.
+        args = _from_dict_without_model_resolution(
+            {
+                "model_path": "/fake",
+                "num_gpus": 16,
+                "tp_size": 4,
+                "performance_mode": "manual",
+            },
+            MiniMaxH3PipelineConfig(),
+        )
+
+        self.assertEqual(args.sp_degree, 4)
+        self.assertEqual(args.kv_gather_degree, 4)
+        self.assertTrue(args.sp_split_auto)
+
+    def test_gqa_kv_heads_divisibility_controls_auto_sp(self):
+        """Auto-SP must check TP-local KV heads (including TP KV replication)."""
+        # Cosmos3: 32Q / 8KV (num_key_value_heads); Krea2: 48Q / 12KV (kvheads).
+        non_divisible_cases = [
+            # local_q = 8 (divides 4), local_kv = 2 (does not divide 4)
+            (Cosmos3Config(), 16, 4, 4),
+            # local_q = 4 (divides 4), tp >= kv_heads -> local_kv = 1 (does not divide 4)
+            (Cosmos3Config(), 32, 8, 4),
+            # local_q = 48 (divides 8), local_kv = 12 (does not divide 8)
+            (Krea2PipelineConfig(), 8, 1, 8),
+        ]
+        for cfg, num_gpus, tp_size, expected_sp in non_divisible_cases:
+            with self.subTest(cfg=type(cfg).__name__, num_gpus=num_gpus, tp=tp_size):
+                args = _from_dict_without_model_resolution(
+                    {
+                        "model_path": "/fake",
+                        "num_gpus": num_gpus,
+                        "tp_size": tp_size,
+                        "performance_mode": "manual",
+                    },
+                    cfg,
+                )
+                self.assertEqual(args.sp_degree, expected_sp)
+                self.assertEqual(args.kv_gather_degree, expected_sp)
+                self.assertTrue(args.sp_split_auto)
+
+        # Positive control: local_q = 16 and local_kv = 4 both divide sp = 4.
+        args = _from_dict_without_model_resolution(
+            {
+                "model_path": "/fake",
+                "num_gpus": 8,
+                "tp_size": 2,
+                "performance_mode": "manual",
+            },
+            Cosmos3Config(),
+        )
+        self.assertEqual(args.sp_degree, 4)
+        self.assertEqual(args.kv_gather_degree, 1)
+        self.assertEqual(args.ulysses_degree, 4)
+        self.assertFalse(args.sp_split_auto)
+
+
+class TestFSDPMeshSafety(unittest.TestCase):
+    def test_dp_defaults_hsdp_within_replicas(self):
+        """DP > 1 without explicit HSDP dims must keep FSDP inside each DP replica."""
+        args = _from_dict_without_model_resolution(
+            {
+                "model_path": "/fake",
+                "num_gpus": 4,
+                "dp_size": 2,
+                "performance_mode": "manual",
+            }
+        )
+
+        self.assertEqual(args.hsdp_replicate_dim, 2)
+        self.assertEqual(args.hsdp_shard_dim, 2)
+
+    def test_fsdp_rejects_cross_dp_or_mismatched_hsdp_mesh(self):
+        """Enabled FSDP must reject HSDP meshes that cross DP replicas or mismatch num_gpus."""
+        for overrides in (
+            {"dp_size": 2, "hsdp_replicate_dim": 1, "hsdp_shard_dim": 4},
+            {"dp_size": 1, "hsdp_replicate_dim": 2, "hsdp_shard_dim": 4},
+        ):
+            with self.subTest(**overrides):
+                with self.assertRaises(ValueError):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "num_gpus": 4,
+                            "use_fsdp_inference": True,
+                            "performance_mode": "manual",
+                            **overrides,
+                        }
+                    )
+
+    def test_fsdp_with_tp_raises_when_explicit_and_disables_when_auto(self):
+        """FSDP cannot combine with TP > 1; explicit fails, implicit auto-FSDP disables."""
+        with self.assertRaisesRegex(ValueError, "tp-size"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 4,
+                    "tp_size": 2,
+                    "use_fsdp_inference": True,
+                    "performance_mode": "manual",
+                }
+            )
+
+        with (
+            patch.object(
+                PipelineConfig,
+                "from_kwargs",
+                side_effect=lambda *_args, **_kwargs: ZImagePipelineConfig(),
+            ),
+            patch.object(ServerArgs, "_model_default_uses_cfg", return_value=True),
+            mock_cuda_platform(memory_gb=80),
+        ):
+            tp1_args = ServerArgs.from_dict(
+                {
+                    "model_path": "Tongyi-MAI/Z-Image",
+                    "num_gpus": 4,
+                    "tp_size": 1,
+                    "performance_mode": "speed",
+                }
+            )
+            tp2_args = ServerArgs.from_dict(
+                {
+                    "model_path": "Tongyi-MAI/Z-Image",
+                    "num_gpus": 4,
+                    "tp_size": 2,
+                    "performance_mode": "speed",
+                }
+            )
+        self.assertTrue(tp1_args.use_fsdp_inference)
+        self.assertFalse(tp2_args.use_fsdp_inference)
 
 
 class TestFSDPShardConditions(unittest.TestCase):
