@@ -27,7 +27,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class Norm(torch.nn.Module):
@@ -67,7 +67,7 @@ class TestCpDecodeDispatch(CustomTestCase):
                 attn_cp_size=2,
                 enable_prefill_cp=True,
                 cp_strategy="interleave",
-                enable_cp_decode_attn_tp=True,
+                cp_decode_attn_mode="tp",
                 device="cuda",
                 boundary_reduction="rs+rsv",
                 flashinfer_allreduce_fusion_backend="auto",

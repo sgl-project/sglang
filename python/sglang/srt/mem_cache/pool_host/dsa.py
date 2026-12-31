@@ -15,9 +15,10 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_mla as jit_transfer_hicache_one_layer_mla,
 )
+from sglang.kernels.ops.kvcache.hicache_direct import HiCacheDirectKernel
 from sglang.srt.mem_cache.device_pool_info import IndexKeyBufferInfo
 from sglang.srt.mem_cache.pool_host._kvcacheio import (
-    MLA_KVCACHEIO_OPS,
+    MLA_PAGE_UNIFIED_KVCACHEIO_OPS,
     require_kvcacheio_ops,
 )
 from sglang.srt.mem_cache.pool_host.base import (
@@ -85,8 +86,10 @@ class DSAIndexerPoolHost(HostKVCache):
         device: str = "cpu",
         allocator_type: str = "default",
         is_dummy: bool = False,
+        io_backend: str = "kernel",
     ):
         buffers = buffer_info.buffers
+        self.io_backend = io_backend
         if buffers:
             buffer_info.validate()
         if len(layer_mapping) != len(buffers) or set(layer_mapping.values()) != set(
@@ -159,6 +162,8 @@ class DSAIndexerPoolHost(HostKVCache):
         self.indexer_page_num = (self.size + self.page_size + 1) // self.page_size
         self.size_per_token = self.indexer_layout_dim // self.page_size
         self.can_use_write_back_jit = False
+        # Built by prepare_io_backend("direct_kernel").
+        self._direct_kernel: HiCacheDirectKernel | None = None
         if self._is_dummy:
             self.index_k_with_scale_buffer = None
             self.index_k_device_ptrs = None
@@ -201,8 +206,14 @@ class DSAIndexerPoolHost(HostKVCache):
         self.init_kv_buffer()
         # Each index page is one row for the transfer kernels, so the row size
         # is the page stride, not a per-token size.
-        self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
-            element_size=self.indexer_page_stride_size * self.indexer_dtype.itemsize,
+        # Direct IO never calls the JIT kernels, so do not build them.
+        self.can_use_jit = (
+            self.io_backend == "kernel"
+            and (_is_cuda or _is_hip)
+            and can_use_hicache_jit_kernel(
+                element_size=self.indexer_page_stride_size
+                * self.indexer_dtype.itemsize,
+            )
         )
         self._init_write_back_staging_buffers()
         self.lock = threading.RLock()
@@ -295,7 +306,7 @@ class DSAIndexerPoolHost(HostKVCache):
                 pin_memory=self.pin_memory,
                 allocator=self.allocator,
             )
-        elif self.layout in ["page_first", "page_first_direct"]:
+        elif self.layout in ["page_first", "page_first_direct", "page_unified"]:
             self.index_k_with_scale_buffer = alloc_func(
                 (
                     self.indexer_page_num,
@@ -315,7 +326,7 @@ class DSAIndexerPoolHost(HostKVCache):
     def _init_write_back_staging_buffers(self):
         self.staging_buffer = None
         if (
-            self.layout != "page_first"
+            self.layout not in ("page_first", "page_unified")
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
@@ -337,6 +348,32 @@ class DSAIndexerPoolHost(HostKVCache):
             device=self._buffer_device,
         )
 
+    def prepare_io_backend(self, io_backend: str) -> None:
+        if io_backend != "direct_kernel" or self._is_dummy:
+            return
+        unsupported = None
+        if self.layout != "page_first_direct":
+            unsupported = f"it needs the page_first_direct layout, got {self.layout}"
+        elif self.dcp_size != 1:
+            unsupported = "decode context parallelism is not supported"
+        elif self._is_device_layer_sharded():
+            unsupported = "layer-sharded device pools are not supported"
+        # The packed device buffers follow host layer order, drafts included.
+        self._direct_kernel = HiCacheDirectKernel(
+            pool_name=type(self).__name__,
+            unsupported=unsupported,
+            host_pool=self.index_k_with_scale_buffer,
+            device_layers=self.packed_device_index_buffers,
+            page_size=self.page_size,
+        )
+
+    def prepare_transfer_indices(self, host_indices, device_indices, io_backend):
+        if io_backend == "direct_kernel":
+            return self._direct_kernel.page_ids(host_indices, device_indices)
+        return super().prepare_transfer_indices(
+            host_indices, device_indices, io_backend
+        )
+
     def get_hybrid_pool_buffer(self):
         return [self.index_k_with_scale_buffer]
 
@@ -355,7 +392,7 @@ class DSAIndexerPoolHost(HostKVCache):
     if _is_xpu:
         # {io_backend: {layout: kvcacheio ops}} the transfer methods below call,
         # checked at construction; keep in step with their branches.
-        _kvcacheio_ops = MLA_KVCACHEIO_OPS
+        _kvcacheio_ops = MLA_PAGE_UNIFIED_KVCACHEIO_OPS
 
     def load_to_device_per_layer(
         self,
@@ -379,6 +416,13 @@ class DSAIndexerPoolHost(HostKVCache):
             else self._host_layer_index(layer_id)
         )
 
+        if io_backend == "direct_kernel":
+            # Indices are the page ids from prepare_transfer_indices.
+            self._direct_kernel.copy(
+                host_indices, device_indices, load=True, host_layer=host_layer_id
+            )
+            return
+
         host_page_indices, device_page_indices = self._get_indexer_page_indices(
             host_indices, device_indices
         )
@@ -401,7 +445,7 @@ class DSAIndexerPoolHost(HostKVCache):
                         dst_indices=device_page_indices,
                         item_size=self.indexer_page_stride_size,
                     )
-            elif self.layout == "page_first":
+            elif self.layout in ("page_first", "page_unified"):
                 transfer_kv_per_layer_mla_pf_lf(
                     src=self.index_k_with_scale_buffer,
                     dst=self.packed_device_index_buffers[host_layer_id],
@@ -469,7 +513,7 @@ class DSAIndexerPoolHost(HostKVCache):
                     dst_indices=host_page_indices,
                     item_size=self.indexer_page_stride_size,
                 )
-            elif self.layout == "page_first":
+            elif self.layout in ("page_first", "page_unified"):
                 raise ValueError(
                     "Layer-sharded DSA indexer HiCache backup with page_first "
                     "layout is not supported without a per-layer LF->PF kernel."
@@ -515,6 +559,10 @@ class DSAIndexerPoolHost(HostKVCache):
                 )
             return
 
+        if io_backend == "direct_kernel":
+            self._direct_kernel.copy(host_indices, device_indices, load=False)
+            return
+
         host_page_indices, device_page_indices = self._get_indexer_page_indices(
             host_indices, device_indices
         )
@@ -529,7 +577,7 @@ class DSAIndexerPoolHost(HostKVCache):
                     item_size=self.indexer_page_stride_size,
                     num_layers=self.layer_num,
                 )
-            elif self.layout == "page_first":
+            elif self.layout in ("page_first", "page_unified"):
                 if self.can_use_write_back_jit:
                     jit_transfer_hicache_all_layer_mla_staged_lf_pf(
                         ptr_src=self.index_k_device_ptrs,
@@ -599,7 +647,7 @@ class DSAIndexerPoolHost(HostKVCache):
         end = page_idx + self.storage_pages_per_key
         if self.layout == "layer_first":
             data_page = self.index_k_with_scale_buffer[:, page_idx:end, :]
-        elif self.layout in ["page_first", "page_first_direct"]:
+        elif self.layout in ["page_first", "page_first_direct", "page_unified"]:
             data_page = self.index_k_with_scale_buffer[page_idx:end, :, :, :]
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
@@ -627,7 +675,7 @@ class DSAIndexerPoolHost(HostKVCache):
                 self.storage_pages_per_key,
                 self.indexer_page_stride_size,
             )
-        elif self.layout in ["page_first", "page_first_direct"]:
+        elif self.layout in ["page_first", "page_first_direct", "page_unified"]:
             self.index_k_with_scale_buffer[page_idx:end, :, :, :] = data_page.reshape(
                 self.storage_pages_per_key,
                 self.layer_num,

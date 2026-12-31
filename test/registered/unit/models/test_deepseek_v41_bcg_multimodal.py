@@ -16,7 +16,7 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class TestDeepseekV41BCGMultimodal(CustomTestCase):
@@ -66,7 +66,8 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
                     mm_inputs=None,
                     forward_mode=ForwardMode.EXTEND,
                 )
-                actual = runner._execute_body_capture(live, static, 4, 3, None)
+                tail = runner._eager_tail_batch(live, static)
+                actual = runner._execute_body_capture(tail, static, 4, 3, None)
                 torch.testing.assert_close(actual, torch.tensor([7, image_id, 9, 0]))
                 self.assertEqual(scheduler_ids[1].item(), dsv4.MM_PAD_SHIFT_VALUE + 1)
 

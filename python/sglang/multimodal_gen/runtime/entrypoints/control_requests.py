@@ -51,6 +51,16 @@ class GetDisaggStatsReq(msgspec.Struct):
     pass
 
 
+class AutoResidencyReq(msgspec.Struct, frozen=True):
+    """Apply, validate, or roll back warmup-calibrated residency placement.
+
+    Sent by the server warmup orchestrator after the synthetic warmup
+    requests finish and before the server reports ready.
+    """
+
+    action: str = "apply"  # "apply" | "validate" | "rollback"
+
+
 class StartProfileReq(msgspec.Struct):
     output_dir: str | None = None
     profile_id: str | None = None

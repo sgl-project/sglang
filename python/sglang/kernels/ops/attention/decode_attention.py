@@ -689,15 +689,22 @@ def _fwd_grouped_kernel_stage1(
     # tile) instead of one per split, and each takes the splits split_kv_id,
     # split_kv_id + SPLIT_STRIDE, ... up to the request's own count. Every split is
     # computed and stored exactly as with one program per split.
+    # With SPLIT_STRIDE == 0 the bounds are constants, so the one-pass loop folds
+    # away and the kernel compiles to the same code as without the loop.
     if SPLIT_STRIDE > 0:
+        split_first = split_kv_id
         split_last = kv_splits
         split_step: tl.constexpr = SPLIT_STRIDE
     else:
-        split_last = split_kv_id + 1
+        split_first: tl.constexpr = 0
+        split_last: tl.constexpr = 1
         split_step: tl.constexpr = 1
-    split_first = split_kv_id
-    for split_kv_id in tl.range(split_first, split_last, split_step):
-        split_kv_start = kv_len_per_split * split_kv_id
+    for split_iter in tl.range(split_first, split_last, split_step):
+        if SPLIT_STRIDE > 0:
+            split_id = split_iter
+        else:
+            split_id = split_kv_id
+        split_kv_start = kv_len_per_split * split_id
         split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
         e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - float("inf")
@@ -849,7 +856,7 @@ def _fwd_grouped_kernel_stage1(
             offs_mid_o = (
                 cur_batch * stride_mid_ob
                 + cur_head[:, None] * stride_mid_oh
-                + split_kv_id * stride_mid_os
+                + split_id * stride_mid_os
                 + offs_dv[None, :]
             )
 
@@ -862,7 +869,7 @@ def _fwd_grouped_kernel_stage1(
             offs_mid_o_1 = (
                 cur_batch * stride_mid_ob
                 + cur_head * stride_mid_oh
-                + split_kv_id * stride_mid_os
+                + split_id * stride_mid_os
             ) // Lv
 
             tl.store(
@@ -896,6 +903,7 @@ def _decode_grouped_att_m_fwd(
     tune_mla: bool = False,
     forced_kv_splits: int = 0,
     uneven_batch=None,
+    tune_gqa: bool = False,
 ):
     BLOCK = 32
     Lk = k_buffer.shape[-1]
@@ -933,7 +941,9 @@ def _decode_grouped_att_m_fwd(
         # https://rocm.docs.amd.com/en/docs-6.2.0/how-to/llm-fine-tuning-optimization/optimizing-triton-kernel.html
         # https://github.com/triton-lang/triton/blob/main/third_party/amd/backend/compiler.py
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
-        num_stages = 1
+        # Keep the same tiles, split boundaries and warps. Overlap the next
+        # indirect KV reads with the current block's dot products.
+        num_stages = 4 if tune_gqa else 1
 
     if tune_mla:
         # num_warps reorders the fp32 accumulation, so whoever declined the batch-wide
@@ -1056,6 +1066,7 @@ def _fwd_kernel_stage2(
     stride_sink_b=0,
     TREE_MERGE: tl.constexpr = False,
     SPLITS_P2: tl.constexpr = 1,
+    UNROLL_ORDERED: tl.constexpr = False,
 ):
     # int64 to avoid overflow of flat offsets into Mid_O when
     # batch * num_head * max_kv_splits * head_dim exceeds 2**31.
@@ -1122,6 +1133,26 @@ def _fwd_kernel_stage2(
         weights = tl.exp(tlogics - e_max)
         e_sum = tl.sum(weights, 0)
         acc = tl.sum(weights[:, None] * tvs, 0)
+    elif UNROLL_ORDERED:
+        # Let the compiler issue loads ahead of the serial recurrence. Inactive
+        # partials can be stale on graph replay. Preserve the loop's FP32 FMA
+        # order on gfx950: round the new contribution before rescaling acc.
+        tl.static_assert(not DYNAMIC_SPLIT_END)
+        tl.static_assert(BLOCK_DV == Lv)
+        for i in tl.static_range(SPLIT_END):
+            valid = i * kv_len_per_split < cur_batch_seq_len
+            tv = tl.load(Mid_O + offs_v + i * stride_mid_os, mask=valid, other=0.0)
+            tlogic = tl.load(
+                Mid_O_1 + offs_logic + i * stride_mid_os // Lv,
+                mask=valid,
+                other=-float("inf"),
+            )
+            n_e_max = tl.maximum(tlogic, e_max)
+            old_scale = tl.exp(e_max - n_e_max)
+            exp_logic = tl.exp(tlogic - n_e_max)
+            acc = tl.where(valid, tl.fma(acc, old_scale, exp_logic * tv), acc)
+            e_sum = tl.where(valid, tl.fma(e_sum, old_scale, exp_logic), e_sum)
+            e_max = tl.where(valid, n_e_max, e_max)
     else:
         for split_kv_id in tl.range(0, split_end, num_stages=2):
             split_kv_start = kv_len_per_split * split_kv_id
@@ -1189,6 +1220,7 @@ def _decode_softmax_reducev_fwd(
     stop_at_request_splits: bool = False,
     lse_out=None,
     gate_sink=None,
+    unroll_ordered: bool = False,
 ):
     batch, head_num = q.shape[0], q.shape[1]
     gate, gate_sinks = gate_sink if gate_sink is not None else (None, None)
@@ -1239,8 +1271,9 @@ def _decode_softmax_reducev_fwd(
         and (lse_out is not None or gate is not None)
         and splits_p2 * BLOCK_DV <= STAGE2_TREE_MAX_ELEMENTS,
         SPLITS_P2=splits_p2,
+        UNROLL_ORDERED=unroll_ordered,
         num_warps=4,
-        num_stages=2,
+        num_stages=1 if unroll_ordered else 2,
         **({"launch_pdl": True} if use_pdl else {}),
         **extra_kargs,
     )
@@ -1332,6 +1365,28 @@ def decode_attention_fwd_grouped(
     gate_sink=None,
 ):
     tune_mla, forced_kv_splits = _mla_launch_plan(q, k_buffer, max_kv_splits, has_mla)
+    tune_gqa = (
+        _is_hip
+        and not (has_mla or use_pdl or stop_at_request_splits)
+        and max_kv_splits == 16
+        and page_size == 1
+        and q.shape[0] in (1, 2, 3, 4, 8)
+        and q.shape[1:] == (64, 128)
+        and k_buffer.shape[-2:] == v_buffer.shape[-2:] == (4, 128)
+        and q.dtype == k_buffer.dtype == v_buffer.dtype == o.dtype == torch.bfloat16
+        and attn_logits.dtype == attn_lse.dtype == torch.float32
+        and logit_cap == 0.0
+        and xai_temperature_len == -1
+        and score_mod is None
+        and sinks is None
+        and gate_sink is None
+        and lse_out is None
+        and envs.SGLANG_TRITON_GQA_DECODE_TUNE.get()
+        # Explicit FMAs would change rounding if the reference used separate ops.
+        and triton.knobs.language.default_fp_fusion
+        and (hip := current_arch().hip) is not None
+        and hip.gcn_arch == "gfx950"
+    )
     _decode_grouped_att_m_fwd(
         q,
         k_buffer,
@@ -1353,6 +1408,7 @@ def decode_attention_fwd_grouped(
         tune_mla=tune_mla,
         forced_kv_splits=forced_kv_splits,
         uneven_batch=uneven_batch,
+        tune_gqa=tune_gqa,
     )
     _decode_softmax_reducev_fwd(
         attn_logits,
@@ -1370,6 +1426,7 @@ def decode_attention_fwd_grouped(
         stop_at_request_splits=stop_at_request_splits,
         lse_out=lse_out,
         gate_sink=gate_sink,
+        unroll_ordered=tune_gqa,
     )
 
 
@@ -1433,9 +1490,11 @@ def decode_attention_fwd(
     # capture in a CUDA graph. Whether Lean pays off for a given shape is decided cheaply by
     # the backend's host-side seqlen gate (lean_decode_seqlen_gate) before we get here.
     # Lean handles both page sizes: the kernel does page-aware address math.
-    # ROCm/AMD only: Lean is validated on MI300X/MI355X; CUDA/NVIDIA uses the standard kernel.
+    # ROCm/AMD CDNA3/CDNA4 only: Lean is tuned and validated on MI300X/MI355X (gfx94x/gfx95x);
+    # RDNA (wave32/WMMA, 64 KiB LDS, no 8-XCD) and other GPUs use the standard kernel.
     if (
-        _is_hip
+        enable_lean
+        and _lean_arch_ok()
         and _lean_head_dim_ok(k_buffer.shape[-1], v_buffer.shape[-1])
         and _should_use_lean_decode(
             enable_lean, logit_cap, sinks, xai_temperature_len, score_mod
@@ -1530,6 +1589,21 @@ def decode_attention_fwd(
 _LEAN_BLOCK_M = 16
 
 _NUM_CU = None
+
+
+@functools.lru_cache(maxsize=1)
+def _lean_arch_ok() -> bool:
+    """Whether the current GPU architecture supports the Lean decode kernel.
+
+    Lean decode is tuned and validated for AMD CDNA3/CDNA4 (gfx94x/gfx95x) with
+    8-XCD topology and wave64 MFMA tiling. RDNA architectures (wave32/WMMA,
+    64 KiB LDS, no 8-XCD) and other GPUs are unsupported and fall back to the
+    standard SplitK kernel.
+    """
+    if not _is_hip:
+        return False
+    hip = current_arch().hip
+    return hip is not None and hip.gcn_arch.startswith(("gfx94", "gfx95"))
 
 
 def _lean_head_dim_ok(qk_head_dim: int, v_head_dim: int) -> bool:
