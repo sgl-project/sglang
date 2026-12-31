@@ -28,24 +28,65 @@ To delay this reservation, set the following flag on **both prefill and decode**
 
 ```bash
 --disaggregation-decode-allocation-policy prefill_complete
+# or signal decode readiness as soon as prefill starts executing the request:
+--disaggregation-decode-allocation-policy prefill_start
 ```
 
 With `prefill_complete`, prefill computes without waiting for destination slots,
-then signals readiness after accepting its final prefill result. Decode reserves
-slots and starts the existing KV transfer handshake only after that signal.
-This changes per-request KV reservation, not the size or creation of the global
-KV pool. The default `early` policy preserves the existing behavior.
+then signals readiness after accepting its final prefill result. With
+`prefill_start`, decode withholds per-request KV while the request waits in the
+prefill queue and prefill signals readiness when it first schedules the request
+into a prefill batch, overlapping decode handshake, KV reservation, and chunked
+KV transfer with prefill compute. Decode reserves slots and starts the existing
+KV transfer handshake only after that signal. This changes per-request KV
+reservation, not the size or creation of the global KV pool. The default `early`
+policy preserves the existing behavior.
 
 Deferring allocation can help when long prefills compete with active decode
-requests for destination KV capacity. It also retains KV on prefill longer and
-removes overlap between chunked prefill and KV transfer. Compare both policies
-for your workload; this option is not a general throughput improvement.
+requests for destination KV capacity. With `prefill_complete`, prefill retains
+KV until decode admits the completed request, so chunked prefill and KV transfer
+do not overlap. With `prefill_start`, KV transfer can overlap with the remaining
+prefill chunks once decode admits the request. Compare the policies on your workload.
 
-This initial implementation requires Mooncake (RDMA or `mooncake_tcp`) or NIXL, the
-Python bootstrap registry, an attention CP size of one, and a decode pipeline size of one;
-prefill may use pipeline parallelism with Mooncake. Attention TP, attention DP, and decode context
+With `prefill_complete`, the readiness signal, decode's reservation, and the
+destination indices it sends back all sit between the end of prefill and the
+start of the KV transfer. The `just_in_time` policy keeps the same deferred
+handshake but starts it while the request still prefills, no earlier than
+`prefill_start` would:
+
+```bash
+--disaggregation-decode-allocation-policy just_in_time
+```
+
+Prefill signals readiness at the last scheduling round whose predicted
+remaining prefill time still covers the handshake latency. The prediction counts
+the request's unscheduled chunks at the measured scheduling-round interval, plus
+the measured lead from scheduling a chunk to processing its result, which spans
+the pipeline under pipeline parallelism. Prefill measures the handshake from
+sending readiness, which waits until decode has registered the request, to the
+arrival of decode's destination indices, and uses the 90th percentile of recent
+handshakes, excluding the first with each decode rank and, under pipeline
+parallelism, those whose decode registration reached stage 0 after its final
+prefill result. The measured handshake includes decode's wait for free KV on
+purpose: decode admits only requests that have signaled, so signaling earlier can
+shorten that wait. When decode is short of KV, requests therefore signal earlier
+and hold decode KV longer, up to the timing of `prefill_start`. A
+request whose whole prefill is shorter than the handshake, or that arrives
+before any measurement, signals before its first forward. Under pipeline
+parallelism, stage 0 paces readiness and every stage still signals once its
+prefill finishes. Destination indices that arrive mid-prefill start the KV
+transfer of finished chunks as under the `early` policy, except under pipeline
+parallelism, where the transfer starts once prefill finishes. Decode behaves as
+under `prefill_complete`.
+
+These policies require Mooncake (RDMA or `mooncake_tcp`) or NIXL, an attention
+CP size of one, and a decode pipeline size of one. Use the Python bootstrap
+registry for `just_in_time`. Both the Python and Rust (`SGLANG_RUST_SERVER=1`)
+bootstrap registries support `prefill_complete` and `prefill_start`.
+Prefill may use pipeline parallelism with Mooncake. Attention TP, attention DP, and decode context
 parallelism (`--dcp-size`) are supported; for MLA models, decode attention TP must be at
-least prefill attention TP. Prefill automatically
+least prefill attention TP. `just_in_time` additionally requires a prefill attention TP
+size of one. Prefill automatically
 resolves `--optimistic-prefill-attempts` from zero to one; configurations that
 disable optimistic prefill after model validation are rejected.
 Chunked prefill does not yield just because decode has not admitted the request.
@@ -63,15 +104,19 @@ With a pipeline-parallel prefill, a chunked request whose bootstrap fails
 computes its remaining chunks before prefill drops it.
 
 On prefill, `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT` starts after the final
-prefill result, giving decode admission its own budget. On decode,
-`SGLANG_DISAGGREGATION_WAITING_TIMEOUT` bounds the wait for prefill completion,
+prefill result with `prefill_complete`. With `prefill_start` and `just_in_time`,
+it starts when prefill signals readiness, so decode admission and any
+concurrent prefill compute share that elapsed time. On decode,
+`SGLANG_DISAGGREGATION_WAITING_TIMEOUT` bounds the wait for the readiness signal,
 then starts afresh for admission and again when destination indices are sent
 for transfer.
 
 The option does not support staging buffers, runtime PD role switching,
-encoder disaggregation, decoupled speculation, HiSparse, decode radix cache, decode
-HiCache, or non-DSA auxiliary state pools. Prefill HiCache is limited to L2 with
-`write_back` and no storage backend. Unsupported configurations fail validation.
+encoder disaggregation, decoupled speculation, HiSparse, decode HiCache, or
+NPU-only (`dsv4_c128`) state pools. With pipeline-parallel prefill, every stage
+of a MiniMax sparse model must hold a sparse layer. Prefill HiCache is limited
+to L2 with `write_back` and no storage backend. Unsupported configurations fail
+validation.
 
 All communicating workers must use the same revision and enable the same policy. This
 version of the decode worker rejects policy or peer-layout mismatches before
@@ -188,7 +233,7 @@ These limitations apply whenever `MOONCAKE_PROTOCOL=efa`, including in the EFA D
 
 The current libfabric EFA provider cannot transfer CUDA VMM-backed buffers. Until [libfabric issue #12853](https://github.com/ofiwg/libfabric/issues/12853) is resolved, apply these settings to both prefill and decode workers:
 
-- Do not set `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` to `NVLINK` or `BAREX`.
+- Do not set `SGLANG_CUSTOM_MEM_POOL` to `NVLINK` or `BAREX`.
   `INTRA_NODE_NVLINK` is supported because it uses the default CUDA allocator.
 - Do not enable `expandable_segments:True` in `PYTORCH_CUDA_ALLOC_CONF` or `PYTORCH_ALLOC_CONF`.
 - Post-capture KV sizing is automatically disabled for the EFA protocol because
@@ -212,12 +257,12 @@ Each JSON value uses the same comma-separated device list format as the shared c
 ### Llama Single Node
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --disaggregation-mode prefill \
   --port 30000 \
   --disaggregation-ib-device mlx5_roce0
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --disaggregation-mode decode \
   --port 30001 \
@@ -230,7 +275,7 @@ sgl-router --model-id meta-llama/Llama-3.1-8B-Instruct --no-tokenizer --worker-u
 
 ```bash
 # prefill 0
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-ib-device ${device_name} \
   --disaggregation-mode prefill \
@@ -245,7 +290,7 @@ python -m sglang.launch_server \
   --moe-a2a-backend deepep \
   --mem-fraction-static 0.8
 # prefill 1
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-ib-device ${device_name} \
   --disaggregation-mode prefill \
@@ -260,7 +305,7 @@ python -m sglang.launch_server \
   --moe-a2a-backend deepep \
   --mem-fraction-static 0.8
 # decode 0
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-ib-device ${device_name} \
   --disaggregation-mode decode \
@@ -276,7 +321,7 @@ python -m sglang.launch_server \
   --mem-fraction-static 0.8 \
   --max-running-requests 128
 # decode 1
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-ib-device ${device_name} \
   --disaggregation-mode decode \
@@ -300,17 +345,17 @@ PD Disaggregation with Mooncake supports the following environment variables for
 To enable NVLink transport for KV cache transfers with the mooncake backend (recommended for NVL72 deployments), set the following environment variables. Note that auxiliary data transfer will still use TCP as a temporary workaround.
 
 ```bash Command
-export SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK
+export SGLANG_CUSTOM_MEM_POOL=NVLINK
 export MC_FORCE_MNNVL=True
 ```
 
 To utilize Intra-Node NVLink for KV cache transfers with the Mooncake backend (recommended for A100, H20, H100, etc.), set the following environment variables. Please note that auxiliary data still needs to be transferred via TCP.
 
 ```bash
-export SGLANG_MOONCAKE_CUSTOM_MEM_POOL=INTRA_NODE_NVLINK
+export SGLANG_CUSTOM_MEM_POOL=INTRA_NODE_NVLINK
 export MC_INTRANODE_NVLINK=true
 ```
-The `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` environment variable enables the custom memory pool. Supported values are `NVLINK` (or `True`), `BAREX`, and `INTRA_NODE_NVLINK`. These pools use Mooncake's CUDA allocators and are CUDA-only; do not set them on Intel XPU.
+The `SGLANG_CUSTOM_MEM_POOL` environment variable enables the custom memory pool. Supported values are `NVLINK` (or `True`), `BAREX`, and `INTRA_NODE_NVLINK`. These pools use Mooncake's CUDA allocators and are CUDA-only; do not set them on Intel XPU. The former name `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` is still accepted with a deprecation warning. Releases older than this rename only understand the former name, so during a rolling upgrade keep setting it (or set both names to the same value) until every node runs a release with `SGLANG_CUSTOM_MEM_POOL`.
 
 #### Prefill Server Configuration
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
@@ -453,7 +498,7 @@ export SGLANG_DISAGG_STAGING_BUFFER=1
 export SGLANG_DISAGG_STAGING_POOL_SIZE_MB=4096
 
 # Prefill with TP=4
-python -m sglang.launch_server \
+sglang serve \
   --model-path $MODEL_PATH \
   --disaggregation-mode prefill \
   --port 30000 \
@@ -462,7 +507,7 @@ python -m sglang.launch_server \
   --disaggregation-ib-device mlx5_1,mlx5_2
 
 # Decode with TP=1 (or DP attention with effective attention TP=1)
-python -m sglang.launch_server \
+sglang serve \
   --model-path $MODEL_PATH \
   --disaggregation-mode decode \
   --port 30001 \
@@ -504,12 +549,12 @@ On Intel XPU, the PyPI wheel's bundled UCX has no Level Zero transport. Use the 
 ### Llama Single Node
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --disaggregation-mode prefill \
   --port 30000 \
   --disaggregation-transfer-backend nixl
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --disaggregation-mode decode \
   --port 30001 \
@@ -522,7 +567,7 @@ sgl-router --model-id meta-llama/Llama-3.1-8B-Instruct --no-tokenizer --worker-u
 
 ```bash
 # prefill 0
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-transfer-backend nixl \
   --disaggregation-mode prefill \
@@ -537,7 +582,7 @@ python -m sglang.launch_server \
   --moe-a2a-backend deepep \
   --mem-fraction-static 0.8
 # prefill 1
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-transfer-backend nixl \
   --disaggregation-mode prefill \
@@ -552,7 +597,7 @@ python -m sglang.launch_server \
   --moe-a2a-backend deepep \
   --mem-fraction-static 0.8
 # decode 0
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-transfer-backend nixl \
   --disaggregation-mode decode \
@@ -568,7 +613,7 @@ python -m sglang.launch_server \
   --mem-fraction-static 0.8 \
   --max-running-requests 128
 # decode 1
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-transfer-backend nixl \
   --disaggregation-mode decode \
@@ -598,7 +643,7 @@ Example: `export SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC`
 Example usage:
 ```bash
 export SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --disaggregation-mode prefill \
   --disaggregation-transfer-backend nixl \
@@ -612,6 +657,16 @@ For NVIDIA CUDA and AMD ROCm deployments using NIXL UCX, `--disaggregation-ib-de
 A non-empty `UCX_NET_DEVICES` takes precedence over this CLI option. SGLang leaves the environment variable unchanged and skips the CLI mapping, including per-GPU mappings, with a warning. This preserves interfaces such as `lo` in an existing configuration like `rdma0:1,rdma4:1,lo`, which some RoCE hosts need for NIXL's self-endpoint.
 
 To use per-GPU CLI selection, unset `UCX_NET_DEVICES`; keep it configured on hosts that require the loopback entry. An explicit `device_list` in `SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS` is left unchanged and still overrides `UCX_NET_DEVICES`; do not set it if you rely on the environment's complete device list.
+
+#### NVLink (MNNVL) KV Transfer
+
+On multi-node NVLink systems (e.g. GB200/GB300 NVL72), set `SGLANG_CUSTOM_MEM_POOL=NVLINK` on both the prefill and decode servers. The KV cache is then allocated as fabric-exportable memory (`cuMemCreate` with `CU_MEM_HANDLE_TYPE_FABRIC`), and NIXL's UCX backend uses MNNVL for KV transfers automatically; no Mooncake-specific knobs such as `MC_FORCE_MNNVL` are needed.
+
+```bash
+export SGLANG_CUSTOM_MEM_POOL=NVLINK
+```
+
+The allocator is currently provided by the `mooncake-transfer-engine` package, which must be installed even when NIXL is the transfer backend.
 
 ## ASCEND
 
@@ -720,8 +775,6 @@ export HCCL_BUFFSIZE=1600
 export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_SOCKET_IFNAME=lo
 export GLOO_SOCKET_IFNAME=lo
-export SGLANG_NPU_PROFILING=0
-export SGLANG_NPU_PROFILING_STAGE="prefill"
 export DEEPEP_NORMAL_LONG_SEQ_ROUND=32
 export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=3584
 export ASCEND_MF_STORE_URL="tcp://127.0.0.1:24669"
@@ -732,7 +785,7 @@ export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
 export SGLANG_DEEPEP_BF16_DISPATCH=0
 export ASCEND_USE_FIA=1
 
-python3 -m sglang.launch_server \
+sglang serve \
         --model-path /path/to/MiMo-V2-Flash-w8a8-all-0512 \
         --attention-backend ascend \
         --device npu \
@@ -779,8 +832,6 @@ export HCCL_BUFFSIZE=1600
 export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_SOCKET_IFNAME=lo
 export GLOO_SOCKET_IFNAME=lo
-export SGLANG_NPU_PROFILING=0
-export SGLANG_NPU_PROFILING_STAGE="prefill"
 export DEEPEP_NORMAL_LONG_SEQ_ROUND=32
 export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=3584
 export ASCEND_MF_STORE_URL="tcp://127.0.0.1:24669"
@@ -791,7 +842,7 @@ export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
 export SGLANG_DEEPEP_BF16_DISPATCH=0
 export ASCEND_USE_FIA=1
 
-python3 -m sglang.launch_server \
+sglang serve \
         --model-path  /path/to/MiMo-V2-Flash-w8a8-all-0512 \
         --attention-backend ascend \
         --device npu \
@@ -881,7 +932,7 @@ do
         export HCCL_BUFFSIZE=2600
         export HCCL_SOCKET_IFNAME=lo
         export GLOO_SOCKET_IFNAME=lo
-        python -m sglang.launch_server --model-path ${MODEL_PATH}  --disaggregation-mode prefill --host ${P_IP[$i]} \
+        sglang serve --model-path ${MODEL_PATH}  --disaggregation-mode prefill --host ${P_IP[$i]} \
         --port 8000 --disaggregation-bootstrap-port $((8998+$i)) --trust-remote-code --nnodes 1 --node-rank 0 \
         --tp-size 16 --mem-fraction-static 0.7 --attention-backend ascend --device npu --quantization modelslim \
         --disaggregation-transfer-backend ascend --max-running-requests 32 --context-length 8192  --disable-radix-cache \
@@ -910,7 +961,7 @@ do
         export TASK_QUEUE_ENABLE=1
         export HCCL_SOCKET_IFNAME=data0.3001
         export GLOO_SOCKET_IFNAME=data0.3001
-        python -m sglang.launch_server --model-path ${MODEL_PATH} --disaggregation-mode decode --host ${D_IP[$i]} \
+        sglang serve --model-path ${MODEL_PATH} --disaggregation-mode decode --host ${D_IP[$i]} \
         --port 8001 --trust-remote-code --nnodes 1 --node-rank 0 --tp-size 16 --attn-dp-size 16 \
         --mem-fraction-static 0.8 --max-running-requests 448 --attention-backend ascend --device npu --quantization modelslim \
         --moe-a2a-backend deepep --deepep-mode low_latency --enable-dp-lm-head \

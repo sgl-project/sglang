@@ -45,6 +45,7 @@ def test_npu_compact_verify_leaves_replay_metadata_to_graph_loader():
     executor.target_worker = target
     executor.verify_epilogue = None
     executor.verify_num_draft_tokens = 9
+    executor._verify_backend_self_adds_seq_lens_cache = False
     executor._target_is_dsv41 = False
     layout = RaggedVerifyLayout.from_verify_lens_device(
         verify_lens=torch.tensor([3]), graph_num_tokens=8
@@ -126,6 +127,7 @@ def test_ragged_verify_keeps_existing_cpu_length_contract():
         dspark_verify.TargetVerifyExecutor
     )
     executor.verify_num_draft_tokens = 8
+    executor._verify_backend_self_adds_seq_lens_cache = False
     executor._forward_prepared_verify = Mock(return_value="launched")
     prefix = torch.tensor([7, 15])
     batch = SimpleNamespace(seq_lens_cpu=prefix, seq_lens_sum=22)
@@ -153,11 +155,20 @@ def test_ragged_verify_keeps_existing_cpu_length_contract():
 def test_ragged_verify_uses_upper_bound_without_d2h_for_dsv41():
     from sglang.srt.speculative.dspark_components import dspark_verify
 
-    executor = dspark_verify.TargetVerifyExecutor.__new__(
-        dspark_verify.TargetVerifyExecutor
+    model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="deepseek_v41")
+        ),
+        attn_backend=SimpleNamespace(),
     )
-    executor.verify_num_draft_tokens = 8
-    executor._target_is_dsv41 = True
+    target_worker = SimpleNamespace(model_runner=model_runner, random_seed=0)
+    executor = dspark_verify.TargetVerifyExecutor(
+        target_worker=target_worker,
+        gamma=7,
+        verify_num_draft_tokens=8,
+        model_runner=model_runner,
+        tp_sync=SimpleNamespace(),
+    )
     executor._forward_prepared_verify = Mock(return_value="launched")
     prefix = torch.tensor([7, 15])
     batch = SimpleNamespace(seq_lens_cpu=prefix, seq_lens_sum=22)

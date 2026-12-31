@@ -5,7 +5,7 @@ import random
 
 import pytest
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.placement_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.placement import (
     NoFeasiblePlacementError,
     PlacementOption,
     optimize_placement,
