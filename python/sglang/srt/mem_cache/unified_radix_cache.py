@@ -2347,10 +2347,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_params=insert_params,
             )
 
-        radix_key = RadixKey.from_req(
-            req,
-            token_ids[:effective_cache_len],
-            is_bigram=self.tree_core.is_eagle,
+        is_bigram = self.tree_core.is_eagle
+        radix_key_len = (
+            max(0, effective_cache_len - 1) if is_bigram else effective_cache_len
         )
 
         if (
@@ -2365,7 +2364,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # sliding window of live SWA and the match after the insert rejects it.
             # The insert stops at page_floor(len(radix_key)), and a bigram key is
             # one shorter than the tokens it spans, so measure the key.
-            frontier = len(radix_key) - 1
+            frontier = radix_key_len - 1
             if insert_params.mamba_checkpoint_dropped:
                 # Nothing is inserted, so no leaf needs a window behind the key:
                 # retire behind the request's own frontier, as decode does.
@@ -2387,35 +2386,47 @@ class UnifiedRadixCache(BasePrefixCache):
             for ct, ws in window_starts.items():
                 insert_params.set_evicted_seqlen(ct, ws)
 
-        radix_key = radix_key.page_aligned(self.page_size)
-        page_aligned_len = len(radix_key)
-        values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
+        page_aligned_len = radix_key_len // self.page_size * self.page_size
+        result = (
+            self._refresh_cached_insert(req, insert_params, page_aligned_len)
+            if is_finished and not l1_only and not self._mamba_host_only_checkpoint()
+            else None
+        )
+        refreshed = result is not None
+        values = None
+        if result is None:
+            radix_key = RadixKey.from_req(
+                req,
+                token_ids[:effective_cache_len],
+                is_bigram=is_bigram,
+            ).page_aligned(self.page_size)
+            values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
 
-        insert_params.key = radix_key
-        insert_params.value = values
-        if insert_params.mamba_reuse_value is not None:
-            # Cleanup must not free the tree's borrowed slot.
-            insert_params = replace(
-                insert_params, mamba_value=insert_params.mamba_reuse_value
-            )
-        reuse_existing_mamba = False
-        if self._mamba_host_only_checkpoint():
-            mamba = self.components.get(ComponentType.MAMBA)
-            if mamba is not None:
-                reuse_existing_mamba = mamba.materialize_host_only_checkpoint(
-                    insert_params, radix_key
+            insert_params.key = radix_key
+            insert_params.value = values
+            if insert_params.mamba_reuse_value is not None:
+                # Cleanup must not free the tree's borrowed slot.
+                insert_params = replace(
+                    insert_params, mamba_value=insert_params.mamba_reuse_value
                 )
-        if reuse_existing_mamba:
-            insert_params.allow_missing_mamba = True
-        try:
-            with (
-                self._linker_offload_skip_prefix(req, token_ids),
-                self._l1_only_insert(page_aligned_len if l1_only else None),
-            ):
-                result = self.insert(insert_params)
-        finally:
+            reuse_existing_mamba = False
+            if self._mamba_host_only_checkpoint():
+                mamba = self.components.get(ComponentType.MAMBA)
+                if mamba is not None:
+                    reuse_existing_mamba = mamba.materialize_host_only_checkpoint(
+                        insert_params, radix_key
+                    )
             if reuse_existing_mamba:
-                insert_params.allow_missing_mamba = False
+                insert_params.allow_missing_mamba = True
+            try:
+                with (
+                    self._linker_offload_skip_prefix(req, token_ids),
+                    self._l1_only_insert(page_aligned_len if l1_only else None),
+                ):
+                    result = self.insert(insert_params)
+            finally:
+                if reuse_existing_mamba:
+                    insert_params.allow_missing_mamba = False
 
         if result.rotation_tail_declined:
             # Rotation-base discontinuity with the matched chain (pipelined
@@ -2463,16 +2474,23 @@ class UnifiedRadixCache(BasePrefixCache):
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
-        prompt_key = RadixKey.from_req(
-            req,
-            req.origin_input_ids,
-            is_bigram=self.tree_core.is_eagle,
-        ).page_aligned(self.page_size)
+        prompt_raw_len = len(req.origin_input_ids)
+        prompt_key_len = max(0, prompt_raw_len - 1) if is_bigram else prompt_raw_len
+        prompt_aligned_len = prompt_key_len // self.page_size * self.page_size
         if (
             len(self._components_tuple) == 1
             and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
-            and 0 < len(prompt_key) < len(radix_key)
+            and 0 < prompt_aligned_len < page_aligned_len
         ):
+            prompt_key = RadixKey.from_req(
+                req,
+                req.origin_input_ids,
+                is_bigram=is_bigram,
+            ).page_aligned(self.page_size)
+            if values is None:
+                values = kv_indices[:prompt_aligned_len].to(
+                    dtype=torch.int64, copy=True
+                )
             self.insert(
                 replace(
                     insert_params,
@@ -2489,39 +2507,53 @@ class UnifiedRadixCache(BasePrefixCache):
         # With PD decode radix caching, SWA matching can stop short of the inserted path.
         # Repoint from that path to protect all tree-owned KV.
         new_last_node = last_node
-        new_indices = self.path_device_indices(new_last_node)
-        new_prefix_len = result.prefix_len
-        assert req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1, (
-            f"{req.kv.cache_protected_len=}, {len(new_indices)=}, {page_aligned_len=}"
-        )
-        assert (
-            new_prefix_len <= len(new_indices) and len(new_indices) == page_aligned_len
-        ), f"{new_prefix_len=}, {len(new_indices)=}, {page_aligned_len=}"
-        self.req_to_token_pool.write(
-            (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
-            new_indices[req.kv.cache_protected_len :],
-        )
+        if (
+            refreshed
+            and req.lock is not None
+            and req.kv.cache_protected_len == page_aligned_len
+        ):
+            req.kv.protect_prefix(page_aligned_len)
+            req.last_node = new_last_node
+        else:
+            new_indices = self.path_device_indices(new_last_node)
+            new_prefix_len = result.prefix_len
+            assert (
+                req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1
+            ), (
+                f"{req.kv.cache_protected_len=}, {len(new_indices)=}, {page_aligned_len=}"
+            )
+            assert (
+                new_prefix_len <= len(new_indices)
+                and len(new_indices) == page_aligned_len
+            ), f"{new_prefix_len=}, {len(new_indices)=}, {page_aligned_len=}"
+            self.req_to_token_pool.write(
+                (
+                    req.kv.req_pool_idx,
+                    slice(req.kv.cache_protected_len, len(new_indices)),
+                ),
+                new_indices[req.kv.cache_protected_len :],
+            )
 
-        self.unlock(req.lock)
-        # Opt-in: leave the matched-prefix mamba evictable during decode (it is
-        # already COW'd to the request's own slot, never read from this node again).
-        # Safe only because any future COW source is the COWing request's own
-        # admission-locked last_node (recorded only if still present, locked before
-        # the next alloc) -- not this evictable node. A scheduler that matched a
-        # whole batch before locking would break that. Off = original full lock.
-        req.lock = self.lock(
-            new_last_node,
-            skip_lock_components=(
-                (self.slot_id(TREE_STATE),)
-                if envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
-                and self.slot_id(TREE_STATE) is not None
-                else ()
-            ),
-        )
+            self.unlock(req.lock)
+            # Opt-in: leave the matched-prefix mamba evictable during decode (it is
+            # already COW'd to the request's own slot, never read from this node again).
+            # Safe only because any future COW source is the COWing request's own
+            # admission-locked last_node (recorded only if still present, locked before
+            # the next alloc) -- not this evictable node. A scheduler that matched a
+            # whole batch before locking would break that. Off = original full lock.
+            req.lock = self.lock(
+                new_last_node,
+                skip_lock_components=(
+                    (self.slot_id(TREE_STATE),)
+                    if envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
+                    and self.slot_id(TREE_STATE) is not None
+                    else ()
+                ),
+            )
 
-        # Update req fields
-        req.kv.protect_prefix(len(new_indices))
-        req.last_node = new_last_node
+            # Update req fields
+            req.kv.protect_prefix(len(new_indices))
+            req.last_node = new_last_node
 
         # cleanup
         for comp in self._components_tuple:
@@ -2550,6 +2582,28 @@ class UnifiedRadixCache(BasePrefixCache):
             and up_to >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+
+    def _refresh_cached_insert(
+        self, req: Req, insert_params: InsertParams, page_aligned_len: int
+    ) -> Optional[InsertResult]:
+        """Finish-time insert of a key the request already cached on device."""
+        if req.last_node is None or req.kv.cache_protected_len < page_aligned_len:
+            return None
+        if req.kv.cache_protected_len > page_aligned_len + self.page_size - 1:
+            return None
+        if not self.tree_core.refresh_cached_path(
+            req.last_node,
+            page_aligned_len,
+            insert_params.priority,
+            insert_params.rotation_base,
+            inserted_len=insert_params.inserted_len,
+        ):
+            return None
+        return InsertResult(
+            prefix_len=page_aligned_len,
+            total_len=page_aligned_len,
+            last_device_node=req.last_node,
+        )
 
     def _bidir_state_block_fallback(
         self,

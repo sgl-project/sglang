@@ -294,6 +294,25 @@ class UnifiedTreeCoreInterface(ABC):
         """
         return None
 
+    def refresh_cached_path(
+        self,
+        node_id: NodeId,
+        key_len: int,
+        priority: int,
+        rotation_base: Optional[int],
+        *,
+        inserted_len: int = 0,
+    ) -> bool:
+        """Apply a no-op insert's bookkeeping to an already cached path.
+
+        When the root path ending at ``node_id`` is live on device, spans
+        exactly ``key_len`` units, and carries ``rotation_base``, an insert of
+        that key only touches, prioritizes, and hit-counts the path. Do that
+        and return True; otherwise change nothing and return False so the
+        caller runs the full insert. Concrete: a core may always decline.
+        """
+        return False
+
     def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
         """Return the rotation of the child that the first page would extend."""
         return None
