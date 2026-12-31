@@ -19,6 +19,7 @@ from sglang.srt.configs.model_config import (
     uses_compressed_kv_attention,
 )
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.unified_cache.linker_config import requires_fabric_backend
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -85,12 +86,14 @@ class AutoKVSizingInputs(msgspec.Struct, frozen=True, kw_only=True):
     architectures: tuple[str, ...]
     speculative_algorithm: Any
     enable_kv_cache_sharding: bool
+    kv_canary: str
     enable_memory_saver: bool
     prefill_only_disable_kv_cache: bool
     mla_enabled: bool
     enable_hisparse: bool
     enable_dsa_cache_layer_split: bool
     kv_cache_dtype: str
+    use_fabric_backend: bool
     mooncake_custom_mem_pool: bool
     disaggregation_transfer_backend: str
     mooncake_protocol: str
@@ -128,13 +131,15 @@ def _inputs_from(server_args: Any) -> AutoKVSizingInputs:
             cfg.speculative_algorithm
         ),
         enable_kv_cache_sharding=cfg.enable_kv_cache_sharding,
+        kv_canary=cfg.kv_canary,
         enable_memory_saver=cfg.enable_memory_saver,
         prefill_only_disable_kv_cache=cfg.prefill_only_disable_kv_cache,
         mla_enabled=use_mla_backend(server_args),
         enable_hisparse=cfg.enable_hisparse,
         enable_dsa_cache_layer_split=cfg.enable_dsa_cache_layer_split,
         kv_cache_dtype=cfg.kv_cache_dtype,
-        mooncake_custom_mem_pool=envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() is not None,
+        use_fabric_backend=requires_fabric_backend(cfg),
+        mooncake_custom_mem_pool=envs.SGLANG_CUSTOM_MEM_POOL.get() is not None,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
         mooncake_protocol=envs.MOONCAKE_PROTOCOL.get().lower(),
         compressed_kv_or_minimax_sparse=uses_compressed_kv_attention(hf_config)
@@ -182,8 +187,14 @@ def _allowlist_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
 def _static_capability_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
     if not inputs.is_cuda:
         return "post-capture sizing needs CUDA VMM"
+    if inputs.use_fabric_backend:
+        return "FABRIC-backed KV pools are sized at startup"
     if inputs.enable_kv_cache_sharding:
         return "KV cache sharding runs prefill eagerly"
+    # Labels and workspaces share the pre-capture pool budget. Even a
+    # forced probe must not run after those fixed allocations are bound.
+    if inputs.kv_canary != "none":
+        return "KV canary requires pre-capture sizing"
     if inputs.enable_memory_saver:
         return "the memory saver owns the KV allocation"
     if inputs.prefill_only_disable_kv_cache:

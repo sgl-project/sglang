@@ -159,26 +159,6 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
             req_pool_indices=req_rows,
         )
 
-    def test_gdn_ring_commit_takes_the_resolved_ring_rows(self):
-        """Under unified memory the ring rows are units of the request sub-pool
-        the verify resolved, not the request rows: the commit writes those."""
-        pool, state = _gdn_pool(), _spec_state()
-        hybrid = _hybrid_backend(pool, state, torch.tensor([5, 9]))
-        req_rows = torch.tensor([17, 23])
-        with (
-            patch(_GDN_COMMIT) as commit,
-            patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify"),
-        ):
-            hybrid.linear_attn_backend.request_units = torch.tensor([3, 8])
-            hybrid.update_mamba_state_after_mtp_verify(
-                last_correct_step_indices=torch.tensor([1, 0]),
-                mamba_track_indices=None,
-                mamba_steps_to_track=None,
-                model=None,
-                req_pool_indices=req_rows,
-            )
-        self.assertEqual(commit.call_args.kwargs["replay_indices"].tolist(), [3, 8])
-
     def test_pp_rows_and_forward_track_slots(self):
         pool, state = _gdn_pool(), _spec_state()
         hybrid = _hybrid_backend(
@@ -210,6 +190,29 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
         self.assertEqual(kwargs["mamba_track_indices"].tolist(), [140, 141, 142])
         self.assertIs(kwargs["mamba_steps_to_track"], track_steps)
         self.assertEqual(kwargs["accept_lens"].tolist(), [4, 1, 7])
+
+
+class TestGDNReplaySSMRingFlushRule(CustomTestCase):
+    def test_fixed_draft_of_half_the_ring_flushes_every_commit(self):
+        """The cursor rule flushes when new_wp + 2 * draft > ring; with at least one
+        accepted token that holds on every commit once 2 * draft >= ring."""
+        from sglang.srt.speculative import spec_utils
+
+        ring = 16
+        state = SimpleNamespace(replayssm_d=torch.zeros(1, 1, 1, ring, 1))
+
+        def flushes(num_draft, adaptive=False):
+            spec = SimpleNamespace(
+                speculative_num_draft_tokens=num_draft, speculative_adaptive=adaptive
+            )
+            with patch.object(spec_utils, "get_spec", return_value=spec):
+                return spec_utils._gdn_ring_flushes_every_commit(state)
+
+        self.assertTrue(flushes(ring // 2))
+        self.assertFalse(flushes(ring // 2 - 1))
+        # An adaptive width can drop below half the ring between steps.
+        self.assertFalse(flushes(ring // 2, adaptive=True))
+        self.assertFalse(flushes(None))
 
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):

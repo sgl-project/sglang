@@ -56,7 +56,7 @@ export const config = (() => {
 
     const modelName = modelMap[modelname];
 
-    let cmd = 'python3 -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
 
     if (hardware === 'mi300x' || hardware === 'mi325x' || hardware === 'mi355x') {
       cmd = 'SGLANG_ROCM_FUSED_DECODE_MLA=0 ' + cmd;

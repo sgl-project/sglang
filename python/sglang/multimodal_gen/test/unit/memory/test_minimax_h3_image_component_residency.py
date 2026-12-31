@@ -116,7 +116,7 @@ class VAE(torch.nn.Module):
         return self.decoder.decode_image_raw(x)
 
 
-def _image_stages(server):
+def _image_stages(server_args):
     processor = SimpleNamespace(
         image_processor=lambda images, return_tensors: {
             "pixel_values": torch.zeros(len(images) * 4, 1536),
@@ -135,12 +135,16 @@ def _image_stages(server):
     pipeline.get_module = modules.get
     stages = []
     pipeline.add_stage = stages.append
-    pipeline.create_pipeline_stages(server)
+    pipeline.create_pipeline_stages(server_args)
     return pipeline, stages, modules
 
 
 @pytest.mark.parametrize("task", ["t2i", "edit"])
-def test_every_component_runs_inside_its_declared_use(server, monkeypatch, task):
+def test_every_component_runs_inside_its_declared_use(
+    server,  # noqa: F811
+    monkeypatch,
+    task,
+):
     # The component doubles use CPU tensors, including on CUDA test hosts.
     monkeypatch.setattr(
         PipelineStage, "device", property(lambda self: torch.device("cpu"))

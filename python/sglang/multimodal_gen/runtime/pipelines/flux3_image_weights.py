@@ -181,7 +181,7 @@ def build_flux3_image_nvfp4_quant_config(
     quant_config_path: str | Path,
 ) -> QuantizationConfig:
     """Validate BFL's NVFP4 contract and build the existing ModelOpt config."""
-    from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+    from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
         ModelOptFp4Config,
     )
     from sglang.multimodal_gen.runtime.loader.quantization import (
@@ -388,7 +388,7 @@ def select_flux3_image_quant_config(
         Flux3PrimsTsConfigMixin,
         Flux3RowwiseFp8Config,
     )
-    from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+    from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
         ModelOptFp4Config,
     )
     from sglang.multimodal_gen.runtime.layers.quantization.rowwise_fp8 import (

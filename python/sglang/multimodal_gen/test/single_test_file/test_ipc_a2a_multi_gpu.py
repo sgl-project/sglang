@@ -98,7 +98,7 @@ def _worker() -> int:
         IPC_A2A_MULTI,
         ulysses_pipelined_attention,
     )
-    from sglang.multimodal_gen.runtime.layers.usp import (
+    from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
         _usp_all_to_all_single,
         _usp_input_all_to_all_packed_qkv,
         _usp_output_all_to_all,
@@ -617,12 +617,13 @@ class TestPeerTimeoutMultiGpu(CustomTestCase):
 
 class TestAutoPipelineGroups(CustomTestCase):
     def test_group_counts_at_known_shapes(self):
-        """SM100 (B200, 148 SMs) chooses up to 4 groups with >= 4 heads/group
-        when local_heads >= 8 (MiniMax-H3: (4, 5, 5) at Ulysses 4, (7, 7, 7, 7)
-        at Ulysses 2; Wan 14B: (5, 5) at Ulysses 4, (5, 5, 5, 5) at Ulysses 2)
-        and rescues small/prime counts (7 -> (2, 3, 2) at Ulysses 8; Wan 1.3B
-        3 heads/rank stays sequential). Non-SM100 GPUs (Hopper 132 SMs, SM103)
-        retain up to 7 groups."""
+        """SM100 (B200, 148 SMs) caps at 2 groups for world == 2 when
+        local_heads >= 24 (MiniMax-H3: (14, 14) at Ulysses 2) and otherwise
+        chooses up to 4 groups with >= 4 heads/group when local_heads >= 8
+        (MiniMax-H3: (4, 5, 5) at Ulysses 4; Wan 14B: (5, 5) at Ulysses 4,
+        (5, 5, 5, 5) at Ulysses 2) while rescuing small/prime counts (7 ->
+        (2, 3, 2) at Ulysses 8; Wan 1.3B 3 heads/rank stays sequential).
+        Non-SM100 GPUs (Hopper 132 SMs, SM103) retain up to 7 groups."""
         from sglang.multimodal_gen.runtime.distributed.device_communicators import (
             ipc_a2a_multi,
         )
@@ -651,7 +652,7 @@ class TestAutoPipelineGroups(CustomTestCase):
             ):
                 self.assertEqual(group_sizes(33024, 56), (4, 5, 5))
                 self.assertEqual(group_sizes(37120, 56), (4, 5, 5))
-                self.assertEqual(group_sizes(37120, 56, world=2), (7, 7, 7, 7))
+                self.assertEqual(group_sizes(37120, 56, world=2), (14, 14))
                 self.assertEqual(group_sizes(75600, 40, world=4), (5, 5))
                 self.assertEqual(group_sizes(75600, 40, world=2), (5, 5, 5, 5))
                 self.assertEqual(group_sizes(37120, 56, world=8), (2, 3, 2))
