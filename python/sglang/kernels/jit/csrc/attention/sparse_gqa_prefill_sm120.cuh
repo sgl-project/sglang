@@ -12,8 +12,8 @@
 //
 // Placing 16 tokens on the m16n8k16 rows and 8 query heads on the columns
 // halves tensor-core instructions and accumulators relative to padding 8 heads
-// to 16 rows, while staging K and V in 64-wide slices (2 KB shared memory per
-// warp) fits 16 warps per SM and keeps L1 large enough for shared K/V gathers.
+// to 16 rows. Two 64-wide slots (2 KB each) let a warp prefetch the next K/V
+// slice while computing on the current one.
 //
 // Preserves the exact arithmetic and reduction order of the Triton
 // `_sparse_gqa_prefill` kernel at BLOCK_N=16 (bit-identical on fresh prefills).
@@ -118,14 +118,16 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
   __shared__ uint4 ring_storage[kWarps * kRing * kSlotBytes / 16];
 
   const int warp = threadIdx.x >> 5;
-  const int query_row = static_cast<int>(blockIdx.x) * kWarps + warp;
+  const int row_from_end = static_cast<int>(blockIdx.x) * kWarps + warp;
   const int group = blockIdx.y % kKvHeads;
   const int sequence = blockIdx.y / kKvHeads;
   const int64_t sequence_start = p.cu_seqlens[sequence];
   const int64_t sequence_end = p.cu_seqlens[sequence + 1];
   if (sequence_start < 0 || sequence_start > sequence_end || sequence_end > p.rows) return;
   const int64_t sequence_length = sequence_end - sequence_start;
-  if (query_row >= sequence_length) return;
+  if (row_from_end >= sequence_length) return;
+  // Give the longest causal rows the first CTAs so short rows drain the tail.
+  const int query_row = static_cast<int>(sequence_length - 1 - row_from_end);
   const int64_t query = sequence_start + query_row;
 
   const int row_topk = min(p.topk, query_row + 1);
@@ -158,7 +160,9 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
   const int32_t* const index_row = p.indices + query * p.topk;
   const uint32_t ring = static_cast<uint32_t>(__cvta_generic_to_shared(ring_storage)) + warp * (kRing * kSlotBytes);
   int token[4] = {-1, -1, -1, -1};
-  uint32_t valid[2] = {0, 0};
+  // The next block's mask is live during QK only when prefetch reaches past all V slices.
+  constexpr int kMaskSlots = kAhead > kSlices ? 2 : 1;
+  uint32_t valid[kMaskSlots] = {};
   int issued = 0;
   int write_slot = 0;
 
@@ -179,7 +183,7 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
               ((selected & 1u) | ((selected >> 4) & 0x10u) | ((selected >> 8) & 0x100u) | ((selected >> 12) & 0x1000u))
               << i;
         }
-        valid[issued_block & 1] = mask;
+        valid[issued_block % kMaskSlots] = mask;
       }
       const uint8_t* const rows =
           (part < kSlices ? k_rows : v_rows) + (part & (kSlices - 1)) * kSliceBytes + copy_chunk * 16;
@@ -236,8 +240,8 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
       read_slot = read_slot == kRing - 1 ? 0 : read_slot + 1;
     }
 
-    const bool low = (valid[block & 1] >> quad) & 1u;
-    const bool high = (valid[block & 1] >> (quad + 8)) & 1u;
+    const bool low = (valid[block % kMaskSlots] >> quad) & 1u;
+    const bool high = (valid[block % kMaskSlots] >> (quad + 8)) & 1u;
     const float a_low = low ? score[0] : -INFINITY;
     const float b_low = low ? score[1] : -INFINITY;
     const float a_high = high ? score[2] : -INFINITY;
