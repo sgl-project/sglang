@@ -593,16 +593,18 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
             dcp_spec_seq_lens=torch.arange(3, 3 + rows, dtype=torch.int32),
         )
 
-    def _inputs(self, rows=2, heads=2):
-        q_nope = torch.ones(rows, heads, 4, dtype=torch.float16)
+    def _inputs(self, rows=2, heads=2, dtype=torch.float16):
+        q_nope = torch.ones(rows, heads, 4, dtype=dtype)
         q_rope = torch.zeros_like(q_nope)
-        k_nope = torch.ones(rows, 2, 4, dtype=torch.float16)
+        k_nope = torch.ones(rows, 2, 4, dtype=dtype)
         k_rope = torch.zeros_like(k_nope)
         topk = torch.tensor([[0, 2, -1], [1, -1, -1]] * rows)[:rows]
         return q_nope, q_rope, k_nope, k_rope, topk
 
     def test_decode_passes_rank_local_metadata_to_operator(self):
-        q, rope, k_nope, k_rope, topk = self._inputs(heads=96)
+        q, rope, k_nope, k_rope, topk = self._inputs(
+            heads=96, dtype=torch.bfloat16
+        )
         rope.fill_(2)
         batch = SimpleNamespace(forward_mode=_Mode(False))
         metadata = self._metadata()
@@ -626,6 +628,8 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
         self.assertEqual(call["sparse_mode"], 0)
         self.assertEqual(call["attention_mode"], 2)
         self.assertEqual(call["layout_kv"], "PA_BSND")
+        # BF16 query/KV requests FP32 local outputs for the DCP merge.
+        self.assertTrue(call["return_fp32_out"])
         for padded, original in ((call["query"], q), (call["query_rope"], rope)):
             self.assertEqual(padded.shape, (2, 128, 4))
             torch.testing.assert_close(padded[:, :96], original)
@@ -659,6 +663,8 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
         self.assertTrue(
             torch.equal(call["actual_seq_lengths_kv"], metadata.dcp_spec_seq_lens)
         )
+        # FP16 inputs keep the kernel's default output dtype.
+        self.assertFalse(call["return_fp32_out"])
 
     def test_missing_rank_local_metadata_fails_loudly(self):
         q, rope, _, _, topk = self._inputs()
@@ -881,6 +887,18 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
             check(ForwardMode.DECODE, 512, projected)
             check(ForwardMode.TARGET_VERIFY, 512, projected, capture=True)
             check(ForwardMode.DECODE, 512, projected)
+            # BF16 sparse attention returns FP32 local outputs; the
+            # preprojection must keep them in FP32 instead of rounding to BF16.
+            module.attn_mqa_for_dcp_decode = lambda q, *a, **kw: (q.float(), q[..., 0])
+            # Capture before any eager FP32 projection cannot create the FP32
+            # weights; it must fall back to merge-then-project without error.
+            check(ForwardMode.DECODE, 512, out, capture=True)
+            self.assertIsNone(module._dcp_v_weights_fp32)
+            # Eager warmup creates the cache and uses the FP32 weights.
+            check(ForwardMode.DECODE, 512, projected)
+            self.assertEqual(module._dcp_v_weights_fp32.dtype, torch.float32)
+            # Capture after warmup reuses the prepared FP32 weights.
+            check(ForwardMode.TARGET_VERIFY, 512, projected, capture=True)
         group.all_gather.assert_called_once_with(module.w_vc, dim=0)
 
     def test_lse_merge_world_size_one_is_identity(self):

@@ -253,6 +253,9 @@ class DeepseekMLAForwardMixin:
     # Apply W_UV to the DCP decode partials before the reduce (DSA layers only)
     dcp_v_preproject = False
     _dcp_v_weights: Optional[torch.Tensor] = None
+    # NPU DCP layers whose sparse attention returns FP32 local outputs project
+    # V with an FP32 copy of the gathered weights.
+    _dcp_v_weights_fp32: Optional[torch.Tensor] = None
     # Deferred BMM+attention fusion for q_lora_rank=None layers; only these
     # prepare through prepare_q_latent_and_absorb_without_q_lora.
     fuse_bmm_without_q_lora = False
@@ -265,6 +268,9 @@ class DeepseekMLAForwardMixin:
         else:
             # Captured graphs keep the gathered buffer's address on weight reload.
             cached.copy_(weights)
+        fp32_cached = self._dcp_v_weights_fp32
+        if fp32_cached is not None:
+            fp32_cached.copy_(weights)
         return self._dcp_v_weights
 
     def is_dcp_mla_decode_phase(
