@@ -1260,6 +1260,12 @@ class Envs:
     # accept mix outputs that differ from that path by bf16 rounding, for the gfx950 Gluon
     # mix kernels on decode rows past the fused site and on prefill rows. The default stays off.
     SGLANG_ROCM_GFX950_HC = EnvBool(False)
+    # Use two-pass mixing on gfx1250 for decode-sized sites.
+    SGLANG_ROCM_HC_MIX_TWOPASS = EnvBool(True)
+    # Fold per-branch normalization and injection into the mix.
+    SGLANG_ROCM_HC_MIX_TWOPASS_FUSED = EnvBool(False)
+    # Use tiled prefill mixing on HIP when the shape is supported.
+    SGLANG_HIP_HC_MIX_PREFILL = EnvBool(True)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
     # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint
