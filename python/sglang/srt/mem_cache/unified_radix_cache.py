@@ -3496,9 +3496,19 @@ class UnifiedRadixCache(BasePrefixCache):
         # when the Full-KV load is skipped by thresholding. max(1, ...): an
         # entirely empty spec (e.g. foreign-pin rejection) must never report
         # success, even at load_back_threshold <= 0.
-        if (kv_tokens < max(1, self.load_back_threshold) and not comp_xfers) or (
-            mem_quota is not None and kv_tokens + result.delta > mem_quota
-        ):
+        eligible = (
+            kv_tokens >= max(1, self.load_back_threshold) or bool(comp_xfers)
+        ) and (mem_quota is None or kv_tokens + result.delta <= mem_quota)
+        if self.host_backend is not None:
+            try:
+                eligible = self.host_backend.admit_load(
+                    self, kv_xfer.host_indices, comp_xfers, eligible=eligible
+                )
+            except Exception:
+                self.dec_lock_ref(node_id, ancestor_lock_params)
+                self.dec_host_lock_ref(node_id, host_anchor_params)
+                raise
+        if not eligible:
             self.dec_lock_ref(node_id, ancestor_lock_params)
             self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
@@ -6376,7 +6386,19 @@ class UnifiedRadixCache(BasePrefixCache):
             self.dec_lock_ref(node_id, lock_params)
 
     def _backup_queued_batch(self, batch: list[_NodeBackupSpec]) -> None:
-        if not batch or self._backup_specs(batch) is not None:
+        if not batch:
+            return
+        if self.host_backend is not None:
+            admitted = False
+            try:
+                admitted = self.host_backend.admit_backup(self, batch)
+            finally:
+                if not admitted:
+                    for spec in batch:
+                        self._release_queued_backup(spec.node_id, spec.lock_params)
+            if not admitted:
+                return
+        if self._backup_specs(batch) is not None:
             return
         # The merged host allocation failed: retry node by node, ancestors first.
         for spec in batch:

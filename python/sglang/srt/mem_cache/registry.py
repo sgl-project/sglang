@@ -242,6 +242,7 @@ def create_unified_radix_cache(
 
         if host_backend is not None:
             cache.host_backend = host_backend
+            host_backend.check_admission(cache)
         with host_pool_scope(host_backend):
             cache.init_hicache(server_args, params)
         ctx.tp_worker.register_hicache_layer_transfer_counter(
