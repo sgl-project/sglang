@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from sglang import _stage_markers
 from sglang.srt.live_update import lifecycle
 from sglang.srt.live_update.lifecycle import (
     STAGE_LEVEL,
@@ -62,7 +63,7 @@ class TestLiveUpdateInterface(CustomTestCase):
         """A moved method registers its own code location and keeps its identity."""
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(lifecycle, "_PACKAGE_ROOT", Path(tmp)),
+            patch.object(_stage_markers, "_PACKAGE_ROOT", Path(tmp)),
             patch.dict(lifecycle.STAGE_MARKERS, clear=True),
         ):
             source = Path(tmp, "first.py")
@@ -84,6 +85,29 @@ class TestLiveUpdateInterface(CustomTestCase):
             )
             self.assertIs(lifecycle.mark_stage(Stage.FWD)(method), method)
             self.assertEqual(module["Moved"]().forward(), 42)
+
+    def test_missing_markers_before_engine_import(self):
+        """Detect unmarked graph capture and indirect loader overrides with a cold registry."""
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(lifecycle.STAGE_MARKERS, clear=True),
+        ):
+            root = Path(tmp)
+            (root / "base.py").write_text(
+                "class ShardedStateLoader(BaseModelLoader): pass\n", encoding="utf-8"
+            )
+            (root / "moved.py").write_text(
+                "class Custom(ShardedStateLoader):\n"
+                "    def load_model(self): pass\n"
+                "class DecodeCudaGraphRunner:\n"
+                "    def capture(self): pass\n",
+                encoding="utf-8",
+            )
+            errors = check_stage_markers(root)
+            for name in ("Custom.load_model", "DecodeCudaGraphRunner.capture"):
+                self.assertTrue(
+                    any(f"moved.py::{name} must declare" in e for e in errors)
+                )
 
     def test_stage_checks_detect_order_duplicate_indirect_and_nested_scope_drift(self):
         with tempfile.TemporaryDirectory() as tmp:

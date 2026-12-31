@@ -21,8 +21,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Hashable, TypeAlias
 
+from sglang._stage_markers import Stage, mark_stage
 from sglang.kernels.arch import current_arch
-from sglang.srt.live_update.lifecycle import Stage, mark_stage
 
 logger = logging.getLogger(__name__)
 

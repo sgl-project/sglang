@@ -1,7 +1,20 @@
 """Engine lifecycle contract shared by production SGLang and the optional development tool."""
 
 import enum
-from pathlib import Path
+
+if __package__:
+    from sglang._stage_markers import STAGE_MARKERS as STAGE_MARKERS
+    from sglang._stage_markers import Stage as Stage
+    from sglang._stage_markers import mark_stage as mark_stage
+else:
+    # The recorder reads the contract by path before importing sglang.
+    import runpy
+    from pathlib import Path
+
+    _markers = runpy.run_path(str(Path(__file__).parents[2] / "_stage_markers.py"))
+    Stage = _markers["Stage"]
+    STAGE_MARKERS = _markers["STAGE_MARKERS"]
+    mark_stage = _markers["mark_stage"]
 
 API_VERSION = 3
 
@@ -13,44 +26,6 @@ class ProcessRole(str, enum.Enum):
     DETOKENIZER = "detokenizer"
     RANK = "rank"
     WEIGHT_DAEMON = "weight_daemon"
-
-
-class Stage(str, enum.Enum):
-    """Lifecycle stages in startup order, followed by serving stages."""
-
-    BOOT = "boot"
-    LOAD_OTHER = "load_other"
-    CONSTRUCT = "construct"
-    WEIGHTS = "weights"
-    POOLS = "pools"
-    BACKENDS = "backends"
-    GRAPHS = "graphs"
-    WORKER_STATE = "worker_state"
-    POST_CAPTURE = "post_capture"
-    SCHED_INIT = "sched_init"
-    SERVE = "serve"
-    FWD = "fwd"
-
-
-_PACKAGE_ROOT = Path(__file__).parents[2]
-
-STAGE_MARKERS: dict[tuple[str, str], Stage] = {}
-
-
-def mark_stage(stage: Stage):
-    """Register a synchronous stage entry without wrapping the function.
-
-    Place this closest to the definition, inside any other decorators. The
-    recorder uses the same source key when a live edit replaces the code.
-    """
-
-    def register(fn):
-        code = fn.__code__
-        path = Path(code.co_filename).relative_to(_PACKAGE_ROOT).as_posix()
-        STAGE_MARKERS[path, code.co_qualname] = stage
-        return fn
-
-    return register
 
 
 # A nested marker can also contribute to its enclosing resource.

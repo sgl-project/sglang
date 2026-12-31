@@ -38,12 +38,40 @@ _OVERLAP_BOUNDARIES = (
     ("tp_worker", _OVERLAP_FINALIZE),
 )
 
-# Check critical declarations even before importing any of their modules.
+# Independent of the import-time registry so deleting a marker fails CI.
+# Loader overrides are checked by inheritance below.
 _REQUIRED_STAGES = {
+    "_dispatch_event_loop_once": Stage.SERVE,
     "Scheduler.init_model_worker": Stage.POST_CAPTURE,
     "Scheduler.__init__": Stage.SCHED_INIT,
+    "Scheduler.run_event_loop": Stage.SCHED_INIT,
     "ModelRunner.forward": Stage.FWD,
     **{f"Scheduler.{name}": stage for name, stage in _WORKER_STAGES.items()},
+    "_initialize_model": Stage.CONSTRUCT,
+    "init_cp_strategy": Stage.CONSTRUCT,
+    "_ensure_flashinfer_megamoe_layer": Stage.CONSTRUCT,
+    "StandardDispatcher._build_local_expert_mapping": Stage.CONSTRUCT,
+    "get_jit_cache": Stage.WORKER_STATE,
+    "MultimemAllGatherer.prebuild": Stage.WORKER_STATE,
+    "MultimemAllGatherer._build": Stage.WORKER_STATE,
+    "BaseRunner._warmup": Stage.WORKER_STATE,
+    "BaseRunner._dummy_run": Stage.GRAPHS,
+    "ModelRunner.init_decode_cuda_graph": Stage.GRAPHS,
+    "ModelRunner.init_prefill_cuda_graph": Stage.GRAPHS,
+    "DecodeCudaGraphRunner.capture": Stage.GRAPHS,
+    "PrefillCudaGraphRunner.capture": Stage.GRAPHS,
+    "RowBucketGraphRunner._capture": Stage.GRAPHS,
+    "build_attention_backends": Stage.BACKENDS,
+    "WeightCacheDaemon.load": Stage.WEIGHTS,
+    "TopKConfig.correction_bias_for_dtype": Stage.WEIGHTS,
+    "WeightUpdater.update_weights_from_disk": Stage.WEIGHTS,
+    "WeightUpdater.begin_weight_update": Stage.WEIGHTS,
+    "WeightUpdater.end_weight_update": Stage.WEIGHTS,
+    "WeightUpdater.load_weights_from_distributed": Stage.WEIGHTS,
+    "WeightUpdater.update_weights_from_tensor": Stage.WEIGHTS,
+    "WeightUpdater.update_weights_from_ipc": Stage.WEIGHTS,
+    "SchedulerWeightUpdaterManager._refresh_draft_weight_copies": Stage.WEIGHTS,
+    "SchedulerWeightUpdaterManager.plugin_weight_update": Stage.WEIGHTS,
     "load_model_with_memory_saver": Stage.WEIGHTS,
     f"ModelRunner.{_OVERLAP_START}": Stage.WEIGHTS,
     f"ModelRunner.{_OVERLAP_FINALIZE}": Stage.WEIGHTS,
@@ -193,14 +221,41 @@ def _check_init_model_worker(
 
 
 def _source_paths(root: Path) -> Iterator[str]:
-    # Only the opt-in source check scans files. The recorder uses the live registry.
+    # Only the source check scans files. The recorder uses the live registry.
     for fp in root.rglob("*.py"):
         source = fp.read_bytes()
-        if b"mark_stage" in source or b"ModelLoader" in source:
+        if any(
+            key in source
+            for key in (
+                b"mark_stage",
+                b"Loader",
+                b"def load_model(",
+                b"def load_weights_and_postprocess(",
+            )
+        ):
             yield fp.relative_to(root).as_posix()
 
 
-def _check_declarations(path, defs, registered, missing, errors):
+def _loader_classes(modules):
+    # Follow indirect subclasses across files, including ShardedStateLoader.
+    children = {}
+    for defs in modules.values():
+        for name, cls in defs.items():
+            if isinstance(cls, ast.ClassDef):
+                for base in cls.bases:
+                    parent = ast.unparse(base).rsplit(".", 1)[-1]
+                    children.setdefault(parent, set()).add(name)
+    loaders = {"BaseModelLoader"}
+    pending = list(loaders)
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in loaders:
+                loaders.add(child)
+                pending.append(child)
+    return loaders
+
+
+def _check_declarations(path, defs, registered, loaders, missing, errors):
     for name, fn in defs.items():
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -208,15 +263,7 @@ def _check_declarations(path, defs, registered, missing, errors):
         if stage is not None:
             missing.discard(name)
         owner, _, method = name.rpartition(".")
-        cls = defs.get(owner)
-        if (
-            method in _LOADER_METHODS
-            and isinstance(cls, ast.ClassDef)
-            and (
-                "BaseModelLoader" in defs
-                or any(ast.unparse(base).endswith("ModelLoader") for base in cls.bases)
-            )
-        ):
+        if method in _LOADER_METHODS and owner in loaders:
             stage = Stage.WEIGHTS
             missing.discard(method)
         stage = stage or registered.get((path, name))
@@ -250,14 +297,18 @@ def check_stage_markers(
         if STAGE_LEVEL.get(Stage.WEIGHTS) != Level.WARM_RESTART:
             errors.append("Stage.WEIGHTS must require Level.WARM_RESTART")
 
+    modules = {}
     for path in sorted(files):
         fp = root / path
         if not fp.is_file():
             errors.append(f"Marker file missing: {path}")
             continue
-        defs = _collect_qualnames(ast.parse(fp.read_bytes(), filename=path))
+        modules[path] = _collect_qualnames(ast.parse(fp.read_bytes(), filename=path))
+
+    loaders = _loader_classes(modules) if full else set()
+    for path, defs in modules.items():
         if full:
-            _check_declarations(path, defs, registered, missing, errors)
+            _check_declarations(path, defs, registered, loaders, missing, errors)
         for src_path, pattern in (*registered, *extra_markers):
             if src_path != path:
                 continue

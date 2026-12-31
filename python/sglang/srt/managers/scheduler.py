@@ -2531,6 +2531,7 @@ class Scheduler(
 
         rank_consensus_checker.shutdown()
 
+    @mark_stage(Stage.SCHED_INIT)
     def run_event_loop(self) -> None:
         """Run the scheduler's event loop.
 
@@ -8865,6 +8866,7 @@ def dispatch_event_loop(scheduler: Scheduler):
     return _dispatch_event_loop_once(scheduler)
 
 
+@mark_stage(Stage.SERVE)
 def _dispatch_event_loop_once(scheduler: Scheduler):
     # A PD role switch can select a different loop on the same scheduler.
     scheduler.enable_continuous_input_polling = False
