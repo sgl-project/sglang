@@ -2058,7 +2058,11 @@ def _use_fp8_block_gemv(
         and weight_scale.shape
         == ((weight.shape[0] + 127) // 128, weight.shape[1] // 128)
         and use_hopper_fp8_block_gemv(
-            input_2d.shape[0], weight.shape[0], weight.shape[1], block_size
+            input_2d.shape[0],
+            weight.shape[0],
+            weight.shape[1],
+            block_size,
+            device=input_2d.device,
         )
     )
 
@@ -2111,7 +2115,7 @@ def can_use_fused_kda_output_quant(
     ):
         return False
     return _fp8_block_gemv_enabled() and use_hopper_fp8_block_gemv(
-        m, n, k, quant_method.weight_block_size
+        m, n, k, quant_method.weight_block_size, device=weight.device
     )
 
 
@@ -2597,6 +2601,15 @@ def aiter_w8a8_block_fp8_linear(
     else:
         use_triton = True
 
+    partial_gfx942_group = (
+        _use_aiter_gfx942
+        and not use_bp_gemm
+        and block_size[0] == block_size[1] == 128
+        and k % 128 != 0
+    )
+    if partial_gfx942_group:
+        use_triton = True
+
     # decode-sized M on gfx942: the same fusion as the gfx950 block above,
     # with the bits of the quant + CK bpreshuffle GEMM below,
     # so it stands in only where that pair would run
@@ -2617,6 +2630,11 @@ def aiter_w8a8_block_fp8_linear(
     if input_scale is not None:
         q_input = input_2d
         x_scale = input_scale
+        if partial_gfx942_group and x_scale.shape != (
+            input_2d.shape[0],
+            (k + 127) // 128,
+        ):
+            raise ValueError("FP8 activation scales must include the partial K group")
         if use_bp_gemm and not use_triton:
             x_scale = materialize_bpreshuffle_fp8_scale(x_scale)
         # On ROCm >= 7.2, scale is in bpreshuffle's transposed layout.
@@ -2632,11 +2650,16 @@ def aiter_w8a8_block_fp8_linear(
         emit_bpreshuffle_scale = (
             materialize_bpreshuffle_scale and input_2d.shape[0] >= 2
         )
+        quant_input = input_2d
+        if partial_gfx942_group:
+            quant_input = torch.nn.functional.pad(input_2d, (0, -k % 128))
         q_input, x_scale = aiter_per1x128_quant(
-            input_2d,
+            quant_input,
             quant_dtype=aiter.dtypes.fp8,
             transpose_scale=emit_bpreshuffle_scale,
         )
+        if partial_gfx942_group:
+            q_input = q_input[:, :k].contiguous()
         if emit_bpreshuffle_scale:
             x_scale = view_aiter_fused_rms_transposed_fp8_scale(x_scale)
         elif materialize_bpreshuffle_scale:
@@ -2769,6 +2792,7 @@ def triton_w8a8_block_fp8_linear(
 
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
+    platform = get_platform()
     if (
         weight_bf16 is not None
         and input_scale is None
@@ -2782,6 +2806,22 @@ def triton_w8a8_block_fp8_linear(
         output = torch.nn.functional.linear(
             dequant_group_fp8_to_bf16(q_input, x_scale), weight_bf16
         )
+    elif (
+        platform.is_cuda
+        and output_dtype == torch.bfloat16
+        and not act_scale_ue8m0
+        and get_fp8_gemm_runner_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and use_hopper_fp8_block_gemv(
+            q_input.shape[0],
+            weight.shape[0],
+            weight.shape[1],
+            block_size,
+            device=q_input.device,
+        )
+        and platform.device_capability == (8, 9)
+    ):
+        output = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)
     else:
         output = w8a8_block_fp8_matmul_triton(
             q_input,
@@ -3619,13 +3659,14 @@ def _apply_fallback_scaled_mm(
     return output.to(dtype=input_dtype)
 
 
-def use_aiter_bpreshuffle_gemm(output_size: int) -> bool:
+def use_aiter_bpreshuffle_gemm(output_size: int, input_size: int) -> bool:
     # aiter's CK gemm_a8w8_bpreshuffle instances are GemmSpecialization::Default
     # (pre-shuffled weights are never N-padded) with NPerBlock=64, so any N that
     # is not a multiple of 64 raises "This GEMM is not supported!". Measured on
     # gfx950 for M=16384/N=32/K=4096, torch._scaled_mm rowwise runs that shape in
     # 14us against 90us for the cktile instance that does accept it.
-    return _use_aiter_ck and output_size % 64 == 0
+    # AITER shuffle_weight(layout=(16, 16)) requires FP8 K to be a multiple of 32.
+    return _use_aiter_ck and output_size % 64 == 0 and input_size % 32 == 0
 
 
 def _triton_scaled_mm_deterministic(
@@ -3984,7 +4025,7 @@ def apply_fp8_linear(
         # Must agree with the load-time predicate that decides whether the
         # weight was pre-shuffled; an unshuffled weight through the aiter path
         # (or a shuffled one through torch._scaled_mm) silently returns garbage.
-        if use_aiter_bpreshuffle_gemm(weight.shape[1]):
+        if use_aiter_bpreshuffle_gemm(weight.shape[1], weight.shape[0]):
             # gemm_a8w8_bpreshuffle(XQ, WQ, x_scale, w_scale, dtype)
             # XQ -> input tensor, shape = (m, k)
             # WQ -> weight tensor, shape = (n, k), with preshuffe get better perf
@@ -4019,7 +4060,7 @@ def apply_fp8_linear(
                 weight,
                 out_dtype=output_dtype,
                 scale_a=x_scale,
-                scale_b=weight_scale.t(),
+                scale_b=weight_scale.reshape(1, -1),
                 bias=bias,
             )
             return _process_scaled_mm_output(output, input_2d.shape, output_shape)

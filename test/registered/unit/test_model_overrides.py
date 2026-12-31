@@ -3347,6 +3347,7 @@ class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
         server_args = SimpleNamespace(
             device="cpu" if arch == "cpu" else "cuda",
             swa_full_tokens_ratio=0.5,
+            mm_enable_dp_encoder=None,
             moe_a2a_backend="none",
             moe_runner_backend=moe_runner_backend,
             _model_config=SimpleNamespace(
