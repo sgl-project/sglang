@@ -1823,6 +1823,7 @@ class ModelRunner:
         load_kv_cache_scales(
             model=self.model,
             kv_cache_dtype=get_model().kv_cache_dtype,
+            is_draft_worker=self.is_draft_worker,
             device=self.device,
         )
 

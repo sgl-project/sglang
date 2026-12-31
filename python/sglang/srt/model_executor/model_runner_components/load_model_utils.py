@@ -192,7 +192,9 @@ def _kv_cache_scales_to_tensors(model, device: str) -> None:
                 )
 
 
-def load_kv_cache_scales(*, model, kv_cache_dtype: str, device: str) -> None:
+def load_kv_cache_scales(
+    *, model, kv_cache_dtype: str, is_draft_worker: bool, device: str
+) -> None:
     """``kv_cache_dtype`` is the caller's resolved value. Required rather than
     defaulted: a fallback to ``server_args`` would be a hidden global read for
     any future caller that forgets to pass one."""
@@ -203,14 +205,13 @@ def load_kv_cache_scales(*, model, kv_cache_dtype: str, device: str) -> None:
         return
 
     if kv_cache_dtype == "fp8_e4m3":
-        if get_model().quantization_param_path is not None:
+        # The file lists the target model's layers, not a draft's.
+        param_path = None if is_draft_worker else get_model().quantization_param_path
+        if param_path is not None:
             if callable(getattr(model, "load_kv_cache_scales", None)):
-                model.load_kv_cache_scales(get_model().quantization_param_path)
+                model.load_kv_cache_scales(param_path)
                 _kv_cache_scales_to_tensors(model, device)
-                logger.info(
-                    "Loaded KV cache scaling factors from %s",
-                    get_model().quantization_param_path,
-                )
+                logger.info("Loaded KV cache scaling factors from %s", param_path)
             else:
                 raise RuntimeError(
                     "Using FP8 KV cache and scaling factors provided but "

@@ -2398,7 +2398,7 @@ class QuantParamSchema(BaseModel):
     # TODO: Generalize and extend with more fields
     # (e.g. weights/activations params) once functionality is enabled
     model_config = ConfigDict(protected_namespaces=())
-    model_type: Optional[str]
+    model_type: Optional[str] = None
     kv_cache: KVCacheQuantSchema
 
     @model_validator(mode="after")
@@ -2406,7 +2406,7 @@ class QuantParamSchema(BaseModel):
         context = info.context
         if context:
             model_type = context.get("model_type", None)
-            if model_type is not None:
+            if model_type is not None and self.model_type is not None:
                 assert model_type == self.model_type, (
                     f"Model type is {model_type} but loaded "
                     f"scaling factors belonging to different "
@@ -2429,33 +2429,20 @@ def kv_cache_scales_loader(
     whose keys are the TP ranks and values are another dictionary mapping layers
     to their KV cache scaling factors.
     """
+    context = {
+        "model_type": model_type,
+        "num_hidden_layers": num_hidden_layers,
+        "tp_rank": tp_rank,
+        "tp_size": tp_size,
+    }
     try:
         with open(filename) as f:
-            context = {
-                "model_type": model_type,
-                "num_hidden_layers": num_hidden_layers,
-                "tp_rank": tp_rank,
-                "tp_size": tp_size,
-            }
-            schema_dct = json.load(f)
-            schema = QuantParamSchema.model_validate(schema_dct, context=context)
-            layer_scales_map = schema.kv_cache.scaling_factor[tp_rank]
-            return layer_scales_map.items()
-    except FileNotFoundError:
-        logger.error("File or directory '%s' not found.", filename)
-    except json.JSONDecodeError:
-        logger.error("Error decoding JSON in file '%s'.", filename)
-    except Exception:
-        logger.error("An error occurred while reading '%s'.", filename)
-    # This section is reached if and only if any of the excepts are hit
-    # Return an empty iterable (list) => no KV cache scales are loaded
-    # which ultimately defaults to 1.0 scales
-    logger.warning(
-        "Defaulting to KV cache scaling factors = 1.0 for all "
-        "layers in TP rank %d as an error occurred during loading.",
-        tp_rank,
-    )
-    return []
+            schema = QuantParamSchema.model_validate(json.load(f), context=context)
+    except ValueError as e:
+        raise ValueError(
+            f"Invalid KV cache scaling factors in --quantization-param-path {filename}: {e}"
+        ) from e
+    return schema.kv_cache.scaling_factor[tp_rank].items()
 
 
 def get_actual_shard_size(shard_size, weight_start, weight_end):

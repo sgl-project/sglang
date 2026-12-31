@@ -204,7 +204,22 @@ class TestKvCalibrationLoaderLayout(CustomTestCase):
     def test_real_model_calibration_after_scope_exit(self):
         self.check_loads(True)
 
-    def test_existing_invalid_file_fallback_keeps_loaded_scales(self):
+    def test_file_without_model_type_loads(self):
+        """`model_type` is optional, as in the documented file format."""
+        model = build_model("qwen2")
+        data = calibration_data(model, 1, 0)
+        del data["model_type"]
+        path = Path(self.directory) / "calibration.json"
+        path.write_text(json.dumps(data))
+        model.load_kv_cache_scales(str(path))
+        self.assertEqual(
+            [layer.k_scale for layer in attention_layers(model)],
+            list(data["kv_cache"]["scaling_factor"][0].values()),
+        )
+
+    def test_invalid_file_raises_and_keeps_loaded_scales(self):
+        """A file that cannot be used stops the load; it is not replaced by
+        scales of 1.0."""
         for kind in MODELS:
             model = build_model(kind)
             expected = load_scales(model, self.directory, tp_rank=0, tp_size=1)
@@ -224,7 +239,13 @@ class TestKvCalibrationLoaderLayout(CustomTestCase):
                         if error == "ranks":
                             data["kv_cache"]["scaling_factor"] = {}
                         path.write_text(json.dumps(data))
-                    with loading_scope(changed):
+                    with (
+                        self.subTest(kind=kind, changed=changed, error=error),
+                        loading_scope(changed),
+                        self.assertRaisesRegex(
+                            (FileNotFoundError, ValueError), path.name
+                        ),
+                    ):
                         model.load_kv_cache_scales(str(path))
                     self.assertEqual(
                         [(a.k_scale, a.v_scale) for a in attention_layers(model)],

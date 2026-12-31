@@ -1,5 +1,5 @@
 {
-    "model_type": "qwen",
+    "model_type": "qwen2",
     "kv_cache": {
         "dtype": "float8_e4m3fn",
         "scaling_factor": {
