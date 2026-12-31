@@ -399,7 +399,7 @@ try:
     # move torch.cpu._is_amx_tile_supported() from cpu_has_amx_support
     # to support torch compile
     is_amx_tile_supported = torch.cpu._is_amx_tile_supported()
-except:
+except Exception:
     is_amx_tile_supported = False
 
 
@@ -1434,6 +1434,22 @@ def get_device_capability(device_id: Optional[int] = None) -> Tuple[int, int]:
             ) from e
 
     return major, minor
+
+
+@lru_cache(maxsize=1)
+def get_xpu_arch() -> Optional[str]:
+    """The sgl-kernel-xpu backend this XPU loads: "xe2" (BMG), "xe3p" (CRI) or None."""
+    if not is_xpu():
+        return None
+    try:
+        from sgl_kernel import is_xe2_arch, is_xe3_arch
+
+        if is_xe2_arch():
+            return "xe2"
+        return "xe3p" if is_xe3_arch() else None
+    except (ImportError, RuntimeError):
+        # sgl_kernel has no build for this architecture, or predates these probes.
+        return None
 
 
 def get_compiler_backend(mode=None) -> str:
