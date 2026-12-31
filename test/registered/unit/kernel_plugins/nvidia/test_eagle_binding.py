@@ -8,13 +8,13 @@ import contextlib
 import typing
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import msgspec
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia import spec
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.kernels.plugin_kernels.megakernel import spec
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia import binding as runtime
 from sglang.srt.kernel_plugins.nvidia import eagle_binding as eb
@@ -39,12 +39,12 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative import eagle_megakernel, eagle_worker_v2
+from sglang.srt.speculative import eagle_megakernel
 from sglang.srt.speculative.eagle_megakernel import EagleMegakernel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 def _backend(cls, **fields):
@@ -183,7 +183,7 @@ def _model(**entries):
 def _megakernel(**entries):
     """SGLang's side of a draft offering these entries."""
     return EagleMegakernel(
-        draft_worker=SimpleNamespace(
+        worker=SimpleNamespace(
             cuda_graph_runner=None,
             draft_runner=SimpleNamespace(
                 model=_model(**entries),
@@ -208,12 +208,12 @@ def _init(
     draft_backend=None,
     hot_token_id=None,
 ):
-    """init_eagle_megakernel, with --enable-nvidia-megakernel unless enabled is False,
+    """init_eagle_megakernel, with --enable-megakernel unless enabled is False,
     for a draft worker whose model's megakernel offers these entries; by default its
     target runs GDN and trtllm_mha under a hybrid backend and its draft trtllm_mha."""
     if draft_backend is None:
         draft_backend = _trtllm(KvPool())
-    draft_worker = SimpleNamespace(
+    worker = SimpleNamespace(
         topk=topk,
         target_worker=SimpleNamespace(
             model_runner=SimpleNamespace(
@@ -239,7 +239,7 @@ def _init(
         patch.object(eagle_megakernel, "get_spec", return_value=spec),
         patch.object(eagle_megakernel, "get_parallel", return_value=parallel),
     ):
-        return eagle_megakernel.init_eagle_megakernel(draft_worker=draft_worker)
+        return eagle_megakernel.init_eagle_megakernel(worker=worker)
 
 
 def _ranks(other=None):
@@ -559,7 +559,7 @@ class TestEagleEntries(CustomTestCase):
     def test_always_present_dispatch_preserves_the_stock_path(self):
         stock_result = object()
         with patch.object(eagle_megakernel, "init_eagle_megakernel", return_value=None):
-            dispatch = eagle_megakernel.init_eagle_draft_runtime(draft_worker=object())
+            dispatch = eagle_megakernel.init_eagle_draft_runtime(worker=object())
         self.assertIs(dispatch, eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME)
         self.assertIs(
             dispatch.run_draft_loop(
@@ -705,41 +705,6 @@ class TestEagleEntries(CustomTestCase):
             patch.object(torch.cuda, "mem_get_info", return_value=(0, 0)),
         ):
             yield
-
-    def test_the_draft_worker_takes_its_megakernel_once_both_backends_exist(self):
-        """The draft's graph runners read the worker's megakernel when they capture,
-        and its init reads both of the draft's attention backends:
-        init_attention_backends sets it once both exist."""
-        order = MagicMock()
-        worker = eagle_worker_v2.EagleDraftWorker.__new__(
-            eagle_worker_v2.EagleDraftWorker
-        )
-        worker.__dict__.update(
-            draft_owns_attention=False,
-            draft_worker=order.draft_worker,
-            init_attention_backend=order.init_attention_backend,
-            parallel_layout=None,
-        )
-        # The parallel and MoE contexts read process groups and runtime flags this
-        # CPU test lacks.
-        with (
-            patch.object(eagle_worker_v2, "draft_tp_context", contextlib.nullcontext),
-            patch.object(eagle_worker_v2, "draft_pp_context", contextlib.nullcontext),
-            patch.object(eagle_worker_v2, "draft_model_scope", contextlib.nullcontext),
-            patch.object(
-                eagle_megakernel, "init_eagle_megakernel", order.init_eagle_megakernel
-            ),
-        ):
-            worker.init_attention_backends()
-        self.assertEqual(
-            order.mock_calls,
-            [
-                call.draft_worker.init_attention_backends(),
-                call.init_attention_backend(),
-                call.init_eagle_megakernel(draft_worker=worker),
-            ],
-        )
-        self.assertIs(worker.draft_runtime, order.init_eagle_megakernel.return_value)
 
     def test_each_factory_runs_once_and_serves_only_what_every_rank_serves(self):
         """A rank on SGLang's code at a batch size would wait in collectives the
@@ -897,39 +862,43 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
 class TestSpecRelayBypass(CustomTestCase):
     @staticmethod
     def _future_map():
-        future_map = overlap_utils.FutureMap.__new__(overlap_utils.FutureMap)
-        future_map._deferred_relay = None
-        future_map.output_tokens_buf = torch.empty(8, dtype=torch.int64)
-        future_map.spec_algo = SimpleNamespace(is_ngram=lambda: False)
-        return future_map
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        return overlap_utils.FutureMap(
+            device=torch.device("cpu"),
+            spec_algo=SpeculativeAlgorithm.EAGLE,
+            req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros((8, 4))),
+        )
 
     @staticmethod
-    def _draft_input(indices):
+    def _draft_input():
         return SimpleNamespace(
-            future_indices=indices,
             bonus_tokens=torch.tensor([7, 8], dtype=torch.int32),
             topk_p=torch.tensor([[0.7], [0.8]]),
             topk_index=torch.tensor([[3], [4]]),
             hidden_states=torch.arange(8, dtype=torch.float32).view(2, 4),
             draft_probs=None,
             dsa_topk_indices=None,
-            future_dsa_topk_indices_available=False,
+            cuda_graph_compatible=True,
         )
 
     def test_unchanged_batch_consumes_the_draft_input_in_place(self):
         future_map = self._future_map()
         future_map._stash = MagicMock()
         indices = torch.tensor([2, 5])
-        draft_input = self._draft_input(indices)
+        draft_input = self._draft_input()
         payload = overlap_utils.RelayPayload.from_draft_input(draft_input)
         topk_p, topk_index, hidden = (
             draft_input.topk_p,
             draft_input.topk_index,
             draft_input.hidden_states,
         )
-        future_map.defer_relay(indices, payload, draft_input)
+        future_map.defer_relay(indices, payload, draft_input, indices_cpu=indices)
         batch = SimpleNamespace(
-            spec_info=draft_input,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=indices,
+            req_pool_indices_cpu=indices,
+            spec_info=None,
             prefill_input_ids_cpu=None,
             input_ids=torch.tensor([0]),
             spec_algorithm=SimpleNamespace(is_none=lambda: False),
@@ -940,6 +909,7 @@ class TestSpecRelayBypass(CustomTestCase):
 
         future_map._stash.assert_not_called()
         self.assertIsNone(future_map._deferred_relay)
+        self.assertIs(batch.spec_info, draft_input)
         self.assertIs(draft_input.topk_p, topk_p)
         self.assertIs(draft_input.topk_index, topk_index)
         self.assertIs(draft_input.hidden_states, hidden)
@@ -950,12 +920,14 @@ class TestSpecRelayBypass(CustomTestCase):
         future_map = self._future_map()
         future_map._stash = MagicMock()
         indices = torch.tensor([2, 5])
-        draft_input = self._draft_input(indices)
+        draft_input = self._draft_input()
         payload = overlap_utils.RelayPayload.from_draft_input(draft_input)
-        future_map.defer_relay(indices, payload, draft_input)
-        other = self._draft_input(indices.clone())
+        future_map.defer_relay(indices, payload, draft_input, indices_cpu=indices)
         batch = SimpleNamespace(
-            spec_info=other,
+            forward_mode=ForwardMode.EXTEND,
+            req_pool_indices=indices.clone(),
+            req_pool_indices_cpu=indices.clone(),
+            spec_info=None,
             prefill_input_ids_cpu=None,
             input_ids=torch.tensor([0]),
             spec_algorithm=SimpleNamespace(is_none=lambda: False),
@@ -984,7 +956,7 @@ class TestDraftOutputWidth(CustomTestCase):
                 mk = _megakernel(draft_extend=extend)
                 mk._draft_config.spec_hidden_size = width
                 hidden = torch.zeros((2, 4), dtype=dtype)
-                mk._draft_worker.cuda_graph_runner = SimpleNamespace(
+                mk._worker.cuda_graph_runner = SimpleNamespace(
                     buffers=SimpleNamespace(
                         topk_index=torch.zeros((2, 1), dtype=torch.int64),
                         topk_p=torch.ones((2, 1)),

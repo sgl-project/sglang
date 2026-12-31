@@ -25,6 +25,7 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     StartProfileReq,
     StopProfileReq,
 )
+from sglang.multimodal_gen.runtime.entrypoints.local_media import request_media_scope
 from sglang.multimodal_gen.runtime.entrypoints.openai import image_api, video_api
 from sglang.multimodal_gen.runtime.entrypoints.openai.media_privacy import (
     PRIVATE_CACHE_CONTROL,
@@ -53,28 +54,31 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training import (
     rollout_api,
     weights_api,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+    run_zeromq_broker,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     prepare_request,
     save_outputs,
 )
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     start_request_watchdog,
 )
-from sglang.multimodal_gen.runtime.observability.metrics import configure_metrics
-from sglang.multimodal_gen.runtime.scheduler_client import (
-    async_scheduler_client,
-    run_zeromq_broker,
+from sglang.multimodal_gen.runtime.observability.logging import (
+    globally_suppress_loggers,
 )
+from sglang.multimodal_gen.runtime.observability.metrics import configure_metrics
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
-from sglang.multimodal_gen.runtime.server_warmup import (
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.warmup.server import (
+    AutoResidencyProbeOOM,
+    allows_explicit_warmup_residency_calibration,
+    maybe_apply_auto_residency,
     run_async_client_warmup,
     should_run_synthetic_server_warmup,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    globally_suppress_loggers,
-    init_logger,
-)
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.media_budget import media_budget
@@ -146,12 +150,31 @@ async def _run_server_warmup_after_http_live(app: FastAPI) -> None:
 
         await _wait_until_http_live(server_args)
 
-        await run_async_client_warmup(
-            server_args,
-            async_scheduler_client.forward,
-            fail_open=server_args.warmup_resolutions is None,
-            check_backend=check_backend,
-        )
+        forward = async_scheduler_client.forward
+        try:
+            await run_async_client_warmup(
+                server_args,
+                forward,
+                check_backend=check_backend,
+            )
+        except AutoResidencyProbeOOM:
+            if not allows_explicit_warmup_residency_calibration(server_args):
+                raise
+            logger.warning("Warmup hit an OOM; trying the calibrated residency plan")
+            check_backend()
+            await maybe_apply_auto_residency(server_args, forward)
+            # The planner can skip an adjustment, roll it back, or validate only
+            # minimum steps. Readiness requires the complete original warmup to
+            # pass.
+            await run_async_client_warmup(
+                server_args,
+                forward,
+                rewarm=True,
+                check_backend=check_backend,
+            )
+        else:
+            check_backend()
+            await maybe_apply_auto_residency(server_args, forward)
         # A worker can exit after replying, before the periodic monitor runs.
         check_backend()
         logger.info("The server is fired up and ready to roll!")
@@ -161,7 +184,7 @@ async def _run_server_warmup_after_http_live(app: FastAPI) -> None:
     except Exception as e:
         logger.error("Server warmup failed; aborting startup: %s", e, exc_info=True)
         if not async_scheduler_client.failure_reason:
-            async_scheduler_client.mark_failed(str(e))
+            async_scheduler_client.mark_failed(f"Server warmup failed: {e}")
         warmup_done.set()
         os.kill(os.getpid(), signal.SIGTERM)
 
@@ -457,7 +480,8 @@ _global_profiler_state = {
 }
 
 
-@health_router.api_route("/start_profile", methods=["GET", "POST"])
+@health_router.get("/start_profile", operation_id="start_profile_get")
+@health_router.post("/start_profile", operation_id="start_profile_post")
 async def start_profile(request: Request, obj: Optional[ProfileReqInput] = None):
     """Start profiling."""
     import time as time_module
@@ -487,7 +511,9 @@ async def start_profile(request: Request, obj: Optional[ProfileReqInput] = None)
             rank = 0
 
         # Lazy import to reduce import time (see issue #10492)
-        from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
+        from sglang.multimodal_gen.runtime.observability.profiler import (
+            SGLDiffusionProfiler,
+        )
 
         http_profiler = SGLDiffusionProfiler(
             request_id=profile_id,
@@ -537,7 +563,8 @@ async def start_profile(request: Request, obj: Optional[ProfileReqInput] = None)
         )
 
 
-@health_router.api_route("/stop_profile", methods=["GET", "POST"])
+@health_router.get("/stop_profile", operation_id="stop_profile_get")
+@health_router.post("/stop_profile", operation_id="stop_profile_post")
 async def stop_profile():
     """Stop profiling and save traces."""
     if not _global_profiler_state["is_profiling"]:
@@ -706,6 +733,9 @@ class _ServingHTTPMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] == "websocket":
+            with request_media_scope():
+                return await self.app(scope, receive, send)
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
 
@@ -729,6 +759,7 @@ class _ServingHTTPMiddleware:
             and warmup_done is not None
             and not warmup_done.is_set()
             and scope["path"] not in SERVER_WARMUP_BYPASS_PATHS
+            and not async_scheduler_client.failure_reason
         ):
             await warmup_done.wait()
             backend_failed = bool(async_scheduler_client.failure_reason)
@@ -737,7 +768,7 @@ class _ServingHTTPMiddleware:
                 {"error": "Inference backend unavailable"}, status_code=503
             )
             return await response(scope, receive, send_private)
-        with media_budget():
+        with media_budget(), request_media_scope():
             await self.app(scope, receive, send_private)
 
 

@@ -51,7 +51,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     divide,
     get_tp_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     join_seqs,
     shard_like,
@@ -74,7 +74,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     ModelOptFp8Config,
@@ -87,11 +87,14 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.mrope import (
     FluxPosEmbed as Flux2PosEmbed,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
-from sglang.multimodal_gen.runtime.models.dits.common import get_qkv_projections
+from sglang.multimodal_gen.runtime.models.dits.common import (
+    dense_cudnn_capture_mode,
+    get_qkv_projections,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -741,14 +744,15 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             self.norm_added_q = RMSNorm(dim_head, eps=eps)
             self.norm_added_k = RMSNorm(dim_head, eps=eps)
             if self.use_fused_added_qkv:
-                # txt_attn.qkv is BF16 in the packed NVFP4 checkpoint, while
-                # ModelOpt FP8 keeps it quantized like the image projection.
+                # Packed NVFP4 checkpoints differ here: FLUX.2-dev keeps
+                # txt_attn.qkv in BF16, Klein quantizes it. The exclude list
+                # inferred from the checkpoint decides, as it does for to_qkv.
                 self.to_added_qkv = MergedColumnParallelLinear(
                     added_kv_proj_dim,
                     [self.inner_dim] * 3,
                     bias=added_proj_bias,
                     gather_output=False,
-                    quant_config=None if fp4_packed_qkv else quant_config,
+                    quant_config=quant_config,
                     prefix=f"{prefix}.to_added_qkv" if prefix else "to_added_qkv",
                 )
             else:
@@ -786,6 +790,9 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             )
 
         self.attn = USPAttention(
+            capture_dense_attention=dense_cudnn_capture_mode(
+                capability, quant_config, supported_sms=((10, 0), (10, 3))
+            ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
             head_size=self.head_dim,
@@ -1049,6 +1056,9 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             self._enable_nvfp4_token_cat = True
 
         self.attn = USPAttention(
+            capture_dense_attention=dense_cudnn_capture_mode(
+                capability, quant_config, supported_sms=((10, 0), (10, 3))
+            ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
             head_size=self.head_dim,
@@ -1698,6 +1708,21 @@ class Flux2Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 enabled,
                 total,
             )
+
+    def lora_wrapping_changes_base_path(self) -> bool:
+        # the fused FP8 paths read quantization attributes LoRA wrappers hide
+        return any(
+            block._fp8_img_attn_norm_quant
+            or block._fp8_txt_attn_norm_quant
+            or block._fp8_img_ff_norm_quant
+            or block._fp8_txt_ff_norm_quant
+            for block in self.transformer_blocks
+        ) or any(
+            block._fp8_norm_quant
+            or block.attn._enable_fp8_token_cat
+            or block.attn._enable_nvfp4_token_cat
+            for block in self.single_transformer_blocks
+        )
 
     def revalidate_fp8_fast_paths(self) -> None:
         """Recheck FP8 fast paths after LoRA (or other) submodule replacement.

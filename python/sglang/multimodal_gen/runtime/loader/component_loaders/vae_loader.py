@@ -33,6 +33,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
     WeightOverrideComponentLoader,
 )
 from sglang.multimodal_gen.runtime.loader.utils import (
+    VAE_COMPONENT_TYPES,
     _list_safetensors_files,
     _normalize_component_type,
     adopt_plain_weight_norm_state,
@@ -46,13 +47,16 @@ from sglang.multimodal_gen.runtime.loader.weight_utils import (
     mmap_safetensors_to_device,
     safetensors_weights_iterator,
 )
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    get_diffusers_component_config,
+)
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    filter_duplicate_precision_variant_safetensors,
+)
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    get_diffusers_component_config,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
     autocast_enabled,
@@ -60,9 +64,6 @@ from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_decode_precision,
 )
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
-from sglang.multimodal_gen.runtime.weights.source import (
-    filter_duplicate_precision_variant_safetensors,
-)
 from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
@@ -140,6 +141,8 @@ def _convert_conv3d_weights_to_channels_last_3d(
             try:
                 m.weight.data = m.weight.data.to(memory_format=torch.channels_last_3d)
                 num_converted += 1
+            except torch.OutOfMemoryError:
+                raise
             except Exception:
                 # Best-effort; skip unsupported cases.
                 continue
@@ -192,8 +195,7 @@ def _should_use_channels_last_3d(
 
 
 def _channels_last_3d_overridden() -> bool:
-    override = os.getenv(VAE_CHANNELS_LAST_3D_ENV)
-    return override is not None and override.strip().lower() != "auto"
+    return envs.SGLANG_DIFFUSION_VAE_CHANNELS_LAST_3D.strip().lower() != "auto"
 
 
 def _channels_last_3d_prefix(server_args: ServerArgs | None) -> str:
@@ -529,7 +531,10 @@ def _auto_mmap_vae(
         (WanT2V480PConfig, "vae", "AutoencoderKLWan"),
     ):
         return False
-    return torch.cuda.get_device_name(device) == "NVIDIA B200"
+    return torch.cuda.get_device_name(device) in (
+        "NVIDIA B200",
+        "NVIDIA B300 SXM6 AC",
+    )
 
 
 def _assign_direct_gpu_vae_state(
@@ -620,8 +625,20 @@ def _assign_direct_gpu_vae_state(
 class VAELoader(WeightOverrideComponentLoader):
     """Shared loader for (video/audio) VAE modules."""
 
-    component_names = ["vae", "audio_vae", "video_vae"]
+    component_names = list(VAE_COMPONENT_TYPES)
     expected_library = "diffusers"
+    cpu_first_for_mps_layerwise_offload = True
+
+    def load(self, component_model_path, server_args, component_name, *args, **kwargs):
+        result = super().load(
+            component_model_path, server_args, component_name, *args, **kwargs
+        )
+        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+            maybe_load_light_decoder,
+        )
+
+        maybe_load_light_decoder(server_args, component_name)
+        return result
 
     def resolve_component_direct_gpu_loading(
         self, server_args: ServerArgs, component_name: str
@@ -652,21 +669,6 @@ class VAELoader(WeightOverrideComponentLoader):
         self, server_args: ServerArgs, component_name: str
     ) -> str | None:
         return server_args.component_precisions.get(component_name)
-
-    def customized_load_kwargs_for_component(
-        self, server_args: ServerArgs, component_name: str
-    ) -> dict[str, bool]:
-        if (
-            current_platform.is_mps()
-            and server_args.should_configure_layerwise_offload_for_lazy_component(
-                component_name
-            )
-        ):
-            logger.info(
-                "Loading %s on CPU first for MPS layerwise offload", component_name
-            )
-            return {"cpu_offload_flag": True}
-        return {}
 
     def load_customized(
         self,

@@ -7,17 +7,21 @@ an actual merge on CPU, and the decision the pipeline takes from it.
 
 import logging
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+import torch.multiprocessing as mp
 from torch import nn
 
+from sglang.multimodal_gen.runtime.distributed import group_coordinator, parallel_state
 from sglang.multimodal_gen.runtime.layers.lora.linear import LinearWithLoRA
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
     AUTO_MERGE_MAX_ROUNDING_LOSS,
     LoRAPipeline,
     merge_rounding_loss,
 )
+from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
 
 
 def _layer(base: torch.Tensor, a: torch.Tensor, b: torch.Tensor, strength: float):
@@ -145,3 +149,83 @@ def test_a_chain_of_adapters_is_measured_together() -> None:
         stub, "transformer", {"l": layer}, ["turbo", "style"], ["t", "s"], 0, [1.0, 0.7]
     )
     assert calls and calls[0][1] == ["turbo", "style"]
+
+
+def _auto_merge_tp_agreement_worker(rank, init_method, rank_norms, expected_unmerged):
+    from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        Magi2ModalityLinear,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_denoising import (
+        Magi2BaseDenoisingStage,
+    )
+
+    with patch.object(group_coordinator, "current_platform", CpuPlatform()):
+        parallel_state.init_distributed_environment(
+            world_size=2,
+            rank=rank,
+            local_rank=rank,
+            distributed_init_method=init_method,
+            backend="gloo",
+            timeout=30,
+        )
+    try:
+        local_norms = rank_norms[rank]
+        layer = wrap_with_lora_layer(
+            Magi2ModalityLinear(16, 16, num_modality=1), lora_rank=2, lora_alpha=2
+        )
+        layer.merge_rounding_norms = lambda max_rows=1024: local_norms
+        a = torch.ones((2, 16), dtype=torch.bfloat16) * 0.1
+        b = torch.ones((16, 2), dtype=torch.bfloat16) * 0.1
+
+        stub = SimpleNamespace(
+            auto_merge_rounding_loss={},
+            loaded_adapter_alphas={},
+            _apply_lora_to_layers=lambda layers, *args, merge_weights=True, **kw: (
+                layers["qkv"].set_lora_weights(
+                    a, b, clear_existing=True, merge_weights=merge_weights
+                )
+            ),
+        )
+        rounds_away = LoRAPipeline._auto_merge_rounds_away(
+            stub, "transformer", {"qkv": layer}, ["a"], ["/a"], rank, [1.0]
+        )
+        assert rounds_away is expected_unmerged
+        layer.set_lora_weights(a, b, clear_existing=True, merge_weights=not rounds_away)
+        can_bcg = Magi2BaseDenoisingStage._can_use_bcg(
+            layer,
+            step_plan=object(),
+            enable_breakable_cuda_graph=True,
+            rollout=False,
+            quality="lossless",
+            cache_dit_enabled=False,
+            device=torch.device("cpu"),
+        )
+        assert can_bcg is (not expected_unmerged)
+    finally:
+        parallel_state.destroy_distributed_environment()
+
+
+@pytest.mark.parametrize(
+    ("rank_norms", "expected_unmerged"),
+    [
+        # Rank 0 alone is 20% (<=50%), rank 1 alone is 80% (>50%); global is ~58.3% -> both stay dynamic.
+        ([(0.04, 1.0), (0.64, 1.0)], True),
+        # Rank 0 alone is 10% (<=50%), rank 1 alone is 60% (>50%); global is ~43.0% -> both merge.
+        ([(0.01, 1.0), (0.36, 1.0)], False),
+    ],
+)
+def test_auto_merge_rounding_agrees_across_tp_ranks(
+    tmp_path, rank_norms, expected_unmerged
+) -> None:
+    """TP ranks with asymmetric shard rounding must agree on merge vs dynamic so BCG does not diverge."""
+    mp.spawn(
+        _auto_merge_tp_agreement_worker,
+        args=(
+            f"file://{tmp_path / 'rendezvous'}",
+            rank_norms,
+            expected_unmerged,
+        ),
+        nprocs=2,
+        join=True,
+    )

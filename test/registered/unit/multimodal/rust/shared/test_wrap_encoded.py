@@ -17,15 +17,20 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
+    MultimodalInputs,
     MultimodalProcessorOutput,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
+    RustMmAudioSpec,
     RustMmProcessor,
     RustMmSpec,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+# The input ids each drained request carries.
+INPUT_LEN = 7
 
 
 class TestWrapEncoded(CustomTestCase):
@@ -94,6 +99,12 @@ class TestWrapEncoded(CustomTestCase):
         output = RustMmProcessor.wrap_encoded(self.spec, buffers)
         return output, features
 
+    def test_patch_budget_uses_drained_image_grids(self):
+        output, _ = self.build()
+        mm = MultimodalInputs.from_processor_output(output)
+        self.assertEqual(mm.vit_patch_tokens(), 5)
+        self.assertEqual(mm.vit_patch_tokens(8, 9), 1)
+
     def test_wraps_and_slices_native_buffers(self):
         output, features = self.build()
         self.assertEqual(
@@ -134,6 +145,60 @@ class TestWrapEncoded(CustomTestCase):
         self.assertEqual(list(video.model_specific_data), ["video_grid_thw"])
         grid = video.model_specific_data["video_grid_thw"]
         self.assertEqual((grid.tolist(), str(grid.dtype)), ([[2, 1, 2]], "torch.int64"))
+
+
+class TestWrapEncodedAudio(CustomTestCase):
+    def test_wraps_native_audio_projection_and_positions(self):
+        import torch
+
+        feature = np.zeros((1, 128, 2), dtype=np.float32)
+        mask = np.array([[1, 0]], dtype=np.int64)
+        buffers = {
+            "mm.feature.0": feature,
+            "mm.aux.0.0": mask,
+            "mm.meta": np.frombuffer(
+                msgspec.msgpack.encode(
+                    {
+                        "items": [
+                            {
+                                "modality": "audio",
+                                "hash": 21,
+                                "identity": [21] * 32,
+                                "offsets": [[2, 3]],
+                                "model_specific_data": {},
+                                "auxiliary_tensor_names": ["feature_attention_mask"],
+                            }
+                        ],
+                        "token_ids": None,
+                        "mrope_delta": 0,
+                    }
+                ),
+                dtype=np.uint8,
+            ),
+            "mm.mrope": np.tile(np.arange(6, dtype=np.int64), (3, 1)),
+        }
+        spec = RustMmAudioSpec(
+            max_frames=480_000,
+            max_bytes=1 << 20,
+            audio_start_id=31,
+            audio_token_id=32,
+            audio_end_id=33,
+        )
+        output = RustMmProcessor.wrap_encoded(spec, buffers)
+        (item,) = output.mm_items
+        self.assertEqual(item.modality, Modality.AUDIO)
+        self.assertEqual(item.offsets, [(2, 3)])
+        self.assertEqual(tuple(item.feature.shape), (1, 128, 2))
+        self.assertEqual(tuple(item.feature_attention_mask.shape), (1, 2))
+        self.assertEqual(item.feature_attention_mask.dtype, torch.int64)
+        mask[0, 0] = 0
+        self.assertEqual(item.feature_attention_mask.tolist(), [[0, 0]])
+        self.assertEqual(
+            (output.audio_start_id, output.audio_token_id, output.audio_end_id),
+            (31, 32, 33),
+        )
+        self.assertEqual(output.mrope_positions.tolist(), [list(range(6))] * 3)
+        self.assertEqual(output.mrope_position_delta.item(), 0)
 
 
 class FakeShmBuffer:
@@ -274,7 +339,8 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
     """``RustServer.drain`` must not leak a segment on any rejection path: a
     header that never decodes (the buffers are never looked at) and a request
     whose wrapping fails part-way both end with every segment unlinked and the
-    client told."""
+    client told. Admitted or rejected, each request counts as received for
+    the load snapshot, as the listener counted it as pushed."""
 
     # Reuse the shm fixture only; the inherited cases already ran above.
     test_wraps_and_slices_native_buffers = None
@@ -324,14 +390,19 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
     def _request_buffers(self, meta=None):
         features = np.arange(30, dtype=np.float32)
         return {
+            "input_ids": np.arange(INPUT_LEN, dtype=np.int64),
             "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
             "mm.meta": self.meta() if meta is None else meta,
             **self.transport(features),
         }
 
+    def assert_received_one(self, server):
+        self.assertEqual((server.received.reqs, server.received.tokens), (1, INPUT_LEN))
+
     def test_malformed_header_discards_segments(self):
         server, errors = self._server(b"\xc1", self._request_buffers())
         self.assertEqual(server.drain(8), [])
+        self.assert_received_one(server)
         self.assertFalse(any(segment_exists(b.name) for b in self._buffers))
         self.assertFalse(any(b.released for b in self._buffers))
 
@@ -347,6 +418,7 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         )
         self.assertEqual(server.drain(8), [], "rejected, not handed to the scheduler")
         self.assertEqual([rid for rid, _ in errors], ["r1"])
+        self.assert_received_one(server)
         self.assertFalse(any(segment_exists(b.name) for b in self._buffers))
         self.assertFalse(any(b.released for b in self._buffers))
 
@@ -358,6 +430,7 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         drained = server.drain(8)
         self.assertEqual(errors, [], msg=str(errors))
         (obj,) = drained
+        self.assert_received_one(server)
         self.assertTrue(all(b.released for b in self._buffers))
         # Still there until a receiver materializes: nothing unlinked early.
         self.assertTrue(all(segment_exists(b.name) for b in self._buffers))
@@ -462,6 +535,24 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
             if tensor.numel():
                 self.assertIn(out[name].data_ptr(), ring, name)
         np.testing.assert_array_equal(out["array"], np.arange(5))
+        self.assertIn(out["array"].ctypes.data, ring)
+
+    def test_python_fallback_round_trips_unlimited_ocr_v2_output(self):
+        import torch
+
+        from sglang.srt.multimodal.processors.unlimited_ocr_v2 import (
+            UnlimitedOCRV2ProcessorOutput,
+        )
+        from sglang.srt.rust_server.multimodal import PythonMmFallback
+
+        item = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(2, 3))
+        words = ring_words(
+            PythonMmFallback.wrap(UnlimitedOCRV2ProcessorOutput(mm_items=[item]))
+        )
+        out = PythonMmFallback.unwrap({"mm.feature.0": words})
+        self.assertIsInstance(out, MultimodalProcessorOutput)
+        self.assertTrue(out.shm_model_specific_data)
+        self.assertTrue(torch.equal(out.mm_items[0].feature, item.feature))
 
     def test_external_wrapper_never_touches_ownership(self):
         """An external package's `_wrap_mm_result` builds stubs from the
