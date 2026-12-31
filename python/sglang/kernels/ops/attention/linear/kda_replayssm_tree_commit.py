@@ -185,8 +185,7 @@ def commit_kda_replayssm_tree_all_layers(
         raise ValueError(
             f"factorized UBTree commit supports only BS=1, got {batch_size}"
         )
-    # The commit keeps a full [BK, BV] FP32 state tile live across the
-    # accept-path loop. BV=8 avoids register/occupancy pressure for V=128.
+    # A smaller BV reduces the FP32 state held across accepted-path iterations.
     block_value = 8 if value_dim == 128 else min(triton.next_power_of_2(value_dim), 32)
     if block_value not in (8, 16, 32):
         raise ValueError(f"unsupported tree commit block_value={block_value}")

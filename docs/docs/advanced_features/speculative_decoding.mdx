@@ -582,7 +582,7 @@ python -m sglang.launch_server \
     --trust-remote-code
 ```
 
-For `inclusionAI/Ling-3.0-flash` paired with `inclusionAI/Ling-3.0-flash-UBTree`, add `--tp 4` on 4x 141 GB GPUs such as H200 (or `--tp 8` on 80 GB GPUs) and pass `--context-length 131072` because the released UBTree draft exports a 131072 native context length while the target defaults to 262144.
+For `inclusionAI/Ling-3.0-flash` paired with `inclusionAI/Ling-3.0-flash-UBTree`, use the same `--tp` setting as for the BF16 target and add `--context-length 131072`. The draft supports 131072 tokens, while the target defaults to 262144.
 
 `--speculative-num-draft-tokens` sets a fixed number of target verification nodes, including the root. Choose any integer from the draft block size (16 for the released drafts) through the exported `tree_budget + 1` (within device shared-memory and Triton tile limits). When omitted, SGLang uses the checkpoint's exported `tree_budget + 1` (65 for the released Ling3 UBTree drafts). Leave it unset for the checkpoint default, or pass a smaller valid width when you need lower KV-cache reservation or verification memory. Enabling UBTree reserves draft weights, the draft KV cache, and tree scratch from the shared GPU memory fraction, which reduces total KV-cache token capacity relative to target-only serving while retaining the 131072 single-request context length. If you run directly at the minimum physical KV pool floor where `max_req_input_len` is smaller than the default 6-token server warmup, pass `--skip-server-warmup`. The fused tree convolution and factorized KDA verification run across all valid verify widths. The draft block size comes from the checkpoint. `--speculative-eagle-topk` is an internal tree-metadata setting fixed to 2 for UBTree.
 
