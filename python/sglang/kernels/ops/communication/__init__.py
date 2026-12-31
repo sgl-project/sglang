@@ -87,6 +87,12 @@ register_op(
     frozenset({spec.CapabilityRequirement.cuda(min_sm=(10, 7), max_sm=(10, 7))}),
 )
 
+register_op(
+    "communication.fused_mxfp8_quant_cp_ag",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_OR_SM103,
+)
+
 register_op("communication.engram_gather_peer", KernelBackend.TRITON)
 
 
