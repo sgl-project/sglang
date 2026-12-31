@@ -133,6 +133,7 @@ def run(*args, stdin=None, timeout=600):
         input=stdin.encode("utf8") if isinstance(stdin, str) else stdin,
         capture_output=True,
         timeout=timeout,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
     if proc.returncode:
         detail = proc.stderr.strip() or proc.stdout.strip()
@@ -235,9 +236,10 @@ def local(options, action, scratch):
         scratch.as_posix(),
     ).splitlines()
     cli, version, installed, fixed = lines[-4:]
+    issue = scratch / "doctor.issue"
     checks = json.loads((scratch / "doctor.json").read_bytes())["checks"]
     privacy = next((x.get("details") for x in checks if x["name"] == "privacy"), None)
-    return dict(
+    evidence = dict(
         python=Path(sys.executable).as_posix(),
         cli=cli,
         client=options["client"],
@@ -247,6 +249,9 @@ def local(options, action, scratch):
         repaired_privacy=fixed == "1",
         privacy=privacy,
     )
+    if issue.is_file():
+        evidence["doctor_retry"] = issue.read_text(encoding="utf8")
+    return evidence
 
 
 def inventory(t, observed):
@@ -523,7 +528,11 @@ def upload(route, cid, parent, files):
                 tar.add(item, arcname=item.name)
         stream.seek(0)
         p = subprocess.run(
-            [*route, cmd], stdin=stream, capture_output=True, timeout=3600
+            [*route, cmd],
+            stdin=stream,
+            capture_output=True,
+            timeout=3600,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     if p.returncode:
         raise RuntimeError(

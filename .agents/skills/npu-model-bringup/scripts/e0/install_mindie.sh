@@ -4,10 +4,8 @@ set -euo pipefail
 umask 077
 client=$1 action=$2 bundle=$3 cli=$4 scratch=$5
 python=${MINDIE_PYTHON:?Use the E0 bootstrap entry point to select Python}
-if [[ ${OS:-} == Windows_NT && $cli == *.cmd ]]; then
-    # Git Bash must use the sibling shell launcher, not a batch file.
-    cli=${cli%.cmd}
-    command -v "$cli" >/dev/null || { printf 'Missing MindIE shell launcher\n' >&2; exit 1; }
+if [[ ${OS:-} == Windows_NT ]]; then
+    export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 fi
 for tool in git curl tar ssh; do
     command -v "$tool" >/dev/null || { printf 'Missing %s\n' "$tool" >&2; exit 1; }
@@ -15,15 +13,30 @@ done
 
 locate_cli() {
     local candidate
-    if [[ -n $cli ]]; then command -v "$cli"; return; fi
     local -a candidates=()
-    if [[ -n ${MINDIE_DATA_HOME:-} ]]; then
-        candidates+=("$MINDIE_DATA_HOME/bin/mindie")
-    elif [[ ${OS:-} == Windows_NT && -n ${LOCALAPPDATA:-} ]]; then
-        candidates+=("$LOCALAPPDATA/mindie-agent/bin/mindie")
+    if [[ -n $cli ]]; then
+        candidates=("$cli")
+    else
+        if [[ -n ${MINDIE_DATA_HOME:-} ]]; then
+            candidates+=("$MINDIE_DATA_HOME/bin/mindie")
+        elif [[ ${OS:-} == Windows_NT && -n ${LOCALAPPDATA:-} ]]; then
+            candidates+=("$LOCALAPPDATA/mindie-agent/bin/mindie")
+        fi
+        candidates+=("$HOME/.local/share/mindie-agent/bin/mindie" "$HOME/.local/bin/mindie" mindie mindie-agent)
     fi
-    candidates+=("$HOME/.local/share/mindie-agent/bin/mindie" "$HOME/.local/bin/mindie")
-    for candidate in "${candidates[@]}" mindie mindie-agent; do
+    for candidate in "${candidates[@]}"; do
+        if [[ ${OS:-} == Windows_NT && $candidate == *[\\/]* ]]; then
+            candidate=$(cygpath -m "$candidate") || continue
+            # Git Bash can run a batch launcher even when command -v misses it.
+            if [[ ${candidate,,} == *.cmd && -f $candidate ]]; then
+                printf '%s\n' "$candidate"
+                return
+            fi
+            if [[ -f $candidate.cmd ]] && ! command -v "$candidate" >/dev/null; then
+                printf '%s.cmd\n' "$candidate"
+                return
+            fi
+        fi
         if command -v "$candidate"; then return; fi
     done
     return 1
@@ -64,25 +77,58 @@ install_client() {
     }
 }
 
-check_client() {
+doctor() {
     local rc=0
-    "$cli" doctor --json > "$scratch/doctor.json" || rc=$?
-    "$python" -I - "$scratch/doctor.json" "$client" "$rc" <<'PY'
+    "$cli" doctor --json > "$scratch/doctor.json" 2> "$scratch/doctor.stderr" || rc=$?
+    "$python" -I -B - "$scratch/doctor.json" "$client" "$rc" <<'PY'
 import json, sys
-with open(sys.argv[1], 'rb') as stream:
-    report = json.load(stream)
-if not any(h['host_id'] == sys.argv[2] and h['status'] == 'healthy' for h in report['hosts']):
+from pathlib import Path
+
+path, client, rc = sys.argv[1:]
+raw = Path(path).read_bytes()
+try:
+    report = json.loads(raw)
+except ValueError:
+    issue = 'empty stdout' if not raw.strip() else 'invalid JSON'
+    message = f'MindIE doctor --json: {issue} (exit {rc}); check mindie.bin'
+    Path(path).with_suffix('.issue').write_text(message, encoding='utf8')
+    print(message, file=sys.stderr)
+    sys.exit(12)
+if not isinstance(report, dict) or not isinstance(report.get('hosts'), list):
+    sys.exit('MindIE doctor: missing host inventory; check the CLI version')
+if not any(isinstance(h, dict) and h.get('host_id') == client and h.get('status') == 'healthy'
+           for h in report['hosts']):
     sys.exit(10)
-if any(c['name']=='privacy' and 'consent_schema_invalid' in str(c.get('details')) for c in report['checks']):
+checks = report.get('checks')
+if not isinstance(checks, list) or not all(isinstance(c, dict) and 'name' in c for c in checks):
+    sys.exit('MindIE doctor: invalid checks; check the CLI version')
+if any(c['name']=='privacy' and 'consent_schema_invalid' in str(c.get('details')) for c in checks):
     sys.exit(11)
-if not report['ok'] or int(sys.argv[3]):
-    sys.exit('doctor failed: '+str([c['name'] for c in report['checks'] if c['status'] in ('fail','error','critical')]))
+if report.get('ok') is not True or int(rc):
+    failed = [c['name'] for c in checks if c.get('status') in ('fail','error','critical')]
+    sys.exit(f'MindIE doctor failed (exit {rc}): {failed}')
 PY
 }
 
+check_client() {
+    local rc=0
+    doctor || rc=$?
+    if [[ $rc == 12 && ${OS:-} == Windows_NT && $cli == */* && -f $cli.cmd ]]; then
+        # Only retry the same installation, never a different client on PATH.
+        cli=$cli.cmd
+        doctor
+    else
+        return "$rc"
+    fi
+}
+
 installed=0 repaired=0
-if cli=$(locate_cli); then
+if resolved=$(locate_cli); then
+    cli=$resolved
     rc=0; check_client || rc=$?
+elif [[ -n $cli ]]; then
+    printf 'Configured MindIE launcher not found; check mindie.bin\n' >&2
+    exit 1
 else
     rc=10
 fi

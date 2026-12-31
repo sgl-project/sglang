@@ -68,8 +68,8 @@ class ContractTest(unittest.TestCase):
             [sys.executable, "-I", "-B", S1 / "collect.py", "--out", self.out, *args],
             cwd=self.model,
             env=dict(os.environ, PYTHONPATH=str(self.model)),
+            # The isolated child can use a different Windows code page for stderr.
             capture_output=True,
-            text=True,
         )
         self.assertEqual(result.returncode, expected, result.stderr)
         self.assertLess(len(result.stdout), 1024)
