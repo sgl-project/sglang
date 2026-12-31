@@ -94,6 +94,7 @@ def _jit_softmax_sample_module(
     )
 
 
+@functools.cache
 def _vec_size() -> int:
     # fp32 elements per vector; mirrors `kMaxVecBytes`
     return current_arch().max_vec_bytes // 4
@@ -103,20 +104,27 @@ _INPUT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
 def can_softmax(logits: torch.Tensor, out: Optional[torch.Tensor] = None) -> bool:
-    if out is not None:
-        if out.dtype != torch.float32 or out.shape != logits.shape:
+    if out is logits:
+        if logits.dtype != torch.float32:
             return False
-        if out is not logits and not can_softmax(out):
+    else:
+        if out is not None and (
+            out.dtype != torch.float32
+            or out.shape != logits.shape
+            or not can_softmax(out)
+        ):
             return False
-    if logits.dtype not in _INPUT_DTYPES or logits.ndim != 2:
+        if logits.dtype not in _INPUT_DTYPES:
+            return False
+    if logits.ndim != 2:
         return False
     vec_size = _vec_size()
-    _, vocab_size = logits.shape
+    vocab_size = logits.shape[1]
     return (
         0 < vocab_size <= _MAX_SUPPORTED_VOCAB_SIZE
         and vocab_size % vec_size == 0
-        and logits.stride(0) % vec_size == 0
         and logits.stride(1) == 1
+        and logits.stride(0) % vec_size == 0
         and logits.data_ptr() % (vec_size * logits.element_size()) == 0
     )
 

@@ -4,11 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import test_ar_fusion as fixture
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.ops.attention.dcp_kernels import (
     DcpDirectAllToAll,
     dcp_lse_combine_triton,
@@ -16,6 +14,7 @@ from sglang.kernels.ops.attention.dcp_kernels import (
 from sglang.srt.layers.dcp import comm
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.test_utils import published_topology
 
@@ -35,8 +34,7 @@ def inputs(batch, rank, dim=512):
 
 @pytest.mark.parametrize("dim", [128, 512])
 def test_peer_exchange_bits_and_replay(dim):
-    fixture._init_world()
-    group = ps._WORLD
+    group = init_world_group_once()
     if group.world_size != 8:
         pytest.skip("direct DCP exchange requires eight ranks")
     rank = group.rank_in_group
@@ -80,8 +78,7 @@ def test_peer_exchange_bits_and_replay(dim):
 
 @pytest.mark.parametrize("dim", [128, 512])
 def test_flashinfer_dispatch_and_fallback(dim):
-    fixture._init_world()
-    group = ps._WORLD
+    group = init_world_group_once()
     if group.world_size != 8:
         pytest.skip("direct DCP exchange requires eight ranks")
     if torch.cuda.get_device_name(group.device) != "NVIDIA B300 SXM6 AC":
@@ -141,8 +138,7 @@ def test_flashinfer_dispatch_and_fallback(dim):
 def test_request_ordered_byte_gather():
     from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import dcp_gather_request_rows
 
-    fixture._init_world()
-    group = ps._WORLD
+    group = init_world_group_once()
     rank, world = group.rank_in_group, group.world_size
     # Empty local shares, request boundaries and both word widths above 64 MiB.
     cases = [
@@ -184,8 +180,7 @@ def test_candidate_merge_scratch_and_graph_replay():
     from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
     from sglang.srt.layers.attention.dsa import dsa_dcp_sharded as dsa_dcp
 
-    fixture._init_world()
-    group = ps._WORLD
+    group = init_world_group_once()
     world, rank = group.world_size, group.rank_in_group
     workspace = dsa_dcp.DcpCandidateAllGather(group, max_rows=12, topk=2048)
     graphs = []
@@ -237,8 +232,7 @@ def test_candidate_merge_scratch_and_graph_replay():
 
 
 def test_token_packing_after_dcp_gather():
-    fixture._init_world()
-    group = ps._WORLD
+    group = init_world_group_once()
     rank, world_size = group.rank_in_group, group.world_size
     if not get_platform().is_sm100:
         pytest.skip("token packing requires SM100")
