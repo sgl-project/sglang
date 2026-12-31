@@ -13,8 +13,9 @@ work grows with the rows, and the caller keeps triton_kernels for larger batches
 
 Numerics. Products of an MXFP4 weight and a BF16 activation are exact in f32 and
 summed in f32 as triton_kernels does, in another order. As on that path, the gate/up
-outputs are rounded to x.dtype before SiLU, and the weighted down outputs are summed
-in f32 and rounded once. A token's output does not depend on the batch's other rows.
+outputs, SiLU of the gate and its product with up are each rounded to x.dtype, and the
+weighted down outputs are summed in f32 and rounded once. A token's output does not
+depend on the batch's other rows.
 """
 
 import math
@@ -114,7 +115,9 @@ def _gate_up_kernel(
 
     gate = acc_g.to(act_ptr.dtype.element_ty).to(tl.float32)
     up = acc_u.to(act_ptr.dtype.element_ty).to(tl.float32)
-    act = gate / (1.0 + tl.exp(-gate)) * up
+    # sgl_kernel's silu_and_mul returns SiLU in x.dtype before it multiplies by up.
+    silu = (gate / (1.0 + tl.exp(-gate))).to(act_ptr.dtype.element_ty).to(tl.float32)
+    act = silu * up
     tl.store(
         act_ptr + pair.to(tl.int64) * INTER + offs_n,
         act.to(act_ptr.dtype.element_ty),

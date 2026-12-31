@@ -59,7 +59,9 @@ def _reference(experts, x, ids, weights, inter):
                 continue
             gate_up = (w13[e] @ x[t].double()).to(torch.bfloat16).float()
             gate, up = gate_up[:inter], gate_up[inter:]
-            act = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16)
+            # silu_and_mul on HIP rounds SiLU, then the product.
+            silu = torch.nn.functional.silu(gate).to(torch.bfloat16).float()
+            act = (silu * up).to(torch.bfloat16)
             out[t] += float(weights[t, j]) * (w2[e] @ act.double())
     return out
 
@@ -183,13 +185,14 @@ def test_largest_scale_code_is_finite_and_the_next_is_rejected(scales, x_scale):
     assert not can_use_w4a16_small_batch(**_views(experts), **sizes)
 
 
-def _scheme(num_experts, hidden, inter, top_k, **config):
+def _scheme(num_experts, hidden, inter, top_k, experts=None, **config):
     from sglang.srt.layers.moe import MoeRunnerConfig
     from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
         QuarkW4A4MXFp4MoE,
     )
 
-    experts = _experts(num_experts, hidden, inter, seed=11)
+    if experts is None:
+        experts = _experts(num_experts, hidden, inter, seed=11)
     scheme = QuarkW4A4MXFp4MoE(
         weight_config={"qscheme": "per_group"},
         input_config={"qscheme": "per_group", "is_dynamic": True},
@@ -209,6 +212,37 @@ def _scheme(num_experts, hidden, inter, top_k, **config):
     )
     scheme.process_weights_after_loading(layer)
     return scheme, layer
+
+
+def _silu_rounding_case(rows, num_experts=256, hidden=2048, inter=128, top_k=8):
+    """Experts whose (gate, up) alternate between (2, 1.375) and (1.25, 2.5), and whose
+    down rows subtract the two activations. These are 2.421875 and 2.4375 when SiLU is
+    rounded to bf16 before the product, and both 2.421875 when it is not. Every sum is
+    exact, so each output is 64 * 0.015625 = 1 or 0."""
+    u8 = dict(dtype=torch.uint8, device="cuda")
+    experts = {
+        "w13": torch.zeros((num_experts, 2 * inter, hidden // 2), **u8),
+        "s13": torch.full((num_experts, 2 * inter, hidden // 32), 127, **u8),
+        "w2": torch.full((num_experts, hidden, inter // 2), 0x2A, **u8),  # -1, +1
+        "s2": torch.full((num_experts, hidden, inter // 32), 127, **u8),
+    }
+    # The first byte holds the weights of x[0] = 1 (low nibble) and x[1] = 0.25.
+    experts["w13"][:, 0:inter:2, 0] = 0x04  # gate 2
+    experts["w13"][:, 1:inter:2, 0] = 0x22  # gate 1 + 1 / 4
+    experts["w13"][:, inter::2, 0] = 0x32  # up 1 + 1.5 / 4
+    experts["w13"][:, inter + 1 :: 2, 0] = 0x44  # up 2 + 2 / 4
+    x = torch.zeros((rows, hidden), dtype=torch.bfloat16, device="cuda")
+    x[:, 0], x[:, 1] = 1.0, 0.25
+    ids = torch.arange(top_k, dtype=torch.int32, device="cuda").repeat(rows, 1)
+    weights = torch.full((rows, top_k), 1 / top_k, device="cuda")
+    return experts, x, ids, weights
+
+
+def test_silu_is_rounded_before_the_product():
+    experts, x, ids, weights = _silu_rounding_case(rows=1, num_experts=8, hidden=512)
+    ref = _reference(experts, x, ids, weights, inter=128)
+    assert torch.equal(ref, torch.ones_like(ref))
+    assert torch.equal(_run(experts, x, ids, weights, inter=128).double(), ref)
 
 
 def _needs_gfx942_scheme():
@@ -268,6 +302,31 @@ def test_scheme_serves_small_batches_here(
             assert err < 2e-2, (rows, float(err))
         else:
             assert torch.equal(got, ref)
+
+
+def test_a_row_is_the_same_on_both_sides_of_the_cutoff():
+    _needs_gfx942_scheme()
+    import sglang.kernels.ops.moe.w4a16_small_batch as kernels
+    from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+    from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+    experts, x, ids, weights = _silu_rounding_case(rows=33)
+    scheme, layer = _scheme(256, 2048, 128, 8, experts=experts)
+    assert scheme._w4a16_small_batch_rows == 32
+    for rows in (32, 33):
+        dispatch = StandardDispatchOutput(
+            hidden_states=x[:rows],
+            hidden_states_scale=None,
+            topk_output=StandardTopKOutput(
+                topk_weights=weights[:rows], topk_ids=ids[:rows], router_logits=None
+            ),
+        )
+        with mock.patch.object(
+            kernels, "w4a16_small_batch", wraps=kernels.w4a16_small_batch
+        ) as calls:
+            got = scheme.apply_weights(layer, dispatch).hidden_states
+        assert calls.call_count == (rows == 32)
+        assert torch.equal(got, torch.ones_like(got)), rows
 
 
 @pytest.mark.parametrize(
