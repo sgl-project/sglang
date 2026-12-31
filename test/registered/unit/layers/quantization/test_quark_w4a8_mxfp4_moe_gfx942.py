@@ -21,6 +21,7 @@ from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.quantization.quark.schemes import (
+    QuarkW4A4MXFp4MoE,
     QuarkW4A8MXFp4MoE,
     quark_w4a4_mxfp4_moe,
 )
@@ -183,6 +184,49 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
                     self.assertEqual(out.dtype, torch.bfloat16)
                     error = (out.double() - want).norm() / want.norm()
                     self.assertLess(error.item(), 5e-3)
+
+    def _load(self, intermediate: int):
+        """(W4A16 scheme, conversions, peak bytes above the loaded tensors) of a layer."""
+        process = QuarkW4A4MXFp4MoE._process_weights_triton_w4a16
+        peaks = []
+
+        def measured(moe, layer):
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+            loaded = torch.cuda.memory_allocated()
+            process(moe, layer)
+            peaks.append(torch.cuda.max_memory_allocated() - loaded)
+
+        with (
+            mock.patch.object(
+                QuarkW4A4MXFp4MoE, "_process_weights_triton_w4a16", measured
+            ),
+            mock.patch.object(
+                quark_w4a4_mxfp4_moe,
+                "_swizzle_mxfp4",
+                wraps=quark_w4a4_mxfp4_moe._swizzle_mxfp4,
+            ) as swizzle,
+        ):
+            scheme, _, _ = self._layer(intermediate, experts=128, decode=False)
+        return scheme._w4a16, swizzle.call_count, peaks[0]
+
+    @unittest.skipUnless(_has_fused_swiglu, "needs triton_kernels.swiglu")
+    def test_biased_layers_convert_w13_once(self):
+        # TP1, TP2 and TP4. The biases rule the small-batch kernel out, so W13 is
+        # converted already interleaved, at most two experts above the unfused peak.
+        for intermediate in (2880, 1440, 720):
+            with self.subTest(intermediate=intermediate):
+                with mock.patch.object(
+                    quark_w4a4_mxfp4_moe, "_fused_swiglu_oai", return_value=None
+                ):
+                    unfused, _, unfused_peak = self._load(intermediate)
+                self.assertIsNone(unfused._w4a16_fused_act)
+                one_expert = 2 * unfused.intermediate_size * HIDDEN // 2
+                del unfused
+                fused, conversions, fused_peak = self._load(intermediate)
+                self.assertIsNotNone(fused._w4a16_fused_act)
+                self.assertEqual(conversions, 2)  # W13 and W2
+                self.assertLessEqual(fused_peak, unfused_peak + 2 * one_expert)
 
     def test_tuned_tiles_match_the_default_in_every_bucket(self):
         for intermediate in (2880, 1440):  # TP1, TP2
