@@ -23,11 +23,10 @@ from sglang.srt.hardware_backend.mlu.attention.dsa_backend import (
     MLUDSAForwardMetadata,
 )
 from sglang.srt.hardware_backend.mlu.memory_pool import MLUMLATokenToKVPool
-from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_mlu_ci
-from sglang.test.kernels.dsa_indexer_mlu import create_mlu_dsa_backend
+from sglang.test.kernels.dsa_indexer_mlu import create_dsa_layer, create_mlu_dsa_backend
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=30, suite="extra-test-1-mlu")
@@ -51,22 +50,15 @@ class TestMLUDSABackend(CustomTestCase):
             token_to_kv_pool=NS(get_key_buffer=lambda layer_id: torch.zeros(1, 1, 4)),
         )
         backend.forward_metadata = MLUDSAForwardMetadata(
-            block_tables=torch.empty(0), seq_lens=torch.empty(0), query_len_sum=2
+            block_tables=torch.empty(0),
+            seq_lens=torch.ones(2, dtype=torch.int32),
+            query_len_sum=2,
         )
         # Expose the lengths passed to the external attention kernel.
         backend._forward_mla_cached_kv_attention = lambda q, layer, k_cache, **kwargs: (
             kwargs["context_lens"][:, None].expand(-1, 4)
         )
-        layer = NS(
-            layer_id=0,
-            tp_q_head_num=1,
-            tp_k_head_num=1,
-            qk_head_dim=4,
-            v_head_dim=4,
-            logit_cap=0,
-            is_cross_attention=False,
-            attn_type=AttentionType.DECODER,
-        )
+        layer = create_dsa_layer(heads=1, qk_dim=4, v_dim=4)
         batch = NS(forward_mode=mode, batch_size=2)
         q = torch.zeros(2, 1, 4)
 
@@ -214,19 +206,11 @@ class TestMLUDSABackend(CustomTestCase):
             token_to_kv_pool=pool,
         )
         backend.forward_metadata = MLUDSAForwardMetadata(
-            block_tables=torch.empty(0), seq_lens=torch.empty(0), query_len_sum=2
+            block_tables=torch.empty(0),
+            seq_lens=torch.ones(2, dtype=torch.int32),
+            query_len_sum=2,
         )
-        layer = NS(
-            layer_id=0,
-            tp_q_head_num=8,
-            tp_k_head_num=1,
-            qk_head_dim=576,
-            v_head_dim=512,
-            scaling=576**-0.5,
-            logit_cap=0,
-            is_cross_attention=False,
-            attn_type=AttentionType.DECODER,
-        )
+        layer = create_dsa_layer()
         q = torch.zeros(2, 8, 576, device="mlu", dtype=torch.bfloat16)
         k = torch.zeros(2, 1, 576, device="mlu", dtype=torch.bfloat16)
         selected = torch.tensor(
