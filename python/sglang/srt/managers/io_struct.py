@@ -1939,7 +1939,10 @@ def flat_top_logprobs_layout(
     """
     num_rows = len(top_logprobs_val)
     null_prefix = 0
-    while null_prefix < num_rows and not top_logprobs_val[null_prefix]:
+    # Rows may be lists or numpy views of dense decode chunks.
+    while null_prefix < num_rows and (
+        top_logprobs_val[null_prefix] is None or len(top_logprobs_val[null_prefix]) == 0
+    ):
         null_prefix += 1
     val_rows = top_logprobs_val[null_prefix:]
     k = len(val_rows[0]) if val_rows else top_logprobs_num
@@ -3305,6 +3308,12 @@ _msgpack_batch_decoder = msgspec.msgpack.Decoder(
     list[Union[_all_types]], dec_hook=dec_hook, ext_hook=ext_hook
 )
 _USE_PICKLE_IPC = envs.SGLANG_USE_PICKLE_IPC.get()
+
+
+def uses_pickle_ipc() -> bool:
+    """Whether sock_send pickles messages. Multimodal deployments use the typed
+    MessagePack schema regardless of SGLANG_USE_PICKLE_IPC."""
+    return _USE_PICKLE_IPC and not uses_multimodal_ipc()
 
 
 def hook_custom_types(*new_types: Type):

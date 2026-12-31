@@ -15,6 +15,7 @@ from typing import (
     Optional,
 )
 
+import numpy as np
 import torch
 import zmq
 
@@ -36,6 +37,7 @@ from sglang.srt.managers.io_struct import (
     DetokenizeReleaseReq,
     RequestOutputStats,
     encode_customized_info,
+    uses_pickle_ipc,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import BaseFinishReason
@@ -67,6 +69,26 @@ logger = logging.getLogger(__name__)
 
 
 DEFAULT_FORCE_STREAM_INTERVAL = envs.SGLANG_FORCE_STREAM_INTERVAL.get()
+
+
+def _pack_top_logprob_rows(rows: list, *, as_array: bool):
+    """Send dense decode top-logprob rows as one [rows, k] array.
+
+    Dense decode batches store per-token numpy row views. One contiguous array
+    pickles as a buffer instead of thousands of small objects; the tokenizer
+    manager converts it back to nested lists for nested responses. Ragged or
+    list-only rows keep the original list format. Without `as_array` the rows
+    become nested lists, for receivers that accept nothing else.
+    """
+    # A chunk mixes row kinds when the batch's requests stop or start sharing k.
+    dtype = next((row.dtype for row in rows if isinstance(row, np.ndarray)), None)
+    if dtype is None:
+        return rows
+    try:
+        packed = np.array(rows, dtype=dtype)
+    except ValueError:
+        return [np.asarray(row).tolist() for row in rows]
+    return packed if as_array else packed.tolist()
 
 
 class OutputSink(Enum):
@@ -544,8 +566,14 @@ class _GenerationStreamAccumulator:
     get_request_stats: Optional[Callable[[Req, int], Dict[str, Any]]] = None
     # By row, the finished requests' `request_stats`.
     rust_request_stats: dict = field(default_factory=dict)
+    # The typed MessagePack schema and the Rust frontend's column packing take
+    # nested lists only; pickle carries arrays as they are.
+    top_logprobs_as_arrays: bool = field(init=False)
 
     def __post_init__(self) -> None:
+        self.top_logprobs_as_arrays = (
+            self.output_sink is not OutputSink.RUST and uses_pickle_ipc()
+        )
         if self.output_sink is OutputSink.RUST:
             self.prompt_tokens = []
             self.cached_tokens = []
@@ -809,14 +837,20 @@ class _GenerationStreamAccumulator:
                     ]
                 )
                 self.output_top_logprobs_val.append(
-                    req.logprob.output_top_logprobs_val[
-                        send_output_token_logprobs_offset:logprob_end
-                    ]
+                    _pack_top_logprob_rows(
+                        req.logprob.output_top_logprobs_val[
+                            send_output_token_logprobs_offset:logprob_end
+                        ],
+                        as_array=self.top_logprobs_as_arrays,
+                    )
                 )
                 self.output_top_logprobs_idx.append(
-                    req.logprob.output_top_logprobs_idx[
-                        send_output_token_logprobs_offset:logprob_end
-                    ]
+                    _pack_top_logprob_rows(
+                        req.logprob.output_top_logprobs_idx[
+                            send_output_token_logprobs_offset:logprob_end
+                        ],
+                        as_array=self.top_logprobs_as_arrays,
+                    )
                 )
                 self.output_token_ids_logprobs_val.append(
                     req.logprob.output_token_ids_logprobs_val[
