@@ -1,3 +1,5 @@
+import weakref
+
 import torch
 from torch.distributed.tensor import DTensor
 
@@ -9,6 +11,7 @@ from sglang.multimodal_gen.runtime.distributed import (
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_sequence_parallel_group,
+    use_sequence_parallel_group,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
@@ -122,9 +125,6 @@ class LTX2AVDenoisingStage(LTX2DenoisingStage):
 class LTX2RefinementStage(LTX2AVDenoisingStage):
     """Stage-2 refinement wrapper that re-noises distilled LTX latents once."""
 
-    transformer = None
-    pipeline = None
-
     def __init__(
         self,
         transformer,
@@ -144,6 +144,9 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
             sampler_name=sampler_name,
         )
         self.distilled_sigmas = torch.tensor(distilled_sigmas)
+        self._fsdp_shard_width_cache: (
+            tuple[weakref.ref[torch.nn.Module], int | None] | None
+        ) = None
 
     def _refinement_component_name(self) -> str:
         pipeline = self.pipeline() if self.pipeline else None
@@ -164,21 +167,29 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
             )
         ]
 
+    def _fsdp_shard_width(self, transformer: torch.nn.Module) -> int | None:
+        cached = self._fsdp_shard_width_cache
+        if cached is not None and cached[0]() is transformer:
+            return cached[1]
+        shard_width: int | None = None
+        for param in transformer.parameters():
+            if isinstance(param, DTensor):
+                shard_width = param.device_mesh.size(-1)
+                break
+        self._fsdp_shard_width_cache = (weakref.ref(transformer), shard_width)
+        return shard_width
+
     def _fsdp_shards_across_cfg_ranks(self) -> bool:
         if self.transformer is not None and is_fsdp_managed_module(self.transformer):
             sp_size = get_sp_world_size() if model_parallel_is_initialized() else 1
-            for param in self.transformer.parameters():
-                if isinstance(param, DTensor):
-                    return param.device_mesh.size(-1) > sp_size
-            return True
-        if isinstance(self.server_args, ServerArgs):
-            return (
-                self.server_args.should_use_fsdp_for_component(
-                    self._refinement_component_name()
-                )
-                and self.server_args.hsdp_shard_dim > self.server_args.sp_degree
+            shard_width = self._fsdp_shard_width(self.transformer)
+            return True if shard_width is None else sp_size % shard_width != 0
+        return (
+            self.server_args.should_use_fsdp_for_component(
+                self._refinement_component_name()
             )
-        return False
+            and self.server_args.sp_degree % self.server_args.hsdp_shard_dim != 0
+        )
 
     @property
     def parallelism_type(self) -> StageParallelismType:
@@ -209,18 +220,34 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
         local_heads = num_heads // self.server_args.tp_size
         return local_heads % cfg_sp_group.ulysses_world_size == 0
 
+    def _will_shard_audio_for_folded_sp(
+        self, audio_latents: object, cfg_sp_group
+    ) -> bool:
+        pipeline_config = self.server_args.pipeline_config
+        if not is_ltx23_native_variant(pipeline_config.vae_config.arch_config):
+            return False
+        if self._should_use_ltx23_legacy_one_stage(self.server_args):
+            return False
+        with use_sequence_parallel_group(cfg_sp_group):
+            return pipeline_config.can_shard_audio_latents_for_sp(audio_latents)
+
     def _ring_fold_avoids_padding_mask(self, reqs: list[Req], cfg_sp_group) -> bool:
         # USPAttention's masked path rejects explicit padding masks under ring > 1;
-        # skip folding onto ring if either video frames or audio tokens would pad.
+        # skip folding onto ring if either video frames or SP-sharded audio tokens
+        # would pad.
         if cfg_sp_group.ring_world_size <= 1:
+            return True
+        if self._should_use_ltx23_legacy_one_stage(self.server_args):
             return True
         folded_sp = cfg_sp_group.world_size
         pipeline_config = self.server_args.pipeline_config
         for req in reqs:
             audio_latents = req.audio_latents
-            if isinstance(audio_latents, torch.Tensor) and audio_latents.ndim == 3:
-                if int(audio_latents.shape[1]) % folded_sp != 0:
-                    return False
+            if (
+                self._will_shard_audio_for_folded_sp(audio_latents, cfg_sp_group)
+                and int(audio_latents.shape[1]) % folded_sp != 0
+            ):
+                return False
             latents = req.latents
             if isinstance(latents, torch.Tensor) and latents.ndim == 3:
                 if req.height is None or req.width is None:

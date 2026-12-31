@@ -125,7 +125,7 @@ def reduce_scatter_sequence(
 
 
 def tensor_model_parallel_all_reduce(
-    input_: torch.Tensor, tp_group: GroupCoordinator | dist.ProcessGroup | None = None
+    input_: torch.Tensor, tp_group: dist.ProcessGroup = None
 ) -> torch.Tensor:
     """All-reduce the input tensor across model parallel group."""
     tp_group = tp_group or get_tp_group()
@@ -133,29 +133,11 @@ def tensor_model_parallel_all_reduce(
 
 
 def tensor_model_parallel_all_gather(
-    input_: torch.Tensor,
-    dim: int = -1,
-    tp_group: GroupCoordinator | dist.ProcessGroup | None = None,
-    counts: Sequence[int] | None = None,
+    input_: torch.Tensor, dim: int = -1, tp_group: dist.ProcessGroup = None
 ) -> torch.Tensor:
     """All-gather the input tensor across model parallel group."""
     tp_group = tp_group or get_tp_group()
-    if counts is not None:
-        return gather_sequence(input_, counts, tp_group, dim=dim)
     return tp_group.all_gather(input_, dim)
-
-
-def tensor_model_parallel_reduce_scatter(
-    input_: torch.Tensor,
-    dim: int = 0,
-    tp_group: GroupCoordinator | dist.ProcessGroup | None = None,
-    counts: Sequence[int] | None = None,
-) -> torch.Tensor:
-    """Reduce-scatter the input tensor across model parallel group."""
-    tp_group = tp_group or get_tp_group()
-    if counts is not None:
-        return reduce_scatter_sequence(input_, counts, tp_group, dim=dim)
-    return tp_group.reduce_scatter(input_, dim)
 
 
 # TODO: remove model, make it sequence_parallel

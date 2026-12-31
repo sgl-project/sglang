@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import LTX2PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.ltx_2_5 import LTX25PipelineConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.distributed import group_coordinator
 from sglang.multimodal_gen.runtime.distributed import parallel_state as ps
@@ -46,6 +47,8 @@ def _ltx2_stage_server_args(
     enable_breakable_cuda_graph: bool = False,
     kv_gather_degree: int = 1,
     tp_size: int = 1,
+    sp_degree: int = 1,
+    hsdp_shard_dim: int = 1,
     num_heads: int = 32,
 ):
     return SimpleNamespace(
@@ -53,8 +56,12 @@ def _ltx2_stage_server_args(
         enable_breakable_cuda_graph=enable_breakable_cuda_graph,
         kv_gather_degree=kv_gather_degree,
         tp_size=tp_size,
+        sp_degree=sp_degree,
+        hsdp_shard_dim=hsdp_shard_dim,
+        pipeline_class_name=None,
         pipeline_config=LTX2PipelineConfig(),
         _dit_num_attention_heads=lambda: num_heads,
+        should_use_fsdp_for_component=lambda _: False,
     )
 
 
@@ -103,6 +110,9 @@ def _check_folded_topology(rank, rendezvous):
         assert ps.get_sp_world_size() == 1
 
         stage = object.__new__(LTX2RefinementStage)
+        stage.transformer = None
+        stage.pipeline = None
+        stage._fsdp_shard_width_cache = None
         stage.server_args = _ltx2_stage_server_args(enable_cfg_parallel=True)
         stage.vae = None
         min_tokens = 2 * CFG_SP_MIN_TOKENS_PER_RANK
@@ -194,6 +204,9 @@ def test_auto_cfg_sp_is_limited_to_measured_execution_mode(
     platform, graph, tokens_per_rank
 ):
     stage = object.__new__(LTX2RefinementStage)
+    stage.transformer = None
+    stage.pipeline = None
+    stage._fsdp_shard_width_cache = None
     stage.server_args = _ltx2_stage_server_args(
         enable_cfg_parallel=True, enable_breakable_cuda_graph=graph
     )
@@ -232,9 +245,14 @@ def test_auto_cfg_sp_is_limited_to_measured_execution_mode(
 
 
 def _build_ltx2_refinement_stage(
-    *, num_heads: int | None = None, **server_args_kwargs
+    *,
+    config: LTX2PipelineConfig | None = None,
+    num_heads: int | None = None,
+    transformer=None,
+    **server_args_kwargs,
 ) -> tuple[LTX2RefinementStage, ServerArgs]:
-    config = LTX2PipelineConfig()
+    if config is None:
+        config = LTX2PipelineConfig()
     if num_heads is not None:
         config.dit_config.arch_config.num_attention_heads = num_heads
     with (
@@ -245,7 +263,7 @@ def _build_ltx2_refinement_stage(
         server_args = ServerArgs.from_kwargs(model_path="/fake", **server_args_kwargs)
     set_global_server_args(server_args)
     stage = LTX2RefinementStage(
-        transformer=None, scheduler=None, distilled_sigmas=[1.0, 0.0], vae=None
+        transformer=transformer, scheduler=None, distilled_sigmas=[1.0, 0.0], vae=None
     )
     return stage, server_args
 
@@ -291,20 +309,33 @@ def test_cfg_sp_head_divisibility_gate(num_heads, kv_gather_degree, expected):
 
 
 @pytest.mark.parametrize(
-    ("video_frames", "audio_tokens", "expected"),
+    ("variant", "video_frames", "audio_tokens", "expected"),
     [
-        # LTX-2.3 121 frames @ 24 fps: 16 video frames, 126 audio tokens.
-        # Folding ring=2 -> ring=4 would pad audio to 128 and pass an explicit mask.
-        (16, 126, StageParallelismType.MAIN_RANK_ONLY),
-        (18, 128, StageParallelismType.MAIN_RANK_ONLY),
-        (16, 128, StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS),
+        # LTX-2 and LTX-2.5 keep audio replicated, so 126 audio tokens do not
+        # introduce a mask when 16 video frames divide evenly across 4 ranks.
+        ("ltx_2", 16, 126, StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS),
+        ("ltx_2_5", 16, 126, StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS),
+        ("ltx_2", 18, 126, StageParallelismType.MAIN_RANK_ONLY),
+        # LTX-2.3 two-stage shards audio latents under SP: 121 frames @ 24 fps
+        # gives 16 video frames and 126 audio tokens, so folding ring=2 -> ring=4
+        # would pad audio to 128 and pass an explicit mask.
+        ("ltx_2_3", 16, 126, StageParallelismType.MAIN_RANK_ONLY),
+        ("ltx_2_3", 18, 128, StageParallelismType.MAIN_RANK_ONLY),
+        ("ltx_2_3", 16, 128, StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS),
     ],
 )
 def test_cfg_sp_ring_fold_skips_when_padding_mask_would_be_introduced(
-    video_frames, audio_tokens, expected
+    variant, video_frames, audio_tokens, expected
 ):
-    """Folding onto ring > 1 must skip when video frames or audio tokens would require padding."""
+    """Folding onto ring > 1 skips only when sharded video or audio would pad."""
+    if variant == "ltx_2_5":
+        config = LTX25PipelineConfig()
+    else:
+        config = LTX2PipelineConfig()
+        config.vae_config.arch_config.ltx_variant = variant
     stage, server_args = _build_ltx2_refinement_stage(
+        config=config,
+        pipeline_class_name="LTX2TwoStagePipeline",
         num_gpus=4,
         cfg_parallel_degree=2,
         sp_degree=2,
@@ -338,7 +369,7 @@ def test_cfg_sp_ring_fold_skips_when_padding_mask_would_be_introduced(
 
 
 def test_ltx2_refinement_keeps_fsdp_shard_group_in_lockstep_for_dp_cfg_fallback():
-    """Below the CFG->SP threshold, FSDP sharded across CFG ranks must run REPLICATED."""
+    """Short refinement keeps FSDP shard groups in lockstep whenever shards cross CFG."""
     stage_dp_cfg, dp_cfg_fsdp = _build_ltx2_refinement_stage(
         num_gpus=4,
         dp_size=2,
@@ -367,8 +398,22 @@ def test_ltx2_refinement_keeps_fsdp_shard_group_in_lockstep_for_dp_cfg_fallback(
             is StageParallelismType.REPLICATED
         )
 
-    # When HSDP shards strictly within SP (hsdp_shard_dim == sp_degree == 2),
-    # CFG rank 0's SP group never waits on CFG rank 1, so MAIN_RANK_ONLY remains valid.
+    # CFG=2, SP=3 with HSDP replicate=3 / shard=2 places middle shard [2, 3]
+    # across the CFG boundary even though shard_dim (2) < sp_degree (3).
+    stage_nondiv_hsdp, _ = _build_ltx2_refinement_stage(
+        num_gpus=6,
+        cfg_parallel_degree=2,
+        sp_degree=3,
+        ulysses_degree=1,
+        ring_degree=3,
+        hsdp_replicate_dim=3,
+        hsdp_shard_dim=2,
+        use_fsdp_inference=True,
+    )
+    assert stage_nondiv_hsdp.parallelism_type is StageParallelismType.REPLICATED
+
+    # When hsdp_shard_dim divides sp_degree (e.g. CFG=2, SP=2, HSDP rep=2/shard=2),
+    # CFG rank 0's shard group never waits on CFG rank 1, so MAIN_RANK_ONLY remains valid.
     stage_hsdp, _ = _build_ltx2_refinement_stage(
         num_gpus=4,
         cfg_parallel_degree=2,
@@ -378,6 +423,51 @@ def test_ltx2_refinement_keeps_fsdp_shard_group_in_lockstep_for_dp_cfg_fallback(
         use_fsdp_inference=True,
     )
     assert stage_hsdp.parallelism_type is StageParallelismType.MAIN_RANK_ONLY
+
+
+def test_ltx2_refinement_caches_fsdp_shard_width_for_active_transformer():
+    """Repeated parallelism_type calls reuse cached FSDP shard width per transformer."""
+
+    class _CountingTransformer(torch.nn.Module):
+        def __init__(self, shard_width: int):
+            super().__init__()
+            self.shard_width = shard_width
+            self.param_walks = 0
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+
+        def parameters(self, recurse: bool = True):
+            self.param_walks += 1
+            mesh = SimpleNamespace(size=lambda dim: self.shard_width)
+            yield SimpleNamespace(device_mesh=mesh)
+
+    transformer = _CountingTransformer(shard_width=2)
+    stage, _ = _build_ltx2_refinement_stage(
+        transformer=transformer,
+        num_gpus=6,
+        cfg_parallel_degree=2,
+        sp_degree=3,
+        ulysses_degree=1,
+        ring_degree=3,
+        hsdp_replicate_dim=3,
+        hsdp_shard_dim=2,
+        use_fsdp_inference=False,
+    )
+    with (
+        patch.object(denoising_av, "is_fsdp_managed_module", return_value=True),
+        patch.object(denoising_av, "model_parallel_is_initialized", return_value=True),
+        patch.object(denoising_av, "get_sp_world_size", return_value=3),
+        patch.object(denoising_av, "get_decode_parallel_world_size", return_value=1),
+        patch.object(denoising_av, "DTensor", SimpleNamespace),
+    ):
+        assert stage.parallelism_type is StageParallelismType.REPLICATED
+        assert stage.parallelism_type is StageParallelismType.REPLICATED
+        assert transformer.param_walks == 1
+
+        # Replacing the active transformer invalidates the cache.
+        replacement = _CountingTransformer(shard_width=3)
+        stage.transformer = replacement
+        assert stage.parallelism_type is StageParallelismType.MAIN_RANK_ONLY
+        assert replacement.param_walks == 1
 
 
 @pytest.mark.skipif(
