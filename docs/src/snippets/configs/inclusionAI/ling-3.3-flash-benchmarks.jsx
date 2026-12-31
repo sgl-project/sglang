@@ -86,41 +86,41 @@ export const benchmarks = [
     },
     {
       hw: "h200", spec: "off",
-      accuracy: { gsm8k_pct: 96.13, stop_rate_pct: 99.09 },
-      notes: "4× H200 TP4, standard. GSM8K had 1,307 stops and 12 length cutoffs. At concurrency 4, aggregate output was 236.784 tok/s at 8K and 148.047 tok/s at 32K.",
+      accuracy: { gsm8k_pct: 95.91, stop_rate_pct: 99.17 },
+      notes: "4× H200 TP4, standard. GSM8K had 1,308 stops and 11 length cutoffs. At concurrency 4, aggregate output was 299.298 tok/s at 8K and 174.581 tok/s at 32K.",
       rows: [
-        [1024, 1, 225.236, 10.4881, 68.668],
-        [1024, 8, 724.214, 15.3978, 357.030],
-        [1024, 16, 1028.020, 19.9171, 546.627],
-        [1024, 32, 1539.503, 25.9358, 829.371],
-        [8192, 1, 485.852, 10.5175, 370.856],
-        [8192, 4, 1571.858, 13.8338, 1006.332],
-        [32768, 1, 1903.202, 10.5236, 1141.635],
-        [32768, 4, 5118.428, 17.0316, 2405.767],
+        [1024, 1, 255.988, 8.7186, 81.345],
+        [1024, 8, 692.120, 11.4258, 467.881],
+        [1024, 16, 978.777, 14.8907, 714.250],
+        [1024, 32, 1421.117, 18.8820, 1106.810],
+        [8192, 1, 432.007, 8.7380, 443.630],
+        [8192, 4, 1395.273, 10.6429, 1272.016],
+        [32768, 1, 1695.247, 8.7490, 1347.784],
+        [32768, 4, 4555.712, 14.0176, 2836.934],
       ],
     },
     {
       hw: "h200", spec: "dspark",
-      accuracy: { gsm8k_pct: 96.06, stop_rate_pct: 99.32 },
-      notes: "4× H200 TP4, DSpark. GSM8K had 1,310 stops and 9 length cutoffs. Verify-weighted acceptance length was 4.39 tokens on six code and math prompts. At concurrency 4, aggregate output was 381.907 tok/s at 8K and 210.914 tok/s at 32K. At concurrency 32, DSpark saturated max_running_requests=16, so TTFT includes queueing.",
+      accuracy: { gsm8k_pct: 96.21, stop_rate_pct: 99.32 },
+      notes: "4× H200 TP4, DSpark with block size 4 and 5 draft tokens. GSM8K had 1,310 stops and 9 length cutoffs. Verify-weighted acceptance length was 4.44 tokens on six code and math prompts. At concurrency 4, aggregate output was 463.805 tok/s at 8K and 224.180 tok/s at 32K. At concurrency 32, DSpark saturated max_running_requests=16, so TTFT includes queueing.",
       rows: [
-        [1024, 1, 244.020, 5.7525, 120.289],
-        [1024, 8, 724.654, 10.7597, 469.921],
-        [1024, 16, 790.133, 14.2075, 699.667],
-        [1024, 32, 8125.328, 14.3169, 720.623],
-        [8192, 1, 517.698, 3.1225, 1024.188],
-        [8192, 4, 696.426, 8.8569, 1623.103],
-        [32768, 1, 1915.878, 3.0277, 2396.990],
-        [32768, 4, 5142.745, 8.9146, 3427.360],
+        [1024, 1, 267.672, 2.4740, 249.268],
+        [1024, 8, 1233.050, 9.1568, 515.352],
+        [1024, 16, 1080.186, 11.2634, 829.545],
+        [1024, 32, 6655.059, 11.4482, 913.224],
+        [8192, 1, 508.317, 3.1269, 1029.013],
+        [8192, 4, 838.764, 6.5965, 1971.173],
+        [32768, 1, 1721.815, 2.4278, 2800.458],
+        [32768, 4, 4611.902, 7.7162, 3642.918],
       ],
     },
   ].map(({ hw, spec, accuracy, notes, rows }) => ({
     match: { hw, quant: "mxfp4", spec },
-    sglang_version: hw === "h200" ? "e807fc13d71" : "7097e20d9fc",
+    sglang_version: hw === "h200" ? "f190fac904ba" : "7097e20d9fc",
     latencyPercentile: "P50",
     notes: "The lmsysorg/sglang:ling-3.3-flash image uses nightly-dev-20261231-53c6433b with [sgl-project/sglang#63559](https://github.com/sgl-project/sglang/pull/63559). " +
       (hw === "h200"
-        ? "We measured SGLang 7097e20d9fc plus #63559 (e807fc13d71) from source with transformers==5.19.0 and flashinfer==0.7.7. SM90 CUTLASS W4A16 pads the per-rank expert width from 320 to 384."
+        ? "On Hopper (SM90), SGLang selects Humming W4A8 automatically without extra flags or environment variables. We measured source build f190fac904ba with transformers==5.19.0, flashinfer==0.7.7 and humming-kernels==0.1.18."
         : "We measured a source build of SGLang 7097e20d9fc with the same MXFP4 changes, transformers==5.19.0 and --bf16-gemm-backend torch on B300 (SM103).") +
       " One sglang.benchmark.server_traffic --flush-cache sweep per layout and mode, N = 2 × C (two timed requests at C = 1). All 1,319 GSM8K questions used enable_thinking=false. " +
       notes + ` Throughput per GPU includes input and output. See [${hw.toUpperCase()} measurements](#${hw}-mxfp4-benchmarks).`,
