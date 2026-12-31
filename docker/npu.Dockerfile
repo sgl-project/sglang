@@ -49,7 +49,6 @@ ARG TORCHVISION_VERSION="0.28.0"
 ARG TORCHAUDIO_VERSION="2.11.0"
 ARG TORCH_NPU_VERSION="2.13.0"
 ARG MINDIESD_VERSION="3.4.1"
-ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
 ARG SGLANG_TAG=main
 
@@ -139,8 +138,7 @@ RUN set -eux; \
         torchvision==${TORCHVISION_VERSION} \
         torchaudio==${TORCHAUDIO_VERSION} \
         --index-url https://download.pytorch.org/whl/cpu; \
-    ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
-        --index-url "${TORCH_NPU_INDEX_URL}"
+    ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}"
 
 ### Install MemFabric
 RUN set -eux; \

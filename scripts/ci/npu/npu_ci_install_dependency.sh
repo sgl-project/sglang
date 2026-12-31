@@ -11,7 +11,6 @@ MINDIESD_VERSION="${MINDIESD_VERSION:-3.4.1}"
 TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.28.0}"
 TORCHAUDIO_VERSION="${TORCHAUDIO_VERSION:-2.11.0}"
 TORCH_NPU_VERSION="${TORCH_NPU_VERSION:-2.13.0}"
-TORCH_NPU_INDEX_URL="${TORCH_NPU_INDEX_URL:-https://ascend.devcloud.huaweicloud.com/pypi/simple/}"
 SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.12.0.post11}"
 PYARROW_VERSION="${PYARROW_VERSION:-23.0.1}"
 
@@ -46,7 +45,6 @@ ${PIP_INSTALL} --upgrade pip
 ${PIP_INSTALL} uv
 export UV_NO_CACHE=true
 export UV_SYSTEM_PYTHON=true
-export UV_INDEX_STRATEGY=unsafe-best-match
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 bash "${SCRIPT_DIR}/../utils/install_rustup.sh"
@@ -56,9 +54,8 @@ ${UV_PIP_INSTALL} pybind11 decorator attrs evalscope
 
 ${PIP_INSTALL} cannbot-dsl==0.8.5
 
-${UV_PIP_INSTALL} torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} --index-url ${TORCH_CACHE_URL:="https://download.pytorch.org/whl/cpu"} --extra-index-url ${PYPI_CACHE_URL:="https://pypi.org/simple/"}
-${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
-    --index-url "${TORCH_NPU_INDEX_URL}"
+${UV_PIP_INSTALL} torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} --index ${TORCH_CACHE_URL:="https://download.pytorch.org/whl/cpu"} --default-index ${PYPI_CACHE_URL:="https://pypi.org/simple/"}
+${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}"
 
 case "${DEVICE_TYPE}" in
     950)

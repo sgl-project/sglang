@@ -104,7 +104,7 @@ jobs:
           apt-get update -y
           apt-get install -y --no-install-recommends curl unzip libgl1 libglib2.0-0
 
-          eval "$(sed -nE 's/^[[:space:]]*ARG[[:space:]]+((CANN|PYTORCH|TORCHVISION|TORCHAUDIO|TORCH_NPU)_VERSION|TORCH_NPU_INDEX_URL|TRITON_AARCH64|SGLANG_KERNEL_NPU_TAG)=(.+)/\1=\3/p' docker/npu.Dockerfile)"
+          eval "$(sed -nE 's/^[[:space:]]*ARG[[:space:]]+((CANN|PYTORCH|TORCHVISION|TORCHAUDIO|TORCH_NPU)_VERSION|TRITON_AARCH64|SGLANG_KERNEL_NPU_TAG)=(.+)/\1=\3/p' docker/npu.Dockerfile)"
 
           MMPA="/usr/local/Ascend/cann-${CANN_VERSION}/aarch64-linux/lib64/libmmpa.so"
           if [ -f "${MMPA}" ]; then
@@ -122,19 +122,19 @@ jobs:
             "${PYTORCH_VERSION}" "${TORCHVISION_VERSION}" "${TORCHAUDIO_VERSION}" "${TORCH_NPU_VERSION}" \
             > /tmp/torch-constraints.txt
 
-          python3 -m pip install --no-cache-dir \
-            -i https://repo.huaweicloud.com/repository/pypi/simple/ \
-            --extra-index-url https://pypi.org/simple/ uv
+          python3 -m pip install --no-cache-dir -i https://pypi.org/simple/ uv
           cd /tmp
+          UV_SYSTEM_PYTHON=1 UV_NO_CACHE=1 uv pip install \
+            "torch==${PYTORCH_VERSION}" \
+            "torchvision==${TORCHVISION_VERSION}" \
+            "torchaudio==${TORCHAUDIO_VERSION}" \
+            --default-index https://download.pytorch.org/whl/cpu
           UV_SYSTEM_PYTHON=1 UV_NO_CACHE=1 uv pip install \
             /tmp/wheel-npu/sglang_npu-*.whl \
             -c /tmp/torch-constraints.txt \
             --find-links /tmp/npu-wheels \
-            --index-url https://download.pytorch.org/whl/cpu \
-            --extra-index-url "${TORCH_NPU_INDEX_URL}" \
-            --extra-index-url https://repo.huaweicloud.com/repository/pypi/simple/ \
-            --extra-index-url https://pypi.org/simple/ \
-            --index-strategy unsafe-best-match
+            --index https://pypi.org/simple/ \
+            --default-index https://ascend.devcloud.huaweicloud.com/pypi/simple/
 
           python3 - <<'PY'
           import os, torch, torch_npu, sglang
