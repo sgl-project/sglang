@@ -75,6 +75,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_memory,
+    get_model,
     get_parallel,
     get_schedule,
     get_serving,
@@ -860,7 +861,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             download_dir = target_worker.model_runner.load_config.download_dir
             if download_dir is None:
-                download_dir = server_args.download_dir
+                download_dir = get_model().download_dir
             quarot_config = build_dflash_quarot_config(
                 device=self.device,
                 mode=quarot_mode,
@@ -872,10 +873,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             if quarot_config is not None:
                 validate_dflash_quarot_draft_loader(
                     load_format=(
-                        server_args.speculative_draft_load_format
-                        or server_args.load_format
+                        get_spec().speculative_draft_load_format
+                        or get_model().load_format
                     ),
-                    weight_cache_mode=server_args.weight_cache_mode,
+                    weight_cache_mode=get_model().weight_cache_mode,
                 )
             quarot_scope = dflash_quarot_scope(quarot_config)
         with (

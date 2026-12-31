@@ -1340,6 +1340,7 @@ class DFlashDraftModel(nn.Module):
     _checkpoint_loaded = False
     _dflash_quarot_config = None
     _fc_is_quantized = False
+    _direct_weight_update_error: Optional[str] = None
     mask_embedding: Optional[nn.Parameter]
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
@@ -1528,6 +1529,7 @@ class DFlashDraftModel(nn.Module):
         self._fc_is_quantized = self.quantizable and _is_linear_quantized(
             quant_config, fc_prefix
         )
+        self._direct_weight_update_error = None
         if self._dflash_quarot_config is not None and self._fc_is_quantized:
             if self._dflash_quarot_config.mode == "on":
                 raise ValueError(
@@ -1542,6 +1544,12 @@ class DFlashDraftModel(nn.Module):
                 "a floating-point fc.weight)."
             )
             self._dflash_quarot_config = None
+        elif self._dflash_quarot_config is not None:
+            self._direct_weight_update_error = (
+                "DFlash QuaRot adaptation folds fc.weight at load time and does not "
+                "support load_format='direct' tensor updates; omit load_format so "
+                "updates run through load_weights()."
+            )
         # [start, end) fc output columns this rank computes; None = replicated fc.
         self.fc_tp_columns = self._resolve_fc_tp_columns()
         self._fc_ag_comm = None
@@ -1991,6 +1999,7 @@ class DFlashDraftModel(nn.Module):
                                 loaded_weight.dtype,
                             )
                             self._dflash_quarot_config = None
+                            self._direct_weight_update_error = None
                         else:
                             from sglang.srt.hardware_backend.npu.dflash_quarot import (
                                 fold_dflash_quarot_fc,
@@ -2132,6 +2141,7 @@ class DFlashDraftModel(nn.Module):
                 )
                 self._dflash_quarot_config = None
                 self._quarot_q = None
+                self._direct_weight_update_error = None
             else:
                 from sglang.srt.hardware_backend.npu.dflash_quarot import (
                     load_dflash_quarot_matrix,
@@ -2153,6 +2163,11 @@ class DFlashDraftModel(nn.Module):
                         existing_q.copy_(loaded_q)
                 else:
                     self._quarot_q = loaded_q
+                self._direct_weight_update_error = (
+                    "DFlash QuaRot adaptation folds fc.weight at load time and does not "
+                    "support load_format='direct' tensor updates; omit load_format so "
+                    "updates run through load_weights()."
+                )
         self._checkpoint_loaded = True
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):

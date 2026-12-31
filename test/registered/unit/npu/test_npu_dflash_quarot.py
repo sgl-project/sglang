@@ -1030,6 +1030,10 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     )
 
     def test_post_load_weights_preserves_quarot_buffer_storage_in_place(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _direct_weight_update_error,
+        )
+
         with tempfile.TemporaryDirectory() as tmp:
             h = 16
             q1 = _random_orthogonal(h, seed=101)
@@ -1038,10 +1042,14 @@ class TestNpuDFlashQuaRot(CustomTestCase):
             save_file({"global_rotation": q1}, str(q_path))
             cfg = DFlashQuaRotConfig(str(q_path), h, tmp)
 
+            plain_model = _make_real_dflash_model(hidden_size=h)
+            self.assertIsNone(_direct_weight_update_error(plain_model))
+
             model = _make_real_dflash_model(hidden_size=h, quarot_config=cfg)
             model.post_load_weights()
             first_q = model._quarot_q
             self.assertIsNotNone(first_q)
+            self.assertIsNotNone(_direct_weight_update_error(model))
             first_ptr = first_q.data_ptr()
 
             # Simulate re-entering post_load_weights() after an online tensor
