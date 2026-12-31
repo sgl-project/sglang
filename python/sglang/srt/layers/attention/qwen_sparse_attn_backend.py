@@ -480,6 +480,15 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def __init__(self, runner=None) -> None:
         self.runner = runner
+        # One FA3 split fixes batch dependence, but its reductions can still
+        # differ from Triton prefill when rescoring a rollout.
+        self._use_triton_paged_decode = (
+            is_batch_invariant_mode_enabled()
+            and is_sm90_supported()
+            and runner is not None
+            and runner.decode_attention_backend_str == "triton"
+            and runner.spec_algorithm.is_none()
+        )
         self.token_to_kv_pool = getattr(runner, "token_to_kv_pool", None)
         self._fused_kv_pool_eligible = self._supports_fused_kv_pool(
             self.token_to_kv_pool
@@ -2884,6 +2893,29 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 metadata.sequence_lengths,
                 layer.scaling,
+            )
+            return output.reshape(q.shape[0], -1)
+
+        if (
+            self._use_triton_paged_decode
+            and q.dtype == torch.bfloat16
+            and k_buffer.dtype == torch.bfloat16
+        ):
+            logger.info_once("QSA sparse decode uses the Triton paged prefill kernel")
+            cu_q = metadata.fa2_cu_seqlens_q
+            if cu_q is None:
+                cu_q = torch.arange(q.shape[0] + 1, dtype=torch.int32, device=q.device)
+            output = sparse_gqa_paged_prefill_triton(
+                q,
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                topk_indices,
+                cu_q,
+                metadata.sequence_lengths,
+                layer.scaling,
+                max_q=1,
+                req_indices=row_req_pool_indices,
             )
             return output.reshape(q.shape[0], -1)
 

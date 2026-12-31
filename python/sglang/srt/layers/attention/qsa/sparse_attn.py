@@ -774,6 +774,8 @@ def _resolve_prefill_slots(
     slots,
     cu_q,
     slot_table,
+    req_indices,
+    kv_lens,
     slot_rows,
     topk,
     si_m,
@@ -781,8 +783,7 @@ def _resolve_prefill_slots(
     st_m,
     BLOCK: tl.constexpr,
 ):
-    """``slots[row, j] = slot_table[entry % slot_rows, indices[row, j]]``, -1
-    where the index is; one program per query row of an entry."""
+    """Resolve one query row into KV pool slots, preserving masked entries."""
     entry = tl.program_id(1)
     q_start = tl.load(cu_q + entry)
     row = q_start + tl.program_id(0)
@@ -792,13 +793,28 @@ def _resolve_prefill_slots(
     cols = tl.arange(0, BLOCK)
     token = tl.load(indices + row * si_m + cols, mask=cols < topk, other=-1)
     valid = token >= 0
-    table_row = slot_table + (entry % slot_rows).to(tl.int64) * st_m
+    if req_indices is None:
+        req = entry % slot_rows
+    else:
+        req = tl.load(req_indices + entry)
+        valid = valid & (token < tl.load(kv_lens + entry))
+    table_row = slot_table + req.to(tl.int64) * st_m
     slot = tl.load(table_row + token, mask=valid, other=-1)
     tl.store(slots + row * ss_m + cols, slot, mask=cols < topk)
 
 
 def sparse_gqa_paged_prefill_triton(
-    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+    q,
+    k_cache,
+    v_cache,
+    slot_table,
+    indices,
+    cu_q,
+    kv_lens,
+    scale,
+    *,
+    max_q,
+    req_indices=None,
 ):
     """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
 
@@ -810,7 +826,8 @@ def sparse_gqa_paged_prefill_triton(
     per request (zigzag prev blocks, then next blocks) over one table row per
     request. ``max_q`` is the longest entry's query count, from host lengths.
     The selected tokens, the current chunk's included, must already be in the
-    pool.
+    pool. Decode passes the full request table and maps each entry to its
+    live row via ``req_indices``, including during CUDA graph replay.
 
     The slots are resolved in a pass of their own: looking them up inside the
     attention loop puts a second dependent load in front of every K/V load and
@@ -832,6 +849,8 @@ def sparse_gqa_paged_prefill_triton(
         slots,
         cu_q,
         slot_table,
+        req_indices,
+        kv_lens,
         slot_table.shape[0],
         topk,
         indices.stride(0),

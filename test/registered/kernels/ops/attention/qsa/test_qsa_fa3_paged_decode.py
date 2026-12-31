@@ -10,11 +10,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_module
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fa3_page_table_triton,
+    sparse_gqa_fwd_interface_triton,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.mem_cache_utils import routed
@@ -37,20 +40,15 @@ def _fresh_resolver():
     qsa_backend_module._resolve_fa3_sparse_decode.cache_clear()
 
 
-def _make_backend(k_pool, v_pool, req_to_token, graph_rows=0):
-    backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+def _make_backend(k_pool, v_pool, req_to_token, graph_rows=0, runner=None):
+    backend = QwenSparseAttnBackend(runner)
     backend.token_to_kv_pool = routed(
         SimpleNamespace(
             get_key_buffer=lambda _: k_pool, get_value_buffer=lambda _: v_pool
         )
     )
     backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
-    backend.qsa_profile = None
-    backend.forward_metadata = None
     backend._cuda_graph_max_tokens = graph_rows
-    backend._fa2_scratch = {}
-    backend._fa2_graph_scratch = {}
-    backend._fa3_page_tables = {}
     return backend
 
 
@@ -191,6 +189,35 @@ def test_fa3_paged_matches_reference(layout, contexts):
         q, k_pool, v_pool, req_to_token, indices, seq_lens, row_req, HEAD_DIM**-0.5
     )
     _check(out, ref)
+
+
+def test_deterministic_triton_decode_matches_prefill():
+    """Rescoring the same selected KV in a different request order preserves every bit."""
+    k, v = _pool(seed=21)
+    table = _req_to_token(3, seed=22)
+    lengths = [66, 129]
+    indices, lens, requests = _decode_rows(lengths, 1, seed=23)
+    requests = requests.flip(0)
+    gen = torch.Generator(device="cuda").manual_seed(24)
+    q = torch.randn(
+        sum(lengths), Q_HEADS, HEAD_DIM, generator=gen, device="cuda"
+    ).bfloat16()
+    cu = torch.tensor([0, lengths[0], sum(lengths)], device="cuda", dtype=torch.int32)
+    positions = torch.cat([torch.arange(n, device="cuda") for n in lengths])
+    cols = torch.arange(TOPK, dtype=torch.int32, device="cuda")
+    causal = torch.where(cols <= positions[:, None], cols, -1)
+    slots = torch.cat([table[r, :n] for r, n in zip(requests, lengths)])
+    runner = SimpleNamespace(
+        decode_attention_backend_str="triton", spec_algorithm=SpeculativeAlgorithm.NONE
+    )
+    with set_batch_invariant_mode(True):
+        backend = _make_backend(k, v, table, runner=runner)
+        prefill = sparse_gqa_fwd_interface_triton(
+            q, k[slots], v[slots], max(lengths), causal, cu, HEAD_DIM**-0.5
+        )
+        last = cu[1:] - 1
+        decoded = _run(backend, q[last], indices, lens, requests)
+    torch.testing.assert_close(decoded, prefill[last], rtol=0, atol=0)
 
 
 def test_fa3_page_table_compacts_valid_entries():
