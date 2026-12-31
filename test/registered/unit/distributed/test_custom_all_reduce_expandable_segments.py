@@ -1,6 +1,7 @@
 """Unit tests for the ROCm `CustomAllreduce` under expandable segments."""
 
 import unittest
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -29,6 +30,8 @@ class _FakeHip:
         self.gc_threshold = 0.0
         self.last_config = ""
         self.vmm_tensors = []
+        self.pool_active = False
+        self.pooled_tensors = []
         self.graph_inputs = []
         for config in configs:
             self.set_allocator_settings(config)
@@ -60,7 +63,22 @@ class _FakeHip:
         tensor = _real_empty(*args, **kwargs)
         if self.expandable:
             self.vmm_tensors.append(tensor)
+        if self.pool_active:
+            self.pooled_tensors.append(tensor)
         return tensor
+
+    def mem_pool(self):
+        if self.backend != "native":
+            raise RuntimeError(f"{self.backend} does not support createOrIncrefPool")
+        return object()
+
+    @contextmanager
+    def use_mem_pool(self, pool, device=None):
+        self.pool_active = True
+        try:
+            yield
+        finally:
+            self.pool_active = False
 
     def get_ipc_handle(self, tensor):
         if any(tensor is vmm for vmm in self.vmm_tensors):
@@ -114,6 +132,9 @@ class TestCustomAllreduceExpandableSegments(CustomTestCase):
             ),
             patch.object(torch.cuda, "is_current_stream_capturing", lambda: True),
             patch.object(torch, "empty", hip.empty),
+            patch.object(torch.cuda, "device", nullcontext),
+            patch.object(torch.cuda, "MemPool", hip.mem_pool),
+            patch.object(torch.cuda, "use_mem_pool", hip.use_mem_pool),
         ]
         for p in patches:
             p.start()
@@ -152,11 +173,14 @@ class TestCustomAllreduceExpandableSegments(CustomTestCase):
     def test_regular_segments_keep_registering_graph_inputs(self):
         ca, hip = self._build("")
         self.assertFalse(hip.expandable)
+        # Peers read a buffer that is a sub-block of its allocation at the wrong offset.
+        self.assertEqual([id(t) for t in hip.pooled_tensors], [id(ca.buffer)])
 
         self._capture_all_reduce(ca, hip)
         self.assertEqual(len(hip.graph_inputs), 1)
 
     def test_async_backend_keeps_registering_graph_inputs(self):
+        # MemPool() raises on this backend, so building must not reach it.
         ca, hip = self._build("", backend="cudaMallocAsync")
         self.assertFalse(ca.disabled)
 
