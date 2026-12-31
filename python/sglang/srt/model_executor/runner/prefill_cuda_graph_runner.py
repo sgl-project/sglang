@@ -92,6 +92,9 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_prefill_registry,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
+    checked_mla_gather,
+)
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     NgramEmbeddingInfo,
@@ -1463,6 +1466,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         *,
         captured_n: int,
         prefix_lens_cpu: list[int],
+        gather=None,
     ) -> None:
         """Refresh shared metadata/KV indices and zero rounded-up chunks."""
         assert self._prefill_static_buffers is not None
@@ -1491,6 +1495,15 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         req_pool_indices = self._prefill_static_buffers["req_pool_indices"][:bs]
         buffers.kv_indices[:captured_n].zero_()
         for chunk_idx in range(real_n):
+            if gather is not None:
+                gather(
+                    req_pool_indices,
+                    buffers.starts[chunk_idx],
+                    buffers.seq_lens[chunk_idx],
+                    buffers.cu_seq_lens[chunk_idx],
+                    buffers.kv_indices[chunk_idx],
+                )
+                continue
             create_chunked_prefix_cache_kv_indices[(bs,)](
                 req_to_token,
                 req_pool_indices,
@@ -1511,8 +1524,15 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             int(length) for length in forward_batch.extend_prefix_lens_cpu[:raw_bs]
         ] + [0] * (self._capture_req_slots - raw_bs)
 
+        # Only replay has live rows. Capture fills these buffers with synthetic IDs.
+        gather = None
+        if getattr(self.model_runner, "canary_manager", None) is not None:
+            gather = checked_mla_gather(
+                self.model_runner.attn_backend, ForwardMode.EXTEND
+            )
         self._populate_chunked_prefix_buffers(
             captured_n=capture_batch.num_prefix_chunks,
+            gather=gather,
             prefix_lens_cpu=prefix_lens_cpu,
         )
         # Kept in sync for backend diagnostics; replay kernels read the stable
@@ -2715,9 +2735,27 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             output, self.layer_model.last_hc_hidden_states = output
         return output
 
+    def _eager_tail_batch(
+        self, forward_batch: ForwardBatch, static_forward_batch: ForwardBatch
+    ) -> ForwardBatch:
+        """Prepare the same eager batch for canary resolution and model.forward."""
+        if self._is_full_backend:
+            # Full uses the live request count but must match the captured
+            # body's sharding decision without changing the caller's batch.
+            tail_batch = copy.copy(forward_batch)
+            tail_batch.attn_tp_sequence_sharded = (
+                static_forward_batch.attn_tp_sequence_sharded
+            )
+        else:
+            # Breakable graphs have no request-slot padding. MTP still needs
+            # the target's live multimodal embeddings in the eager wrapper.
+            tail_batch = static_forward_batch
+            tail_batch.mm_input_embeds = forward_batch.mm_input_embeds
+        return tail_batch
+
     def _execute_body_capture(
         self,
-        forward_batch: ForwardBatch,
+        tail_batch: ForwardBatch,
         static_forward_batch: ForwardBatch,
         static_num_tokens: int,
         raw_num_tokens: int,
@@ -2764,24 +2802,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         original_layer_forward = self.layer_model.forward
         self.layer_model.forward = replay_layer_forward
-        if full_path:
-            # Run the eager tail against the raw user-facing batch so it uses
-            # real request metadata instead of padded slots. Its SP verdict came
-            # from the unpadded count, though, while the captured body froze one
-            # at the padded bucket count; the two can differ, so carry the body's
-            # on a private view rather than mutating the caller's batch.
-            tail_batch = copy.copy(forward_batch)
-            tail_batch.attn_tp_sequence_sharded = (
-                static_forward_batch.attn_tp_sequence_sharded
-            )
-        else:
-            # BCG has no request-slot padding, so static_forward_batch is
-            # already the serving batch and already holds the body's verdict.
-            tail_batch = static_forward_batch
-        if not full_path:
-            # MTP consumes the target model's live multimodal embeddings in its
-            # eager wrapper before the captured transformer body is replayed.
-            tail_batch.mm_input_embeds = forward_batch.mm_input_embeds
         model_kwargs = kwargs
         if self._use_draft_input_embeds:
             # Draft forwards that accept `input_embeds` (all current EAGLE
@@ -2924,10 +2944,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # The only variants this runner records are chunked-prefix ones.
             if shape_key.variant_label is not None:
                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)
+            tail_batch = None
+            if not self.enable_cp_bcg_capture and self._uses_eager_prefill_tail():
+                tail_batch = self._eager_tail_batch(forward_batch, static_forward_batch)
             # Publish after replay prep, including the chunked-prefix gather
             # above, which also reads the shared tables.
             maybe_publish_prefill_shared_read_done(
-                self.model_runner, shared_read_ends, self.device_module
+                self.model_runner,
+                shared_read_ends,
+                self.device_module,
+                canary_batch=tail_batch,
             )
             self._wait_for_layer_loads()
 
@@ -2943,9 +2969,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     raw_num_tokens,
                     **kwargs,
                 )
-            elif self._uses_eager_prefill_tail():
+            elif tail_batch is not None:
                 output = self._execute_body_capture(
-                    forward_batch,
+                    tail_batch,
                     static_forward_batch,
                     static_num_tokens,
                     raw_num_tokens,

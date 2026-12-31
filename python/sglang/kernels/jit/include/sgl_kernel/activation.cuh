@@ -237,7 +237,7 @@ SGL_DEVICE float sqrt_softplus(float x) {
 /// \brief relu2(x) = max(x, 0)^2. No transcendental, so both modes are equal.
 template <bool kFastMath = true>
 SGL_DEVICE float relu2(float x) {
-  const auto r = fmaxf(x, 0.0f);
+  const auto r = x < 0.0f ? 0.0f : x;
   return r * r;
 }
 
