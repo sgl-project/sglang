@@ -1280,6 +1280,12 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         )
         self.num_pages = recent_gauge("sglang:num_pages", "Number of KV cache pages.")
         self.context_len = recent_gauge("sglang:context_len", "Maximum context length.")
+        self.cuda_allocator_retries = recent_gauge(
+            "sglang:cuda_allocator_retries",
+            "PyTorch native CUDA allocator retries since initialization or the last "
+            "accumulated memory stats reset on this device.",
+        )
+        self._next_allocator_sample = float("-inf")
         self.startup_available_gpu_memory_gb = recent_gauge(
             "sglang:startup_available_gpu_memory_gb",
             "Available GPU memory in GB at startup.",
@@ -1674,7 +1680,26 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             self.kv_events_snapshot_requests.labels(**self.labels, status=status)
         self._kv_snapshot_metrics_initialized = True
 
+    def _log_cuda_allocator_retries(self) -> None:
+        # Prefill and decode can report at different rates. Limit memory_stats
+        # to one call per second across all reporting paths.
+        now = time.monotonic()
+        if now < self._next_allocator_sample:
+            return
+        self._next_allocator_sample = now + 1.0
+
+        import torch
+
+        if torch.version.cuda is None or not torch.cuda.is_initialized():
+            return
+        if torch.cuda.get_allocator_backend() != "native":
+            return
+        retries = torch.cuda.memory_stats().get("num_alloc_retries")
+        if retries is not None:
+            self._log_gauge(self.cuda_allocator_retries, retries)
+
     def log_stats(self, stats: SchedulerStats) -> None:
+        self._log_cuda_allocator_retries()
         # Basics
         self._log_gauge_queue_count(self.num_running_reqs, stats.num_running_reqs)
         self._log_gauge_queue_count(self.num_queue_reqs, stats.num_queue_reqs)
