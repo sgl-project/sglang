@@ -14,10 +14,7 @@ from typing import Optional
 
 import torch
 
-from sglang.kernels.ops.communication.all_reduce_fusion import (
-    all_reduce_residual_norm,
-    moe_finalize_all_reduce_residual_norm,
-)
+from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.layers.layer_boundary import (
     FfnInputFusion,
     SumGroup,
@@ -135,13 +132,12 @@ class CustomAllReduceFusion:
             return None
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
-        return all_reduce_residual_norm(
-            owed.partial,
-            residual,
-            gamma,
-            plan.norm.variance_epsilon,
+        return ar_fusion.all_reduce_residual_norm(
             world_size=get_parallel().tp_size,
-            residual_out=torch.empty_like(residual),
+            partial=owed.partial,
+            residual=residual,
+            norm_weight=gamma,
+            eps=plan.norm.variance_epsilon,
         )
 
     def _ffn_input_add_norm(self, plan, hidden_states, residual, forward_batch):
@@ -154,33 +150,27 @@ class CustomAllReduceFusion:
             or not self._eligible(plan, forward_batch, int(hidden_states.shape[0]))
         ):
             return None
-        return all_reduce_residual_norm(
-            hidden_states,
-            residual,
-            gamma,
-            plan.norm.variance_epsilon,
+        return ar_fusion.all_reduce_residual_norm(
             world_size=get_parallel().tp_size,
-            residual_out=torch.empty_like(residual),
+            partial=hidden_states,
+            residual=residual,
+            norm_weight=gamma,
+            eps=plan.norm.variance_epsilon,
         )
 
     def _run_finalize(self, handoff, residual, gamma, eps):
-        return moe_finalize_all_reduce_residual_norm(
-            handoff.routed_output,
-            handoff.permuted_indices.reshape(-1),
-            handoff.expert_weights,
-            handoff.expert_weights.shape[1],
-            handoff.gated_shared_output,
-            residual,
-            gamma,
-            eps,
+        return ar_fusion.moe_finalize_all_reduce_residual_norm(
             world_size=get_parallel().tp_size,
-            hidden_dim=self.hidden_size,
-            residual_out=torch.empty_like(residual),
+            gemm2_out=handoff.routed_output,
+            expanded_idx_to_permuted_idx=handoff.permuted_indices.reshape(-1),
+            expert_weights=handoff.expert_weights,
+            shared_output=handoff.gated_shared_output,
+            residual=residual,
+            norm_weight=gamma,
+            eps=eps,
         )
 
     def _eligible(self, plan, forward_batch: ForwardBatch, m: int) -> bool:
-        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
         mode = forward_batch.forward_mode
         return bool(
             (mode.is_decode() or mode.is_target_verify())
@@ -189,11 +179,12 @@ class CustomAllReduceFusion:
             and _bf16_norm_gamma(plan.norm) is not None
             and not forward_batch.can_run_tbo
             and not is_in_breakable_cuda_graph()
-            # The norm's reduction order changes with the launch geometry.
-            and not is_batch_invariant_mode_enabled()
             and not get_attn_tp_context().input_scattered
             and not get_exec().comm.enable_quant_communications
             and TokenAxis.ATTN_TP not in plan.fused_input_rows(forward_batch).sharded
+            # can_fuse_all_reduce refuses batch-invariant mode (the norm's
+            # reduction order changes with the launch geometry), so this path
+            # reads the live mode once.
             and can_fuse_all_reduce(m, self.hidden_size)
         )
 

@@ -1,5 +1,4 @@
 import asyncio
-import os
 import sys
 
 import pytest
@@ -12,9 +11,7 @@ register_cuda_ci(est_time=70, stage="base-b", runner_config="1-gpu-small")
 
 
 def test_offline_chat_matches_template_and_engine_generation():
-    path = os.environ.get(
-        "SGLANG_TEST_CHAT_MODEL", "HuggingFaceTB/SmolLM2-135M-Instruct"
-    )
+    path = "HuggingFaceTB/SmolLM2-135M-Instruct"
     chats = [
         [{"role": "user", "content": "Name a musical instrument."}],
         [
@@ -76,18 +73,20 @@ def test_offline_chat_matches_template_and_engine_generation():
             by_index[event["index"]] = event["text"]
         assert [by_index[i] for i in range(4)] == expected_text
 
-        # A caller may stop reading a stream as soon as it has enough output.
-        stream = engine.chat(
-            chats, temperature=0, max_completion_tokens=32, stream=True
-        )
-        next(stream)
-        stream.close()
-
         async def wait_until_idle():
             while engine.tokenizer_manager.rid_to_state:
                 await asyncio.sleep(0.01)
 
-        engine.loop.run_until_complete(asyncio.wait_for(wait_until_idle(), timeout=10))
+        # Stop reading early for both single and parallel samples.
+        for n in (1, 2):
+            stream = engine.chat(
+                chats, n=n, temperature=0, max_completion_tokens=32, stream=True
+            )
+            next(stream)
+            stream.close()
+            engine.loop.run_until_complete(
+                asyncio.wait_for(wait_until_idle(), timeout=10)
+            )
 
 
 if __name__ == "__main__":

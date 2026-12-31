@@ -3,12 +3,17 @@
 import threading
 import time
 import unittest
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait
-from unittest.mock import patch
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
+    _layer_groups,
+    _parse_layer_group,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
@@ -17,12 +22,14 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 SLICE = 10
 
 
 class FakePool:
+    packed = True
+
     def __init__(self, skip_layers=()):
         self.skip_layers = set(skip_layers)
 
@@ -46,6 +53,7 @@ class FakeStore:
         self.lock = threading.Lock()
         self.ranges = []
         self.calls = []
+        self.call_widths = []
         self.events = []
 
     def batch_get_session_start(self, keys):
@@ -59,6 +67,8 @@ class FakeStore:
         time.sleep(self.delay(keys))
         with self.lock:
             self.calls.append(list(keys))
+            if sizes:
+                self.call_widths.append(len(sizes[0]))
             for key, key_ptrs, key_sizes, key_offsets in zip(
                 keys, ptrs, sizes, offsets
             ):
@@ -102,6 +112,7 @@ def make_linker(store, *, num_layers, layer_group, threads, pools):
     linker.pools = pools
     linker.storage = FakeStorage(store)
     linker.layer_done_counter = RecordingCounter(num_layers)
+    linker.staging = None
     return linker
 
 
@@ -145,6 +156,46 @@ class TestGroupedLoad(CustomTestCase):
         # Groups of two layers carry two ranges per key; keys split over two threads.
         self.assertTrue(all(len(call) <= 2 for call in store.calls))
         self.assertEqual(linker.layer_done_counter.order, [0, 1, 2, 3, 4])
+
+    def test_staged_groups_repeat_and_publish_in_order(self):
+        store = FakeStore()
+        linker = make_linker(
+            store,
+            num_layers=11,
+            layer_group=_parse_layer_group([2, 4]),
+            threads=1,
+            pools={PoolName.KV: FakePool()},
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        keys = ["k0", "k1", "k2"]
+        index = load(linker, [[transfer(PoolName.KV, keys)]])
+        self.assertTrue(linker.layer_done_counter.finish(index))
+        self.assertEqual(store.call_widths, [2, 4, 4, 1])
+        self.assertEqual(linker.layer_done_counter.order, list(range(11)))
+        expected = [
+            (key, (row, layer), layer * SLICE)
+            for row, key in enumerate(keys)
+            for layer in range(11)
+        ]
+        self.assertCountEqual(store.ranges, expected)
+
+    def test_layer_group_config(self):
+        self.assertEqual(_parse_layer_group("8"), 8)
+        self.assertEqual(_parse_layer_group(0), 1)
+        self.assertEqual(
+            [
+                len(g)
+                for g in _layer_groups(
+                    num_layers=10,
+                    layer_group=_parse_layer_group([1, 4]),
+                )
+            ],
+            [1, 4, 4, 1],
+        )
+        for widths in ([], [0], [1, -1], [1.5], [True], ["8"]):
+            with self.subTest(widths=widths):
+                with self.assertRaisesRegex(ValueError, "linker_load_layer_group"):
+                    _parse_layer_group(widths)
 
     def test_layers_complete_in_order_when_later_groups_finish_first(self):
         store = FakeStore(delay=lambda keys: 0.05 if keys == ["k0"] else 0)
@@ -401,6 +452,55 @@ class TestLoadFence(CustomTestCase):
                     self.assertEqual(events, ["indices"] + ["build"] * 3)
                     self.assertEqual(store.calls, [])
                     self.assertEqual(linker.layer_done_counter.order, [])
+
+
+class TestOffloadOrder(CustomTestCase):
+    def test_offloads_with_nothing_to_write_ack_after_earlier_offloads(self):
+        """An offload with nothing to write on this rank used to ACK before earlier
+        queued offloads, so the cross-rank count released nodes still being written."""
+        linker = object.__new__(MooncakeDirectLinker)
+        linker.offload_queue, linker.offload_results = Queue(), Queue()
+        linker.offload_pools = {PoolName.MAMBA}
+        linker.page_size, linker.stats = 1, {"offload": 0}
+        linker.freeze_gc_once = lambda: None
+        linker.record_transfer_ready = lambda: SimpleNamespace(synchronize=lambda: None)
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda transfers, allow_partial: transfers
+        )
+        linker.storage = MagicMock()
+        linker.storage.batch_set_v2.return_value = {PoolName.MAMBA: [False]}
+        kv = PoolTransfer(PoolName.KV, keys=["k"])
+        mamba = PoolTransfer(PoolName.MAMBA, keys=["k"])
+        self.assertTrue(linker.offload([kv, mamba]))
+        self.assertTrue(linker.offload([kv]))
+        self.assertEqual(linker.offload_results.qsize(), 0)
+        linker.offload_queue.put(None)
+        linker.offload_thread_func()
+        self.assertEqual(
+            [linker.pop_completed_offload() for _ in range(2)], [False, True]
+        )
+        linker.storage.batch_set_v2.assert_called_once_with([mamba], None)
+
+
+class TestPPLookup(CustomTestCase):
+    def test_later_stage_lookup_queries_only_its_own_keys(self):
+        linker = object.__new__(MooncakeDirectLinker)
+        linker.pp_rank = 1
+        linker.pp_stage_suffixes = [{}, {}]
+        linker.stats = defaultdict(int)
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda transfers: transfers
+        )
+        queried = []
+
+        def batch_exists_v2(keys, transfers):
+            queried.append(list(keys))
+            return SimpleNamespace(restorable_prefix_pages=[1, 2])
+
+        linker.storage = SimpleNamespace(batch_exists_v2=batch_exists_v2)
+        kv = transfer(PoolName.KV, ["k0", "k1"])
+        self.assertEqual(linker.lookup("rid", [kv]), [1, 2])
+        self.assertEqual(queried, [["k0", "k1"]])
 
 
 if __name__ == "__main__":
