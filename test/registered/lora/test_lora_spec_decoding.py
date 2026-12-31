@@ -187,7 +187,7 @@ class TestEagle3MultiLoRA(CustomTestCase):
 
     def test_speculation_is_active(self):
         self._generate(PROMPTS, [ADAPTERS[0][0]] * len(PROMPTS))
-        info = requests.get(self.base_url + "/get_server_info").json()
+        info = requests.get(self.base_url + "/server_info").json()
         accept_length = info["internal_states"][0]["avg_spec_accept_length"]
         self.assertGreater(
             accept_length,

@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import sys
 import time
@@ -9,7 +10,7 @@ import requests
 import torch
 
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import is_sm100_supported, kill_process_tree
+from sglang.srt.utils import kill_process_tree
 from sglang.srt.weight_cache.protocol import get_ready_path, get_socket_path
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
@@ -308,7 +309,7 @@ class TestWeightCacheDaemonTP2(CustomTestCase):
         Without this, the test would still pass if the IPC path silently
         regressed to disk loading (the daemon would just sit unused), because
         generation output looks identical either way. The engine-side loader
-        logs "[WeightCacheModelLoader] Loaded model via IPC" on every rank, so
+        logs "Loaded model via IPC" on every rank, so
         its presence in the captured server logs is our proof the IPC path ran.
         """
         for stream in (getattr(self, "stdout", None), getattr(self, "stderr", None)):
@@ -496,12 +497,15 @@ class TestWeightCacheDaemonQwen3MoeEP(TestWeightCacheDaemonTP2):
     """Qwen3 MoE with static expert parallelism through the existing IPC fixture."""
 
     model_override = DEFAULT_TARGET_MODEL_EAGLE_DP_ATTN
-    compare_with_disk = True  # flashinfer_trtllm's packed BF16 experts on SM100
+    compare_with_disk = True
     daemon_args = [
         "--dp",
         "1",
         "--ep-size",
         "2",
+        # The TRT-LLM router expects a logit per physical expert, including replicas.
+        "--moe-runner-backend",
+        "triton",
         "--ep-num-redundant-experts",
         "2",
         "--random-seed",
@@ -533,53 +537,43 @@ class TestWeightCacheDaemonQwen3MoeAttnCP(TestWeightCacheDaemonTP2):
     server_args = daemon_args[:]
 
 
-def _moe_runner_args() -> list:
-    """On SM100, SGLang picks the flashinfer_trtllm MoE runner for BF16 Qwen3-MoE.
-    Its weight post-processing reshapes the expert weights, which an engine that
-    loads them over IPC (meta-initialized, no post-processing) cannot reproduce,
-    with torch_ipc and vmm_fd alike. There, the MoE vmm_fd variant pins the
-    triton runner on the daemons and the servers of both transports, so it
-    compares the transports only."""
-    return ["--moe-runner-backend", "triton"] if is_sm100_supported() else []
-
-
 class _VmmFdVariant:
     """The parent fixture with ``--weight-cache-transport vmm_fd`` on the daemon
     and the server.
 
-    The greedy outputs must equal those of the torch_ipc fixture with the same
-    configuration. When that fixture has not come up in this process (the
-    parent class did not run first, or ``extra_args()`` adds arguments), it is
-    launched here first to record them. The last test kills the daemon: the
-    engine's own vmm_fd mappings keep its weights valid, so its greedy outputs
-    stay what they were right before the kill.
+    Reuse the matching torch_ipc outputs, or run the parent fixture once
+    to collect them. The engine must reproduce its greedy outputs after
+    daemon exit using its own VMM mappings.
     """
 
-    # The torch_ipc fixture it matches is compared with a disk load already.
+    # Check both dense and static-EP TP2 snapshots against the checkpoint.
     compare_with_disk = False
-
-    @classmethod
-    def extra_args(cls) -> list:
-        """Arguments added to the daemon and the server of both transports."""
-        return []
 
     @classmethod
     def setUpClass(cls):
         model = getattr(cls, "model_override", None) or DEFAULT_MODEL
-        daemon_args = [*cls.daemon_args, *cls.extra_args()]
-        server_args = [*cls.server_args, *cls.extra_args()]
-        key = _config_key(model, cls.tp_size, daemon_args, server_args)
+        key = _config_key(model, cls.tp_size, cls.daemon_args, cls.server_args)
         if key not in _GREEDY_OUTPUTS:
-            cls.daemon_args, cls.server_args = daemon_args, server_args
             super().setUpClass()
             super().tearDownClass()
         cls.reference_outputs = _GREEDY_OUTPUTS[key]
-        cls.daemon_args = daemon_args + VMM_FD_ARGS
-        cls.server_args = server_args + VMM_FD_ARGS
+        cls.compare_with_disk = cls.tp_size == 2
+        cls.daemon_args = cls.daemon_args + VMM_FD_ARGS
+        cls.server_args = cls.server_args + VMM_FD_ARGS
         super().setUpClass()
 
     def test_loaded_via_vmm_fd(self):
         logs = _read_logs(self.log_files)
+        if current_platform.is_cuda():
+            versions = re.findall(
+                r"Loaded model via IPC using VMM snapshot ([0-9a-f]+)", logs
+            )
+            self.assertEqual(
+                len(versions), self.tp_size, "Expected a snapshot on every rank"
+            )
+            self.assertEqual(
+                len(set(versions)), 1, "Ranks attached to different publications"
+            )
         self.assertEqual(
             logs.count("vmm_fd: mapped"),
             self.tp_size,
@@ -646,10 +640,6 @@ class TestWeightCacheDaemonQwen3MoeEPVmmFd(
     _VmmFdVariant, TestWeightCacheDaemonQwen3MoeEP
 ):
     """Qwen3 MoE expert parallelism over the vmm_fd transport."""
-
-    @classmethod
-    def extra_args(cls) -> list:
-        return _moe_runner_args()
 
 
 @unittest.skipIf(

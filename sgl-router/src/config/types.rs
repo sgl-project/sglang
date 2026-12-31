@@ -207,18 +207,21 @@ pub enum DecodePolicyKind {
 /// which in PD mode is every decode rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DpRankPolicy {
-    /// The rank with the fewest requests this router has in flight on it.
+    /// Fewest local in-flight requests. For PD decode with fresh reports from
+    /// all ranks, scan every rank and minimize reported requests plus
+    /// replica-scaled unreported dispatches minus local completions, with a
+    /// replica-staggered tie-break.
     #[default]
     #[value(name = "least_in_flight")]
     LeastInFlight,
-    /// The worker's ranks in turn.
+    /// The worker's ranks in turn from a random starting rank.
     #[value(name = "round_robin")]
     RoundRobin,
     /// The rank expected to hold the fewest KV tokens by the engine's
     /// `--load-publish-endpoint` feed: tokens in use plus queued, with every
     /// request the rank holds charged a typical request's KV. Ties,
     /// and a worker without a fresh reading for every rank, fall back to
-    /// `least_in_flight`.
+    /// local in-flight counts.
     #[value(name = "least_tokens")]
     LeastTokens,
 }
@@ -410,6 +413,88 @@ pub struct ObservabilityConfig {
     pub log_level: String,
     /// Tracing output format.
     pub log_format: LogFormat,
+    pub trace: TraceConfig,
+}
+
+/// Export of the router's `tracing` spans as OpenTelemetry spans over OTLP.
+/// Off unless `--enable-trace` is passed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TraceConfig {
+    pub enable_trace: bool,
+    /// OTLP endpoint. `None` defers to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+    /// and then `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://localhost:4317`
+    /// for gRPC, `http://localhost:4318/v1/traces` for HTTP).
+    pub otlp_traces_endpoint: Option<String>,
+    /// Fraction of root spans to sample. `None` defers to `OTEL_TRACES_SAMPLER`
+    /// and `OTEL_TRACES_SAMPLER_ARG`, which sample every span when unset.
+    pub trace_sampler_ratio: Option<f64>,
+    /// How much of a request's handling becomes spans; see [`TraceLevel`].
+    /// Unset when neither the flag nor `SGLANG_TRACE_LEVEL` gave a value, in
+    /// which case [`TraceLevel::DEFAULT`] applies.
+    pub trace_level: Option<TraceLevel>,
+    /// The OTLP transport. `None` defers to `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`
+    /// and then `OTEL_EXPORTER_OTLP_PROTOCOL` (default gRPC).
+    pub otlp_traces_protocol: Option<OtlpProtocol>,
+}
+
+/// How much of a request's handling is traced. Each stage of the handling has
+/// a level and is traced when the configured level is at least as high, so a
+/// higher level traces more of the handling. The numbers mean what they mean
+/// for the engine's `SGLANG_TRACE_LEVEL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum TraceLevel {
+    /// Nothing.
+    Off,
+    /// The request's root span, and the calls and waits that reach a worker:
+    /// `router.dispatch`, `router.prefill` and `router.decode_admit`.
+    WorkerCalls,
+    /// Level 1, plus the stages around them: `router.prepare`,
+    /// `router.select`, `router.prefix_lookup` and `router.abort`.
+    Stages,
+    /// Level 2, plus the router's own conversions between API formats:
+    /// `router.convert`.
+    #[default]
+    All,
+}
+
+impl TraceLevel {
+    /// `SGLANG_TRACE_LEVEL`, as the engine reads it.
+    pub const ENV: &str = "SGLANG_TRACE_LEVEL";
+    pub const DEFAULT: Self = Self::All;
+
+    /// The level `raw` names: `0` to `3`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "0" => Some(Self::Off),
+            "1" => Some(Self::WorkerCalls),
+            "2" => Some(Self::Stages),
+            "3" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+/// The transport the spans leave on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum OtlpProtocol {
+    /// OTLP over gRPC.
+    #[default]
+    Grpc,
+    /// OTLP over HTTP with a protobuf body.
+    #[clap(name = "http/protobuf")]
+    HttpProtobuf,
+}
+
+impl OtlpProtocol {
+    /// The name the flag and the `OTEL_EXPORTER_OTLP_PROTOCOL` variables use.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "grpc" => Some(Self::Grpc),
+            "http/protobuf" => Some(Self::HttpProtobuf),
+            _ => None,
+        }
+    }
 }
 
 /// `text` for human-readable dev output, `json` for one-line-per-record
@@ -432,6 +517,7 @@ impl Default for ObservabilityConfig {
         Self {
             log_level: default_log_level(),
             log_format: LogFormat::default(),
+            trace: TraceConfig::default(),
         }
     }
 }
@@ -700,6 +786,8 @@ pub enum BalancedBy {
     PrefillTokens,
     /// Engine-reported running requests.
     RunningRequests,
+    /// Estimated prefill queue time in milliseconds. Requires fresh estimates.
+    QueueMs,
 }
 
 impl BalancedBy {
@@ -708,6 +796,7 @@ impl BalancedBy {
         match self {
             Self::PrefillTokens => 1_024,
             Self::RunningRequests => 4,
+            Self::QueueMs => 1_500,
         }
     }
 }
@@ -784,6 +873,16 @@ pub struct AffinityConfig {
     /// request without one uses every prefill worker whose bucket admits its
     /// context.
     pub route_by_uncached_tokens: bool,
+    /// This replica's 0-based position among `replica_count` identically
+    /// configured router replicas. With both set, cold prefill dispatch reads
+    /// only Router-local in-flight load and breaks ties with a rotating cursor
+    /// offset by `replica_index * pool_len / replica_count` over a URL-stable
+    /// order, so independent replicas stripe a cold burst deterministically
+    /// instead of colliding on the same workers.
+    pub replica_index: Option<usize>,
+    /// See `replica_index`; `None` on either falls back to peer-discovered
+    /// replica coordinates when available, else keeps the sampled fallback.
+    pub replica_count: Option<usize>,
 }
 
 impl Default for AffinityConfig {
@@ -813,6 +912,8 @@ impl Default for AffinityConfig {
             saturation_queue_floor: None,
             min_load_choices: DEFAULT_MIN_LOAD_CHOICES,
             route_by_uncached_tokens: false,
+            replica_index: None,
+            replica_count: None,
         }
     }
 }

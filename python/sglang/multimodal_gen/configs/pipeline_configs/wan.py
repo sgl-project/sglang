@@ -476,6 +476,14 @@ class Wan_Animate_2_14B_Config(WanI2V720PConfig):
                 f"(--ring-degree {server_args.ring_degree}); use --ulysses-degree N "
                 "with --ring-degree 1."
             )
+        if server_args.kv_gather_degree > 1 and (
+            server_args.ulysses_degree != server_args.sp_degree
+        ):
+            raise NotImplementedError(
+                "Wan-Animate-2 does not support K/V-gather sequence parallelism "
+                f"(--kv-gather-degree {server_args.kv_gather_degree}); use "
+                "--ulysses-degree N spanning the full SP group."
+            )
         num_heads = self.dit_config.num_attention_heads
         if num_heads % server_args.tp_size != 0:
             raise ValueError(
@@ -504,14 +512,6 @@ class Wan_Animate_2_14B_Config(WanI2V720PConfig):
                 "its in-context self-attention runs on torch flex_attention only. Drop "
                 "the flag; the text encoder still takes "
                 "--component-attention-backends text_encoder=<backend>."
-            )
-        # The parent block applies the offline Q/K rotation inside its own attention
-        # path; forward_ref / forward_gen never do, so a rotated checkpoint would load
-        # and produce wrong output without a message.
-        if envs.SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION:
-            raise ValueError(
-                "Wan-Animate-2 does not support SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION "
-                "(offline Q/K rotation); unset it for this model."
             )
         super().validate_server_args(server_args)
 

@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+    AutoResidencyReq,
     ReleaseRealtimeSessionReq,
     SetLoraReq,
     ShutdownReq,
@@ -22,6 +23,7 @@ from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     _CONTROL_REQ_TYPES,
     AsyncSchedulerClient,
     SchedulerClient,
+    _merge_auto_residency_results,
     _merge_fanout_results,
     _select_replica,
 )
@@ -61,6 +63,7 @@ def test_session_requests_stick_to_one_replica(dp_size):
 
 
 def test_control_reqs_are_recognized():
+    assert isinstance(AutoResidencyReq(), _CONTROL_REQ_TYPES)
     assert isinstance(SetLoraReq(lora_nickname="x", lora_path="y"), _CONTROL_REQ_TYPES)
     assert isinstance(ShutdownReq(), _CONTROL_REQ_TYPES)
     assert not isinstance([_req()], _CONTROL_REQ_TYPES)
@@ -72,6 +75,78 @@ def test_fanout_merge_surfaces_the_failing_replica():
     bad = OutputBatch(error="replica 1 exploded")
     assert _merge_fanout_results([ok, bad]) is bad
     assert _merge_fanout_results([ok, OutputBatch(output=None)]) is ok
+
+
+@pytest.mark.parametrize(
+    "replies,expected_index",
+    [
+        (
+            [
+                OutputBatch(output={"status": "skipped"}),
+                OutputBatch(output={"status": "adjusted"}),
+            ],
+            1,
+        ),
+        (
+            [
+                OutputBatch(output={"status": "adjusted", "short_validation": True}),
+                OutputBatch(output={"status": "adjusted", "short_validation": False}),
+            ],
+            1,
+        ),
+        (
+            [
+                OutputBatch(
+                    output={"status": "rolled_back"},
+                    error="original placement restored",
+                ),
+                OutputBatch(output={"status": "adjusted"}),
+            ],
+            1,
+        ),
+        (
+            [
+                OutputBatch(output={"status": "adjusted"}),
+                OutputBatch(
+                    output={"status": "rollback_failed"}, error="restart required"
+                ),
+            ],
+            1,
+        ),
+        (
+            [
+                OutputBatch(output={"status": "skipped"}),
+                OutputBatch(output={"status": "rolled_back"}),
+            ],
+            1,
+        ),
+        (
+            [
+                OutputBatch(output={"status": "skipped"}),
+                OutputBatch(output={"status": "skipped", "recovering_from_oom": True}),
+            ],
+            1,
+        ),
+        (
+            [
+                OutputBatch(output={"status": "skipped"}),
+                OutputBatch(output={"status": "validated"}),
+            ],
+            1,
+        ),
+    ],
+    ids=[
+        "adjusted-over-skipped",
+        "full-validation-over-short",
+        "adjusted-over-local-rollback",
+        "rollback-failed-over-adjusted",
+        "rolled-back-over-skipped",
+        "unrecoverable-oom-over-skipped",
+        "validated-over-skipped",
+    ],
+)
+def test_auto_residency_fanout_merge_precedence(replies, expected_index):
+    assert _merge_auto_residency_results(replies) is replies[expected_index]
 
 
 @pytest.mark.parametrize("client_type", [SchedulerClient, AsyncSchedulerClient])
@@ -120,9 +195,18 @@ def test_fanout_preserves_fatal_reply_before_later_timeout(client_type, error):
     [(), (None,), ("CUDA out of memory",), ("invalid request",)],
     ids=["fatal-first", "success-first", "oom-first", "ordinary-error-first"],
 )
-def test_fanout_stops_on_fatal_reply_without_deadline(client_type, prior_errors):
+@pytest.mark.parametrize("auto_residency", [False, True])
+def test_fanout_stops_on_fatal_reply_without_deadline(
+    client_type, prior_errors, auto_residency
+):
     fatal = OutputBatch(error="CUDA error: an illegal memory access was encountered")
-    replies = [OutputBatch(error=error) for error in prior_errors] + [fatal]
+    replies = [
+        OutputBatch(
+            error=error,
+            output={"status": "adjusted"} if auto_residency else None,
+        )
+        for error in prior_errors
+    ] + [fatal]
     endpoints = [f"tcp://replica-{i}" for i in range(len(replies) + 1)]
     client = client_type()
     client.server_args = SimpleNamespace(
@@ -141,7 +225,11 @@ def test_fanout_stops_on_fatal_reply_without_deadline(client_type, prior_errors)
 
     mock_type = AsyncMock if client_type is AsyncSchedulerClient else Mock
     client._forward_one = mock_type(side_effect=reply)
-    request = SetLoraReq(lora_nickname="x", lora_path="y")
+    request = (
+        AutoResidencyReq()
+        if auto_residency
+        else SetLoraReq(lora_nickname="x", lora_path="y")
+    )
     if client_type is AsyncSchedulerClient:
         result = asyncio.run(asyncio.wait_for(client.forward(request), timeout=1))
     else:
