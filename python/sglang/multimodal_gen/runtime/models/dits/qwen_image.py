@@ -978,9 +978,11 @@ class QwenImageCrossAttention(nn.Module):
         if not (
             self.use_fused_qkv_epilogue
             and self.qk_norm
+            and self.head_dim == 128
             and current_platform.is_cuda()
             and current_arch().is_sm(9, 0)
             and self.attn.backend == AttentionBackendEnum.FA
+            and self.attn._supports_cuda_varlen_unpad()
             and isinstance(self.attn.attn_impl, _fa_mod.FlashAttentionImpl)
             and _fa_mod.fa_ver == 3
             and self.attn.attn_impl.sinks is None
@@ -2663,6 +2665,7 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
 
             use_sm90_tail = (
                 QWEN_IMAGE_SM90_TAIL_ATTN.is_enabled(self)
+                and hidden_states.dtype == torch.bfloat16
                 and current_platform.is_cuda()
                 and current_arch().is_sm(9, 0)
                 and batch_size == 1

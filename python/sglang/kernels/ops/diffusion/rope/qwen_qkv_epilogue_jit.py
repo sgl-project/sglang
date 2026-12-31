@@ -83,8 +83,6 @@ def try_fused_qwen_qkv_epilogue(
     global _WARMED
     if torch.compiler.is_compiling():
         return None
-    if torch.cuda.is_current_stream_capturing() and not _WARMED:
-        return None
     if not (
         _qkv_tensor(img_q)
         and _qkv_tensor(img_k, img_q)
@@ -95,6 +93,8 @@ def try_fused_qwen_qkv_epilogue(
         and img_q.shape[2] == txt_q.shape[2]
         and current_arch().is_sm_at_least(9)
     ):
+        return None
+    if not _WARMED and torch.cuda.is_current_stream_capturing():
         return None
 
     heads = img_q.shape[2]
