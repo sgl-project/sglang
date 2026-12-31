@@ -13,6 +13,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ComponentUse,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import ParallelTiledVAE
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    use_vae_decode_quality,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     StageParallelismType,
@@ -76,6 +79,10 @@ class LTX2AVDecodingStage(DecodingStage):
             ]
         )
         return uses
+
+    @property
+    def supports_light_decoder(self) -> bool:
+        return True
 
     @staticmethod
     def _ltx2_should_externally_denorm_video_latents(server_args: ServerArgs) -> bool:
@@ -212,6 +219,18 @@ class LTX2AVDecodingStage(DecodingStage):
         server_args: ServerArgs,
         on_frames: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
+        light = self._requested_light_decoder(batch, server_args)
+        if light is not None:
+            if batch.use_diffusion_decoder:
+                raise ValueError(
+                    'vae_decoder="light" and use_diffusion_decoder are exclusive'
+                )
+            # the light decoder reads the normalized latents and returns [0, 1]
+            video = light.decode(batch.latents) * 2 - 1
+            if on_frames is not None:
+                on_frames(video)
+            return video
+
         vae_dtype = resolve_decode_precision(server_args, "vae")
         vae_autocast_enabled = autocast_enabled(vae_dtype, server_args.disable_autocast)
 
@@ -258,9 +277,17 @@ class LTX2AVDecodingStage(DecodingStage):
                     should_cast_vae = not vae_autocast_enabled
                     if not vae_autocast_enabled:
                         latents = latents.to(vae_dtype)
-                    with temporary_module_dtype(
-                        self.vae, vae_dtype, enabled=should_cast_vae
-                    ) as vae:
+                    quality = (
+                        "lossless"
+                        if batch.sampling_params is None
+                        else batch.sampling_params.quality
+                    )
+                    with (
+                        temporary_module_dtype(
+                            self.vae, vae_dtype, enabled=should_cast_vae
+                        ) as vae,
+                        use_vae_decode_quality(vae, quality),
+                    ):
                         decode_kwargs = (
                             {} if on_frames is None else {"on_frames": on_frames}
                         )

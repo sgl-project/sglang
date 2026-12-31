@@ -4,7 +4,7 @@ import contextlib
 import io
 import os
 import time
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import pybase64
 from fastapi import (
@@ -27,6 +27,11 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     generate_request_id,
 )
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
+    merge_image_input_list,
+    sanitize_upload_filename,
+    save_image_to_path,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
@@ -42,26 +47,46 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     build_sampling_params,
     choose_output_image_ext,
     form_model_kwargs,
-    merge_image_input_list,
+    get_declared_request_extra_fields,
     output_variant_index,
     process_generation_batch,
-    request_extra_value,
+    reject_unknown_form_fields,
+    reject_unknown_request_fields,
+    request_extra_values,
     request_field_value,
     request_model_kwargs,
     resolve_sampling_params_cls,
-    sanitize_upload_filename,
-    save_image_to_path,
     select_output_variant,
     temp_dir_if_disabled,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.srt.observability.trace import extract_trace_headers
 from sglang.srt.utils.json_response import orjson_response
 
 router = APIRouter(prefix="/v1/images", tags=["images"])
+
+
+_IMAGE_EXTRA_FIELDS = (
+    "enable_cache_dit",
+    "vae_decoder",
+    "cache_dit_params",
+    "cfg_gate_step",
+    "attention_backend_override",
+    "skip_softmax_params",
+    "step_precision",
+    "ulysses_comm_quantization",
+)
+
+
+def _image_extra_values(request: Any) -> dict[str, Any]:
+    values = {field: None for field in _IMAGE_EXTRA_FIELDS}
+    values.update(request_extra_values(request, _IMAGE_EXTRA_FIELDS))
+    return values
 
 
 def _runtime_sampling_quality(quality: str | None) -> str | None:
@@ -242,6 +267,27 @@ def _build_request_sampling_params(request_id: str, **kwargs):
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+_IMAGE_SHARED_EXTRA_FIELDS = (
+    "attention_backend_override",
+    "cache_dit_params",
+    "cfg_gate_step",
+    "enable_cache_dit",
+    "skip_softmax_params",
+    "step_precision",
+    "ulysses_comm_quantization",
+    "vae_decoder",
+)
+
+_IMAGE_EDITS_FORM_FIELDS = (
+    *ImageGenerationsRequest.model_fields,
+    *_IMAGE_SHARED_EXTRA_FIELDS,
+    "image",
+    "url",
+    "mask",
+    "num_frames",
+)
+
+
 @router.post("/generations", response_model=ImageResponse)
 async def generations(
     request: ImageGenerationsRequest,
@@ -250,6 +296,14 @@ async def generations(
     request_id = generate_request_id()
     server_args = get_global_server_args()
     sampling_params_cls = resolve_sampling_params_cls(server_args)
+    reject_unknown_request_fields(
+        request,
+        allowed_fields=(
+            *ImageGenerationsRequest.model_fields,
+            *_IMAGE_SHARED_EXTRA_FIELDS,
+            *get_declared_request_extra_fields(sampling_params_cls, "image"),
+        ),
+    )
     model_kwargs = request_model_kwargs(request, sampling_params_cls, "image")
     output_format = _resolve_image_output_format(
         request.output_format, sampling_params_cls
@@ -263,9 +317,20 @@ async def generations(
     _raise_if_url_response_undeliverable(
         resp_format, server_args.output_path is not None
     )
+    generator_device = request.generator_device
+    if "generator_device" not in request.model_fields_set:
+        generator_device = (
+            sampling_params_cls.default_image_generator_device() or generator_device
+        )
     ext = choose_output_image_ext(output_format, request.background)
     prompt = await maybe_enhance_prompt(
-        raw_request, request.prompt, enabled=request.enhance_prompt, task="image"
+        raw_request,
+        request.prompt,
+        enabled=request.enhance_prompt,
+        task="image",
+        size=request.size,
+        width=request.width,
+        height=request.height,
     )
 
     write_output_files = (
@@ -290,7 +355,7 @@ async def generations(
             return_image_bytes=_needs_image_bytes(resp_format, sampling_params_cls),
             num_frames=1,
             seed=request.seed,
-            generator_device=request.generator_device,
+            generator_device=generator_device,
             num_inference_steps=request.num_inference_steps,
             guidance_scale=request.guidance_scale,
             true_cfg_scale=request.true_cfg_scale,
@@ -298,13 +363,8 @@ async def generations(
             max_sequence_length=request_field_value(request, "max_sequence_length"),
             flow_shift=request_field_value(request, "flow_shift"),
             enable_teacache=request.enable_teacache,
-            enable_cache_dit=request_extra_value(request, "enable_cache_dit"),
-            cache_dit_params=request_extra_value(request, "cache_dit_params"),
-            cfg_gate_step=request_extra_value(request, "cfg_gate_step"),
-            attention_backend_override=request_extra_value(
-                request, "attention_backend_override"
-            ),
-            skip_softmax_params=request_extra_value(request, "skip_softmax_params"),
+            **_image_extra_values(request),
+            lora=request_field_value(request, "lora"),
             quality=_runtime_sampling_quality(request.quality),
             output_compression=request.output_compression,
             output_quality=request.output_quality,
@@ -407,7 +467,7 @@ async def edits(
     output_format: Optional[str] = Form(None),
     background: Optional[str] = Form("auto"),
     seed: Optional[int] = Form(None),
-    generator_device: Optional[str] = Form("cuda"),
+    generator_device: Optional[str] = Form(None),
     user: Optional[str] = Form(None),
     negative_prompt: Optional[str] = Form(None),
     guidance_scale: Optional[float] = Form(None),
@@ -418,6 +478,7 @@ async def edits(
     output_compression: Optional[int] = Form(None),
     enable_teacache: Optional[bool] = Form(False),
     enable_cache_dit: Optional[bool] = Form(None),
+    vae_decoder: Optional[str] = Form(None),
     cache_dit_params: Optional[Json[dict]] = Form(None),
     enable_upscaling: Optional[bool] = Form(False),
     upscaling_model_path: Optional[str] = Form(None),
@@ -427,6 +488,7 @@ async def edits(
     num_profiled_timesteps: Optional[int] = Form(None),
     profile_all_stages: Optional[bool] = Form(False),
     num_frames: int = Form(1),
+    lora: Optional[str] = Form(None),
 ):
     if mask is not None:
         raise HTTPException(
@@ -436,9 +498,16 @@ async def edits(
     request_id = generate_request_id()
     server_args = get_global_server_args()
     sampling_params_cls = resolve_sampling_params_cls(server_args)
-    model_kwargs = form_model_kwargs(
-        await raw_request.form(), sampling_params_cls, "image"
+    raw_form = await raw_request.form()
+    declared_image_fields = get_declared_request_extra_fields(
+        sampling_params_cls, "image"
     )
+    reject_unknown_form_fields(
+        raw_form,
+        allowed_fields=(*_IMAGE_EDITS_FORM_FIELDS, *declared_image_fields),
+        bracket_fields=("image", "url", *declared_image_fields),
+    )
+    model_kwargs = form_model_kwargs(raw_form, sampling_params_cls, "image")
     output_format = _resolve_image_output_format(output_format, sampling_params_cls)
     resp_format = (response_format or "b64_json").lower()
     _raise_if_url_response_undeliverable(
@@ -503,15 +572,19 @@ async def edits(
             return_image_bytes=_needs_image_bytes(resp_format, sampling_params_cls),
             image_path=input_paths,
             seed=seed,
-            generator_device=generator_device,
+            generator_device=generator_device
+            or sampling_params_cls.default_image_generator_device()
+            or "cuda",
             negative_prompt=negative_prompt,
             guidance_scale=guidance_scale,
             true_cfg_scale=true_cfg_scale,
             num_inference_steps=num_inference_steps,
             enable_teacache=enable_teacache,
             enable_cache_dit=enable_cache_dit,
+            vae_decoder=vae_decoder,
             cache_dit_params=cache_dit_params,
             num_frames=num_frames,
+            lora=lora,
             quality=_runtime_sampling_quality(quality),
             output_compression=output_compression,
             output_quality=output_quality,

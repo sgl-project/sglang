@@ -25,15 +25,13 @@ import torch
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.lora import lora_manager as lora_manager_module
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_manager import LoRAManager
-from sglang.srt.lora.utils import (
-    get_normalized_target_modules,
-)
+from sglang.srt.lora.lora_registry import LoRARef
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 # A VL model whose vision tower nests under `layers.<i>.` just like the decoder,
 # so get_layer_id() resolves both to layer 0 and only should_apply_lora can tell
@@ -135,6 +133,81 @@ class TestShouldApplyLoRAGate(CustomTestCase):
 
         self.assertEqual(list(manager.lora_modules[0]), [LANGUAGE_QKV])
         self.assertEqual(manager.embed_tokens_module, LANGUAGE_EMBED_TOKENS)
+
+
+class TestLoRAWeightLoading(CustomTestCase):
+    def _manager(self, model, targets):
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        args = self.enterContext(get_context().override_server_args())
+        self.enterContext(get_parallel().override(tp_rank=0))
+        return LoRAManager(
+            model,
+            model.config,
+            2,
+            None,
+            torch.float32,
+            args,
+            lora_backend="triton_v2",
+            max_lora_rank=2,
+            target_modules=targets,
+        )
+
+    def _load(self, manager, weights):
+        return manager.load_lora_adapter_from_tensors(
+            LoRARef("id", "test", "test", False),
+            weights,
+            dict(peft_type="LORA", r=2, lora_alpha=2, target_modules="all-linear"),
+        )
+
+    def test_reject_incompatible_moe_hot_load_before_registration(self):
+        model = torch.nn.Linear(8, 8)
+        model.config = SimpleNamespace(
+            num_hidden_layers=1, vocab_size=8, hidden_size=8, n_routed_experts=4
+        )
+        manager = self._manager(model, {"gate_up_proj", "down_proj"})
+        key = "layers.0.mlp.experts.down_proj.lora_B.weight"
+        # A 2D factor can overwrite the shared expert. A singleton updates only expert 0.
+        for shape, error in (((8, 2), "expert dimension"), ((1, 8, 2), "shared-outer")):
+            result = self._load(manager, {key: torch.ones(shape)})
+            self.assertFalse(result.success)
+            self.assertIn(error, result.error_message)
+            self.assertFalse(manager.loras or manager.configs or manager.lora_refs)
+        self.assertTrue(self._load(manager, {key: torch.ones(4, 8, 2)}).success)
+
+    def test_fused_compressor_respects_partial_targets(self):
+        from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Compressor
+
+        model = torch.nn.Module()
+        model.config = SimpleNamespace(
+            model_type="deepseek_v41",
+            num_hidden_layers=1,
+            vocab_size=8,
+            hidden_size=8,
+            head_dim=4,
+            num_attention_heads=2,
+        )
+        model.layers = torch.nn.ModuleList([torch.nn.Module()])
+        model.layers[0].compressor = DeepseekV41Compressor(
+            8, 4, 2, 1e-6, fused_compress=True
+        )
+        manager = self._manager(model, {"compressor.wgate"})
+        a, b = torch.ones(2, 8), torch.ones(4, 2)
+        weights = {
+            "layers.0.attn.compressor.wkv.lora_A.weight": a,
+            "layers.0.attn.compressor.wkv.lora_B.weight": b,
+            "layers.0.attn.compressor.wgate.lora_A.default.weight": 2 * a,
+            "layers.0.attn.compressor.wgate.lora_B.default.weight": 2 * b,
+        }
+        self.assertTrue(self._load(manager, weights).success)
+        manager.fetch_new_loras({"id"})
+        pool = manager.memory_pool
+        slot = pool.uid_to_buffer_id["id"]
+        for buffers, factor in ((pool.A_buffer, a), (pool.B_buffer, b)):
+            expected = torch.cat((torch.zeros_like(factor), 2 * factor))
+            torch.testing.assert_close(
+                buffers["compressor.wkv_gate"][0][slot], expected
+            )
 
 
 class TestAttentionGateTargets(CustomTestCase):

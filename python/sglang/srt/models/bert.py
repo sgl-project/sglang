@@ -440,6 +440,7 @@ class BertModel(nn.Module):
     ):
         super().__init__()
         self.use_bert_pooler = use_bert_pooler
+        self._pending_projection_weights: set[str] = set()
         self.config = config
         self.embeddings = BertEmbedding(config)
         self.encoder = BertEncoder(
@@ -457,6 +458,20 @@ class BertModel(nn.Module):
                 )
             else:
                 self.pooler = Pooler(pooling_type=pooling_type, normalize=True)
+
+    def begin_full_weight_load(self) -> None:
+        self._pending_projection_weights = {
+            name
+            for name, _ in self.named_parameters()
+            if name.startswith("pooler.projector.")
+        }
+
+    def validate_loaded_weights(self) -> None:
+        if self._pending_projection_weights:
+            missing = sorted(self._pending_projection_weights)
+            raise ValueError(
+                f"Missing Sentence Transformers projection weights: {missing}"
+            )
 
     def _pooling_type(self) -> PoolingType | None:
         # Embedding checkpoints can declare their own pooling and learned head.
@@ -522,6 +537,7 @@ class BertModel(nn.Module):
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
+                self._pending_projection_weights.discard(name)
 
 
 class Contriever(BertModel):

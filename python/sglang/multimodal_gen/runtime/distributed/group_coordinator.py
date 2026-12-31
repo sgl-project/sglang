@@ -3,15 +3,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 import os
-
-# Copyright 2024 xDiT team.
-# Adapted from
-# https://github.com/vllm-project/vllm/blob/main/vllm/distributed/parallel_state.py
-# Copyright 2023 The vLLM team.
-# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
-import pickle
 import weakref
-from collections import namedtuple
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pkgutil import resolve_name
@@ -24,18 +16,27 @@ from torch.distributed import Backend, ProcessGroup
 from sglang.multimodal_gen.runtime.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    TensorMetadata,
+    broadcast_values,
+)
 from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
     suppress_stdout,
 )
-from sglang.srt.utils import is_shm_available
+from sglang.srt.utils import is_gfx1250_supported, is_shm_available
 from sglang.srt.utils.custom_op import register_custom_op
 
-logger = init_logger(__name__)
+# Copyright 2024 xDiT team.
+# Adapted from
+# https://github.com/vllm-project/vllm/blob/main/vllm/distributed/parallel_state.py
+# Copyright 2023 The vLLM team.
+# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
+from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 
-TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
+logger = init_logger(__name__)
 
 # Diffusion image tokens make the output of a TP row-parallel projection much
 # larger than the token batches typically seen by the SRT custom all-reduce.
@@ -43,6 +44,13 @@ TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 # the tuned CUDA kernel instead of falling back to NCCL at the default 16 MiB
 # workspace limit.
 _DIFFUSION_CUSTOM_AR_MAX_SIZE = 32 * 1024 * 1024
+
+
+def _requires_custom_all_reduce_v2() -> bool:
+    # The legacy ROCm custom all-reduce returns wrong sums on gfx1250 (MI450),
+    # which corrupts TP text-encoder outputs. v2 is the one tuned and validated
+    # there, so gfx1250 takes it without the ROCm opt-in.
+    return current_platform.is_rocm() and is_gfx1250_supported()
 
 
 _group_name_counter: dict[str, int] = {}
@@ -203,12 +211,16 @@ class GroupCoordinator:
         self.device_group = None
         self.cpu_group = None
 
+        global_world_size = torch.distributed.get_world_size()
         for ranks in group_ranks:
             device_group = new_device_group(ranks, torch_distributed_backend)
-            # a group with `gloo` backend, to allow direct coordination between
-            # processes through the CPU.
-            with suppress_stdout():
-                cpu_group = torch.distributed.new_group(ranks, backend="gloo")
+            # In a one-rank world the device group already uses Gloo and has no
+            # concurrent peer traffic to isolate from CPU collectives.
+            if global_world_size == 1:
+                cpu_group = device_group
+            else:
+                with suppress_stdout():
+                    cpu_group = torch.distributed.new_group(ranks, backend="gloo")
             if self.rank in ranks:
                 self.ranks = ranks
                 self.world_size = len(ranks)
@@ -221,7 +233,6 @@ class GroupCoordinator:
 
         self.device = get_local_torch_device()
         self.shm_handle = None
-        global_world_size = torch.distributed.get_world_size()
         local_size = int(os.environ.get("LOCAL_SIZE", "0"))
         self.is_single_node = local_size > 0 and global_world_size == local_size
         if (
@@ -282,6 +293,25 @@ class GroupCoordinator:
             )
             if custom_allreduce_cls is CustomAllReduceV2:
                 custom_allreduce_kwargs["max_size"] = _DIFFUSION_CUSTOM_AR_MAX_SIZE
+        elif _requires_custom_all_reduce_v2():
+            from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+                CustomAllReduceV2,
+                can_use_custom_all_reduce_v2,
+            )
+
+            if not can_use_custom_all_reduce_v2(
+                group=self.cpu_group, device=self.device
+            ):
+                # Never the legacy class here: the group reduces over RCCL.
+                logger.warning(
+                    "%s: CustomAllReduceV2 is unavailable on this gfx1250 group; "
+                    "reducing over RCCL",
+                    self.unique_name,
+                )
+                return
+            # No max_size: the gfx1250 table sizes its own workspaces and
+            # covers the large diffusion tensors with ring_simple.
+            custom_allreduce_cls = CustomAllReduceV2
         else:
             # Preserve the existing ROCm and MUSA implementation selection.
             from sglang.srt.distributed.device_communicators.custom_all_reduce import (
@@ -291,6 +321,11 @@ class GroupCoordinator:
             custom_allreduce_cls = CustomAllreduce
 
         self.srt_custom_allreduce = custom_allreduce_cls(**custom_allreduce_kwargs)
+        logger.info(
+            "%s: custom all-reduce %s",
+            self.unique_name,
+            type(self.srt_custom_allreduce).__name__,
+        )
 
     @property
     def first_rank(self):
@@ -342,16 +377,19 @@ class GroupCoordinator:
 
     @contextmanager
     def graph_capture(self, graph_capture_context: GraphCaptureContext | None = None):
-        if current_platform.is_cuda_alike():
+        if current_platform.is_cuda_alike() or current_platform.is_npu():
+            device_module = (
+                torch.cuda if current_platform.is_cuda_alike() else torch.npu
+            )
             if graph_capture_context is None:
-                stream = torch.cuda.Stream()
+                stream = device_module.Stream()
                 graph_capture_context = GraphCaptureContext(stream)
             else:
                 stream = graph_capture_context.stream
 
             # ensure all initialization operations complete before attempting to
             # capture the graph on another stream
-            curr_stream = torch.cuda.current_stream()
+            curr_stream = device_module.current_stream()
             if curr_stream != stream:
                 stream.wait_stream(curr_stream)
 
@@ -364,7 +402,7 @@ class GroupCoordinator:
                 nullcontext() if custom_ar is None else custom_ar.capture()
             )
 
-            with torch.cuda.stream(stream), maybe_ca_context:
+            with device_module.stream(stream), maybe_ca_context:
                 yield graph_capture_context
         else:
             # For non-CUDA platforms (MPS, CPU), just yield the context without stream management
@@ -459,18 +497,7 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if world_size == 1:
             return input_
-        assert -input_.dim() <= dim < input_.dim(), (
-            f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
-        )
-        if dim < 0:
-            # Convert negative dim to positive.
-            dim += input_.dim()
-        # Allocate output tensor.
-        input_size = list(input_.size())
-        input_size[0] *= world_size
-        output_tensor = torch.empty(
-            input_size, dtype=input_.dtype, device=input_.device
-        )
+        dim = _normalize_gather_dim(input_, dim)
 
         # Group-aware CPU SHM all-gather.
         if (
@@ -486,35 +513,13 @@ class GroupCoordinator:
                 return list(output_tensor.chunk(world_size, dim=dim))
             return output_tensor
 
-        # Fallback.
-        if not input_.is_contiguous():
-            input_ = input_.contiguous()
-        all_gather_single(output_tensor, input_, group=self.device_group)
-
-        if dim != 0:
-            input_size[0] //= world_size
-            output_tensor = output_tensor.reshape(
-                [
-                    world_size,
-                ]
-                + input_size
-            )
-            output_tensor = output_tensor.movedim(0, dim)
-
-        if separate_tensors:
-            tensor_list = [
-                output_tensor.reshape(-1)
-                .narrow(0, input_.numel() * i, input_.numel())
-                .view_as(input_)
-                for i in range(world_size)
-            ]
-            return tensor_list
-        else:
-            input_size = list(input_.size())
-            input_size[dim] = input_size[dim] * world_size
-            # Reshape
-            output_tensor = output_tensor.reshape(input_size)
-            return output_tensor
+        return _all_gather_tensor(
+            self.device_group,
+            world_size,
+            input_,
+            dim,
+            separate_tensors=separate_tensors,
+        )
 
     def gather(self, input_: torch.Tensor, dst: int = 0, dim: int = -1) -> torch.Tensor:
         """
@@ -580,15 +585,11 @@ class GroupCoordinator:
             assert src == 0, "Shared memory broadcaster only supports src=0"
             return self.mq_broadcaster.broadcast_object(obj)
         if self.rank_in_group == src:
-            torch.distributed.broadcast_object_list(
-                [obj], src=self.ranks[src], group=self.cpu_group
-            )
+            broadcast_values([obj], src=self.ranks[src], group=self.cpu_group)
             return obj
         else:
             recv = [None]
-            torch.distributed.broadcast_object_list(
-                recv, src=self.ranks[src], group=self.cpu_group
-            )
+            broadcast_values(recv, src=self.ranks[src], group=self.cpu_group)
             return recv[0]
 
     def broadcast_object_list(
@@ -606,9 +607,7 @@ class GroupCoordinator:
         if self.world_size == 1:
             return obj_list
         # Broadcast.
-        torch.distributed.broadcast_object_list(
-            obj_list, src=self.ranks[src], group=self.device_group
-        )
+        broadcast_values(obj_list, src=self.ranks[src], group=self.device_group)
         return obj_list
 
     def send_object(self, obj: Any, dst: int) -> None:
@@ -623,7 +622,9 @@ class GroupCoordinator:
         )
 
         # Serialize object to tensor and get the size as well
-        object_tensor = torch.frombuffer(pickle.dumps(obj), dtype=torch.uint8)
+        object_tensor = torch.frombuffer(
+            bytearray(encode_media(obj)), dtype=torch.uint8
+        )
 
         size_tensor = torch.tensor(
             [object_tensor.numel()], dtype=torch.long, device="cpu"
@@ -670,7 +671,7 @@ class GroupCoordinator:
             "Received object sender rank does not match the size sender rank."
         )
 
-        obj = pickle.loads(object_tensor.numpy().tobytes())
+        obj = MediaDecoder((TensorMetadata,)).decode(object_tensor.numpy())
 
         return obj
 
@@ -849,7 +850,8 @@ class GroupCoordinator:
         secretly created GPU tensors. It is easy to mess up the current
         device. Use the CPU group instead.
         """
-        torch.distributed.barrier(group=self.cpu_group)
+        if self.world_size > 1:
+            torch.distributed.barrier(group=self.cpu_group)
 
     def send(self, tensor: torch.Tensor, dst: Optional[int] = None) -> None:
         """Send a tensor to the destination rank."""
@@ -882,10 +884,9 @@ class GroupCoordinator:
     def destroy(self) -> None:
         if self.device_group is not None:
             torch.distributed.destroy_process_group(self.device_group)
-            self.device_group = None
-        if self.cpu_group is not None:
+        if self.cpu_group is not None and self.cpu_group is not self.device_group:
             torch.distributed.destroy_process_group(self.cpu_group)
-            self.cpu_group = None
+        self.device_group = self.cpu_group = None
         if self.device_communicator is not None:
             self.device_communicator.destroy()
         if self.srt_custom_allreduce is not None:
@@ -893,6 +894,41 @@ class GroupCoordinator:
             self.srt_custom_allreduce = None
         if self.mq_broadcaster is not None:
             self.mq_broadcaster = None
+
+
+def _normalize_gather_dim(input_: torch.Tensor, dim: int) -> int:
+    assert -input_.dim() <= dim < input_.dim(), (
+        f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
+    )
+    return dim + input_.dim() if dim < 0 else dim
+
+
+def _all_gather_tensor(
+    group: ProcessGroup,
+    world_size: int,
+    input_: torch.Tensor,
+    dim: int,
+    *,
+    separate_tensors: bool = False,
+) -> Union[torch.Tensor, List[torch.Tensor]]:
+    if not input_.is_contiguous():
+        input_ = input_.contiguous()
+    input_size = list(input_.size())
+    flat_size = list(input_size)
+    flat_size[0] *= world_size
+    output_tensor = torch.empty(flat_size, dtype=input_.dtype, device=input_.device)
+    all_gather_single(output_tensor, input_, group=group)
+    if dim != 0:
+        output_tensor = output_tensor.reshape([world_size, *input_size]).movedim(0, dim)
+    if separate_tensors:
+        return [
+            output_tensor.reshape(-1)
+            .narrow(0, input_.numel() * i, input_.numel())
+            .view_as(input_)
+            for i in range(world_size)
+        ]
+    input_size[dim] *= world_size
+    return output_tensor.reshape(input_size)
 
 
 class SequenceParallelGroupCoordinator(GroupCoordinator):
@@ -912,6 +948,7 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         )
         ulysses_group = kwargs.get("ulysses_group", None)
         ring_group = kwargs.get("ring_group", None)
+        kv_gather_group = kwargs.get("kv_gather_group", None)
         if ulysses_group is None:
             raise RuntimeError(
                 "Please pass argument 'ulysses_group' when calling init func of SequenceParallelGroupCoordinator"
@@ -920,11 +957,14 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
             raise RuntimeError(
                 "Please pass argument 'ring_group' when calling init func of SequenceParallelGroupCoordinator"
             )
-        self._bind_sequence_groups(ulysses_group, ring_group)
+        self._bind_sequence_groups(ulysses_group, ring_group, kv_gather_group)
 
     @classmethod
     def over_group(
-        cls, group: GroupCoordinator, ring_group: ProcessGroup
+        cls,
+        group: GroupCoordinator,
+        ring_group: ProcessGroup,
+        kv_gather_group: ProcessGroup | None = None,
     ) -> "SequenceParallelGroupCoordinator":
         """Pure-Ulysses SP over ``group``'s ranks that reuses its communicators.
 
@@ -933,11 +973,18 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         """
         sp_group = cls.__new__(cls)
         sp_group.__dict__.update(vars(group))
-        sp_group._bind_sequence_groups(group.device_group, ring_group)
+        sp_group._bind_sequence_groups(
+            group.device_group,
+            ring_group,
+            kv_gather_group if kv_gather_group is not None else ring_group,
+        )
         return sp_group
 
     def _bind_sequence_groups(
-        self, ulysses_group: ProcessGroup, ring_group: ProcessGroup
+        self,
+        ulysses_group: ProcessGroup,
+        ring_group: ProcessGroup,
+        kv_gather_group: ProcessGroup | None = None,
     ) -> None:
         self.ulysses_group = ulysses_group
         self.ring_group = ring_group
@@ -946,13 +993,49 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         self.ulysses_rank = torch.distributed.get_rank(self.ulysses_group)
         self.ring_world_size = torch.distributed.get_world_size(self.ring_group)
         self.ring_rank = torch.distributed.get_rank(self.ring_group)
+        if kv_gather_group is None:
+            if self.ring_world_size != 1:
+                raise RuntimeError(
+                    "Please pass argument 'kv_gather_group' when ring_group has world_size > 1"
+                )
+            kv_gather_group = ring_group
+        self.kv_gather_group = kv_gather_group
+        self.kv_gather_world_size = torch.distributed.get_world_size(
+            self.kv_gather_group
+        )
+        self.kv_gather_rank = torch.distributed.get_rank(self.kv_gather_group)
         self.ulysses_shm_handle = None
         if (
             current_platform.is_cpu()
             and self.ulysses_world_size > 1
+            and self.ring_world_size == 1
+            and self.kv_gather_world_size in (1, self.world_size)
             and hasattr(torch.ops.sgl_kernel, "shm_group_initialize")
         ):
-            # TODO: Initialize a dedicated SHM handle for the Ulysses subgroup
-            # when Ring Attention is supported on CPU. The current SP handle
-            # is only valid when ring_degree == 1.
+            # The SP SHM handle spans the full SP group, so only bind it when
+            # Ulysses covers the full SP group.
             self.ulysses_shm_handle = self.shm_handle
+
+    def kv_gather_all_gather(self, input_: torch.Tensor, dim: int = 1) -> torch.Tensor:
+        if self.kv_gather_world_size == 1:
+            return input_
+        if self.kv_gather_world_size == self.world_size:
+            return self.all_gather(input_, dim=dim)
+        return _all_gather_tensor(
+            self.kv_gather_group,
+            self.kv_gather_world_size,
+            input_,
+            _normalize_gather_dim(input_, dim),
+        )
+
+    def ulysses_all_gather(self, input_: torch.Tensor, dim: int = 1) -> torch.Tensor:
+        if self.ulysses_world_size == 1:
+            return input_
+        if self.ulysses_world_size == self.world_size:
+            return self.all_gather(input_, dim=dim)
+        return _all_gather_tensor(
+            self.ulysses_group,
+            self.ulysses_world_size,
+            input_,
+            _normalize_gather_dim(input_, dim),
+        )

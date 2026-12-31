@@ -29,6 +29,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.runtime_context import get_lora, get_parallel
 from sglang.srt.utils.device import get_device, is_hip
 
@@ -82,6 +83,9 @@ class StandardCombineInput(NamedTuple):
     """Standard combine input."""
 
     hidden_states: torch.Tensor
+    # With no_combine_rows: hidden_states holds the runner's expert-sorted rows and
+    # this [num_tokens, top_k] int32 maps each route to its row (-1: not on this rank).
+    route_index: Optional[torch.Tensor] = None
 
     @property
     def format(self) -> CombineInputFormat:
@@ -111,6 +115,7 @@ def _keeps_global_expert_ids(backend: Optional[MoeRunnerBackendLike]) -> bool:
         or backend.is_hpc_ops()
         or backend.is_flashinfer_megamoe()
         or backend.is_flashinfer_mxfp4()
+        or backend.is_mlu()
     )
 
 
@@ -124,6 +129,8 @@ class StandardDispatcher(BaseDispatcher):
             backend is not None and backend.is_flashinfer_cutlass()
         )
         self.use_aiter_moe_runner = backend is not None and backend.is_aiter()
+        # Decided once for the layer this dispatcher is built for.
+        self.fp4_allgather = should_use_flashinfer_cutlass_moe_fp4_allgather()
         self.skip_local_expert_mapping = _keeps_global_expert_ids(backend)
         if (
             self.moe_ep_size > 1
@@ -140,6 +147,9 @@ class StandardDispatcher(BaseDispatcher):
         self.num_experts = moe_runner_config.num_experts
         self.num_local_experts = moe_runner_config.num_local_experts
         self.num_local_shared_experts = moe_runner_config.num_fused_shared_experts
+        self.striped_shared_slots = bool(
+            getattr(moe_runner_config, "striped_shared_slots", False)
+        )
         self.num_local_routed_experts = (
             self.num_local_experts - self.num_local_shared_experts
         )
@@ -162,6 +172,7 @@ class StandardDispatcher(BaseDispatcher):
         if self.prebuild_pending:
             self.local_expert_mapping = self._build_local_expert_mapping()
 
+    @mark_stage(Stage.CONSTRUCT)
     def _build_local_expert_mapping(self) -> torch.Tensor:
         # Global expert id -> local slot, -1 for experts held elsewhere;
         # fused shared experts take the last ids, behind the routed slots.
@@ -171,7 +182,16 @@ class StandardDispatcher(BaseDispatcher):
         mapping[self.moe_ep_rank * routed : (self.moe_ep_rank + 1) * routed] = (
             torch.arange(0, routed, dtype=torch.int32, device=device)
         )
-        if self.num_local_shared_experts > 0:
+        if getattr(self, "striped_shared_slots", False):
+            # rank r's replica of the shared expert(s): ids num_routed + r * shared + i
+            shared = self.num_local_shared_experts
+            first = (
+                self.num_experts - self.moe_ep_size * shared + self.moe_ep_rank * shared
+            )
+            mapping[first : first + shared] = torch.arange(
+                routed, routed + shared, dtype=torch.int32, device=device
+            )
+        elif self.num_local_shared_experts > 0:
             mapping[-self.num_local_shared_experts :] = torch.arange(
                 routed,
                 routed + self.num_local_shared_experts,
@@ -184,7 +204,7 @@ class StandardDispatcher(BaseDispatcher):
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
     ) -> StandardDispatchOutput:
 
-        needs_dp_allgather = should_use_flashinfer_cutlass_moe_fp4_allgather()
+        needs_dp_allgather = self.fp4_allgather
         use_fp4_payload = (
             needs_dp_allgather
             and self.enable_flashinfer_cutlass_moe
@@ -300,8 +320,8 @@ class StandardDispatcher(BaseDispatcher):
         )
 
     def combine(self, combine_input: StandardCombineInput) -> torch.Tensor:
-        (hidden_states,) = combine_input
-        if should_use_flashinfer_cutlass_moe_fp4_allgather():
+        hidden_states = combine_input.hidden_states
+        if self.fp4_allgather:
             hidden_states, global_hidden_states = (
                 get_local_dp_buffer(get_parallel().tp_group),
                 hidden_states,

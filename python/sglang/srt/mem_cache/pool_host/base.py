@@ -7,8 +7,9 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import NamedTuple, Optional, TypeGuard, Union
+from typing import NamedTuple, Optional, Protocol, TypeGuard, Union
 
+import psutil
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
@@ -16,6 +17,9 @@ from sglang.kernels.ops.kvcache.hicache import (
     can_use_page_unified_write_back_jit_kernel,
 )
 from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
+from sglang.srt.mem_cache.pool_host._kvcacheio import (
+    xpu_transfer_ops_take_row_stride,
+)
 from sglang.srt.mem_cache.pool_host.common import (
     HostTensorAllocator,
     _cuda_host_unregister,
@@ -32,17 +36,26 @@ from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     hugepage_size_requested,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import is_cuda, is_hip, is_xpu
 
 logger = logging.getLogger(__name__)
 
 _is_cuda = is_cuda()
+_is_xpu = is_xpu()
 _is_hip = is_hip()
 
-# Host RAM to leave free when sizing HiCache pools (OS, other processes).
-HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
+# Host RAM to leave free when sizing HiCache pools (OS, other processes);
+# capped at 25% of total RAM so small hosts keep usable headroom.
+HICACHE_HOST_MEMORY_RESERVE_BYTES: int = min(
+    10 * (1024**3), psutil.virtual_memory().total // 4
+)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+
+
+def fixed_host_token_capacity(host_size: float, size_per_token: int) -> int:
+    """Tokens a --hicache-size host pool holds, before the padding page."""
+    return int(host_size * 1e9 // size_per_token)
 
 
 def prepare_page_unified_write_back_staging(
@@ -50,10 +63,14 @@ def prepare_page_unified_write_back_staging(
     *,
     dtype: torch.dtype,
     device: torch.device,
-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
+    page_capacity: int | None = None,
     staging: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Prepare scratch before KV sizing, or reuse it when the host pool is built."""
+    """Prepare scratch before KV sizing, or reuse it when the host pool is built.
+
+    ``page_capacity`` bounds the scratch by the host pool's pages; None leaves
+    only the per-round chunk.
+    """
     if not (
         (_is_cuda or _is_hip)
         and can_use_page_unified_write_back_jit_kernel(
@@ -67,7 +84,10 @@ def prepare_page_unified_write_back_staging(
             "and load-back JIT kernels, which could not be built for a "
             f"{geometry.group_bytes}-byte {row_kind} row."
         )
-    shape = geometry.page_dims(min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK))
+    page_num = _WRITE_BACK_STAGING_PAGE_CHUNK
+    if page_capacity is not None:
+        page_num = min(page_capacity, page_num)
+    shape = geometry.page_dims(page_num)
     if staging is None:
         return torch.empty(shape, dtype=dtype, device=device)
     if (
@@ -411,9 +431,34 @@ def synchronized(func):
     return wrapper
 
 
+class HostToDeviceLayerLoader(Protocol):
+    """Loads layers for one fixed pair of physical index tensors."""
+
+    def __call__(
+        self,
+        device_pool,
+        host_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        layer_id: int,
+        io_backend: str,
+        *,
+        is_draft: bool = False,
+    ) -> None: ...
+
+
+def reject_unsupported_io_backend(pool_name: str, io_backend: str) -> None:
+    """Fail at startup for a pool without support for an opt-in IO backend."""
+    if io_backend == "direct_kernel":
+        raise ValueError(
+            f"{pool_name} does not support HiCache IO backend 'direct_kernel'; "
+            "use 'direct'."
+        )
+
+
 class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
+    page_unified_layout: Optional[PageUnifiedLayout] = None
     shared_allocation_domain = None
     stores_page_envelope = False
     # Names this pool's page byte format in storage keys when it has one of its
@@ -422,6 +467,12 @@ class HostKVCache(abc.ABC):
     # Page strides are multiples of this many bytes (get_storage_page_align); the
     # bytes from a page's end up to the next multiple belong to that page.
     storage_page_align = 1
+    # Whether a retraction backup into this pool needs the host to wait for its copy.
+    backup_needs_host_wait = False
+
+    @property
+    def storage_rank_sharded(self) -> bool:
+        return False
 
     def __init__(
         self,
@@ -475,7 +526,8 @@ class HostKVCache(abc.ABC):
         else:
             if host_size > 0:
                 self.size = sync_fixed_hicache_size(
-                    int(host_size * 1e9 // self.size_per_token), host_size
+                    fixed_host_token_capacity(host_size, self.size_per_token),
+                    host_size,
                 )
             else:
                 self.size = int(device_capacity_tokens * host_to_device_ratio)
@@ -596,6 +648,14 @@ class HostKVCache(abc.ABC):
                 f"HiCache needs packed device rows; got strides {buf.stride()}"
             )
         self._strided_device_row_bytes = strides.pop()
+        if _is_xpu and not xpu_transfer_ops_take_row_stride():
+            raise NotImplementedError(
+                "HiCache: this device pool's KV rows are "
+                f"{self._strided_device_row_bytes} B apart (a unified-memory pool), "
+                "and this sgl-kernel-xpu build's KV transfer ops take no row "
+                "stride. Install sglang-kernel-xpu 0.7.0 or newer "
+                "(sgl-kernel-xpu#608), or launch without --enable-hierarchical-cache."
+            )
 
     @property
     def device_rows_packed(self) -> bool:
@@ -606,13 +666,32 @@ class HostKVCache(abc.ABC):
         """Bytes between consecutive device KV rows."""
         return self._strided_device_row_bytes or self.token_stride_size
 
+    def _device_row_stride_kwargs(self, kernel: str, *, device_is_src: bool) -> dict:
+        """Row-stride kwargs for an AOT KV transfer kernel over strided device rows.
+
+        The XPU kernels step device rows by an explicit stride; the CUDA/ROCm AOT
+        kernels need packed rows.
+        """
+        if self.device_rows_packed:
+            return {}
+        if not _is_xpu:
+            self._require_packed_device_rows(kernel)
+        key = "src_row_stride" if device_is_src else "dst_row_stride"
+        return {key: self.device_row_stride_bytes}
+
     def _require_packed_device_rows(self, kernel: str) -> None:
         if not self.device_rows_packed:
+            # XPU has no JIT kernels; its AOT `kernel` backend takes the stride.
+            fix = (
+                "Use --hicache-io-backend kernel"
+                if _is_xpu
+                else "Use the JIT HiCache kernels"
+            )
             raise NotImplementedError(
                 f"HiCache: {kernel} steps device rows by the row width "
                 f"({self.token_stride_size} B), but this device pool's rows are "
-                f"{self.device_row_stride_bytes} B apart. Use the JIT HiCache "
-                "kernels with a layer_first or page_first host layout."
+                f"{self.device_row_stride_bytes} B apart. {fix} with a "
+                "layer_first or page_first host layout."
             )
 
     def _page_ids(self, token_indices: torch.Tensor) -> torch.Tensor:
@@ -724,6 +803,14 @@ class HostKVCache(abc.ABC):
         sizes = meta[1] if meta else None
         return int(sizes[0]) if sizes else None
 
+    def prepare_io_backend(self, io_backend: str) -> None:
+        """Validate this pool for `io_backend` and build its transfer kernels.
+
+        Runs once at controller startup, so an unsupported pool fails there
+        rather than on its first transfer.
+        """
+        reject_unsupported_io_backend(type(self).__name__, io_backend)
+
     def prepare_transfer_indices(
         self, host_indices, device_indices, io_backend
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -732,7 +819,8 @@ class HostKVCache(abc.ABC):
         Normal host pools expose physical indices directly and controllers have
         already moved them to the backend-required device. Shared compacting
         pools override this hook and resolve their logical ids while the transfer
-        engine holds a layout lease.
+        engine holds a layout lease. Page-row backends return page ids, which
+        their transfer methods then take in place of token slots.
         """
         return host_indices, device_indices
 
@@ -755,6 +843,10 @@ class HostKVCache(abc.ABC):
         self.backup_from_device_all_layer(
             device_pool, host_indices, device_indices, io_backend
         )
+
+    def make_host_to_device_layer_loader(self) -> HostToDeviceLayerLoader:
+        """Bind one loader per physical transfer, before iterating its layers."""
+        return self.load_to_device_per_layer_physical
 
     def load_to_device_per_layer_physical(
         self,

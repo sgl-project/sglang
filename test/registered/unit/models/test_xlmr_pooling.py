@@ -12,7 +12,7 @@ from sglang.srt.configs.embedding_model_spec import resolved_embedding_plan
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.pooler import PoolingType
-from sglang.srt.model_loader.loader import DefaultModelLoader
+from sglang.srt.model_loader.loader import DefaultModelLoader, _load_validated_weights
 from sglang.srt.models.bert import BertModel, BertPooler
 from sglang.srt.models.roberta import XLMRobertaModel
 from sglang.srt.runtime_context import reset_context
@@ -53,6 +53,9 @@ class TestXLMRobertaPooling(CustomTestCase):
         (self.root / "pool/config.json").write_text(json.dumps(config))
 
     def test_dense_pooling_from_checkpoint(self):
+        spec = ModelConfig(str(self.root), is_embedding=True).embedding_model_spec
+        self.assertTrue(spec.safe_disable_radix_cache)
+        self.assertTrue(spec.safe_disable_chunked_prefill)
         hidden = torch.tensor([[1.0, 0.0], [0.0, 1.0], [0.0, 2.0]])
         batch = SimpleNamespace(extend_seq_lens=torch.tensor([2, 1]), dimensions=None)
         expected = torch.nn.functional.normalize(
@@ -151,9 +154,14 @@ class TestXLMRobertaPooling(CustomTestCase):
             conf = ModelConfig(str(self.root), is_embedding=True)
             self.assertFalse(conf.embedding_model_spec.normalize)
             conf.model_path = str(folder)
-            model.load_weights(loader._get_all_weights(conf, model))
+            _load_validated_weights(model, loader._get_all_weights(conf, model))
             result = model.pooler(hidden, batch).embeddings
             torch.testing.assert_close(result, torch.tanh(pooled @ weight.T + bias))
+
+        # A later checkpoint must supply its own bias, even after a successful load.
+        save_file({"linear.weight": weight}, folder / "2_Dense/model.safetensors")
+        with self.assertRaisesRegex(ValueError, "linear.bias"):
+            _load_validated_weights(model, loader._get_all_weights(conf, model))
 
         modules.append(
             {"type": "sentence_transformers.models.Normalize", "path": "3_Normalize"}
@@ -180,12 +188,10 @@ class TestXLMRobertaPooling(CustomTestCase):
             (folder / "modules.json").write_text(json.dumps(modules))
             config.architectures = architectures
             config.save_pretrained(folder)
-            self.assertEqual(
-                ModelConfig(
-                    str(folder), is_embedding=True
-                ).embedding_model_spec.normalize,
-                normalize,
-            )
+            spec = ModelConfig(str(folder), is_embedding=True).embedding_model_spec
+            self.assertEqual(spec.normalize, normalize)
+            self.assertTrue(spec.safe_disable_radix_cache)
+            self.assertTrue(spec.safe_disable_chunked_prefill)
 
     def test_unsupported_concatenated_pooling(self):
         self.set_pooling(

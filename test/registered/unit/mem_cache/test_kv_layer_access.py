@@ -19,7 +19,6 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.speculative.frozen_kv_mtp_utils import target_kv_pool_view
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -236,20 +235,18 @@ class TestKVLayerAccess(CustomTestCase):
         self.assertTrue(_plain_pool().layer_router.layer(2).plain)
 
     def test_a_backend_follows_a_swapped_pool(self):
-        # A frozen-KV MTP draft swaps its backend's pool for the target's for
-        # the draft forward; the backend's per-layer reads go to the target's.
+        # Backend per-layer reads derive from token_to_kv_pool on every access.
         draft, target = _plain_pool(), _plain_pool()
         backend = TritonAttnBackend.__new__(TritonAttnBackend)
         backend.token_to_kv_pool = draft
-        context = SimpleNamespace(target_token_to_kv_pool=target)
-        with target_kv_pool_view(None, context, backend):
-            self.assertEqual(
-                backend.kv_layers.read(1).key().data_ptr(),
-                target.get_key_buffer(1).data_ptr(),
-            )
         self.assertEqual(
             backend.kv_layers.read(1).key().data_ptr(),
             draft.get_key_buffer(1).data_ptr(),
+        )
+        backend.token_to_kv_pool = target
+        self.assertEqual(
+            backend.kv_layers.read(1).key().data_ptr(),
+            target.get_key_buffer(1).data_ptr(),
         )
 
 
