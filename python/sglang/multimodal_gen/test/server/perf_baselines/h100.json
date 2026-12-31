@@ -480,6 +480,11 @@
             "zimage_image_t2i_multi_lora": {
                 "expected_load_ms": 44914.19
             }
+        },
+        "h100-sfcc-": {
+            "qwen_image_t2i_cache_dit_scm_config_diffusers_1gpu": {
+                "expected_e2e_ms": 1530.8
+            }
         }
     },
     "tolerances": {
