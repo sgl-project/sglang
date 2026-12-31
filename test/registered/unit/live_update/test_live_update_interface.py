@@ -13,18 +13,9 @@ from sglang.srt.live_update.lifecycle import (
     SCHED,
     STAGE_LEVEL,
     Level,
-    ProcessRole,
     Stage,
 )
-from sglang.srt.live_update.manager import (
-    LiveUpdateReply,
-    LiveUpdateStatus,
-    PreparedUpdate,
-    RankStep,
-    RankStepReply,
-)
-from sglang.srt.live_update.plan import FunctionPlan, Plan
-from sglang.srt.live_update.recorder import StageRecord
+from sglang.srt.live_update.manager import parse_live_update_http_json
 from sglang.srt.live_update.stage_checks import check_stage_markers
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -46,79 +37,17 @@ class TestLiveUpdateInterface(CustomTestCase):
     def test_every_stage_has_a_level(self):
         """A stage without a level fails the plan of every function filed under it."""
         self.assertEqual(set(STAGE_LEVEL), set(Stage))
+        self.assertEqual(STAGE_LEVEL[Stage.FWD], Level.MODEL_FORWARD)
+        self.assertEqual(STAGE_LEVEL[Stage.WEIGHTS], Level.WARM_RESTART)
 
-    def test_interface_structs_roundtrip_provenance_and_orthogonal_flags(self):
-        """Provenance links, orthogonal plan flags, and reply fields stay msgspec-serializable."""
+    def test_strict_check_request(self):
         import msgspec
 
-        rec = StageRecord(
-            pid=123,
-            role=ProcessRole.RANK,
-            coverage_complete=True,
-            monitoring_gap=True,
-            functions={
-                "srt/models/qwen3.py::Qwen3.forward": {
-                    Stage.GRAPHS: ("ModelRunner.capture_bs",),
-                    Stage.FWD: ("ModelRunner.forward",),
-                }
-            },
-            code_as_data=("srt/models/qwen3.py::Qwen3.forward",),
-            weight_manifest_version="gen-42",
-            graph_archive_digest="arch-abc",
-        )
-        p = Plan(
-            level=Level.MODEL_FORWARD,
-            rerun=(Stage.GRAPHS,),
-            functions=(
-                FunctionPlan(
-                    function="srt/models/qwen3.py::Qwen3.forward",
-                    level=Level.MODEL_FORWARD,
-                    stages={Stage.GRAPHS: ("ModelRunner.capture_bs",)},
-                ),
-            ),
-            reload_weights=False,
-            invalidate_graph_archive=True,
-            reenter_event_loop=True,
-        )
-        prep = PreparedUpdate(
-            tx_id="tx1",
-            base_digest="d0",
-            candidate_digest="d1",
-            weight_digest="w0",
-            forward_digest="f1",
-            plan=p,
-            loaded_kernels=("argmax_fp16",),
-        )
-        reply = LiveUpdateReply(
-            success=True,
-            tx_id=prep.tx_id,
-            plan=p,
-            status=LiveUpdateStatus(
-                tree_digest="d1",
-                rollback_depth=1,
-                retained_versions=2,
-                loaded_kernels={"k": "sha"},
-            ),
-            seconds={"commit": 0.5},
-        )
-        snap_reply = RankStepReply(
-            rank=0,
-            pid=123,
-            generation=0,
-            tx_id="tx0",
-            step=RankStep.SNAPSHOT,
-            ok=True,
-            record=rec,
-        )
-        for obj, cls in (
-            (rec, StageRecord),
-            (p, Plan),
-            (prep, PreparedUpdate),
-            (snap_reply, RankStepReply),
-            (reply, LiveUpdateReply),
-        ):
-            decoded = msgspec.convert(msgspec.to_builtins(obj), cls)
-            self.assertEqual(decoded, obj)
+        request = parse_live_update_http_json(b'{"files":{"srt/model.py":null}}')
+        self.assertEqual(request.phase, "check")
+        self.assertEqual(request.files, {"srt/model.py": None})
+        with self.assertRaises(msgspec.ValidationError):
+            parse_live_update_http_json(b'{"unchecked":true}')
 
     def test_lifecycle_loads_without_importing_sglang(self):
         """Lifecycle declarations must be readable before engine startup."""
