@@ -12,6 +12,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.utils import is_gfx1250_supported
 
 from .utils import make_name
 
@@ -23,8 +24,10 @@ if TYPE_CHECKING:
 def _jit_index_k_split_module(
     head_dim: int, rope_dim: int, page_size: int, ratio: int, page8: bool
 ) -> Module:
+    # gfx1250 stores the natural layout its OPUS MQA-logits kernels read
+    natural = is_gfx1250_supported()
     args = make_cpp_args(
-        head_dim, rope_dim, page_size, ratio, page8, is_arch_support_pdl()
+        head_dim, rope_dim, page_size, ratio, page8, natural, is_arch_support_pdl()
     )
     return load_jit(
         make_name("index_k_rope_pack_split"),

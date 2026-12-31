@@ -66,7 +66,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     _as_int_list,
 )
-from sglang.srt.utils import is_gfx942_supported
+from sglang.srt.utils import is_gfx942_supported, is_gfx1250_supported
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsv4.metadata import PagedIndexerMetadata
@@ -96,7 +96,9 @@ def _fp4_rowgroup_enabled() -> bool:
 @functools.lru_cache(maxsize=1)
 def _fp4_opus_prefill_enabled() -> bool:
     """SGLANG_HIP_FP4_INDEXER_OPUS_PREFILL, off when the installed AITER has no OPUS MXFP4
-    MQA logits kernels."""
+    MQA logits kernels. Always on gfx1250, where the FlyDSL prefill kernel cannot run."""
+    if is_gfx1250_supported():
+        return True
     if not envs.SGLANG_HIP_FP4_INDEXER_OPUS_PREFILL.get():
         return False
     if not aiter_has_opus_mqa_logits():

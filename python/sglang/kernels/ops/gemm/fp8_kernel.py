@@ -278,7 +278,7 @@ def _reduce_block_fp8_split_k(
     tl.store(Out + offsets, tl.sum(values, axis=0), offsets < ELEMENTS)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _w8a8_block_fp8_matmul_gfx1250(
     # Pointers to inputs and output
     A,
