@@ -193,26 +193,3 @@ class Aligner(nn.Module):
         x = F.pad(x, (0, -n_w % r, 0, -n_h % r))
         x = F.unfold(x.unsqueeze(0), r, stride=r).squeeze(0).transpose(0, 1)
         return self.w2(F.gelu(self.w1(x)))
-
-
-def assemble_image_span(
-    features: torch.Tensor,
-    n_llm_h: int,
-    n_llm_w: int,
-    start: torch.Tensor,
-    newline: torch.Tensor,
-    end: torch.Tensor,
-) -> torch.Tensor:
-    """LLM span of one image in the image_token_types layout, without host syncs.
-
-    [start] + ([feature] * n_llm_w + [newline]) * n_llm_h + [end]
-    """
-    d = features.shape[-1]
-    rows = torch.cat(
-        [
-            features.view(n_llm_h, n_llm_w, d),
-            newline.view(1, 1, d).expand(n_llm_h, 1, d),
-        ],
-        dim=1,
-    )
-    return torch.cat([start.view(1, d), rows.view(-1, d), end.view(1, d)])

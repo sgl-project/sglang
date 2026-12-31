@@ -11,8 +11,6 @@ Run with ``python <this file>``; it relaunches under torchrun on 4 and 8 GPUs.
 
 from __future__ import annotations
 
-import atexit
-import logging
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,7 +19,6 @@ import pytest
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 import sglang.srt.layers.communication.muse_spark_gemm_ag as gemm_ag_mod
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
@@ -37,8 +34,8 @@ from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag_norm_fp4_quant,
     gemm_local,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
@@ -59,15 +56,7 @@ _SIGN = 8
 @cache_once
 def _init():
     local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)), local_rank=local_rank, backend="nccl"
-    )
-    get_parallel().override_permanently(world_group=coord, tp_group=coord)
-    atexit.register(dist.destroy_process_group)
-    logging.disable(logging.INFO)
+    coord = init_world_group_once(non_default_stream=False, set_tp_group=True)
     lease = request_symm_workspace(
         coord.cpu_group,
         torch.device(f"cuda:{local_rank}"),

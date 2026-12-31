@@ -106,6 +106,15 @@ def deepgemm_moe_selected_for_auto() -> bool:
     return envs.SGLANG_SAIL_DEEPGEMM_MOE.get() and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
 
 
+def compressed_fp8_layout(
+    backend, block_shape: Optional[List[int]], use_deepgemm_for_a2a: bool
+) -> Tuple[bool, Optional[List[int]]]:
+    """Select FlashInfer weight swapping or DeepGEMM block scales before packing."""
+    if use_deepgemm_for_a2a or backend.is_deep_gemm():
+        return False, block_shape
+    return backend.is_flashinfer_trtllm(), None
+
+
 @torch.compile
 def _swiglu_silu_clamp_mul(x, gemm1_limit):
     gate, up = x.chunk(2, dim=-1)

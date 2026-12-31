@@ -8,15 +8,16 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.models import deepseek_v41_vit
-from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+from sglang.srt.models.deepseek_v4 import (
+    DeepseekV4ForCausalLM,
+    _encode_dsv41_image_features,
+)
 from sglang.srt.models.deepseek_v41_vit import (
     ViT,
     _rms_norm,
-    assemble_image_span,
     get_vision_cos_sin,
     rms_norm,
 )
-from sglang.srt.multimodal.deepseek_v41_image_processing import image_token_types
 from sglang.srt.multimodal.deepseek_v41_vit_cuda_graph_runner import (
     DeepseekV41ViTCudaGraphRunner,
 )
@@ -24,23 +25,6 @@ from sglang.srt.multimodal.vision_geometry_cache import BoundedVisionGeometryCac
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-
-
-@pytest.mark.parametrize(("n_llm_h", "n_llm_w"), [(1, 1), (3, 5), (20, 19)])
-def test_assemble_image_span_matches_token_types(n_llm_h, n_llm_w):
-    d = 8
-    features = torch.randn(n_llm_h * n_llm_w, d)
-    start, newline, end = torch.randn(3, d).unbind(0)
-    types = image_token_types(n_llm_h, n_llm_w)
-    expected = torch.empty(len(types), d)
-    expected[types == 0] = start
-    expected[types == 1] = features
-    expected[types == 2] = newline
-    expected[types == 3] = end
-
-    span = assemble_image_span(features, n_llm_h, n_llm_w, start, newline, end)
-
-    assert torch.equal(span, expected)
 
 
 def test_rms_norm_matches_module():
@@ -138,8 +122,8 @@ def test_graph_runner_captures_on_second_sighting(fake_cuda_graph):
     assert list(runner.graphs) == [(2, 3)]
 
 
-def test_graph_runner_returned_spans_do_not_alias(fake_cuda_graph):
-    # Spans are kept in the multimodal embedding cache across later replays.
+def test_graph_runner_returned_outputs_do_not_alias(fake_cuda_graph):
+    # Callers may keep a result across later replays.
     encode, _ = fake_cuda_graph
     runner = DeepseekV41ViTCudaGraphRunner(encode, lambda *_: None, min_hits=1)
     first_patches, second_patches = torch.randn(2, 6, 4).unbind(0)
@@ -155,7 +139,7 @@ def test_graph_runner_failed_capture_stays_eager(fake_cuda_graph, monkeypatch):
     encode, calls = fake_cuda_graph
     runner = DeepseekV41ViTCudaGraphRunner(encode, lambda *_: None, min_hits=1)
     attempts = []
-    spans = []
+    outputs = []
 
     @contextmanager
     def failing_graph(graph, pool=None, capture_error_mode=None):
@@ -167,13 +151,13 @@ def test_graph_runner_failed_capture_stays_eager(fake_cuda_graph, monkeypatch):
     patches = torch.randn(6, 4)
 
     for _ in range(3):
-        spans.append(runner.run(patches, 2, 3))
+        outputs.append(runner.run(patches, 2, 3))
 
     assert attempts == [True]
     assert calls["eager"] == 3
     assert runner.failed_keys == {(2, 3)}
     assert not runner.graphs
-    assert all(torch.equal(span, patches * 2) for span in spans)
+    assert all(torch.equal(out, patches * 2) for out in outputs)
 
 
 @pytest.mark.parametrize("error", [RuntimeError, TypeError])
@@ -281,6 +265,38 @@ def test_graph_runner_full_cache_keeps_other_grids_eager(fake_cuda_graph):
 
     assert list(runner.graphs) == [(1, 1), (1, 2)]
     assert calls == {"eager": 3, "capture": 2}
+
+
+@pytest.mark.parametrize("with_runner", [False, True])
+def test_image_features_go_through_the_graph_runner(with_runner):
+    # Local spans, the DP gather and the owner broadcast all encode here.
+    graph_out = torch.randn(6, 4)
+    calls = []
+    model = SimpleNamespace(
+        vit_graph_runner=None,
+        _encode_image=lambda patches, n_h, n_w: patches * 2,
+    )
+    if with_runner:
+        model.vit_graph_runner = SimpleNamespace(
+            run=lambda patches, n_h, n_w: calls.append((n_h, n_w)) or graph_out
+        )
+    pixels = torch.randn(6, 4)
+    item = SimpleNamespace(
+        reconstruct=lambda device_index: None,
+        n_vit_h=2,
+        n_vit_w=3,
+        feature=pixels,
+        model_specific_data={},
+    )
+
+    features = _encode_dsv41_image_features(
+        model, item, torch.device("cpu"), torch.float32
+    )
+
+    if with_runner:
+        assert features is graph_out and calls == [(2, 3)]
+    else:
+        assert torch.equal(features, pixels * 2) and calls == []
 
 
 if __name__ == "__main__":
