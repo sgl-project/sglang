@@ -280,8 +280,8 @@ class Scheduler(
         self._max_consecutive_errors = 3
         self._consecutive_error_count = 0
 
-        self._async_output_save = server_args.async_output_save and isinstance(
-            self.worker, GPUWorker
+        self._async_output_save = isinstance(self.worker, GPUWorker) and (
+            server_args.async_output_save or self.worker.overlap_image_encoding
         )
         self._finalize_executor: ThreadPoolExecutor | None = None
         self._inflight_finalizes: deque[Future] = deque()

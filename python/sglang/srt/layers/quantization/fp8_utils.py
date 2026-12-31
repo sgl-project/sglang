@@ -2323,10 +2323,32 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
 
     if get_platform().is_sm90 and act_scale_ue8m0:
         # Keep the checkpoint's power-of-two activation quantization. SM90
-        # consumes fp32 scales; DeepGEMM aligns their storage for TMA.
-        q_input, x_scale = sglang_per_token_group_quant_fp8(
-            input_2d, block_size[1], scale_ue8m0=True
-        )
+        # consumes fp32 col-major TMA-aligned scales; emitting that layout
+        # directly avoids deep_gemm::transpose_fp32 on every GEMM.
+        if (
+            input_2d.dtype == torch.bfloat16
+            and block_size[1] == 32
+            and input_2d.data_ptr() % 32 == 0
+        ):
+            from sglang.kernels.ops.quantization.fp8_kernel import (
+                create_per_token_group_quant_fp8_output_scale,
+            )
+
+            x_scale = create_per_token_group_quant_fp8_output_scale(
+                x_shape=input_2d.shape,
+                device=input_2d.device,
+                group_size=block_size[1],
+                column_major_scales=True,
+                scale_tma_aligned=True,
+                scale_ue8m0=False,
+            )
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d, block_size[1], scale_ue8m0=True, output_s=x_scale
+            )
+        else:
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d, block_size[1], scale_ue8m0=True
+            )
     elif not _is_musa and not _is_sail:
         q_input, x_scale = sglang_per_token_group_quant_fp8(
             input_2d,
