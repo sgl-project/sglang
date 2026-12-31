@@ -3,6 +3,9 @@
 
 from sglang.multimodal_gen.configs.pipeline_configs.magi2 import Magi2BasePipelineConfig
 from sglang.multimodal_gen.configs.sample.magi2 import Magi2BaseSamplingParams
+from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+    resolve_magi2_lora_target_modules,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_text import (
     Magi2BaseProcessorLoader,
     Magi2BaseTextLoader,
@@ -26,6 +29,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_decoding import (
     Magi2BaseDecodingStage,
 )
@@ -42,7 +46,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
-class Magi2BasePipeline(ComposedPipelineBase):
+class Magi2BasePipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "Magi2BasePipeline"
     is_video_pipeline = True
     pipeline_config_cls = Magi2BasePipelineConfig
@@ -72,6 +76,11 @@ class Magi2BasePipeline(ComposedPipelineBase):
             "audio_vae": ["diffusers", "Magi2EarVAE"],
             "transformer": ["diffusers", "Magi2BaseDiT"],
         }
+
+    def _resolve_adapter_target_modules(self, nickname, target, candidate_modules):
+        return resolve_magi2_lora_target_modules(
+            self.lora_adapters[nickname], nickname, target, candidate_modules
+        )
 
     def _resolve_component_path(self, server_args, module_name, load_module_name):
         folder = {

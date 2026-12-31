@@ -222,6 +222,16 @@ class Magi2PipelineConfig(PipelineConfig):
                 f"--ring-degree ({server_args.ring_degree}) must be 1. Put the "
                 "whole degree in --ulysses-degree."
             )
+        if server_args.sp_degree > 1 and (
+            server_args.ulysses_degree != server_args.sp_degree
+        ):
+            raise ValueError(
+                "MAGI-2 shards its packed sequence over the full SP group but "
+                "exchanges attention heads over the Ulysses group only; "
+                f"--ulysses-degree ({server_args.ulysses_degree}) must equal "
+                f"--sp-degree ({server_args.sp_degree}) (got --kv-gather-degree "
+                f"{server_args.kv_gather_degree})."
+            )
 
         num_gpus = server_args.num_gpus
         ep_size = self.ep_size or num_gpus
