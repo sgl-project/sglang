@@ -55,6 +55,8 @@ on:
         value: ${{ jobs.run.outputs.partitions }}
       partition_model_sha:
         value: ${{ jobs.run.outputs.partition_model_sha }}
+      partition_model_artifact:
+        value: ${{ jobs.run.outputs.partition_model_artifact }}
       prefetch_repos:
         value: ${{ jobs.run.outputs.prefetch_repos }}
       runs_on_map:
@@ -97,6 +99,7 @@ jobs:
       cookbook_commands: ${{ steps.changes.outputs.cookbook_commands }}
       partitions: ${{ steps.partitions.outputs.partitions }}
       partition_model_sha: ${{ steps.partition-model-sha.outputs.sha }}
+      partition_model_artifact: ${{ steps.partition-model-sha.outputs.artifact }}
       prefetch_repos: ${{ steps.prefetch-repos.outputs.prefetch_repos }}
       runs_on_map: ${{ steps.runner-map.outputs.runs_on_map }}
       enable_retry: ${{ steps.set-retry.outputs.enable_retry }}
@@ -155,7 +158,11 @@ jobs:
         id: partition-model-sha
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_TEST_YML: ${{ inputs.pr_test_yml }}
         run: |
+          # One artifact name per caller: a run can hold several check-changes
+          # jobs (a scheduled pr-test also runs pr-test-extra's).
+          echo "artifact=partition-model-$(basename "$PR_TEST_YML" .yml)" >> "$GITHUB_OUTPUT"
           # Pin all shards to one immutable commit so dispatch and every
           # runtime LPT use the same model snapshot. Soft fail -> static.
           SHA=$(gh api repos/sgl-project/sglang-ci-stats/commits/main --jq '.sha' 2>/dev/null || true)
@@ -177,6 +184,19 @@ jobs:
           curl --fail --silent --show-error --max-time 15 --retry 3 --retry-delay 2 \
             "$URL" -o /tmp/partition-model.json
           echo "Fetched partition-model.json ($(wc -c < /tmp/partition-model.json) bytes)"
+
+      # The stage shards download this copy instead of each fetching the
+      # model from raw.githubusercontent.com again. If the upload fails, the
+      # shards fetch the pinned model themselves.
+      - name: Upload partition model
+        if: steps.partition-model-sha.outputs.sha != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.partition-model-sha.outputs.artifact }}
+          path: /tmp/partition-model.json
+          retention-days: 1
+          overwrite: true
 
       - name: Compute partitions
         id: partitions

@@ -5,6 +5,7 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     CustomTestCase,
@@ -19,8 +20,8 @@ from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMo
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.runtime_context import get_disagg
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
@@ -65,8 +66,11 @@ def _make_scheduler(
     return scheduler
 
 
-def _handle_request(mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE):
+def _handle_request(
+    mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE, device="cuda"
+):
     scheduler = _make_scheduler(spec_algorithm=spec_algorithm)
+    scheduler.device = device
     scheduler._add_request_to_queue = MagicMock()
     scheduler._bind_pp_arrival_prefetch = MagicMock()
     scheduler._finish_generate_request = scheduler._add_request_to_queue
@@ -99,6 +103,60 @@ def _handle_request(mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE):
 
 
 class TestSchedulerSamplingMaskValidation(CustomTestCase):
+    def test_speculative_min_p_admission(self):
+        enter_scope(self, published_topology())
+        for name, device, cuda, topk, min_p, allowed in (
+            ("EAGLE", "cuda", True, 1, 0.1, True),
+            ("EAGLE3", "cuda", True, 1, 0.1, True),
+            ("NEXTN", "cuda", True, 1, 0.1, True),
+            ("EAGLE", "cpu", True, 1, 0.1, False),
+            ("EAGLE", "cuda", False, 1, 0.1, False),
+            ("EAGLE3", "cuda", True, 2, 0.1, False),
+            ("NEXTN", "cuda", True, 2, 0.1, False),
+            ("FROZEN_KV_MTP", "cuda", True, 1, 0.1, False),
+            ("NGRAM", "cuda", True, 1, 0.1, False),
+            ("NGRAM", "cuda", True, 1, 0.0, True),
+        ):
+            with (
+                self.subTest(
+                    name=name, device=device, cuda=cuda, topk=topk, min_p=min_p
+                ),
+                get_context().override_server_args(speculative_eagle_topk=topk),
+                patch("sglang.srt.managers.scheduler.is_cuda", return_value=cuda),
+                patch.object(Scheduler, "init_req_max_new_tokens"),
+            ):
+                req = Req(
+                    rid=f"min-p-{name}",
+                    origin_input_text="",
+                    origin_input_ids=array("q", [1, 2]),
+                    sampling_params=SamplingParams(min_p=min_p),
+                )
+                abort, add_to_queue, _ = _handle_request(
+                    DisaggregationMode.NULL,
+                    req,
+                    spec_algorithm=SpeculativeAlgorithm.from_string(name),
+                    device=device,
+                )
+                abort.assert_not_called()
+                add_to_queue.assert_called_once_with(req)
+                if allowed:
+                    self.assertIsNone(req.to_finish)
+                elif name in ("EAGLE", "EAGLE3", "NEXTN"):
+                    resolved = "EAGLE" if name == "NEXTN" else name
+                    self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                    self.assertEqual(
+                        req.to_finish.message,
+                        f"min_p with {resolved} speculative decoding requires CUDA "
+                        "and --speculative-eagle-topk 1. Otherwise, disable min_p.",
+                    )
+                else:
+                    self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                    self.assertEqual(
+                        req.to_finish.message,
+                        f"min_p is not supported with {name} speculative decoding; "
+                        "disable min_p or speculative decoding.",
+                    )
+
     def test_sampling_mask_admission(self):
         enter_scope(self, published_topology())
         null = DisaggregationMode.NULL
