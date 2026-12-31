@@ -700,6 +700,12 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                 "support token filtering. Use a grammar backend that supports token "
                 "filtering (e.g., xgrammar) or disable strict reasoning mode."
             )
+        # The wrapper counts from the first output token, so a request's budget
+        # alone would cut an answer that skips the reasoning message.
+        may_skip_reasoning = self._answer_frame is not None or bool(self.think_starts)
+        self._wrapper_filters_tokens = self.enable_token_filter and (
+            not may_skip_reasoning or self._filters_thinking(thinking_budget=None)
+        )
         self._token_filter_fn = self.grammar_backend.set_token_filter
 
     def _get_think_excluded_token_ids(
@@ -752,7 +758,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             think_end_ids=self.think_end_ids,
             think_excluded_token_ids=self.think_excluded_token_ids,
             max_think_tokens=self.max_think_tokens,
-            enable_token_filter=self.enable_token_filter,
+            enable_token_filter=self._wrapper_filters_tokens,
             token_filter_fn=self._token_filter_fn,
             think_starts=self.think_starts,
             decode=self._decode,
@@ -767,7 +773,9 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         self, reasoning: bool, thinking_budget: Optional[int] = None
     ) -> Optional[BaseGrammarObject]:
         """Create a grammar object for strict token filtering only (no inner grammar)."""
-        if not self.enable_token_filter or not self._filters_thinking(thinking_budget):
+        if not self._wrapper_filters_tokens or not self._filters_thinking(
+            thinking_budget
+        ):
             return None
         return self._make_grammar_object(None, reasoning)
 

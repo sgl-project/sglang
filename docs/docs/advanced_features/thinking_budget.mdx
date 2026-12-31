@@ -54,6 +54,7 @@ Enable `--reasoning-parser` so responses separate `reasoning_content` from the f
 ### Behavior
 
 - When the budget is spent during thinking, the vocab mask allows only the `</think>` token sequence, so the cap is exact. The model then produces the final answer.
+- Inkling, Muse, Beam and some `response_template` models write their own reasoning header and may answer without reasoning. For them, a per-request budget is ignored unless `SGLANG_MAX_THINK_TOKENS` is set, except on Inkling and Muse requests constrained by a JSON schema, regex or EBNF.
 - With strict thinking enabled and no budget set, behavior is unchanged except that model-specific excluded tokens (for Qwen3, `<tool_call>`, `</tool_call>`, `<|im_end|>`, `<|endoftext|>`) are blocked during the thinking phase.
 - To apply a server-wide cap to every request, set the environment variable `SGLANG_MAX_THINK_TOKENS` (default `-1`, no cap).
 
