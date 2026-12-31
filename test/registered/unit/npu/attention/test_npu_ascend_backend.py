@@ -1484,5 +1484,36 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [8, 15, 17, 19, 1, 1])
 
 
+class TestMiniMaxPagedCache(CustomTestCase):
+    def test_rejects_mismatched_kv_heads(self):
+        from sglang.srt.layers.attention.minimax_sparse.npu_backend import (
+            _kv_cache_to_bnsd,
+        )
+
+        k = torch.empty(384, 1, 4, 16)
+        v = torch.empty(384, 1, 3, 16)
+        with self.assertRaisesRegex(ValueError, "KV heads"):
+            _kv_cache_to_bnsd(k, v, 128)
+
+    def test_fia_slots_share_page_offsets_with_indexer(self):
+        """Physical page IDs must address the same slots in both caches."""
+        from sglang.srt.layers.attention.minimax_sparse.npu_backend import (
+            _idx_cache_to_bnsd,
+            _kv_cache_to_bnsd,
+        )
+
+        for shape in [(384, 1, 1), (384, 1, 1, 1), (3, 128, 1, 1)]:
+            with self.subTest(shape=shape):
+                slots = torch.arange(384).view(shape)
+                k, v, pages, _, _ = _kv_cache_to_bnsd(slots, slots + 1, 128)
+                idx, idx_v, _, _ = _idx_cache_to_bnsd(slots, None, 128)
+                self.assertEqual(pages, 3)
+                self.assertIsNone(idx_v)
+                self.assertEqual(v[1, 127].item(), 256)
+                slots.view(-1)[256] = -1
+                self.assertEqual(k[2, 0].item(), -1)
+                self.assertEqual(idx[2, 0].item(), -1)
+
+
 if __name__ == "__main__":
     unittest.main()
