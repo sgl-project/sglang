@@ -21,6 +21,8 @@ from sglang.srt.layers.moe.moe_runner.triton import (
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_experts
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.model_executor.runner_utils.capture_mode import model_capture_mode
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import published_topology
@@ -255,12 +257,19 @@ def test_triton_runner_dispatches_small_batch_bf16_moe(tokens: int):
         "sglang.kernels.ops.moe.small_batch_bf16_moe.small_batch_bf16_moe",
         wraps=small_batch_bf16_moe,
     ) as kernel:
-        out = fused_experts_none_to_triton(dispatch, quant, config).hidden_states
+        with model_capture_mode():
+            with prefill_graph_scope(full_graph=True):
+                prefill = fused_experts_none_to_triton(
+                    dispatch, quant, config
+                ).hidden_states
+            kernel.assert_not_called()
+            out = fused_experts_none_to_triton(dispatch, quant, config).hidden_states
     kernel.assert_called_once()
     expected = _reference_routed_bf16(x, w1, w2, weights, ids)
     torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
     triton_out = fused_experts(x, w1, w2, topk, config)
     torch.testing.assert_close(out, triton_out, atol=1e-2, rtol=1e-2)
+    assert torch.equal(prefill, triton_out)
 
 
 @torch.inference_mode()

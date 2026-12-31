@@ -16,6 +16,10 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_pre_permute,
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
 
 if TYPE_CHECKING:
@@ -353,11 +357,13 @@ def fused_experts_none_to_triton(
     if sm120_output is not None:
         return StandardCombineInput(hidden_states=sm120_output)
 
-    small_batch_output = _try_small_batch_bf16_moe(
-        dispatch_output, quant_info, runner_config
-    )
-    if small_batch_output is not None:
-        return StandardCombineInput(hidden_states=small_batch_output)
+    # Keep eager prefill on the regular runner, including short prompts.
+    if get_is_capture_mode() and not is_in_prefill_graph_scope():
+        small_batch_output = _try_small_batch_bf16_moe(
+            dispatch_output, quant_info, runner_config
+        )
+        if small_batch_output is not None:
+            return StandardCombineInput(hidden_states=small_batch_output)
 
     if quant_info.use_mxfp8 and is_hip() and is_gfx95_supported():
         from sglang.kernels.ops.moe.mxfp8_moe_amd_gfx95 import (

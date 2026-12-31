@@ -4,11 +4,8 @@
 Eliminates 16-row moe_align_block_size padding and fuses gate/up + SiLU-and-mul
 into one launch.
 
-- M == 1 runs direct per-route SIMT GEMVs without route sorting (all top-k
-  routes belong to one token and write to disjoint slots).
-- M == 2..16 deduplicates active experts in a single-CTA register sort
-  (<= 256 routes, zero host sync) and runs tensor-core grouped GEMMs over exact
-  active experts so shared experts across tokens read weights only once.
+A single CTA sorts up to 256 routes on device. Grouped GEMMs reuse each
+expert's weights across tokens and preserve the tensor-core reduction order.
 """
 
 from __future__ import annotations
@@ -69,132 +66,6 @@ def _dedup_routes_kernel(
     tl.store(group_start_ptr + gid, offs, mask=is_start)
     tl.store(group_end_ptr + egid, offs + 1, mask=is_end)
     tl.store(num_groups_ptr, tl.sum(is_start.to(tl.int32), axis=0))
-
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
-
-
-@triton.jit
-def _m1_gate_up_silu_gemv_kernel(
-    x_ptr,
-    w13_ptr,
-    topk_ids_ptr,
-    act_ptr,
-    num_experts,
-    H: tl.constexpr,
-    I: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    USE_PDL: tl.constexpr,
-):
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-
-    route = tl.program_id(0)
-    n_blk = tl.program_id(1)
-    expert = tl.load(topk_ids_ptr + route).to(tl.int64)
-    if (expert < 0) | (expert >= num_experts):
-        if USE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
-        return
-
-    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
-    n_mask = offs_n < I
-
-    w_base = w13_ptr + expert * (2 * I * H)
-    wg_ptrs = w_base + offs_n[:, None] * H + offs_k[None, :]
-    wu_ptrs = w_base + (offs_n[:, None] + I) * H + offs_k[None, :]
-
-    acc_g = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
-    acc_u = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
-    for k in range(0, H, BLOCK_K):
-        k_mask = (k + offs_k) < H
-        xv = tl.load(
-            x_ptr + k + offs_k,
-            mask=k_mask,
-            other=0.0,
-            eviction_policy="evict_last",
-        ).to(tl.float32)
-        wg = tl.load(
-            wg_ptrs,
-            mask=n_mask[:, None] & k_mask[None, :],
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        wu = tl.load(
-            wu_ptrs,
-            mask=n_mask[:, None] & k_mask[None, :],
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        acc_g += wg * xv[None, :]
-        acc_u += wu * xv[None, :]
-        wg_ptrs += BLOCK_K
-        wu_ptrs += BLOCK_K
-
-    g = tl.sum(acc_g, axis=1).to(tl.bfloat16).to(tl.float32)
-    u = tl.sum(acc_u, axis=1).to(tl.bfloat16).to(tl.float32)
-    out = (g * tl.sigmoid(g) * u).to(tl.bfloat16)
-    tl.store(act_ptr + route * I + offs_n, out, mask=n_mask)
-
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
-
-
-@triton.jit
-def _m1_down_gemv_kernel(
-    act_ptr,
-    w2_ptr,
-    topk_ids_ptr,
-    topk_weights_ptr,
-    c3_ptr,
-    num_experts,
-    H: tl.constexpr,
-    I: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    USE_PDL: tl.constexpr,
-):
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-
-    route = tl.program_id(0)
-    n_blk = tl.program_id(1)
-    expert = tl.load(topk_ids_ptr + route).to(tl.int64)
-    if (expert < 0) | (expert >= num_experts):
-        if USE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
-        return
-
-    weight = tl.load(topk_weights_ptr + route).to(tl.float32)
-    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
-    n_mask = offs_n < H
-
-    w_ptrs = w2_ptr + expert * (H * I) + offs_n[:, None] * I + offs_k[None, :]
-    a_row = act_ptr + route * I
-
-    acc = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
-    for k in range(0, I, BLOCK_K):
-        k_mask = (k + offs_k) < I
-        av = tl.load(
-            a_row + k + offs_k,
-            mask=k_mask,
-            other=0.0,
-            eviction_policy="evict_last",
-        ).to(tl.float32)
-        wv = tl.load(
-            w_ptrs,
-            mask=n_mask[:, None] & k_mask[None, :],
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        acc += wv * av[None, :]
-        w_ptrs += BLOCK_K
-
-    out = (tl.sum(acc, axis=1) * weight).to(tl.bfloat16)
-    tl.store(c3_ptr + route * H + offs_n, out, mask=n_mask)
 
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -496,112 +367,75 @@ def small_batch_bf16_moe(
     ids_flat = topk_ids.view(-1)
     weights_flat = topk_weights.view(-1)
 
-    if tokens == 1:
-        bn1 = 2 if inter_size <= 128 else 4
-        bk1 = min(512, triton.next_power_of_2(hidden_size))
-        bn2 = 8
-        bk2 = min(512, triton.next_power_of_2(inter_size))
-        _m1_gate_up_silu_gemv_kernel[(top_k, triton.cdiv(inter_size, bn1))](
-            hidden_states,
-            w1,
-            ids_flat,
-            act,
-            num_experts,
-            H=hidden_size,
-            I=inter_size,
-            BLOCK_N=bn1,
-            BLOCK_K=bk1,
-            USE_PDL=use_pdl,
-            num_warps=4,
-            num_stages=3,
-            **pdl_kw,
-        )
-        _m1_down_gemv_kernel[(top_k, triton.cdiv(hidden_size, bn2))](
-            act,
-            w2,
-            ids_flat,
-            weights_flat,
-            c3,
-            num_experts,
-            H=hidden_size,
-            I=inter_size,
-            BLOCK_N=bn2,
-            BLOCK_K=bk2,
-            USE_PDL=use_pdl,
-            num_warps=4,
-            num_stages=3,
-            **pdl_kw,
-        )
-    else:
-        pad_routes = max(2, triton.next_power_of_2(n_routes))
-        meta = torch.empty(
-            (4 * n_routes + 1,), dtype=torch.int32, device=hidden_states.device
-        )
-        g_expert = meta[0:n_routes]
-        g_start = meta[n_routes : 2 * n_routes]
-        g_end = meta[2 * n_routes : 3 * n_routes]
-        sorted_routes = meta[3 * n_routes : 4 * n_routes]
-        num_groups = meta[4 * n_routes :]
+    pad_routes = max(2, triton.next_power_of_2(n_routes))
+    meta = torch.empty(
+        (4 * n_routes + 1,), dtype=torch.int32, device=hidden_states.device
+    )
+    g_expert = meta[0:n_routes]
+    g_start = meta[n_routes : 2 * n_routes]
+    g_end = meta[2 * n_routes : 3 * n_routes]
+    sorted_routes = meta[3 * n_routes : 4 * n_routes]
+    num_groups = meta[4 * n_routes :]
 
-        bn1 = 32
-        bk1 = min(128, max(16, triton.next_power_of_2(hidden_size)))
-        bn2 = 64
-        bk2 = min(128, max(16, triton.next_power_of_2(inter_size)))
+    bn1 = 32
+    bk1 = min(128, max(16, triton.next_power_of_2(hidden_size)))
+    bn2 = 64
+    bk2 = min(128, max(16, triton.next_power_of_2(inter_size)))
 
-        _dedup_routes_kernel[(1,)](
-            ids_flat,
-            g_expert,
-            g_start,
-            g_end,
-            sorted_routes,
-            num_groups,
-            num_experts,
-            N_ROUTES=n_routes,
-            PAD_ROUTES=pad_routes,
-            USE_PDL=use_pdl,
-            num_warps=4,
-            **pdl_kw,
-        )
-        _grouped_gate_up_silu_kernel[(triton.cdiv(inter_size, bn1), n_routes)](
-            hidden_states,
-            w1,
-            g_expert,
-            g_start,
-            g_end,
-            sorted_routes,
-            num_groups,
-            act,
-            H=hidden_size,
-            I=inter_size,
-            TOPK=top_k,
-            MP=16,
-            BLOCK_N=bn1,
-            BLOCK_K=bk1,
-            USE_PDL=use_pdl,
-            num_warps=4,
-            num_stages=3,
-            **pdl_kw,
-        )
-        _grouped_down_kernel[(triton.cdiv(hidden_size, bn2), n_routes)](
-            act,
-            w2,
-            weights_flat,
-            g_expert,
-            g_start,
-            g_end,
-            sorted_routes,
-            num_groups,
-            c3,
-            H=hidden_size,
-            I=inter_size,
-            MP=16,
-            BLOCK_N=bn2,
-            BLOCK_K=bk2,
-            USE_PDL=use_pdl,
-            num_warps=4,
-            num_stages=3,
-            **pdl_kw,
-        )
+    _dedup_routes_kernel[(1,)](
+        ids_flat,
+        g_expert,
+        g_start,
+        g_end,
+        sorted_routes,
+        num_groups,
+        num_experts,
+        N_ROUTES=n_routes,
+        PAD_ROUTES=pad_routes,
+        USE_PDL=use_pdl,
+        num_warps=4,
+        **pdl_kw,
+    )
+    _grouped_gate_up_silu_kernel[(triton.cdiv(inter_size, bn1), n_routes)](
+        hidden_states,
+        w1,
+        g_expert,
+        g_start,
+        g_end,
+        sorted_routes,
+        num_groups,
+        act,
+        H=hidden_size,
+        I=inter_size,
+        TOPK=top_k,
+        MP=16,
+        BLOCK_N=bn1,
+        BLOCK_K=bk1,
+        USE_PDL=use_pdl,
+        num_warps=4,
+        num_stages=3,
+        **pdl_kw,
+    )
+    _grouped_down_kernel[(triton.cdiv(hidden_size, bn2), n_routes)](
+        act,
+        w2,
+        weights_flat,
+        g_expert,
+        g_start,
+        g_end,
+        sorted_routes,
+        num_groups,
+        c3,
+        H=hidden_size,
+        I=inter_size,
+        MP=16,
+        BLOCK_N=bn2,
+        BLOCK_K=bk2,
+        USE_PDL=use_pdl,
+        num_warps=4,
+        num_stages=3,
+        **pdl_kw,
+    )
 
     _masked_topk_sum_kernel[(tokens, triton.cdiv(hidden_size, 1024))](
         c3,
