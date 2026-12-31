@@ -20,13 +20,14 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.quark.schemes import QuarkLinearScheme
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx1250_supported, is_hip
 from sglang.srt.utils.aiter import use_aiter
 
 __all__ = ["QuarkW8A8Fp8"]
 
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_hip = is_hip()
+_is_gfx1250 = is_gfx1250_supported()
 _use_aiter = use_aiter()
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
@@ -98,7 +99,13 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
                     layer.input_scale = Parameter(input_scale, requires_grad=False)
             else:
                 weight_scale = layer.weight_scale.data
-            if _is_hip and weight.shape[0] % 16 != 0:
+            # gfx1250: hipBLASLt has no rowwise-scaled FP8 GEMM, so torch._scaled_mm
+            # fails for every shape; only aiter's FlyDSL GEMM serves per-channel
+            # FP8 there, for the widths its tiles cover.
+            if _is_hip and (
+                weight.shape[0] % 16 != 0
+                or (_is_gfx1250 and not use_aiter_bpreshuffle_gemm(weight.shape[0]))
+            ):
                 # hipBLASLt needs the GEMM's N to be a multiple of 16 and
                 # torch._scaled_mm raises instead of padding. A narrow output
                 # partition cannot satisfy that at any batch size (Kimi-K3's KDA

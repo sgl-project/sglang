@@ -102,6 +102,9 @@ if _is_sail:
 # CK builds it lacks the MFMA/WMMA instructions those kernels rely on. Force the
 # pure-triton block-fp8 path on gfx1250.
 _use_aiter_ck = use_aiter() and not _is_gfx1250_supported
+# gfx1250's hipBLASLt has no rowwise-scaled FP8 GEMM; aiter's gemm_a8w8_bpreshuffle
+# runs per-token x per-channel FP8 there as a FlyDSL WMMA kernel instead of CK.
+_use_aiter_ptpc_gfx1250 = use_aiter() and _is_gfx1250_supported
 _use_aiter_gfx95 = use_aiter_gfx95()
 _use_aiter_gfx942 = _use_aiter_ck and is_gfx942_supported()
 # Conservative, not a tuned crossover: ptpc beat block-fp8 up to M=512 on
@@ -386,6 +389,11 @@ if _use_aiter_ck:
         smallm_fp8_gemm,
         smallm_fp8_gemm_supported,
     )
+elif _use_aiter_ptpc_gfx1250:
+    try:
+        from aiter import gemm_a8w8_bpreshuffle
+    except ImportError:
+        _use_aiter_ptpc_gfx1250 = False
 
 _use_aiter_mxfp8_gfx1250 = False
 if use_aiter() and _is_gfx1250_supported:
@@ -3625,6 +3633,9 @@ def use_aiter_bpreshuffle_gemm(output_size: int) -> bool:
     # is not a multiple of 64 raises "This GEMM is not supported!". Measured on
     # gfx950 for M=16384/N=32/K=4096, torch._scaled_mm rowwise runs that shape in
     # 14us against 90us for the cktile instance that does accept it.
+    if _use_aiter_ptpc_gfx1250:
+        # The FlyDSL WMMA kernel tiles N by 64, 96, 128, ... 512.
+        return output_size % 64 == 0 or output_size % 96 == 0
     return _use_aiter_ck and output_size % 64 == 0
 
 
@@ -3976,6 +3987,7 @@ def apply_fp8_linear(
         and (
             (USE_ROWWISE_TORCH_SCALED_MM and rowwise_scale_layout_supported)
             or _use_aiter_ck
+            or _use_aiter_ptpc_gfx1250
         )
     ):
         # into this sector means use dynamic per-token-per-channel quant
@@ -3993,7 +4005,8 @@ def apply_fp8_linear(
             # dtype -> output dtype
             gemm = (
                 smallm_fp8_gemm
-                if smallm_fp8_gemm_supported(qinput, weight.T, x_scale, output_dtype)
+                if _use_aiter_ck
+                and smallm_fp8_gemm_supported(qinput, weight.T, x_scale, output_dtype)
                 else gemm_a8w8_bpreshuffle
             )
             output = gemm(
@@ -4061,6 +4074,56 @@ def apply_fp8_linear(
         output_shape,
         bias,
         output_dtype,
+    )
+
+
+def per_token_fp8_linear_applies(linear: torch.nn.Module) -> bool:
+    """Whether a producer may hand ``linear`` its input as a per-token FP8 (q, scale)
+    pair for ``apply_per_token_fp8_linear``: Quark per-channel FP8 weights with dynamic
+    per-token input, no bias, unsharded input (TP1), on gfx1250 with aiter (where the
+    producers of that input were validated)."""
+    from sglang.srt.layers.quantization.quark.schemes.quark_w8a8_fp8 import QuarkW8A8Fp8
+    from sglang.srt.runtime_context import get_forward
+
+    scheme = getattr(linear, "scheme", None)
+    return (
+        _is_hip
+        and not _is_fp8_fnuz
+        and _is_gfx1250_supported
+        and _use_aiter_ptpc_gfx1250
+        and isinstance(scheme, QuarkW8A8Fp8)
+        and scheme.per_token
+        and scheme.weight_qscheme == "per_channel"
+        and getattr(linear, "input_scale", None) is None
+        and getattr(linear, "weight_scale", None) is not None
+        and linear.bias is None
+        # Only a row-parallel layer has input_size_per_partition; the others take whole rows.
+        and getattr(linear, "input_size_per_partition", linear.input_size)
+        == linear.input_size
+        and not getattr(linear, "use_decode_attn_tp", False)
+        and not torch.compiler.is_compiling()
+        and not get_forward().sp_active
+    )
+
+
+def apply_per_token_fp8_linear(
+    q: torch.Tensor,
+    scale: torch.Tensor,
+    linear: torch.nn.Module,
+    *,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """``linear`` on an input that is already per-token FP8: q [T, K] float8_e4m3fn and
+    scale [T, 1] fp32 (see ``per_token_fp8_linear_applies``). The FP8 input carries no
+    activation dtype, so ``output_dtype`` is the model's."""
+    return apply_fp8_linear(
+        q,
+        linear.weight,
+        linear.weight_scale,
+        input_scale=scale,
+        cutlass_fp8_supported=linear.scheme.cutlass_fp8_supported,
+        use_per_token_if_dynamic=True,
+        pre_quant_output_dtype=output_dtype,
     )
 
 
