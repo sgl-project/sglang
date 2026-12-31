@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -10,8 +12,10 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 namespace sglang {
 
@@ -154,10 +158,60 @@ inline constexpr bool kUseHalfWarp =
     kHeadDim == 128;
 #endif
 
+template <int64_t kHeadDim, typename DType>
+inline auto prepare_qknorm(
+    const tvm::ffi::TensorView q,
+    const tvm::ffi::TensorView k,
+    const tvm::ffi::TensorView q_weight,
+    const tvm::ffi::TensorView k_weight,
+    float eps) -> std::pair<QKNormParams, DLDevice> {
+  using namespace host;
+  constexpr int64_t kAlignBytes = alignof(device::norm::StorageType<DType, kHeadDim>);
+
+  auto N = SymbolicSize{"num_tokens"};
+  auto D = SymbolicSize{"head_dim"};
+  auto device = SymbolicDevice{};
+  D.set_value(kHeadDim);
+  device.set_options<kDLGPU>();
+
+  TensorMatcher({N, -1, D})  // q input
+      .with_strides({-1, D, 1})
+      .with_dtype<DType>()
+      .with_device(device)
+      .ensure_alignment(kAlignBytes)
+      .verify(q);
+  TensorMatcher({N, -1, D})  // k input
+      .with_strides({-1, D, 1})
+      .with_dtype<DType>()
+      .with_device(device)
+      .ensure_alignment(kAlignBytes)
+      .verify(k);
+  TensorMatcher({D})  // weight
+      .with_dtype<DType>()
+      .with_device(device)
+      .ensure_alignment(kAlignBytes)
+      .verify(q_weight)
+      .verify(k_weight);
+
+  // NOTE: we offset the k here to reduce computation cost in the kernel
+  const auto params = QKNormParams{
+      .q = q.data_ptr(),
+      .k = pointer::offset(k.data_ptr(), -2 * q.size(1) * kHeadDim),
+      .q_stride = q.stride(0),
+      .k_stride = k.stride(0),
+      .num_qo_heads = static_cast<uint32_t>(q.size(1)),
+      .num_kv_heads = static_cast<uint32_t>(k.size(1)),
+      .eps = eps,
+      .q_weight = q_weight.data_ptr(),
+      .k_weight = k_weight.data_ptr(),
+      .num_tokens = static_cast<uint32_t>(N.unwrap()),
+  };
+  return {params, device.unwrap()};
+}
+
 // Warp-level kernel struct for head_dim <= 256
 template <int64_t kHeadDim, bool kUsePDL, typename DType, bool kAllowHalfWarp = true>
 struct QKNormKernelWarp {
-  static_assert(std::is_same_v<DType, fp16_t> || std::is_same_v<DType, bf16_t>);
   static_assert(!host::norm::should_use_cta<DType, kHeadDim>(), "Use QKNormKernelCTA for head_dim > 256");
   static constexpr auto kernel = fused_qknorm_warp<kHeadDim, kUsePDL, DType>;
   // kAllowHalfWarp = false keeps the one-row-per-warp kernel, which tests compare against
@@ -170,76 +224,30 @@ struct QKNormKernelWarp {
       const tvm::ffi::TensorView k_weight,
       float eps) {
     using namespace host;
-
-    auto N = SymbolicSize{"num_tokens"};
-    auto Q = SymbolicSize{"num_qo_heads"};
-    auto K = SymbolicSize{"num_kv_heads"};
-    auto D = SymbolicSize{"head_dim"};
-    auto Sq = SymbolicSize{"q_stride"};
-    auto Sk = SymbolicSize{"k_stride"};
-    auto device = SymbolicDevice{};
-    D.set_value(kHeadDim);
-    device.set_options<kDLGPU>();
-
-    TensorMatcher({N, Q, D})  // q input
-        .with_strides({Sq, D, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(q);
-    TensorMatcher({N, K, D})  // k input
-        .with_strides({Sk, D, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(k);
-    TensorMatcher({D})  // weight
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(q_weight)
-        .verify(k_weight);
-
-    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
-    const auto num_qo_heads = static_cast<uint32_t>(Q.unwrap());
-    const auto num_kv_heads = static_cast<uint32_t>(K.unwrap());
-
-    // NOTE: we offset the k here to reduce computation cost in the kernel
-    const auto params = QKNormParams{
-        .q = q.data_ptr(),
-        .k = pointer::offset(k.data_ptr(), -2 * static_cast<int64_t>(num_qo_heads) * kHeadDim),
-        .q_stride = static_cast<int64_t>(Sq.unwrap()),
-        .k_stride = static_cast<int64_t>(Sk.unwrap()),
-        .num_qo_heads = num_qo_heads,
-        .num_kv_heads = num_kv_heads,
-        .eps = eps,
-        .q_weight = q_weight.data_ptr(),
-        .k_weight = k_weight.data_ptr(),
-        .num_tokens = num_tokens,
-    };
-
-    const auto num_rows = (num_qo_heads + num_kv_heads) * num_tokens;
+    const auto [params, device] = prepare_qknorm<kHeadDim, DType>(q, k, q_weight, k_weight, eps);
+    const auto num_rows = (params.num_qo_heads + params.num_kv_heads) * params.num_tokens;
     if constexpr (kHalfWarp) {
       // the half-warp kernel moves 16 B per lane, the warp kernel only 8 B
-      const auto address_bits = reinterpret_cast<uintptr_t>(q.data_ptr()) | reinterpret_cast<uintptr_t>(k.data_ptr()) |
-                                reinterpret_cast<uintptr_t>(q_weight.data_ptr()) |
-                                reinterpret_cast<uintptr_t>(k_weight.data_ptr()) |
-                                static_cast<uintptr_t>(2 * (Sq.unwrap() | Sk.unwrap()));
+      auto address_bits = reinterpret_cast<uintptr_t>(q.data_ptr()) | reinterpret_cast<uintptr_t>(k.data_ptr()) |
+                          reinterpret_cast<uintptr_t>(q_weight.data_ptr()) |
+                          reinterpret_cast<uintptr_t>(k_weight.data_ptr());
+      if (params.num_tokens > 1) address_bits |= static_cast<uintptr_t>(params.q_stride | params.k_stride) << 1;
       if (address_bits % 16 == 0) {
-        return launch<fused_qknorm_half_warp<kUsePDL, DType>>(params, div_ceil(num_rows, 2u), device.unwrap());
+        return launch<fused_qknorm_half_warp<kUsePDL, DType>>(params, div_ceil(num_rows, 2u), device);
       }
     }
-    launch<kernel>(params, num_rows, device.unwrap());
+    launch<kernel>(params, num_rows, device);
   }
 
   template <auto kKernel>
   static void launch(const QKNormParams& params, uint32_t num_works, DLDevice device) {
     using namespace host;
-
     static const uint32_t max_occupancy = runtime::get_blocks_per_sm(kKernel, kThreadsPerBlock);
-    static const uint32_t kNumSM = runtime::get_sm_count(device.device_id);
-
+    const uint32_t num_sm = runtime::get_sm_count(device.device_id);
     const auto needed_blocks = div_ceil(num_works, kWarpsPerBlock);
 
     // we use persistent kernel, which limit the number of blocks to reduce overhead
-    const auto num_blocks = std::min(kNumSM * max_occupancy, needed_blocks);
+    const auto num_blocks = std::min(num_sm * max_occupancy, needed_blocks);
     LaunchKernel(num_blocks, kThreadsPerBlock, device)  //
         .enable_pdl(kUsePDL)(kKernel, params);
   }
@@ -248,7 +256,6 @@ struct QKNormKernelWarp {
 // This goes with fused_qknorm_cta
 template <int64_t kHeadDim, bool kUsePDL, typename DType>
 struct QKNormKernelCTA {
-  static_assert(std::is_same_v<DType, fp16_t> || std::is_same_v<DType, bf16_t>);
   static_assert(host::norm::should_use_cta<DType, kHeadDim>(), "Use QKNormKernelWarp for head_dim <= 256");
   static constexpr auto kernel = fused_qknorm_cta<kHeadDim, kUsePDL, DType>;
   static constexpr auto kNumThreads = host::norm::get_cta_threads<DType, kHeadDim>();
@@ -260,59 +267,14 @@ struct QKNormKernelCTA {
       const tvm::ffi::TensorView k_weight,
       float eps) {
     using namespace host;
-
-    auto N = SymbolicSize{"num_tokens"};
-    auto Q = SymbolicSize{"num_qo_heads"};
-    auto K = SymbolicSize{"num_kv_heads"};
-    auto D = SymbolicSize{"head_dim"};
-    auto Sq = SymbolicSize{"q_stride"};
-    auto Sk = SymbolicSize{"k_stride"};
-    auto device = SymbolicDevice{};
-    D.set_value(kHeadDim);
-    device.set_options<kDLGPU>();
-
-    TensorMatcher({N, Q, D})  // q input
-        .with_strides({Sq, D, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(q);
-    TensorMatcher({N, K, D})  // k input
-        .with_strides({Sk, D, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(k);
-    TensorMatcher({D})  // weight
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(q_weight)
-        .verify(k_weight);
-
-    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
-    const auto num_qo_heads = static_cast<uint32_t>(Q.unwrap());
-    const auto num_kv_heads = static_cast<uint32_t>(K.unwrap());
-
-    // NOTE: we offset the k here to reduce computation cost in the kernel
-    const auto params = QKNormParams{
-        .q = q.data_ptr(),
-        .k = pointer::offset(k.data_ptr(), -2 * static_cast<int64_t>(num_qo_heads) * kHeadDim),
-        .q_stride = static_cast<int64_t>(Sq.unwrap()),
-        .k_stride = static_cast<int64_t>(Sk.unwrap()),
-        .num_qo_heads = num_qo_heads,
-        .num_kv_heads = num_kv_heads,
-        .eps = eps,
-        .q_weight = q_weight.data_ptr(),
-        .k_weight = k_weight.data_ptr(),
-        .num_tokens = num_tokens,
-    };
-
+    const auto [params, device] = prepare_qknorm<kHeadDim, DType>(q, k, q_weight, k_weight, eps);
     static const uint32_t max_occupancy = runtime::get_blocks_per_sm(kernel, kNumThreads);
-    static const uint32_t kNumSM = runtime::get_sm_count(device.unwrap().device_id);
-
-    const auto num_works = (num_qo_heads + num_kv_heads) * num_tokens;
+    const uint32_t num_sm = runtime::get_sm_count(device.device_id);
+    const auto num_works = (params.num_qo_heads + params.num_kv_heads) * params.num_tokens;
 
     // we use persistent kernel, which limit the number of blocks to reduce overhead
-    const auto num_blocks = std::min<uint32_t>(num_works, max_occupancy * kNumSM);
-    LaunchKernel(num_blocks, kNumThreads, device.unwrap())  //
+    const auto num_blocks = std::min(num_works, max_occupancy * num_sm);
+    LaunchKernel(num_blocks, kNumThreads, device)  //
         .enable_pdl(kUsePDL)(kernel, params);
   }
 };

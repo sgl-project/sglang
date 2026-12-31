@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import enum
 import functools
-import logging
 from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
@@ -24,7 +23,8 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 
-logger = logging.getLogger(__name__)
+_QKNORM_SUPPORTED_HEAD_DIMS = (64, 128, 256, 512, 1024)
+_QKNORM_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 
 
 @cache_once
@@ -33,6 +33,16 @@ def _jit_qknorm_module(
 ) -> Module:
     """``half_warp=False`` keeps the one-row-per-warp kernel where the two-rows
     variant would apply; tests use it as the bit-exactness oracle."""
+    if head_dim not in _QKNORM_SUPPORTED_HEAD_DIMS:
+        raise ValueError(
+            f"Unsupported head_dim={head_dim} for fused_inplace_qknorm; "
+            f"expected one of {_QKNORM_SUPPORTED_HEAD_DIMS}"
+        )
+    if dtype not in _QKNORM_SUPPORTED_DTYPES:
+        raise ValueError(
+            f"Unsupported dtype={dtype} for fused_inplace_qknorm; "
+            f"expected one of {_QKNORM_SUPPORTED_DTYPES}"
+        )
     args = make_cpp_args(head_dim, is_arch_support_pdl(), dtype, half_warp)
     return load_jit(
         "qknorm",
@@ -219,15 +229,15 @@ def precompile_rmsnorm(
 @torch.compiler.assume_constant_result
 @cache_once
 def can_use_fused_inplace_qknorm(head_dim: int, dtype: torch.dtype) -> bool:
-    if head_dim not in [64, 128, 256, 512, 1024]:
-        logger.warning(f"Unsupported head_dim={head_dim} for JIT QK-Norm kernel")
+    arch = current_arch()
+    if arch.cuda is None and arch.hip is None:
         return False
-    try:
-        _jit_qknorm_module(head_dim, dtype)
-        return True
-    except Exception as e:
-        logger.warning(f"Failed to load JIT QK-Norm kernel: {e}")
+    if dtype not in _QKNORM_SUPPORTED_DTYPES:
         return False
+    if head_dim not in _QKNORM_SUPPORTED_HEAD_DIMS:
+        return False
+    _jit_qknorm_module(head_dim, dtype)
+    return True
 
 
 @debug_kernel_api
