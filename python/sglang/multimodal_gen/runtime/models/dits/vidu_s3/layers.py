@@ -108,8 +108,8 @@ def prepare_int8_weights(model: nn.Module, device: torch.device) -> None:
     On SM103 the weights' INT8 values are held in BF16, which represents
     -127..127 exactly; the BF16 kernel returns the same bits as the INT8 kernel
     and costs one extra byte per weight. On SM12x the weight scales are stored
-    group-major, with the same values and shape, and each single-GPU gated MLP
-    fuses FC1, SwiGLU and FC2's activation quantization (``interleave_fc1``).
+    group-major, with the same values and shape, and each gated MLP fuses FC1,
+    SwiGLU and FC2's activation quantization (``interleave_fc1``).
     """
     from sglang.kernels.ops.gemm.vidu_s3_int8 import (
         exact_bf16_supported,
@@ -210,13 +210,24 @@ class DequantizedLinear(nn.Module):
 
 
 def dequantize_int8_linears(model: nn.Module, dtype: torch.dtype) -> int:
-    """Replace every Int8Linear in model with a DequantizedLinear; return the count."""
+    """Replace every Int8Linear with a DequantizedLinear and restore interleaved FC1 rows."""
     replaced = 0
     for module in list(model.modules()):
         for name, child in list(module.named_children()):
             if isinstance(child, Int8Linear):
                 setattr(module, name, DequantizedLinear(child, dtype))
                 replaced += 1
+        if isinstance(module, GatedMLP) and module.fc1_interleaved:
+            # Keeping FC1 interleaved traps BF16 on eager slicing instead of _swiglu.
+            fc1 = module.linear_fc1
+            fc1.weight = nn.Parameter(
+                fc1.weight.unflatten(0, (-1, 2, 64))
+                .transpose(0, 1)
+                .flatten(0, 2)
+                .contiguous(),
+                requires_grad=False,
+            )
+            module.fc1_interleaved = False
     return replaced
 
 
@@ -635,13 +646,13 @@ class GatedMLP(nn.Module):
     def interleave_fc1(self) -> None:
         """Let int8_swiglu_quantize fuse FC1, SwiGLU and FC2's quantization.
 
-        Only for INT8 weights without tensor parallelism, after loading.
+        Only for INT8 weights, after loading.
         """
         from sglang.kernels.ops.gemm.vidu_s3_int8 import interleave_gate_up
 
         fc1 = self.linear_fc1
         width = fc1.weight.shape[0] // 2
-        if self.fc1_interleaved or width % 64 or self.tp_group is not None:
+        if self.fc1_interleaved or width % 64:
             return
         by_group = fc1.weight_scale.T.is_contiguous()
         fc1.weight = interleave_gate_up(fc1.weight).contiguous()
@@ -701,11 +712,12 @@ class GatedMLP(nn.Module):
         )
 
         fc1, fc2 = self.linear_fc1, self.linear_fc2
+        out_dtype = torch.float32 if self.tp_group is not None else x.dtype
 
         def fused() -> Tensor:
             quantized, scales = int8_swiglu_quantize(x, fc1.weight, fc1.weight_scale)
             out = int8_linear_quantized(
-                quantized, scales, fc2.weight, fc2.weight_scale, x.dtype
+                quantized, scales, fc2.weight, fc2.weight_scale, out_dtype
             )
             return out.view(*x.shape[:-1], out.shape[-1])
 
@@ -714,13 +726,22 @@ class GatedMLP(nn.Module):
             blocks = packed.unflatten(-1, (-1, 2, 64))
             gate = blocks[..., 0, :].flatten(-2)
             up = blocks[..., 1, :].flatten(-2)
-            return fc2((F.silu(gate.float()) * up.float()).to(x.dtype))
+            hidden = (F.silu(gate.float()) * up.float()).to(x.dtype)
+            return fc2(hidden.to(out_dtype))
 
-        if not (x.is_cuda and x.dtype == torch.bfloat16 and x.numel()):
-            return reference()
-        return _INT8_SWIGLU.run(
-            fused, reference, sig=(x.device, fc1.weight.shape[0]), logger=logger
-        )
+        if x.is_cuda and x.dtype == torch.bfloat16 and x.numel():
+            out = _INT8_SWIGLU.run(
+                fused,
+                reference,
+                sig=(x.device, fc1.weight.shape[0], out_dtype),
+                logger=logger,
+            )
+        else:
+            out = reference()
+        # Reduce FP32 partials outside the gate so checks do not double all_reduce.
+        if self.tp_group is None:
+            return out
+        return self.tp_group.all_reduce(out).to(x.dtype)
 
 
 class CaptionEmbedding(nn.Module):

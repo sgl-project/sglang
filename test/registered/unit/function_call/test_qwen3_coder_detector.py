@@ -67,6 +67,25 @@ class TestQwen3CoderDetectorMalformedParameterEnd(CustomTestCase):
         args = _stream(Qwen3CoderDetector(), _call("Shanghai\n</parameter1>"))
         self.assertEqual(json.loads(args), {"city": "Shanghai", "days": 3})
 
+    def test_continued_call_strips_drifted_end_marker(self):
+        """A call the request left open streams its string value as it arrives."""
+        opening = "<tool_call>\n<function=get_weather>\n<parameter=city>\nShang"
+        for block, city in (
+            ("Shanghai\n</parameter1>", "Shanghai"),
+            ("Shanghai\n</parameter_function>", "Shanghai"),
+            ("Shanghai\n</parameter", "Shanghai"),
+            ("Shanghai </parameters>\n</parameter>", "Shanghai </parameters>"),
+        ):
+            for chunk in (1, 3, 100):
+                with self.subTest(block=block, chunk=chunk):
+                    detector = Qwen3CoderDetector()
+                    detector.continued_tool_call = True
+                    text = _call(block)
+                    args = _stream(detector, text[: len(opening)], len(opening))
+                    self.assertEqual(args, '{"city": "Shang')
+                    args += _stream(detector, text[len(opening) :], chunk)
+                    self.assertEqual(json.loads(args), {"city": city, "days": 3})
+
     def test_well_formed_value_unchanged(self):
         result = Qwen3CoderDetector().detect_and_parse(
             _call("Shanghai\n</parameter>"), TOOLS
