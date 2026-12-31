@@ -142,5 +142,34 @@ def test_vit_graph_past_capacity_runs_new_layouts_without_capturing():
     assert len(block.cu_seqlens_calls) == 1
 
 
+def test_vit_graph_runs_the_deepstack_mergers_installed_after_the_runner():
+    """Qwen3-Omni replaces the deepstack mergers after its base class has built
+    the runner: the replacements must run, not the never-loaded initial ones."""
+    vit = SimpleNamespace(
+        blocks=[_RecordingBlock()],
+        merger=lambda y: y * 2,
+        deepstack_visual_indexes=[0],
+        deepstack_merger_list=[lambda y: y * 3],
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        use_data_parallel=True,
+    )
+    with envs.SGLANG_VIT_CUDA_GRAPH_CACHE_CAPACITY.override(0):
+        runner = ViTCudaGraphRunner(vit)
+    vit.deepstack_merger_list = [lambda y: y * 5]
+
+    output = runner.run(
+        x=torch.zeros(6, 2),
+        cu_seqlens=torch.tensor([0, 6], dtype=torch.int32),
+        cu_window_seqlens=None,
+        position_embeddings=None,
+        rotary_pos_emb_cos=torch.ones(6, 2),
+        rotary_pos_emb_sin=torch.zeros(6, 2),
+    )
+
+    # the merger output, then the deepstack output of block 0
+    assert torch.equal(output, torch.tensor([2.0, 5.0]).view(1, 2, 1).expand(6, 2, 2))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -360,12 +360,16 @@ def test_qwen3_vl_graph_inputs_do_not_wait_for_queued_work():
     torch.cuda.synchronize()
 
 
-def _tiny_qwen3_vl_vision():
-    """A two-block Qwen3-VL tower with random weights and the aiter_attn backend."""
+def _tiny_vision(model_type):
+    """A two-block Qwen3-VL or Qwen3-Omni tower with random weights and the
+    aiter_attn backend."""
+    from sglang.srt.configs.qwen3_omni import Qwen3OmniMoeVisionEncoderConfig
     from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig
+    from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeVisionEncoder
     from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel
 
-    config = Qwen3VLVisionConfig(
+    omni = model_type == "qwen3_omni"
+    config = (Qwen3OmniMoeVisionEncoderConfig if omni else Qwen3VLVisionConfig)(
         depth=2,
         hidden_size=144,  # head size 72, as in Qwen3-VL
         intermediate_size=288,
@@ -380,22 +384,31 @@ def _tiny_qwen3_vl_vision():
     dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
     try:
-        vision = Qwen3VLMoeVisionModel(config, use_data_parallel=True)
+        with torch.device("cuda"):  # as the model loader builds it
+            if omni:
+                vision = Qwen3OmniMoeVisionEncoder(config)
+            else:
+                vision = Qwen3VLMoeVisionModel(config, use_data_parallel=True)
     finally:
         torch.set_default_dtype(dtype)
     torch.manual_seed(0)
     with torch.no_grad():
         for param in vision.parameters():
             param.normal_(0.0, 0.02)
-    return vision.to("cuda").eval()
+    return vision.eval()
 
 
 @pytest.mark.skipif(not is_hip(), reason="ViT graph with aiter_attn is ROCm only")
-def test_rocm_vit_graph_image_embeddings_equal_eager():
+@pytest.mark.parametrize("model_type", ["qwen3_vl", "qwen3_omni"])
+def test_rocm_vit_graph_image_embeddings_equal_eager(model_type):
     """Turning the ViT graph on must not change image embeddings on ROCm, for
-    captured, replayed and over-capacity layouts."""
+    captured, replayed and over-capacity layouts and live deepstack weights."""
     group = SimpleNamespace(
-        world_size=1, rank_in_group=0, is_first_rank=True, is_last_rank=True
+        world_size=1,
+        rank_in_group=0,
+        is_first_rank=True,
+        is_last_rank=True,
+        ca_comm=None,
     )
     with (
         get_context().override_server_args(model_path="dummy", tp_size=1),
@@ -414,7 +427,7 @@ def test_rocm_vit_graph_image_embeddings_equal_eager():
         patch.object(linear, "_resolve_linear_group", return_value=group),
         envs.SGLANG_VIT_CUDA_GRAPH_CACHE_CAPACITY.override(2),
     ):
-        vision = _tiny_qwen3_vl_vision()
+        vision = _tiny_vision(model_type)
         generator = torch.Generator("cuda").manual_seed(0)
         # (t, h, w) away from the native 16x16 grid, so interpolation matters:
         # two captures, a replay with new pixels and one layout past capacity
@@ -433,6 +446,8 @@ def test_rocm_vit_graph_image_embeddings_equal_eager():
                 generator=generator,
             )
             with torch.no_grad():
+                for param in vision.deepstack_merger_list.parameters():
+                    param.add_(0.01)
                 with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False):
                     eager = vision(pixels, grid)
                 with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(True):

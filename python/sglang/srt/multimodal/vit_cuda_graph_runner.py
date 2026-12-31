@@ -94,7 +94,6 @@ class ViTCudaGraphRunner:
         self._deepstack_visual_indexes = list(
             getattr(vit, "deepstack_visual_indexes", []) or []
         )
-        self._deepstack_merger_list = getattr(vit, "deepstack_merger_list", None)
 
         first_blk = vit.blocks[0]
         self._blk_accepts_output_ws = (
@@ -113,6 +112,11 @@ class ViTCudaGraphRunner:
     @property
     def dtype(self) -> torch.dtype:
         return self.vit.dtype
+
+    @property
+    def _deepstack_merger_list(self) -> Optional[nn.ModuleList]:
+        # Not cached: Qwen3-Omni replaces the mergers after building the runner.
+        return getattr(self.vit, "deepstack_merger_list", None)
 
     def _get_sin_cos_ws(
         self,
