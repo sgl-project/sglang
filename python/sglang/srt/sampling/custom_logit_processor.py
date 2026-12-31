@@ -456,9 +456,7 @@ def _ngram_banned_tokens(
 
     # vLLM hands the processor generated tokens only, so the window
     # slides over the output, not the prompt.
-    if params.get(NGRAM_OUTPUT_ONLY_KEY):
-        sequence = output_ids[-window_size:]
-    elif len(output_ids) >= window_size:
+    if params.get(NGRAM_OUTPUT_ONLY_KEY) or len(output_ids) >= window_size:
         sequence = output_ids[-window_size:]
     else:
         # only the searched tail can contribute a repeated n-gram
@@ -467,34 +465,23 @@ def _ngram_banned_tokens(
     if len(sequence) < ngram_size:
         return []
 
-    search_start = max(0, len(sequence) - window_size)
-    search_end = len(sequence) - ngram_size + 1
-    if search_end <= search_start:
-        return []
-
-    window_len = search_end - search_start
+    window_len = len(sequence) - ngram_size + 1
     if ngram_size > 1 and (window_len < 256 or ngram_size > 9):
         current_prefix = sequence[-(ngram_size - 1) :]
         banned_tokens: Set[int] = set()
-        for idx in range(search_start, search_end):
+        for idx in range(window_len):
             if sequence[idx : idx + ngram_size - 1] == current_prefix:
                 banned_tokens.add(sequence[idx + ngram_size - 1])
     else:
-        if isinstance(sequence, array) and sequence.typecode == "q":
-            arr = np.frombuffer(sequence, dtype=np.int64)
-        elif isinstance(sequence, array) and sequence.typecode == "i":
-            arr = np.frombuffer(sequence, dtype=np.int32)
-        else:
-            arr = np.asarray(sequence, dtype=np.int64)
+        arr = np.frombuffer(sequence, dtype=np.int64)
         if ngram_size == 1:
-            banned_tokens = set(arr[search_start:search_end].tolist())
+            banned_tokens = set(arr.tolist())
         else:
             prefix_len = ngram_size - 1
             prefix = arr[-prefix_len:]
-            window_starts = np.flatnonzero(arr[search_start:search_end] == prefix[0])
-            if window_starts.size == 0:
+            matches = np.flatnonzero(arr[:window_len] == prefix[0])
+            if matches.size == 0:
                 return []
-            matches = window_starts + search_start
             for offset in range(1, prefix_len):
                 matches = matches[arr[matches + offset] == prefix[offset]]
                 if matches.size == 0:
@@ -668,7 +655,6 @@ def apply_custom_logit_processor(
             and logits.is_contiguous()
             and not (first_row_only and rows_per_request > 1)
             and rows_host[-1] - rows_host[0] + 1 == len(rows_host)
-            and all(b == a + 1 for a, b in zip(rows_host, rows_host[1:]))
         ):
             start = rows_host[0] * rows_per_request
             stop = (rows_host[-1] + 1) * rows_per_request
