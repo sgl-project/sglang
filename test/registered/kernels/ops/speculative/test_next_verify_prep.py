@@ -85,12 +85,12 @@ def test_spec_mrope_positions_graph(dtype, mixed):
     mm_inputs = [None, None, None]
     if mixed:
         mm_inputs[1] = SimpleNamespace(mrope_position_delta=torch.tensor([[7]]))
-    batch = SimpleNamespace(
-        multimodal_inputs=mm_inputs, spec_info=SimpleNamespace(positions=positions)
-    )
+    batch = SimpleNamespace(multimodal_inputs=mm_inputs)
     runner = SimpleNamespace(device="cuda")
     output = SimpleNamespace(
-        seq_lens=torch.ones(3, device="cuda"), ragged_verify_layout=None
+        seq_lens=torch.ones(3, device="cuda"),
+        ragged_verify_layout=None,
+        spec_info=SimpleNamespace(positions=positions),
     )
     ForwardBatch.compute_spec_mrope_positions(output, runner, batch)
     graph = torch.cuda.CUDAGraph()
