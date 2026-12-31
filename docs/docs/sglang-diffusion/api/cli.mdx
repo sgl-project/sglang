@@ -588,7 +588,15 @@ The `component=value` maps take the loaded component's name — `transformer`, `
 
 A component without an entry keeps the group default, so adding these options changes nothing until one is set. All of these trade VRAM for transfer. The lifetime decides *whose* VRAM: with `stage`, only the component that is running holds its resident layers, so the peak is the largest single component's set; with `permanent`, every component's resident layers are on the GPU at once, so the peak is their sum. Pick `permanent` when that sum fits alongside the activations — it also frees the pinned host memory the copies would have held — and `stage` when it does not. Measure before raising any of them.
 
-`--layerwise-background-copy` applies to every streamed component. A layer that does not fit the pinned-memory budget can stay in pageable host memory, and copying it to the GPU can stall compute. With this option, a background thread makes the copy, so it can overlap compute. Outputs are unchanged. The startup log reports layers that are `copied into pageable host memory`, and they can still be pinned later. Each GPU worker that makes such copies pins 256 MiB more host memory outside the budget and uses more CPU threads and time. If that memory cannot be pinned, the worker logs a warning and keeps the direct copy. The option needs an NVIDIA GPU with separate host and device memory.
+#### Background copy for pageable layers
+
+During layerwise offload, layers that fit the per-worker host pin budget are pinned for asynchronous DMA, while overflow layers (or layers loaded with pinning disabled) stay in pageable host memory. Copying a pageable layer directly runs synchronously on the compute thread and stalls upcoming kernels instead of overlapping with them.
+
+`--layerwise-background-copy` (off by default; applies to every streamed component) avoids that stall by copying pageable layers on one background thread per GPU worker. The thread streams pageable weights through a shared 256 MiB (`4 × 64 MiB`) pinned staging ring onto a separate CUDA copy stream so H2D transfers can overlap compute, with identical outputs.
+
+- **When it helps**: Check the startup log for `copied into pageable host memory`. Only layers that stay pageable at runtime use the background copier (pinned and checkpoint-mapped layers keep their own paths, and auto-residency may still pin initially pageable layers later in startup). If no layer stays pageable, the option is a no-op and allocates no staging ring.
+- **Tradeoffs and fallback**: Each GPU worker that copies a pageable layer pins an extra 256 MiB outside the host pin budget (shared across its streamed components) and uses one background thread plus extra CPU time for host-to-pinned staging. If that 256 MiB ring cannot be pinned, the worker logs a warning and falls back to direct copies.
+- **Hardware requirement**: Requires an NVIDIA GPU with separate host and device memory; passing the flag on unified-memory GPUs or non-CUDA backends fails at startup.
 
 ## Serve
 
