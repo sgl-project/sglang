@@ -1311,11 +1311,9 @@ mod tests {
     #[tokio::test]
     async fn disable_non_idempotent_retry_redispatches_a_plain_resend() {
         use ClosedConnection::{Fail, Redispatch, Resend};
-        for (on_closed, expect_closed, connections) in [
-            (Resend, true, 1),
-            (Redispatch, true, 1),
-            (Fail, false, 1),
-        ] {
+        for (on_closed, expect_closed, connections) in
+            [(Resend, true, 1), (Redispatch, true, 1), (Fail, false, 1)]
+        {
             let (url, accepted) = spawn_failing_worker(usize::MAX, Failure::Close).await;
             let proxy =
                 Proxy::with_non_idempotent_retry(Duration::from_millis(500), false).unwrap();
