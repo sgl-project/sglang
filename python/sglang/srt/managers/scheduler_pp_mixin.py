@@ -91,6 +91,7 @@ _VERDICT_TAG = 1
 _COPY_ENGINE_KEY = "__copy_engine__"
 
 if TYPE_CHECKING:
+    from sglang.srt.kv_canary.prefix import PrefixObservation
     from sglang.srt.managers.io_struct import (
         ReleaseMemoryOccupationReqInput,
         ReleaseMemoryOccupationReqOutput,
@@ -204,6 +205,7 @@ class PPBatchMetadata:
     routed_experts_slots: Optional[torch.Tensor] = None
     # The step's launch record, which its processed result carries.
     forward_launch: Optional[ForwardLaunch] = None
+    prefix_observation: PrefixObservation | None = None
     # Rank-local: the unified pool's record of this forward, retired when its
     # result is processed.
     unified_forward_done: Optional[torch.cuda.Event] = None
@@ -951,6 +953,15 @@ class SchedulerPPMixin:
                     )
                 )
 
+                # Reclamation in this loop can evict SWA mappings before we
+                # retire the older microbatch. Order it after this launch's
+                # sweep. Keep the normal late barrier on all other steps.
+                late_read = (
+                    cur_batch is not None and self._consume_canary_late_shared_read()
+                )
+                if late_read:
+                    self._apply_war_barrier(canary_late_read=True)
+
                 if get_disagg().disaggregation_decode_enable_offload_kvcache:
                     self.decode_offload_manager.check_offload_progress()
 
@@ -1013,8 +1024,8 @@ class SchedulerPPMixin:
                 release_rids = next_release_rids
                 consensus_retract_rids = next_consensus_retract_rids
                 consensus_prealloc_rids = next_consensus_prealloc_rids
-                if cur_batch:
-                    self._pp_apply_war_barrier()
+                if cur_batch and not late_read:
+                    self._apply_war_barrier(canary_late_read=False)
 
                 self.running_batch.batch_is_full = False
 
@@ -1810,6 +1821,7 @@ class SchedulerPPMixin:
             skipped_output_comm=True,
             fpm_timing=mb_metadata.fpm_timing if mb_metadata else None,
             forward_launch=mb_metadata.forward_launch if mb_metadata else None,
+            prefix_observation=mb_metadata.prefix_observation if mb_metadata else None,
             unified_forward_done=(
                 mb_metadata.unified_forward_done if mb_metadata else None
             ),
@@ -1958,6 +1970,7 @@ class SchedulerPPMixin:
                 can_run_cuda_graph=mb_metadata.can_run_cuda_graph,
                 fpm_timing=mb_metadata.fpm_timing,
                 forward_launch=mb_metadata.forward_launch,
+                prefix_observation=mb_metadata.prefix_observation,
                 unified_forward_done=mb_metadata.unified_forward_done,
             )
             return output_result
@@ -2061,6 +2074,7 @@ class SchedulerPPMixin:
                 rows=routed_experts_rows, slots=mb_metadata.routed_experts_slots
             ),
             forward_launch=mb_metadata.forward_launch,
+            prefix_observation=mb_metadata.prefix_observation,
             unified_forward_done=mb_metadata.unified_forward_done,
         )
         output_result.copy_auxiliary_output_to_cpu()
@@ -2647,6 +2661,7 @@ class SchedulerPPMixin:
                     fpm_timing=result.fpm_timing,
                     routed_experts_slots=_pp_routed_experts_slots(result),
                     forward_launch=result.forward_launch,
+                    prefix_observation=result.prefix_observation,
                     unified_forward_done=result.unified_forward_done,
                     forward_done=event,
                     pd_local_result=pd_local_result,
