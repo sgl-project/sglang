@@ -3,6 +3,7 @@ import logging
 import re
 from functools import lru_cache
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from urllib.parse import unquote
 
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.function_call.base_format_detector import (
@@ -82,6 +83,25 @@ def _matches_discriminators(schema: Any, root: Any, arguments: Dict[str, Any]) -
     return True
 
 
+def _resolve_local_ref(root: Any, ref: Any) -> Any:
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+    # Decode the URI fragment before splitting and unescaping JSON Pointer tokens.
+    try:
+        pointer = unquote(ref[1:], errors="strict")
+        if not pointer:
+            return root
+        if not pointer.startswith("/"):
+            return None
+        target = root
+        for part in pointer[1:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            target = target[int(part)] if isinstance(target, list) else target[part]
+        return target
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
 def _argument_types(
     schema: Any,
     root: Any,
@@ -95,18 +115,11 @@ def _argument_types(
         return None
     seen = seen | {id(schema)}
     constraints = []
-    ref = schema.get("$ref")
-    if isinstance(ref, str) and (ref == "#" or ref.startswith("#/")):
-        target = root
-        try:
-            for part in ref[2:].split("/") if ref != "#" else []:
-                part = part.replace("~1", "/").replace("~0", "~")
-                target = target[int(part)] if isinstance(target, list) else target[part]
-            types = _argument_types(target, root, key, seen, arguments, value)
-            if types is not None:
-                constraints.append(types)
-        except (KeyError, IndexError, TypeError, ValueError):
-            pass
+    target = _resolve_local_ref(root, schema.get("$ref"))
+    if target is not None:
+        types = _argument_types(target, root, key, seen, arguments, value)
+        if types is not None:
+            constraints.append(types)
     if key is not None:
         field = schema.get("properties", {}).get(key)
         types = _argument_types(field, root, seen=seen, value=value)
@@ -180,18 +193,9 @@ def _needs_argument_context(schema: Any) -> bool:
             return
         seen.add(id(node))
         keys.update(node.get("properties", {}))
-        ref = node.get("$ref")
-        if isinstance(ref, str) and (ref == "#" or ref.startswith("#/")):
-            target = schema
-            try:
-                for part in ref[2:].split("/") if ref != "#" else []:
-                    part = part.replace("~1", "/").replace("~0", "~")
-                    target = (
-                        target[int(part)] if isinstance(target, list) else target[part]
-                    )
-                visit(target)
-            except (KeyError, IndexError, TypeError, ValueError):
-                pass
+        target = _resolve_local_ref(schema, node.get("$ref"))
+        if target is not None:
+            visit(target)
         for keyword in ("anyOf", "oneOf", "allOf"):
             branches = node.get(keyword)
             if isinstance(branches, list):
