@@ -4,14 +4,14 @@
 from inspect import signature
 from itertools import pairwise
 
-import sgl_kernel_npu.operators.multimodal  # noqa: F401 - register vision ops
+# Import each domain to register its implementations.
+import sgl_kernel_npu.operators.activation  # noqa: F401
+import sgl_kernel_npu.operators.data_move  # noqa: F401
+import sgl_kernel_npu.operators.multimodal  # noqa: F401
+import sgl_kernel_npu.operators.rope  # noqa: F401
 import torch
 import torch.nn.functional as F
-from sgl_kernel_npu.operators.utils.registry import (
-    ImplementationNotFoundError,
-    UnsupportedGenerationError,
-    get_impl_by_name,
-)
+from sgl_kernel_npu.operators.utils.registry import get_impl_by_name
 
 from sglang.srt.hardware_backend.npu.dsv4.vision import MIN_LARGE_GRID_PATCHES_910C
 from sglang.srt.hardware_backend.npu.dsv4.vision_tower import (
@@ -26,21 +26,13 @@ from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 
 # vision_execution checks the layout and device once for the whole tower.
 # Bind the registered implementations outside the per-layer hot path.
-split_qkv_rope = get_impl_by_name("multimodal.split_qkv_rope", "auto")
-packed_silu_mul = get_impl_by_name("multimodal.packed_silu_mul", "auto")
+split_qkv_rope = get_impl_by_name("rope.split_qkv_rope", "auto")
+transpose_groups = get_impl_by_name("data_move.transpose_groups", "auto")
 add_rmsnorm = get_impl_by_name("multimodal.add_rmsnorm", "auto")
+# Keep the BF16 SiLU intermediate and write directly into sharded down projections.
+swiglu = get_impl_by_name("activation.swiglu", "triton")
 
 
-try:
-    transpose_vision_groups = get_impl_by_name(
-        "multimodal.transpose_vision_groups", "auto"
-    )
-except (ImplementationNotFoundError, UnsupportedGenerationError):
-    transpose_vision_groups = None
-
-
-# Resolve optional wheel capabilities once, before capture.
-_SILU_ACCEPTS_OUT = "out" in signature(packed_silu_mul).parameters
 _ROPE_HEAD_FIRST = (
     is_npu_arch22() and "head_first" in signature(split_qkv_rope).parameters
 )
@@ -58,12 +50,6 @@ _MAX_LOCAL_OUTPUT_ROWS = 10 * 1024
 # local grouped matmul matched every row in the CANN 9.3 sweep.
 _MIN_LOCAL_QKV_ROWS = 49 * 49
 _MIN_LOCAL_DOWN_ROWS = 51 * 51
-
-
-def _transpose_groups(x, *, out):
-    if transpose_vision_groups is None:
-        return out.copy_(x.transpose(0, 1))
-    return transpose_vision_groups(x, out=out)
 
 
 class ResidualNorm:
@@ -157,7 +143,7 @@ class VisionQKV:
         if self.head_ends is None:
             return _attend(attn, q, k, v, query_ends, ends)
         context = _attend(attn, q, k, v, self.head_ends, self.head_ends)
-        _transpose_groups(context.view_as(self.head_buffers[0]), out=self.outputs[0])
+        transpose_groups(context.view_as(self.head_buffers[0]), out=self.outputs[0])
         return self.outputs[0].flatten(1)
 
     def __call__(self, attn, x):
@@ -273,7 +259,7 @@ class _HeadParallelQKV(VisionQKV):
         )
         # [row, QKV, peer, channel] -> [peer, row, QKV, channel]
         # Treat each projection as one row so the same transpose restores context.
-        _transpose_groups(qkv.view(-1, self.size, self.width), out=self.qkv_send_rows)
+        transpose_groups(qkv.view(-1, self.size, self.width), out=self.qkv_send_rows)
         self.exchange(
             self.qkv_recv,
             self.qkv_send,
@@ -291,7 +277,7 @@ class _HeadParallelQKV(VisionQKV):
             self.context_counts,
             group=self.shard.group.device_group,
         )
-        _transpose_groups(self.context_recv, out=self.local_context)
+        transpose_groups(self.context_recv, out=self.local_context)
 
 
 def _attention(attn, x, project, query_ends, ends, context_grid, projection_sizes=None):
@@ -309,7 +295,7 @@ def _attention(attn, x, project, query_ends, ends, context_grid, projection_size
 
 
 def _mlp(x, mlp):
-    return mlp.w2(packed_silu_mul(mlp.w1(x)))
+    return mlp.w2(swiglu(mlp.w1(x)))
 
 
 def _packed_mlp(mlp, x, sizes):
@@ -318,19 +304,16 @@ def _packed_mlp(mlp, x, sizes):
         return _project_images(_mlp, x, sizes, mlp)
     # SiLU is pointwise, so only the two matrix products need the image splits.
     gate_up = _packed_linear(mlp.w1, x, sizes)
-    return _packed_linear(mlp.w2, packed_silu_mul(gate_up), sizes)
+    return _packed_linear(mlp.w2, swiglu(gate_up), sizes)
 
 
 def _sharded_mlp(mlp, x, down_grid, rows):
     gate_up = _grouped_linear(mlp.w1, x)
     if down_grid is None:
-        return _grouped_linear(mlp.w2, packed_silu_mul(gate_up))
+        return _grouped_linear(mlp.w2, swiglu(gate_up))
 
     # Preserve the full down-projection shape and each local row's offset.
-    if _SILU_ACCEPTS_OUT:
-        packed_silu_mul(gate_up, out=down_grid[rows])
-    else:
-        down_grid[rows].copy_(packed_silu_mul(gate_up))
+    swiglu(gate_up, out=down_grid[rows])
     return mlp.w2(down_grid)[rows]
 
 

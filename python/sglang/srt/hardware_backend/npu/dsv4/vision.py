@@ -636,7 +636,7 @@ def _warmup_head_exchange(tower, weight):
 
     from sglang.srt.hardware_backend.npu.dsv4.vision_blocks import (
         split_qkv_rope,
-        transpose_vision_groups,
+        transpose_groups,
     )
 
     # Eager warmup uses all heads. Compile the graph's smaller head layout
@@ -647,15 +647,13 @@ def _warmup_head_exchange(tower, weight):
     outputs = tuple(qkv.new_empty(1, heads // size, dim) for _ in range(3))
     split_qkv_rope(qkv, table, table, out=outputs)
 
-    if transpose_vision_groups is not None:
-        # The shorter axis selects the group count. One more row than peers
-        # compiles both directions without specializing on an image grid.
-        rows = size + 1
-        width = attn.q_size // size
-        interleaved = qkv.new_zeros(rows, size, width)
-        packed = qkv.new_empty(size, rows, width)
-        transpose_vision_groups(interleaved, out=packed)
-        transpose_vision_groups(packed, out=interleaved)
+    # Warm both directions. Only the channel width and traversal order specialize.
+    rows = size + 1
+    width = attn.q_size // size
+    interleaved = qkv.new_zeros(rows, size, width)
+    packed = qkv.new_empty(size, rows, width)
+    transpose_groups(interleaved, out=packed)
+    transpose_groups(packed, out=interleaved)
 
 
 def _supports_fused_blocks(attn) -> bool:
@@ -694,7 +692,12 @@ def _load_fused_blocks():
             forward_vision_blocks,
         )
     except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu.operators.multimodal":
+        if exc.name not in (
+            "sgl_kernel_npu.operators.activation",
+            "sgl_kernel_npu.operators.data_move",
+            "sgl_kernel_npu.operators.multimodal",
+            "sgl_kernel_npu.operators.rope",
+        ):
             raise
         return None
     except (ImplementationNotFoundError, UnsupportedGenerationError):
