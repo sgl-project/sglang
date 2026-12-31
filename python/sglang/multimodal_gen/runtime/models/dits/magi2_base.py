@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Iterable
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Literal
+from functools import lru_cache, partial
+from typing import Any, Literal
 
 import msgspec
 import torch
@@ -35,6 +36,10 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
     apply_attention_sink_and_pad,
     build_mha_v4_sol_modality_force_mask,
     build_mha_v4_sol_range_force_mask,
+    merge_two_lse,
+)
+from sglang.multimodal_gen.runtime.layers.attention.parallel.ulysses_fp8_exchange import (
+    request_wants_fp8_exchange,
 )
 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     uncached_a2a_staging,
@@ -48,6 +53,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.multimodal_gen.runtime.models.dits import magi2_npu
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     MAGI2_MODALITY_AUDIO,
@@ -62,11 +68,14 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     modality_runs,
     quantize_activation_fp8,
     register_modality_runs,
+    slice_modality_ids,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+    _NPU_MAX_OWNED_ROWS,
     SWIGLU7_ALPHA,
     SWIGLU7_LIMIT,
     Magi2MultiHeadMoE,
+    _is_graph_mode,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -129,6 +138,12 @@ _NON_VIDEO_MODALITIES: tuple[int, ...] = (
     MAGI2_MODALITY_AUDIO,
     MAGI2_MODALITY_TEXT,
 )
+
+# Row thresholds for lossless long-sequence (e.g. 30s) scratch activation
+# chunking. Clips at or below 32k local rows stay unchunked with zero overhead.
+_LONG_SEQ_DENSE_CHUNK_ROWS = 32768
+_LONG_SEQ_FP32_TRIGGER_ROWS = 32768
+_LONG_SEQ_FP32_CHUNK_ROWS = 16384
 
 
 @dataclass(frozen=True)
@@ -216,8 +231,12 @@ class Magi2BaseTierSpec:
                 raise ValueError("NVFP4 and lazy FP8 experts are mutually exclusive")
             sm120 = is_cuda_cap(12, 0, None if device.type == "cpu" else device)
             if sm120:
-                if ep_size != 1:
-                    raise ValueError("SM120 NVFP4 experts require a single GPU")
+                if ep_size != 1 and not (
+                    ep_size == 2 and self.nvfp4_activation in ("w4a4", "mixed")
+                ):
+                    raise ValueError(
+                        "SM120 NVFP4 requires EP1, or EP2 with nvfp4_cost or nvfp4_w4a4"
+                    )
                 from flashinfer.fused_moe.cute_dsl import B12xMoEWrapper  # noqa: F401
 
                 return
@@ -489,7 +508,7 @@ def _swiglu(x):
         from sglang.kernels.ops.diffusion import magi2_swiglu7_contiguous
 
         return magi2_swiglu7_contiguous(x, alpha=SWIGLU7_ALPHA, limit=SWIGLU7_LIMIT)
-    if x.device.type == "npu" and x.ndim == 2 and x.shape[0] > 4096:
+    if magi2_npu.is_npu_tensor(x) and x.ndim == 2 and x.shape[0] > 4096:
         out = x.new_empty((x.shape[0], x.shape[1] // 2))
         for part, target in zip(x.split(4096), out.split(4096)):
             target.copy_(_swiglu(part))
@@ -610,7 +629,7 @@ _FUSED_PRE_NORM: ContextVar[tuple[Magi2ModalityRMSNorm, torch.Tensor] | None] = 
 )
 
 
-def _mx_exchange(x, exchange):
+def _mx_pack(x):
     from sgl_kernel_npu.operators.quant import dynamic_mx_quant
 
     # Byte transport preserves the E4M3 payload and one E8M0 exponent per 32 channels.
@@ -621,18 +640,37 @@ def _mx_exchange(x, exchange):
     packed = torch.cat(
         (payload.view(torch.uint8), scale.view(torch.uint8).flatten(1)), -1
     )
-    received = exchange(packed.view(*x.shape[:-1], -1), head_dim=2)
-    values = received[..., :width].contiguous().view(torch.float8_e4m3fn).to(x.dtype)
+    return packed.view(*x.shape[:-1], -1)
+
+
+def _mx_unpack(received, width):
+    values = received[..., :width].contiguous().view(torch.float8_e4m3fn).bfloat16()
     exponent = received[..., width:].float() - 127
-    return (
-        values.unflatten(-1, (-1, 32)) * torch.exp2(exponent).to(x.dtype).unsqueeze(-1)
-    ).flatten(-2)
+    values.unflatten(-1, (-1, 32)).mul_(torch.exp2(exponent).bfloat16().unsqueeze(-1))
+    return values
 
 
-def _pre_norm(norm, x, ids):
+def _mx_exchange(x, exchange):
+    return _mx_unpack(exchange(_mx_pack(x), head_dim=2), x.shape[-1])
+
+
+def _consume_fused_pre_norm(norm: Magi2ModalityRMSNorm, x: torch.Tensor) -> bool:
     fused = _FUSED_PRE_NORM.get()
     if fused is not None and fused[0] is norm and fused[1] is x:
         _FUSED_PRE_NORM.set(None)
+        return True
+    if _rocm_lossless(x):
+        from sglang.kernels.ops.diffusion.norm.magi2_modality_rmsnorm_triton import (
+            _consume_prenorm_bypass,
+        )
+
+        if _consume_prenorm_bypass(x, norm.weight, norm.eps) is not None:
+            return True
+    return False
+
+
+def _pre_norm(norm, x, ids):
+    if _consume_fused_pre_norm(norm, x):
         return x
     if (
         x.shape[1] == 6144
@@ -663,6 +701,14 @@ def _pre_norm(norm, x, ids):
             eps=norm.eps,
             out_dtype=x.dtype,
         )
+    if magi2_npu.is_npu_tensor(x) and len(x) > 4096 and not torch.is_grad_enabled():
+        # Bound the FP32 square, normalization and modality weight gather.
+        out = torch.empty_like(x)
+        for start in range(0, len(x), 4096):
+            rows = slice(start, start + 4096)
+            tags = slice_modality_ids(ids, start, start + 4096)
+            out[rows].copy_(norm(x[rows], tags))
+        return out
     return norm(x, ids)
 
 
@@ -693,53 +739,169 @@ def _rms(x):
         for rows in out.split(2048):
             rows.mul_(torch.rsqrt(rows.square().mean(-1, keepdim=True) + 1e-6))
         return out
+    if (
+        magi2_npu.is_npu_tensor(x)
+        and x.dtype == torch.bfloat16
+        and not torch.is_grad_enabled()
+    ):
+        # The FP32 cast owns its storage, so the normalized output can reuse it.
+        out = x.float()
+        return out.mul_(torch.rsqrt(out.square().mean(-1, keepdim=True) + 1e-6))
     x = x.float()
     return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
 
 
-def _npu_mhc_backend():
-    backend = envs.SGLANG_MAGI2_NPU_MHC_BACKEND
-    if backend not in ("torch", "triton", "cann"):
-        raise ValueError("SGLANG_MAGI2_NPU_MHC_BACKEND expects torch, triton or cann")
-    return backend
+def _chunked_rms_proj(
+    streams: torch.Tensor,
+    proj: Magi2ModalityLinear,
+    bias: torch.Tensor,
+    ids: torch.Tensor | None,
+    *,
+    chunk_rows: int = _LONG_SEQ_FP32_TRIGGER_ROWS,
+) -> torch.Tensor:
+    flat = streams.flatten(1)
+    tokens = len(flat)
+    if tokens <= chunk_rows:
+        return proj(_rms(flat), ids) + bias
+    out = bias.new_empty((tokens, bias.numel()))
+    for start in range(0, tokens, chunk_rows):
+        end = min(start + chunk_rows, tokens)
+        out[start:end] = (
+            proj(_rms(flat[start:end]), slice_modality_ids(ids, start, end)) + bias
+        )
+    return out
+
+
+def _adapter_chunk_rows(x: torch.Tensor, rows: int, can_chunk: bool) -> int:
+    if magi2_npu.is_npu_tensor(x) and rows > 2048:
+        return 2048
+    return (
+        _LONG_SEQ_FP32_CHUNK_ROWS
+        if can_chunk and rows > _LONG_SEQ_FP32_TRIGGER_ROWS
+        else 0
+    )
+
+
+def _project_pre_adapter(
+    proj: nn.Linear,
+    x_local: torch.Tensor,
+    rows: torch.Tensor,
+    index: slice | torch.Tensor,
+) -> None:
+    can_chunk = (
+        x_local.is_cuda
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and request_allows("lossless")
+    )
+    if isinstance(index, slice):
+        lo, hi, step = index.indices(len(x_local))
+        chunk = _adapter_chunk_rows(x_local, hi - lo, can_chunk)
+        if step == 1 and chunk:
+            for start in range(lo, hi, chunk):
+                end = min(start + chunk, hi)
+                projected = proj(
+                    x_local[start:end, : proj.in_features].contiguous().float()
+                )
+                rows[start:end].copy_(projected)
+                del projected
+            return
+        projected = proj(x_local[index, : proj.in_features].contiguous().float())
+        rows[index].copy_(projected)
+        del projected
+        return
+    if index.dtype == torch.bool:
+        projected = proj(x_local[index, : proj.in_features].contiguous().float())
+        rows[index] = projected.bfloat16()
+        del projected
+        return
+    if can_chunk and index.numel() > _LONG_SEQ_FP32_TRIGGER_ROWS:
+        for sub in index.split(_LONG_SEQ_FP32_CHUNK_ROWS):
+            projected = proj(
+                x_local[:, : proj.in_features].index_select(0, sub).float()
+            )
+            rows.index_copy_(0, sub, projected.bfloat16())
+            del projected
+        return
+    projected = proj(x_local[:, : proj.in_features].index_select(0, index).float())
+    rows.index_copy_(0, index, projected.bfloat16())
+    del projected
+
+
+def _project_post_adapter(
+    proj: nn.Linear,
+    flat_hidden: torch.Tensor,
+    out: torch.Tensor,
+    index: slice | torch.Tensor,
+    channels: int,
+) -> None:
+    can_chunk = (
+        flat_hidden.is_cuda
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and request_allows("lossless")
+    )
+    if isinstance(index, slice):
+        lo, hi, step = index.indices(len(flat_hidden))
+        chunk = _adapter_chunk_rows(flat_hidden, hi - lo, can_chunk)
+        if step == 1 and chunk:
+            for start in range(lo, hi, chunk):
+                end = min(start + chunk, hi)
+                out[start:end, : proj.out_features] = proj(_rms(flat_hidden[start:end]))
+            return
+        out[index, : proj.out_features] = proj(_rms(flat_hidden[index]))
+        return
+    if index.dtype == torch.bool:
+        out[index, : proj.out_features] = proj(_rms(flat_hidden[index]))
+        return
+    dst = out if proj.out_features == channels else out[:, : proj.out_features]
+    if can_chunk and index.numel() > _LONG_SEQ_FP32_TRIGGER_ROWS:
+        for sub in index.split(_LONG_SEQ_FP32_CHUNK_ROWS):
+            vals = proj(_rms(flat_hidden.index_select(0, sub)))
+            dst.index_copy_(0, sub, vals)
+            del vals
+        return
+    vals = proj(_rms(flat_hidden.index_select(0, index)))
+    dst.index_copy_(0, index, vals)
 
 
 @lru_cache(maxsize=1)
-def _cann_mhc_ops():
-    import torch_npu
+def _npu_triton_available():
+    from importlib.util import find_spec
 
-    sinkhorn = getattr(torch_npu, "npu_mhc_sinkhorn", None)
-    try:
-        from cann_ops_transformer.ops import mhc_post
-    except ImportError:
-        mhc_post = getattr(torch_npu, "npu_mhc_post", None)
-    if mhc_post is None and sinkhorn is None:
-        raise RuntimeError(
-            "MAGI-2 mHC requires CANN mhc_post or torch_npu.npu_mhc_sinkhorn"
-        )
-    return sinkhorn, mhc_post
+    from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
-
-def _mhc_post(op, streams, mix, y, post):
-    # CANN expects H_res transposed.
-    matrix = mix.bfloat16().float().transpose(1, 2).contiguous()
-    weights = (2 * post.sigmoid()).bfloat16().float()
-    return op(streams.contiguous(), matrix, y.contiguous(), weights)
+    return is_ascend_950() and find_spec("triton") is not None
 
 
 class _HyperConnection(nn.Module):
     def __init__(self, cfg, modalities):
         super().__init__()
         n = self.streams = cfg.num_stream
-        self.npu_mhc_backend = (
-            _npu_mhc_backend() if current_platform.is_npu() else "torch"
-        )
         self.proj = Magi2ModalityLinear(
             n * cfg.hidden_size, n * (n + 2), num_modality=modalities
         ).float()
         self.bias = nn.Parameter(torch.empty(n * (n + 2), dtype=torch.float32))
 
     def forward(self, streams, ids, branch, *args, reuse_streams=False):
+        def _run_branch(x_branch):
+            if (
+                type(branch) is _MoE
+                and len(args) <= 2
+                and "forward" not in branch.__dict__
+                and not branch._forward_hooks
+                and not branch._forward_pre_hooks
+                and not nn.modules.module._global_forward_hooks
+                and not nn.modules.module._global_forward_pre_hooks
+            ):
+                return branch._forward_parts(
+                    x_branch,
+                    ids,
+                    video_prefix_len=args[0] if len(args) >= 1 else 0,
+                    nonvideo_spans=args[1] if len(args) >= 2 else None,
+                )
+            return branch(x_branch, ids, *args), None, None
+
         if (
             streams.is_cuda
             and not torch.is_grad_enabled()
@@ -753,24 +915,6 @@ class _HyperConnection(nn.Module):
                 magi2_mhc_sinkhorn_pre_mix,
                 magi2_prenorm_bypass,
             )
-
-            def _run_branch(x_branch):
-                if (
-                    type(branch) is _MoE
-                    and len(args) <= 2
-                    and "forward" not in branch.__dict__
-                    and not branch._forward_hooks
-                    and not branch._forward_pre_hooks
-                    and not nn.modules.module._global_forward_hooks
-                    and not nn.modules.module._global_forward_pre_hooks
-                ):
-                    return branch._forward_parts(
-                        x_branch,
-                        ids,
-                        video_prefix_len=args[0] if len(args) >= 1 else 0,
-                        nonvideo_spans=args[1] if len(args) >= 2 else None,
-                    )
-                return branch(x_branch, ids, *args), None, None
 
             if _rocm_lossless(streams):
                 if (
@@ -859,8 +1003,9 @@ class _HyperConnection(nn.Module):
                     **norm_kw,
                 )
             else:
-                # Preserve eager FP32 normalization and projection order.
-                logits = self.proj(_rms(streams.flatten(1)), ids) + self.bias
+                # Preserve eager FP32 normalization and projection order,
+                # chunking long sequences (>32k local rows) to cap FP32 scratch.
+                logits = _chunked_rms_proj(streams, self.proj, self.bias, ids)
                 x_in, post_w, mix_w = magi2_mhc_sinkhorn_pre_mix(
                     streams, logits, **norm_kw
                 )
@@ -883,98 +1028,150 @@ class _HyperConnection(nn.Module):
             )
 
         n = self.streams
-        if streams.device.type == "npu" and len(streams) > 4096:
-            logits = self.bias.new_empty((len(streams), self.bias.numel()))
-            runs = (
-                [(0, len(streams), None)]
-                if self.proj.num_modality == 1 or ids is None or ids.numel() == 1
-                else modality_runs(ids)
-            )
-            for start, count, modality in runs:
-                for rows in range(start, start + count, 4096):
-                    part = slice(rows, min(rows + 4096, start + count))
-                    values = _rms(streams[part].flatten(1))
-                    if modality is None:
-                        logits[part] = self.proj(values, ids) + self.bias
-                    else:
-                        weight = self.proj.weight.view(
-                            self.proj.num_modality,
-                            self.proj.out_features,
-                            self.proj.in_features,
-                        )[modality]
-                        logits[part] = F.linear(values, weight) + self.bias
+        on_npu = magi2_npu.is_npu_tensor(streams)
+        npu_mhc = on_npu and n == 4 and len(streams) > 0
+        ops = gates = None
+        if npu_mhc and request_allows("high"):
+            ops = magi2_npu.mhc_ops(streams)
+            if ops is not None:
+                gates = magi2_npu.try_mhc_projection(
+                    ops, streams, self.proj.weight, self.bias
+                )
+        if gates is None:
+            if on_npu:
+                logits = _chunked_rms_proj(
+                    streams, self.proj, self.bias, ids, chunk_rows=2048
+                )
+            else:
+                logits = self.proj(_rms(streams.flatten(1)), ids) + self.bias
+            pre, post, residual = logits.split((n, n, n * n), dim=-1)
+            read = pre.sigmoid().bfloat16()
+            post_weight = (2 * post.sigmoid()).bfloat16()
         else:
-            logits = self.proj(_rms(streams.flatten(1)), ids) + self.bias
-        pre, post, residual = logits.split((n, n, n * n), dim=-1)
-        # The checkpoint already folds in the mHC scales. Start Sinkhorn with
-        # a row softmax, unlike the preview model's global-max normalization.
-        residual = residual.view(-1, n, n)
-        npu_mhc = streams.device.type == "npu" and n == 4 and len(streams) > 0
+            read, post_weight, residual = gates
+        pre_weight = read.float().unsqueeze(1)
+        if ops is not None:
+            mix = magi2_npu.mhc_sinkhorn(ops, residual)
+            logger.info_once("[magi2] CANN mHC Sinkhorn executed")
+        else:
+            mix = residual.view(-1, n, n).softmax(-1) + 1e-12
+            for _ in range(20):
+                mix = mix / (mix.sum(-2, keepdim=True) + 1e-12)
+                mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
         triton_mix = (
             npu_mhc
-            and self.npu_mhc_backend == "triton"
+            and _npu_triton_available()
             and streams.dtype == torch.bfloat16
             and streams.shape[-1] == 6144
             and request_allows("high")
         )
-        sinkhorn = post_op = None
-        if npu_mhc and self.npu_mhc_backend == "cann":
-            sinkhorn, post_op = _cann_mhc_ops()
-        if sinkhorn is not None:
-            # CANN counts softmax as the first row step and ends on a column.
-            mix = sinkhorn(residual.contiguous(), eps=1e-12, num_iters=20, out_flag=0)[
-                0
-            ]
-            mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
-            logger.info_once("[magi2] CANN mHC Sinkhorn executed")
-        else:
-            mix = residual.softmax(-1) + 1e-12
-            for _ in range(20):
-                mix = mix / (mix.sum(-2, keepdim=True) + 1e-12)
-                mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
-        pre_weight = pre.sigmoid().bfloat16().float().unsqueeze(1)
         if triton_mix:
             from sglang.kernels.ops.diffusion.modulate.magi2_mhc_triton import (
                 _launch_pre_mix_1d,
+                _mhc_pre_mix_rmsnorm_1pass_kernel,
                 magi2_mhc_post_mix,
             )
 
             x = streams.new_empty((len(streams), streams.shape[-1]))
-            _launch_pre_mix_1d(streams.contiguous(), pre_weight.contiguous(), x)
-        elif streams.device.type == "npu":
+            norm = (
+                branch.pre_norm if type(branch) in (_Attention, _Dense, _MoE) else None
+            )
+            fuse_norm = (
+                type(norm) is Magi2ModalityRMSNorm
+                and norm.weight.is_contiguous()
+                and (
+                    norm.num_modality == 1
+                    or (ids is not None and ids.numel() in (1, len(streams)))
+                )
+            )
+            if fuse_norm:
+                _mhc_pre_mix_rmsnorm_1pass_kernel[(len(streams),)](
+                    streams.contiguous(),
+                    pre_weight.contiguous(),
+                    norm.weight,
+                    ids.contiguous() if norm.num_modality > 1 else streams,
+                    x,
+                    len(streams),
+                    float(norm.eps),
+                    C=6144,
+                    NUM_STREAM=4,
+                    BLOCK_C=8192,
+                    NUM_MODALITY=norm.num_modality,
+                    IDS_SCALAR=ids is not None and ids.numel() == 1,
+                    num_warps=8,
+                )
+                logger.info_once(
+                    "[magi2] fused mHC pre-mix and branch RMSNorm executed"
+                )
+            else:
+                _launch_pre_mix_1d(streams.contiguous(), pre_weight.contiguous(), x)
+        elif on_npu:
             x = streams.new_empty((len(streams), streams.shape[-1]))
-            for rows in range(0, len(streams), 4096):
-                part = slice(rows, rows + 4096)
+            for rows in range(0, len(streams), 2048):
+                part = slice(rows, rows + 2048)
                 x[part].copy_(
                     torch.bmm(pre_weight[part], streams[part].float()).squeeze(1)
                 )
         else:
             x = torch.bmm(pre_weight, streams.float()).squeeze(1).bfloat16()
-        y = branch(x, ids, *args)
-        del x
         if triton_mix:
+            if fuse_norm:
+                token = _FUSED_PRE_NORM.set((norm, x))
+                try:
+                    y, add1, add2 = _run_branch(x)
+                finally:
+                    _FUSED_PRE_NORM.reset(token)
+            else:
+                y, add1, add2 = _run_branch(x)
+            del x
             result = magi2_mhc_post_mix(
-                streams, y, (2 * post.sigmoid()).bfloat16(), mix.bfloat16()
+                streams,
+                y,
+                post_weight,
+                mix.bfloat16(),
+                add1=add1,
+                add2=add2,
+                inplace=reuse_streams
+                and streams.is_contiguous()
+                and not torch.is_grad_enabled(),
             )
             logger.info_once("[magi2] fused Base mHC Triton mixing executed")
             return result
-        if post_op is not None:
-            result = _mhc_post(post_op, streams, mix, y, post)
-            logger.info_once("[magi2] CANN mHC post executed")
-            return result
-        if streams.device.type == "npu":
-            result = torch.empty_like(streams)
-            for rows in range(0, len(streams), 4096):
-                part = slice(rows, rows + 4096)
+        y = branch(x, ids, *args)
+        del x
+        if (
+            ops is not None
+            and not reuse_streams
+            and callable(getattr(ops, "npu_mhc_post", None))
+            and y.shape == (len(streams), 6144)
+            and y.dtype == streams.dtype
+        ):
+            # CANN consumes source-major residual weights.
+            return ops.npu_mhc_post(
+                streams,
+                mix.bfloat16().float().transpose(1, 2).contiguous(),
+                y.contiguous(),
+                post_weight.float(),
+            )
+        if on_npu:
+            result = (
+                streams
+                if reuse_streams
+                and streams.is_contiguous()
+                and not torch.is_grad_enabled()
+                else torch.empty_like(streams)
+            )
+            for rows in range(0, len(streams), 2048):
+                part = slice(rows, rows + 2048)
                 mixed = torch.bmm(mix[part].bfloat16().float(), streams[part].float())
-                post_weight = (
-                    (2 * post[part].sigmoid()).bfloat16().float().unsqueeze(-1)
+                mixed.add_(
+                    post_weight[part].float().unsqueeze(-1)
+                    * y[part].float().unsqueeze(1)
                 )
-                result[part].copy_(mixed + post_weight * y[part].float().unsqueeze(1))
+                result[part].copy_(mixed)
+                del mixed
             return result
-        spread = (2 * post.sigmoid()).bfloat16().float().unsqueeze(
-            -1
-        ) * y.float().unsqueeze(1)
+        spread = post_weight.float().unsqueeze(-1) * y.float().unsqueeze(1)
         return (torch.bmm(mix.bfloat16().float(), streams.float()) + spread).bfloat16()
 
 
@@ -1083,11 +1280,129 @@ def _get_sol_force_mask(
     return _cache_get_or_build(cache, key, build)
 
 
+def _is_exact_quality_request() -> bool:
+    fc = get_forward_context_or_none()
+    fb = None if fc is None else fc.forward_batch
+    sp = getattr(fb, "sampling_params", None)
+    return getattr(sp, "quality", None) == "exact"
+
+
+class _RingSdmaAgreement(msgspec.Struct):
+    """Per-Ring-group agreed SDMA buffer capacity and first-sight decisions."""
+
+    ulysses_group: Any = None
+    agreed_send_bytes: int = 0
+    agreed_recv_bytes: int = 0
+    agreed_device: Any = None
+    send_scratch_ref: Any = None
+    recv_ref: Any = None
+    agreed_groups: int | None = None
+    all_failed: bool = False
+    verified: set = msgspec.field(default_factory=set)
+    mismatched: set = msgspec.field(default_factory=set)
+
+    def mark_mismatched(self, sdma, check) -> None:
+        sdma.verified.discard(check)
+        sdma.mismatched.add(check)
+        self.verified.discard(check)
+        self.mismatched.add(check)
+
+    def clear_buffers(self) -> None:
+        self.agreed_send_bytes = 0
+        self.agreed_recv_bytes = 0
+        self.agreed_device = None
+        self.send_scratch_ref = None
+        self.recv_ref = None
+
+    def buffers_cover(
+        self, sdma, send_bytes: int, recv_bytes: int, device: torch.device
+    ) -> bool:
+        if (
+            self.all_failed
+            or not sdma.inited
+            or sdma.failed
+            or sdma.group is not self.ulysses_group
+            or self.agreed_device != device
+            or send_bytes > self.agreed_send_bytes
+            or recv_bytes > self.agreed_recv_bytes
+        ):
+            return False
+        if send_bytes > 0:
+            scratch = sdma._send_scratch
+            if (
+                scratch is None
+                or self.send_scratch_ref is None
+                or self.send_scratch_ref() is not scratch
+                or scratch.numel() < send_bytes
+                or scratch.device != device
+            ):
+                return False
+        if recv_bytes > 0:
+            recv = sdma.recv
+            if (
+                recv is None
+                or self.recv_ref is None
+                or self.recv_ref() is not recv
+                or sdma.capacity < recv_bytes
+            ):
+                return False
+        return True
+
+    def record_buffers(
+        self, sdma, send_bytes: int, recv_bytes: int, device: torch.device
+    ) -> None:
+        scratch = sdma._send_scratch
+        recv = sdma.recv
+        if (
+            not sdma.inited
+            or sdma.failed
+            or (send_bytes > 0 and scratch is None)
+            or (recv_bytes > 0 and recv is None)
+        ):
+            self.clear_buffers()
+            return
+        same_scratch = (
+            self.send_scratch_ref is not None
+            and self.send_scratch_ref() is scratch
+            and self.agreed_device == device
+        )
+        same_recv = (
+            self.recv_ref is not None
+            and self.recv_ref() is recv
+            and self.agreed_device == device
+        )
+        self.ulysses_group = sdma.group
+        self.agreed_send_bytes = max(
+            send_bytes, self.agreed_send_bytes if same_scratch else 0
+        )
+        self.agreed_recv_bytes = max(
+            recv_bytes, self.agreed_recv_bytes if same_recv else 0
+        )
+        self.agreed_device = device
+        self.send_scratch_ref = weakref.ref(scratch) if scratch is not None else None
+        self.recv_ref = weakref.ref(recv) if recv is not None else None
+
+
 class _Attention(nn.Module):
-    def __init__(self, cfg, modalities, size, rank, *, layer_idx=0):
+    def __init__(
+        self,
+        cfg,
+        modalities,
+        size,
+        rank,
+        *,
+        layer_idx=0,
+        ring_group=None,
+        ring_size: int = 1,
+        ring_rank: int = 0,
+    ):
         super().__init__()
         self.layer_idx = layer_idx
         self.size, self.rank = size, rank
+        self.ring_group = ring_group
+        self.ring_size = int(ring_size)
+        self.ring_rank = int(ring_rank)
+        self._warned_ring_sol: bool = False
         self.dim = cfg.head_dim
         self.tp_group = _tp_group()
         self.tp_size = self.tp_group.world_size if self.tp_group is not None else 1
@@ -1106,9 +1421,6 @@ class _Attention(nn.Module):
         self.linear_proj = _linear(self.widths[0], c, modalities)
         self.sinks = nn.Parameter(torch.empty(h, dtype=torch.float32))
         self.impl = None
-        self.npu_qkv_fusion = envs.SGLANG_MAGI2_NPU_QKV_FUSION
-        self.npu_packed_qkv = envs.SGLANG_MAGI2_NPU_PACKED_QKV
-        self.mxfp8_ulysses = envs.SGLANG_MAGI2_MXFP8_ULYSSES
         # Optional explicit MHA v4 format override ("bf16", "mxfp8", "fp8",
         # "bf16fp8", "i8fp8", "mxfp6", "mxfp6_all", "f6f4"); None reads
         # SGLANG_MAGI2_FP8_ATTN.
@@ -1261,14 +1573,11 @@ class _Attention(nn.Module):
             )
             self._backend = backend.get_enum()
             if self._backend is AttentionBackendEnum.ASCEND_SPARSE_ATTN:
-                from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-                    magi2_mix_sparsity,
-                )
                 from sglang.multimodal_gen.runtime.server_args import (
                     get_global_server_args,
                 )
 
-                self.sparsity = magi2_mix_sparsity(
+                self.sparsity = magi2_npu.magi2_mix_sparsity(
                     get_global_server_args().attention_backend_config
                 )
             if self._backend is not preferred:
@@ -1340,19 +1649,11 @@ class _Attention(nn.Module):
                 and (valid - (eff_nv_span[1] - eff_nv_span[0])) >= 256
             )
             if fmt == "mxfp8" and has_nonvideo and not splittable_mxfp8:
-                if not getattr(self, "_warned_unsplit_mxfp8", False):
-                    self._warned_unsplit_mxfp8 = True
-                    logger.warning(
-                        "MAGI-2 block %d: falling back from MXFP8 to BF16 attention "
-                        "because non-video tokens are present without a splittable "
-                        "contiguous span (video_prefix_len=%d, nonvideo_span=%s, valid=%d). "
-                        "Use modality-grouped packing [V | A | T] or a contiguous "
-                        "non-video span to enable Modality-Split MXFP8 attention.",
-                        self.layer_idx,
-                        video_prefix_len,
-                        nonvideo_span,
-                        valid,
-                    )
+                logger.warning_once(
+                    "MAGI-2: falling back from MXFP8 to BF16 attention. "
+                    "Mixed inputs need at least 256 video tokens and a contiguous "
+                    "non-video span after a video prefix. Use [V | A | T] packing."
+                )
                 return "bf16"
             return fmt
         # Lossless requests never permit quantized attention formats, but may
@@ -1371,7 +1672,7 @@ class _Attention(nn.Module):
         # quality="high" so exact and lossless requests stay 100% dense, and
         # disabled whenever explicit fmha v3 fallback ("bf16_v3") is selected
         # or during early structure/phoneme-forming BF16 steps (< attn_bf16_steps).
-        if not request_allows("high"):
+        if not request_allows("high") or self.ring_size > 1:
             return None
         if self.attn_bf16_steps > 0:
             try:
@@ -1560,19 +1861,16 @@ class _Attention(nn.Module):
         has_nonvideo: bool = False,
     ):
         q_valid, k_valid, v_valid = q[:, :valid], k[:, :valid], v[:, :valid]
-        if q.device.type == "npu" and self.impl is None:
+        on_npu = magi2_npu.is_npu_tensor(q)
+        if on_npu and self.impl is None:
             self._ensure_impl(q.dtype, q.size(2), k.size(2))
         if (
-            q.device.type == "npu"
+            on_npu
             and getattr(self, "_backend", None)
             is AttentionBackendEnum.ASCEND_SPARSE_ATTN
             and request_allows("high")
         ):
-            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-                full_attention,
-            )
-
-            out = full_attention(
+            out = magi2_npu.full_attention(
                 q_valid, k_valid, v_valid, sink, sparsity=self.sparsity
             )
             if out is not None:
@@ -1766,6 +2064,476 @@ class _Attention(nn.Module):
             return out
         return F.pad(out, (0, 0, 0, 0, 0, q.size(1) - valid))
 
+    def _attend_bf16_lse(
+        self,
+        q_sub: torch.Tensor,
+        k_sub: torch.Tensor,
+        v_sub: torch.Tensor,
+        *,
+        use_rocm_v4: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute exact BF16 attention returning pre-sink ``(out, lse)``."""
+        scale = self.dim**-0.5
+        if use_rocm_v4:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_mha_v4 import (
+                mha_v4_forward_with_lse,
+                mha_v4_gqa_lse_supported,
+            )
+
+            if mha_v4_gqa_lse_supported(q_sub, k_sub, v_sub, fmt="bf16"):
+                return mha_v4_forward_with_lse(q_sub, k_sub, v_sub, scale, fmt="bf16")
+        if q_sub.is_cuda:
+            self._ensure_impl(q_sub.dtype, q_sub.size(2), k_sub.size(2))
+            return self.impl.forward(q_sub, k_sub, v_sub, return_softmax_lse=True)
+        if q_sub.device.type != "cpu":
+            raise RuntimeError(
+                "MAGI-2 Ring Attention requires an LSE-capable GPU attention "
+                f"backend; device type {q_sub.device.type!r} is unsupported."
+            )
+        # Portable CPU exact FP32 attention (for CPU unit tests).
+        gqa = q_sub.size(2) // k_sub.size(2)
+        qf = q_sub[0].float().transpose(0, 1)
+        kf = k_sub[0].float().repeat_interleave(gqa, dim=1).transpose(0, 1)
+        vf = v_sub[0].float().repeat_interleave(gqa, dim=1).transpose(0, 1)
+        logits = torch.matmul(qf, kf.transpose(-1, -2)) * scale
+        lse = torch.logsumexp(logits, dim=-1).unsqueeze(0)
+        out = (
+            torch.matmul(torch.softmax(logits, dim=-1), vf)
+            .transpose(0, 1)
+            .to(q_sub.dtype)
+            .unsqueeze(0)
+        )
+        return out, lse
+
+    def _finish_with_sink(
+        self,
+        out: torch.Tensor,
+        lse: torch.Tensor,
+        q_valid: torch.Tensor,
+        sink: torch.Tensor,
+        total_len: int,
+    ) -> torch.Tensor:
+        """Apply MAGI-2 learned sink logit and zero-pad to ``total_len``."""
+        if (
+            out.is_cuda
+            and out.dtype == q_valid.dtype
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and request_allows("lossless")
+        ):
+            return apply_attention_sink_and_pad(out, lse, sink, total_len)
+        scale = (lse.transpose(1, 2).float() - sink).sigmoid()
+        scaled = (out.float() * scale.unsqueeze(-1)).to(q_valid.dtype)
+        valid = q_valid.size(1)
+        if valid == total_len:
+            return scaled
+        return F.pad(scaled, (0, 0, 0, 0, 0, total_len - valid))
+
+    def _attend_ring_chunk(
+        self,
+        q_valid: torch.Tensor,
+        k_chunk: torch.Tensor,
+        v_chunk: torch.Tensor,
+        *,
+        src: int,
+        kv_tag: tuple[int, int],
+        q_nv: tuple[int, int],
+        k_nv: tuple[int, int],
+        fmt: str,
+        use_rocm_v4: bool,
+        use_split_quant: bool,
+        kv_cache: dict | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute pre-sink ``(out, lse)`` for one Ring KV chunk ``src``.
+
+        Supports exact BF16 on CUDA/ROCm (FA3/FA4/AITer) and Modality-Split
+        quantized video-to-video attention (ROCm MHA v4) while isolating
+        audio/text queries and keys in exact BF16.
+        """
+        if not use_split_quant:
+            return self._attend_bf16_lse(
+                q_valid, k_chunk, v_chunk, use_rocm_v4=use_rocm_v4
+            )
+
+        from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_mha_v4 import (
+            mha_v4_forward_with_prepared_kv,
+            mha_v4_gqa_lse_supported,
+            mha_v4_prepare_kv,
+        )
+
+        scale = self.dim**-0.5
+        valid_q = q_valid.size(1)
+        valid_k = k_chunk.size(1)
+        q_nv_lo, q_nv_hi = q_nv
+        k_nv_lo, k_nv_hi = k_nv
+        q_has_nv = q_nv_lo < q_nv_hi
+        k_has_nv = k_nv_lo < k_nv_hi
+
+        if q_has_nv and q_nv_lo == 0 and q_nv_hi == valid_q:
+            return self._attend_bf16_lse(
+                q_valid, k_chunk, v_chunk, use_rocm_v4=use_rocm_v4
+            )
+
+        if not q_has_nv:
+            q_vid = q_valid
+        elif q_nv_hi == valid_q:
+            q_vid = q_valid[:, :q_nv_lo]
+        elif q_nv_lo == 0:
+            q_vid = q_valid[:, q_nv_hi:]
+        else:
+            q_vid = torch.cat((q_valid[:, :q_nv_lo], q_valid[:, q_nv_hi:]), dim=1)
+
+        k_all_nv = k_has_nv and k_nv_lo == 0 and k_nv_hi == valid_k
+        if k_all_nv:
+            o_v, lse_v = self._attend_bf16_lse(
+                q_vid, k_chunk, v_chunk, use_rocm_v4=use_rocm_v4
+            )
+        else:
+            if not k_has_nv:
+                k_vid, v_vid = k_chunk, v_chunk
+            elif k_nv_hi == valid_k:
+                k_vid, v_vid = k_chunk[:, :k_nv_lo], v_chunk[:, :k_nv_lo]
+            elif k_nv_lo == 0:
+                k_vid, v_vid = k_chunk[:, k_nv_hi:], v_chunk[:, k_nv_hi:]
+            else:
+                k_vid, v_vid = _get_cached_kv(
+                    kv_cache,
+                    ("ring_vid_cat", kv_tag, src),
+                    k_chunk,
+                    v_chunk,
+                    k_nv_lo,
+                    k_nv_hi,
+                    build=lambda: (
+                        torch.cat((k_chunk[:, :k_nv_lo], k_chunk[:, k_nv_hi:]), dim=1),
+                        torch.cat((v_chunk[:, :k_nv_lo], v_chunk[:, k_nv_hi:]), dim=1),
+                    ),
+                )
+            if (
+                q_vid.size(1) >= 256
+                and k_vid.size(1) >= 256
+                and mha_v4_gqa_lse_supported(q_vid, k_vid, v_vid, fmt=fmt)
+            ):
+                prepared = _get_cached_kv(
+                    kv_cache,
+                    ("ring_dense_vid", kv_tag, src),
+                    k_vid,
+                    v_vid,
+                    fmt,
+                    build=lambda: mha_v4_prepare_kv(k_vid, v_vid, fmt=fmt),
+                )
+                o_v, lse_v, _ = mha_v4_forward_with_prepared_kv(
+                    q_vid, prepared, scale, restore_k_mean=True
+                )
+            else:
+                o_v, lse_v = self._attend_bf16_lse(
+                    q_vid, k_vid, v_vid, use_rocm_v4=use_rocm_v4
+                )
+
+            if k_has_nv:
+                o_vn, lse_vn = self._attend_bf16_lse(
+                    q_vid,
+                    k_chunk[:, k_nv_lo:k_nv_hi],
+                    v_chunk[:, k_nv_lo:k_nv_hi],
+                    use_rocm_v4=use_rocm_v4,
+                )
+                o_v, lse_v = merge_two_lse(o_v, lse_v, o_vn, lse_vn)
+
+        if not q_has_nv:
+            return o_v, lse_v
+
+        o_n, lse_n = self._attend_bf16_lse(
+            q_valid[:, q_nv_lo:q_nv_hi],
+            k_chunk,
+            v_chunk,
+            use_rocm_v4=use_rocm_v4,
+        )
+        if q_nv_hi == valid_q:
+            return torch.cat((o_v, o_n), dim=1), torch.cat((lse_v, lse_n), dim=2)
+        if q_nv_lo == 0:
+            return torch.cat((o_n, o_v), dim=1), torch.cat((lse_n, lse_v), dim=2)
+        return (
+            torch.cat((o_v[:, :q_nv_lo], o_n, o_v[:, q_nv_lo:]), dim=1),
+            torch.cat((lse_v[:, :, :q_nv_lo], lse_n, lse_v[:, :, q_nv_lo:]), dim=2),
+        )
+
+    def _resolve_ring_attn_mode(
+        self,
+        q: torch.Tensor,
+        *,
+        valid: int,
+        video_prefix_len: int,
+        has_nonvideo: bool,
+        nonvideo_span: tuple[int, int] | None,
+    ) -> tuple[str, bool, bool, tuple[int, int] | None]:
+        """Resolve Ring Attention format, ROCm v4 eligibility, and split-quant mode."""
+        if (
+            not self._warned_ring_sol
+            and self.layer_idx == 0
+            and (
+                (not current_platform.is_rocm() and is_magi2_cuda_sol_selected())
+                or (
+                    current_platform.is_rocm()
+                    and self._resolved_sol_attn_beta() is not None
+                )
+            )
+        ):
+            self._warned_ring_sol = True
+            logger.warning(
+                "MAGI-2 Sol-Attn is not supported with ring_degree=%d > 1; "
+                "falling back to dense Ring Attention.",
+                self.ring_size,
+            )
+
+        use_rocm_v4 = (
+            q.is_cuda
+            and current_platform.is_rocm()
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and request_allows("lossless")
+            and (self.impl is None or type(self.impl).__name__ == "AITerImpl")
+        )
+        fmt = "bf16"
+        if use_rocm_v4:
+            fmt = self._effective_attn_format(
+                video_prefix_len=video_prefix_len,
+                valid=valid,
+                has_nonvideo=has_nonvideo,
+                nonvideo_span=nonvideo_span,
+            )
+            if fmt not in ("bf16", "bf16_v3", "mxfp8"):
+                raise ValueError(
+                    f"MAGI-2 Ring Attention (ring_degree={self.ring_size}) only supports "
+                    f"attention formats ('bf16', 'bf16_v3', 'mxfp8'), got {fmt!r}."
+                )
+            if fmt == "bf16_v3":
+                use_rocm_v4 = False
+                fmt = "bf16"
+        eff_nv_span = (
+            nonvideo_span
+            if nonvideo_span is not None
+            else ((video_prefix_len, valid) if video_prefix_len > 0 else None)
+        )
+        use_split_quant = (
+            use_rocm_v4
+            and fmt == "mxfp8"
+            and q.size(0) == 1
+            and (
+                not has_nonvideo
+                or (
+                    eff_nv_span is not None
+                    and 0 <= eff_nv_span[0] < eff_nv_span[1] <= valid
+                )
+            )
+        )
+        return fmt, use_rocm_v4, use_split_quant, eff_nv_span
+
+    def _attend_ring(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        valid: int,
+        sink: torch.Tensor,
+        *,
+        video_prefix_len: int = 0,
+        nonvideo_span: tuple[int, int] | None = None,
+        kv_cache: dict | None = None,
+        heads: slice | None = None,
+        has_nonvideo: bool = False,
+    ) -> torch.Tensor:
+        """Overlapped Ring Attention across ``self.ring_group`` with exact
+        online-softmax LSE merging and a single learned sink logit.
+
+        Each rank exchanges its GQA KV chunk (``H_kv_local`` heads, 8x smaller
+        than Q) with its ring neighbor while computing attention on the current
+        chunk. Across shared-KV SDMA head groups (``heads is not None``), remote
+        KV chunks received on group 0 are reused via ``kv_cache`` so groups
+        ``1..G-1`` perform zero additional cross-node Ring P2P communication.
+        """
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+            _a2a_staging_buffer,
+        )
+
+        ring_pg = self.ring_group
+        ring_size = self.ring_size
+        ring_rank = self.ring_rank
+        s_ring = q.size(1)
+        q_lo = ring_rank * s_ring
+        valid_q = max(0, min(valid - q_lo, s_ring))
+        q_valid = q[:, :valid_q]
+
+        fmt, use_rocm_v4, use_split_quant, eff_nv_span = self._resolve_ring_attn_mode(
+            q,
+            valid=valid,
+            video_prefix_len=video_prefix_len,
+            has_nonvideo=has_nonvideo,
+            nonvideo_span=nonvideo_span,
+        )
+
+        def _nv_local(lo_global: int, valid_len: int) -> tuple[int, int]:
+            if eff_nv_span is None or valid_len <= 0:
+                return (0, 0)
+            a = max(0, eff_nv_span[0] - lo_global)
+            b = min(valid_len, eff_nv_span[1] - lo_global)
+            return (a, b) if a < b else (0, 0)
+
+        q_nv = _nv_local(q_lo, valid_q)
+
+        active_steps = [
+            step
+            for step in range(ring_size)
+            if max(0, min(valid - ((ring_rank - step) % ring_size) * s_ring, s_ring))
+            > 0
+        ]
+        last_active_step = active_steps[-1] if active_steps else -1
+
+        gqa_ratio = self.num_heads // self.num_kv_heads
+        kv0 = (0 if heads is None else heads.start) // gqa_ratio
+        kvc = k.size(2)
+        cache_remote = heads is not None and kv_cache is not None
+        cache_key = ("ring_remote_kv", kv0, kvc)
+        cached_remote: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = (
+            kv_cache.get(cache_key) if cache_remote else None
+        )
+
+        acc_o: torch.Tensor | None = None
+        acc_lse: torch.Tensor | None = None
+        final_out: torch.Tensor | None = None
+
+        def _accum(step: int, src: int, k_src: torch.Tensor, v_src: torch.Tensor):
+            nonlocal acc_o, acc_lse, final_out
+            if valid_q <= 0:
+                return
+            k_lo = src * s_ring
+            valid_k = max(0, min(valid - k_lo, s_ring))
+            if valid_k <= 0:
+                return
+            o_c, lse_c = self._attend_ring_chunk(
+                q_valid,
+                k_src[:, :valid_k],
+                v_src[:, :valid_k],
+                src=src,
+                kv_tag=(kv0, kvc),
+                q_nv=q_nv,
+                k_nv=_nv_local(k_lo, valid_k),
+                fmt=fmt,
+                use_rocm_v4=use_rocm_v4,
+                use_split_quant=use_split_quant,
+                kv_cache=kv_cache,
+            )
+            if acc_o is None:
+                acc_o, acc_lse = o_c, lse_c
+            elif step == last_active_step:
+                final_out = merge_two_lse(
+                    acc_o,
+                    acc_lse,
+                    o_c,
+                    lse_c,
+                    sinks=sink,
+                    total_seqlen=s_ring,
+                    out_dtype=q_valid.dtype,
+                )
+            else:
+                acc_o, acc_lse = merge_two_lse(
+                    acc_o,
+                    acc_lse,
+                    o_c,
+                    lse_c,
+                    out_dtype=torch.float32,
+                )
+
+        if cached_remote is not None:
+            for step in range(ring_size):
+                src = (ring_rank - step) % ring_size
+                k_src, v_src = (k, v) if src == ring_rank else cached_remote[src]
+                _accum(step, src, k_src, v_src)
+        else:
+            next_global = dist.get_global_rank(ring_pg, (ring_rank + 1) % ring_size)
+            prev_global = dist.get_global_rank(ring_pg, (ring_rank - 1) % ring_size)
+            if k.is_cuda:
+                kv_bufs = [
+                    _a2a_staging_buffer(
+                        f"magi2_ring_kv_{i}", (2, *k.shape), k.dtype, k.device
+                    )
+                    for i in range(2)
+                ]
+            else:
+                kv_bufs = [
+                    torch.empty((2, *k.shape), dtype=k.dtype, device=k.device)
+                    for _ in range(2)
+                ]
+            torch.stack((k, v), out=kv_bufs[0])
+            cur = 0
+            remote_map: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = (
+                {} if cache_remote else None
+            )
+            pending_ops = None
+            for step in range(ring_size):
+                nxt = 1 - cur
+                if step < ring_size - 1:
+                    if kv_bufs[cur].is_cuda:
+                        pending_ops = dist.batch_isend_irecv(
+                            [
+                                dist.P2POp(
+                                    dist.isend,
+                                    kv_bufs[cur],
+                                    next_global,
+                                    group=ring_pg,
+                                ),
+                                dist.P2POp(
+                                    dist.irecv,
+                                    kv_bufs[nxt],
+                                    prev_global,
+                                    group=ring_pg,
+                                ),
+                            ]
+                        )
+                    elif ring_rank % 2 == 0:
+                        pending_ops = [
+                            dist.isend(kv_bufs[cur], dst=next_global, group=ring_pg),
+                            dist.irecv(kv_bufs[nxt], src=prev_global, group=ring_pg),
+                        ]
+                    else:
+                        pending_ops = [
+                            dist.irecv(kv_bufs[nxt], src=prev_global, group=ring_pg),
+                            dist.isend(kv_bufs[cur], dst=next_global, group=ring_pg),
+                        ]
+
+                src = (ring_rank - step) % ring_size
+                if step == 0:
+                    k_src, v_src = k, v
+                elif remote_map is not None and src in remote_map:
+                    k_src, v_src = remote_map[src]
+                else:
+                    k_src, v_src = kv_bufs[cur][0], kv_bufs[cur][1]
+                _accum(step, src, k_src, v_src)
+
+                if pending_ops is not None:
+                    for op in pending_ops:
+                        op.wait()
+                    pending_ops = None
+                    cur = nxt
+
+                if step < ring_size - 1 and remote_map is not None:
+                    next_src = (ring_rank - (step + 1)) % ring_size
+                    if ring_size == 2:
+                        remote_map[next_src] = (kv_bufs[cur][0], kv_bufs[cur][1])
+                    else:
+                        remote_map[next_src] = (
+                            kv_bufs[cur][0].clone(),
+                            kv_bufs[cur][1].clone(),
+                        )
+            if remote_map is not None and kv_cache is not None:
+                kv_cache[cache_key] = remote_map
+
+        if valid_q <= 0:
+            return q.new_zeros(q.shape)
+        if final_out is not None:
+            return final_out
+        if acc_o is None:
+            return q.new_zeros(q.shape)
+        return self._finish_with_sink(acc_o, acc_lse, q_valid, sink, s_ring)
+
     def _call_attend_group(
         self,
         q,
@@ -1815,6 +2583,19 @@ class _Attention(nn.Module):
                 kwargs["sol_force_mask_cache"] = sol_force_mask_cache
             if force_dense_video_ranges:
                 kwargs["force_dense_video_ranges"] = force_dense_video_ranges
+        if self.ring_size > 1:
+            return self._attend_ring(
+                q,
+                k,
+                v,
+                valid,
+                sink,
+                video_prefix_len=video_prefix_len,
+                nonvideo_span=nonvideo_span,
+                kv_cache=kv_cache,
+                heads=heads,
+                has_nonvideo=has_nonvideo,
+            )
         return self._attend_group(q, k, v, valid, sink, **kwargs)
 
     def _attend_nv_with_cached_video_kv(
@@ -1975,7 +2756,136 @@ class _Attention(nn.Module):
             nonvideo_span=nonvideo_span,
         )
 
-    def _can_sdma_pipeline(self, x: torch.Tensor, tokens: int) -> bool:
+    def _ring_all_agree(self, ok: bool, device: torch.device) -> bool:
+        vote = torch.tensor([int(ok)], dtype=torch.int32, device=device)
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.ring_group)
+        return bool(vote.item())
+
+    def _ring_sdma_agreement(self, sdma) -> _RingSdmaAgreement:
+        state = sdma._ring_agreements.get(self.ring_group)
+        if state is None:
+            state = _RingSdmaAgreement()
+            sdma._ring_agreements[self.ring_group] = state
+        return state
+
+    @staticmethod
+    def _sdma_layout(plan, dtype: torch.dtype):
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            _AttentionLayout,
+        )
+
+        esz = torch.empty((), dtype=dtype).element_size()
+        return _AttentionLayout(plan, esz, plan.kv_exchange_groups())
+
+    @staticmethod
+    def _prepare_sdma_buffers(layout, device: torch.device) -> bool:
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            SDMA_A2A,
+        )
+
+        if SDMA_A2A.failed:
+            return False
+        return SDMA_A2A._ensure_send_scratch(
+            layout.send_bytes, device
+        ) and SDMA_A2A._reserve(layout.recv_bytes)
+
+    def _agree_ring_sdma_attempt(
+        self,
+        *,
+        plan,
+        dtype: torch.dtype,
+        device: torch.device,
+        check,
+        extra_ok: bool | None = None,
+        buffers_ready: bool = False,
+    ) -> tuple[bool, bool]:
+        """Agree across the Ring on whether an SDMA attempt can run and whether
+        its first-sight check is already verified on every node.
+
+        Returns ``(should_run, was_decided)``. Reuses agreed buffer and
+        verification state across layers/steps with zero Ring collectives until
+        buffers are released/grown or an unagreed check appears.
+        """
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            SDMA_A2A,
+        )
+
+        ring_state = self._ring_sdma_agreement(SDMA_A2A)
+        if check is not None and check in ring_state.mismatched:
+            return False, True
+
+        layout = (
+            None if buffers_ready or plan is None else self._sdma_layout(plan, dtype)
+        )
+        bufs_covered = buffers_ready or (
+            layout is not None
+            and ring_state.buffers_cover(
+                SDMA_A2A, layout.send_bytes, layout.recv_bytes, device
+            )
+        )
+        # Skip the Ring vote only when every condition is already Ring-agreed
+        # (never gate skipping a collective on an unagreed local extra_ok).
+        if (
+            extra_ok is None
+            and bufs_covered
+            and not SDMA_A2A.failed
+            and plan is not None
+            and (
+                check is None
+                or (check in ring_state.verified and check in SDMA_A2A.verified)
+            )
+        ):
+            return True, True
+
+        buf_ok = (
+            plan is not None and not SDMA_A2A.failed
+            if bufs_covered
+            else (layout is not None and self._prepare_sdma_buffers(layout, device))
+        )
+        check_ok = check is None or check not in SDMA_A2A.mismatched
+        eligible = (True if extra_ok is None else extra_ok) and buf_ok and check_ok
+        verified = check is None or check in SDMA_A2A.verified
+        vote = torch.tensor(
+            [int(eligible), int(verified), int(check_ok)],
+            dtype=torch.int32,
+            device=device,
+        )
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.ring_group)
+        all_eligible, all_verified, all_check_ok = (bool(v) for v in vote.tolist())
+        if check is not None and not all_check_ok:
+            ring_state.mark_mismatched(SDMA_A2A, check)
+        if not all_eligible:
+            if not bufs_covered:
+                ring_state.clear_buffers()
+            return False, True
+        if not bufs_covered and layout is not None:
+            ring_state.record_buffers(
+                SDMA_A2A, layout.send_bytes, layout.recv_bytes, device
+            )
+        if check is not None:
+            if all_verified:
+                ring_state.verified.add(check)
+            else:
+                SDMA_A2A.verified.discard(check)
+                ring_state.verified.discard(check)
+        return True, all_verified
+
+    def _sync_ring_sdma_check(self, check, device: torch.device) -> None:
+        if check is None:
+            return
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            SDMA_A2A,
+        )
+
+        ring_state = self._ring_sdma_agreement(SDMA_A2A)
+        if self._ring_all_agree(check in SDMA_A2A.verified, device):
+            ring_state.verified.add(check)
+        else:
+            ring_state.mark_mismatched(SDMA_A2A, check)
+
+    def _can_sdma_pipeline(
+        self, x: torch.Tensor, tokens: int, *, dtype: torch.dtype | None = None
+    ) -> bool:
         from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
             is_in_breakable_cuda_graph,
         )
@@ -1992,18 +2902,77 @@ class _Attention(nn.Module):
         from sglang.multimodal_gen import envs
 
         groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
-        if groups in (0, 1):
-            return False
-        if groups < 0 and self.size * tokens < 4096:
-            return False
+        local_enabled = (
+            groups not in (0, 1) and envs.SGLANG_DIFFUSION_SDMA_A2A is not False
+        )
+        seq_ok = not (groups < 0 and self.size * tokens < 4096)
         from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            SDMA_A2A,
             sdma_a2a_ready,
         )
         from sglang.multimodal_gen.runtime.distributed.parallel_state import (
             get_sp_group,
         )
 
-        return sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True)
+        if self.ring_size == 1:
+            if not (local_enabled and seq_ok):
+                return False
+            return sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True)
+
+        ring_state = self._ring_sdma_agreement(SDMA_A2A)
+        if ring_state.all_failed:
+            return False
+        if ring_state.agreed_groups is not None and not seq_ok:
+            return False
+
+        ready = (
+            sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True)
+            if local_enabled and seq_ok
+            else False
+        )
+        req_dtype = x.dtype if dtype is None else dtype
+        plan = self._sdma_pipeline_plan(tokens) if ready else None
+        layout = self._sdma_layout(plan, req_dtype) if plan is not None else None
+        if (
+            ring_state.agreed_groups is not None
+            and layout is not None
+            and ring_state.buffers_cover(
+                SDMA_A2A, layout.send_bytes, layout.recv_bytes, x.device
+            )
+        ):
+            return True
+
+        buf_ok = (
+            ready
+            and layout is not None
+            and self._prepare_sdma_buffers(layout, x.device)
+        )
+        local_alive = local_enabled and not SDMA_A2A.failed and (not seq_ok or ready)
+        groups_key = -1 if groups < 0 else min(int(groups), 1 << 20)
+        vote = torch.tensor(
+            [int(local_alive), int(buf_ok), groups_key, -groups_key],
+            dtype=torch.int32,
+            device=x.device,
+        )
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.ring_group)
+        all_alive_v, all_ready_v, min_g, min_neg_g = vote.tolist()
+        all_alive = bool(all_alive_v) and min_g == -min_neg_g
+        all_ready = bool(all_ready_v)
+        if not all_alive:
+            # Keep SDMA_A2A.failed local so a healthy node's intra-node MoE
+            # exchanges stay on SDMA when a remote Ring peer opts out or fails.
+            ring_state.all_failed = True
+            ring_state.clear_buffers()
+            return False
+        ring_state.agreed_groups = min_g
+        if all_ready:
+            assert layout is not None
+            ring_state.record_buffers(
+                SDMA_A2A, layout.send_bytes, layout.recv_bytes, x.device
+            )
+            return True
+        ring_state.clear_buffers()
+        return False
 
     def _sdma_pipeline_plan(self, tokens: int):
         from sglang.multimodal_gen import envs
@@ -2191,25 +3160,51 @@ class _Attention(nn.Module):
         attn_fmt, sol_beta, nv_sig, skip_exact_check = self._sdma_attention_settings(
             valid, video_prefix_len, has_nonvideo, nonvideo_span
         )
-        return SDMA_A2A.pipelined_attention(
+        signature = (
+            "magi2_base_sink",
+            valid,
+            request_allows("lossless"),
+            attn_fmt,
+            sol_beta,
+            sol_modality_valid is not None,
+            bool(force_dense_video_ranges),
+            nv_sig,
+            self.ring_size,
+        )
+        ring_check = None
+        was_decided = True
+        if self.ring_size > 1:
+            plan = self._sdma_pipeline_plan(q.size(1))
+            ring_check = (
+                None
+                if skip_exact_check or plan is None
+                else (("sdma_pipeline", plan, q.dtype), signature)
+            )
+            stride_ok = all(
+                t.stride(-1) == 1 and t.stride(-2) == self.dim for t in (q, k, v)
+            )
+            should_run, was_decided = self._agree_ring_sdma_attempt(
+                plan=plan,
+                dtype=q.dtype,
+                device=q.device,
+                check=ring_check,
+                extra_ok=stride_ok,
+            )
+            if not should_run:
+                return None
+        out = SDMA_A2A.pipelined_attention(
             q,
             k,
             v,
             attend_group,
             groups,
             sequential=None if skip_exact_check else sequential,
-            signature=(
-                "magi2_base_sink",
-                valid,
-                request_allows("lossless"),
-                attn_fmt,
-                sol_beta,
-                sol_modality_valid is not None,
-                bool(force_dense_video_ranges),
-                nv_sig,
-            ),
+            signature=signature,
             beside_first=beside_first,
         )
+        if self.ring_size > 1 and not was_decided and out is not None:
+            self._sync_ring_sdma_check(ring_check, q.device)
+        return out
 
     def _linear_qkv_col_slice(
         self,
@@ -2425,7 +3420,21 @@ class _Attention(nn.Module):
                     local_rank=local_rank,
                 )
 
-            return SDMA_A2A.fused_gqa_attention(
+            ring_check = None
+            was_decided = True
+            if self.ring_size > 1:
+                ring_check = None if skip_exact_check else verification_key
+                should_run, was_decided = self._agree_ring_sdma_attempt(
+                    plan=plan,
+                    dtype=x.dtype,
+                    device=x.device,
+                    check=ring_check,
+                    buffers_ready=True,
+                )
+                if not should_run:
+                    return None
+
+            out = SDMA_A2A.fused_gqa_attention(
                 s_local=tokens,
                 heads=(self.num_heads, self.num_kv_heads, self.num_kv_heads),
                 head_dim=self.dim,
@@ -2439,6 +3448,9 @@ class _Attention(nn.Module):
                 signature=signature,
                 **callbacks,
             )
+            if self.ring_size > 1 and not was_decided and out is not None:
+                self._sync_ring_sdma_check(ring_check, x.device)
+            return out
 
         signature_fields = (
             valid,
@@ -2453,6 +3465,7 @@ class _Attention(nn.Module):
             sol_beta,
             sol_modality_valid is not None,
             bool(force_dense_video_ranges),
+            self.ring_size,
         )
 
         # Projection and transfer callbacks share the same buffers across
@@ -2678,12 +3691,13 @@ class _Attention(nn.Module):
                 return self._packed_rccl_exchange(
                     q, k, v, valid, plan=plan, **attn_kwargs
                 )
+            on_npu = magi2_npu.is_npu_tensor(q)
             if (
-                q.device.type == "npu"
+                on_npu
                 and q.dtype == k.dtype == v.dtype == torch.bfloat16
                 and q.shape[-1] % 64 == 0
                 and request_allows("high")
-                and self.mxfp8_ulysses
+                and request_wants_fp8_exchange()
             ):
                 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
                     _usp_input_all_to_all,
@@ -2695,12 +3709,11 @@ class _Attention(nn.Module):
                 logger.info_once("[magi2] MXFP8 Ulysses executed")
                 return output
             packed_gqa = (
-                q.device.type == "npu"
+                on_npu
                 and q.shape[0] == 1
                 and q.shape[2] % self.size == 0
                 and k.shape[2] % self.size == 0
                 and q.dtype == k.dtype == v.dtype == torch.bfloat16
-                and self.npu_packed_qkv
             )
             exchange = (
                 _usp_input_all_to_all_gqa if packed_gqa else _usp_input_all_to_all_qkv
@@ -2752,12 +3765,19 @@ class _Attention(nn.Module):
         ) and sol_force_mask_cache is None:
             sol_force_mask_cache = {}
         npu_fuse = (
-            x.device.type == "npu"
+            magi2_npu.is_npu_tensor(x)
             and self.dim == 128
             and request_allows("high")
             and x.dtype == torch.bfloat16
-            and self.npu_qkv_fusion
-            and not self.mxfp8_ulysses
+            and _npu_triton_available()
+            and (
+                not request_wants_fp8_exchange()
+                or (
+                    self.size > 1
+                    and self.num_heads % self.size == 0
+                    and self.num_kv_heads % self.size == 0
+                )
+            )
         )
         can_fuse = (
             (x.is_cuda or npu_fuse)
@@ -2784,8 +3804,11 @@ class _Attention(nn.Module):
         early_sigmoid = fuse_qkv and current_platform.is_rocm()
         x = _pre_norm(self.pre_norm, x, ids)
         tokens = x.size(0)
-        use_sdma = self._can_sdma_pipeline(x, tokens)
+        use_sdma = self._can_sdma_pipeline(
+            x, tokens, dtype=x.dtype if fuse_qkv else torch.bfloat16
+        )
         pack_qkv = fuse_qkv and self.size > 1 and not use_sdma
+        packed_mx = pack_qkv and npu_fuse and request_wants_fp8_exchange()
         if fuse_qkv:
             if perm is None:
                 inv_perm = None
@@ -2824,6 +3847,8 @@ class _Attention(nn.Module):
             from sglang.kernels.ops.diffusion import magi2_qkv_norm_rope_perm
 
             qkv = self.linear_qkv(x, ids)
+            if not use_sdma:
+                del x
             send_buf = None
             if pack_qkv:
                 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
@@ -2831,43 +3856,67 @@ class _Attention(nn.Module):
                     _usp_all_to_all_single,
                 )
 
-                del x
                 h_q_local = self.num_heads // self.size
                 h_kv_local = self.num_kv_heads // self.size
                 pack_heads = h_q_local + 2 * h_kv_local
-                send_buf = _a2a_staging_buffer(
-                    "usp_packed_qkv_src",
-                    (self.size, tokens, pack_heads, self.dim),
-                    qkv.dtype,
-                    qkv.device,
+                # Avoid caching a full BF16 staging pair for byte transport.
+                send_buf = (
+                    None
+                    if packed_mx
+                    else _a2a_staging_buffer(
+                        "usp_packed_qkv_src",
+                        (self.size, tokens, pack_heads, self.dim),
+                        qkv.dtype,
+                        qkv.device,
+                    )
                 )
-            projected = magi2_qkv_norm_rope_perm(
-                qkv,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                rope[0],
-                rope[1],
-                num_heads=self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.dim,
-                modality_ids=ids if self.q_norm.num_modality > 1 else None,
-                inv_perm=inv_perm,
-                num_modality=self.q_norm.num_modality,
-                q_eps=self.q_norm.eps,
-                k_eps=self.k_norm.eps,
-                pack_ulysses_world_size=self.size if pack_qkv else 1,
-                pack_out=send_buf,
-                cuda_order=ordered,
-            )
+            projected = None
+            # The packed Ulysses kernel writes directly into the send buffer.
+            if (
+                npu_fuse
+                and not pack_qkv
+                and inv_perm is None
+                and self.num_heads == 64
+                and self.num_kv_heads == 8
+            ):
+                projected = magi2_npu.try_norm_rope(qkv, self.q_norm, self.k_norm, rope)
+            if projected is None:
+                projected = magi2_qkv_norm_rope_perm(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    rope[0],
+                    rope[1],
+                    num_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.dim,
+                    modality_ids=ids if self.q_norm.num_modality > 1 else None,
+                    inv_perm=inv_perm,
+                    num_modality=self.q_norm.num_modality,
+                    q_eps=self.q_norm.eps,
+                    k_eps=self.k_norm.eps,
+                    pack_ulysses_world_size=self.size if pack_qkv else 1,
+                    pack_out=send_buf,
+                    cuda_order=ordered,
+                )
             del qkv
             if pack_qkv:
-                recv = _usp_all_to_all_single(projected, role="usp_packed_qkv_recv")
+                if packed_mx:
+                    wire = _mx_pack(projected)
+                    del projected
+                    received = _usp_all_to_all_single(wire)
+                    del wire
+                    recv = _mx_unpack(received, self.dim)
+                    del received
+                else:
+                    recv = _usp_all_to_all_single(projected, role="usp_packed_qkv_recv")
                 recv = recv.view(1, self.size * tokens, pack_heads, self.dim)
                 q = recv[:, :, :h_q_local, :]
                 k = recv[:, :, h_q_local : h_q_local + h_kv_local, :]
                 v = recv[:, :, h_q_local + h_kv_local :, :]
             else:
                 q, k, v = projected
+            del projected
         else:
             q, k, v = (
                 t.unflatten(-1, (-1, self.dim))
@@ -2881,13 +3930,53 @@ class _Attention(nn.Module):
             ).bfloat16()
             q, k, v = q[None], k[None], v[inv_perm][None]
 
+        if (
+            self.size == 1
+            and self.ring_size == 1
+            and fuse_gate
+            and not early_sigmoid
+            and request_allows("lossless")
+            and q.is_cuda
+            and not current_platform.is_rocm()
+            and not is_magi2_cuda_sol_selected()
+        ):
+            if self._asym_kv_capture is not None:
+                self._asym_kv_capture(k, v, 0, k.size(2))
+            q_valid, k_valid, v_valid = q[:, :valid], k[:, :valid], v[:, :valid]
+            self._ensure_impl(q.dtype, q.size(2), k.size(2))
+            out_valid, lse = self.impl.forward(
+                q_valid, k_valid, v_valid, return_softmax_lse=True
+            )
+            total_seqlen = q.size(1)
+            del q, k, v, q_valid, k_valid, v_valid
+            from sglang.kernels.ops.diffusion import magi2_sink_perm_head_gate
+
+            gated = magi2_sink_perm_head_gate(
+                out_valid,
+                lse,
+                self.sinks,
+                gate,
+                perm,
+                total_seqlen=total_seqlen,
+            )
+            del out_valid, lse, gate
+            return self._project_output(gated, ids)
+
         if pack_qkv or self.size == 1:
             out = self._attend(q, k, v, valid, **attn_kwargs)
             if pack_qkv:
-                out = _usp_all_to_all_single(
-                    out.view(self.size, tokens, h_q_local, self.dim),
-                    role="usp_output",
-                )
+                del q, k, v, recv
+                out = out.view(self.size, tokens, h_q_local, self.dim)
+                if packed_mx:
+                    wire = _mx_pack(out)
+                    del out
+                    received = _usp_all_to_all_single(wire)
+                    del wire
+                    out = _mx_unpack(received, self.dim)
+                    del received
+                    logger.info_once("[magi2] packed MXFP8 Ulysses executed")
+                else:
+                    out = _usp_all_to_all_single(out, role="usp_output")
         else:
 
             def compute_gate():
@@ -2939,18 +4028,42 @@ class _Dense(nn.Module):
         self.chunk_rows = 0
 
     def forward(self, x, ids):
-        if not self.chunk_rows or len(x) <= self.chunk_rows:
-            return self._forward_dense(x, ids)
-        out = torch.empty_like(x)
-        for start in range(0, len(x), self.chunk_rows):
-            sl = slice(start, start + self.chunk_rows)
-            out[sl] = self._forward_dense(x[sl], ids[sl] if ids.numel() > 1 else ids)
-        return out
-
-    def _forward_dense(self, x, ids):
-        x = _pre_norm(self.pre_norm, x, ids)
-        out = _swiglu_linear(self.down_proj, self.gate_up_proj(x, ids), ids)
+        chunk_rows = self.chunk_rows
+        if (
+            magi2_npu.is_npu_tensor(x)
+            and not torch.is_grad_enabled()
+            and self.gate_up_proj._npu_quant_scheme is not None
+            and self.down_proj._npu_quant_scheme is not None
+        ):
+            # Bound the 32768-wide gate/up temporary on Ascend.
+            chunk_rows = min(chunk_rows or 4096, 4096)
+        if (
+            not chunk_rows
+            and x.is_cuda
+            and len(x) > _LONG_SEQ_DENSE_CHUNK_ROWS
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and request_allows("lossless")
+        ):
+            chunk_rows = _LONG_SEQ_DENSE_CHUNK_ROWS
+        if not chunk_rows or len(x) <= chunk_rows:
+            out = self._forward_dense(x, ids)
+        else:
+            already_normed = _consume_fused_pre_norm(self.pre_norm, x)
+            out = torch.empty_like(x)
+            for start in range(0, len(x), chunk_rows):
+                end = min(start + chunk_rows, len(x))
+                out[start:end] = self._forward_dense(
+                    x[start:end],
+                    slice_modality_ids(ids, start, end),
+                    skip_pre_norm=already_normed,
+                )
         return self.tp_group.all_reduce(out) if self.tp_size > 1 else out
+
+    def _forward_dense(self, x, ids, *, skip_pre_norm: bool = False):
+        if not skip_pre_norm:
+            x = _pre_norm(self.pre_norm, x, ids)
+        return _swiglu_linear(self.down_proj, self.gate_up_proj(x, ids), ids)
 
 
 class _MoE(nn.Module):
@@ -3017,6 +4130,33 @@ class _MoE(nn.Module):
         nonvideo_spans: tuple[tuple[int, int], ...] | None = None,
     ):
         x = _pre_norm(self.pre_norm, x, ids)
+        if (
+            magi2_npu.is_npu_tensor(x)
+            and not torch.is_grad_enabled()
+            and self.split_linear._npu_quant_scheme == "mxfp8"
+            and ids is not None
+            and ids.numel() == len(x)
+        ):
+            # Align with existing HCCL chunks. Bound split, routed and auxiliary
+            # activations together without adding any all-to-all calls.
+            chunk = max(1, _NPU_MAX_OWNED_ROWS // self.moe_mlp.ep_size)
+            if len(x) > chunk:
+                return self._npu_chunked_moe(x, ids, chunk), None, None
+        return self._project_parts(x, ids, unchunked, video_prefix_len, nonvideo_spans)
+
+    def _npu_chunked_moe(self, x, ids, chunk):
+        result = torch.empty_like(x)
+        for start in range(0, len(x), chunk):
+            end = min(start + chunk, len(x))
+            tags = slice_modality_ids(ids, start, end)
+            merged, shared, specific = self._project_parts(
+                x[start:end], tags, False, 0, None
+            )
+            result[start:end].copy_(merged + (shared + specific))
+            del merged, shared, specific
+        return result
+
+    def _project_parts(self, x, ids, unchunked, video_prefix_len, nonvideo_spans):
         if self.tp_size > 1:
             token_count = len(x)
             x, ids = self._tp_token_shard(x, ids)
@@ -3037,7 +4177,7 @@ class _MoE(nn.Module):
             2048
             # NPU routing chunks the expanded tokens locally, after HCCL.
             if (
-                split.device.type != "npu"
+                not magi2_npu.is_npu_tensor(split)
                 and not unchunked
                 and not self.unchunked
                 and request_allows("high")
@@ -3182,13 +4322,33 @@ class _MoE(nn.Module):
 
 
 class _Block(nn.Module):
-    def __init__(self, cfg, index, group, size, rank):
+    def __init__(
+        self,
+        cfg,
+        index,
+        group,
+        size,
+        rank,
+        *,
+        ring_group=None,
+        ring_size: int = 1,
+        ring_rank: int = 0,
+    ):
         super().__init__()
         self.layer_idx = index
         modalities = 3 if index in cfg.mm_layers else 1
         self.mhc_attn = _HyperConnection(cfg, modalities)
         self.mhc_mlp = _HyperConnection(cfg, modalities)
-        self.attention = _Attention(cfg, modalities, size, rank, layer_idx=index)
+        self.attention = _Attention(
+            cfg,
+            modalities,
+            size,
+            rank,
+            layer_idx=index,
+            ring_group=ring_group,
+            ring_size=ring_size,
+            ring_rank=ring_rank,
+        )
         self.mlp = (
             _MoE(cfg, group) if index in cfg.moe_layers else _Dense(cfg, modalities)
         )
@@ -3207,6 +4367,7 @@ class _Block(nn.Module):
         *,
         reuse=False,
         video_prefix_len=0,
+        moe_video_prefix_len: int | None = None,
         sol_modality_valid=None,
         sol_force_mask_cache=None,
         global_unsorted=None,
@@ -3240,12 +4401,17 @@ class _Block(nn.Module):
                 attn_nonvideo_span,
                 reuse_streams=reuse,
             )
+            # Cache-DiT retains the block input, not the private attention result.
+            if magi2_npu.is_npu_tensor(hidden_states):
+                reuse = True
             if isinstance(self.mlp, _MoE):
                 return self.mhc_mlp(
                     hidden_states,
                     ids,
                     self.mlp,
-                    video_prefix_len,
+                    video_prefix_len
+                    if moe_video_prefix_len is None
+                    else moe_video_prefix_len,
                     moe_nonvideo_spans,
                     reuse_streams=reuse,
                 )
@@ -3299,6 +4465,7 @@ class _PackedLayout(msgspec.Struct, frozen=True):
     has_nonvideo: bool
     attn_nonvideo_span: tuple[int, int] | None
     moe_nonvideo_spans: tuple[tuple[int, int], ...] | None
+    moe_video_prefix_len: int = 0
 
 
 class _Magi2StepPlanMeta(msgspec.Struct, frozen=True):
@@ -3314,6 +4481,7 @@ class _Magi2StepPlanMeta(msgspec.Struct, frozen=True):
     audio_span: tuple[int, int] | None
     text_span: tuple[int, int] | None
     video_prefix_len: int = 0
+    moe_video_prefix_len: int = 0
     global_unsorted: bool = False
     has_nonvideo: bool = False
     attn_nonvideo_span: tuple[int, int] | None = None
@@ -3380,7 +4548,15 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         AttentionBackendEnum.ASCEND_SPARSE_ATTN,
     }
 
-    def __init__(self, config: Magi2BaseConfig, hf_config=None, *, ep_group=None):
+    def __init__(
+        self,
+        config: Magi2BaseConfig,
+        hf_config=None,
+        *,
+        ep_group=None,
+        ring_group=None,
+        sp_group=None,
+    ):
         super().__init__(config=config, hf_config=hf_config or {})
         self._bcg_owned_tensors: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
         cfg: Magi2BaseArchConfig = self.config
@@ -3388,12 +4564,42 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.num_attention_heads = cfg.num_attention_heads
         self.num_channels_latents = cfg.num_channels_latents
         self.group = ep_group
-        if _tp_group() is not None:
+        tp_group = _tp_group()
+        if tp_group is not None:
             from sglang.multimodal_gen.runtime.distributed import get_sp_group
 
             self.group = get_sp_group().ulysses_group
         self.size = dist.get_world_size(self.group) if self.group is not None else 1
         self.rank = dist.get_rank(self.group) if self.group is not None else 0
+        self.ring_group = ring_group
+        self.ring_size = (
+            dist.get_world_size(ring_group) if ring_group is not None else 1
+        )
+        self.ring_rank = dist.get_rank(ring_group) if ring_group is not None else 0
+        if tp_group is not None and self.ring_size > 1:
+            raise ValueError("MAGI-2 cannot combine TP > 1 with ring_degree > 1")
+        if self.ring_size > 1 and current_platform.is_npu():
+            raise ValueError("MAGI-2 does not support ring_degree > 1 on Ascend NPU")
+        self.sp_size = self.size * self.ring_size
+        self.sp_rank = self.ring_rank * self.size + self.rank
+        if self.ring_size == 1:
+            self.sp_group = self.group if sp_group is None else sp_group
+        elif sp_group is not None:
+            sp_ws = dist.get_world_size(sp_group)
+            sp_rk = dist.get_rank(sp_group)
+            if sp_ws != self.sp_size or sp_rk != self.sp_rank:
+                raise ValueError(
+                    "MAGI-2 sp_group layout must match ulysses-low order "
+                    f"(expected size={self.sp_size} rank={self.sp_rank}, "
+                    f"got size={sp_ws} rank={sp_rk})"
+                )
+            self.sp_group = sp_group
+        elif self.size == 1:
+            self.sp_group = ring_group
+        else:
+            raise ValueError(
+                "MAGI-2 requires sp_group when both ep_group and ring_group have size > 1"
+            )
         if cfg.num_query_groups % self.size:
             raise ValueError("MAGI-2 Ulysses size must divide the KV head count")
         width = cfg.hidden_size * cfg.num_stream
@@ -3416,12 +4622,23 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                     nn.Linear(width, dim, bias=False, dtype=torch.float32),
                 )
         self.blocks = nn.ModuleList(
-            _Block(cfg, i, ep_group, self.size, self.rank)
+            _Block(
+                cfg,
+                i,
+                ep_group,
+                self.size,
+                self.rank,
+                ring_group=self.ring_group,
+                ring_size=self.ring_size,
+                ring_rank=self.ring_rank,
+            )
             for i in range(cfg.num_layers)
         )
         self.sol_attn_stats = Magi2SolRuntimeStats()
         for block in self.blocks:
             block.attention._sol_stats = self.sol_attn_stats
+            if isinstance(block.mlp, _MoE):
+                block.mlp.moe_mlp.npu_shared_overlap = config.npu_shared_expert_overlap
         if envs.SGLANG_MAGI2_SM90_EP_DIRECT and self.size == 8:
             from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
 
@@ -3440,13 +4657,11 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.bands = freq_bands(self.config.rope_bands).to(self.bands.device)
 
     projection_pipeline = None
+    _expert_prefetch = None
+    _prefetched_cache_step = None
 
     def configure_projection_prefetch(self):
-        from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-            ProjectionPipeline,
-        )
-
-        self.projection_pipeline = ProjectionPipeline(
+        self.projection_pipeline = magi2_npu.ProjectionPipeline(
             self.blocks,
             self.group,
             self.rank,
@@ -3713,7 +4928,11 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             or hasattr(self, "_sglang_cache_dit_adapter")
         )
         return (
-            (torch.version.cuda is not None or torch.version.hip is not None)
+            (
+                torch.version.cuda is not None
+                or torch.version.hip is not None
+                or current_platform.is_npu()
+            )
             and self.config.num_stream == 4
             and not is_cached
         )
@@ -3791,7 +5010,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 "Invalid MAGI-2 packed latents, coordinates, modalities or time features"
             )
         total = modality.size(0)
-        if total % self.size or not 0 < valid <= total:
+        if total % self.sp_size or not 0 < valid <= total:
             raise ValueError("Expected a nonempty valid prefix padded to the SP size")
         if (
             coords.shape != (total, 10)
@@ -3802,16 +5021,25 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             raise ValueError(
                 "Invalid MAGI-2 packed latents, coordinates, modalities or time features"
             )
-        if self.size > 1:
+        if self.sp_size > 1:
             from sglang.multimodal_gen.runtime.distributed.parallel_state import (
                 get_sp_group,
+                model_parallel_is_initialized,
             )
 
-            if get_sp_group().ulysses_group is not self.group:
-                raise ValueError("MAGI-2 requires the same Ulysses and expert group")
+            if model_parallel_is_initialized():
+                sp = get_sp_group()
+                if self.size > 1 and sp.ulysses_group is not self.group:
+                    raise ValueError(
+                        "MAGI-2 requires the same Ulysses and expert group"
+                    )
+                if self.ring_size > 1 and sp.ring_group is not self.ring_group:
+                    raise ValueError("MAGI-2 ring_group must match the SP ring group")
+            elif self.size > 1:
+                get_sp_group()
 
-        count = total // self.size
-        start = self.rank * count
+        count = total // self.sp_size
+        start = self.sp_rank * count
         local = slice(start, start + count)
         ids = modality[local]
         text_mask = modality == MAGI2_MODALITY_TEXT
@@ -3820,7 +5048,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         # ranks that have no text and would otherwise miss a malformed suffix.
         # Also check global shard-sortedness so every rank constructs the same
         # SDMA verification signature (avoiding rank-local first-sight divergence).
-        shards = modality.view(self.size, count)
+        shards = modality.view(self.sp_size, count)
         shard_vid_counts_t = (shards == MAGI2_MODALITY_VIDEO).sum(dim=1)
         pad_all_text_t = (modality[valid:] == MAGI2_MODALITY_TEXT).all().to(torch.long)
         first_nonvid_t = (~valid_vid_mask).to(torch.int8).argmax().to(torch.long)
@@ -3875,17 +5103,40 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         elif first_vid and vid_trans == 2 and 0 < vid_count < valid:
             nv_start = int(first_nonvid)
             attn_nonvideo_span = (nv_start, nv_start + valid - int(vid_count))
+        # _MoE exchanges only within this Ring node's EP (= Ulysses) subgroup,
+        # covering global tokens [ring_rank * S_ring, (ring_rank + 1) * S_ring).
+        s_ring = self.size * count
+        node_lo = self.ring_rank * s_ring
+        node_hi = node_lo + s_ring
+        moe_video_prefix_len = 0
         moe_nonvideo_spans: tuple[tuple[int, int], ...] | None = None
-        if video_prefix_len == 0 and 0 < vid_count < valid:
+        if video_prefix_len > 0:
+            if node_lo < video_prefix_len < node_hi:
+                moe_video_prefix_len = video_prefix_len - node_lo
+            elif video_prefix_len <= node_lo and node_lo < valid:
+                # Entire Ring node lies in the non-video tail.
+                spans_list = []
+                for u in range(self.size):
+                    g = self.ring_rank * self.size + u
+                    pad_g = (
+                        max(0, (g + 1) * count - max(valid, g * count))
+                        if pad_all_text
+                        else 0
+                    )
+                    spans_list.append((0, count - pad_g))
+                if any(lo < hi for lo, hi in spans_list):
+                    moe_nonvideo_spans = tuple(spans_list)
+        elif 0 < vid_count < valid:
             spans_list = []
-            for r in range(self.size):
-                pad_r = (
-                    max(0, (r + 1) * count - max(valid, r * count))
+            for u in range(self.size):
+                g = self.ring_rank * self.size + u
+                pad_g = (
+                    max(0, (g + 1) * count - max(valid, g * count))
                     if pad_all_text
                     else 0
                 )
-                nv_hi = count - pad_r
-                nv_lo = min(int(shard_vid_counts[r]), nv_hi)
+                nv_hi = count - pad_g
+                nv_lo = min(int(shard_vid_counts[g]), nv_hi)
                 spans_list.append((nv_lo, nv_hi))
             if any(lo < hi for lo, hi in spans_list):
                 moe_nonvideo_spans = tuple(spans_list)
@@ -3901,6 +5152,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             has_nonvideo=int(vid_count) < valid,
             attn_nonvideo_span=attn_nonvideo_span,
             moe_nonvideo_spans=moe_nonvideo_spans,
+            moe_video_prefix_len=moe_video_prefix_len,
         )
 
     def prepare_step_plan(
@@ -4003,6 +5255,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             audio_span=audio_span,
             text_span=text_span,
             video_prefix_len=layout.video_prefix_len,
+            moe_video_prefix_len=layout.moe_video_prefix_len,
             global_unsorted=layout.global_unsorted,
             has_nonvideo=layout.has_nonvideo,
             attn_nonvideo_span=layout.attn_nonvideo_span,
@@ -4134,19 +5387,12 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             if span is not None:
                 lo, hi = span
                 if hi > lo:
-                    projected = proj(
-                        x_local[lo:hi, : proj.in_features].contiguous().float()
-                    )
-                    rows[lo:hi].copy_(projected)
-                    streams.append((name, slice(lo, hi)))
-                    del projected
+                    sl = slice(lo, hi)
+                    _project_pre_adapter(proj, x_local, rows, sl)
+                    streams.append((name, sl))
             elif idx is not None and idx.numel() > 0:
-                projected = proj(
-                    x_local[:, : proj.in_features].index_select(0, idx).float()
-                )
-                rows.index_copy_(0, idx, projected.bfloat16())
+                _project_pre_adapter(proj, x_local, rows, idx)
                 streams.append((name, idx))
-                del projected
 
         rows[:, : cfg.time_channel_dim] = time_features[local]
         register_modality_runs(sorted_ids, list(meta.modality_runs))
@@ -4200,12 +5446,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         for name, index in streams:
             proj = getattr(self.pre_adapter, name + "_embedder")
-            projected = proj(x[local][index, : proj.in_features].contiguous().float())
-            if unsorted:
-                rows[index] = projected.bfloat16()
-            else:
-                rows[index].copy_(projected)
-            del projected
+            _project_pre_adapter(proj, x[local], rows, index)
         rows[:, : cfg.time_channel_dim] = time_features[local]
         rope = _rope(coords[local], self.bands)
         # One projection per modality, including non-adjacent reference rows.
@@ -4256,6 +5497,11 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         and asymmetric Cache-DiT falls back to modality-split TaylorSeer.
         """
         del plan_step_phase
+        if self.ring_size > 1 and _is_exact_quality_request():
+            raise ValueError(
+                "MAGI-2 Ring Attention (ring_degree > 1) does not support "
+                "quality='exact'; use quality='lossless' or quality='high'."
+            )
         # BCG keeps tensors as top-level arguments for readonly input tracking.
         if step_plan is None and plan_meta is not None:
             if (
@@ -4304,7 +5550,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                     "Invalid MAGI-2 packed latents, coordinates, modalities or time features"
                 )
             cfg = self.config
-            if total % self.size or not 0 < valid <= total:
+            if total % self.sp_size or not 0 < valid <= total:
                 raise ValueError(
                     "Expected a nonempty valid prefix padded to the SP size"
                 )
@@ -4349,30 +5595,45 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 perm=perm,
                 inv_perm=inv_perm,
                 bands=self.bands,
-                group=self.group,
-                size=self.size,
-                rank=self.rank,
+                group=self.sp_group,
+                size=self.sp_size,
+                rank=self.sp_rank,
                 rope_fn=_rope,
             )
         try:
-            for block in self.blocks:
-                hidden = block(
-                    hidden,
-                    sorted_ids,
-                    rope,
-                    valid,
-                    perm,
-                    inv_perm,
-                    reuse=reuse_streams,
-                    video_prefix_len=layout.video_prefix_len,
-                    sol_modality_valid=sol_modality_valid,
-                    sol_force_mask_cache=sol_force_mask_cache,
-                    global_unsorted=layout.global_unsorted,
-                    force_dense_video_ranges=sol_anchor_ranges,
-                    has_nonvideo=layout.has_nonvideo,
-                    attn_nonvideo_span=layout.attn_nonvideo_span,
-                    moe_nonvideo_spans=layout.moe_nonvideo_spans,
-                )
+            prefetch = self._expert_prefetch
+            with (
+                prefetch.run(x.device)
+                if prefetch is not None
+                and x.is_cuda
+                and not torch.compiler.is_compiling()
+                and not _is_graph_mode()
+                else nullcontext()
+            ):
+                blocks = self.blocks
+                if self._prefetched_cache_step is not None:
+                    # Cache-DiT wraps the whole stack in one block during forward.
+                    (cached,) = blocks
+                    blocks = (partial(self._prefetched_cache_step, cached),)
+                for block in blocks:
+                    hidden = block(
+                        hidden,
+                        sorted_ids,
+                        rope,
+                        valid,
+                        perm,
+                        inv_perm,
+                        reuse=reuse_streams,
+                        video_prefix_len=layout.video_prefix_len,
+                        moe_video_prefix_len=layout.moe_video_prefix_len,
+                        sol_modality_valid=sol_modality_valid,
+                        sol_force_mask_cache=sol_force_mask_cache,
+                        global_unsorted=layout.global_unsorted,
+                        force_dense_video_ranges=sol_anchor_ranges,
+                        has_nonvideo=layout.has_nonvideo,
+                        attn_nonvideo_span=layout.attn_nonvideo_span,
+                        moe_nonvideo_spans=layout.moe_nonvideo_spans,
+                    )
         finally:
             if asym_ctrl is not None:
                 asym_ctrl.end_forward()
@@ -4383,20 +5644,11 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         for name, index in streams:
             proj = getattr(self.post_adapter, "final_linear_" + name)
             # Plans supply slices or integer indices, direct requests use slices or masks.
-            if isinstance(index, slice) or index.dtype == torch.bool:
-                out[index, : proj.out_features] = proj(_rms(flat_hidden[index]))
-            else:
-                vals = proj(_rms(flat_hidden.index_select(0, index)))
-                dst = (
-                    out
-                    if proj.out_features == channels
-                    else out[:, : proj.out_features]
-                )
-                dst.index_copy_(0, index, vals)
-        if self.size == 1:
+            _project_post_adapter(proj, flat_hidden, out, index, channels)
+        if self.sp_size == 1:
             return out
         full = out.new_empty(total, channels)
-        dist.all_gather_into_tensor(full, out, group=self.group)
+        dist.all_gather_into_tensor(full, out, group=self.sp_group)
         return full
 
 
