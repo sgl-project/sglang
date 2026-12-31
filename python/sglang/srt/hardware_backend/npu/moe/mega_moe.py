@@ -601,50 +601,11 @@ def _mask_cache_for_current_forward() -> Optional[dict]:
     return _MASK_CACHE
 
 
-def get_image_mask(
-    rows: int,
-    input_ids: torch.Tensor,
-    image_token_id: int,
-    *,
-    skip_text_only: bool = False,
-) -> Optional[torch.Tensor]:
-    cache = None if torch.compiler.is_compiling() else _mask_cache_for_current_forward()
-    if cache is None:
-        return input_ids[:rows] == image_token_id
-
-    if skip_text_only:
-        from sglang.srt.model_executor.runner_utils.prefill_graph import (
-            is_in_prefill_graph_scope,
-        )
-
-        # Replay can change image positions. Only eager CANN may skip a gate.
-        skip_text_only = not _MASK_CACHE_CAPTURING and not is_in_prefill_graph_scope()
-
-    # Attention TP recreates the same view each layer. Key by slice and keep
-    # its storage alive so another allocation cannot reuse the address.
-    key = (
-        "image",
-        input_ids.untyped_storage(),
-        input_ids.storage_offset(),
-        input_ids.stride(),
-        input_ids.dtype,
-        rows,
-        image_token_id,
-        skip_text_only,
-    )
-    if key not in cache:
-        mask = input_ids[:rows] == image_token_id
-        cache[key] = None if skip_text_only and not mask.any().item() else mask
-    return cache[key]
-
-
 def mega_gate_row_masks(moe, rows, bound, image_input_ids, device, forward_batch):
-    valid = image = None
+    valid = None
     if bound is not None:
         valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
-    if image_input_ids is not None:
-        image = get_image_mask(rows, image_input_ids, moe.config.image_token_id)
-    return valid, image
+    return valid, None
 
 
 def _get_active_mask(

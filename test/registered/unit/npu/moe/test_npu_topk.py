@@ -1,5 +1,6 @@
 """Unit tests for sglang.srt.hardware_backend.npu.moe.topk."""
 
+import types
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -14,7 +15,22 @@ from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=8, suite="extra-a-test-npu")
 
-maybe_stub_modules("sgl_kernel_npu")
+# sgl_kernel_npu has no CPU wheel; the ops used by this module are mocked below.
+_sgl_kernel_npu = types.ModuleType("sgl_kernel_npu")
+_sgl_kernel_npu_operators = types.ModuleType("sgl_kernel_npu.operators")
+_moe_ops = types.ModuleType("sgl_kernel_npu.operators.moe")
+setattr(_moe_ops, "moe_gating_top_k", MagicMock())
+_norm_ops = types.ModuleType("sgl_kernel_npu.operators.norm")
+setattr(_norm_ops, "l1_norm", MagicMock())
+maybe_stub_modules(
+    "sgl_kernel_npu",
+    modules={
+        "sgl_kernel_npu": _sgl_kernel_npu,
+        "sgl_kernel_npu.operators": _sgl_kernel_npu_operators,
+        "sgl_kernel_npu.operators.moe": _moe_ops,
+        "sgl_kernel_npu.operators.norm": _norm_ops,
+    },
+)
 
 from sglang.srt.hardware_backend.npu.moe import topk as npu_topk  # noqa: E402
 
@@ -70,91 +86,6 @@ class TestFusedTopkSqrtSoftplus(CustomTestCase):
         self.assertEqual(kwargs["routed_scaling_factor"], 2.5)
         self.assertEqual(kwargs["bias"].dtype, torch.float32)
         self.assertEqual(finalize.call_args.kwargs["topk_weights"].dtype, torch.float32)
-
-    def test_visual_bias_is_independent_of_batch_composition(self):
-        """The same model IDs must route identically alone and in mixed batches."""
-        from sglang.srt.layers.moe.topk import TopK
-        from sglang.srt.model_executor.forward_context import (
-            ForwardContext,
-            forward_context,
-        )
-        from sglang.srt.model_executor.forward_mode import ForwardMode
-        from sglang.srt.model_executor.runner_utils.prefill_graph import (
-            prefill_graph_scope,
-        )
-        from sglang.srt.models import deepseek_v2
-
-        config = _cfg(
-            scoring_func="sqrtsoftplus",
-            correction_bias=torch.tensor([4.0, 3.0, 0.0, 0.0]),
-            allow_routed_experts_capture=False,
-            custom_routing_function=None,
-        )
-
-        def gate(*, x, bias, k, **kwargs):
-            ids = (x + bias).topk(k).indices
-            return torch.full_like(ids, 0.5, dtype=torch.float32), ids.int(), None
-
-        router = SimpleNamespace(
-            layer_id=0,
-            topk_config=config,
-            _resolve_routing_inputs=lambda count, info: (torch.tensor(2), None),
-        )
-
-        # Exercise the model fallback so dropping image_inputs at the caller
-        # cannot silently route image rows with the text bias.
-        projection = MagicMock(side_effect=lambda x, **kw: x)
-        projection.e_score_correction_bias_vl = config.correction_bias.flip(0)
-        moe = SimpleNamespace(
-            _fuse_shared_experts_inside_sbo=False,
-            moe_a2a_backend=SimpleNamespace(is_ascend_ops=lambda: True),
-            mega_gate_supported=False,
-            gate=projection,
-            is_hash=False,
-            num_fused_shared_experts=1,
-            config=SimpleNamespace(image_token_id=99),
-            topk=lambda *a, **kw: TopK.forward_npu(router, *a, **kw),
-            experts=lambda hidden_states, topk_output: topk_output,
-            routed_scaling_factor=1.0,
-            routed_scaling_factor_fused_in_topk=True,
-        )
-        batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
-
-        def route(ids):
-            return deepseek_v2.DeepseekV2MoE.forward_deepep(
-                moe, torch.zeros(len(ids), 4), batch, ids
-            )
-
-        ids = torch.tensor([7, 7, 7])
-        with (
-            patch.object(deepseek_v2, "_is_npu", True),
-            patch.object(deepseek_v2, "npu_topk", npu_topk, create=True),
-            patch.object(npu_topk, "moe_gating_top_k", side_effect=gate) as op,
-            get_context().override_server_args(expert_distribution_recorder_mode=None),
-            get_forward().scoped(npu_moe_valid_topk_ids=False),
-        ):
-            with forward_context(
-                ForwardContext(attn_backend=None, moe_num_token_non_padded=lambda: None)
-            ):
-                text = route(ids)
-                self.assertTrue(get_forward().npu_moe_valid_topk_ids)
-                self.assertEqual(op.call_count, 1)
-                with prefill_graph_scope(full_graph=False):
-                    route(ids)
-            ids[1] = 99
-            with forward_context(
-                ForwardContext(attn_backend=None, moe_num_token_non_padded=lambda: None)
-            ):
-                mixed = route(ids)
-            self.assertEqual(mixed.topk_ids.tolist(), [[0, 1], [3, 2], [0, 1]])
-            self.assertEqual(op.call_count, 5)
-            self.assertEqual(
-                mixed.topk_weights.tolist(), [[0.5, 0.5], [0.5, 0.5], [0, 0]]
-            )
-            torch.testing.assert_close(text.topk_ids[0], mixed.topk_ids[0])
-            torch.testing.assert_close(
-                route(torch.tensor([99])).topk_ids[0], mixed.topk_ids[1]
-            )
 
 
 class TestFusedTopkGroupedPath(CustomTestCase):

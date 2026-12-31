@@ -1894,8 +1894,7 @@ class DeepseekV2MoE(nn.Module):
 
         if hidden_states.shape[0] > 0:
             topk_output = None
-            use_ascend_ops = _is_npu and self.moe_a2a_backend.is_ascend_ops()
-            if use_ascend_ops:
+            if _is_npu and self.moe_a2a_backend.is_ascend_ops():
                 topk_output = npu_topk.try_mega_gate(
                     self, hidden_states, input_ids_global, forward_batch
                 )
@@ -1921,14 +1920,11 @@ class DeepseekV2MoE(nn.Module):
             topk_output = self.topk.empty_topk_output(hidden_states.device)
 
         if topk_output is None:
-            if self.is_hash:
-                topk_kwargs = {"input_ids": input_ids_global}
-            elif use_ascend_ops:
-                topk_kwargs = npu_topk.visual_topk_kwargs(
-                    self, input_ids_global, forward_batch
-                )
-            else:
-                topk_kwargs = {}
+            topk_kwargs = (
+                {"input_ids": input_ids_global}
+                if getattr(self, "is_hash", False)
+                else {}
+            )
             topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
 
         if sbo_overlap_dispatch_flag:
