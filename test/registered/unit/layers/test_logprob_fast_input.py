@@ -1,6 +1,6 @@
 """Fast input-logprob path must match the log-softmax reference.
 
-The fast path (SGLANG_ENABLE_FAST_INPUT_LOGPROBS) computes token / top-k /
+The fast path computes token / top-k /
 token-ids logprobs directly from logits with a per-row logsumexp normalizer,
 never materializing the full-vocab log-softmax. Same math, so results must
 agree with the reference path to floating-point tolerance, with identical
@@ -19,11 +19,10 @@ from sglang.srt.layers.logprob_processor import (
     get_token_ids_logprobs_chunk,
 )
 from sglang.srt.utils.device import is_pin_memory_available
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, cuda_sync_error
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 VOCAB = 11
@@ -85,8 +84,7 @@ def _build_batch(seq_specs, dtype, vocab=VOCAB):
 
 def _run(proc, batch, fast, chunk_size):
     pruned_states, sample_indices, input_logprob_indices, t2s, metadata = batch
-    proc.enable_logprobs_chunk = chunk_size is not None
-    proc.logprobs_chunk_size = chunk_size if chunk_size is not None else 10**9
+    proc.logprobs_chunk_size = chunk_size or 0
     proc.enable_fast_input_logprobs = fast
 
     def get_logits_fn(states, lm_head, logits_metadata, **kwargs):
@@ -127,20 +125,6 @@ def _flatten(nested):
 def _shape_of(nested):
     if isinstance(nested, list):
         return [_shape_of(item) for item in nested]
-    return None
-
-
-def _sync_error(fn):
-    """The RuntimeError torch raises if `fn` synchronizes, or None."""
-    torch.cuda.synchronize()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
-        fn()
-    except RuntimeError as exc:
-        return exc
-    finally:
-        torch.cuda.set_sync_debug_mode("default")
-        torch.cuda.synchronize()
     return None
 
 
@@ -524,7 +508,7 @@ class TestFastInputLogprobs(CustomTestCase):
         if not is_pin_memory_available("cuda"):
             self.skipTest("without pinned memory the copy stays pageable")
         if (
-            _sync_error(lambda: torch.tensor([1], dtype=torch.int64, device="cuda"))
+            cuda_sync_error(lambda: torch.tensor([1], dtype=torch.int64, device="cuda"))
             is None
         ):
             self.skipTest("sync debug mode does not flag a pageable H2D copy here")
@@ -554,7 +538,7 @@ class TestFastInputLogprobs(CustomTestCase):
 
                 # Warm up: the first pinned-pool allocation can synchronize.
                 read()
-                self.assertIsNone(_sync_error(read))
+                self.assertIsNone(cuda_sync_error(read))
                 (first,), none, (last,) = vals
                 torch.testing.assert_close(
                     first, truth[0:2, [0, 3]].cpu(), rtol=1e-5, atol=1e-5

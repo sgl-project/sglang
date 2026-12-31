@@ -5,7 +5,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 import sys
 import threading
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -20,6 +20,8 @@ from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.disaggregation.utils import MetadataBuffers
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
+from sglang.test.mooncake_utils import attach_mooncake_transport
+from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
 HV1_TV1 = WireVersion(header_ver=1, transport_ver=1)
@@ -53,7 +55,6 @@ def decode_manager(manager_class, aux_ptrs, aux_lens):
                 kv_data_ptrs=[0x1000],
                 kv_data_lens=[256],
                 kv_item_lens=[16],
-                kv_data_mem_kinds=["VRAM"],
                 dsa_kv_format=None,
                 kv_layer_ids=[7],
                 aux_data_ptrs=aux_ptrs,
@@ -76,13 +77,27 @@ def decode_manager(manager_class, aux_ptrs, aux_lens):
             self.rank_port = 7000
             self.attn_tp_size = 1
             self.dcp_size, self.dcp_rank = 1, 0
-            self.get_session_id = lambda: "10.0.0.2:16000"
-            self.transport = SimpleNamespace(
-                agent_name="decode", agent_metadata=b"agent"
-            )
             self.wire_codec = wire_codec(manager_class)
 
-    return Decode()
+    decode = Decode()
+    if manager_class is MooncakeKVManager:
+        attach = attach_mooncake_transport
+        engine = Mock(get_session_id=Mock(return_value="10.0.0.2:16000"))
+        peers = {"sessions": ()}
+    else:
+        attach = attach_nixl_transport
+        engine = Mock(get_agent_metadata=Mock(return_value=b"agent"))
+        engine.name = "decode"
+        peers = {}
+    attach(
+        decode,
+        engine,
+        kv=decode.kv_args.kv_data_ptrs,
+        aux=decode.kv_args.aux_data_ptrs,
+        state=decode.kv_args.state_data_ptrs,
+        **peers,
+    )
+    return decode
 
 
 def prefill_manager(manager_class, aux_ptrs, aux_lens, copies):
@@ -141,9 +156,11 @@ def register(manager, prefill_aux_lens, version=LEGACY_WIRE):
     return frames
 
 
-def peer_keys(dst_aux_ptrs):
+def peer(info):
+    """The registered decode as a send path of prefill reads it."""
     return SimpleNamespace(
-        keys=SimpleNamespace(aux=[("decode", i) for i in dst_aux_ptrs])
+        keys=SimpleNamespace(aux=[("decode", key) for key in info.keys.aux]),
+        layout=info.layout,
     )
 
 
@@ -185,21 +202,15 @@ class TestDefaultLayoutAuxRowStride(CustomTestCase):
                     MooncakeKVManager, self.prefill_ptrs, self.prefill_lens, copies
                 )
                 info = prefill._parse_prefill_inbound(frames)
-                self.assertEqual(info.dst_aux_item_lens, self.decode_lens)
-                prefill.validate_aux_buffers(info.dst_aux_ptrs, info.dst_aux_item_lens)
-                prefill._peers = {
-                    info.mooncake_session_id: peer_keys(info.dst_aux_ptrs)
-                }
-                req = SimpleNamespace(
-                    mooncake_session_id=info.mooncake_session_id,
-                    dst_aux_index=DECODE_SLOT,
+                self.assertEqual(info.layout.aux_item_lens, self.decode_lens)
+                prefill.validate_aux_buffers_by_count(
+                    len(info.keys.aux), info.layout.aux_item_lens
                 )
+                req = SimpleNamespace(dst_aux_index=DECODE_SLOT)
                 with patch.object(
                     envs.SGLANG_MOONCAKE_SEND_AUX_TCP, "get", return_value=False
                 ):
-                    prefill.send_aux(
-                        req, PREFILL_SLOT, info.dst_aux_ptrs, info.dst_aux_item_lens
-                    )
+                    prefill.send_aux(req, peer(info), PREFILL_SLOT)
                 self.assert_rows_at_decode_stride(copies)
 
     def test_nixl_prefill_writes_each_row_at_decode_stride(self):
@@ -214,15 +225,8 @@ class TestDefaultLayoutAuxRowStride(CustomTestCase):
                     NixlKVManager, self.prefill_ptrs, self.prefill_lens, copies
                 )
                 info = prefill._parse_prefill_inbound(frames)
-                self.assertEqual(info.dst_aux_item_lens, self.decode_lens)
-                prefill._peers = {"decode": peer_keys(info.dst_aux_ptrs)}
-                prefill.send_aux(
-                    "decode",
-                    PREFILL_SLOT,
-                    info.dst_aux_ptrs,
-                    info.dst_aux_item_lens,
-                    DECODE_SLOT,
-                )
+                self.assertEqual(info.layout.aux_item_lens, self.decode_lens)
+                prefill.send_aux(peer(info), PREFILL_SLOT, DECODE_SLOT)
                 self.assert_rows_at_decode_stride(copies)
 
     def test_decode_sends_no_sizes_to_a_prefill_that_publishes_none(self):
@@ -238,7 +242,7 @@ class TestDefaultLayoutAuxRowStride(CustomTestCase):
                     manager_class, self.decode_ptrs, self.decode_lens
                 )
                 info = parse(register(decode, None))
-                self.assertIsNone(info.dst_aux_item_lens)
+                self.assertIsNone(info.layout.aux_item_lens)
 
 
 if __name__ == "__main__":

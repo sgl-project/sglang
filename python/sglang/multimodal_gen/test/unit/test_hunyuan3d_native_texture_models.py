@@ -17,6 +17,8 @@ from sglang.multimodal_gen.configs.models.vaes.stable_diffusion import (
 from sglang.multimodal_gen.configs.pipeline_configs.hunyuan3d import (
     Hunyuan3D2PipelineConfig,
 )
+from sglang.multimodal_gen.runtime.geometry import mesh as mesh3d_utils
+from sglang.multimodal_gen.runtime.geometry.mesh import mesh_simplify
 from sglang.multimodal_gen.runtime.models.dits.hunyuan3d_paint import (
     Hunyuan3DPaintUNet,
 )
@@ -36,8 +38,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hunyuan3d.shape import (
     Hunyuan3DShapeSaveStage,
 )
-from sglang.multimodal_gen.runtime.utils import mesh3d_utils
-from sglang.multimodal_gen.runtime.utils.mesh3d_utils import mesh_simplify
 
 
 def _reference_qem_vertex_quadrics(v: np.ndarray, f: np.ndarray) -> np.ndarray:
@@ -264,7 +264,7 @@ class TestHunyuan3DPaintRemesh(unittest.TestCase):
         stage.config = Hunyuan3D2PipelineConfig(paint_use_remesh=use_remesh)
         mesh = trimesh.creation.icosphere(subdivisions=6)  # 81,920 faces
         with patch(
-            "sglang.multimodal_gen.runtime.utils.mesh3d_utils.mesh_uv_wrap",
+            "sglang.multimodal_gen.runtime.geometry.mesh.mesh_uv_wrap",
             side_effect=lambda m: m,
         ):
             return stage._unwrap_mesh(mesh)

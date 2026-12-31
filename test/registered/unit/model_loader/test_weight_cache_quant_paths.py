@@ -35,7 +35,9 @@ from sglang.srt.model_loader import loader as loader_mod
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.weight_cache import daemon as daemon_mod
-from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
+from sglang.srt.weight_cache.protocol import UnsupportedQuantForIPCError
+from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
+from sglang.srt.weight_cache.sources.local_daemon import LocalDaemonSource
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -205,11 +207,14 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
                     loader = loader_mod.get_model_loader(
                         load_config=load_config, model_config=model_config
                     )
-                    self.assertIsInstance(loader, WeightCacheModelLoader)
-                    self.assertEqual(loader.weight_cache_mode, mode)
-                    self.assertEqual(loader._fallback_load_format, LoadFormat.AUTO)
+                    self.assertIsInstance(loader, WeightSnapshotLoader)
+                    self.assertIsInstance(loader.sources[0], LocalDaemonSource)
+                    self.assertEqual(loader.load_config.weight_cache_mode, mode)
                     self.assertEqual(
-                        loader.socket_path, load_config.weight_cache_socket
+                        loader.load_config.fallback_load_format, LoadFormat.AUTO
+                    )
+                    self.assertEqual(
+                        loader.sources[0].socket_path, load_config.weight_cache_socket
                     )
                 # From disk (a daemon, or an engine without the weight cache)
                 # the checkpoint still takes ModelOptModelLoader.
@@ -219,44 +224,36 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
                 )
                 self.assertIs(type(disk), loader_mod.ModelOptModelLoader)
 
-    def test_nothing_modelopt_specific_is_skipped(self):
-        """A client bypasses ModelOptModelLoader, so for a pre-quantized
-        checkpoint that loader must stay DefaultModelLoader.load_model, which
-        the client's disk fallback runs."""
+    def test_modelopt_checkpoint_dispatch_and_ipc_admission(self):
+        """The raw fallback preserves ModelOpt dispatch. An unsupported IPC
+        layout must still fail before probing even an absent socket."""
         device_config = DeviceConfig("cpu")
-        for case, path, model_config, _ in self._model_configs():
+        for case, _, model_config, _ in self._model_configs():
             with self.subTest(checkpoint=case):
+                client = loader_mod.get_model_loader(
+                    _engine_load_config("client"), model_config
+                )
+                with self.assertRaises(UnsupportedQuantForIPCError):
+                    client.load_model(
+                        model_config=model_config, device_config=device_config
+                    )
                 calls = []
 
                 def default_load(loader, *, model_config, device_config):
                     calls.append((type(loader), loader.load_config.load_format))
-                    return "model"
+                    return torch.nn.Identity()
 
                 with mock.patch.object(
                     loader_mod.DefaultModelLoader, "load_model", default_load
                 ):
-                    modelopt = loader_mod.ModelOptModelLoader(
-                        LoadConfig(load_format="auto")
-                    )
-                    self.assertEqual(
-                        modelopt.load_model(
-                            model_config=model_config, device_config=device_config
-                        ),
-                        "model",
-                    )
-                    client = loader_mod.get_model_loader(
-                        load_config=_engine_load_config("client"),
+                    client._load_raw(
                         model_config=model_config,
-                    )
-                    self.assertEqual(
-                        client._fallback_load(model_config, device_config), "model"
+                        device_config=device_config,
+                        spec=None,
+                        raw_only=None,
                     )
                 self.assertEqual(
-                    calls,
-                    [
-                        (loader_mod.ModelOptModelLoader, LoadFormat.AUTO),
-                        (loader_mod.DefaultModelLoader, LoadFormat.AUTO),
-                    ],
+                    calls, [(loader_mod.ModelOptModelLoader, LoadFormat.AUTO)]
                 )
 
     def test_modelopt_quantization_at_load_is_refused(self):
@@ -312,7 +309,7 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
             loader_mod.get_model_loader(
                 load_config=_engine_load_config("client"), model_config=online
             ),
-            WeightCacheModelLoader,
+            WeightSnapshotLoader,
         )
         # Unquantized: unchanged.
         self.assertIsInstance(
@@ -320,7 +317,7 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
                 load_config=_engine_load_config("client"),
                 model_config=ModelConfig(model_path=plain),
             ),
-            WeightCacheModelLoader,
+            WeightSnapshotLoader,
         )
 
 

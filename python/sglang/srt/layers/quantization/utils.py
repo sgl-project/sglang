@@ -14,6 +14,7 @@ import numpy
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+from sglang.srt.layers.utils.common import set_weight_attrs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -58,6 +59,25 @@ def _module_path_match(ignored: str, prefix: str) -> bool:
     if prefix.startswith(ignored + "."):
         return True
     return ("." + ignored + ".") in ("." + prefix + ".")
+
+
+def is_equal_or_regex_match(
+    value: str, target: str, check_contains: bool = False
+) -> bool:
+    """Checks whether a value is exactly equal or a regex match for target
+    if target starts with 're:'. If check_contains is set to True,
+    additionally checks if the target string is contained within the value.
+    """
+    if target.startswith("re:"):
+        pattern = target[3:]
+        if re.match(pattern, value):
+            return True
+    elif check_contains:
+        if target.lower() in value.lower():
+            return True
+    elif target == value:
+        return True
+    return False
 
 
 # Known fused-linear -> shard names. Used as a fallback when the quant
@@ -167,9 +187,12 @@ def is_layer_skipped(
 
 
 def per_tensor_dequantize(
-    tensor: torch.Tensor, inv_scale: Union[float, torch.Tensor]
+    tensor: torch.Tensor,
+    inv_scale: Union[float, torch.Tensor],
+    *,
+    dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
-    fake_qweight = tensor.to(torch.float16)
+    fake_qweight = tensor.to(dtype)
     dq_weight = fake_qweight * inv_scale
     return dq_weight
 
@@ -224,10 +247,13 @@ def requantize_with_max_scale(
 
     # If unfused checkpoint, need requanize with the single scale.
     if unfused_module_in_checkpoint:
+        dequant_dtype = torch.float32 if weight.is_cpu else torch.float16
         start = 0
         for idx, logical_width in enumerate(logical_widths):
             end = start + logical_width
-            weight_dq = per_tensor_dequantize(weight[start:end, :], weight_scale[idx])
+            weight_dq = per_tensor_dequantize(
+                weight[start:end, :], weight_scale[idx], dtype=dequant_dtype
+            )
             weight[start:end, :], _ = scaled_fp8_quant(weight_dq, max_w_scale)
             start = end
 
@@ -957,3 +983,65 @@ def prepare_static_weights_for_trtllm_fp4_moe(
         gemm2_weights_fp4_shuffled,
         gemm2_scales_fp4_shuffled,
     )
+
+
+def register_w8a8_moe_weights(
+    layer: torch.nn.Module,
+    num_experts: int,
+    hidden_size: int,
+    intermediate_size_per_partition: int,
+    weight_dtype: torch.dtype,
+    extra_weight_attrs: dict,
+) -> None:
+    """Register channelwise expert scales and dynamic input slots for W8A8."""
+    from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
+
+    w13_weight = torch.nn.Parameter(
+        torch.empty(
+            num_experts,
+            2 * intermediate_size_per_partition,
+            hidden_size,
+            dtype=weight_dtype,
+        ),
+        requires_grad=False,
+    )
+    layer.register_parameter("w13_weight", w13_weight)
+    set_weight_attrs(w13_weight, extra_weight_attrs)
+
+    w2_weight = torch.nn.Parameter(
+        torch.empty(
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            dtype=weight_dtype,
+        ),
+        requires_grad=False,
+    )
+    layer.register_parameter("w2_weight", w2_weight)
+    set_weight_attrs(w2_weight, extra_weight_attrs)
+
+    w13_weight_scale = torch.nn.Parameter(
+        torch.ones(
+            num_experts, 2 * intermediate_size_per_partition, 1, dtype=torch.float32
+        ),
+        requires_grad=False,
+    )
+    w2_weight_scale = torch.nn.Parameter(
+        torch.ones(num_experts, hidden_size, 1, dtype=torch.float32),
+        requires_grad=False,
+    )
+    layer.register_parameter("w13_weight_scale", w13_weight_scale)
+    layer.register_parameter("w2_weight_scale", w2_weight_scale)
+
+    extra_weight_attrs.update(
+        {"quant_method": FusedMoeWeightScaleSupported.CHANNEL.value}
+    )
+
+    set_weight_attrs(w13_weight_scale, extra_weight_attrs)
+    set_weight_attrs(w2_weight_scale, extra_weight_attrs)
+
+    w13_input_scale = None
+    layer.register_parameter("w13_input_scale", w13_input_scale)
+
+    w2_input_scale = None
+    layer.register_parameter("w2_input_scale", w2_input_scale)
