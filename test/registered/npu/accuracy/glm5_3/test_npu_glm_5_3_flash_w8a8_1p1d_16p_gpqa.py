@@ -19,7 +19,7 @@ from sglang.test.ascend.test_ascend_utils import (
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(
-    est_time=4800,
+    est_time=9000,
     suite="",
     nightly=True,
     disabled="accuracy testcase",
@@ -231,7 +231,9 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_GPQA(TestNpuAccuracyMultiNodePdSepTestCa
 
     # Run evalscope only once (no retry on accuracy miss)
     max_retries = 1
-    accuracy = 0.912
+    # GPQA-Diamond baseline from the vLLM Ascend PD-disaggregation accuracy table
+    # for the A3 series (950DT reports 91.2).
+    accuracy = 0.899
     datasets = ["gpqa_diamond"]
     # Weekday nightly overrides this to gsm8k (baseline is provisional).
     dataset_baselines = {
@@ -245,10 +247,11 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_GPQA(TestNpuAccuracyMultiNodePdSepTestCa
         "gsm8k": {"filters": {"remove_until": "</think>"}},
     }
     eval_batch_size = 16
+    # Sampling aligned with the vLLM Ascend GPQA generation_kwargs.
     generation_config = {
-        "max_tokens": 120000,
-        "temperature": 1,
-        "top_p": 1,
+        "max_tokens": 131072,
+        "temperature": 1.0,
+        "top_p": 0.95,
         "extra_body": {"chat_template_kwargs": {"thinking": True}},
     }
 

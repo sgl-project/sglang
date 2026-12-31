@@ -15,7 +15,12 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import (
+    KV_CANARY_STATE_TYPES,
+    KVArgs,
+    KVPoll,
+    StateType,
+)
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -94,7 +99,7 @@ from sglang.srt.disaggregation.transport.base import (
     Status,
 )
 from sglang.srt.disaggregation.utils import (
-    align_window_tails,
+    align_state_indices,
     allows_dst_elision,
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
@@ -103,6 +108,7 @@ from sglang.srt.disaggregation.utils import (
     first_kv_item_len,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
+    should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
 )
 from sglang.srt.environ import envs
@@ -149,6 +155,20 @@ _PREPARED_STATE_TYPES = frozenset(
         StateType.BLOCK_SCALE_SWA,
         StateType.MINIMAX_INDEX_K,
         StateType.MINIMAX_DENSE_KV,
+        *KV_CANARY_STATE_TYPES,
+    )
+)
+# Sent page by page on the generic path, each entry paired with its peer's.
+_GENERIC_STATE_TYPES = frozenset(
+    (
+        StateType.SWA,
+        StateType.BLOCK_SCALE,
+        StateType.BLOCK_SCALE_SWA,
+        StateType.QSA_PENDING,
+        StateType.QSA_COMPRESSED,
+        StateType.SWA_RING,
+        StateType.DSV4_REQUEST_STATE,
+        *KV_CANARY_STATE_TYPES,
     )
 )
 # Flat per-entry layout on the generic path even on an MHA backend.
@@ -160,6 +180,7 @@ _FLAT_STATE_TYPES = frozenset(
         StateType.QSA_COMPRESSED,
         StateType.MINIMAX_INDEX_K,
         StateType.MINIMAX_DENSE_KV,
+        *KV_CANARY_STATE_TYPES,
     )
 )
 
@@ -616,9 +637,26 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         return peer
 
+    def _should_send_canary_state(self, *, state_type, decode_tp_size: int) -> bool:
+        """Elect one prefill TP sender for replicated canary labels on fan-in."""
+        if (
+            state_type not in KV_CANARY_STATE_TYPES
+            or self.attn_tp_size == decode_tp_size
+        ):
+            return True
+        return should_send_replicated_state(
+            src_attn_tp_size=self.attn_tp_size,
+            dst_attn_tp_size=decode_tp_size,
+            local_tp_rank_in_group=self.kv_args.engine_rank % self.attn_tp_size,
+        )
+
     def _plan_prepared_state_component(self, *, index: int, peer: NixlPeer):
         layout = peer.layout
         state_type = self.kv_args.state_types[index]
+        if not self._should_send_canary_state(
+            state_type=state_type, decode_tp_size=layout.attn_tp_size
+        ):
+            return "replicated-skip"
         if not self._state_component_is_whole_slot(
             state_type=state_type, decode_tp_size=layout.attn_tp_size
         ):
@@ -693,6 +731,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if state_type in (StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV):
             return self.attn_tp_size == decode_tp_size
         if state_type == StateType.DSA:
+            return True
+        if state_type in KV_CANARY_STATE_TYPES:
+            # Across attention TP sizes the decode pairs only labels every rank
+            # writes alike (`_check_prefill_canary_labels`).
             return True
         return self.is_mla_backend or self.attn_tp_size == decode_tp_size
 
@@ -772,6 +814,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     ) -> None:
         src_parts, dst_parts = [], []
         for index, component in plan.components.items():
+            if not self._should_send_canary_state(
+                state_type=self.kv_args.state_types[index],
+                decode_tp_size=peer.layout.attn_tp_size,
+            ):
+                continue
             src_indices = _nth(prefill_state_indices, index, default=None)
             dst_indices = _nth(dst_state_indices, index)
             if src_indices is None or len(src_indices) == 0:
@@ -3067,7 +3114,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         decode_tp_size = layout.attn_tp_size
         decode_tp_rank = layout.tp_rank
         state_types = getattr(self.kv_args, "state_types", []) or []
-        prefill_state_indices = align_window_tails(
+        prefill_state_indices = align_state_indices(
             self.kv_args, prefill_state_indices, dst_state_indices
         )
         src_state_data_ptrs = self.kv_args.state_data_ptrs or []
@@ -3104,6 +3151,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         for i, st in enumerate(state_types):
             if i in prepared_components:
+                continue
+            if not self._should_send_canary_state(
+                state_type=st, decode_tp_size=decode_tp_size
+            ):
                 continue
             src_indices = (
                 prefill_state_indices[i] if i < len(prefill_state_indices) else None
@@ -3290,22 +3341,18 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     src_keys=src_keys,
                     dst_keys=dst_keys,
                 )
-            elif st in (
-                StateType.SWA,
-                StateType.BLOCK_SCALE,
-                StateType.BLOCK_SCALE_SWA,
-                StateType.QSA_PENDING,
-                StateType.QSA_COMPRESSED,
-                StateType.SWA_RING,
-                StateType.DSV4_REQUEST_STATE,
-            ):
+            elif st in _GENERIC_STATE_TYPES:
                 # QSA state is whole on every rank, so it pairs by state TP.
                 src_tp_size = (
                     self.state_tp_size
                     if st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED)
                     else self.attn_tp_size
                 )
-                if not self.is_mla_backend and src_tp_size != decode_tp_size:
+                if (
+                    not self.is_mla_backend
+                    and st not in KV_CANARY_STATE_TYPES
+                    and src_tp_size != decode_tp_size
+                ):
                     raise RuntimeError(
                         f"PD Disaggregation does NOT support PD different TP sizes for non-MLA {st.upper()} hybrid models yet."
                     )
@@ -3326,7 +3373,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     prefill_data_indices=np.array(src_indices, dtype=np.int32),
                     dst_data_indices=np.array(dst_indices, dtype=np.int32),
                     state_type=st,
-                    force_flat=st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED),
+                    force_flat=st in _FLAT_STATE_TYPES,
                     src_layer_ids=src_lids,
                     dst_layer_ids=dst_lids,
                     dst_item_lens=dst_lens,

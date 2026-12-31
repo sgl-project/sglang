@@ -427,7 +427,7 @@ class TestMergedQbWqbContracts(CustomTestCase):
         from sglang.srt.model_executor import model_runner
 
         steps = []
-        runner = mock.MagicMock()
+        runner = mock.MagicMock(canary_manager=None)
         runner._prepare_replicated_q_proj = lambda: steps.append("replicate")
         parallel = SimpleNamespace(dcp_enabled=True, dcp_replicate_q_proj=True)
         with (
