@@ -47,7 +47,7 @@ sglang serve \
     --enable-strict-thinking
 ```
 
-Strict thinking requires a grammar backend that supports token filtering. `xgrammar` is the default grammar backend, so no `--grammar-backend` flag is needed. Startup fails if the configured backend cannot filter tokens.
+Strict thinking requires a grammar backend that supports token filtering. `xgrammar` is the default grammar backend, so no `--grammar-backend` flag is needed. With `llguidance` or `outlines`, startup fails if the reasoning parser has excluded tokens or `SGLANG_MAX_THINK_TOKENS` is set; otherwise the server starts, but per-request budgets have no effect.
 
 Enable `--reasoning-parser` so responses separate `reasoning_content` from the final answer (see [Reasoning Parser](/docs/advanced_features/separate_reasoning)). Strict thinking derives the thinking-end token ids from the parser's `think_end_token` through the tokenizer, so it is not tied to any hardcoded ids.
 

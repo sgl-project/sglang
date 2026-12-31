@@ -36,6 +36,7 @@ from sglang.srt.constrained.reasoner_grammar_backend import (
 )
 from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -49,7 +50,11 @@ from sglang.srt.parser.inkling_tokenizer import (
     INKLING_SPECIAL_TOKEN_IDS,
     MESSAGE_MODEL,
 )
-from sglang.srt.parser.reasoning_parser import InklingDetector, MistralDetector
+from sglang.srt.parser.reasoning_parser import (
+    DeepSeekR1Detector,
+    InklingDetector,
+    MistralDetector,
+)
 from sglang.srt.runtime_context import (
     SpawnRanks,
     get_context,
@@ -135,6 +140,7 @@ def _make_req(
     return req
 
 
+_JSON_OBJECT = '{"type": "object"}'
 _INKLING_VOCAB_SIZE = max(INKLING_SPECIAL_TOKEN_IDS.values()) + 1
 
 
@@ -184,6 +190,28 @@ def _make_mistral_backend():
         SimpleNamespace(detector=MistralDetector()),
         tokenizer,
     )
+
+
+# A DeepSeek-R1 style vocabulary: ASCII, then the two thinking tokens and EOS.
+_R1_VOCAB = [chr(token_id) for token_id in range(128)] + ["<think>", "</think>", "</s>"]
+_R1_END_THINK, _R1_EOS = 129, 130
+
+
+def _make_strict_r1_backend():
+    info = TokenizerInfo(_R1_VOCAB, stop_token_ids=[_R1_EOS])
+    tokenizer = SimpleNamespace(
+        init_xgrammar=lambda: (info, None),
+        encode=lambda text, add_special_tokens: [_R1_VOCAB.index(text)],
+        convert_tokens_to_ids=_R1_VOCAB.index,
+        convert_ids_to_tokens=_R1_VOCAB.__getitem__,
+    )
+    with envs.SGLANG_MAX_THINK_TOKENS.override(-1):
+        return ReasonerGrammarBackend(
+            XGrammarGrammarBackend(tokenizer, len(_R1_VOCAB)),
+            SimpleNamespace(detector=DeepSeekR1Detector()),
+            tokenizer,
+            enable_strict_thinking=True,
+        )
 
 
 class TestGrammarManagerInit(unittest.TestCase):
@@ -870,7 +898,9 @@ class TestStrictReasoningPaths(unittest.TestCase):
 
         self.assertFalse(result)  # Not added to grammar queue
         self.assertIs(req.grammar, grammar_obj)
-        mgr.grammar_backend.init_strict_reasoning_grammar.assert_called_once_with(True)
+        mgr.grammar_backend.init_strict_reasoning_grammar.assert_called_once_with(
+            True, thinking_budget=None
+        )
 
     def test_strict_unconstrained_no_reasoning_flag(self):
         """Unconstrained request with require_reasoning=False still gets strict grammar."""
@@ -883,7 +913,9 @@ class TestStrictReasoningPaths(unittest.TestCase):
         mgr.process_req_with_grammar(req)
 
         self.assertIs(req.grammar, grammar_obj)
-        mgr.grammar_backend.init_strict_reasoning_grammar.assert_called_once_with(False)
+        mgr.grammar_backend.init_strict_reasoning_grammar.assert_called_once_with(
+            False, thinking_budget=None
+        )
 
     def test_strict_unconstrained_none_grammar_is_fine(self):
         """If init_strict_reasoning_grammar returns None, req.grammar stays None."""
@@ -895,6 +927,42 @@ class TestStrictReasoningPaths(unittest.TestCase):
         mgr.process_req_with_grammar(req)
 
         self.assertIsNone(req.grammar)
+
+    def test_request_budget_caps_thinking_without_excluded_tokens(self):
+        """DeepSeek-R1 excludes no tokens and the server sets no cap, so the
+        request's own budget is the only thing that makes strict thinking filter."""
+        mgr = self._make_mgr()
+        mgr.grammar_backend = _make_strict_r1_backend()
+        mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 5
+        size = len(_R1_VOCAB)
+        # The JSON requests after the first share one cached grammar.
+        for schema, budget in (
+            (None, 0),
+            (None, 3),
+            (_JSON_OBJECT, 3),
+            (_JSON_OBJECT, None),
+            (_JSON_OBJECT, 0),
+        ):
+            with self.subTest(schema=schema, budget=budget):
+                params = None if budget is None else {"thinking_budget": budget}
+                req = _make_req(json_schema=schema, custom_params=params)
+                req.require_reasoning = True
+                req.origin_input_ids = []
+                if mgr.process_req_with_grammar(req):
+                    move(
+                        mgr.get_ready_grammar_requests(),
+                        IndexedReqList(ListKind.WAITING),
+                    )
+                grammar = req.grammar
+                for _ in range(8 if budget is None else budget):
+                    self.assertTrue(_token_allowed(grammar, ord("x"), size))
+                    grammar.accept_token(ord("x"))
+                self.assertEqual(
+                    _token_allowed(grammar, ord("x"), size), budget is None
+                )
+                self.assertTrue(_token_allowed(grammar, _R1_END_THINK, size))
+                grammar.accept_token(_R1_END_THINK)
+                self.assertEqual(_token_allowed(grammar, ord("x"), size), not schema)
 
     def _serve_inkling_regex(self, mgr, budget):
         params = None if budget is None else {"thinking_budget": budget}

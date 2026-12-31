@@ -274,7 +274,9 @@ class BaseGrammarBackend:
         """Set or clear specific tokens in the vocab mask. No-op by default."""
         pass
 
-    def init_strict_reasoning_grammar(self, reasoning: bool):
+    def init_strict_reasoning_grammar(
+        self, reasoning: bool, thinking_budget: Optional[int] = None
+    ):
         """Create a grammar object for strict token filtering only. Returns None by default."""
         return None
 

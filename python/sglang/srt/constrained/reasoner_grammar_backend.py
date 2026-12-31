@@ -687,12 +687,13 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             reasoning_parser, tokenizer
         )
         self.max_think_tokens = envs.SGLANG_MAX_THINK_TOKENS.get()
-        self.enable_token_filter = self.enable_strict_thinking and (
-            self.think_excluded_token_ids is not None or self.max_think_tokens >= 0
+        self.enable_token_filter = (
+            self.enable_strict_thinking and self.grammar_backend.is_support_token_filter
         )
         if (
-            self.enable_token_filter
-            and not self.grammar_backend.is_support_token_filter
+            self.enable_strict_thinking
+            and not self.enable_token_filter
+            and self._filters_thinking(thinking_budget=None)
         ):
             raise ValueError(
                 "Strict reasoning format requested but the grammar backend does not "
@@ -727,6 +728,11 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             excluded_ids += new_ids
         return excluded_ids
 
+    def _filters_thinking(self, thinking_budget: Optional[int]) -> bool:
+        """Whether strict thinking masks any token under this request's budget."""
+        budget = self.max_think_tokens if thinking_budget is None else thinking_budget
+        return self.think_excluded_token_ids is not None or budget >= 0
+
     def _make_grammar_object(
         self, grammar: Optional[BaseGrammarObject], reasoning: bool
     ) -> ReasonerGrammarObject:
@@ -758,10 +764,10 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         return obj
 
     def init_strict_reasoning_grammar(
-        self, reasoning: bool
+        self, reasoning: bool, thinking_budget: Optional[int] = None
     ) -> Optional[BaseGrammarObject]:
         """Create a grammar object for strict token filtering only (no inner grammar)."""
-        if not self.enable_token_filter:
+        if not self.enable_token_filter or not self._filters_thinking(thinking_budget):
             return None
         return self._make_grammar_object(None, reasoning)
 
