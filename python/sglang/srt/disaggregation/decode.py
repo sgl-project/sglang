@@ -1665,15 +1665,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if limit is not None:
             scan.remaining = max(0, limit - len(self.transfer_queue.queue))
 
+        overlap_loader = None
         if self.scheduler.enable_lora:
             running_batches = (
                 self.scheduler.running_mbs
                 if is_pp_mode
                 else (self.scheduler.running_batch,)
             )
-            # Include finished requests; GPU work may still use their adapters.
+            resident = None
+            if self.scheduler.enable_lora_overlap_loading:
+                overlap_loader = self.scheduler.lora_overlap_loader
+                resident = overlap_loader.lora_manager.memory_pool.uid_to_buffer_id
+
+            # A prior forward may still read a finished row's slot. Once the
+            # adapter is unloaded, that row must not reserve or reload it.
             running_loras = {
-                req.lora_id for batch in running_batches for req in batch.reqs
+                req.lora_id
+                for batch in running_batches
+                for req in batch.reqs
+                if resident is None or req.lora_id in resident or not req.finished()
             }
             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
@@ -1834,6 +1844,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             indices_to_remove.add(i)
             if self.scheduler.enable_lora:
                 running_loras.add(decode_req.req.lora_id)
+
+        if preallocated_reqs and overlap_loader is not None:
+            overlap_loader.load_admitted_loras(running_loras)
 
         for decode_req in failed_reqs:
             self.request_retirer.release(decode_req.req, checkpoint=False)

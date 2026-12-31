@@ -8,6 +8,7 @@ from torch.cuda import Stream as CudaStream
 from torch.cuda import StreamContext as CudaStreamContext
 
 from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,8 @@ class LoRAOverlapLoadStatus(Enum):
 class LoRAOverlapLoader:
     def __init__(self, lora_manager):
         self.lora_manager: LoRAManager = lora_manager
+        parallel = get_parallel()
+        self._multi_rank = parallel.tp_size > 1 or parallel.pp_size > 1
         self.device_module = torch.get_device_module(self.lora_manager.device)
         self.load_stream: CudaStream = self.device_module.Stream()
         self.load_stream_context: CudaStreamContext = self.device_module.stream(
@@ -33,10 +36,12 @@ class LoRAOverlapLoader:
     def try_overlap_load_lora(
         self, lora_id: Optional[str], running_loras: set[Optional[str]]
     ) -> bool:
-        """
-        Check a LoRA adapter's asynchronous load status, and try to load it if there's capacity
-        in the memory pool. Returns whether or not the adapter has been loaded.
-        """
+        """Check whether this adapter can be admitted in the current pass."""
+        if self._multi_rank:
+            # Local copy progress can differ across TP ranks and PP stages.
+            # Check only capacity until the scheduler has selected the batch.
+            return self.lora_manager.validate_lora_batch(running_loras | {lora_id})
+
         # Drain completed async loads before status/capacity checks so finished
         # adapters no longer count as in-flight.
         self._drain_completed_overlap_loads()
@@ -96,3 +101,15 @@ class LoRAOverlapLoader:
 
         self.lora_to_overlap_load_event[lora_id] = event
         return True
+
+    def load_admitted_loras(self, lora_ids: set[Optional[str]]) -> None:
+        """Load the distributed batch once, without evicting for skipped requests."""
+        if not self._multi_rank or lora_ids.issubset(
+            self.lora_manager.memory_pool.uid_to_buffer_id
+        ):
+            return
+
+        with self.load_stream_context:
+            self.lora_manager.fetch_new_loras(lora_ids)
+        # Forward runs on the scheduling stream or waits for it.
+        self.device_module.current_stream().wait_stream(self.load_stream)

@@ -6018,6 +6018,9 @@ class Scheduler(
         ):
             move([resumed_req], self.prefill_launched_reqs)
 
+        if running_loras and self.enable_lora_overlap_loading and adder.can_run_list:
+            self.lora_overlap_loader.load_admitted_loras(running_loras)
+
         return self._finish_prefill_batch(
             adder=adder,
             running_batch=running_batch,
@@ -6575,8 +6578,6 @@ class Scheduler(
             return True
 
         if self.enable_lora_overlap_loading:
-            # For overlapping loading of LoRA weights with computation, we will load each
-            # adapter one at a time, as opposed to loading them in one batch
             return self.lora_overlap_loader.try_overlap_load_lora(
                 req.lora_id, running_loras
             )

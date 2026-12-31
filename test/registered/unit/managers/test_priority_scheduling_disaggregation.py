@@ -18,6 +18,7 @@ from sglang.srt.disaggregation.prefill import (  # noqa: E402
 )
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_manager import LoRAManager  # noqa: E402
+from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.req import Req, ReqKvInfo  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
@@ -30,7 +31,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator, pre_alloc_fill_len
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache  # noqa: E402
-from sglang.srt.runtime_context import get_context, publish, reset_context  # noqa: E402
+from sglang.srt.runtime_context import get_context, get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import (
@@ -430,6 +431,40 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             [call.args[0] for call in queue._pre_alloc.call_args_list],
             [reqs[0].req, reqs[2].req],
         )
+
+    def test_prealloc_does_not_reload_an_unloaded_finished_adapter(self):
+        """A finished row can outlive its adapter until the next batch filter."""
+        finished = self._new_decode_req("finished", 0).req
+        finished.lora_id = "unloaded"
+        finished.finished = lambda: True
+        base = self._new_decode_req("base", 1)
+        base.req.lora_id = None
+        queue = self._new_queue([base])
+        scheduler = queue.scheduler
+        scheduler.enable_lora = scheduler.enable_lora_overlap_loading = True
+        scheduler.enable_decode_hicache = False
+        scheduler.running_batch.reqs = [finished]
+        scheduler.lora_drainer = None
+        scheduler.can_schedule_lora_req = Scheduler.can_schedule_lora_req.__get__(
+            scheduler
+        )
+        manager = MagicMock(spec=LoRAManager)
+        manager.device = "cuda:0"
+        manager.memory_pool = SimpleNamespace(uid_to_buffer_id={None: 0})
+        manager.pending_lora_load_events = {}
+        manager.max_device_loras = 1
+        manager.num_pinned_loras = 0
+        manager.validate_lora_batch = partial(LoRAManager.validate_lora_batch, manager)
+        with (
+            get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2),
+            patch("sglang.srt.lora.lora_overlap_loader.torch.get_device_module"),
+        ):
+            scheduler.lora_overlap_loader = LoRAOverlapLoader(manager)
+            admitted, failed = queue.move_preallocated(queue.transfer_queue.queue)
+
+        self.assertEqual(admitted, [base])
+        self.assertEqual(failed, [])
+        manager.fetch_new_loras.assert_not_called()
 
     def test_prealloc_queue_schedules_higher_priority_values_first_by_default(self):
         reqs = [
