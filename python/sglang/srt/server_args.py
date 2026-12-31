@@ -410,14 +410,21 @@ class ServerArgs:
 
         add_cli_args_from_dataclass(parser, ServerArgs)
 
-        # Keep the positive flag as store_true so existing YAML configs still
-        # treat false as omission (auto). Both flags set the same tri-state field.
+        # Keep the positive flags as store_true so existing YAML configs still
+        # treat false as omission (auto). Each pair sets one tri-state field.
         parser.add_argument(
             "--no-enable-lean-attention",
             action="store_false",
             dest="enable_lean_attention",
             default=argparse.SUPPRESS,
             help="Always use standard Triton decode.",
+        )
+        parser.add_argument(
+            "--no-speculative-use-rejection-sampling",
+            action="store_false",
+            dest="speculative_use_rejection_sampling",
+            default=argparse.SUPPRESS,
+            help="Keep greedy EAGLE verification on ROCm even for sampled requests.",
         )
 
         # --- Fields with dynamic choices (computed at add_cli_args time) ---
