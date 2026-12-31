@@ -564,10 +564,15 @@ class GenerateReqInput:
                 "return_outputs_via_store supports one prompt with n=1 "
                 "and no beam search."
             )
-        if self.routed_experts_session_key is not None and not self.is_single:
+        if self.routed_experts_session_key is not None and (
+            not self.is_single
+            # Held routes are matched by token id, and the scheduler gives every
+            # input_embeds prompt the same placeholder ids.
+            or self.input_embeds is not None
+        ):
             raise ValueError(
-                "routed_experts_session_key is not supported with batch requests "
-                "or n > 1."
+                "routed_experts_session_key is not supported with batch requests, "
+                "n > 1 or input_embeds."
             )
 
         if self.is_single:

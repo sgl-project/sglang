@@ -1328,6 +1328,15 @@ class TestGenerateReqInputNormalization(CustomTestCase):
                         routed_experts_session_key="s",
                     ).normalize_batch_and_arguments()
 
+    def test_routed_experts_session_key_rejects_input_embeds(self):
+        """Embeddings carry no token ids to tell prompts apart, so a second prompt under
+        the same key would silently be forced to the first one's experts."""
+        with self.assertRaisesRegex(ValueError, "not supported with .*input_embeds"):
+            GenerateReqInput(
+                input_embeds=[[0.1, 0.2], [0.3, 0.4]],
+                routed_experts_session_key="s",
+            ).normalize_batch_and_arguments()
+
     def test_getitem_method(self):
         """Test the __getitem__ method."""
         req = GenerateReqInput(
