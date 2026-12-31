@@ -13,7 +13,7 @@ capabilities: [vlm, mllm, video-understanding, moe, reasoning, tool-calling]
 Ling-3.3-flash accepts text, images and video and generates text. It activates 25B of its 564B parameters per token. Choose a single-node layout with enough GPU memory for the weights and KV cache.
 
 - **FP8 (about 567 GB)** — 4× GB300 or B300 (288 GB each), or 8× B200 (192 GB) or H200 (141 GB). Standard and DSpark decoding are verified on 4× GB300.
-- **MXFP4 (about 288.6 GiB / 310 GB)** — 2× GB300 or B300 (288 GB each), or 4× B300, B200 or H200. We measured both decoding modes on 2× and 4× B300 using a patched source build. **Final image verification is pending.** GB300, B200 and H200 remain unverified for MXFP4.
+- **MXFP4 (about 288.6 GiB / 310 GB)** — 2× GB300 or B300 (288 GB each), or 4× B300, B200 or H200. We verified standard and DSpark decoding on 2× and 4× B300 using a source build. GB300, B200 and H200 remain unverified for MXFP4.
 
 **Precision.** MXFP4 stores routed experts as FP4 E2M1 weights with one E8M0 scale per 32 weights. Dense layers, shared experts and quantized attention projections retain 128 × 128 block FP8.
 
@@ -233,7 +233,9 @@ Each burst uses wall time for throughput and request means for time to first tok
 
 ### B300 MXFP4 benchmarks
 
-**We measured a source build of SGLang `7097e20d9fc` with the MXFP4 changes from [sgl-project/sglang#63559](https://github.com/sgl-project/sglang/pull/63559), `transformers==5.19.0` and `--bf16-gemm-backend torch` on B300 (SM103). Each configuration ran one `sglang.benchmark.server_traffic --flush-cache` sweep with N = 2 × C timed requests, only two at concurrency 1. All 1,319 GSM8K questions used `enable_thinking=false`. Verification of these configurations in the published container is pending.**
+The `lmsysorg/sglang:ling-3.3-flash` image uses `nightly-dev-20261231-53c6433b` with [sgl-project/sglang#63559](https://github.com/sgl-project/sglang/pull/63559).
+
+**We measured a source build of SGLang `7097e20d9fc` with the same MXFP4 changes, `transformers==5.19.0` and `--bf16-gemm-backend torch` on B300 (SM103). Each configuration ran one `sglang.benchmark.server_traffic --flush-cache` sweep with N = 2 × C timed requests, only two at concurrency 1. All 1,319 GSM8K questions used `enable_thinking=false`.**
 
 **GSM8K.** Each run used the full `openai/gsm8k` test split, zero examples, `temperature=0`, `max_tokens=768` and 32 concurrent requests. The scorer compared the last number after `####`, falling back to the last number in the response. The stop rate counts responses with `finish_reason=stop`. All other responses reached the token limit.
 

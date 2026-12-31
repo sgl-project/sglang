@@ -118,7 +118,7 @@ export const benchmarks = [
     match: { hw: "b300", quant: "mxfp4", gpus, spec },
     sglang_version: "7097e20d9fc",
     latencyPercentile: "P50",
-    notes: "Source build only. Container verification is pending. We used SGLang 7097e20d9fc with the MXFP4 changes from [sgl-project/sglang#63559](https://github.com/sgl-project/sglang/pull/63559), transformers==5.19.0 and --bf16-gemm-backend torch on B300 (SM103). One sglang.benchmark.server_traffic --flush-cache sweep per layout and mode, N = 2 × C (two timed requests at C = 1). All 1,319 GSM8K questions used enable_thinking=false. " +
+    notes: "The lmsysorg/sglang:ling-3.3-flash image uses nightly-dev-20261231-53c6433b with [sgl-project/sglang#63559](https://github.com/sgl-project/sglang/pull/63559). We measured a source build of SGLang 7097e20d9fc with the same MXFP4 changes, transformers==5.19.0 and --bf16-gemm-backend torch on B300 (SM103). One sglang.benchmark.server_traffic --flush-cache sweep per layout and mode, N = 2 × C (two timed requests at C = 1). All 1,319 GSM8K questions used enable_thinking=false. " +
       notes + " Throughput per GPU includes input and output. See [B300 measurements](#b300-mxfp4-benchmarks).",
     speed: rows.map(([isl, max_concurrency, ttft_ms, tpot_ms, tokens_per_sec_per_gpu]) => ({
       workload: { dataset: "Travel prompts", isl, osl: 512, max_concurrency, num_prompts: 2 * max_concurrency },

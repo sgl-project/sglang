@@ -223,16 +223,15 @@ sgl-eval run gsm8k \\
       hw: "h200", quant: "fp8", tp: 8,
       warn: "This TP8 recipe has not been tested on H200. Check KV cache capacity before sending long prompts.",
     },
-    { hw: "gb300", quant: "mxfp4", tp: 2 },
-    { hw: "b300", quant: "mxfp4", tp: 2, verificationStatus: "in-progress" },
-    { hw: "b300", quant: "mxfp4", tp: 4, verificationStatus: "in-progress" },
-    { hw: "b200", quant: "mxfp4", tp: 4 },
-    { hw: "h200", quant: "mxfp4", tp: 4 },
+    { hw: "gb300", quant: "mxfp4", tp: 2, verified: false },
+    { hw: "b300", quant: "mxfp4", tp: 2, verified: true },
+    { hw: "b300", quant: "mxfp4", tp: 4, verified: true },
+    { hw: "b200", quant: "mxfp4", tp: 4, verified: false },
+    { hw: "h200", quant: "mxfp4", tp: 4, verified: false },
   ].map(({ hw, quant, tp, ...cell }) => ({
     // Keep fixed FP8 layouts distinct so changing hardware preserves precision.
     match: { hw, quant, gpus: quant === "fp8" ? "auto" : String(tp) },
     nnodes: 1, env: [],
-    verificationStatus: "unverified",
     ...cell,
     flags: [
       "--model-path {{MODEL_NAME}}", `--tp-size ${tp}`,
