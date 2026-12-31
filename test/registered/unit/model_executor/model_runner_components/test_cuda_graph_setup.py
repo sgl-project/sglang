@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from sglang.srt.model_executor import graph_memory_usage
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
 from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
@@ -239,7 +240,7 @@ def test_platform_decode_runner_with_cpu_bookkeeping(monkeypatch, enabled):
     monkeypatch.setattr(
         cuda_graph_setup, "check_cuda_graph_backend", lambda *_: not enabled
     )
-    monkeypatch.setattr(cuda_graph_setup, "get_available_gpu_memory", lambda *_: 0.0)
+    monkeypatch.setattr(graph_memory_usage, "get_available_gpu_memory", lambda *_: 0.0)
     monkeypatch.setattr(
         cuda_graph_setup, "get_model", lambda: SimpleNamespace(model_impl="auto")
     )
@@ -256,13 +257,13 @@ def test_platform_decode_runner_with_cpu_bookkeeping(monkeypatch, enabled):
         ),
     )
 
-    capture = capture_decode_graph(model_runner=model_runner)
+    runner = capture_decode_graph(model_runner=model_runner)
 
     if enabled:
-        assert isinstance(capture.runner, PlatformGraphRunner)
-        assert capture.runner.model_runner is model_runner
+        assert isinstance(runner, PlatformGraphRunner)
+        assert runner.model_runner is model_runner
     else:
-        assert capture.runner is None
+        assert runner is None
 
 
 if __name__ == "__main__":

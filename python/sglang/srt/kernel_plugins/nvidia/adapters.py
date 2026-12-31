@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib
+import logging
 from types import MappingProxyType
 from typing import (
     Any,
@@ -24,6 +25,8 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+
+logger = logging.getLogger(__name__)
 
 # HF architecture -> the binding its megakernel gets; every other architecture gets
 # MegakernelBinding.
@@ -88,6 +91,7 @@ BINDING_KINDS: Mapping[str, type] = MappingProxyType(
 
 # Tensor-entry kind (a spec's tensor_verify_binding_kind or a build's
 # tensor_binding_kind) -> "module:class" of its host adapter, imported lazily.
+# A tensor-verify adapter exposes aux_hidden_stream and aux_stream_supported.
 TENSOR_ENTRY_KINDS: Mapping[int, str] = MappingProxyType(
     {
         31: "sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_dsa_binding"
@@ -96,6 +100,19 @@ TENSOR_ENTRY_KINDS: Mapping[int, str] = MappingProxyType(
         ":K31DecodeHostBinding",
     }
 )
+
+
+def supports_tensor_verify(tensor_entry: Any, *, spec_name: str) -> bool:
+    stream = tensor_entry.aux_hidden_stream
+    megakernel_agree(stream, what=f"DSPARK aux hidden stream for {spec_name}")
+    if not tensor_entry.aux_stream_supported:
+        logger.info(
+            "NVIDIA megakernel: %s does not support the %r aux stream; "
+            "keeping standard forward and CUDA graphs",
+            spec_name,
+            stream,
+        )
+    return tensor_entry.aux_stream_supported
 
 
 def tensor_entry(kind: int, binding: MegakernelBinding) -> Any:

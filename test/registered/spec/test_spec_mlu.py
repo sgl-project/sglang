@@ -7,16 +7,14 @@ as a drop in greedy acceptance. Attention numerical tests separately cover MLA.
 import os
 import tempfile
 import unittest
-from contextlib import contextmanager, nullcontext
-from functools import partial
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 from transformers import DeepseekV3Config, Qwen2Config
 
 import sglang as sgl
 from sglang.test.ci.ci_register import register_mlu_ci
+from sglang.test.mlu.graph_replay import assert_graph_replays, record_graph_replays
 from sglang.test.mlu.test_utils import QWEN3_0_6B_WEIGHTS_PATH
 from sglang.test.parallel_groups import parallel_scope
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -171,6 +169,7 @@ class _MLUMTPFixture(CustomTestCase):
             },
         )
         self._check_mtp_outputs(outputs, [16, 16])
+        return [o["output_ids"] for o in outputs]
 
     def _check_mtp_outputs(self, outputs, lengths):
         self.assertEqual([len(o["output_ids"]) for o in outputs], lengths)
@@ -214,8 +213,32 @@ class TestMLUMLAMTP(_MLUMTPFixture):
             torch_dtype="bfloat16",
         )
 
+    def _check_graph(self, kwargs):
+        with sgl.Engine(**kwargs, disable_cuda_graph=True) as engine:
+            expected = self._check_mtp_generate(engine)
+        with (
+            record_graph_replays() as log,
+            sgl.Engine(
+                **kwargs,
+                cuda_graph_backend_prefill="breakable",
+                cuda_graph_bs_prefill=[64],
+                cuda_graph_backend_decode="full",
+            ) as engine,
+        ):
+            self.assertEqual(self._check_mtp_generate(engine), expected)
+            assert_graph_replays(self, log, prefill=(7, 64), decode=(2, 2))
+
     def test_mtp_generate(self):
-        with sgl.Engine(**self.engine_kwargs, disable_cuda_graph=True) as engine:
+        self._check_graph(self.engine_kwargs)
+
+    def test_mtp_fp16_with_int8_kv_cache(self):
+        # Verify that the MLA draft inherits int8 instead of falling back to FP16.
+        with sgl.Engine(
+            **self.engine_kwargs,
+            dtype="float16",
+            kv_cache_dtype="int8",
+            disable_cuda_graph=True,
+        ) as engine:
             self._check_mtp_generate(engine)
 
     def test_eagle3_generate(self):
@@ -225,13 +248,12 @@ class TestMLUMLAMTP(_MLUMTPFixture):
         draft.draft_vocab_size = draft.vocab_size
         with tempfile.TemporaryDirectory() as draft_dir:
             draft.save_pretrained(draft_dir)
-            kwargs = dict(self.engine_kwargs, speculative_algorithm="EAGLE3")
-            with sgl.Engine(
-                **kwargs,
+            kwargs = dict(
+                self.engine_kwargs,
+                speculative_algorithm="EAGLE3",
                 speculative_draft_model_path=draft_dir,
-                disable_cuda_graph=True,
-            ) as engine:
-                self._check_mtp_generate(engine)
+            )
+            self._check_graph(kwargs)
 
     def test_eagle3_draft_weight_sharing(self):
         """Check which EAGLE3 weights are shared with the target on MLU."""
@@ -264,43 +286,6 @@ class TestMLUMLAMTP(_MLUMTPFixture):
                     )
 
 
-def _run_scheduler_with_replay_log(log_path, *args, **kwargs):
-    """Record completed MLU graph replays in the scheduler process."""
-    from sglang.srt.hardware_backend.mlu.graph_runner.full_graph_backend import (
-        FullMLUGraphBackend,
-    )
-    from sglang.srt.managers.scheduler import run_scheduler_process
-
-    replay = FullMLUGraphBackend.replay
-
-    def record_replay(backend, shape_key, forward_batch, **kwargs):
-        output = replay(backend, shape_key, forward_batch, **kwargs)
-        runner = backend._cuda_graph_runner
-        with open(log_path, "a") as log:
-            log.write(
-                f"{runner.capture_forward_mode.name} {runner.raw_bs} {shape_key.size}\n"
-            )
-        return output
-
-    with patch.object(FullMLUGraphBackend, "replay", record_replay):
-        return run_scheduler_process(*args, **kwargs)
-
-
-@contextmanager
-def _record_graph_replays():
-    from sglang.srt.entrypoints.engine import Engine
-
-    with (
-        tempfile.NamedTemporaryFile(mode="r") as replay_log,
-        patch.object(
-            Engine,
-            "run_scheduler_process_func",
-            staticmethod(partial(_run_scheduler_with_replay_log, replay_log.name)),
-        ),
-    ):
-        yield replay_log
-
-
 class TestMLUMTPGraph(_MLUMTPFixture):
     """Dense MiMo exercises MTP with graph replay."""
 
@@ -319,24 +304,13 @@ class TestMLUMTPGraph(_MLUMTPFixture):
             torch_dtype="bfloat16",
         )
 
-    @contextmanager
-    def _expect_graph_replays(self, replay_log, *, raw_bs, graph_bs):
-        if replay_log is None:
-            yield
-            return
-        replay_log.seek(0, os.SEEK_END)
-        yield
-        replays = set(replay_log.read().splitlines())
-        for mode in ("TARGET_VERIFY", "DECODE", "DRAFT_EXTEND_V2"):
-            self.assertIn(f"{mode} {raw_bs} {graph_bs}", replays)
-
     def test_rejection_sampling_with_mixed_greedy_requests(self):
         prompts = [[5, 7, 9], [11, 13, 15, 17]]
         lengths = [9, 17]
         for use_graph in (False, True):
             with (
                 self.subTest(use_graph=use_graph),
-                _record_graph_replays() if use_graph else nullcontext() as replay_log,
+                record_graph_replays() as replay_log,
                 sgl.Engine(
                     **self.engine_kwargs,
                     speculative_use_rejection_sampling=True,
@@ -349,10 +323,11 @@ class TestMLUMTPGraph(_MLUMTPFixture):
                         dict(temperature=t, top_k=40, max_new_tokens=n, ignore_eos=True)
                         for t, n in zip(temperatures, lengths)
                     ]
-                    with self._expect_graph_replays(replay_log, raw_bs=2, graph_bs=2):
-                        outputs = engine.generate(
-                            input_ids=prompts, sampling_params=params
-                        )
+                    replay_log.seek(0, os.SEEK_END)
+                    outputs = engine.generate(input_ids=prompts, sampling_params=params)
+                    assert_graph_replays(
+                        self, replay_log, decode=(2, 2) if use_graph else None
+                    )
                     self._check_mtp_outputs(outputs, lengths)
                     if temperatures[0] == 0:
                         greedy = engine.generate(
@@ -368,20 +343,26 @@ class TestMLUMTPGraph(_MLUMTPFixture):
             {"temperature": 0, "max_new_tokens": n, "ignore_eos": True} for n in lengths
         ]
         with (
-            _record_graph_replays() as replay_log,
+            record_graph_replays() as replay_log,
             sgl.Engine(
                 **self.engine_kwargs,
                 speculative_draft_attention_backend="mlu",
+                cuda_graph_backend_prefill="breakable",
+                cuda_graph_bs_prefill=[64],
                 disable_cuda_graph=False,
             ) as graph,
         ):
-            with self._expect_graph_replays(
-                replay_log, raw_bs=len(prompts), graph_bs=4
-            ):
-                graph_outputs = [
-                    graph.generate(input_ids=prompts, sampling_params=params)
-                    for _ in range(2)
-                ]
+            graph_outputs = []
+            for _ in range(2):
+                outputs = graph.generate(input_ids=prompts, sampling_params=params)
+                graph_outputs.append(outputs)
+                uncached = sum(
+                    len(prompt) - output["meta_info"]["cached_tokens"]
+                    for prompt, output in zip(prompts, outputs)
+                )
+                assert_graph_replays(
+                    self, replay_log, decode=(3, 4), prefill=(uncached, 64)
+                )
             info = graph.get_server_info()
             self.assertFalse(info["disable_overlap_schedule"])
 

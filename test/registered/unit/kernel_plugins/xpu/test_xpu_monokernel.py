@@ -28,10 +28,10 @@ from sglang.srt.kernel_plugins.megakernel.lifecycle import resolve_megakernel
 from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_xpu_ci(est_time=5, suite="extra-test-1-gpu-xpu")
 
 ARCH = "FakeXpuMonoForCausalLM"
 BACKEND = xpu_spec.BACKEND
@@ -233,9 +233,10 @@ class TestXpuMonokernel(CustomTestCase):
 
 
 class TestXpuCclDefaults(CustomTestCase):
-    """The Arc all-reduce default of the XPU bootstrap is not set with the monokernels."""
+    """The Arc all-reduce default of the XPU bootstrap is not set with the monokernels
+    or with attention DP."""
 
-    def _default(self, mono: bool):
+    def _default(self, mono: bool, attn_dp_size: int = 1):
         from sglang.srt.distributed import bootstrap
 
         kernel = SimpleNamespace(enable_xpu_monokernel=mono)
@@ -243,6 +244,11 @@ class TestXpuCclDefaults(CustomTestCase):
             patch.dict("os.environ", {}, clear=False) as env,
             patch.object(
                 bootstrap, "get_exec", return_value=SimpleNamespace(kernel=kernel)
+            ),
+            patch.object(
+                bootstrap,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_dp_size=attn_dp_size),
             ),
             patch.object(
                 torch.xpu, "get_device_name", return_value="Intel(R) Arc(TM) Pro B70"
@@ -257,6 +263,10 @@ class TestXpuCclDefaults(CustomTestCase):
 
     def test_arc_allreduce_is_off_with_the_monokernels(self):
         self.assertEqual(self._default(True), "0")
+
+    def test_arc_allreduce_is_off_with_attention_dp(self):
+        """An idle attention-DP rank must not leave the TP group's all-reduce hanging."""
+        self.assertEqual(self._default(False, attn_dp_size=2), "0")
 
     def test_a_user_value_wins_with_the_monokernels(self):
         from sglang.srt.distributed import bootstrap

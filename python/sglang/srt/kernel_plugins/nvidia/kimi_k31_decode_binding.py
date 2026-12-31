@@ -25,6 +25,10 @@ class K31DecodeGraphVariants:
             return "sparse"
         return "dense" if int(lengths.max()) <= 2048 else "sparse"
 
+    def select_for_max_seq_len(self, max_seq_len):
+        # Decode variants: no target verify stages early with them.
+        return None
+
 
 class K31DecodeHostBinding:
     def __init__(self, binding: MegakernelBinding):
