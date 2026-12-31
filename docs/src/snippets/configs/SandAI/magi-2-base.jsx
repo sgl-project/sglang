@@ -14,6 +14,15 @@ export const config = (() => {
   const supportsOfficial = (s) =>
     !RTX.has(s.hw) && !(s.hw === "h200" && Number(s.gpus_per_node) === 2);
 
+  const supportsMultiNode = (s) =>
+    !RTX.has(s.hw) &&
+    s.hw !== "ascend950" &&
+    s.checkpoint === "official" &&
+    [4, 8].includes(Number(s.gpus_per_node));
+
+  const effectiveRing = (s) =>
+    s.topology_mode === "manual" ? Number(s.ring_degree || 1) : Number(s.nodes || 1);
+
   const supportsGptq = (s) =>
     s.hw === "h200" || RTX.has(s.hw);
 
@@ -44,8 +53,10 @@ export const config = (() => {
   };
 
   const supportsSol = (s) =>
-    (s.hw === "b300" && Number(s.gpus_per_node) === 4) ||
-    (s.hw === "h200" && [4, 8].includes(Number(s.gpus_per_node)));
+    Number(s.nodes || 1) === 1 &&
+    effectiveRing(s) === 1 &&
+    ((s.hw === "b300" && Number(s.gpus_per_node) === 4) ||
+      (s.hw === "h200" && [4, 8].includes(Number(s.gpus_per_node))));
 
   const residentLayersOf = (hw, n, profile) => {
     if (hw === "ascend950") return profile === "mxfp8" ? 32 : 40;
@@ -86,9 +97,41 @@ export const config = (() => {
 
   // Server checks cover the launch profile. Request checks also require a
   // matching input mode, quality, duration and cache schedule.
-  const verificationFor = (s, n, tp, quality) => {
+  const verificationFor = (s, nodes, n, tp, sp, ring, quality) => {
     const result = { serve: "unverified", request: "unverified" };
     if (tp !== 1) return result;
+
+    if (ring > 1 || nodes > 1) {
+      if (s.checkpoint !== "official" || s.hw !== "mi355x" || n !== 8 || ring !== 2) {
+        return result;
+      }
+      const dense = s.profile === "dense";
+      const fp8 = s.profile === "fp8_dense";
+      if (nodes === 2 && sp === 8) {
+        if (dense) {
+          result.serve = "verified";
+          if (s.mode === "text" && s.clip === "full" && s.cache === "off" && quality === "lossless") {
+            result.request = "offline";
+          }
+        } else if (fp8) {
+          result.serve = "offline";
+          if (s.mode === "text" && s.clip === "full" && s.cache === "off" && quality === "high") {
+            result.request = "offline";
+          }
+        }
+      } else if (nodes === 1 && sp === 4 && (dense || fp8)) {
+        result.serve = "offline";
+        if (
+          s.mode === "text" &&
+          s.clip === "full" &&
+          s.cache === "off" &&
+          ((dense && quality === "lossless") || (fp8 && quality === "high"))
+        ) {
+          result.request = "offline";
+        }
+      }
+      return result;
+    }
 
     const singleW4A4 = RTX.has(s.hw) && n === 1 && s.checkpoint === "nvfp4_prequant" && s.profile === "nvfp4_w4a4";
     if (
@@ -259,7 +302,7 @@ export const config = (() => {
             label: "FP8 + Sol",
             description: "For Fast on NVIDIA, set up Sol with LSE support and select W8-S5. Use a 10-second clip to check sparse execution.",
             disabled: (s) => !supportsSol(s),
-            disableReason: "This recipe targets 4 × B300, 4 × H200 or 8 × H200.",
+            disableReason: "Sol-Attn targets single-node 4 × B300 or 4/8 × H200 with Ring 1 (ring_degree > 1 falls back to dense Ring; select BF16 dense or FP8 experts for multi-node).",
           },
           {
             id: "a8w4",
@@ -343,8 +386,8 @@ export const config = (() => {
             id: "exact",
             label: "Exact (native)",
             description: "Use reference math and token ordering with caching and fast reductions off. Verify parity on your hardware.",
-            disabled: (s) => s.profile !== "dense" || s.cache !== "off",
-            disableReason: "Exact native parity requires the BF16 dense server profile with Cache-DiT turned off.",
+            disabled: (s) => s.profile !== "dense" || s.cache !== "off" || effectiveRing(s) > 1,
+            disableReason: "Exact native parity requires BF16 dense with Cache-DiT off and Ring 1 (ring_degree > 1 does not support quality=\"exact\").",
           },
           {
             id: "lossless",
@@ -426,7 +469,6 @@ export const config = (() => {
       },
       resource: {
         limits: {
-          nodes: { min: 1, max: 1 },
           gpus_per_node: {
             min: 1,
             max: 8,
@@ -438,6 +480,11 @@ export const config = (() => {
               return [4, 8];
             },
           },
+          nodes: {
+            min: 1,
+            max: 4,
+            allowedValues: (s) => (supportsMultiNode(s) ? [1, 2, 3, 4] : [1]),
+          },
         },
         verifiedRecipes: [
           { id: "ascend950-8", hw: "ascend950", checkpoint: "official", profile: "mxfp8", nodes: 1, gpus_per_node: 8, ulysses_degree: 8 },
@@ -446,26 +493,64 @@ export const config = (() => {
           { id: "h200-8", hw: "h200", checkpoint: "official", profile: "dense", nodes: 1, gpus_per_node: 8 },
           { id: "rtxpro6000-1", hw: "rtxpro6000", checkpoint: "gptq_int4", profile: "gptq_int4", nodes: 1, gpus_per_node: 1, unverified: true },
           { id: "rtx5090-1", hw: "rtx5090", checkpoint: "gptq_int4", profile: "gptq_int4", nodes: 1, gpus_per_node: 1, unverified: true },
-          { id: "mi355x-8", hw: "mi355x", checkpoint: "official", profile: "dense", nodes: 1, gpus_per_node: 8, unverified: true },
+          { id: "mi355x-8", hw: "mi355x", checkpoint: "official", profile: "dense", nodes: 1, gpus_per_node: 8, default: true, unverified: true },
+          { id: "mi355x-16", hw: "mi355x", checkpoint: "official", profile: "dense", nodes: 2, gpus_per_node: 8, ulysses_degree: 8, ring_degree: 2 },
           { id: "mi350x-4", hw: "mi350x", checkpoint: "official", profile: "dense", nodes: 1, gpus_per_node: 4, unverified: true },
         ],
-        autoTopology: (s) => ({ tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 }),
+        autoTopology: (s) => {
+          const nodes = Number(s.nodes || 1);
+          const perNode = Number(s.gpus_per_node);
+          return { tp_size: 1, ulysses_degree: perNode, ring_degree: nodes };
+        },
         validateTopology: (s, t) => {
+          const nodes = Number(s.nodes || 1);
           const n = Number(s.gpus_per_node);
+          const world = nodes * n;
           const tp = Number(t.tp_size);
           const sp = Number(t.ulysses_degree);
+          const ring = Number(t.ring_degree);
+          const ep = tp * sp;
           const allowed = config.commandBuilder.resource.limits.gpus_per_node.allowedValues(s);
+          const allowedNodes = config.commandBuilder.resource.limits.nodes.allowedValues(s);
+          if (s.hw === "ascend950") {
+            if (nodes !== 1 || n !== 8 || tp !== 1 || sp !== 8 || ring !== 1) {
+              return ["Use one host with eight Ascend 950 NPUs, TP 1, Ulysses 8 and Ring 1 (ring_degree > 1 is not supported on Ascend NPU)."];
+            }
+            return [];
+          }
+          if (!allowedNodes.includes(nodes)) {
+            return ["Multi-node Ring × Ulysses requires Official BF16 on 4 or 8 datacenter GPUs per node (B300, B200, H200, MI355X, MI350X)."];
+          }
+          if (!allowed.includes(n)) {
+            return ["Use " + allowed.join("/") + " GPUs per node on this accelerator."];
+          }
           if (
-            Number(s.nodes) !== 1 ||
-            !allowed.includes(n) ||
-            (s.hw === "ascend950" && tp !== 1) ||
-            Number(t.ring_degree) !== 1 ||
-            ![1, 2, 4, 8].includes(tp) ||
-            tp * sp !== n ||
-            !Number.isInteger(sp)
+            !Number.isInteger(tp) || !Number.isInteger(sp) || !Number.isInteger(ring) ||
+            tp < 1 || sp < 1 || ring < 1 ||
+            tp * sp * ring !== world
           ) {
-            if (s.hw === "ascend950") return ["Use one host with eight Ascend 950 NPUs, TP 1, Ring 1 and Ulysses 8."];
-            return ["Use one host with " + allowed.join("/") + " GPUs, Ring 1 and TP × Ulysses equal to the GPU count."];
+            return ["Require TP × Ulysses × Ring equal to total GPUs (" + world + " = " + nodes + " × " + n + ")."];
+          }
+          if (ring > 1) {
+            if (tp !== 1) {
+              return ["MAGI-2 cannot combine TP > 1 with Ring > 1; set TP to 1 when using Ring Attention."];
+            }
+            if (RTX.has(s.hw) || s.checkpoint !== "official") {
+              return ["Ring Attention (ring_degree > 1) targets Official BF16 on datacenter GPUs (B300, B200, H200, MI355X, MI350X)."];
+            }
+            if (n % sp !== 0) {
+              return ["MAGI-2 keeps EP and Qwen3.5 TP strictly intra-node: GPUs per node (" + n + ") must be divisible by Ulysses (" + sp + ")."];
+            }
+            if (8 % sp !== 0 || 16 % sp !== 0) {
+              return ["Ulysses (" + sp + ") must divide 8 KV heads and 16 MoE heads (1, 2, 4 or 8; use 4 or 8 per node)."];
+            }
+            if (nodes > 1 && ![4, 8].includes(sp)) {
+              return ["Multi-node recipes use Ulysses 4 or 8 per node so EP stays at 4 or 8 inside each host."];
+            }
+            return [];
+          }
+          if (![1, 2, 4, 8].includes(tp) || 8 % ep !== 0 || 16 % ep !== 0 || n % ep !== 0) {
+            return ["Use one host with " + allowed.join("/") + " GPUs, Ring 1 and TP × Ulysses equal to the GPU count (dividing 8 KV and 16 MoE heads)."];
           }
           if (
             tp > 1 &&
@@ -477,7 +562,7 @@ export const config = (() => {
               s.cache !== "off" ||
               s.quality === "exact")
           ) {
-            return ["For TP above 1, use 4 or 8 NVIDIA datacenter GPUs with Official BF16 dense, Cache-DiT off and a non-exact quality setting."];
+            return ["For TP above 1, use 4 or 8 NVIDIA datacenter GPUs with Official BF16 dense, Ring 1, Cache-DiT off and a non-exact quality setting."];
           }
           return [];
         },
@@ -487,7 +572,13 @@ export const config = (() => {
         const t = s.topology_mode === "manual" ? s : resource.autoTopology(s);
         const errors = resource.validateTopology(s, t);
         if (!config.supportedHardware.includes(s.hw)) errors.push("Unsupported accelerator.");
+        const nodes = Number(s.nodes || 1);
         const n = Number(s.gpus_per_node);
+        const totalGpus = nodes * n;
+        const tp = Number(t.tp_size);
+        const sp = Number(t.ulysses_degree);
+        const ring = Number(t.ring_degree || 1);
+        const ep = tp * sp;
         const ascend = s.hw === "ascend950";
         const amd = AMD.has(s.hw);
         const q = effectiveQuality(s);
@@ -508,16 +599,29 @@ export const config = (() => {
           errors.push("S6 joint requires INT4 and Sol + expert prefetch on one RTX PRO 6000 or four RTX 5090s.");
         }
         if (s.profile === "fp8_sol" && !supportsSol(s)) {
-          errors.push("The Sol recipe requires 4 × B300, 4 × H200 or 8 × H200.");
+          errors.push(
+            ring > 1 || nodes > 1
+              ? "Sol-Attn is not supported with ring_degree > 1 (falls back to dense Ring Attention at runtime); choose FP8 experts or BF16 dense, or set Ring to 1."
+              : "The Sol recipe requires 4 × B300, 4 × H200 or 8 × H200.",
+          );
         }
         if (s.profile === "a8w4" && !amd) {
           errors.push("A8W4 requires AMD gfx950 (MI350X or MI355X).");
         }
-        if (s.profile === "fp8_dense" && !supportsFp8(s)) {
-          errors.push("FP8 experts require 4 × B300/B200, 4/8 × H200 or 4/8 × MI355X/MI350X.");
+        if (
+          s.profile === "fp8_dense" &&
+          (!supportsFp8(s) ||
+            (BLACKWELL.has(s.hw) && ep !== 4) ||
+            ((s.hw === "h200" || amd) && ![4, 8].includes(ep)))
+        ) {
+          errors.push("FP8 experts require EP 4 on B300/B200 or EP 4/8 on H200/MI355X/MI350X.");
         }
-        if ((s.checkpoint === "nvfp4_prequant" || NVFP4_PROFILES.has(profile)) &&
-            (!supportsNvfp4(s) || (dualPro(s) && profile === "nvfp4_w4a16"))) {
+        if (
+          (s.checkpoint === "nvfp4_prequant" || NVFP4_PROFILES.has(profile)) &&
+          (!supportsNvfp4(s) ||
+            (BLACKWELL.has(s.hw) && ep !== 4) ||
+            (dualPro(s) && profile === "nvfp4_w4a16"))
+        ) {
           errors.push(nvfp4Requirement);
         }
         if (s.profile === "gptq_int4" && !supportsGptq(s)) {
@@ -527,8 +631,12 @@ export const config = (() => {
         if (!profiles.some((opt) => opt.id === s.profile && opt.showWhen(s))) {
           errors.push("Selected server profile does not match the chosen checkpoint and accelerator.");
         }
-        if (q === "exact" && (s.profile !== "dense" || s.cache !== "off")) {
-          errors.push("Exact native parity requires BF16 dense with Cache-DiT off.");
+        if (q === "exact" && (s.profile !== "dense" || s.cache !== "off" || ring > 1)) {
+          errors.push(
+            ring > 1
+              ? 'Ring Attention (ring_degree > 1) does not support quality="exact"; select Lossless or Auto.'
+              : "Exact native parity requires BF16 dense with Cache-DiT off.",
+          );
         }
         if (q === "lossless" && s.profile !== "dense") {
           errors.push('Quantized profiles require quality="high" (or Auto).');
@@ -543,9 +651,11 @@ export const config = (() => {
 
         const flags = [
           '--model-path "$MODEL_PATH"',
-          "--num-gpus " + n,
-          ...(Number(t.tp_size) > 1 ? ["--tp-size " + t.tp_size] : []),
-          "--ulysses-degree " + t.ulysses_degree,
+          "--num-gpus " + totalGpus,
+          ...(tp > 1 ? ["--tp-size " + tp] : []),
+          "--ulysses-degree " + sp,
+          ...(ring > 1 ? ["--ring-degree " + ring] : []),
+          ...(nodes > 1 ? ["--encoder-parallel fold"] : []),
           "--attention-backend " + (ascend ? "ascend_sparse_attn" : amd ? "aiter" : sol ? "sol_attn" : "fa"),
           "--use-fsdp-inference false",
           "--warmup-mode off",
@@ -562,7 +672,7 @@ export const config = (() => {
 
         const autoGptq = (s.hw === "h200" || (prefetch && quad5090(s))) && profile === "gptq_int4";
         const proSol = rtx && singlePro(s);
-        const layers = proSol ? 14 : residentLayersOf(s.hw, n, profile);
+        const layers = proSol ? 14 : residentLayersOf(s.hw, ep, profile);
         const offload = !autoGptq && layers < 40;
 
         if (ascend) {
@@ -604,7 +714,7 @@ export const config = (() => {
           if (prefetch && quad5090(s)) flags.push("--disable-conditioning-cache");
           if (rtx && profile === "nvfp4_cost") flags.push('--component-paths.dense "$INT4_DIR/v1/MAGI-2-int4/base"');
           if (BLACKWELL.has(s.hw) && isFp8) env.push("SGLANG_MAGI2_SM103_EP_OVERLAP=1");
-          if (s.hw === "h200" && n === 8 && isFp8) {
+          if (s.hw === "h200" && ep === 8 && isFp8) {
             env.push("SGLANG_MAGI2_SM90_EP_DIRECT=1", "SGLANG_MAGI2_SM90_EP_OVERLAP=0");
           }
         }
@@ -613,8 +723,20 @@ export const config = (() => {
 
         const verification = errors.length
           ? { serve: "error", request: "error" }
-          : verificationFor(s, n, Number(t.tp_size), q);
+          : verificationFor(s, nodes, n, tp, sp, ring, q);
         const warnings = [];
+        if (ring > 1 || nodes > 1) {
+          if (nodes === 2 && s.hw === "mi355x" && n === 8 && ring === 2 && sp === 8 && (s.profile === "dense" || s.profile === "fp8_dense")) {
+            warnings.push("Cross-node Ring × Ulysses requires PR #62745. On 2 × 8 MI355X, BF16 HTTP /v1/videos passed on 5s 540p 25 fps; 10s/20s 720p scaling was measured offline per denoising step.");
+          } else if (nodes === 1 && s.hw === "mi355x" && n === 8 && ring === 2 && sp === 4 && (s.profile === "dense" || s.profile === "fp8_dense")) {
+            warnings.push("Ring × Ulysses requires PR #62745. 1 × 8 MI355X U4×R2 was tested offline for 10s 720p parity.");
+          } else {
+            warnings.push("Cross-node Ring × Ulysses requires PR #62745. Full 482B multi-node serving and scaling are currently measured only on 2 × 8 MI355X (U8×R2); this configuration is unverified.");
+          }
+          if (s.cache !== "off") {
+            warnings.push("With ring_degree > 1, Cache-DiT automatically uses modality-split TaylorSeer instead of audio_never_skip (passing audio_never_skip=true raises an error). Check speech timing against Cache-DiT off.");
+          }
+        }
         if (verification.serve === "verified" && tier) {
           warnings.push("FP8 HTTP checks used development weights. Repeat the request with your checkpoint.");
         }
@@ -650,7 +772,7 @@ export const config = (() => {
             if (s.mode !== "text") warnings.push("Check speech timing and reference identity against FP8 with FlashAttention.");
           }
         }
-        if (Number(t.tp_size) > 1) {
+        if (tp > 1) {
           warnings.push("Tensor parallelism can change the output even with the same seed.");
         }
         if (offload && s.cache !== "off" && !(proSol && s.cache === "s6_joint")) {
@@ -673,16 +795,20 @@ export const config = (() => {
               ? "Resident dense DiT + streamed 4-bit experts"
               : "Resident DiT (40/40)";
 
+        const topologySummary = ring > 1
+          ? (nodes > 1 ? nodes + " × " + n + " GPUs · " : "") +
+            "Ulysses " + sp + " × Ring " + ring + " · EP " + ep + "/node · " + residencySummary
+          : "TP " + tp + " × Ulysses " + sp + " · EP " + ep + " · " + residencySummary;
+
         return {
           match: { hw: s.hw },
-          nnodes: 1,
+          nnodes: nodes,
           verified: verification.serve === "verified" && verification.request === "verified",
           env,
           flags,
           builder: {
             topology: t,
-            topologySummary:
-              "TP " + t.tp_size + " × Ulysses " + t.ulysses_degree + " · EP " + n + " · " + residencySummary,
+            topologySummary,
             resolvedSettings: {
               checkpoint: checkpointSummaryOf(s.checkpoint),
               profile: profileSummaryOf(s.hw, profile) + (rtx ? " + Sol + prefetch" : prefetch ? " + FA + prefetch" : ""),
