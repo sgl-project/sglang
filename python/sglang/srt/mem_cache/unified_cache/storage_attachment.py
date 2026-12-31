@@ -235,7 +235,7 @@ class StorageAttachment:
         1. drain the control queues while the bookkeeping is still intact, so
            in-flight acks / releases can still be matched to their nodes --
            otherwise host pages and host locks leak;
-        2. stop the storage threads;
+        2. stop the storage threads and close the backend;
         3. only then release whatever prefetch / backup is still tracked, since
            nothing can race the bookkeeping once the threads are gone;
         4. drain once more, because step 3 only *queues* the host pages -- this
@@ -259,9 +259,11 @@ class StorageAttachment:
             controller.detach_storage_backend()
         except Exception as e:
             logger.exception("Failed to detach storage backend.")
-            # Never crash the server for an admin operation. The controller raises
-            # while its threads are still alive, so leave `ongoing_*` untouched --
-            # a retry must still be able to match their acks.
+            # A failure after workers stopped can leave a partially closed
+            # backend. Disallow new IO and keep bookkeeping for a detach retry.
+            if not controller.enable_storage:
+                cache.enable_storage = False
+                cache.enable_storage_metrics = False
             return False, f"Failed to detach HiCache storage backend: {e}"
 
         try:
@@ -281,7 +283,10 @@ class StorageAttachment:
         via CLI args or via the admin API is detached on exit.
         """
         try:
-            if self._cache.enable_storage:
+            controller = self._cache.cache_controller
+            if self._cache.enable_storage or (
+                controller is not None and controller.storage_backend is not None
+            ):
                 self.detach(shutdown=True)
         except Exception:
             logger.exception("Failed to detach storage backend on process shutdown.")

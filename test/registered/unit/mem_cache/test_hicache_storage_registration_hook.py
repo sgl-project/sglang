@@ -25,9 +25,12 @@ sidecars) arrive through v2 alone and do not re-fire the hook.
 import contextlib
 import threading
 import unittest
+import weakref
 from types import SimpleNamespace
 from typing import Any, List, Optional
 from unittest import mock
+
+import torch
 
 from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.mem_cache.cpp_utils.native_hash import _load_native_hash_module
@@ -37,6 +40,12 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.storage import StorageBackendFactory
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+    MooncakeBaseStore,
+    MooncakeStore,
+)
+from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -125,9 +134,13 @@ def _controller(cls: type, storage_host_pool: Any, mem_pool_host: Any) -> Any:
     controller.attn_cp_group = None
     controller.attn_tp_group = None
     controller.pp_group = None
+    controller.prefetch_hit_queue = None
     controller.prefetch_hits_sync_groups = []
     controller.prefetch_completion_sync_groups = []
     if cls is HybridCacheController:
+        controller.pp_prefetch_state_lock = threading.Lock()
+        controller.pp_prefetch_states = {}
+        controller.pp_prefetch_decisions = {}
         controller.pp_prefetch_command_thread = None
         controller.pp_prefetch_command_group = None
         controller.extra_host_mem_release_queues = {}
@@ -234,11 +247,8 @@ class TestRegistrationBurstOrder(CustomTestCase):
         self.assertFalse(controller.enable_storage)
         self.assertIsNone(controller.storage_backend)
 
-    def test_hybrid_hook_failure_propagates(self):
-        # On the hybrid path the burst continues after super() has completed;
-        # a backend failure there propagates out of attach_storage_backend,
-        # failing the attach (the post-super section has no rollback of its
-        # own, exactly as for the v2 calls themselves).
+    def test_hybrid_hook_failure_rolls_the_attach_back(self):
+        # The hybrid hook runs after the base registration started the workers.
         order: List[str] = []
         group = _group()
         controller = _controller(
@@ -250,6 +260,28 @@ class TestRegistrationBurstOrder(CustomTestCase):
             _attach(controller, backend, order, host_pools=group.entries)
 
         self.assertEqual(order, ["v1", "threads", "v2:kv", "v2:mamba", "complete"])
+        self.assertTrue(backend.closed)
+        self.assertFalse(controller.enable_storage)
+        self.assertIsNone(controller.storage_backend)
+
+    def test_attach_rollback_failure_blocks_reattach_until_detach_succeeds(self):
+        order = []
+        pool = _fake_pool("kv")
+        controller = _controller(HiCacheController, pool, pool)
+        backend = RecordingBackend(order, fail_on_complete=True)
+        with (
+            mock.patch.object(backend, "close", side_effect=RuntimeError("busy")),
+            self.assertRaisesRegex(RuntimeError, "registration failed in the backend"),
+        ):
+            _attach(controller, backend, order)
+
+        self.assertIs(controller.storage_backend, backend)
+        self.assertFalse(controller.enable_storage)
+        with self.assertRaisesRegex(RuntimeError, "Detach first"):
+            _attach(controller, RecordingBackend(order), order)
+        controller.detach_storage_backend()
+        self.assertTrue(backend.closed)
+        self.assertIsNone(controller.storage_backend)
 
     def test_dynamic_sidecar_does_not_re_fire_the_hook(self):
         order: List[str] = []
@@ -266,6 +298,113 @@ class TestRegistrationBurstOrder(CustomTestCase):
             order,
             ["v1", "threads", "v2:kv", "v2:mamba", "complete", "v2:swa"],
         )
+
+
+class _LocalStore(MooncakeStore):
+    """Exercise Mooncake registration and teardown without a running master."""
+
+    def __init__(self, *, standalone=False):
+        MooncakeBaseStore.__init__(self)
+        self.config = SimpleNamespace(standalone_storage=standalone)
+        self.store = mock.Mock()
+        self.store.register_buffer.return_value = 0
+        self.store.unregister_buffer.return_value = 0
+        self.store.close.return_value = 0
+
+
+class TestMooncakeShutdown(CustomTestCase):
+    def test_unregister_failure_retains_only_live_registrations(self):
+        store = _LocalStore()
+        native = store.store
+        segment = store.hbm_segment = mock.Mock()
+        first, second = torch.empty(4), torch.empty(8)
+        ptr1, ptr2 = first.data_ptr(), second.data_ptr()
+        ref1, ref2 = weakref.ref(first), weakref.ref(second)
+        store.register_buffer(first)
+        store.register_buffer(second)
+        del first, second
+        self.assertIsNotNone(ref1())
+        native.unregister_buffer.side_effect = [0, -1, 0]
+
+        with self.assertRaisesRegex(RuntimeError, "unregister"):
+            store.close()
+        self.assertIsNone(ref1())
+        self.assertIsNotNone(ref2())
+        native.close.assert_not_called()
+        store.close()
+        store.close()
+
+        self.assertIsNone(ref2())
+        self.assertEqual(
+            native.unregister_buffer.call_args_list,
+            [mock.call(ptr1), mock.call(ptr2), mock.call(ptr2)],
+        )
+        segment.close.assert_called_once_with()
+        native.close.assert_called_once_with()
+
+    def test_standalone_close_retains_the_mapping_until_success(self):
+        store = _LocalStore(standalone=True)
+        native = store.store
+        native.close.side_effect = [-1, None]
+        buffer = torch.empty(4)
+        ref = weakref.ref(buffer)
+        store.register_buffer(buffer)
+        del buffer
+
+        with self.assertRaisesRegex(RuntimeError, "close"):
+            store.close()
+        self.assertIsNotNone(ref())
+        store.close()
+        self.assertIsNone(ref())
+        native.unregister_buffer.assert_not_called()
+
+    def test_shutdown_defers_pool_destruction_until_backend_close_succeeds(self):
+        pool = _fake_pool("kv")
+        controller = _controller(HiCacheController, pool, pool)
+        store = _LocalStore()
+        native = store.store
+        store.register_buffer(torch.empty(4))
+        event = mock.Mock()
+
+        def unregister(ptr):
+            event.synchronize.assert_called_once_with()
+            self.assertTrue(controller.storage_stop_event.is_set())
+            return 0
+
+        native.unregister_buffer.side_effect = unregister
+        native.close.side_effect = [-1, 0]
+        controller.storage_backend = store
+        controller.enable_storage = True
+        cache = SimpleNamespace(
+            cache_controller=controller,
+            host_pool_group=mock.Mock(),
+            linker=None,
+            _pending_restore_backups=[],
+            _backup_copy_events=[event],
+            enable_storage=True,
+            enable_storage_metrics=False,
+            ongoing_prefetch={},
+            ongoing_backup={},
+            _backup_requested_tokens={},
+            _storage_prefetch_hit_remaining_by_reqid={},
+            prefetch_loaded_tokens_by_reqid={},
+            prefetch_loaded_storage_start_by_reqid={},
+            storage_prefetch_retries={},
+            _storage_prefetch_wait={},
+            _heals_storage_swa_gap=False,
+            drain_storage_control_queues_local=mock.Mock(),
+        )
+        cache._storage_attachment = StorageAttachment(cache)
+        with self.assertRaisesRegex(RuntimeError, "close"):
+            UnifiedRadixCache.release_host_resources(cache)
+        cache.host_pool_group.destroy.assert_not_called()
+        self.assertIs(controller.storage_backend, store)
+        self.assertFalse(cache.enable_storage)
+
+        UnifiedRadixCache.release_host_resources(cache)
+        self.assertIsNone(controller.storage_backend)
+        native.unregister_buffer.assert_called_once()
+        cache.host_pool_group.destroy.assert_called_once_with()
 
 
 class TestNativeHashPrecondition(CustomTestCase):

@@ -3,7 +3,7 @@
 In Python mode the tokenizer manager drains on SIGTERM
 (``TokenizerManager.sigterm_watchdog``): health answers 503, requests are
 still admitted, every admitted request finishes, then a ``ShutdownReq`` stops
-the schedulers, which get ``_SCHEDULER_EXIT_TIMEOUT_SECS`` to exit before the
+the schedulers, which get ``SGLANG_SCHEDULER_EXIT_TIMEOUT`` seconds to exit before the
 process tree is killed and the server exits 0.
 
 In Rust mode the listener lives in the scheduler process that hosts it, so the
@@ -56,7 +56,7 @@ import socket
 import time
 from typing import Any, List, Optional
 
-from sglang.srt.managers.tokenizer_manager import _SCHEDULER_EXIT_TIMEOUT_SECS
+from sglang.srt.managers.tokenizer_manager import scheduler_exit_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +127,7 @@ class RustServerSigtermDrain:
         them at exit. As in Python, a scheduler not reaped within
         ``_REAP_TIMEOUT_SECS`` raises ``RuntimeError``."""
         procs = self._scheduler_procs
+        timeout = scheduler_exit_timeout()
         exit_deadline = None
         announced = False
         while alive := [proc for proc in procs if proc.is_alive()]:
@@ -142,7 +143,7 @@ class RustServerSigtermDrain:
                 and self._sigterm_received
                 and (len(alive) < len(procs) or self._drain_ended)
             ):
-                exit_deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
+                exit_deadline = time.monotonic() + timeout
             elif (
                 exit_deadline is None
                 and not self._sigterm_received
@@ -150,11 +151,11 @@ class RustServerSigtermDrain:
             ):
                 # Killing the stragglers must not read as a crash.
                 self._stop_watchdog()
-                exit_deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
+                exit_deadline = time.monotonic() + timeout
                 logger.warning(
                     "Scheduler exited without SIGTERM; treating it as a gang "
                     "shutdown, bounding the others by "
-                    f"{_SCHEDULER_EXIT_TIMEOUT_SECS}s"
+                    f"{timeout}s"
                 )
             elif (
                 exit_deadline is None
@@ -162,15 +163,10 @@ class RustServerSigtermDrain:
                 and any(proc.exitcode is not None for proc in procs)
             ):
                 # A crash: the watchdog stays armed so it is still reported.
-                exit_deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
-                logger.warning(
-                    "Scheduler crashed; bounding the others by "
-                    f"{_SCHEDULER_EXIT_TIMEOUT_SECS}s"
-                )
+                exit_deadline = time.monotonic() + timeout
+                logger.warning(f"Scheduler crashed; bounding the others by {timeout}s")
             if exit_deadline is not None and time.monotonic() >= exit_deadline:
-                elapsed = (
-                    _SCHEDULER_EXIT_TIMEOUT_SECS + time.monotonic() - exit_deadline
-                )
+                elapsed = timeout + time.monotonic() - exit_deadline
                 logger.info(
                     f"Scheduler exit deadline reached after {elapsed:.1f}s; sending "
                     f"SIGKILL to unreaped schedulers: {[proc.pid for proc in alive]}"
