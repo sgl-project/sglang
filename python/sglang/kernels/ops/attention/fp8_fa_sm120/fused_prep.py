@@ -25,6 +25,9 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
+
 # Power of two >= 16: the V^T key permutation works in groups of 16 tokens.
 BLOCK_TOKENS = 64
 
@@ -188,11 +191,55 @@ def _pack_qkv(
     )
 
 
-# One program per (head, token block) of the local shard: Q, K and V of a
+# Prescale bounds so hoisted rcp.approx.ftz.f32 stays normal without mantissa rounding.
+_SCALE_TINY = tl.constexpr(2.0**-64)
+_SCALE_HUGE = tl.constexpr(2.0**64)
+_PRESCALE_UP = tl.constexpr(2.0**96)
+_PRESCALE_DOWN = tl.constexpr(2.0**-96)
+
+
+# Scalar-hoisted rcp + 1-step NR + FMA residual matches div.rn.f32 bit-for-bit across
+# all BF16 values and positive finite FP32 scales; float8e4nv saturates +-512 to +-448.
+@triton.jit
+def _quantize_hoisted_rn(values, scale):
+    values = values.to(tl.float32)
+    if (scale < _SCALE_TINY) | (scale > _SCALE_HUGE):
+        factor = tl.where(scale < _SCALE_TINY, _PRESCALE_UP, _PRESCALE_DOWN)
+        scale = scale * factor
+        values = values * factor
+    limit = scale * 512.0
+    x = tl.maximum(tl.minimum(values, limit), -limit)
+    # scale is in [2^-64, 2^64], so .ftz avoids the software subnormal guard wrapper.
+    y0 = tl.inline_asm_elementwise(
+        "rcp.approx.ftz.f32 $0, $1;",
+        "=f,f",
+        [scale],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    inv_scale = tl.fma(y0, tl.fma(-scale, y0, 1.0), y0)
+    q0 = x * inv_scale
+    q = tl.fma(inv_scale, tl.fma(-scale, q0, x), q0)
+    # Preserve -0.0 sign bit (fma(-s, -0.0, -0.0) returns +0.0 in IEEE RN).
+    q = tl.inline_asm_elementwise(
+        "copysign.f32 $0, $1, $2;",
+        "=f,f,f",
+        [x, q],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    return q.to(tl.float8e4nv)
+
+
+# One program per (token block, head) of the local shard: Q, K and V of a
 # (token, head) go out as one 384-byte record at
 # records[head // local_heads, token, head % local_heads], the layout of a
-# destination-major Ulysses exchange.
-@triton.jit
+# destination-major Ulysses exchange. Reverse-LIFO traversal across all heads
+# reuses _head_amax_qkv's L2 tail, and .cs loads on SM120/SM121 evict dead BF16
+# inputs first so unread inputs and written FP8 records stay L2-resident.
+@triton.jit(do_not_specialize=["sequence"])
 def _quantize_destination_major(
     q,
     k,
@@ -205,9 +252,15 @@ def _quantize_destination_major(
     heads: tl.constexpr,
     local_heads: tl.constexpr,
     block_tokens: tl.constexpr,
+    load_cache_modifier: tl.constexpr,
 ):
-    head = tl.program_id(0)
-    tokens = tl.program_id(1) * block_tokens + tl.arange(0, block_tokens)
+    pid = tl.program_id(0)
+    head = pid % heads
+    token_block = (tl.cdiv(sequence, block_tokens) - 1) - (pid // heads)
+    destination = head // local_heads
+    local_head = head % local_heads
+
+    tokens = token_block * block_tokens + tl.arange(0, block_tokens)
     columns = tl.arange(0, 128)
     valid = tokens[:, None] < sequence
 
@@ -215,18 +268,28 @@ def _quantize_destination_major(
     k_scale = tl.load(scales + 1 * heads + head)
     v_scale = tl.load(scales + 2 * heads + head)
 
-    destination = head // local_heads
-    rows = destination * sequence + tokens.to(tl.int64)
-    offsets = (rows[:, None] * local_heads + head % local_heads) * 384 + columns[
-        None, :
-    ]
+    tokens64 = tokens.to(tl.int64)
+    in_offsets = (
+        head.to(tl.int64) * head_stride
+        + tokens64[:, None] * token_stride
+        + columns[None, :]
+    )
+    rows = destination.to(tl.int64) * sequence + tokens64
+    out_offsets = (rows[:, None] * local_heads + local_head) * 384 + columns[None, :]
 
-    q_tile = _load_tile(q, head, tokens, columns, valid, head_stride, token_stride)
-    tl.store(records + offsets, _quantize(q_tile, q_scale), mask=valid)
-    k_tile = _load_tile(k, head, tokens, columns, valid, head_stride, token_stride)
-    tl.store(records + offsets + 128, _quantize(k_tile, k_scale), mask=valid)
-    v_tile = _load_tile(v, head, tokens, columns, valid, head_stride, token_stride)
-    tl.store(records + offsets + 256, _quantize(v_tile, v_scale), mask=valid)
+    # Issue all three BF16 loads before FP32 casts to overlap DRAM latency at half
+    # the live register footprint.
+    q_tile = tl.load(q + in_offsets, mask=valid, cache_modifier=load_cache_modifier)
+    k_tile = tl.load(k + in_offsets, mask=valid, cache_modifier=load_cache_modifier)
+    v_tile = tl.load(v + in_offsets, mask=valid, cache_modifier=load_cache_modifier)
+
+    tl.store(records + out_offsets, _quantize_hoisted_rn(q_tile, q_scale), mask=valid)
+    tl.store(
+        records + out_offsets + 128, _quantize_hoisted_rn(k_tile, k_scale), mask=valid
+    )
+    tl.store(
+        records + out_offsets + 256, _quantize_hoisted_rn(v_tile, v_scale), mask=valid
+    )
 
 
 # _pack_qkv for operands that are already E4M3: the same stores, fed by byte
@@ -318,6 +381,14 @@ def head_scales(maximums, scales):
         )
 
 
+@torch.compiler.assume_constant_result
+def _dest_major_load_cache_modifier() -> str:
+    # .cs (LDG.E.EF.128) helps SM120/SM121 GDDR7 L2 lifecycle; hurts HBM3/HBM3e cold reads.
+    arch = current_arch()
+    return ".cs" if arch.is_sm(12, 0) or arch.is_sm(12, 1) else ""
+
+
+@replay_launches
 def quantize_heads_destination_major(q, k, v, scales, world, records):
     """Quantize [H, S, 128] views with ``scales`` [3, H] into the exchange records.
 
@@ -325,8 +396,10 @@ def quantize_heads_destination_major(q, k, v, scales, world, records):
     owns, each (token, head) as its Q, K and V bytes in order.
     """
     heads, sequence = q.shape[:2]
+    # 16 tokens x 128 cols across 4 warps gives 16 elems/thread (LDG.128 + STG.128).
+    block_tokens = 16
     with torch.cuda.device(q.device):
-        _quantize_destination_major[(heads, triton.cdiv(sequence, BLOCK_TOKENS))](
+        _quantize_destination_major[(heads * triton.cdiv(sequence, block_tokens),)](
             q,
             k,
             v,
@@ -337,8 +410,9 @@ def quantize_heads_destination_major(q, k, v, scales, world, records):
             token_stride=q.stride(1),
             heads=heads,
             local_heads=heads // world,
-            block_tokens=BLOCK_TOKENS,
-            num_warps=8,
+            block_tokens=block_tokens,
+            load_cache_modifier=_dest_major_load_cache_modifier(),
+            num_warps=4,
         )
 
 

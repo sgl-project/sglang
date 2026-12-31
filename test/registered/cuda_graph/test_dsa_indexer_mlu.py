@@ -9,6 +9,7 @@ Run on one MLU:
 """
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
@@ -34,6 +35,11 @@ register_mlu_ci(est_time=30, suite="extra-test-1-mlu")
 class TestDSAIndexerDecodeGraphMLU(CustomTestCase):
     def test_decode_capture_and_replay(self):
         enter_mlu_indexer_scope(self)
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                self._check_capture_and_replay(chunked)
+
+    def _check_capture_and_replay(self, chunked):
         indexer = create_indexer()
         case = create_forward_batch(prefill=False, lengths=[37440, 576, 37440])
         q, k, weights = (t.to("mlu") for t in (case.q, case.k, case.weights))
@@ -45,7 +51,13 @@ class TestDSAIndexerDecodeGraphMLU(CustomTestCase):
         attn_backend.init_cuda_graph_state(
             max_bs=case.batch.batch_size, max_num_tokens=q.shape[0]
         )
-        attn_backend.init_forward_metadata_out_graph(case.batch, in_capture=True)
+        # Two rows per chunk leaves a partial last chunk on the three-request batch.
+        budget = patch(
+            "sglang.srt.hardware_backend.mlu.attention.dsa_backend._paged_mqa_rows_per_chunk",
+            return_value=2,
+        )
+        with budget if chunked else nullcontext():
+            attn_backend.init_forward_metadata_out_graph(case.batch, in_capture=True)
 
         def project(q_lora, x, positions, **kwargs):
             capture_states.append(torch.mlu.is_current_stream_capturing())

@@ -101,6 +101,19 @@ sglang serve \
 - **Runtime defaults (omitted from the picker and command above):** `Wan2_2_T2V_A14B_Config` defaults `--flow-shift` to `12.0` (`I2V-A14B` and `TI2V-5B` default to `5.0`); `--tp-size 1`, `--encoder-parallel auto`, `--enable-torch-compile false`, and resident DiT (`--dit-cpu-offload false` under `--performance-mode speed`) are also runtime defaults. On `main` / post-`v1.0.1` nightlies, Wan2.2 online FP8 QKV fusion (with the SM100 large-`M` shared-quantization cutoff), B200 (`sm_100`) FlashInfer `cute-dsl` dense BF16 attention hybrid routing, and non-uniform/varlen Ulysses head-group pipelining are all enabled by default without extra flags.
 - `--warmup-resolutions 1280x720`: pre-warms the 720p serving shape at startup instead of the default 480p warmup. On 8×H100 (80 GB), add `--warmup-num-frames 21` so warmup crosses Wan's sharded-decode frame threshold instead of staying at the default 17-frame warmup.
 
+#### Local AI and workstation GPUs (derived, unverified)
+
+The command builder also exposes single- and multi-GPU recipes for **RTX PRO 6000 Blackwell (96 GB)**, **DGX Spark (GB10, 128 GB unified)**, **RTX 5090 (32 GB)**, and **RTX 4090 (24 GB)** across `T2V A14B`, `I2V A14B`, and `TI2V 5B`. These combinations are derived from checkpoint sizes (~56 GiB dual-expert A14B DiT + ~11 GiB UMT5 + ~0.5 GiB VAE; ~22 GiB total for TI2V 5B) and runtime memory policies and remain marked **Unverified** until full HTTP verification completes:
+
+| Hardware | GPUs | A14B topology (`CFG × TP × Ulysses`) | Default placement (`Auto`) | Notes |
+| --- | --- | --- | --- | --- |
+| RTX PRO 6000 (96 GB) | 1, 2, 4, 8 | `1×1×1`, `2×1×1`, `2×1×2`, `2×1×4` | `--performance-mode speed` | Dual-expert tight-VRAM policy keeps only the active expert in VRAM via `snapshot-offload` (~0.5 s boundary swap) when needed. Default attention: `Dynamic cuDNN / SDPA`. |
+| DGX Spark (128 GB unified) | 1 | `1×1×1` | `--performance-mode speed` | All A14B (~67.5 GiB) and TI2V-5B (~22 GiB) weights fit resident in the shared 128 GB pool; avoid whole-component CPU offload. Default attention: `Torch SDPA`. |
+| RTX 5090 (32 GB) | 1 / 2 | `1×1×1` / `1×2×1` | 1 GPU: `--performance-mode memory --layerwise-offload-components dit,text_encoder`; 2 GPUs: `--performance-mode memory --layerwise-offload-components text_encoder` | Keeps the ~0.5 GiB Wan VAE resident; at 2 GPUs (`TP=2`) one active 14 GiB expert stays whole on GPU during denoise (`TI2V 5B` 1 GPU streams `text_encoder` only; 2/4/8 GPUs use `TP=2` resident). Default attention: `Torch SDPA`. |
+| RTX 5090 (32 GB) | 4 / 8 | `1×4×1` / `2×4×1` | `--performance-mode speed` | `TP=4` shards A14B + UMT5 to ~17.3 GiB/GPU (~14.5 GiB during denoise with auto `text_encoder` `snapshot-offload`). |
+| RTX 4090 (24 GB) | 1 / 2 / 4 | `1×1×1` / `1×2×1` / `1×4×1` | 1–2 GPUs: `--performance-mode memory --layerwise-offload-components dit,text_encoder`; 4 GPUs: `--performance-mode memory --layerwise-offload-components text_encoder` | At 4 GPUs (`TP=4`), one active 7 GiB expert stays whole on GPU while UMT5 streams; **Resident** is also selectable for 480p or Online FP8 (720p/81f activations are tight on 24 GB). Default attention: `FlashAttention`. |
+| RTX 4090 (24 GB) | 8 | `1×8×1` | `--performance-mode speed` | `TP=8` shards A14B + UMT5 to ~8.9 GiB/GPU, leaving ~15 GiB per card for 720p activations. |
+
 ## 4. Model Invocation
 
 ### 4.1 Basic Usage

@@ -55,11 +55,15 @@ def test_fp8_gqa_fallback_skips_quantization():
     )
     with patch.object(backend, "_use_fp8_attn", False):
         expected = impl.forward(q, k, v)
-    generation = backend._quant_gen.get(q.device)
-    with patch.object(backend, "_use_fp8_attn", True):
+    with (
+        patch.object(backend, "_use_fp8_attn", True),
+        patch.object(
+            backend, "_per_tensor_quant_fp8", wraps=backend._per_tensor_quant_fp8
+        ) as quantize,
+    ):
         out = impl.forward(q, k, v)
     assert torch.equal(out, expected)
-    assert backend._quant_gen.get(q.device) == generation
+    quantize.assert_not_called()
 
 
 @pytest.mark.parametrize("racy", [True, False])

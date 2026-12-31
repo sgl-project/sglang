@@ -568,7 +568,7 @@ class SchedulerBatchResultProcessor:
 
             hidden_state_offset = 0
             prefill_hidden_capture_mode = self._get_prefill_hidden_capture_mode(
-                batch,
+                batch, result
             )
 
             # Without prefix sharing, decode reads only the SWA window, so a
@@ -1056,13 +1056,15 @@ class SchedulerBatchResultProcessor:
             )
 
     @staticmethod
-    def _get_prefill_hidden_capture_mode(batch: ScheduleBatch) -> CaptureHiddenMode:
+    def _get_prefill_hidden_capture_mode(
+        batch: ScheduleBatch, result: GenerationBatchResult
+    ) -> CaptureHiddenMode:
         return get_required_capture_hidden_mode(
             max(
                 batch.return_hidden_states_mode,
                 get_server_return_hidden_states_mode(),
             ),
-            batch.spec_info,
+            result.next_draft_input,
         )
 
     def _apply_prefill_grammar(
@@ -1222,6 +1224,15 @@ class SchedulerBatchResultProcessor:
         if result.output_ids is not None:
             return result.output_ids
         still_in_batch_rows = self._rows_still_in_batch(batch)
+        if (
+            step := getattr(batch, "prefix_step", None)
+        ) is not None and step.speculative:
+            step.output_starts = tuple(
+                len(req.output_ids) if live else -1
+                for req, live in zip(
+                    batch.launched_reqs, still_in_batch_rows, strict=True
+                )
+            )
         if result.copy_done is not None:
             result.copy_done.synchronize()
         next_token_ids = result.next_token_ids

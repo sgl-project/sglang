@@ -1550,6 +1550,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
 
     @classmethod
     def _patch_tp_int8_moe(cls, stack, *, gate_up, quant, counts, experts, inverse):
+        from sglang.kernels.ops import activation as act_ops
         from sglang.srt.environ import envs
         from sglang.srt.hardware_backend.sail.moe import deepgemm_moe as tp
 
@@ -1583,6 +1584,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
             ("grouped_gemm_nt_i8i8bf16_nopad", nopad),
             ("per_token_quant_int8", wrapped_quant),
             ("silu_and_mul_post_per_token_quant_int8", standin_fused),
+            ("silu_and_mul", act_ops._SILU_AND_MUL.forward_native),
             ("situ_and_mul", cls._fake_situ),
             (
                 "swiglu_no_interleaved_with_alpha_and_limit",
@@ -1696,7 +1698,12 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                         lambda: SimpleNamespace(is_megamoe=lambda: False),
                     ),
                     (ep_mod, "dispose_tensor", lambda x: None),
-                    (ep_mod, "_legacy_silu_and_mul", act_ops.silu_and_mul),
+                    # These fixtures use CPU tensors even on a PPU test host.
+                    (
+                        ep_mod,
+                        "_legacy_silu_and_mul",
+                        act_ops._SILU_AND_MUL.forward_native,
+                    ),
                     (
                         sail_entrypoint,
                         "grouped_gemm_nt_i8i8bf16_nopad",

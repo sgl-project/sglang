@@ -9,6 +9,10 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import (
+    GenerateReqInput,
+    TokenizedGenerateReqInput,
+)
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.cache import (
@@ -39,7 +43,10 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
-from sglang.srt.runtime_context import get_mm
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+)
+from sglang.srt.runtime_context import get_mm, get_serving
 from sglang.srt.rust_extensions import load_rust_extension
 
 logger = logging.getLogger(__name__)
@@ -156,6 +163,20 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         ]
         return payload
 
+    def _defer_cuda_ipc_reconstruction(self, request_obj) -> bool:
+        if not (self.keep_mm_features_on_device and get_mm().mm_enable_dp_encoder):
+            return False
+        # streaming-session forks reject media still held by a transport proxy
+        # (duplicate images or embedding-cache hits skip the encoder); regular
+        # requests without session_params keep deferred reconstruction
+        if (
+            get_serving().enable_streaming_session
+            and isinstance(request_obj, (GenerateReqInput, TokenizedGenerateReqInput))
+            and request_obj.session_params
+        ):
+            return False
+        return True
+
     def _patchify_images(self, images: list) -> list:
         return [self._patchify_image(image) for image in images]
 
@@ -208,6 +229,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             if base.images
             else []
         )
+        defer_reconstruction = self._defer_cuda_ipc_reconstruction(request_obj)
         tokens, items = [], []
         for token in ids:
             if token != self.image_token_id:
@@ -219,6 +241,8 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 metadata[DEFERRED_IMAGE_PREPROCESS_KEY] = (
                     DeferredDeepseekV41ResizeSpec.from_plan(plan)
                 )
+            if defer_reconstruction:
+                metadata[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
             count = len(image_token_types(lh, lw))
             start = len(tokens)
             tokens.extend([self.image_token_id] * count)
@@ -230,6 +254,10 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                     model_specific_data=metadata,
                 )
             )
+        if defer_reconstruction:
+            # scheduler only honors deferred IPC/VMM reconstruction once hash
+            # and pad_value are populated (cuda_vmm wraps outside this method)
+            await self.hash_executor.set_pad_values(items)
         return MultimodalProcessorOutput(
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),
@@ -313,6 +341,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             image_data,
             content_hashes=getattr(request_obj, "mm_content_hashes", None),
         )
+        defer_reconstruction = self._defer_cuda_ipc_reconstruction(request_obj)
         artifact_iter = iter(artifacts)
         tokens, items = [], []
         for token in ids:
@@ -327,6 +356,8 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 )
             elif artifact.packed:
                 metadata[PACKED_PATCHES_KEY] = True
+            if defer_reconstruction:
+                metadata[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
             count = num_image_tokens(artifact.n_llm_h, artifact.n_llm_w)
             start = len(tokens)
             tokens.extend([self.image_token_id] * count)
