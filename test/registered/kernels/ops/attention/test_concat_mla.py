@@ -297,5 +297,102 @@ def test_mla_cast_fp8(q_tokens, k_tokens, rope) -> None:
         assert torch.equal(out.view(torch.uint8), ref.to(FP8).view(torch.uint8))
 
 
+requires_sm90_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0),
+    reason="mla_fused_prep requires CUDA SM90+",
+)
+
+
+@requires_sm90_cuda
+@pytest.mark.parametrize("q_dim", [1024, 1536])
+@pytest.mark.parametrize("tokens", [0, 1, 7, 64])
+def test_fused_mla_qka_rmsnorm(q_dim: int, tokens: int) -> None:
+    """Fused Q/K-latent RMSNorm matches FP32 reference within 1 BF16 ULP for q_dim 1024 and 1536."""
+    from sglang.kernels.ops.attention.mla_fused_prep import fused_mla_qka_rmsnorm
+
+    torch.manual_seed(0)
+    latent = torch.randn(tokens, q_dim + 576, device=DEVICE, dtype=DTYPE)
+    q_in = latent[:, :q_dim]
+    k_in = latent[:, q_dim : q_dim + 512]
+    qw = torch.randn(q_dim, device=DEVICE, dtype=DTYPE)
+    kw = torch.randn(512, device=DEVICE, dtype=DTYPE)
+    q_out, k_out = fused_mla_qka_rmsnorm(q_in, k_in, qw, kw, 1e-6, 1e-6)
+    if tokens == 0:
+        assert q_out.shape == (0, q_dim) and k_out.shape == (0, 512)
+        return
+    q_ref = (
+        q_in.float()
+        * torch.rsqrt(q_in.float().square().mean(-1, keepdim=True) + 1e-6)
+        * qw.float()
+    ).to(DTYPE)
+    k_ref = (
+        k_in.float()
+        * torch.rsqrt(k_in.float().square().mean(-1, keepdim=True) + 1e-6)
+        * kw.float()
+    ).to(DTYPE)
+    assert (q_out.view(torch.int16) - q_ref.view(torch.int16)).abs().max() <= 1
+    assert (k_out.view(torch.int16) - k_ref.view(torch.int16)).abs().max() <= 1
+
+
+@requires_sm90_cuda
+@pytest.mark.parametrize("heads,pad_heads", [(16, 64), (128, 128)])
+@pytest.mark.parametrize("tokens", [1, 17])
+def test_fused_mla_rope64_kv512_qpad_matches_unfused(
+    heads: int, pad_heads: int, tokens: int
+) -> None:
+    """Fused RoPE64 + KV512 + Q-pad matches unfused rope + set_mla_kv_buffer + concat bit-for-bit."""
+    from sglang.kernels.ops.attention.concat_mla import concat_mla_absorb_q
+    from sglang.kernels.ops.attention.mla_fused_prep import (
+        fused_mla_rope64_kv512_qpad,
+    )
+    from sglang.kernels.ops.attention.rope import _jit_fused_rope_module
+    from sglang.kernels.ops.kvcache.set_mla_kv_buffer import set_mla_kv_buffer
+
+    torch.manual_seed(1)
+    q_nope = torch.randn(tokens, heads, 512, device=DEVICE, dtype=DTYPE)
+    q_pe = torch.randn(tokens, heads, 64, device=DEVICE, dtype=DTYPE)
+    k_nope = torch.randn(tokens, 1, 512, device=DEVICE, dtype=DTYPE)
+    k_pe = torch.randn(tokens, 1, 64, device=DEVICE, dtype=DTYPE)
+    angles = torch.randn(128, 32, device=DEVICE, dtype=torch.float32)
+    cos_sin = torch.cat([angles.cos(), angles.sin()], dim=-1).contiguous()
+    positions = torch.randint(0, 128, (tokens,), device=DEVICE, dtype=torch.int64)
+    out_loc = torch.arange(1, tokens + 1, device=DEVICE, dtype=torch.int64)
+    if tokens > 2:
+        out_loc[1] = 0
+
+    q_pe_f, k_pe_f = q_pe.clone(), k_pe.clone()
+    q_pe_u, k_pe_u = q_pe.clone(), k_pe.clone()
+    q_full_f = torch.zeros(tokens, pad_heads, 576, device=DEVICE, dtype=DTYPE)
+    q_full_u = torch.zeros_like(q_full_f)
+    kv_f = torch.full((tokens + 8, 1, 576), 7.5, device=DEVICE, dtype=DTYPE)
+    kv_u = kv_f.clone()
+
+    fused_mla_rope64_kv512_qpad(
+        q_nope,
+        q_pe_f,
+        k_nope,
+        k_pe_f,
+        cos_sin,
+        positions,
+        out_loc,
+        q_full_f[:, :heads, :],
+        kv_f,
+        reserved_skip_index=0,
+    )
+    _jit_fused_rope_module(False, 64, DTYPE, DTYPE).run_rope(
+        q_pe_u, k_pe_u, cos_sin, positions
+    )
+    set_mla_kv_buffer(kv_u, out_loc, k_nope, k_pe_u, reserved_skip_index=0)
+    concat_mla_absorb_q(q_nope, q_pe_u, out=q_full_u[:, :heads, :])
+
+    assert torch.equal(q_full_f, q_full_u)
+    assert torch.equal(kv_f, kv_u)
+    assert torch.equal(q_pe_f, q_pe_u)
+    assert torch.equal(k_pe_f, k_pe_u)
+    if pad_heads > heads:
+        assert not q_full_f[:, heads:, :].any()
+    assert (kv_f[0] == 7.5).all()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

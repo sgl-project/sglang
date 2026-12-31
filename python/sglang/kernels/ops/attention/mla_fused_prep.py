@@ -15,7 +15,7 @@ _mla_fused_prep_compiled = False
 
 
 def mla_fused_prep_ready() -> bool:
-    return current_arch().is_sm_at_least(10) and (
+    return current_arch().is_sm_at_least(9) and (
         _mla_fused_prep_compiled or not torch.cuda.is_current_stream_capturing()
     )
 

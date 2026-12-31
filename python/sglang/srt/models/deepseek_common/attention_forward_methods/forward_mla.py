@@ -165,23 +165,29 @@ if _is_cuda:
 
 
 def _can_fuse_mla_qka_rmsnorm(module, q: torch.Tensor, k_nope: torch.Tensor) -> bool:
+    from sglang.kernels.arch import current_arch
+
+    is_sm100_plus = current_arch().is_sm_at_least(10)
+    vec_bytes = 32 if is_sm100_plus else 16
+    vec_elems = vec_bytes // 2
     if (
         not _is_cuda
         or _is_hip
         or q.ndim != 2
         or k_nope.ndim != 2
         or q.shape[0] == 0
-        or q.shape != (k_nope.shape[0], 1024)
+        or q.shape[0] != k_nope.shape[0]
+        or q.shape[1] not in (1024, 1536)
         or k_nope.shape[1] != 512
         or q.dtype != torch.bfloat16
         or k_nope.dtype != torch.bfloat16
         or q.stride(1) != 1
         or k_nope.stride(1) != 1
-        or q.stride(0) % 16 != 0
-        or k_nope.stride(0) % 16 != 0
+        or q.stride(0) % vec_elems != 0
+        or k_nope.stride(0) % vec_elems != 0
         or torch.compiler.is_compiling()
-        or q.data_ptr() % 32 != 0
-        or k_nope.data_ptr() % 32 != 0
+        or q.data_ptr() % vec_bytes != 0
+        or k_nope.data_ptr() % vec_bytes != 0
     ):
         return False
     from sglang.kernels.fused_op import get_fused_op_backend
@@ -199,7 +205,7 @@ def _can_fuse_mla_qka_rmsnorm(module, q: torch.Tensor, k_nope: torch.Tensor) -> 
         fwd = norm.__dict__.get("_forward_method")
         if (
             type(norm) is not RMSNorm
-            or not norm.use_jit_rmsnorm
+            or (is_sm100_plus and not norm.use_jit_rmsnorm)
             or not norm.has_weight
             or norm.cast_x_before_out_mul
             or norm.override_orig_dtype is not None
@@ -211,7 +217,7 @@ def _can_fuse_mla_qka_rmsnorm(module, q: torch.Tensor, k_nope: torch.Tensor) -> 
                 and getattr(fwd, "__func__", None) is not RMSNorm.forward_cuda
             )
             or norm.weight.dtype != torch.bfloat16
-            or norm.weight.data_ptr() % 32 != 0
+            or norm.weight.data_ptr() % vec_bytes != 0
         ):
             return False
     return True

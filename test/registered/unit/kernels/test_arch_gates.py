@@ -14,6 +14,7 @@ from sglang.kernels.arch.base import DeviceArch
 from sglang.kernels.ops.attention import (
     inkling2_decode_attention_sm90,
     inkling2_rel_verify_mxfp8_sm120,
+    mla_fused_prep,
 )
 from sglang.kernels.ops.gemm import bf16_fp32, hopper_bf16_gemv
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120
@@ -37,6 +38,7 @@ def _hip_arch(gcn_arch: str) -> HipArch:
 # What torch.cuda.get_device_capability() reports next to each architecture;
 # ROCm answers too, and gfx950 answers (9, 5).
 _ARCHS = {
+    "sm80": (_cuda_arch(8, 0), (8, 0)),
     "sm90": (_cuda_arch(9, 0), (9, 0)),
     "sm100": (_cuda_arch(10, 0), (10, 0)),
     "sm120": (_cuda_arch(12, 0), (12, 0)),
@@ -176,6 +178,24 @@ def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected
     if not expected:
         with pytest.raises(RuntimeError, match="SM120 or SM121"):
             inkling2_rel_verify_mxfp8_sm120._require_sm12x()
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [
+        ("sm80", False),
+        ("sm90", True),
+        ("sm100", True),
+        ("sm120", True),
+        ("gfx950", False),
+        ("cpu", False),
+    ],
+)
+def test_mla_fused_prep_requires_cuda_sm90_plus(fake_arch, monkeypatch, arch, expected):
+    """MLA fused prep uses 16B vectors on Hopper (SM90) and 32B on Blackwell+."""
+    fake_arch(arch)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert mla_fused_prep.mla_fused_prep_ready() is expected
 
 
 if __name__ == "__main__":
