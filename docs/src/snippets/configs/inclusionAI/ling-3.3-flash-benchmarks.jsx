@@ -1,9 +1,9 @@
-// Four rounds of uncached, fixed-length streaming requests. Each speed row gives
+// FP8 on GB300 used four rounds of uncached, fixed-length streaming requests. Each speed row gives
 // the prompt count per round and the geometric mean of burst-level measurements.
 // Throughput includes both prompt and generated tokens, divided by four GPUs.
 export const benchmarks = [
   {
-    match: { hw: "gb300", spec: "off" },
+    match: { hw: "gb300", quant: "fp8", spec: "off" },
     sglang_version: "lmsysorg/sglang:ling-3.3-flash",
     latencyPercentile: "Mean",
     notes: "4× GB300, TP4. Standard decoding. GSM8K ended with 1,315 stops and 4 length cutoffs. Measurements used a source build with 8,192-token prefill chunks, 32 running requests and a 0.90 static memory fraction. See [benchmark settings](#benchmarks-on-4×-gb300-at-tp4) for the workload and commands.",
@@ -28,7 +28,7 @@ export const benchmarks = [
     accuracy: { gsm8k_pct: 96.66, stop_rate_pct: 99.70 },
   },
   {
-    match: { hw: "gb300", spec: "dspark" },
+    match: { hw: "gb300", quant: "fp8", spec: "dspark" },
     sglang_version: "lmsysorg/sglang:ling-3.3-flash",
     latencyPercentile: "Mean",
     notes: "4× GB300, TP4. DSpark with a four-token block and five verification tokens. GSM8K ended with 1,316 stops and 3 length cutoffs. Measurements used a source build with 8,192-token prefill chunks, 32 running requests and a 0.90 static memory fraction. See [benchmark settings](#benchmarks-on-4×-gb300-at-tp4) for the workload and commands.",
@@ -52,4 +52,78 @@ export const benchmarks = [
     ],
     accuracy: { gsm8k_pct: 96.51, stop_rate_pct: 99.77 },
   },
+  // B300 rows are [input tokens, concurrency, P50 TTFT, P50 TPOT, total tokens/s/GPU].
+  ...[
+    {
+      gpus: "2", spec: "off",
+      accuracy: { gsm8k_pct: 95.91, stop_rate_pct: 99.01 },
+      notes: "2× B300 TP2, standard. GSM8K had 1,306 stops and 13 length cutoffs. At concurrency 4, aggregate output was 329.321 tok/s at 8K and 227.062 tok/s at 32K.",
+      rows: [
+        [1024, 1, 283.616, 8.4716, 164.983],
+        [1024, 8, 650.092, 11.4898, 937.398],
+        [1024, 16, 798.315, 14.1623, 1518.970],
+        [1024, 32, 1067.724, 17.4833, 2444.859],
+        [8192, 1, 783.897, 8.5290, 841.504],
+        [8192, 4, 986.837, 10.1972, 2799.225],
+        [32768, 1, 1027.140, 8.5523, 3067.191],
+        [32768, 4, 2906.820, 11.8779, 7379.506],
+      ],
+    },
+    {
+      gpus: "2", spec: "dspark",
+      accuracy: { gsm8k_pct: 96.51, stop_rate_pct: 99.24 },
+      notes: "2× B300 TP2, DSpark. GSM8K had 1,309 stops and 10 length cutoffs. Verify-weighted acceptance length was 4.25 tokens on six code and math prompts. At concurrency 4, aggregate output was 567.279 tok/s at 8K and 366.988 tok/s at 32K.",
+      rows: [
+        [1024, 1, 228.675, 4.2406, 316.194],
+        [1024, 8, 678.551, 8.0392, 1214.091],
+        [1024, 16, 618.788, 11.4141, 1822.302],
+        [1024, 32, 1731.483, 12.3070, 2388.391],
+        [8192, 1, 376.970, 3.3756, 2043.098],
+        [8192, 4, 502.291, 5.3818, 4821.873],
+        [32768, 1, 1034.389, 2.3642, 7327.013],
+        [32768, 4, 2902.372, 5.1011, 11927.115],
+      ],
+    },
+    {
+      gpus: "4", spec: "off",
+      accuracy: { gsm8k_pct: 95.98, stop_rate_pct: 99.01 },
+      notes: "4× B300 TP4, standard. GSM8K had 1,306 stops and 13 length cutoffs. At concurrency 4, aggregate output was 356.324 tok/s at 8K and 244.310 tok/s at 32K.",
+      rows: [
+        [1024, 1, 266.428, 8.4139, 83.455],
+        [1024, 8, 580.558, 10.1143, 531.171],
+        [1024, 16, 780.269, 12.2597, 862.446],
+        [1024, 32, 918.312, 14.2718, 1485.343],
+        [8192, 1, 491.992, 8.4712, 448.818],
+        [8192, 4, 877.944, 9.3800, 1514.376],
+        [32768, 1, 928.858, 8.4908, 1571.352],
+        [32768, 4, 2620.504, 11.1937, 3970.039],
+      ],
+    },
+    {
+      gpus: "4", spec: "dspark",
+      accuracy: { gsm8k_pct: 96.13, stop_rate_pct: 99.32 },
+      notes: "4× B300 TP4, DSpark. GSM8K had 1,310 stops and 9 length cutoffs. Verify-weighted acceptance length was 4.28 tokens on six code and math prompts. At concurrency 4, aggregate output was 586.527 tok/s at 8K and 377.607 tok/s at 32K.",
+      rows: [
+        [1024, 1, 244.268, 3.1109, 205.460],
+        [1024, 8, 499.825, 7.1915, 695.802],
+        [1024, 16, 669.463, 9.4189, 1081.547],
+        [1024, 32, 836.638, 13.7165, 1442.546],
+        [8192, 1, 306.648, 3.0885, 1137.566],
+        [8192, 4, 474.665, 5.5149, 2492.738],
+        [32768, 1, 955.091, 2.2356, 3907.078],
+        [32768, 4, 2615.267, 4.7192, 6136.110],
+      ],
+    },
+  ].map(({ gpus, spec, accuracy, notes, rows }) => ({
+    match: { hw: "b300", quant: "mxfp4", gpus, spec },
+    sglang_version: "7097e20d9fc",
+    latencyPercentile: "P50",
+    notes: "Source build only. Container verification is pending. We used SGLang 7097e20d9fc with the MXFP4 changes from [sgl-project/sglang#63559](https://github.com/sgl-project/sglang/pull/63559), transformers==5.19.0 and --bf16-gemm-backend torch on B300 (SM103). One sglang.benchmark.server_traffic --flush-cache sweep per layout and mode, N = 2 × C (two timed requests at C = 1). All 1,319 GSM8K questions used enable_thinking=false. " +
+      notes + " Throughput per GPU includes input and output. See [B300 measurements](#b300-mxfp4-benchmarks).",
+    speed: rows.map(([isl, max_concurrency, ttft_ms, tpot_ms, tokens_per_sec_per_gpu]) => ({
+      workload: { dataset: "Travel prompts", isl, osl: 512, max_concurrency, num_prompts: 2 * max_concurrency },
+      ttft_ms, tpot_ms, tokens_per_sec_per_gpu,
+    })),
+    accuracy,
+  })),
 ];
