@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Final
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -27,12 +28,17 @@ def get_multicast_ptr(tensor: torch.Tensor) -> int:
     from torch._C._distributed_c10d import _SymmetricMemory
 
     ptr = _SymmetricMemory.rendezvous(tensor).multicast_ptr
-    assert ptr != 0, "tensor has no multicast alias; was it allocated p2p?"
+    if ptr == 0:
+        raise RuntimeError("tensor has no multicast alias; was it allocated p2p?")
     return ptr
 
 
 @cache_once
 def _jit_pull_module(dtype: torch.dtype, num_unroll: int) -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError(
+            f"nvlink_comm pull requires CUDA SM90+, got {current_arch()}"
+        )
     args = make_cpp_args(dtype, is_arch_support_pdl())
     return load_jit(
         "nvlink_comm_pull",
@@ -47,6 +53,10 @@ def _jit_pull_module(dtype: torch.dtype, num_unroll: int) -> Module:
 
 @cache_once
 def _jit_push_module(dtype: torch.dtype, world_size: int) -> Module:
+    if world_size >= 8 and not current_arch().is_sm_at_least(9):
+        raise RuntimeError(
+            f"nvlink_comm push (world_size={world_size}) requires CUDA SM90+, got {current_arch()}"
+        )
     args = make_cpp_args(dtype, is_arch_support_pdl())
     return load_jit(
         "nvlink_comm_push",

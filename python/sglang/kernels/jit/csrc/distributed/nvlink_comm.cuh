@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -360,14 +362,10 @@ PULL_KERNEL void nvlink_pull_kernel(const __grid_constant__ NVLinkCommPullParams
 
 /// Block size for the push kernel: the smallest that still spreads the work
 /// over every SM, capped at the launch bound.
-inline auto choose_push_block_size(uint32_t num_vecs) -> uint32_t {
-  static const uint32_t kNumSM = [] {
-    int device = 0;
-    CHECK_CUDA(cudaGetDevice(&device));
-    return host::runtime::get_sm_count(device);
-  }();
+inline auto choose_push_block_size(uint32_t num_vecs, int device_id) -> uint32_t {
+  const auto num_sm = host::runtime::get_sm_count(device_id);
   for (const uint32_t block_size : {128u, 256u, 384u, 512u}) {
-    if (host::div_ceil(num_vecs, block_size) <= kNumSM) return block_size;
+    if (host::div_ceil(num_vecs, block_size) <= num_sm) return block_size;
   }
   return 1024u;
 }
@@ -409,7 +407,7 @@ struct NVLinkComm {
       const tvm::ffi::Optional<TensorView>& residual,
       uint32_t domain_tokens,
       uint32_t total_tokens,
-      uint32_t prefix_bytes) {
+      int64_t prefix_bytes) {
     if (!residual.has_value()) return nullptr;
     const auto tokens = static_cast<uint32_t>(residual.value().size(0));
     const auto* base = static_cast<const uint8_t*>(residual.value().data_ptr());
@@ -428,23 +426,28 @@ struct NVLinkComm {
     auto D = SymbolicSize{"hidden_size"};
     auto device_ = SymbolicDevice{};
     auto dtype_ = SymbolicDType{};
-    if constexpr (!std::is_same_v<T, void>) dtype_.set_options<T>();
+    dtype_.set_options<T>();
     device_.set_options<kDLGPU>();
     TensorMatcher({-1, D})  //
         .with_dtype(dtype_)
         .with_device(device_)
+        .ensure_alignment(kVecBytes)
         .verify(in, info);
     TensorMatcher({-1, D})  //
         .with_dtype(dtype_)
         .with_device(device_)
+        .ensure_alignment(kVecBytes)
         .verify(out, info);
     if (residual.has_value()) {
       TensorMatcher({-1, D})  //
           .with_dtype(dtype_)
           .with_device(device_)
+          .ensure_alignment(kVecBytes)
           .verify(residual.value(), info);
     }
-    return {D.unwrap(), device_.unwrap()};
+    const auto hidden_size = D.unwrap();
+    CHECK_HOST(hidden_size > 0 && hidden_size % kVecSize == 0) << hidden_size;
+    return {hidden_size, device_.unwrap()};
   }
 
  private:
@@ -454,13 +457,21 @@ struct NVLinkComm {
       const TensorView in,
       const TensorView out,
       const tvm::ffi::Optional<TensorView> residual) {
+    static_assert(
+        kWorldSize >= 2 && kWorldSize <= device::distributed::kMaxWorldSize,
+        "kWorldSize must be in [2, kMaxWorldSize]");
     CHECK_HOST(push.world_size == kWorldSize) << push.world_size << " != " << kWorldSize;
     const auto [hidden_size, device] = check_params(in, out, residual);
+    if constexpr (kWorldSize >= 8 && (kPrim & Primitive::AG)) {
+      CHECK_HOST(push.mc_workspace != nullptr);
+    }
+
     const auto rank = push.rank;
     const auto num_vecs_per_token = static_cast<uint32_t>(hidden_size / kVecSize);
+    const auto bytes_per_token = static_cast<int64_t>(num_vecs_per_token) * kVecBytes;
     const auto num_push_vecs = static_cast<uint32_t>(in.numel() / kVecSize);
     const auto num_poll_vecs = static_cast<uint32_t>(out.numel() / kVecSize);
-    const auto slot_bytes = static_cast<int64_t>(push.slot_bytes);
+    const auto slot_bytes = push.slot_bytes;
     const auto out_nbytes = static_cast<int64_t>(out.numel() * sizeof(T));
     const auto num_tokens = static_cast<uint32_t>(in.size(0));
     const auto out_tokens = static_cast<uint32_t>(out.size(0));
@@ -468,33 +479,32 @@ struct NVLinkComm {
     const auto routing = get_routing(total_tokens, rank, kWorldSize);
 
     uint32_t dst_offset = 0;
+    PushWorkSpace<kWorldSize> ws{};
     if constexpr (kPrim == Primitive::AR) {
-      CHECK_HOST(num_tokens == out_tokens);
-      CHECK_HOST(out_nbytes <= push.slot_bytes);
+      CHECK_HOST(num_tokens == out_tokens) << num_tokens << ' ' << out_tokens;
+      ws = push.get_workspace<kWorldSize>(out_nbytes);
       dst_offset = static_cast<uint32_t>(rank * slot_bytes);
     } else if constexpr (kPrim == Primitive::RS) {
-      CHECK_HOST(out_tokens == routing.num_rank_tokens);
-      CHECK_HOST(out_nbytes <= push.slot_bytes);
+      CHECK_HOST(out_tokens == routing.num_rank_tokens) << out_tokens << ' ' << routing.num_rank_tokens;
+      const auto max_rank_bytes = host::div_ceil(num_tokens, kWorldSize) * bytes_per_token;
+      ws = push.get_workspace<kWorldSize>(max_rank_bytes);
       // dst_offset is not used for this case
     } else {
       static_assert(kPrim == Primitive::AG);
-      CHECK_HOST(num_tokens == routing.num_rank_tokens);
-      CHECK_HOST(out_nbytes <= slot_bytes * kWorldSize);
-      dst_offset = routing.prefix_tokens * static_cast<uint32_t>(num_vecs_per_token * kVecBytes);
+      CHECK_HOST(num_tokens == routing.num_rank_tokens) << num_tokens << ' ' << routing.num_rank_tokens;
+      // Slice the whole plane: the kernel reaches every slot, not just this rank's.
+      ws = push.get_workspace<kWorldSize>(/*size=*/0);
+      CHECK_HOST(out_nbytes <= slot_bytes * kWorldSize) << out_nbytes << ' ' << slot_bytes * kWorldSize;
+      dst_offset = static_cast<uint32_t>(routing.prefix_tokens * bytes_per_token);
     }
 
-    // Slice the whole plane: the kernel reaches every slot, not just this rank's.
-    const auto block_size = choose_push_block_size(std::max(num_push_vecs, num_poll_vecs));
-    CHECK_HOST(num_vecs_per_token > 0) << "fast div-mod rejects a zero divisor";
-    const auto in_tokens_total = static_cast<uint32_t>(in.size(0));
     // The all-reduce reduces the whole tensor on every rank; the other two work
     // on this rank's shard, so a full-length residual is sliced.
     const auto residual_domain = kPrim == Primitive::AR ? total_tokens : routing.num_rank_tokens;
-    const auto residual_ptr = get_residual_ptr(
-        residual,
-        residual_domain,
-        total_tokens,
-        routing.prefix_tokens * static_cast<uint32_t>(num_vecs_per_token * kVecBytes));
+    const auto residual_ptr =
+        get_residual_ptr(residual, residual_domain, total_tokens, routing.prefix_tokens * bytes_per_token);
+
+    const auto block_size = choose_push_block_size(std::max(num_push_vecs, num_poll_vecs), device.device_id);
     const auto params = NVLinkCommPushParams<kWorldSize>{
         .input = in.data_ptr(),
         .residual = residual_ptr,
@@ -504,10 +514,10 @@ struct NVLinkComm {
         .num_push_vecs = num_push_vecs,
         .num_poll_vecs = num_poll_vecs,
         .num_vecs_per_token = num_vecs_per_token,
-        .tokens_avg = in_tokens_total / kWorldSize,
-        .tokens_rem = in_tokens_total % kWorldSize,
+        .tokens_avg = num_tokens / kWorldSize,
+        .tokens_rem = num_tokens % kWorldSize,
         .vecs_per_token_div = fast_mod_div_u32_t{num_vecs_per_token},
-        .ws = push.get_workspace<kWorldSize>(/*size=*/0),
+        .ws = ws,
     };
     const auto kernel = residual.has_value() ? nvlink_push_kernel<T, true, kPrim, kWorldSize, kUsePDL>
                                              : nvlink_push_kernel<T, false, kPrim, kWorldSize, kUsePDL>;
@@ -523,7 +533,10 @@ struct NVLinkComm {
       uintptr_t in_mc_ptr,
       uintptr_t out_mc_ptr,
       uint32_t num_blocks_hint) {
+    static_assert(kPullUnroll > 0, "kPullUnroll must be positive");
+    CHECK_HOST(pull.capacity > 0) << pull.capacity;
     CHECK_HOST(pull.mc_semaphore != nullptr);
+
     const auto [hidden_size, device] = check_params(in, out, residual);
     const auto rank = pull.rank;
     const auto world_size = pull.world_size;
@@ -532,22 +545,26 @@ struct NVLinkComm {
     const auto total_tokens = kPrim == Primitive::AG ? out_tokens : num_tokens;
     const auto routing = get_routing(total_tokens, rank, world_size);
     const auto num_vecs_per_token = static_cast<uint32_t>(hidden_size / kVecSize);
-    const auto bytes_per_token = static_cast<uint32_t>(num_vecs_per_token * kVecBytes);
-    const auto prefix_bytes = static_cast<uint32_t>(routing.prefix_tokens * bytes_per_token);
+    const auto bytes_per_token = static_cast<int64_t>(num_vecs_per_token) * kVecBytes;
+    const auto prefix_bytes = routing.prefix_tokens * bytes_per_token;
 
     // 0 = no hint, autotune; > 0 always use hint but clip to upper bound
     if constexpr (kPrim == Primitive::AR) {
-      CHECK_HOST(num_tokens == out_tokens && in_mc_ptr != 0 && out_mc_ptr != 0);
+      CHECK_HOST(num_tokens == out_tokens) << num_tokens << ' ' << out_tokens;
+      CHECK_HOST(in_mc_ptr != 0 && in_mc_ptr % kVecBytes == 0);
+      CHECK_HOST(out_mc_ptr != 0 && out_mc_ptr % kVecBytes == 0);
       in_mc_ptr += prefix_bytes;
       out_mc_ptr += prefix_bytes;
       if (num_blocks_hint == 0) num_blocks_hint = host::div_ceil(256u, kPullUnroll * world_size);
     } else if constexpr (kPrim == Primitive::RS) {
-      CHECK_HOST(out_tokens == routing.num_rank_tokens && in_mc_ptr != 0);
+      CHECK_HOST(out_tokens == routing.num_rank_tokens) << out_tokens << ' ' << routing.num_rank_tokens;
+      CHECK_HOST(in_mc_ptr != 0 && in_mc_ptr % kVecBytes == 0);
       in_mc_ptr += prefix_bytes;
       if (num_blocks_hint == 0) num_blocks_hint = pull.default_blocks;  // use all the blocks for RS
     } else {
       static_assert(kPrim == Primitive::AG);
-      CHECK_HOST(num_tokens == routing.num_rank_tokens && out_mc_ptr != 0);
+      CHECK_HOST(num_tokens == routing.num_rank_tokens) << num_tokens << ' ' << routing.num_rank_tokens;
+      CHECK_HOST(out_mc_ptr != 0 && out_mc_ptr % kVecBytes == 0);
       out_mc_ptr += prefix_bytes;
       if (num_blocks_hint == 0) num_blocks_hint = host::div_ceil(128u, kPullUnroll * world_size);
     }
