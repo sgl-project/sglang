@@ -653,6 +653,17 @@ class TestStreamingChunkBoundaries(CustomTestCase):
                 separator = "\n" if name in ("glm", "interns1", "qwen") else ""
                 self.assertEqual(text, "Before." + separator + "After.")
 
+    def test_step3_rejected_call_preserves_trailing_text(self):
+        """A rejected call must not hide the text following its section."""
+        sample = SAMPLES["step3"]
+        end = "<｜tool_call_end｜>"
+        body = sample.calls[0].removesuffix(end)
+        for field in ("get_weather", "function"):
+            with self.subTest(field=field):
+                rejected = body.replace(field, "unknown")
+                chunks = [sample.prefix + rejected, end + sample.suffix + "After."]
+                self.assertEqual(_stream("step3", chunks), ("After.", {}, {}))
+
     def test_mistral_array_separator_whitespace(self):
         """Whitespace around the comma belongs to the array, even across chunks."""
         first, second = SAMPLES["mistral"].one_call_per_chunk()
