@@ -274,10 +274,7 @@ class AscendOpsDispatcher(BaseDispatcher):
 
         self.quant_config = quant_config
 
-    def dispatch(
-        self, hidden_states: torch.Tensor, topk_output: TopKOutput
-    ) -> DispatchOutput:
-        topk_weights, topk_ids, _ = topk_output
+    def _dispatch_mode(self) -> tuple[bool, str]:
         # Capture forces is_extend_in_batch False; the scope term keeps a
         # prefill graph on the prefill path instead of the decode MC2 path.
         is_prefill = get_is_extend_in_batch() or is_in_prefill_graph_scope()
@@ -286,12 +283,25 @@ class AscendOpsDispatcher(BaseDispatcher):
             if is_prefill
             else self.moe_ascend_ops_config.decode
         )
+        return is_prefill, mode
+
+    @property
+    def pads_expert_ids(self) -> bool:
+        """CANN MegaMoE fills padding IDs when preparing its inputs."""
+        _, mode = self._dispatch_mode()
+        return mode == "fused_op"
+
+    def dispatch(
+        self, hidden_states: torch.Tensor, topk_output: TopKOutput
+    ) -> DispatchOutput:
+        topk_weights, topk_ids, _ = topk_output
+        is_prefill, mode = self._dispatch_mode()
         if mode == "fused_op":
             return self._dispatch_fused_op(
                 hidden_states, topk_weights, topk_ids, is_prefill
             )
         if is_prefill:
-            if self.moe_ascend_ops_config.prefill == "allgather":
+            if mode == "allgather":
                 return self._dispatch_allgather(
                     hidden_states, topk_weights, topk_ids, self.tp_group
                 )
