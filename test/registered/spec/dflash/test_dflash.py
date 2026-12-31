@@ -131,14 +131,16 @@ class DFlashServerContractsMixin(
         client = openai.Client(base_url=self.base_url + "/v1", api_key="EMPTY")
         prompt = "The capital of France is"
         outputs = []
-        for _ in range(2):
+        # Reuse the same bucket across greedy, sampled, then greedy verification.
+        for temperature in (0, 0.8, 0):
             response = client.completions.create(
                 model=self.model,
                 prompt=prompt,
                 max_tokens=32,
-                temperature=0,
+                temperature=temperature,
             )
-            outputs.append(response.choices[0].text)
+            if temperature == 0:
+                outputs.append(response.choices[0].text)
         print(f"determinism: {outputs=}")
         self.assertEqual(outputs[0], outputs[1])
         assert self.process.poll() is None
