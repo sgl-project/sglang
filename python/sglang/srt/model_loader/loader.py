@@ -52,9 +52,13 @@ from sglang.srt.kernel_plugins.amd.binding import (
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
+    compute_nccl_param_names_digest,
+    get_remote_instance_nccl_param_names_digest,
     get_remote_instance_transfer_engine_info_per_rank,
     register_memory_region,
+    trigger_init_weights_send_group_for_remote_instance_request,
     trigger_transferring_weights_request,
+    verify_nccl_param_names_digest,
 )
 from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
 from sglang.srt.runtime_context import (
@@ -66,6 +70,7 @@ from sglang.srt.runtime_context import (
     is_pure_pd_decode,
 )
 from sglang.srt.utils import get_available_gpu_memory
+from sglang.srt.utils.network import NetworkAddress
 
 # Try to import accelerate (optional dependency)
 try:
@@ -97,6 +102,7 @@ from sglang.srt.distributed import (
 )
 from sglang.srt.layers.layer_boundary.stage import check_stage_producers
 from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.modelopt_utils import QUANT_CFG_CHOICES
 from sglang.srt.layers.moe.utils import (
     resolve_shared_experts_config,
@@ -151,6 +157,7 @@ from sglang.srt.model_loader.weight_utils import (
     pt_weights_iterator,
     safetensors_weights_iterator,
     set_runai_streamer_env,
+    should_auto_prefetch_checkpoints,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import (
@@ -173,18 +180,35 @@ _is_npu = is_npu()
 logger = logging.getLogger(__name__)
 
 
+def _registered_data_ptrs(module: torch.nn.Module) -> set[int]:
+    return {
+        tensor.data_ptr()
+        for tensor in (*module.parameters(), *module.buffers())
+        if not tensor.is_meta
+        and tensor.layout == torch.strided
+        and not isinstance(tensor, torch.nn.parameter.UninitializedTensorMixin)
+    }
+
+
 @contextmanager
 def device_loading_context(module: torch.nn.Module, target_device: torch.device):
     if target_device.type == "cpu":
         yield module
         return
 
+    # On NPU, flushing between weight repacks can increase fragmentation
+    # and leave less memory for the KV cache.
+    data_ptrs_before = None if _is_npu else _registered_data_ptrs(module)
     with stage_module_for_post_load(
         module,
         target_device,
         pin_memory=target_device.type != "cpu" and is_pin_memory_available(),
     ):
         yield module
+    # The staging context held every tensor the hook dropped until this point;
+    # return their memory before the next module's tensors land in it and pin it.
+    if data_ptrs_before and data_ptrs_before - _registered_data_ptrs(module):
+        current_platform.empty_cache()
 
 
 # The checkpoint files the default loader read, as (folder, files), by the weight source's
@@ -308,6 +332,9 @@ def _get_quantization_config(
         # pass mappings by reference to quant_config
         if hf_to_sglang_mapper is not None and quant_config is not None:
             quant_config.apply_weight_name_mapper(hf_to_sglang_mapper)
+        quant_config.model_quantize_while_loading = getattr(
+            model_class, "quantize_while_loading", False
+        )
         return quant_config
     return None
 
@@ -382,6 +409,27 @@ def _initialize_model(
 
     model = model_class(**kwargs)
     check_stage_producers(model)
+    # Mark the model, not its layers: another model, such as a draft, may
+    # register some of those layers as its own. Ask the configs the layers were
+    # built with, not the one passed in: a model may drop it (LongCat NextN with
+    # `mtp` unquantized) or build from a copy (Hunyuan V4 NextN).
+    for module in model.modules():
+        # A linear layer in `ignored_layers` has an unquantized method without a
+        # config, so read the layer's own: a dense pipeline stage may have no
+        # other kind. Not every other module has a method, nor every method a config.
+        layer_config = getattr(
+            module
+            if isinstance(module, LinearBase)
+            else getattr(module, "quant_method", None),
+            "quant_config",
+            None,
+        )
+        if (
+            isinstance(layer_config, QuantizationConfig)
+            and layer_config.derived_weight_cache_error is not None
+        ):
+            model._derived_weight_cache_error = layer_config.derived_weight_cache_error
+            break
     return model
 
 
@@ -456,6 +504,70 @@ class BaseModelLoader(ABC):
         raise NotImplementedError
 
 
+_DEFAULT_LOADER_COMMON_EXTRA_CONFIG_KEYS = frozenset(
+    {"enable_multithread_load", "num_threads"}
+)
+_DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS = {
+    "max_inflight_bytes": frozenset(
+        {
+            LoadFormat.AUTO,
+            LoadFormat.SAFETENSORS,
+            LoadFormat.MISTRAL,
+            LoadFormat.FLASH_RL,
+            LoadFormat.PRESHARDED,
+            LoadFormat.LAYERED,
+        }
+    ),
+    "enable_gds": frozenset({LoadFormat.FASTSAFETENSORS}),
+}
+
+
+def default_loader_allowed_extra_config_keys(load_format: LoadFormat) -> set[str]:
+    allowed = set(_DEFAULT_LOADER_COMMON_EXTRA_CONFIG_KEYS)
+    for key, formats in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS.items():
+        if load_format in formats:
+            allowed.add(key)
+    return allowed
+
+
+def filter_extra_config_for_load_format(
+    extra_config: dict | str | None, load_format: str | LoadFormat
+) -> dict | str | None:
+    """Drop known format-specific keys that belong only to another load format.
+
+    Used when a secondary runner (for example, a draft runner using
+    ``--speculative-draft-load-format auto``) overrides the target's
+    ``--load-format`` (for example, ``fastsafetensors`` with
+    ``{"enable_gds": false}``). Unknown keys stay intact so validation still
+    rejects typos.
+    """
+    if not extra_config:
+        return extra_config
+    try:
+        resolved = (
+            load_format
+            if isinstance(load_format, LoadFormat)
+            else LoadFormat(load_format)
+        )
+    except ValueError:
+        return extra_config
+    if resolved == LoadFormat.INSTANTTENSOR:
+        return extra_config
+    was_str = isinstance(extra_config, str)
+    parsed = json.loads(extra_config) if was_str else extra_config
+    if not isinstance(parsed, dict):
+        return extra_config
+    filtered = {
+        key: value
+        for key, value in parsed.items()
+        if key not in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS
+        or resolved in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS[key]
+    }
+    if len(filtered) == len(parsed):
+        return extra_config
+    return json.dumps(filtered) if was_str else filtered
+
+
 def _validate_default_loader_extra_config(
     *, extra_config: dict, load_format: LoadFormat
 ) -> None:
@@ -464,17 +576,8 @@ def _validate_default_loader_extra_config(
         # options, so newer versions can add parameters without a SGLang update.
         return
 
-    allowed_keys = {"enable_multithread_load", "num_threads"}
-    if load_format in (
-        LoadFormat.AUTO,
-        LoadFormat.SAFETENSORS,
-        LoadFormat.MISTRAL,
-        LoadFormat.FLASH_RL,
-    ):
-        # Only the buffered multithreaded safetensors iterator honors it.
-        allowed_keys.add("max_inflight_bytes")
+    allowed_keys = default_loader_allowed_extra_config_keys(load_format)
     if load_format == LoadFormat.FASTSAFETENSORS:
-        allowed_keys.add("enable_gds")
         if "enable_gds" in extra_config and not isinstance(
             extra_config["enable_gds"], bool
         ):
@@ -842,6 +945,8 @@ class DefaultModelLoader(BaseModelLoader):
         elif use_safetensors:
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
             configured_prefetch = get_model().weight_loader_prefetch_checkpoints
+            if configured_prefetch is None:
+                configured_prefetch = should_auto_prefetch_checkpoints(hf_weights_files)
             start_iterator_prefetch = (
                 configured_prefetch and not startup_prefetch_started
             )
@@ -1304,11 +1409,18 @@ class DefaultModelLoader(BaseModelLoader):
             and quant_config.get_name() == "modelopt_fp4"
             and not quant_config.is_checkpoint_nvfp4_serialized
         )
-        is_mxfp8 = quant_config is not None and quant_config.get_name() == "mxfp8"
-        if is_mxfp8:
+        quant_name = quant_config.get_name() if quant_config is not None else None
+        if quant_name in ("mxfp8", "modelopt_mixed"):
             weights = (
                 (
-                    f"{name}_inv" if name.endswith(".weight_scale") else name,
+                    (
+                        f"{name}_inv"
+                        if name.endswith(".weight_scale")
+                        and (
+                            quant_name == "mxfp8" or loaded_weight.dtype == torch.uint8
+                        )
+                        else name
+                    ),
                     loaded_weight,
                 )
                 for name, loaded_weight in weights
@@ -1749,6 +1861,16 @@ class DummyModelLoader(BaseModelLoader):
     def download_model(self, model_config: ModelConfig) -> None:
         pass  # Nothing to download
 
+    @staticmethod
+    def _process_dummy_weights(module, quant_method):
+        from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+        if isinstance(quant_method, (Mxfp4MoEMethod, KTEPWrapperMethod)):
+            quant_method.process_weights_after_loading(module, dummy_weights=True)
+        else:
+            quant_method.process_weights_after_loading(module)
+
     def load_model(
         self,
         *,
@@ -1780,7 +1902,7 @@ class DummyModelLoader(BaseModelLoader):
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
                 if quant_method is not None:
-                    quant_method.process_weights_after_loading(module)
+                    self._process_dummy_weights(module, quant_method)
 
         return model.eval()
 
@@ -2214,6 +2336,13 @@ class PreshardedModelLoader(DefaultModelLoader):
             # distinguish raw canonical scales from in-place swizzled atoms.
             # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
             shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
+        if (
+            model_config.quantization == "w4afp8"
+            and runner_backend.is_flashinfer_cutlass()
+        ):
+            # FlashInfer stores FC1 up-first and SM90-interleaved; the structural
+            # signature only sees the pre-load shapes, which match native.
+            shard_config["w4afp8_moe_layout"] = "flashinfer_sm90"
         return shard_config
 
     @staticmethod
@@ -3690,15 +3819,59 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         return model.eval()
 
+    def _verify_nccl_param_names_digest(self, model: nn.Module) -> None:
+        cfg = self.load_config
+        tp_rank = cfg.tp_rank or 0
+        try:
+            parallel = get_parallel()
+        except ValueError:
+            parallel = None
+        mp = parallel is not None and model_parallel_is_initialized()
+        pp_w = parallel.pp_group.world_size if mp else 1
+        pp_size = max(parallel.pp_size if parallel else 1, pp_w)
+        if pp_size > 1:
+            raise RuntimeError(f"NCCL unsupported with {pp_size=} on {tp_rank=}.")
+        if parallel is not None and (dp_size := parallel.num_dp_ranks) > 1:
+            raise RuntimeError(f"NCCL unsupported with {dp_size=} on {tp_rank=}.")
+        seed_ip = cfg.remote_instance_weight_loader_seed_instance_ip
+        seed_port = cfg.remote_instance_weight_loader_seed_instance_service_port
+        if seed_ip is None or seed_port is None:
+            return
+        tp_grp = parallel.tp_group if mp and parallel.tp_group.world_size > 1 else None
+        is_r0 = tp_grp is None or tp_grp.rank_in_group == 0
+        res = (
+            get_remote_instance_nccl_param_names_digest(seed_ip, seed_port)
+            if is_r0
+            else None
+        )
+        pair = (res, compute_nccl_param_names_digest(model))
+        gathered = tp_grp.all_gather_object(pair) if tp_grp else [pair]
+        cds = tuple(d for _, d in gathered)
+        seed_url = NetworkAddress(seed_ip, seed_port).to_url()
+        verify_nccl_param_names_digest(cds, gathered[0][0], seed_url, tp_rank)
+
     def load_model_from_remote_instance_by_nccl(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
     ) -> nn.Module:
-        load_config = self.load_config
-        instance_ip = socket.gethostbyname(socket.gethostname())
+        cfg = self.load_config
+        self._verify_nccl_param_names_digest(model)
+
+        instance_ip = NetworkAddress.resolve_host(socket.gethostname())
+        seed_args = (
+            cfg.remote_instance_weight_loader_seed_instance_ip,
+            cfg.remote_instance_weight_loader_seed_instance_service_port,
+            cfg.remote_instance_weight_loader_send_weights_group_ports,
+            instance_ip,
+        )
+        can_trigger = cfg.tp_rank == 0 and all(seed_args[:3])
+        if can_trigger:
+            init_fn = trigger_init_weights_send_group_for_remote_instance_request
+            threading.Thread(target=init_fn, args=seed_args).start()
+
         start_build_group_tic = time.time()
         client.build_group(
             gpu_id=device_config.gpu_id,
-            tp_rank=load_config.tp_rank,
+            tp_rank=cfg.tp_rank,
             instance_ip=instance_ip,
         )
         current_platform.synchronize()
@@ -3707,17 +3880,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             f"finish building group for remote instance, time used: {(end_build_group_tic - start_build_group_tic):.4f}s"
         )
 
-        if load_config.tp_rank == 0:
-            t = threading.Thread(
-                target=trigger_transferring_weights_request,
-                args=(
-                    load_config.remote_instance_weight_loader_seed_instance_ip,
-                    load_config.remote_instance_weight_loader_seed_instance_service_port,
-                    load_config.remote_instance_weight_loader_send_weights_group_ports,
-                    instance_ip,
-                ),
-            )
-            t.start()
+        if can_trigger:
+            threading.Thread(
+                target=trigger_transferring_weights_request, args=seed_args
+            ).start()
 
         start_get_weights_tic = time.time()
         with set_default_torch_dtype(model_config.dtype):
@@ -3960,6 +4126,7 @@ def load_model_with_cpu_quantization(
 ) -> nn.Module:
     target_device = torch.device(device_config.device)
     quant_config = self.model_quant_config(model_config)
+    is_dummy = isinstance(self, DummyModelLoader)
     with set_default_torch_dtype(model_config.dtype):
         model = _initialize_model(
             model_config,
@@ -3967,7 +4134,7 @@ def load_model_with_cpu_quantization(
             quant_config,
         )
 
-        if not isinstance(self, DummyModelLoader):
+        if not is_dummy:
             _load_validated_weights(model, self._get_all_weights(model_config, model))
 
         for _, module in model.named_modules():
@@ -3979,7 +4146,10 @@ def load_model_with_cpu_quantization(
                 # case where cpu offloading is used, where we will move the
                 # parameters onto device for processing and back off after.
                 with device_loading_context(module, target_device):
-                    quant_method.process_weights_after_loading(module)
+                    if is_dummy:
+                        self._process_dummy_weights(module, quant_method)
+                    else:
+                        quant_method.process_weights_after_loading(module)
 
         model.to(target_device)
 
@@ -4783,14 +4953,11 @@ def get_model_loader(
         return RunaiModelStreamerLoader(load_config)
 
     if load_config.load_format == LoadFormat.IPC_CACHE:
-        from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
+        from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
+        from sglang.srt.weight_cache.sources.local_daemon import LocalDaemonSource
 
-        return WeightCacheModelLoader(
-            load_config=load_config,
-            socket_path=load_config.weight_cache_socket,
-            weight_cache_mode=load_config.weight_cache_mode,
-            fallback_load_format=load_config.fallback_load_format,
-            weight_cache_transport=load_config.weight_cache_transport,
+        return WeightSnapshotLoader(
+            load_config, sources=(LocalDaemonSource(load_config),)
         )
 
     return DefaultModelLoader(load_config)

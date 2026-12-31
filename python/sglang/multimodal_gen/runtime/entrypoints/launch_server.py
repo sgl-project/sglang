@@ -3,6 +3,7 @@
 import multiprocessing as mp
 import os
 import sys
+import threading
 import time
 from contextlib import ExitStack
 from multiprocessing.connection import wait
@@ -20,6 +21,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
 )
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
+    SDMA_FAILURE_EXIT_CODE,
     SchedulerProcessSpec,
     ServerArgsPayload,
     bootstrap_http_server_process,
@@ -111,6 +113,23 @@ def _kill_alive_processes(processes, timeout_s: float) -> None:
     _join_processes_with_deadline(alive, timeout_s)
 
 
+def _watch_sdma_workers(processes: list[mp.Process]) -> None:
+    # A failed non-output rank cannot rely on the scheduler to broadcast shutdown.
+    pending = {p.sentinel: p for p in processes}
+    while pending:
+        for fd in wait(pending):
+            worker = pending.pop(fd)
+            # The sentinel can close just before the exit status is available.
+            worker.join()
+            if worker.exitcode == SDMA_FAILURE_EXIT_CODE:
+                logger.error("SDMA failed on %s, stopping local workers", worker.name)
+                alive = _terminate_alive_processes(
+                    processes, _WORKER_TERMINATE_TIMEOUT_S
+                )
+                _kill_alive_processes(alive, _WORKER_KILL_TIMEOUT_S)
+                return
+
+
 def _request_monolithic_scheduler_shutdown(server_args: ServerArgs) -> None:
     if server_args.disagg_role != RoleType.MONOLITHIC:
         return
@@ -142,17 +161,16 @@ def shutdown_scheduler_processes(
     _kill_alive_processes(alive, _WORKER_KILL_TIMEOUT_S)
 
 
-def _ulysses_peer_devices(server_args: ServerArgs, local_num_gpus: int) -> dict:
+def _ulysses_peer_devices(server_args: ServerArgs, devices: list[int]) -> dict:
     """Each local rank's Ulysses peers, when the node's GPUs form one Ulysses
     group whose exchanges run over CUDA IPC (else none)."""
     if (
         server_args.nnodes != 1
-        or local_num_gpus < 2
-        or server_args.ulysses_degree != local_num_gpus
+        or len(devices) < 2
+        or server_args.ulysses_degree != len(devices)
         or not server_args.pipeline_config.ulysses_exchange_over_cuda_ipc(server_args)
     ):
         return {}
-    devices = range(local_num_gpus)
     return {i: tuple(d for d in devices if d != i) for i in devices}
 
 
@@ -252,20 +270,30 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
     node_rank = server_args.node_rank
     local_num_gpus = num_gpus // nnodes
     rank_offset = node_rank * local_num_gpus
+    local_gpu_ids = server_args.gpu_ids
+    if local_gpu_ids is None:
+        local_gpu_ids = [
+            server_args.base_gpu_id + i if server_args.stage_role else i
+            for i in range(local_num_gpus)
+        ]
+    if len(local_gpu_ids) != local_num_gpus:
+        raise ValueError("--gpu-ids must contain one device per local worker")
     server_args_payload = ServerArgsPayload.capture(server_args)
     processes = _start_scheduler_processes(
         server_args_payload,
-        [
-            (
-                server_args.base_gpu_id + i if server_args.stage_role else i,
-                rank_offset + i,
-            )
-            for i in range(local_num_gpus)
-        ],
+        [(gpu_id, rank_offset + i) for i, gpu_id in enumerate(local_gpu_ids)],
         "sglang-diffusionWorker-",
-        _ulysses_peer_devices(server_args, local_num_gpus),
+        _ulysses_peer_devices(server_args, local_gpu_ids),
         numa_node=server_args.numa_node,
     )
+
+    if local_num_gpus > 1:
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if current_platform.is_rocm():
+            threading.Thread(
+                target=_watch_sdma_workers, args=(processes,), daemon=True
+            ).start()
 
     logger.debug("All workers are ready")
     logger.info("[server-load] workers_ready_monotonic_ns=%d", time.monotonic_ns())

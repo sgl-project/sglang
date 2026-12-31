@@ -9,10 +9,10 @@ from sglang.kernels.ops.diffusion import (
     fused_scale_residual_norm_scale_shift,
     try_fused_scale_residual_norm_scale_shift_nvfp4,
 )
-from sglang.multimodal_gen.runtime.layers.quantization import (
-    modelopt_quant as diffusion_modelopt_quant,
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt import (
+    config as diffusion_modelopt_quant,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     apply_nvfp4_gemm_prequantized,
