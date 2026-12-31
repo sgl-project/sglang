@@ -1943,6 +1943,8 @@ mod tests {
         assert!(second.admission.try_accept());
         assert_eq!(first.request.text.as_deref(), Some("a"));
         assert_eq!(second.request.text.as_deref(), Some("b"));
+        first.sink.try_send(ResponseItem::PrefillStarted).unwrap();
+        second.sink.try_send(ResponseItem::PrefillStarted).unwrap();
         first
             .sink
             .try_send(ResponseItem::Error(crate::utils::error::Error::Validation(
@@ -2313,6 +2315,7 @@ mod tests {
                         format: "dynamo".into(),
                         ..Default::default()
                     }],
+                    disaggregation_decode_allocation_policy: Some("prefill_start".into()),
                     ..Default::default()
                 },
                 ..test_server_args()
@@ -2347,6 +2350,12 @@ mod tests {
         assert_eq!(info.num_reserved_tokens, 4);
         assert_eq!(info.proto_version, sglang_api_types::VERSION);
         assert_eq!(info.supported_generate_fields, ["mm_routing_labels"]);
+        assert_eq!(
+            info.deployment_info
+                .as_ref()
+                .and_then(|d| d.disaggregation_decode_allocation_policy.as_deref()),
+            Some("prefill_start")
+        );
         let sources = info.deployment_info.unwrap().kv_event_sources;
         assert_eq!(sources[0].format, "dynamo");
     }
@@ -2682,5 +2691,41 @@ mod tests {
         assert_eq!(harness.abort_rx.try_recv().unwrap().rid(), &intake.rid);
         drop(stream);
         assert!(harness.abort_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn prefill_started_emits_item_before_frames_on_grpc_stream() {
+        for stream_flag in [true, false] {
+            let harness = Harness::new(2, false, Duration::from_secs(1));
+            let mut req = text_request("prompt", "prefill-req");
+            req.stream = Some(stream_flag);
+            let mut stream = harness
+                .service
+                .generate(Request::new(req))
+                .await
+                .unwrap()
+                .into_inner();
+
+            let intake = harness.next_generation().await;
+            assert!(intake.admission.try_accept());
+            intake.sink.try_send(ResponseItem::PrefillStarted).unwrap();
+
+            let first = stream.next().await.unwrap().unwrap();
+            assert_eq!(
+                first.item,
+                Some(api::generate_stream_item::Item::PrefillStarted(
+                    api::PrefillStarted {}
+                )),
+                "stream={stream_flag}"
+            );
+
+            intake
+                .sink
+                .try_send(ResponseItem::Done(chunk(&intake.rid, "ok", 7, true)))
+                .unwrap();
+            assert_eq!(frame(stream.next().await.unwrap().unwrap()).text, "ok");
+            assert!(stream.next().await.is_none());
+            assert!(harness.abort_rx.try_recv().is_err());
+        }
     }
 }
