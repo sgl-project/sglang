@@ -19,6 +19,7 @@ from sglang.kernels.ops.gemm.vidu_s3_w4a8 import (
     packed_matmul_into,
     unpack_w4a8_weight,
     w4a8_linear,
+    w4a8_quantize_rows,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -31,7 +32,7 @@ register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-sm
 class TestViduS3QuantizedLinear(CustomTestCase):
     def test_w4a8_planar_sign_magnitude_and_zero_padding(self):
         # Include partial edge tiles on both the small and large projection paths.
-        for m, n, k in ((5, 19, 128), (5, 19, 193), (129, 1025, 193)):
+        for m, n, k in ((5, 19, 128), (5, 19, 193), (129, 1025, 193), (129, 129, 1153)):
             with self.subTest(m=m, n=n, k=k):
                 self._check_w4a8(m, n, k)
 
@@ -69,6 +70,15 @@ class TestViduS3QuantizedLinear(CustomTestCase):
                 unpacked_weight=unpacked,
             )
             torch.testing.assert_close(actual_unpacked.cpu(), expected, rtol=0, atol=0)
+
+    def test_w4a8_gelu_rounds_before_smoothing(self):
+        gen = torch.Generator(device="cuda").manual_seed(42)
+        x = torch.randn(37, 24576, device="cuda", dtype=torch.bfloat16, generator=gen)
+        x[0].zero_()
+        smooth = torch.rand(x.shape[1], device="cuda", generator=gen) + 1
+        expected = w4a8_quantize_rows(F.gelu(x), smooth, out_bf16=True)
+        actual = w4a8_quantize_rows(x, smooth, out_bf16=True, gelu=True)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_w4a8_integer_accumulation_across_k_tiles(self):
         m, n, k = 129, 1025, 4096
