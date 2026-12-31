@@ -137,11 +137,12 @@ __global__ void permute_cols_kernel(
   }
 }
 
-typedef struct {
+struct thread_config_t {
   int thread_k;
   int thread_n;
   int num_threads;
-} thread_config_t;
+  int stages = pipe_stages;
+};
 
 thread_config_t small_batch_thread_configs[] = {
     // Ordered by priority
@@ -190,13 +191,13 @@ int get_scales_cache_size(
   }
 
   if (cache_scales_chunk) {
-    int load_groups = tb_groups * pipe_stages * 2;  // Chunk size is 2x pipeline over dim K
-    load_groups = max(load_groups, 32);             // We load at least 32 scale groups
+    int load_groups = tb_groups * th_config.stages * 2;  // Chunk size is 2x pipeline over dim K
+    load_groups = max(load_groups, 32);                  // We load at least 32 scale groups
     return load_groups * tb_n * 2;
   } else {
     int tb_scales = tb_groups * tb_n * 2;
 
-    return tb_scales * pipe_stages;
+    return tb_scales * th_config.stages;
   }
 }
 
@@ -223,8 +224,8 @@ int get_kernel_cache_size(
   // shm size for block_sorted_ids/rd_block_sorted_ids/block_topk_weights
   // both of them requires tb_m * 4 bytes (tb_m * int32 or tb_m * float32)
   int sh_block_meta_size = tb_m * 4;
-  int sh_a_size = pipe_stages * (tb_m * tb_k) * 2;
-  int sh_b_size = pipe_stages * (tb_k * tb_n / pack_factor) * 4;
+  int sh_a_size = th_config.stages * (tb_m * tb_k) * 2;
+  int sh_b_size = th_config.stages * (tb_k * tb_n / pack_factor) * 4;
   int sh_red_size = tb_m * (tb_n + 8) * 2;
   int sh_bias_size = tb_n * 2;
   int tmp_size = (sh_b_size > sh_red_size ? sh_red_size : sh_b_size) + sh_bias_size;
@@ -232,7 +233,7 @@ int get_kernel_cache_size(
 
   int sh_s_size =
       get_scales_cache_size(th_config, prob_m, prob_n, prob_k, num_bits, group_size, has_act_order, is_k_full);
-  int sh_g_idx_size = has_act_order && !is_k_full ? pipe_stages * tb_k / 4 : 0;
+  int sh_g_idx_size = has_act_order && !is_k_full ? th_config.stages * tb_k / 4 : 0;
   int sh_zp_size = 0;
   if (has_zp) {
     if (is_zp_float)
@@ -1363,18 +1364,29 @@ void moe_wna16_marlin_gemm(
   } else {
     // Tuned on H200 for speculative-verify batches: 16 x 256 x 64 tiles, 128 threads, 3 stages. NVFP4 also
     // gives each (M block, N tile) one CTA over all of K instead of the split-K schedule MXFP8 keeps.
+    static_assert(kVerifyK > 0 && kVerifyK % 64 == 0);
+    static_assert(kQTypeId == kFE2M1f.id() || kQTypeId == kFE4M3fn.id());
     constexpr bool kFp4 = kQTypeId == kFE2M1f.id();
+    constexpr auto kScale = kFp4 ? kFE4M3fn : kBFloat16;
+    RuntimeCheck(
+        size_k == kVerifyK && size_n > 0 && size_n % 256 == 0, "Expected K = ", kVerifyK, " and N divisible by 256");
+    RuntimeCheck(moe_block_size == 16, "Verify tiles require moe_block_size = 16");
+    RuntimeCheck(b_s_type == kScale && b_scales.dtype().bits == kScale.size_bits(), "Unexpected Marlin scale type");
+    RuntimeCheck(group_size == (kFp4 ? 16 : 32), "Expected group size 16 for NVFP4 or 32 for MXFP8");
+    RuntimeCheck(
+        !has_act_order && !has_zp && is_k_full, "Marlin tiles require full K without act-order or zero points");
     constexpr int kCtasPerSm = kFp4 ? 4 : 3;
+    constexpr device::marlin_moe::thread_config_t kTile{64, 256, 128, 3};
     constexpr auto kernel = device::marlin_moe::Marlin<
         scalar_t,
         kQTypeId,
-        (kFp4 ? kFE4M3fn : kBFloat16).id(),
-        128,
+        kScale.id(),
+        kTile.num_threads,
         1,
-        16,
-        4,
+        kTile.thread_n / 16,
+        kTile.thread_k / 16,
         false,
-        3,
+        kTile.stages,
         (kFp4 ? 1 : 2),
         false,
         kIsEP,
@@ -1386,10 +1398,14 @@ void moe_wna16_marlin_gemm(
     int smem = 0;
     RuntimeDeviceCheck(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
     smem = smem / kCtasPerSm - device::marlin_moe::kSharedMemoryLaunchReserve;
-    RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    const int blocks = kFp4 ? static_cast<int>(expert_ids.size(0) * (size_n / 256)) : sms * kCtasPerSm;
     // clang-format off
-    kernel<<<blocks, 128, smem, stream>>>(
+    RuntimeCheck(device::marlin_moe::is_valid_config(
+                     kTile, false, 1, size_m, size_n, size_k, b_q_type.size_bits(), group_size,
+                     has_act_order, is_k_full, has_zp, is_zp_float, smem),
+                 "Insufficient shared memory for Marlin tile");
+    RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    const int blocks = kFp4 ? static_cast<int>(expert_ids.size(0) * (size_n / kTile.thread_n)) : sms * kCtasPerSm;
+    kernel<<<blocks, kTile.num_threads, smem, stream>>>(
         static_cast<const int4*>(a.data_ptr()), static_cast<const int4*>(b_q_weight.data_ptr()),
         static_cast<int4*>(c.data_ptr()), static_cast<int4*>(c_tmp.data_ptr()),
         static_cast<const int4*>(b_bias.data_ptr()), static_cast<const int4*>(b_scales.data_ptr()),

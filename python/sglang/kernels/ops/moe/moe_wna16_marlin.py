@@ -158,6 +158,8 @@ def moe_wna16_marlin_gemm(
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
     """
+    if paged_expert_info is not None and verify_k != 0:
+        raise ValueError("paged_expert_info and verify_k cannot be used together")
     device = a.device
 
     # Allocate output if not provided
