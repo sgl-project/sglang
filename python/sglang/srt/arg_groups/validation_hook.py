@@ -293,7 +293,7 @@ def check_routed_experts_forcing_server_args(server_args: Any) -> None:
         conflicts.append("context parallelism")
     if cfg.dcp_size > 1:
         conflicts.append("decode context parallelism")
-    if cfg.speculative_algorithm is not None:
+    if cfg.speculative_algorithm not in (None, "DSPARK"):
         conflicts.append("speculative decoding")
     if cfg.enable_two_batch_overlap or cfg.enable_single_batch_overlap:
         conflicts.append("two- or single-batch overlap")

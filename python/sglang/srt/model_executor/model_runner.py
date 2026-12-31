@@ -2438,7 +2438,7 @@ class ModelRunner:
             )
         forcing_ctx = (
             contextlib.nullcontext()
-            if forward_batch.forced_routes is None
+            if forward_batch.forced_routes is None or self.is_draft_worker
             else forcing_forward(forward_batch.forced_routes, device=self.device)
         )
         with ctx_mgr, forcing_ctx:
