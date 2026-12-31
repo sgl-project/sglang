@@ -9,22 +9,25 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStatePacker,
     pack_aux_hidden_states,
 )
-from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
+from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
+    _check_dflash_target_hidden_size,
+)
+from sglang.srt.speculative.dflash_utils import dflash_draft_cell_size_per_token
 from sglang.srt.speculative.draft_parallel import legacy_draft_attn_tp_size
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @pytest.mark.parametrize(
     "attn_dp_size,attn_cp_size,local_kv_heads,draft_dtype,element_bytes",
     [
-        (1, 1, 1, "bf16", 2),
-        (2, 1, 1, "bf16", 2),
-        (8, 1, 4, "fp8_e4m3", 1),
-        (2, 2, 2, "bf16", 2),
+        (1, 1, 1, torch.bfloat16, 2),
+        (2, 1, 1, torch.bfloat16, 2),
+        (8, 1, 4, torch.float8_e4m3fn, 1),
+        (2, 2, 2, torch.bfloat16, 2),
     ],
 )
 def test_draft_kv_budget_matches_attention_sharding(
@@ -44,15 +47,13 @@ def test_draft_kv_budget_matches_attention_sharding(
         tp_size=8,
         attn_dp_size=attn_dp_size,
         attn_cp_size=attn_cp_size,
-        kv_cache_dtype="nvfp4",
-        speculative_draft_kv_cache_dtype=draft_dtype,
-        speculative_draft_attention_backend="trtllm_mha",
     ):
         assert (
-            resolve_dflash_draft_cell_size(
+            dflash_draft_cell_size_per_token(
                 draft_model_config=draft,
                 draft_num_layers=5,
-                attn_tp_size=legacy_draft_attn_tp_size(SpeculativeAlgorithm.DFLASH),
+                draft_kv_cache_dtype=draft_dtype,
+                tp_size=legacy_draft_attn_tp_size(SpeculativeAlgorithm.DFLASH),
             )
             == 5 * local_kv_heads * (128 + 128) * element_bytes
         )
@@ -78,6 +79,20 @@ def test_packer_writes_into_graph_buffer_like_list_path():
     too_small = SimpleNamespace(aux_hidden_states_buffer=shared[:4])
     with pytest.raises(ValueError):
         AuxHiddenStatePacker.for_batch(too_small, 3).append(captures[0])
+
+
+@pytest.mark.parametrize("draft_target_hidden_size", [None, 4096])
+def test_dflash_draft_target_width_accepts_matching_or_unset(draft_target_hidden_size):
+    _check_dflash_target_hidden_size(
+        draft_target_hidden_size=draft_target_hidden_size, target_hidden_size=4096
+    )
+
+
+def test_dflash_draft_target_width_rejects_another_target():
+    with pytest.raises(ValueError, match="expects a target with hidden_size=4096"):
+        _check_dflash_target_hidden_size(
+            draft_target_hidden_size=4096, target_hidden_size=5120
+        )
 
 
 if __name__ == "__main__":

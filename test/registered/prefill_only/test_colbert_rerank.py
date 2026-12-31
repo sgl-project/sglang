@@ -2,13 +2,13 @@ import unittest
 
 import requests
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 register_cuda_ci(est_time=65, stage="extra-a", runner_config="1-gpu-small")
@@ -32,7 +32,7 @@ class TestColBERTRerank(CustomTestCase):
                 "0.32",
             ],
         )
-        cls.addClassCleanup(kill_process_tree, cls.server.pid)
+        cls.addClassCleanup(terminate_and_kill_process_tree, cls.server)
 
     def test_maxsim_matches_reference(self):
         documents = [

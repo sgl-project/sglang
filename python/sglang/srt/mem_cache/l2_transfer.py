@@ -80,6 +80,153 @@ def controller_virtual_ids(
     return ids // dcp_size if dcp_size > 1 else ids
 
 
+def l2_transfer_stream_block_quota(io_backend: str, *, is_load: bool = False) -> int:
+    """CTA block quota one L2 transfer stream reserves for ``io_backend``.
+
+    Derived from the HiCache transfer kernel block quota constants without
+    triggering JIT builds so callers can reserve side-stream SMs before host
+    pools are constructed. ``direct`` uses copy-engine DMA and reserves 0 SMs.
+    """
+    if io_backend != "kernel":
+        return 0
+    from sglang.kernels.arch import current_arch
+    from sglang.kernels.ops.kvcache.hicache import (
+        DEFAULT_BLOCK_QUOTA,
+        TMA_BLOCK_QUOTA,
+        hicache_block_quota_from_env,
+    )
+
+    arch = current_arch()
+    quota = TMA_BLOCK_QUOTA if arch.is_sm_at_least(9) else DEFAULT_BLOCK_QUOTA
+    aot_override = envs.SGLANG_HICACHE_BLOCK_QUOTA.get()
+    if aot_override is not None:
+        quota = max(quota, aot_override)
+    if is_load and arch.cuda is not None:
+        load_override = hicache_block_quota_from_env(
+            envs.SGLANG_HICACHE_LOAD_BLOCK_QUOTA
+        )
+        if load_override is not None:
+            # Keep at least the stock quota because MLA and page_unified
+            # host pools ignore SGLANG_HICACHE_LOAD_BLOCK_QUOTA.
+            quota = max(quota, load_override)
+    return quota
+
+
+def l2_transfer_side_stream_sms(
+    io_backend: str,
+    *,
+    enable_load: bool = True,
+    enable_backup: bool = True,
+) -> int:
+    """Total side-stream SMs needed by an ``L2TransferEngine`` for active directions."""
+    sms = 0
+    if enable_load:
+        sms += l2_transfer_stream_block_quota(io_backend, is_load=True)
+    if enable_backup:
+        sms += l2_transfer_stream_block_quota(io_backend, is_load=False)
+    return sms
+
+
+def register_l2_transfer_side_stream_sms() -> None:
+    """Reserve side-stream SMs for configured L2 KV transfer engines.
+
+    ``HiCacheController`` / ``L2TransferEngine`` are built after CUDA graph
+    capture, so persistent kernels (e.g. MegaMoE) need these reservations
+    registered before graph capture.
+    """
+    from sglang.srt.disaggregation.utils import decode_offloads_kvcache
+    from sglang.srt.runtime_context import (
+        get_disagg,
+        get_memory,
+        get_parallel,
+        get_schedule,
+        reserve_side_stream_sms,
+    )
+
+    try:
+        memory = get_memory()
+    except ValueError:
+        # RuntimeContext may be unpublished in standalone unit tests.
+        return
+    io_backend = memory.hicache_io_backend
+    try:
+        disagg = get_disagg()
+        has_decode_offload = decode_offloads_kvcache()
+        has_host_pool_retraction = (
+            disagg.disaggregation_decode_retraction_backup == "host_pool"
+        )
+        has_decode_radix_cache = (
+            disagg.disaggregation_mode == "decode"
+            and disagg.disaggregation_decode_enable_radix_cache
+        )
+    except ValueError:
+        has_decode_offload = False
+        has_host_pool_retraction = False
+        has_decode_radix_cache = False
+    try:
+        runs_ahead = get_schedule().runs_ahead_of_forwards
+    except ValueError:
+        runs_ahead = True
+    try:
+        is_pp = get_parallel().pp_size > 1
+    except ValueError:
+        is_pp = False
+
+    if memory.enable_hierarchical_cache:
+        # Regular HiCache can overlap both H2D loads and D2H write-backs with
+        # forward_stream. Host-pool retraction's fenced last-page D2H waits for
+        # forward_stream and the next forward waits for it (or the host syncs),
+        # so it never overlaps MegaMoE and needs no extra D2H quota.
+        reserve_side_stream_sms(
+            "l2_transfer",
+            l2_transfer_side_stream_sms(
+                io_backend, enable_load=True, enable_backup=True
+            ),
+        )
+    elif has_host_pool_retraction and has_decode_radix_cache:
+        # Explicit decode radix cache + host-pool retraction enables HiCache
+        # write-through on tree_core, while enable_decode_hicache stays False
+        # (no HiCache L2/L3 load_back). Async radix D2H can overlap forwards
+        # regardless of overlap scheduling; only PP can also overlap
+        # move_resumed H2D restores with both D2H and a microbatch forward.
+        reserve_side_stream_sms(
+            "l2_transfer",
+            l2_transfer_side_stream_sms(
+                io_backend, enable_load=is_pp, enable_backup=True
+            ),
+        )
+    elif has_host_pool_retraction and runs_ahead:
+        # Genuinely backup-only host-pool retraction (radix cache disabled)
+        # shares tree_cache.cache_controller. Earlier pages on
+        # device_to_host_stream can overlap an in-flight forward, whereas the
+        # fenced last-page copy is serialized between forwards. Under PP,
+        # move_resumed H2D restores can also overlap an in-flight microbatch
+        # forward, but both retraction directions cannot simultaneously overlap
+        # a forward (PP backups synchronize on the host, restore_kv_cache orders
+        # schedule_stream—hence any subsequent backup's start_event—behind the
+        # restore, and host-receive kernel restores run on forward_stream).
+        # Under PP=1 overlap, kernel restores are serialized with forward_stream.
+        backup_sms = l2_transfer_stream_block_quota(io_backend, is_load=False)
+        retraction_sms = (
+            max(
+                l2_transfer_stream_block_quota(io_backend, is_load=True),
+                backup_sms,
+            )
+            if is_pp
+            else backup_sms
+        )
+        reserve_side_stream_sms("l2_transfer", retraction_sms)
+    if has_decode_offload:
+        # DecodeKVCacheOffloadManager owns a separate HiCacheController that
+        # only submits async D2H writes.
+        reserve_side_stream_sms(
+            "l2_transfer_decode_offload",
+            l2_transfer_side_stream_sms(
+                io_backend, enable_load=False, enable_backup=True
+            ),
+        )
+
+
 class L2TransferEngine:
     """Runs resolved device↔host transfers without owning cache state."""
 
@@ -92,6 +239,8 @@ class L2TransferEngine:
         ):
             _warn_direct_without_metadata_kernels()
         self.device_to_host_stream = device_module.Stream()
+        # Device-to-host copies that wait for another stream's queued work.
+        self.fenced_device_to_host_stream = device_module.Stream()
         self.host_to_device_stream = device_module.Stream()
         # Index preparation runs here, never queued behind earlier copies: the
         # direct backend reads the device indices back on the host.
@@ -167,7 +316,11 @@ class L2TransferEngine:
         for domain in domains:
             domain.acquire_layout()
         finish_recorded = False
-        own_stream = stream in (self.host_to_device_stream, self.device_to_host_stream)
+        own_stream = stream in (
+            self.host_to_device_stream,
+            self.device_to_host_stream,
+            self.fenced_device_to_host_stream,
+        )
         # A caller's stream prepares indices in order with its own copies.
         index_stream = self.index_stream if own_stream else stream
         # The host layout keeps one finish event per key, and a newer event
@@ -202,10 +355,21 @@ class L2TransferEngine:
                     ack_finish if finish_recorded else None, layout_key
                 )
 
-    def submit_device_to_host(self, transfers: list[L2Transfer]) -> TransferCompletion:
-        with self._submission(
-            transfers, self.device_to_host_stream, "device_to_host"
-        ) as (transfers, completion):
+    def submit_device_to_host(
+        self, transfers: list[L2Transfer], after_stream=None
+    ) -> TransferCompletion:
+        """Copy device rows to host slots, behind ``after_stream`` if given."""
+        stream, transfer_key = self.device_to_host_stream, "device_to_host"
+        if after_stream is not None:
+            # A staged write-back reuses its pool's staging buffer: it keeps one stream.
+            if not any(t.host_pool.can_use_write_back_jit for t in transfers):
+                stream = self.fenced_device_to_host_stream
+                transfer_key = "fenced_device_to_host"
+            stream.wait_stream(after_stream)
+        with self._submission(transfers, stream, transfer_key) as (
+            transfers,
+            completion,
+        ):
             for transfer in transfers:
                 transfer.host_pool.backup_from_device_all_layer_physical(
                     transfer.device_pool,
@@ -234,10 +398,16 @@ class L2TransferEngine:
         ):
             primary = transfers[0] if transfers else None
             delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
+            # Bind after physical translation. Each transfer owns its loader
+            # even if several transfers use the same host pool.
+            layer_loads = [
+                (transfer, transfer.host_pool.make_host_to_device_layer_loader())
+                for transfer in transfers
+            ]
             for layer_id in range(transfer_layer_id_max):
                 if delay_cycles:
                     torch.cuda._sleep(delay_cycles)
-                for transfer in transfers:
+                for transfer, load in layer_loads:
                     local_layer_id = (
                         transfer.layer_mapper(layer_id)
                         if transfer.layer_mapper is not None
@@ -249,7 +419,7 @@ class L2TransferEngine:
                         and layer_id >= transfer.host_pool.layer_num
                     ):
                         continue
-                    transfer.host_pool.load_to_device_per_layer_physical(
+                    load(
                         transfer.device_pool,
                         transfer.host_indices,
                         transfer.device_indices,

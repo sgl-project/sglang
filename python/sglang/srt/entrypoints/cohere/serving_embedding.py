@@ -26,6 +26,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from transformers.utils import cached_file
 
+from sglang.srt.configs.embedding_model_spec import is_rerank_only_model
 from sglang.srt.entrypoints.cohere.encoding import build_embed_response
 from sglang.srt.entrypoints.cohere.protocol import (
     CohereEmbedRequest,
@@ -150,6 +151,8 @@ class CohereServingEmbedding(OpenAIServingBase):
     def _validate_request(self, request: CohereEmbedRequest) -> Optional[str]:
         if self.tokenizer_manager.is_generation:
             return "This model does not support embeddings; launch with --is-embedding"
+        if is_rerank_only_model(self.tokenizer_manager.model_config):
+            return "ColBERT produces token-level vectors. Use /v1/rerank to score documents."
         if request.has_images and not self.tokenizer_manager.model_config.is_multimodal:
             return "This model does not support image inputs"
         if (

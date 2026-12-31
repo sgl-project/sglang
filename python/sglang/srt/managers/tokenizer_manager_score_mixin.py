@@ -53,6 +53,7 @@ class TokenizerManagerScoreMixin:
         temperature: float = 1.0,
         return_token_logprobs: bool = False,
         image_data: Optional[List[List[ImageData]]] = None,
+        lora_path: Optional[str] = None,
     ) -> ScoreResult:
         """
         Score probabilities of specified token IDs after each *full prompt*.
@@ -74,6 +75,7 @@ class TokenizerManagerScoreMixin:
                 temperature=temperature,
                 return_token_logprobs=return_token_logprobs,
                 image_data=image_data,
+                lora_path=lora_path,
             )
 
         # Tokenized prompts
@@ -88,6 +90,7 @@ class TokenizerManagerScoreMixin:
                 temperature=temperature,
                 return_token_logprobs=return_token_logprobs,
                 image_data=image_data,
+                lora_path=lora_path,
             )
 
         raise ValueError("Invalid prompts type for score_prompts.")
@@ -103,6 +106,11 @@ class TokenizerManagerScoreMixin:
         delimiter_indices = []
 
         for item in items:
+            if not item:
+                raise ValueError(
+                    "Multi-item scoring (--enable-mis) does not support empty items; "
+                    "each item must contain at least one token."
+                )
             delimiter_indices.append(len(combined_sequence))
             combined_sequence.append(delimiter_token_id)  # Add delimiter
             combined_sequence.extend(item)  # Add item tokens
@@ -885,6 +893,7 @@ class TokenizerManagerScoreMixin:
         return_token_logprobs: bool = False,
         image_data: Optional[List[List[ImageData]]] = None,
         rid: Optional[str] = None,
+        lora_path: Optional[str] = None,
     ) -> ScoreResult:
         """
         Score the probability of specified token IDs appearing after the given (query + item) pair.
@@ -936,7 +945,9 @@ class TokenizerManagerScoreMixin:
             )
         if items is None:
             raise ValueError("items must be provided")
-        if not items:
+        if not items and not (
+            isinstance(items, str) and get_exec().features.enable_mis
+        ):
             return ScoreResult(
                 scores=[], token_logprobs=[] if return_token_logprobs else None
             )
@@ -950,6 +961,7 @@ class TokenizerManagerScoreMixin:
                     raise ValueError("label_token_ids must have one list per item")
             else:
                 label_token_ids = [label_token_ids] * num_items
+            vocab_size = self.model_config.token_id_vocab_size
             for labels in label_token_ids:
                 if not isinstance(labels, list) or not labels:
                     raise ValueError("each item must have a nonempty candidate list")
@@ -961,13 +973,11 @@ class TokenizerManagerScoreMixin:
                     raise ValueError(
                         "label_token_ids must not contain duplicate tokens"
                     )
-                if self.tokenizer is not None:
-                    vocab_size = self.tokenizer.vocab_size
-                    for token_id in labels:
-                        if token_id >= vocab_size:
-                            raise ValueError(
-                                f"Token ID {token_id} is out of vocabulary (vocab size: {vocab_size})"
-                            )
+                for token_id in labels:
+                    if token_id >= vocab_size:
+                        raise ValueError(
+                            f"Token ID {token_id} is out of vocabulary (vocab size: {vocab_size})"
+                        )
 
         # Normalize an omitted query by item type so path selection sees a concrete
         # prefix: [] for pre-tokenized items (token-ID path), "" for text items.
@@ -1058,6 +1068,10 @@ class TokenizerManagerScoreMixin:
                 input_ids = [combined_input_ids]
             else:
                 # Single-item scoring: create separate prompts for each item
+                if not all(isinstance(item, str) for item in items_list):
+                    raise ValueError(
+                        "Invalid combination of query/items types for score_request."
+                    )
                 if item_first:
                     text_prompts = [f"{item}{query}" for item in items_list]
                 else:
@@ -1189,6 +1203,7 @@ class TokenizerManagerScoreMixin:
                 multi_item_delimiter_indices=mis_delimiter_indices,
                 token_indices_to_pool=token_indices_to_pool,
                 rid=sub_rids,
+                lora_path=lora_path,
             )
         else:
             batch_request = EmbeddingReqInput(
@@ -1199,6 +1214,7 @@ class TokenizerManagerScoreMixin:
                 multi_item_delimiter_indices=mis_delimiter_indices,
                 token_indices_to_pool=token_indices_to_pool,
                 rid=sub_rids,
+                lora_path=lora_path,
             )
 
         results = await self.generate_request(batch_request, request).__anext__()

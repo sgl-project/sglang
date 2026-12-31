@@ -21,6 +21,7 @@ from sglang.kernels.jit.utils.common import (
     is_hip_runtime,
     is_musa_runtime,
     is_sail_runtime,
+    rocm_gcn_arch_name,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils.device import is_cuda
@@ -48,7 +49,7 @@ class CompileArch(msgspec.Struct, frozen=True):
 
 
 @cache_once
-def _jit_cuda_version() -> tuple[int, ...]:
+def jit_cuda_version() -> tuple[int, ...]:
     """CUDA version of the nvcc that JIT builds actually run.
 
     The target has to match the compiler, not the toolkit PyTorch was built
@@ -95,7 +96,7 @@ def _cuda_arch_suffix(major: int, minor: int) -> str:
     if major == 9:
         return "a"
     if major == 12:
-        if minor == 0 and _jit_cuda_version() >= (12, 9):
+        if minor == 0 and jit_cuda_version() >= (12, 9):
             return "f"
         return "a"
     if major >= 10:
@@ -153,7 +154,7 @@ def get_family_compile_arch(kernel_name: str = "") -> CompileArch:
     arch = get_compile_arch(kernel_name)
     if is_hip_runtime() or is_musa_runtime() or is_sail_runtime():
         return arch
-    if arch.major < 10 or _jit_cuda_version() < (12, 9):
+    if arch.major < 10 or jit_cuda_version() < (12, 9):
         return arch
     return CompileArch(arch.major, 0, "f")
 
@@ -174,21 +175,35 @@ def resolve_compile_arch(
     )
 
 
-def get_default_target_flags(arch: CompileArch | None = None) -> List[str]:
-    """Default compile flags for `arch`, defaulting to the detected local GPU."""
+def get_default_target_flags(
+    arch: CompileArch | None = None, *, with_device: bool = True
+) -> List[str]:
+    """Default compile flags for `arch`, defaulting to the detected local GPU.
+
+    On HIP, ``with_device=False`` (a module hipcc never compiles) skips the GPU
+    probe; otherwise a failed probe raises instead of guessing the FP8 format.
+    """
     if is_hip_runtime():
         flags = ["-DUSE_ROCM", "-std=c++20", "-O3"]
-        # Detect FP8 type based on GPU architecture
-        try:
-            device = torch.cuda.current_device()
-            gcn_arch = torch.cuda.get_device_properties(device).gcnArchName
-            if "gfx942" in gcn_arch:
+        if with_device:
+            # Must match the --offload-arch that toolchain.target_flags emits.
+            if "gfx942" in rocm_gcn_arch_name():
                 flags.append("-DHIP_FP8_TYPE_FNUZ=1")
             else:
                 flags.append("-DHIP_FP8_TYPE_E4M3=1")
-        except Exception:
-            flags.append("-DHIP_FP8_TYPE_E4M3=1")
+            # The headers default to wave64; gfx1250 is wave32.
+            if "gfx1250" in rocm_gcn_arch_name():
+                flags.append("-DSGL_ROCM_WARP_SIZE=32")
         return flags
+    if is_musa_runtime():
+        if arch is None:
+            arch = get_compile_arch()
+        return [
+            arch.jit_flag,
+            "-std=c++20",
+            "-O3",
+            "-DUSE_MUSA=1",
+        ]
     else:
         if arch is None:
             arch = get_compile_arch()

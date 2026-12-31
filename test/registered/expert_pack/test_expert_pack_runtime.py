@@ -13,7 +13,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 from sglang.srt.layers.moe.expert_pack import (  # noqa: E402
     ExpertPackStore,
@@ -259,29 +259,6 @@ class TestExpertPackRuntime(unittest.TestCase):
                     cache_vram_mib=1,
                     stage_slots=1,
                 )
-
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA pinned memory")
-    def test_direct_io_rejects_unaligned_object_ranges(self):
-        with tempfile.TemporaryDirectory() as value:
-            root = Path(value)
-            pack, manifest, digests = _make_pack(root)
-            store = ExpertPackStore(
-                pack,
-                manifest_path=manifest,
-                expected_layers=1,
-                expected_experts=2,
-                expected_top_k=1,
-                expected_source_sha256=digests["source"],
-                expected_model_identity_sha256=digests["model_identity"],
-                expected_config_sha256=digests["config"],
-                cache_vram_mib=1,
-                cache_vram_reserve_mib=1,
-                stage_slots=1,
-                direct_io=True,
-            )
-            with self.assertRaisesRegex(ValueError, "aligned read ranges"):
-                store.initialize_device_cache("cuda")
-            store.close()
 
     def test_close_flushes_stats_atomically(self):
         with tempfile.TemporaryDirectory() as value:

@@ -10,7 +10,7 @@ import torch
 
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
 from sglang.srt.managers.req import ReqKvInfo
-from sglang.srt.managers.schedule_policy import PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     InsertParams,
@@ -556,6 +556,7 @@ class UnifiedRadixCacheStorageFixtures(UnifiedRadixCacheFixtures):
             rid=req_id.rid,
             cache_request_handle=req_id,
             prefix_len=sib.device_prefix_len,
+            bidir_prefix_len=-1,
             kv=ReqKvInfo(cache_protected_len=sib.device_prefix_len),
         )
         self.assertTrue(cons.buffer_pipeline.prepare_staged_prefetch(req))

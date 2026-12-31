@@ -50,7 +50,15 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
+from sglang.srt.layers.quantization.fp8_activation import (
+    DenseSiluAndMulQuant,
+    resolve_deepgemm_norm_quant_formats,
+)
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    can_run_silu_fp4_quant_fusion,
+    maybe_enable_silu_fp4_quant_fusion,
+    silu_and_mul_fp4_quant,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -66,14 +74,9 @@ from sglang.srt.model_loader.weight_utils import (
     kv_cache_scales_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.utils import (
-    can_run_silu_fp4_quant_fusion,
-    maybe_enable_silu_fp4_quant_fusion,
-    silu_and_mul_fp4_quant,
-)
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_npu, is_xpu
+from sglang.srt.runtime_context import get_parallel, get_platform
+from sglang.srt.utils import is_cuda, is_npu, is_xpu
 
 _is_xpu = is_xpu()
 
@@ -138,31 +141,21 @@ class LlamaMLP(nn.Module):
             gate_up, _ = self.gate_up_proj(x)
             if can_run_silu_fp4_quant_fusion(self, gate_up):
                 x = silu_and_mul_fp4_quant(self, gate_up)
-            elif forward_batch is not None and forward_batch.forward_mode.is_decode():
-                x = self.activation_quant.forward_decode(
-                    gate_up, self.act_fn, self.down_proj
+            elif forward_batch is not None and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_extend()
+            ):
+                x = self.activation_quant.forward(
+                    gate_up,
+                    self.act_fn,
+                    self.down_proj,
+                    is_decode=forward_batch.forward_mode.is_decode(),
                 )
             else:
                 x = self.act_fn(gate_up)
 
         x, _ = self.down_proj(x)
         return x
-
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
-        from sglang.srt.model_loader.auto_loader import STANDARD_GATE_UP_MAPPING
-
-        loaded: set[str] = set()
-        params_dict = dict(self.named_parameters())
-        for name, tensor in weights:
-            target = STANDARD_GATE_UP_MAPPING.try_load(name, tensor, params_dict)
-            if target is not None:
-                loaded.add(target)
-                continue
-            if name in params_dict:
-                wl = getattr(params_dict[name], "weight_loader", default_weight_loader)
-                wl(params_dict[name], tensor)
-                loaded.add(name)
-        return loaded
 
 
 class LlamaAttention(nn.Module):
@@ -295,22 +288,6 @@ class LlamaAttention(nn.Module):
         output, _ = self.o_proj(attn_output)
         return output
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
-        from sglang.srt.model_loader.auto_loader import STANDARD_QKV_MAPPING
-
-        loaded: set[str] = set()
-        params_dict = dict(self.named_parameters())
-        for name, tensor in weights:
-            target = STANDARD_QKV_MAPPING.try_load(name, tensor, params_dict)
-            if target is not None:
-                loaded.add(target)
-                continue
-            if name in params_dict:
-                wl = getattr(params_dict[name], "weight_loader", default_weight_loader)
-                wl(params_dict[name], tensor)
-                loaded.add(name)
-        return loaded
-
 
 class LlamaDecoderLayer(nn.Module):
     attention_cls = LlamaAttention
@@ -387,6 +364,9 @@ class LlamaDecoderLayer(nn.Module):
             (attn, self.input_layernorm),
             (ffn, self.post_attention_layernorm),
         )
+        self._quant_formats_cache = (
+            None if (is_cuda() and get_platform().is_sm100) else ("", "")
+        )
 
     @classmethod
     def stage_facts(cls, config: LlamaConfig, layer_id: int):
@@ -395,7 +375,7 @@ class LlamaDecoderLayer(nn.Module):
         with too (see make_layers). A subclass's attention read takes part."""
         return (
             declare_attn(read=cls._attn_readout(layer_id)),
-            declare_ffn(sparse=False, next_layer_sparse=False),
+            declare_ffn(sparse=False, next_layer_sparse=False, read=NORM_QUANT_READOUT),
         )
 
     @classmethod
@@ -409,9 +389,15 @@ class LlamaDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         capture_output=None,
     ) -> torch.Tensor:
+        attn_quant, ffn_quant = resolve_deepgemm_norm_quant_formats(
+            self, forward_batch, positions
+        )
         # Self Attention
         hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
+            hidden_states,
+            forward_batch,
+            capture=capture_output,
+            **({"quant_format": attn_quant} if attn_quant else {}),
         )
         hidden_states = self.self_attn(
             positions=positions,
@@ -421,7 +407,11 @@ class LlamaDecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(
+            hidden_states,
+            forward_batch,
+            **({"quant_format": ffn_quant} if ffn_quant else {}),
+        )
         hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
 
@@ -546,6 +536,9 @@ class LlamaModel(nn.Module):
 
 
 class LlamaForCausalLM(nn.Module):
+    # Startup weight-loading overlap; a subclass does not inherit it.
+    supports_startup_weight_overlap = True
+
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",
@@ -582,6 +575,7 @@ class LlamaForCausalLM(nn.Module):
         # Llama 3.1 8B Instruct set tie_word_embeddings to False
         if self.config.tie_word_embeddings:
             self.lm_head = self.model.embed_tokens
+            self.lm_head.is_tied_lm_head = True
         else:
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
@@ -659,13 +653,6 @@ class LlamaForCausalLM(nn.Module):
         return self.model.embed_tokens
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        from sglang.srt.environ import envs
-
-        if envs.SGLANG_ENABLE_WEIGHT_LOADER_V2.get():
-            return self._load_weights_v2(weights)
-        return self._legacy_load_weights(weights)
-
-    def _legacy_load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             (".qkv_proj", ".q_proj", "q"),
@@ -737,44 +724,6 @@ class LlamaForCausalLM(nn.Module):
                     weight_loader(param, loaded_weight)
                 else:
                     logger.warning(f"Parameter {name} not found in params_dict")
-
-    def _load_weights_v2(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
-        """AutoWeightsLoader path with RemapRegistry for FP8 suffix normalization."""
-        from sglang.srt.model_loader.auto_loader import (
-            AutoWeightsLoader,
-            filter_pp_weights,
-            get_weight_remap,
-        )
-
-        if hasattr(self.model, "start_layer"):
-            weights = filter_pp_weights(
-                weights, self.model.start_layer, self.model.end_layer
-            )
-
-        skip_prefixes = []
-        if self.config.tie_word_embeddings:
-            skip_prefixes.append("lm_head.")
-
-        loader = AutoWeightsLoader(
-            self,
-            skip_prefixes=skip_prefixes,
-            skip_substrs=["projector", "model.vision_tower"],
-            ignore_unexpected_suffixes=[".bias", ".kv_scale"],
-        )
-        mapper = get_weight_remap(self)
-        loaded = loader.load_weights(weights, mapper=mapper)
-
-        if self.config.tie_word_embeddings:
-            params_dict = dict(self.named_parameters())
-            if "lm_head.weight" in params_dict:
-                embed = dict(self.model.named_parameters()).get("embed_tokens.weight")
-                if embed is not None:
-                    lm_head = params_dict["lm_head.weight"]
-                    wl = getattr(lm_head, "weight_loader", default_weight_loader)
-                    wl(lm_head, embed.data)
-                    loaded.add("lm_head.weight")
-
-        return loaded
 
     def get_weights_by_name(
         self, name: str, truncate_size: int = 100, tp_size: int = 1

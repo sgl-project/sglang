@@ -1,12 +1,21 @@
 import json
-from dataclasses import dataclass, fields
+from collections.abc import Sequence
 from functools import lru_cache
 
-from transformers.utils import cached_file
+import msgspec
 
 
-@dataclass(frozen=True)
-class ColBERTConfig:
+def uses_colbert_reranker(architectures: Sequence[str] | None) -> bool:
+    if not architectures or "HF_ColBERT" not in architectures:
+        return False
+    if architectures[0] == "HF_ColBERT":
+        return True
+    from sglang.srt.models.registry import ModelRegistry
+
+    return ModelRegistry.resolve_model_cls(list(architectures))[1] == "HF_ColBERT"
+
+
+class ColBERTConfig(msgspec.Struct, frozen=True):
     dim: int = 128
     query_maxlen: int = 32
     doc_maxlen: int = 180
@@ -18,6 +27,8 @@ class ColBERTConfig:
     @classmethod
     @lru_cache(maxsize=8)
     def load(cls, model_path: str, revision: str | None):
+        from transformers.utils import cached_file
+
         metadata = cached_file(model_path, "artifact.metadata", revision=revision)
         with open(metadata, encoding="utf-8") as file:
             values = json.load(file)
@@ -26,13 +37,7 @@ class ColBERTConfig:
             or values.get("interaction", "colbert") != "colbert"
         ):
             raise ValueError("ColBERT reranking requires a cosine MaxSim checkpoint.")
-        return cls(
-            **{
-                field.name: values[field.name]
-                for field in fields(cls)
-                if field.name in values
-            }
-        )
+        return msgspec.convert(values, type=cls)
 
     def tokenize_query_and_documents(self, tokenizer, query: str, documents: list[str]):
         def encode(texts, marker, length):
