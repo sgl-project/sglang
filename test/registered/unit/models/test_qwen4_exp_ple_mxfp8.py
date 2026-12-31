@@ -391,6 +391,19 @@ class TestMxfp8Embedding(CustomTestCase):
         self.assertTrue(torch.equal(out[2], reference[7]))
 
 
+class _PleModule(Qwen4ExpNGramEmbedding):
+    """A Qwen4ExpNGramEmbedding built without the runtime-heavy real __init__.
+
+    The real constructor needs the sglang runtime (parallel group, memory
+    config); load_weights only reaches ``.ngram_embedding`` on a PLE module,
+    so the stub's constructor carries just that.
+    """
+
+    def __init__(self, ngram_embedding):
+        nn.Module.__init__(self)
+        self.ngram_embedding = ngram_embedding
+
+
 class _LoaderHarness(nn.Module):
     """The slice of Qwen4ExpForConditionalGeneration that load_weights touches."""
 
@@ -401,9 +414,7 @@ class _LoaderHarness(nn.Module):
 
     def __init__(self, embedding, num_sync_shards):
         super().__init__()
-        self.ple = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
-        nn.Module.__init__(self.ple)
-        self.ple.ngram_embedding = embedding
+        self.ple = _PleModule(embedding)
         self.config = types.SimpleNamespace(
             num_experts=None,
             tie_word_embeddings=False,
@@ -415,6 +426,9 @@ class _LoaderHarness(nn.Module):
         self.start_layer = 0
         self.end_layer = 1000
         self.pp_group = types.SimpleNamespace(is_last_rank=True)
+        # A generative model's pooler is never a JointSchemaPooler, so the
+        # joint-head tail of load_weights must be skipped.
+        self.pooler = None
 
     def named_modules(self, *args, **kwargs):
         return iter([("model.layers.1.ple.ple_embedding", self.ple)])
