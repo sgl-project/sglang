@@ -102,14 +102,18 @@ def make_humming_deepep_input_schema(
     return input_schema
 
 
-def prepare_humming_moe_layer(layer: FusedMoE, quant_config: dict):
-    weight_schema = BaseWeightSchema.from_config(quant_config)
+def humming_input_schema(layer: FusedMoE) -> HummingInputSchema:
+    """The activation format SGLANG_HUMMING_INPUT_QUANT_CONFIG sets for this layer."""
     input_quant_config = envs.SGLANG_HUMMING_INPUT_QUANT_CONFIG.get() or {}
     if humming_is_layer_skipped(input_quant_config, layer.layer_name):
-        input_schema = HummingInputSchema()
-    else:
-        # TODO: read input_quant_config from quant_config
-        input_schema = HummingInputSchema.from_config(input_quant_config)
+        return HummingInputSchema()
+    # TODO: read input_quant_config from quant_config
+    return HummingInputSchema.from_config(input_quant_config)
+
+
+def prepare_humming_moe_layer(layer: FusedMoE, quant_config: dict):
+    weight_schema = BaseWeightSchema.from_config(quant_config)
+    input_schema = humming_input_schema(layer)
 
     use_deepep_fp8_dispatch = configure_humming_deepep_dispatch(layer)
 

@@ -272,6 +272,60 @@ _GFX942_W4A16_OPT_FLAGS = {
             16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
         },
     },
+    # GLM-5.4 MXFP4 (256 routed experts, hidden 6144, top-8, plain SiLU) at TP4 (512) and
+    # TP8 (256). Down-projection buckets without a tile within tolerance keep the defaults.
+    (256, 6144, 512): {
+        "w13": {
+            1: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=128, block_k=256),
+            512: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
+            1024: dict(block_n=128, num_warps=4, split_k=1),
+            2048: dict(block_m=64, block_n=128, num_warps=4),
+            4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            8192: dict(block_m=128, num_warps=4),
+            16384: dict(block_m=128, block_k=64, split_k=1),
+        },
+        "w2": {
+            1: dict(block_m=16, block_n=64, block_k=128, num_warps=4),
+            8: dict(block_m=16, block_n=64, block_k=128, num_warps=4),
+            32: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            512: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            1024: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            2048: dict(block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_n=128, block_k=64, num_warps=4),
+            8192: {},
+            16384: {},
+        },
+    },
+    (256, 6144, 256): {
+        "w13": {
+            1: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            512: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            1024: dict(block_n=128, block_k=128, num_warps=4, split_k=1),
+            2048: dict(block_m=64, block_n=128, num_warps=4),
+            4096: dict(block_m=128, block_n=128, block_k=64),
+            8192: dict(block_k=64, num_warps=4),
+            16384: dict(block_m=128, block_k=64),
+        },
+        "w2": {
+            1: dict(block_m=16, block_n=64, num_warps=4),
+            8: dict(block_m=16, block_n=64, num_warps=4),
+            32: dict(block_m=16, block_n=256),
+            128: dict(block_m=16, block_n=256),
+            512: dict(block_m=16, block_n=256),
+            1024: {},
+            2048: dict(block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_n=128, block_k=64, num_warps=4),
+            8192: dict(block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+        },
+    },
 }
 # (largest num_tokens in the bucket, bucket key); larger calls use the 16384 entry.
 _GFX942_W4A16_TOKEN_BUCKETS = (

@@ -2,10 +2,10 @@
 
 The table only changes which tiles triton_kernels picks, so the existing W4A16
 tests (8 experts, hidden 512) never reach it. These tests pin the lookup for the
-two MiniMax-M3.1-Flash shapes, check which constraints each GEMM call sees, check
-that a caller's own triton_kernels flags or constraints take precedence, and on
-gfx942 compare tuned and default outputs across the 512 / 513 token cutoff, where
-the tile size changes.
+two MiniMax-M3.1-Flash and two GLM-5.4 shapes, check which constraints each GEMM
+call sees, check that a caller's own triton_kernels flags or constraints take
+precedence, and on gfx942 compare tuned and default outputs across MiniMax's
+512 / 513 token cutoff, where the tile size changes.
 """
 
 import sys
@@ -48,6 +48,9 @@ SHAPES = {
     "tp2": (NUM_EXPERTS, HIDDEN, TP2_INTERMEDIATE),
     "tp4": (NUM_EXPERTS, HIDDEN, TP4_INTERMEDIATE),
 }
+# GLM-5.4 MXFP4: 256 routed experts, hidden 6144, intermediate 2048 split over TP.
+GLM54_SHAPES = {f"glm54_tp{tp}": (256, 6144, 2048 // tp) for tp in (4, 8)}
+TABLE_SHAPES = {**SHAPES, **GLM54_SHAPES}
 GEMMS = ("w13", "w2")
 
 # (num_tokens, bucket): both sides of every cutoff, then the open-ended last bucket.
@@ -81,6 +84,9 @@ EMPTY_ENTRIES = (
     ("tp4", "w2", 1),
     ("tp4", "w2", 8),
     ("tp4", "w2", 32),
+    ("glm54_tp4", "w2", 8192),
+    ("glm54_tp4", "w2", 16384),
+    ("glm54_tp8", "w2", 1024),
 )
 
 _needs_hip_triton_kernels = unittest.skipUnless(
@@ -90,7 +96,7 @@ _needs_hip_triton_kernels = unittest.skipUnless(
 
 def _gfx942_table(shape: str):
     with mock.patch.object(quark_w4a4_mxfp4_moe, "_arch", "gfx942"):
-        return _w4a16_opt_flags_table(*SHAPES[shape])
+        return _w4a16_opt_flags_table(*TABLE_SHAPES[shape])
 
 
 def _current_triton_state():
@@ -131,7 +137,7 @@ class _RecordingMatmul:
 
 
 def _stub_scheme(shape: str):
-    num_experts, hidden, intermediate = SHAPES[shape]
+    num_experts, hidden, intermediate = TABLE_SHAPES[shape]
     scheme = QuarkW4A4MXFp4MoE(
         weight_config={"qscheme": "per_group"},
         input_config={"qscheme": "per_group", "is_dynamic": True},
@@ -179,16 +185,16 @@ def _apply_with_stub(scheme, hidden, intermediate, num_tokens, fail_on=None):
 
 @_needs_hip_triton_kernels
 class TestGfx942TileTableLookup(unittest.TestCase):
-    def test_every_bucket_of_both_shapes_and_gemms(self):
-        for shape in SHAPES:
+    def test_every_bucket_of_every_shape_and_gemm(self):
+        for shape in TABLE_SHAPES:
             table = _gfx942_table(shape)
-            self.assertIs(table, _GFX942_W4A16_OPT_FLAGS[SHAPES[shape]])
+            self.assertIs(table, _GFX942_W4A16_OPT_FLAGS[TABLE_SHAPES[shape]])
             for gemm in GEMMS:
                 for num_tokens, bucket in BUCKET_CASES:
                     with self.subTest(shape=shape, gemm=gemm, num_tokens=num_tokens):
                         self.assertIs(
                             _w4a16_opt_flags(table, gemm, num_tokens),
-                            _GFX942_W4A16_OPT_FLAGS[SHAPES[shape]][gemm][bucket],
+                            _GFX942_W4A16_OPT_FLAGS[TABLE_SHAPES[shape]][gemm][bucket],
                         )
 
     def test_512_and_513_tokens_use_different_tiles(self):
@@ -260,7 +266,7 @@ class TestGfx942TileTableLookup(unittest.TestCase):
 @_needs_hip_triton_kernels
 class TestGfx942TileTableCalls(unittest.TestCase):
     def test_each_gemm_sees_its_own_entry(self):
-        for shape in SHAPES:
+        for shape in TABLE_SHAPES:
             scheme, hidden, intermediate = _stub_scheme(shape)
             table = scheme._w4a16_tile_table
             for num_tokens in (1, 5, 32, 512, 513, 2048):
