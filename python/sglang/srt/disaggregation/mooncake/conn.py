@@ -717,6 +717,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # block other rooms on this single worker thread.
             with self._staging_ctx.watermark_cv:
                 self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
+            if kv_chunk.trace_enqueued_at is not None:
+                kv_chunk.trace_enqueued_at = time.perf_counter()
             queue.put(kv_chunk)
             return (-1, True)
 
@@ -3651,7 +3653,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                waits = None
                 if self.enable_trace:
+                    if kv_chunk.trace_enqueued_at is not None:
+                        waits = {
+                            "queue_wait_ms": (
+                                time.perf_counter() - kv_chunk.trace_enqueued_at
+                            )
+                            * 1000,
+                            "chunk_start": kv_chunk.index_slice.start or 0,
+                        }
+                        if kv_chunk.staging_counted:
+                            waits["requeued"] = True
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.stage_name,
@@ -3678,10 +3691,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         kv_chunk.room in self.request_status
                         and self.check_status(kv_chunk.room) != KVPoll.Failed
                     ):
+                        if waits is not None:
+                            start = time.perf_counter()
                         kv_chunk.wait_event.synchronize()
+                        if waits is not None:
+                            waits["kv_event_wait_ms"] = (
+                                time.perf_counter() - start
+                            ) * 1000
                     kv_chunk.wait_event = None
                 if kv_chunk.indices_event is not None:
+                    if waits is not None:
+                        start = time.perf_counter()
                     kv_chunk.indices_event.synchronize()
+                    if waits is not None:
+                        waits["indices_event_wait_ms"] = (
+                            time.perf_counter() - start
+                        ) * 1000
                     kv_chunk.indices_event = None
                 if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
@@ -3697,6 +3722,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         kv_chunk.trace_ctx.trace_slice_end(
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND.stage_name,
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
+                            attrs=waits,
                             thread_finish_flag=True,
                         )
                     self._pop_staging_outstanding(kv_chunk.room)
@@ -4005,6 +4031,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     kv_chunk.trace_ctx.trace_slice_end(
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.stage_name,
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
+                        attrs=waits,
                         thread_finish_flag=True,
                     )
 
@@ -4407,6 +4434,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 int(peer.session_id.rsplit(":", 1)[1]) for peer in dst_infos
             )
             shard_idx = session_port_sum % len(self.transfer_queues)
+        if kv_chunk.trace_ctx.tracing_enable and kv_chunk.trace_ctx.trace_level >= 3:
+            kv_chunk.trace_enqueued_at = time.perf_counter()
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):
