@@ -5,6 +5,7 @@
 #include <sgl_kernel/type.cuh>   // For bf16x2_t, fp32x2_t, cast
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE, PDL helpers
 #include <sgl_kernel/vec.cuh>    // For AlignedVector
+#include <sgl_kernel/warp.cuh>   // For warp::broadcast
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
@@ -90,7 +91,7 @@ SGL_DEVICE uint32_t f32x8_to_e2m1x8(const float (&x)[8]) {
   return out;
 }
 
-/// \brief Quantize one 16-element BF16 block (held in an `AlignedVector<bf16x2_t, 8>`) to NVFP4.
+/// \brief Quantize one 16-element BF16 block (held as 8 `bf16x2_t` pairs) to NVFP4.
 ///
 /// Reproduces the reference operation order exactly:
 ///   `sf  = rcp(gs) * (amax * rcp(6))`, rounded to E4M3 and read back,
@@ -100,11 +101,7 @@ SGL_DEVICE uint32_t f32x8_to_e2m1x8(const float (&x)[8]) {
 /// `amax` is exact in BF16 because `fabsf` and `fmaxf` of BF16 values are
 /// representable in BF16.
 SGL_DEVICE uint64_t quantize_block_vec(
-    const device::AlignedVector<bf16x2_t, 8>& x_vec,
-    float global_scale,
-    float rcp_global_scale,
-    float rcp_6,
-    uint32_t* scale_out) {
+    const bf16x2_t (&x_vec)[8], float global_scale, float rcp_global_scale, float rcp_6, uint32_t* scale_out) {
   using namespace device;
   const bf16x2_t m0 = math::max(math::abs(x_vec[0]), math::abs(x_vec[1]));
   const bf16x2_t m1 = math::max(math::abs(x_vec[2]), math::abs(x_vec[3]));
@@ -161,10 +158,9 @@ struct Nvfp4StoreTrait {
   /// One thread per 16-element block; the whole head is one worker group.
   static constexpr uint32_t kWorkerSize = kHeadDim / kNvfp4BlockSize;
 
-  template <typename T, bool kAlignedIn32, bool kPackScale32>
+  template <typename T, bool kAlignedIn, bool kPackScale32>
   SGL_DEVICE static void forward(const Nvfp4StoreParams& params) {
     using namespace device;
-    using Vec256 = AlignedVector<bf16x2_t, 8>;
 
     // Keep all threads converged across PDLWaitPrimary, warp scale packing, and PDLTriggerSecondary.
     PDLWaitPrimary<kUsePDL>();
@@ -225,11 +221,27 @@ struct Nvfp4StoreTrait {
               static_cast<int64_t>(row) * sc_s[2],
               static_cast<int64_t>(block_id)));
 
-      Vec256 x_vec;
-      if constexpr (kAlignedIn32) {
-        x_vec.load(src, 0);
+      bf16x2_t x_vec[8];
+      if constexpr (kAlignedIn) {
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+        AlignedVector<bf16x2_t, 8> raw;
+        raw.load(src, 0);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          x_vec[i] = raw[i];
+        }
+#else
+        AlignedVector<bf16x2_t, 4> lo, hi;
+        lo.load(src, 0);
+        hi.load(src, 1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          x_vec[i] = lo[i];
+          x_vec[i + 4] = hi[i];
+        }
+#endif
       } else {
-        auto* elems = reinterpret_cast<bf16_t*>(&x_vec);
+        auto* elems = reinterpret_cast<bf16_t*>(x_vec);
 #pragma unroll
         for (int i = 0; i < kNvfp4BlockSize; ++i) {
           elems[i] = src[i];
@@ -245,10 +257,10 @@ struct Nvfp4StoreTrait {
       // into a single coalesced 32-bit store. All 32 lanes stay converged for the shuffle,
       // and since kWorkerSize % 4 == 0, all 4 lanes in [base, base + 3] share `valid` and `work_id`.
       const uint32_t base = (threadIdx.x & 31u) & ~3u;
-      const uint32_t s0 = __shfl_sync(0xffffffffu, scale_u8, base);
-      const uint32_t s1 = __shfl_sync(0xffffffffu, scale_u8, base + 1u);
-      const uint32_t s2 = __shfl_sync(0xffffffffu, scale_u8, base + 2u);
-      const uint32_t s3 = __shfl_sync(0xffffffffu, scale_u8, base + 3u);
+      const uint32_t s0 = warp::broadcast(scale_u8, base);
+      const uint32_t s1 = warp::broadcast(scale_u8, base + 1u);
+      const uint32_t s2 = warp::broadcast(scale_u8, base + 2u);
+      const uint32_t s3 = warp::broadcast(scale_u8, base + 3u);
       if (valid && (block_id & 3u) == 0u) {
         *static_cast<uint32_t*>(scale) = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
       }
@@ -259,9 +271,9 @@ struct Nvfp4StoreTrait {
   }
 };
 
-template <typename Trait, typename T, bool kAlignedIn32, bool kPackScale32>
+template <typename Trait, typename T, bool kAlignedIn, bool kPackScale32>
 __global__ void __launch_bounds__(256) nvfp4_store_kv_index_kernel(const __grid_constant__ Nvfp4StoreParams params) {
-  Trait::template forward<T, kAlignedIn32, kPackScale32>(params);
+  Trait::template forward<T, kAlignedIn, kPackScale32>(params);
 }
 
 /// \brief Quantize main K/V and index K to NVFP4 and scatter into their caches.
@@ -415,11 +427,13 @@ void nvfp4_store_kv_index(
   params.total_jobs = static_cast<uint32_t>(num_tokens * num_total_heads);
   if (params.total_jobs == 0) return;
 
-  bool aligned_in32 = true;
+  constexpr uintptr_t kVecAlignBytes = device::kMaxVecBytes;
+  constexpr int64_t kVecAlignElems = static_cast<int64_t>(kVecAlignBytes / sizeof(bf16_t));
+  bool aligned_in = true;
   for (int b = 0; b < 3; ++b) {
-    if ((reinterpret_cast<uintptr_t>(params.in_ptrs[b]) % 32 != 0) ||
-        (params.in_token_stride[b] % kNvfp4BlockSize != 0) || (params.in_head_stride[b] % kNvfp4BlockSize != 0)) {
-      aligned_in32 = false;
+    if ((reinterpret_cast<uintptr_t>(params.in_ptrs[b]) % kVecAlignBytes != 0) ||
+        (params.in_token_stride[b] % kVecAlignElems != 0) || (params.in_head_stride[b] % kVecAlignElems != 0)) {
+      aligned_in = false;
       break;
     }
   }
@@ -438,19 +452,19 @@ void nvfp4_store_kv_index(
 
   constexpr uint32_t kBlockSize = 256u;
   const uint32_t num_blocks = div_ceil(params.total_jobs * Trait::kWorkerSize, kBlockSize);
-  auto launch = [&]<typename IndexT>() {
-    if (aligned_in32 && pack_scale32) {
+  auto launch = [&]<typename IdxT>() {
+    if (aligned_in && pack_scale32) {
       LaunchKernel(num_blocks, kBlockSize, device.unwrap())
-          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IndexT, true, true>, params);
-    } else if (aligned_in32) {
+          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IdxT, true, true>, params);
+    } else if (aligned_in) {
       LaunchKernel(num_blocks, kBlockSize, device.unwrap())
-          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IndexT, true, false>, params);
+          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IdxT, true, false>, params);
     } else if (pack_scale32) {
       LaunchKernel(num_blocks, kBlockSize, device.unwrap())
-          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IndexT, false, true>, params);
+          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IdxT, false, true>, params);
     } else {
       LaunchKernel(num_blocks, kBlockSize, device.unwrap())
-          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IndexT, false, false>, params);
+          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IdxT, false, false>, params);
     }
   };
   if (indice_dtype.is_type<int32_t>()) {
