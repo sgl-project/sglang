@@ -6267,6 +6267,15 @@ class UnifiedRadixCache(BasePrefixCache):
             or (self.buffer_pipeline is not None and not self.buffer_pipeline.is_idle())
         )
 
+    def fence_pending_backups(self) -> bool:
+        if (
+            not self.ongoing_write_through
+            or not self._can_fence_write_back_on_streams()
+        ):
+            return False
+        self._fence_write_back_on_streams()
+        return True
+
     def flush_pending_backups(self) -> None:
         """Back queued write-through nodes up and submit every pending D2H backup."""
         if self.linker is not None or self.cache_controller is None:

@@ -1297,7 +1297,19 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
         from sglang.srt.mem_cache.capacity import check_decode_capacity
 
-        return check_decode_capacity(
+        if check_decode_capacity(
+            self.tree_cache,
+            self.token_to_kv_pool_allocator,
+            num_tokens=num_tokens,
+            requests=requests,
+            spec_algorithm=self.spec_algorithm,
+        ):
+            return True
+
+        # A finished request's D2H copy can still pin the last decode page.
+        if len(requests) != 1 or self.tree_cache is None:
+            return False
+        return self.tree_cache.fence_pending_backups() and check_decode_capacity(
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             num_tokens=num_tokens,

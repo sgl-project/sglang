@@ -955,6 +955,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         they release when they end (a backup, a load-back, a prefetch)."""
         return False
 
+    def fence_pending_backups(self) -> bool:
+        """Order page reuse after pending backups. Return True if locks were released."""
+        return False
+
     def flush_pending_backups(self) -> None:
         """
         Submit queued host backups.

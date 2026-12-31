@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from sglang.srt.disaggregation.kv_events import BlockRemoved, BlockStored, StorageMedium
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -241,6 +242,46 @@ class _WriteBackBatchingSuite:
             match = match_seq(cache, seq)
             self.assertEqual(match.device_prefix_len, 0)
             self.assertEqual(match.host_hit_length, SEQ_TOKENS)
+        cache.sanity_check()
+
+    def test_last_decode_can_reuse_pages_after_a_write_through_fence(self):
+        """A finished request's pending backup must not starve the last decode
+        or let it overwrite pages before the copy reads them."""
+        setup_allocator_context()
+        cache, allocator, host_pool = write_back_cache(
+            self.tree_core_backend, device_tokens=SEQ_TOKENS, host_tokens=SEQ_TOKENS
+        )
+        cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+        cc.write_policy = "write_through"
+        cc.forward_on_fence_stream = True
+        cc.copies_done = False
+        cache.cache_controller = cc
+        cache.is_write_back = False
+        cache.write_through_threshold = 1
+        seq = batch_seqs(0)[0]
+        insert_seq(cache, allocator, seq)
+        cache.flush_pending_backups()
+        self.assertEqual(cache.full_evictable_size(), 0)
+
+        req = SimpleNamespace(
+            kv=SimpleNamespace(kv_committed_len=PAGE, kv_allocated_len=PAGE),
+            beam_group=None,
+        )
+        batch = ScheduleBatch(
+            reqs=[req], tree_cache=cache, token_to_kv_pool_allocator=allocator
+        )
+        self.assertFalse(batch.check_decode_mem())
+        cc.load_fence_stream = cc.write_fence_stream
+        with cc.record_frees("kv", allocator):
+            self.assertTrue(batch.check_decode_mem())
+        self.assertIsNotNone(allocator.alloc(SEQ_TOKENS))
+        self.assertFalse(batch.check_decode_mem())
+        self.assertEqual(match_seq(cache, seq).host_hit_length, SEQ_TOKENS)
+        self.assertLess(
+            cc.log.index(("wait", "forward", 0)),
+            next(i for i, event in enumerate(cc.log) if event[0] == "free"),
+        )
+        self.assertNotIn(("sync", 0), cc.log)
         cache.sanity_check()
 
     def test_idle_waits_for_the_stream_fenced_copies(self):
