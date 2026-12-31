@@ -426,6 +426,15 @@ class Envs:
     # 13 s of startup on K3.1); 0 disables it. Unset defaults to 16384 for
     # Kimi-K3.1 on non-ROCm CUDA devices and 0 elsewhere.
     SGLANG_WARMUP_BF16_GEMM_MAX_M = EnvInt(None)
+    # Run the serving-shape warmup (entrypoints/warmups/serving_shapes.py) before
+    # the first request, then flush the radix cache.
+    SGLANG_ENABLE_SERVING_WARMUP = EnvBool(False)
+    # Largest decode batch size it warms; unset: min(max running requests,
+    # decode CUDA-graph max bs, 8).
+    SGLANG_SERVING_WARMUP_MAX_BS = EnvInt(None)
+    # GLM-5 Next: build the mHC pre-norm kernels of every split-K bucket at load;
+    # follows SGLANG_ENABLE_SERVING_WARMUP unless set (decode-only workers can skip it).
+    SGLANG_ENABLE_MHC_PREFILL_PREWARM = EnvBool(SGLANG_ENABLE_SERVING_WARMUP.get)
     SGLANG_EXTERNAL_MODEL_PACKAGE = EnvStr("")
     SGLANG_EXTERNAL_MM_MODEL_ARCH = EnvStr("")
     SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE = EnvStr("")

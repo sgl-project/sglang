@@ -2852,11 +2852,14 @@ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
     freeze_headers = {}
     if freeze_key:
         freeze_headers["Authorization"] = f"Bearer {freeze_key}"
+    # The opt-in serving warmup (SGLANG_ENABLE_SERVING_WARMUP) runs inside /freeze_gc,
+    # before the freeze: wait for it rather than time out and report ready while it runs.
+    timeout = None if envs.SGLANG_ENABLE_SERVING_WARMUP.get() else 10
     try:
         res = requests.post(
             server_args.url() + "/freeze_gc",
             headers=freeze_headers,
-            timeout=10,
+            timeout=timeout,
             verify=ssl_verify_of(server_args),
         )
         res.raise_for_status()
