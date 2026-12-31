@@ -207,6 +207,16 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
         self.assertFalse(cos_sin.is_meta)
         self.assertIs(precompute_cos_sin_table(**kwargs), cos_sin)
 
+        with patch.object(
+            torch, "get_default_device", return_value=torch.device("cuda")
+        ):
+            with patch.object(torch.cuda, "current_device", return_value=0):
+                first = precompute_cos_sin_table(**kwargs)
+                self.assertIsNot(first, cos_sin)
+                self.assertIs(first, precompute_cos_sin_table(**kwargs))
+            with patch.object(torch.cuda, "current_device", return_value=1):
+                self.assertIsNot(first, precompute_cos_sin_table(**kwargs))
+
 
 class TestDeepseekV41IndexSourceLayerMove(CustomTestCase):
     def setUp(self):

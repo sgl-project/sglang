@@ -2311,8 +2311,34 @@ class PreshardedModelLoader(DefaultModelLoader):
             "init_expert_location": self._normalize_init_expert_location(
                 get_exec().moe.init_expert_location
             ),
-            "structural_signature": self._compute_structural_signature(model_config),
         }
+        if (
+            getattr(getattr(model_config, "hf_config", None), "model_type", None)
+            == "deepseek_v41"
+        ):
+            # Interleaved MegaAttention queries can have the same shape as plain ones.
+            if get_exec().kernel.dsv4_attn_backend == "flashmla_mega":
+                from sglang.srt.layers.quantization.fp8_utils import (
+                    get_fp8_gemm_runner_backend,
+                )
+
+                shard_config["dsv4_mega_attention"] = (
+                    get_fp8_gemm_runner_backend().value
+                )
+            engram = get_exec().offload.engram_config
+            if engram and engram.group_size and not model_config.is_draft_model:
+                from sglang.srt.layers.engram import get_engram_group_slot
+
+                # Slots are assigned by arrival order, not TP rank. Reuse only the same rows.
+                slot = get_engram_group_slot(engram.group_store, engram.group_size)
+                shard_config["engram_group"] = (
+                    self._make_rank_invariant_structural_signature(
+                        f"{slot}/{engram.group_size}"
+                    )
+                )
+        shard_config["structural_signature"] = self._compute_structural_signature(
+            model_config
+        )
         if model_config.quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
             # The meta-model signature precedes post-load padding. Include the
             # layout revision even when Triton is selected via a backend fallback.
@@ -2542,10 +2568,11 @@ class PreshardedModelLoader(DefaultModelLoader):
             if tensor.numel() > 0:
                 param_storages.add((tensor.device, tensor.untyped_storage().data_ptr()))
         extras: Dict[str, torch.Tensor] = {}
+        ignored = getattr(model, "presharded_skip_extras", ())
         for module_name, module in model.named_modules():
             prefix = f"{module_name}." if module_name else ""
             for attr_name in list(vars(module).keys()):
-                if attr_name.startswith("_"):
+                if attr_name.startswith("_") or attr_name in ignored:
                     continue
                 try:
                     val = getattr(module, attr_name)
@@ -2944,6 +2971,9 @@ class PreshardedModelLoader(DefaultModelLoader):
             tensor = cached[r["stored_key"]]
             if r.get("is_extra"):
                 module_path, _, attr_name = r["name"].rpartition(".")
+                # Older dumps may contain aliases of constructor-owned buffers.
+                if attr_name in getattr(model, "presharded_skip_extras", ()):
+                    continue
                 module = model.get_submodule(module_path) if module_path else model
                 if hasattr(module, attr_name):
                     try:
@@ -2956,8 +2986,8 @@ class PreshardedModelLoader(DefaultModelLoader):
                 continue
             param_data = state_dict[r["name"]].data
             param_shape = state_dict[r["name"]].shape
-            for dim, size in enumerate(tensor.shape):
-                if size < param_shape[dim]:
+            for dim, (size, capacity) in enumerate(zip(tensor.shape, param_shape)):
+                if size < capacity:
                     param_data = param_data.narrow(dim, 0, size)
             if tensor.shape != param_data.shape:
                 raise ValueError(
@@ -3001,6 +3031,10 @@ class PreshardedModelLoader(DefaultModelLoader):
                     f"at {presharded_dir}; expected {self.PLAN_VERSION}."
                 )
 
+            # The dump holds post-processed shapes, including grouped FP8 scales.
+            prepare = getattr(model, "prepare_presharded_weights", None)
+            if prepare is not None:
+                prepare()
             state_dict = dict(model.state_dict())
             reads = plan.get("rank_to_reads", {}).get(str(rank), [])
 

@@ -17,13 +17,19 @@ def _lru_cache_skip_meta(fn):
     meta device; a cached meta table would be handed to the real model built
     next with the same arguments.
     """
-    cached = lru_cache(2)(fn)
+
+    @lru_cache(2)
+    def cached(device, *args, **kwargs):
+        return fn(*args, **kwargs)
 
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if torch.get_default_device().type == "meta":
+        device = torch.get_default_device()
+        if device.type == "meta":
             return fn(*args, **kwargs)
-        return cached(*args, **kwargs)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        return cached(device, *args, **kwargs)
 
     wrapper.cache_clear = cached.cache_clear
     wrapper.cache_info = cached.cache_info

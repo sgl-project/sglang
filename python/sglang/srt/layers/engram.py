@@ -1216,6 +1216,17 @@ class _PeerShards:
 _group_slot: Optional[int] = None
 
 
+def get_engram_group_slot(store: str, world: int) -> int:
+    global _group_slot
+    if _group_slot is None:
+        _group_slot = _claim_group_slot(store, world)
+    return _group_slot
+
+
+def _group_shard_range(num_embeddings: int, slot: int, world: int) -> tuple[int, int]:
+    return num_embeddings * slot // world, num_embeddings * (slot + 1) // world
+
+
 class _GroupShards(_PeerShards):
     """Replication group_shards: each table split by rows over the GPUs of every
     server in the group, each slice in its GPU's HBM or host-NUMA memory, shared
@@ -1232,7 +1243,6 @@ class _GroupShards(_PeerShards):
         group_size: int,
         group_store: str,
     ):
-        global _group_slot
         from sglang.srt.utils.cuda_vmm_utils import (
             _get_cuda_driver,
             check_drv,
@@ -1243,12 +1253,10 @@ class _GroupShards(_PeerShards):
         self.world = group_size
         self.layout = dict(num_embeddings=num_embeddings, dim=dim, mxfp4=mxfp4)
         store = group_store
-        if _group_slot is None:
-            _group_slot = _claim_group_slot(store, self.world)
-        self.slot = _group_slot
+        self.slot = get_engram_group_slot(store, self.world)
         self.prefix = os.path.join(store, f"L{layer_id}")
-        self.row_start = num_embeddings * self.slot // self.world
-        rows = num_embeddings * (self.slot + 1) // self.world - self.row_start
+        self.row_start, end = _group_shard_range(num_embeddings, self.slot, self.world)
+        rows = end - self.row_start
         fabric = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
         device_id = torch.cuda.current_device()
         prop = make_device_allocation_prop(device_id, handle_types=int(fabric))
@@ -1580,7 +1588,9 @@ class EngramEmbedding(nn.Module):
         self.peer: Optional[_PeerShards] = None
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
-        if config.replication == EngramReplication.GROUP_SHARDS:
+        # Structural signatures must not allocate VMM shards or publish handles.
+        is_meta = torch.get_default_device().type == "meta"
+        if not is_meta and config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
                 dim,
@@ -1598,15 +1608,16 @@ class EngramEmbedding(nn.Module):
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
-        elif config.lookup == EngramLookup.PEER_READ and self.tp_size > 1:
+        elif (
+            not is_meta and config.lookup == EngramLookup.PEER_READ and self.tp_size > 1
+        ):
             self.peer = _PeerShards(
                 self.rows, dim, get_parallel().tp_group, mxfp4=mxfp4
             )
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
-        # A presharded checkpoint's structural-signature pass needs only meta tensors.
-        elif config.host_uva and torch.get_default_device().type != "meta":
+        elif not is_meta and config.host_uva:
             from sglang.srt.hardware_backend.npu.dsv4.engram_host_uva import (
                 NpuHostInt8Engram,
             )
@@ -1625,12 +1636,24 @@ class EngramEmbedding(nn.Module):
                 self.rows,
                 self.weight.nbytes + self.scale.nbytes,
             )
-        elif config.placement == EngramPlacement.CPU and not config.host_uva:
+        elif not is_meta and config.placement == EngramPlacement.CPU:
             self._init_host_table(num_embeddings, dim, layer_id, config.replication)
         else:
+            rows = self.rows
+            if (
+                is_meta
+                and config.placement == EngramPlacement.CPU
+                and config.replication == EngramReplication.PER_NODE
+            ):
+                rows = num_embeddings
+            elif is_meta and config.replication == EngramReplication.GROUP_SHARDS:
+                self.row_start, end = _group_shard_range(
+                    num_embeddings, _group_slot or 0, config.group_size
+                )
+                rows = self.rows = end - self.row_start
             self.weight = nn.Parameter(
                 torch.empty(
-                    self.rows,
+                    rows,
                     self.row_bytes,
                     dtype=weight_dtype,
                 ),
@@ -1638,7 +1661,7 @@ class EngramEmbedding(nn.Module):
             )
             self.scale = nn.Parameter(
                 torch.empty(
-                    self.rows,
+                    rows,
                     dim // FP8_BLOCK_SIZE,
                     # INT8 lookup decodes E8M0 scales from the checkpoint bytes.
                     dtype=(
@@ -1674,14 +1697,6 @@ class EngramEmbedding(nn.Module):
         n = num_embeddings if per_node else self.rows
         w_bytes = n * self.row_bytes
         s_bytes = n * (dim // FP8_BLOCK_SIZE)
-        if torch.get_default_device().type == "meta":
-            # A presharded checkpoint's structural-signature pass needs only meta
-            # tensors; a _HostTable stays mapped and registered for the process.
-            raw = torch.empty(max(1, w_bytes + s_bytes), dtype=torch.uint8)
-            weight, scale = _table_views(raw, n, dim, self.mxfp4)
-            self.weight = nn.Parameter(weight, requires_grad=False)
-            self.scale = nn.Parameter(scale, requires_grad=False)
-            return
         self.host_table = _HostTable(
             replication,
             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.

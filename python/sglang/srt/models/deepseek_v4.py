@@ -1715,7 +1715,14 @@ class MQALayer(MqaAttentionBase):
             self.indexer.compressor.fp4_sin = self.sin_cache[:, 0, 0, :]
         return result
 
-    def setup_mega_attention(self) -> None:
+    def _permutes_mega_queries(self) -> bool:
+        return (
+            self.use_mega_attention
+            and self.n_local_heads in (64, 128)
+            and self._wq_b_uses_flashinfer_mxfp8()
+        )
+
+    def setup_mega_attention(self, *, presharded: bool = False) -> None:
         if not self.use_mega_attention:
             return
         from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
@@ -1724,10 +1731,8 @@ class MQALayer(MqaAttentionBase):
             quantize_wo_a,
         )
 
-        self.mega_wq_b_permuted = (
-            self.n_local_heads in (64, 128) and self._wq_b_uses_flashinfer_mxfp8()
-        )
-        if self.mega_wq_b_permuted:
+        self.mega_wq_b_permuted = self._permutes_mega_queries()
+        if self.mega_wq_b_permuted and not presharded:
             method = self.wq_b.quant_method
             if method.use_mxfp8:
                 for param in (self.wq_b.weight, self.wq_b.weight_scale_inv):
@@ -5240,6 +5245,14 @@ def _v41_vision_a2a_supported() -> bool:
 class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
+    # RoPE views share the constructor's tables. MegaAttention derives its scales.
+    presharded_skip_extras = {
+        "freqs_cis",
+        "mega_cos_sin_cache",
+        "fp4_cos",
+        "fp4_sin",
+        "mega_wo_a_sf_t",
+    }
     supports_cuda_vmm_feature_transport = True
     vision_weight_prefixes = (
         "vision.",
@@ -5735,7 +5748,9 @@ class DeepseekV4ForCausalLM(
             output.hidden_states_token_indices = token_indices
         return output
 
-    def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:
+    def _setup_fp8_wo_a_scales(
+        self, is_nextn: bool, *, presharded: bool = False
+    ) -> None:
         if _FP8_WO_A_UE8M0:
             from deep_gemm import transform_sf_into_required_layout
 
@@ -5753,6 +5768,14 @@ class DeepseekV4ForCausalLM(
             D = attn.wo_a.weight.shape[1]
 
             if _wo_a_weight_scale_to_e8m0 is not None:
+                if presharded:
+                    # The dump already contains the requantized weight and e8m0 bytes.
+                    scale = attn.wo_a.weight_scale_inv
+                    scale.data = scale.new_empty(
+                        (G, scale.shape[0] // G, scale.shape[1]), dtype=torch.uint8
+                    )
+                    scale.format_ue8m0 = True
+                    continue
                 # ROCm: aiter's mxscale GEMM reads uint8 e8m0 block scales, and
                 # requantizes the weight when the checkpoint's scales are not
                 # already powers of two. It starts from the row-major weight
@@ -5782,6 +5805,9 @@ class DeepseekV4ForCausalLM(
 
             raw_scale = attn.wo_a.weight_scale_inv.data.view(G, R // 128, D // 128)
             if _FP8_WO_A_UE8M0:
+                if presharded:
+                    # Use valid placeholder scales to obtain DeepGEMM's packed strides.
+                    raw_scale.fill_(1)
                 attn.wo_a.weight_scale_inv.data = transform_sf_into_required_layout(
                     raw_scale,
                     mn=R,
@@ -5794,6 +5820,23 @@ class DeepseekV4ForCausalLM(
             else:
                 attn.wo_a.weight_scale_inv.data = raw_scale.contiguous()
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
+
+    def prepare_presharded_weights(self) -> None:
+        if self.model is None:
+            return
+        if self.wo_a_fp8:
+            self._setup_fp8_wo_a_scales(
+                is_nextn=hasattr(self.model, "decoder"), presharded=True
+            )
+        for attn in self.modules():
+            if not isinstance(attn, MQALayer) or not attn._permutes_mega_queries():
+                continue
+            method = attn.wq_b.quant_method
+            if not method.use_mxfp8:
+                # Interleaving expands a block scale to one row per 16 query rows.
+                scale = attn.wq_b.weight_scale_inv
+                scale.data = scale.new_empty((attn.n_local_heads * 32, scale.shape[1]))
+                method.weight_block_size = [16, method.weight_block_size[1]]
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         if self.wo_a_fp8:
@@ -5820,21 +5863,40 @@ class DeepseekV4ForCausalLM(
                 and not self_attn.indexer.compressor.ape_converted
             ):
                 self_attn.indexer.compressor.apply_ape_hotfix()
-        self.post_load_presharded_weights()
+        self._refresh_layer_caches()
 
     def post_load_presharded_weights(self) -> None:
-        """The part of post_load_weights a presharded load still runs: its
-        checkpoint holds the parameters post_load_weights rewrote, but not the
-        caches derived from them or the links between layers."""
-        layers = getattr(self.model, "layers", None)
-        if layers is None:  # NextN: post_load_weights derives none of these.
+        """Restore runtime state without rewriting the saved weights."""
+        for module in self.modules():
+            if isinstance(module, MQALayer):
+                module.setup_mega_attention(presharded=True)
+            elif isinstance(module, Compressor):
+                module.ape_converted = True
+                if hasattr(module.norm, "fp4_weight_bf16"):
+                    module.norm.fp4_weight_bf16.copy_(module.norm.weight.detach())
+        if not hasattr(self.model, "layers"):  # NextN has only model.decoder.
             return
+        self._refresh_layer_caches()
+        self._finish_layer_load(presharded=True)
+
+    def _refresh_layer_caches(self) -> None:
+        layers = self.model.layers
         for layer_id in range(self.model.start_layer, self.model.end_layer):
             layers[layer_id].self_attn.refresh_attn_sink_cache()
             layers[layer_id].refresh_mhc_norm_weight_cache()
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
+
+    def _finish_layer_load(self, *, presharded: bool = False) -> None:
+        for i, layer in enumerate(self.model.layers):
+            if getattr(layer, "engram", None) is not None:
+                embed = layer.engram.embed
+                if presharded and embed.host_table is not None:
+                    # Direct copies bypass EngramEmbedding._load_rows.
+                    embed.host_table.dirty = True
+                embed.finish_load(label=f"layer {i}")
+        self._prewarm_mhc_kernels()
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.moe.mega_moe import (
@@ -6339,10 +6401,7 @@ class DeepseekV4ForCausalLM(
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
         if not is_nextn:
-            for i, layer in enumerate(self.model.layers):
-                if getattr(layer, "engram", None) is not None:
-                    layer.engram.embed.finish_load(label=f"layer {i}")
-            self._prewarm_mhc_kernels()
+            self._finish_layer_load()
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
