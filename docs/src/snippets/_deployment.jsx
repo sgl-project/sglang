@@ -1352,14 +1352,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   };
 
   const applyBuilderTopologyEdit = (prev, key, value) => {
-    if (!commandBuilder) return prev;
     const parsed = Math.max(1, Number.parseInt(value, 10) || 1);
     const baseTopology =
       prev.topology_mode === "manual"
         ? prev
-        : (commandBuilder.resolveDeployment(prev)?.builder?.topology
-          || commandBuilder.resource?.autoTopology?.(prev)
-          || prev);
+        : (commandBuilder.resolveDeployment(prev).builder.topology || {});
     const next = {
       ...prev,
       ...Object.fromEntries(
