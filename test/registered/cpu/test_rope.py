@@ -9,6 +9,8 @@ from sglang.srt.layers.rotary_embedding import (
 )
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
+    Gemma4RotaryEmbedding,
+    Phi3LongRoPEScaledRotaryEmbedding,
 )
 from sglang.srt.layers.rotary_embedding.utils import (
     apply_rotary_pos_emb_cpu,
@@ -261,6 +263,59 @@ class TestROPE(CustomTestCase):
                     num_q_heads,
                     num_kv_heads,
                 )
+
+    def test_gemma4_scaling_factor(self):
+        """A factor of 2 halves the rotation angle and preserves the unrotated pair."""
+        rope = Gemma4RotaryEmbedding(
+            head_size=4,
+            rotary_dim=2,
+            max_position_embeddings=2,
+            base=10000,
+            is_neox_style=True,
+            dtype=torch.float32,
+            scaling_factor=2.0,
+        )
+        angles = torch.tensor([0.5, 0.0])
+        expected = torch.cat((angles.cos(), angles.sin()))
+        torch.testing.assert_close(rope.cos_sin_cache[1], expected)
+
+    def test_phi3_longrope(self):
+        torch.manual_seed(1234)
+        head_size, rotary_dim = 128, 96
+        num_q_heads, num_kv_heads = 24, 8
+        orig_max, max_pos = 4096, 131072
+        rope = Phi3LongRoPEScaledRotaryEmbedding(
+            head_size,
+            rotary_dim,
+            max_pos,
+            orig_max,
+            10000,
+            True,
+            torch.bfloat16,
+            [1.0 + 0.1 * i for i in range(rotary_dim // 2)],
+            [2.0 + 0.1 * i for i in range(rotary_dim // 2)],
+        )
+        for positions in [
+            torch.arange(64),
+            torch.arange(orig_max - 32, orig_max + 32),
+        ]:
+            n = positions.numel()
+            qkv = torch.randn(
+                n, (num_q_heads + 2 * num_kv_heads) * head_size, dtype=torch.bfloat16
+            )
+            q, k, _ = qkv.split(
+                [
+                    num_q_heads * head_size,
+                    num_kv_heads * head_size,
+                    num_kv_heads * head_size,
+                ],
+                dim=-1,
+            )
+            # float32 inputs take the native path, bf16 inputs take the CPU kernel
+            q_ref, k_ref = rope(positions, q.float(), k.float())
+            q_out, k_out = rope(positions, q.clone(), k.clone())
+            torch.testing.assert_close(q_out.float(), q_ref, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(k_out.float(), k_ref, atol=2e-2, rtol=2e-2)
 
     def test_apply_rotary_pos_emb(self):
         torch.manual_seed(1234)

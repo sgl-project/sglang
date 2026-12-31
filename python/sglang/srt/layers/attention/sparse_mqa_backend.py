@@ -43,7 +43,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec, get_memory
+from sglang.srt.runtime_context import get_exec, get_memory
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -86,6 +86,28 @@ def _causal_slots(req_to_token, req, rows, topk):
     return slots
 
 
+def _prepare_packed_mqa_scorer(
+    keys: torch.Tensor,
+    scales: torch.Tensor,
+    lens: torch.Tensor,
+    rows: SparseMqaRows,
+):
+    """Resolve the packed FP8 logits callable and prepare aligned KV views and ranges."""
+    from sglang.srt.layers.attention.dsa.utils import resolve_fp8_mqa_logits_fn
+
+    fp8_mqa_logits = resolve_fp8_mqa_logits_fn()
+    total = keys.shape[0]
+    # DeepGEMM needs a 16-byte-aligned row of FP32 scores.
+    width = (total + 3) // 4 * 4
+    if width != total:
+        keys = torch.nn.functional.pad(keys, (0, 0, 0, width - total))
+        scales = torch.nn.functional.pad(scales, (0, 0, 0, width - total))
+    kv = keys.view(torch.float8_e4m3fn), scales.view(torch.float32).flatten()
+    starts = (lens.cumsum(0, dtype=torch.int32) - lens)[rows.requests]
+    ends = starts + rows.context_lens
+    return fp8_mqa_logits, width, kv, starts, ends
+
+
 def _paged_topk_exceeds_limit(score_width: int) -> bool:
     # Mode 2 packs positions into 20 bits. Decode headroom can push a 1M
     # request table over the paged kernel's width limit even for shorter rows.
@@ -126,23 +148,6 @@ def _warn_triton_fallback() -> None:
     )
 
 
-def create_sparse_mqa_backend(runner: ModelRunner):
-    _check_supported_deployment()
-    return SparseMqaAttnBackend(runner)
-
-
-def _check_supported_deployment() -> None:
-    # Neither PD transfer nor HiCache offload carries the index-key cache.
-    if get_disagg().disaggregation_mode != "null":
-        raise NotImplementedError(
-            "Sparse MQA attention does not support PD disaggregation yet."
-        )
-    if get_memory().enable_hierarchical_cache:
-        raise NotImplementedError(
-            "Sparse MQA attention does not support --enable-hierarchical-cache."
-        )
-
-
 class SparseMqaAttnBackend(AttentionBackend):
     """Indexer-selected top-k sparse MQA over one ``[K | V]`` KV head."""
 
@@ -179,7 +184,12 @@ class SparseMqaAttnBackend(AttentionBackend):
 
         self.num_sms = resolve_num_sms()
         self.deterministic = get_exec().deterministic.enable_deterministic_inference
-        self.ordered = self.deterministic or _paged_topk_exceeds_limit(self.score_width)
+        # A restored prefix can occupy different physical pages.
+        self.ordered = (
+            self.deterministic
+            or get_memory().enable_hierarchical_cache
+            or _paged_topk_exceeds_limit(self.score_width)
+        )
         self.kernels = "triton" if self.deterministic else _select_kernels()
         self._triton = _attention_kernel(kernels="triton", fp8=pool.is_fp8)
         if self.deterministic:
@@ -194,12 +204,13 @@ class SparseMqaAttnBackend(AttentionBackend):
     def get_decode_graph_variants(self, capture_forward_mode, captured_req_width):
         # Verify lengths exclude the proposed tokens. Unknown host lengths
         # always take the sparse graph without a device synchronization.
-        if self.ordered:
-            return None
         extra = captured_req_width if capture_forward_mode.is_target_verify() else 0
-        return SeqLenBucketGraphVariants(
-            ((DSA_DENSE, self.index_topk - extra),), DSA_SPARSE
-        )
+        return _graph_variants(self, extra)
+
+    @property
+    def draft_graph_variants(self):
+        # Draft extend already includes the verify window in seq_lens_cpu.
+        return _graph_variants(self, 0)
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         # Each replay refreshes the same causal window for all target layers.
@@ -574,20 +585,13 @@ class SparseMqaAttnBackend(AttentionBackend):
         total = int(forward_batch.seq_lens_cpu.sum()) if max_len is not None else 0
         packed = 0 < total <= 1 << 20 and self.index_topk == 2048
         if packed:
-            import deep_gemm
-
             lens = forward_batch.seq_lens.to(torch.int32)
             keys, scales = self.token_to_kv_pool.get_index_k_scale_buffer(
                 layer.layer_id, lens, page_table, total, max_len
             )
-            # DeepGEMM needs a 16-byte-aligned row of FP32 scores.
-            width = (total + 3) // 4 * 4
-            if width != total:
-                keys = torch.nn.functional.pad(keys, (0, 0, 0, width - total))
-                scales = torch.nn.functional.pad(scales, (0, 0, 0, width - total))
-            kv = keys.view(torch.float8_e4m3fn), scales.view(torch.float32).flatten()
-            starts = (lens.cumsum(0, dtype=torch.int32) - lens)[rows.requests]
-            ends = starts + rows.context_lens
+            fp8_mqa_logits, width, kv, starts, ends = _prepare_packed_mqa_scorer(
+                keys, scales, lens, rows
+            )
         else:
             width = page_table.shape[1] * INDEX_PAGE
             index_keys = self.token_to_kv_pool.get_index_k_with_scale_buffer(
@@ -605,7 +609,7 @@ class SparseMqaAttnBackend(AttentionBackend):
             requests = rows.requests[part]
             context_lens = rows.context_lens[part]
             if packed:
-                scores = deep_gemm.fp8_mqa_logits(
+                scores = fp8_mqa_logits(
                     index_q[part],
                     kv,
                     index_weights[part],
@@ -695,6 +699,14 @@ class SparseMqaAttnBackend(AttentionBackend):
         return slots
 
 
+def _graph_variants(backend: SparseMqaAttnBackend, extra: int):
+    if backend.ordered:
+        return None
+    return SeqLenBucketGraphVariants(
+        ((DSA_DENSE, backend.index_topk - extra),), DSA_SPARSE
+    )
+
+
 class SparseMqaMultiStepDraftBackend:
     """Per-step sparse MQA backends for a chain MTP draft."""
 
@@ -705,10 +717,16 @@ class SparseMqaMultiStepDraftBackend:
             raise NotImplementedError(
                 "Mistral 5 MTP supports chain drafts only (--speculative-eagle-topk 1)."
             )
-        _check_supported_deployment()
         self.attn_backends = [
             SparseMqaAttnBackend(model_runner) for _ in range(speculative_num_steps - 1)
         ]
+        # Chain decode advances positions inside the graph, without changing
+        # the host mirror. Reserve the full draft before choosing a dense graph.
+        self.draft_graph_variants = (
+            _graph_variants(self.attn_backends[0], speculative_num_steps)
+            if self.attn_backends
+            else None
+        )
         self.token_to_kv_pool = model_runner.token_to_kv_pool
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

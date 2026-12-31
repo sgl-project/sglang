@@ -68,6 +68,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_cache_chunk_size,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
 def _validate_flashinfer_kda_prefill(
@@ -134,9 +135,12 @@ def _trim_kda_token_padding(
         torch._check(logical_num_tokens <= physical_num_tokens)
     elif logical_num_tokens >= physical_num_tokens:
         return mixed_qkv, a, b
+    # Target verify can pass a flat [tokens, heads * dim] gate.
+    # Batched gates have their token axis at dimension 1.
+    token_dim = 0 if a.ndim == 2 else 1
     return (
         mixed_qkv[:logical_num_tokens],
-        a[:, :logical_num_tokens],
+        a.narrow(token_dim, 0, logical_num_tokens),
         b[:, :logical_num_tokens],
     )
 
@@ -202,6 +206,16 @@ class KDAKernelDispatcher:
         self.prefill_backend = prefill_backend
         triton_kernel = TritonKDAKernel()
         self.triton_kernel = triton_kernel
+        cpu_kernel = None
+        if any(
+            backend.is_intel_amx()
+            for backend in (decode_backend, prefill_backend, verify_backend)
+        ):
+            if not is_cpu():
+                raise ValueError("--linear-attn-backend intel_amx requires CPU")
+            from sglang.srt.layers.attention.linear.kernels.kda_cpu import CpuKDAKernel
+
+            cpu_kernel = CpuKDAKernel()
         helion_kernel = None
         if (
             decode_backend.is_helion()
@@ -222,6 +236,9 @@ class KDAKernelDispatcher:
 
         if decode_backend.is_triton():
             self.decode_kernel = triton_kernel
+        elif decode_backend.is_intel_amx():
+            assert cpu_kernel is not None
+            self.decode_kernel = cpu_kernel
         elif decode_backend.is_helion():
             assert helion_kernel is not None
             self.decode_kernel = helion_kernel
@@ -241,7 +258,7 @@ class KDAKernelDispatcher:
         else:
             raise ValueError(
                 f"Unsupported KDA decode backend: {decode_backend}. "
-                "KDA supports 'triton', 'helion', 'cutedsl', or 'flashinfer'."
+                "KDA supports 'triton', 'intel_amx', 'helion', 'cutedsl', or 'flashinfer'."
             )
 
         # target_verify kernel, selected via --linear-attn-verify-backend (defaults
@@ -254,6 +271,9 @@ class KDAKernelDispatcher:
         #   nv_cutedsl: fused Kimi-K3/DSpARK dense verify.
         if verify_backend.is_triton():
             self.verify_kernel = triton_kernel
+        elif verify_backend.is_intel_amx():
+            assert cpu_kernel is not None
+            self.verify_kernel = cpu_kernel
         elif verify_backend.is_helion():
             assert helion_kernel is not None
             self.verify_kernel = helion_kernel
@@ -275,11 +295,14 @@ class KDAKernelDispatcher:
         else:
             raise ValueError(
                 f"Unsupported KDA verify backend: {verify_backend}. "
-                "KDA verify supports 'triton', 'helion', 'nv_cutedsl', or 'flashinfer'."
+                "KDA verify supports 'triton', 'intel_amx', 'helion', 'nv_cutedsl', or 'flashinfer'."
             )
 
         if prefill_backend.is_triton():
             self.extend_kernel = triton_kernel
+        elif prefill_backend.is_intel_amx():
+            assert cpu_kernel is not None
+            self.extend_kernel = cpu_kernel
         elif prefill_backend.is_helion():
             assert helion_kernel is not None
             self.extend_kernel = helion_kernel
@@ -347,7 +370,7 @@ class KDAKernelDispatcher:
         else:
             raise ValueError(
                 f"Unsupported KDA prefill backend: {prefill_backend}. "
-                "KDA supports 'triton', 'helion', 'flashinfer', 'flashkda', 'cutedsl', "
+                "KDA supports 'triton', 'intel_amx', 'helion', 'flashinfer', 'flashkda', 'cutedsl', "
                 "'nvidia_kda', or 'ptx_kda' (cutedsl/nvidia_kda prefill need "
                 "SM100, ptx_kda SM100 or SM103)."
             )
@@ -450,7 +473,7 @@ class KDAKernelDispatcher:
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
-        intermediate_states_buffer: torch.Tensor,
+        intermediate_states_buffer: Optional[torch.Tensor],
         intermediate_state_indices: torch.Tensor,
         cache_steps: int,
         retrieve_parent_token: Optional[torch.Tensor],
@@ -649,11 +672,32 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # traversal). Reject EAGLE tree verify (topk > 1) early at setup, keyed on the
         # verify backend (not decode). The kernel keeps a per-call
         # retrieve_parent_token backstop that also covers ngram tree.
-        speculative_topk = get_spec().speculative_eagle_topk or 1
+        spec = get_spec()
+        speculative_topk = spec.speculative_eagle_topk or 1
+        speculative_algo = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
+        has_replayssm_ring = (
+            getattr(self.state_pool.mamba_cache, "replayssm_rawv", None) is not None
+        )
         if verify_backend.is_flashinfer() and speculative_topk > 1:
             raise ValueError(
                 "KDA FlashInfer speculative decoding only supports topk=1 "
                 "(EAGLE tree verify / retrieve_parent_token is unsupported)."
+            )
+        if has_replayssm_ring and verify_backend.is_flashinfer():
+            raise ValueError(
+                "KDA FlashInfer verify does not support ReplaySSM rings "
+                "(--enable-linear-replayssm-spec); use "
+                "--linear-attn-verify-backend triton or nv_cutedsl."
+            )
+        # KDA ReplaySSM fold-every-commit replays ring prefix 0..accept_len
+        # linearly, so tree verify (topk > 1, or NGRAM whose multi-anchor trie
+        # can branch even at max_bfs_breadth=1) would fold rejected siblings.
+        if has_replayssm_ring and (speculative_topk > 1 or speculative_algo.is_ngram()):
+            raise ValueError(
+                "KDA ReplaySSM speculative decoding (--enable-linear-replayssm-spec) "
+                "only supports linear chain verify (topk=1, non-NGRAM); got "
+                f"algorithm={spec.speculative_algorithm!r}, "
+                f"speculative_eagle_topk={speculative_topk}."
             )
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
         _validate_flashinfer_kda_state_offsets(
@@ -1547,6 +1591,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             dt_bias=layer.dt_bias,
             lower_bound=layer.lower_bound,
             beta_is_raw=True,
+            output=kwargs.get("linear_attn_output"),
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             layer_id=layer.layer_id,

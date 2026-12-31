@@ -30,9 +30,9 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.mem_cache import events
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.kv_cache_builder import _enable_media_prefix_tree
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.tree_cache_builder import _enable_media_prefix_tree
 from sglang.srt.mem_cache.utils import get_storage_hash_str, hash_str_to_int64
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.identity import (
@@ -90,7 +90,8 @@ class TestMediaPrefixIdentity(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.mem_cache.kv_cache_builder.get_disagg", return_value=disagg
+                "sglang.srt.mem_cache.tree_cache_builder.get_disagg",
+                return_value=disagg,
             ),
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.override(False),
         ):
@@ -442,8 +443,8 @@ class TestFeatureIdentity(CustomTestCase):
                 MultimodalDataItem, "_input_identity", side_effect=AssertionError
             ),
         ):
-            full = processor.compose_image_artifacts([1, 2, 3], artifacts[:1])
-            cached = processor.compose_image_artifacts(
+            full = processor.compose_media_artifacts([1, 2, 3], artifacts[:1])
+            cached = processor.compose_media_artifacts(
                 [1, 2, 3], [replace(artifacts[0], feature=None)]
             )
         self.assertEqual(full.mm_items[0].cache_key, cached.mm_items[0].cache_key)

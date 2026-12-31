@@ -170,15 +170,14 @@ class TestGgufMoeWeights(CustomTestCase):
         """Weights round per slot before summation; dropped NaNs contribute zero."""
         device = "musa" if is_musa() else "cuda"
         providers = {}
-        native = resolve_gguf_moe_weights(device)
         if device == "musa":
+            native = resolve_gguf_moe_weights(device)
             self.assertIsNotNone(native, "MUSA kernel tests require a rebuilt provider")
+            providers["aot"] = native
         else:
             from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
 
             providers["triton"] = apply_gguf_moe_weights
-        if native is not None:
-            providers["aot"] = native
         generator = torch.Generator(device=device).manual_seed(836)
         for provider, apply_weights in providers.items():
             for dtype in (torch.float16, torch.bfloat16, torch.float32):
@@ -228,12 +227,35 @@ class TestGgufMoeWeights(CustomTestCase):
                             self.assertEqual(int(torch.count_nonzero(outputs)), 0)
                             apply_weights(outputs[:0], weights[:0], ids[:0])
 
+    @unittest.skipIf(is_musa(), "CUDA GGUF top-8 reduction")
+    def test_top8_weighted_sum(self):
+        """Inactive slots contribute zero and each product rounds before summation."""
+        from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
+
+        generator = torch.Generator(device="cuda").manual_seed(836)
+        ids = torch.arange(8, device="cuda").repeat(3, 1)
+        ids[1, ::2] = -3
+        ids[2] = -1
+        weights = torch.randn(8, 3, generator=generator, device="cuda").t()
+        weights[ids < 0] = float("nan")
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                outputs = torch.randn(
+                    24, 257, generator=generator, device="cuda", dtype=dtype
+                )
+                outputs[ids.flatten() < 0] = float("nan")
+                products = outputs.view(3, 8, 257).float() * weights.unsqueeze(-1)
+                products[ids < 0] = 0
+                expected = products.to(dtype).sum(dim=1)
+                actual = torch.empty_like(expected)
+                apply_gguf_moe_weights(outputs, weights, ids, reduced=actual)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     @unittest.skipIf(is_musa(), "CUDA fast-math regression")
     def test_subnormal_operands_and_products(self):
         """A tiny score can produce a normal result even in the SM90 fast-math build."""
-        native = resolve_gguf_moe_weights("cuda")
-        if native is None:
-            self.skipTest("Native GGUF weighting requires a rebuilt kernel provider")
+        from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
+
         for dtype in (torch.float32, torch.bfloat16):
             for weight_dtype in (torch.float32, torch.bfloat16):
                 for strided in (False, True):
@@ -272,7 +294,7 @@ class TestGgufMoeWeights(CustomTestCase):
                         self.assertGreater(float(expected[0, 0]), 1e-3)
                         self.assertGreater(float(expected[3, 0]), 1e-3)
                         self.assertNotEqual(float(expected[4, 0]), 0.0)
-                        native(outputs, weights, ids)
+                        apply_gguf_moe_weights(outputs, weights, ids)
                         torch.testing.assert_close(outputs, expected, rtol=0, atol=0)
                         self.assertTrue(
                             torch.equal(outputs.signbit(), expected.signbit())
