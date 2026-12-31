@@ -196,9 +196,6 @@ def wan_rmsnorm_silu(
     ..., conv_bias=b)`` equals ``wan_rmsnorm_silu(conv_nobias.add_(b), ...)``
     bit for bit. Guard with :func:`can_use_wan_rmsnorm_silu`.
     """
-    if not can_use_wan_rmsnorm_silu(x, gamma, bias, conv_bias):
-        raise ValueError("unsupported input for wan_rmsnorm_silu")
-
     channels = x.shape[1]
     gamma = gamma.reshape(channels).contiguous()
     has_bias = bias is not None

@@ -1,13 +1,19 @@
 import logging
-import math
 import os
 import time
 
+import msgspec
 import numpy as np
 import torch
 import torchvision
 from torchvision.transforms import InterpolationMode
 
+from sglang.media_input.vision_geometry import (
+    ceil_by_factor,
+    floor_by_factor,
+    resize_to_pixel_budget,
+    round_by_factor,
+)
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.serving_preprocessing import (
     is_cuda_out_of_memory,
@@ -18,6 +24,9 @@ from sglang.srt.multimodal.serving_preprocessing import (
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
+
+# 32 of 400 720p frames take 1 GiB of GPU memory to resize where all of them take 6 GiB
+_GPU_RESIZE_CHUNK_FRAMES = 32
 
 IMAGE_FACTOR = 28
 MIN_PIXELS = 4 * 28 * 28
@@ -101,32 +110,7 @@ def smart_resize(
         raise ValueError(
             f"absolute aspect ratio must be smaller than {MAX_RATIO}, got {max(height, width) / min(height, width)}"
         )
-    h_bar = max(factor, round_by_factor(height, factor))
-    w_bar = max(factor, round_by_factor(width, factor))
-    if h_bar * w_bar > max_pixels:
-        beta = math.sqrt((height * width) / max_pixels)
-        h_bar = floor_by_factor(height / beta, factor)
-        w_bar = floor_by_factor(width / beta, factor)
-    elif h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (height * width))
-        h_bar = ceil_by_factor(height * beta, factor)
-        w_bar = ceil_by_factor(width * beta, factor)
-    return h_bar, w_bar
-
-
-def round_by_factor(number: int, factor: int) -> int:
-    """Returns the closest integer to 'number' that is divisible by 'factor'."""
-    return round(number / factor) * factor
-
-
-def ceil_by_factor(number: int, factor: int) -> int:
-    """Returns the smallest integer greater than or equal to 'number' that is divisible by 'factor'."""
-    return math.ceil(number / factor) * factor
-
-
-def floor_by_factor(number: int, factor: int) -> int:
-    """Returns the largest integer less than or equal to 'number' that is divisible by 'factor'."""
-    return math.floor(number / factor) * factor
+    return resize_to_pixel_budget(height, width, factor, min_pixels, max_pixels)
 
 
 def smart_nframes(
@@ -177,7 +161,19 @@ def smart_nframes(
     return nframes
 
 
-def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
+class DeferredVideoRetry(msgspec.Struct, frozen=True):
+    reader: VideoDecoderWrapper
+    indices: np.ndarray
+    total_frames: int
+    fps: float
+
+
+def _decode_frames_on_cpu(vr, indices):
+    with vr.on_cpu() as cpu_decoder:
+        return cpu_decoder.get_frames_as_tensor(indices)
+
+
+def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom, *, defer_cpu_retry=False):
     """Decode frames, retrying on CPU after a CUDA memory failure when enabled.
 
     Only a CUDA OOM in either spelling or a creation failure on the decode
@@ -213,29 +209,41 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
         # A sticky CUDA failure makes empty_cache raise its own error; raise
         # the decode failure it was cleaning up after instead.
         raise failure from cache_error
-    with vr.on_cpu() as cpu_decoder:
-        return cpu_decoder.get_frames_as_tensor(indices)
+    if defer_cpu_retry:
+        return None
+    return _decode_frames_on_cpu(vr, indices)
 
 
 def _resize_frames(
     video, size, retry_on_cpu_after_gpu_oom, frames_per_call=None, **resize_kwargs
 ):
-    """Resize frames, retrying on CPU after a GPU OOM when enabled."""
+    """Resize frames, retrying on CPU after a GPU OOM when enabled.
+
+    On a GPU, a long video resizes a chunk of frames at a time. Frames resize
+    independently, so this returns the same frames with a fraction of the
+    workspace on the GPU the tokenizer shares with the scheduler.
+    """
+
+    def resize(frames):
+        return torchvision.transforms.functional.resize(frames, size, **resize_kwargs)
 
     def run():
-        if frames_per_call is None or frames_per_call >= len(video):
-            return torchvision.transforms.functional.resize(
-                video, size, **resize_kwargs
-            )
-        # Each frame resizes on its own: slices give the same pixels in less memory.
-        return torch.cat(
-            [
-                torchvision.transforms.functional.resize(
-                    video[start : start + frames_per_call], size, **resize_kwargs
-                )
-                for start in range(0, len(video), frames_per_call)
-            ]
-        )
+        chunk_size = frames_per_call
+        if chunk_size is None and video.device.type == "cuda":
+            chunk_size = _GPU_RESIZE_CHUNK_FRAMES
+        if chunk_size is None or video.shape[0] <= chunk_size:
+            return resize(video)
+        chunks = iter(video.split(chunk_size))
+        first = resize(next(chunks))
+        output = first.new_empty((video.shape[0], *first.shape[1:]))
+        offset = first.shape[0]
+        output[:offset].copy_(first)
+        del first
+        for frames in chunks:
+            end = offset + frames.shape[0]
+            output[offset:end].copy_(resize(frames))
+            offset = end
+        return output
 
     def run_on_cpu():
         return torchvision.transforms.functional.resize(
@@ -257,22 +265,32 @@ def preprocess_video_sync(
     image_factor: int = IMAGE_FACTOR,
     video_config: dict = {},
     retry_on_cpu_after_gpu_oom: bool = False,
-) -> tuple[torch.Tensor, dict | None]:
-    # preprocessed video
-    is_video_obj = isinstance(vr, VideoDecoderWrapper)
-    if not is_video_obj:
-        return vr, None
+    *,
+    defer_cpu_retry: bool = False,
+) -> tuple[torch.Tensor, dict | None] | DeferredVideoRetry:
     entry_time = time.perf_counter()
-
-    total_frames, video_fps = len(vr), vr.avg_fps
-
-    nframes = smart_nframes(
-        video_config, total_frames=total_frames, video_fps=video_fps
-    )
-    idx = np.linspace(0, total_frames - 1, num=nframes, dtype=np.int64)
-    idx = np.unique(idx)
-
-    video = _decode_frames(vr, idx.tolist(), retry_on_cpu_after_gpu_oom)
+    if isinstance(vr, DeferredVideoRetry):
+        idx, total_frames, video_fps = vr.indices, vr.total_frames, vr.fps
+        video = _decode_frames_on_cpu(vr.reader, idx.tolist())
+    elif isinstance(vr, VideoDecoderWrapper):
+        total_frames, video_fps = len(vr), vr.avg_fps
+        nframes = smart_nframes(
+            video_config, total_frames=total_frames, video_fps=video_fps
+        )
+        idx = np.linspace(0, total_frames - 1, num=nframes, dtype=np.int64)
+        idx = np.unique(idx)
+        video = _decode_frames(
+            vr,
+            idx.tolist(),
+            retry_on_cpu_after_gpu_oom,
+            defer_cpu_retry=defer_cpu_retry,
+        )
+        if video is None:
+            return DeferredVideoRetry(
+                reader=vr, indices=idx, total_frames=total_frames, fps=video_fps
+            )
+    else:
+        return vr, None
 
     video = video.permute(0, 3, 1, 2)  # NHWC -> TCHW
 
