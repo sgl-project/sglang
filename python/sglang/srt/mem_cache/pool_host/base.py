@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import NamedTuple, Optional, Protocol, TypeGuard, Union
+from typing import Callable, NamedTuple, Optional, Protocol, TypeGuard, Union
 
 import psutil
 import torch
@@ -315,6 +315,11 @@ def host_memory_preflight(
     aggregate stack-level checks whose constituent pools bill themselves at
     construction.
     """
+    if allocator is not None and allocator.external_backing:
+        # The allocator brings its own backing (e.g. a node-shared arena): the
+        # host size is a logical cap on pages held, not RAM this rank allocates.
+        total = sum(int(length) for length in mapping_lengths)
+        return HostMemoryPreflight(total, total)
     available = _host_memory_budget.get()
     if available is not None:
         plain_rem, pool_rem = available
@@ -459,6 +464,9 @@ class HostKVCache(abc.ABC):
     storage_page_align = 1
     # Whether a retraction backup into this pool needs the host to wait for its copy.
     backup_needs_host_wait = False
+    # Replaced per instance in __init__; pools built without it get the
+    # default allocator's no-op index hooks.
+    allocator: HostTensorAllocator = HostTensorAllocator()
 
     @property
     def storage_rank_sharded(self) -> bool:
@@ -801,8 +809,10 @@ class HostKVCache(abc.ABC):
         Normal host pools expose physical indices directly and controllers have
         already moved them to the backend-required device. Shared compacting
         pools override this hook and resolve their logical ids while the transfer
-        engine holds a layout lease.
+        engine holds a layout lease. Pools on an external allocator with
+        ``translate_host_indices`` map their indices to the backing rows here.
         """
+        host_indices = self.allocator.translate_host_indices(self, host_indices)
         return host_indices, device_indices
 
     def peer_write_indices(self, indices: torch.Tensor) -> torch.Tensor:
@@ -893,6 +903,7 @@ class HostKVCache(abc.ABC):
         # Per-slot flag used to detect double-free.
         # slot_used[k] is true if slot k is allocated.
         self.slot_used = torch.zeros(self.logical_size, dtype=torch.bool)
+        self.allocator.reset_host_indices(self)
 
     def available_size(self):
         return len(self.free_slots) + self.num_release_slots
@@ -945,6 +956,9 @@ class HostKVCache(abc.ABC):
             self._merge_release_slots()
 
         select_index = self.free_slots[:need_size]
+        if not self.allocator.reserve_host_indices(self, select_index):
+            # The allocator's backing is full; the caller evicts and retries.
+            return None
         self.free_slots = self.free_slots[need_size:]
 
         assert not self.slot_used[select_index].any(), (
@@ -965,7 +979,79 @@ class HostKVCache(abc.ABC):
             f"Double-free detected: slots not currently allocated: "
             f"{indices_cpu[~self.slot_used[indices_cpu]].tolist()}."
         )
+        # Before the slots are marked free: if the allocator raises, the pool is
+        # unchanged and the caller can free again.
+        self.allocator.release_host_indices(self, indices_cpu)
         self.slot_used[indices_cpu] = False
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)
         return len(indices)
+
+
+def validate_host_allocator(
+    pool,
+    *,
+    shares_host_tree: Callable[[], bool],
+    receives_from_peers: Callable[[], bool],
+    slot_owner: Optional[str] = None,
+) -> None:
+    """Reject host pools whose allocator index hooks would not run, could
+    diverge across the ranks that share one host radix tree, or would be
+    bypassed by a transfer peer writing host slots directly.
+
+    ``slot_owner`` names a wrapper that hands out ``pool``'s slots itself
+    instead of calling ``pool.alloc`` / ``pool.free``."""
+    if not isinstance(pool, HostKVCache):
+        return
+    allocator = pool.allocator
+    if not allocator.uses_host_index_hooks:
+        return
+    if slot_owner is not None:
+        raise ValueError(
+            f"{slot_owner} allocates the host slots of {type(pool).__name__} "
+            f"itself, so the host index hooks of {type(allocator).__name__} "
+            "would not run. Use that allocator without this wrapper."
+        )
+    cls = type(pool)
+    overridden = [
+        name
+        for name, method, default in (
+            ("alloc", cls.alloc, HostKVCache.alloc),
+            ("free", cls.free, HostKVCache.free),
+            ("clear", cls.clear, HostKVCache.clear),
+            (
+                "prepare_transfer_indices",
+                cls.prepare_transfer_indices,
+                HostKVCache.prepare_transfer_indices,
+            ),
+        )
+        if method is not default
+    ]
+    if overridden:
+        raise ValueError(
+            f"{cls.__name__} overrides {', '.join(overridden)}, so the "
+            f"host index hooks of {type(allocator).__name__} would not run. "
+            "This host pool does not support that allocator."
+        )
+    if pool.dcp_size > 1:
+        raise ValueError(
+            f"With --dcp-size {pool.dcp_size}, {cls.__name__} passes the host "
+            f"index hooks of {type(allocator).__name__} logical slots, and the "
+            "transfer kernel maps their translation back to rows by dividing by "
+            "the DCP size, so translated rows would be wrong. Use that allocator "
+            "with --dcp-size 1."
+        )
+    if receives_from_peers():
+        raise ValueError(
+            "Decode host receive (--disaggregation-decode-host-receive-threshold "
+            "< 1) has the prefill write host slots named by peer_write_indices, "
+            f"which bypasses the host index hooks of {type(allocator).__name__}. "
+            "Use that allocator without decode host receive."
+        )
+    if allocator.reserves_host_indices and shares_host_tree():
+        raise ValueError(
+            f"{type(allocator).__name__}.reserve_host_indices can fail on one "
+            "attention TP/CP or PP rank and succeed on another, which would make "
+            "their host radix trees diverge. Use it with attention TP, CP and PP "
+            "size 1 (e.g. with DP attention)."
+        )

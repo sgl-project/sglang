@@ -164,6 +164,11 @@ def auto_size_hicache(
         params.token_to_kv_pool_allocator.get_kvcache(), "device", None
     )
     allocator = get_allocator_class_from_storage(get_allocator_type())
+    if allocator.external_backing:
+        # The allocator backs host pools with memory it owns (e.g. a node-shared
+        # arena), so this rank's RAM does not bound them: keep the ratio.
+        yield
+        return
     if fraction is None:
         budget = host_memory_budget_plain_hugetlb(allocator, kvcache_device)
         # Every local rank samples before any rank pins, or a rank sampling late

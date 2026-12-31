@@ -37,7 +37,6 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
-    from sglang.srt.mem_cache.pool_host import HostKVCache
 
 from sglang.srt.arg_groups.hicache_hook import UNIFIED_KEY_SCHEME_STORAGE_BACKENDS
 from sglang.srt.arg_groups.kv_shard_hook import (
@@ -56,9 +55,16 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.pool_host.base import HostKVCache, validate_host_allocator
+from sglang.srt.mem_cache.pool_host.group import HostPoolGroup
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
-from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_memory,
+    get_parallel,
+    get_serving,
+)
 from sglang.srt.utils import get_device_module
 from sglang.srt.utils.device import async_h2d_tensor
 
@@ -376,6 +382,61 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
     )
 
 
+def _host_pool_entries(mem_pool_host) -> list:
+    if isinstance(mem_pool_host, HostPoolGroup):
+        return [entry.host_pool for entry in mem_pool_host.entries]
+    return [mem_pool_host]
+
+
+def host_pools(mem_pool_host) -> list:
+    """The pools that own the host buffers, unwrapped from KV sharding."""
+    return [
+        pool.host_pool if isinstance(pool, PageInterleaveHostPool) else pool
+        for pool in _host_pool_entries(mem_pool_host)
+    ]
+
+
+def validate_host_allocators(
+    mem_pool_host,
+    *,
+    shares_host_tree: Callable[[], bool],
+    receives_from_peers: Callable[[], bool],
+) -> None:
+    """Run validate_host_allocator on every host pool of a controller."""
+    for pool in _host_pool_entries(mem_pool_host):
+        slot_owner = None
+        if isinstance(pool, PageInterleaveHostPool):
+            # --enable-kv-cache-sharding: the wrapper hands out the slots.
+            slot_owner = type(pool).__name__
+            pool = pool.host_pool
+        validate_host_allocator(
+            pool,
+            shares_host_tree=shares_host_tree,
+            receives_from_peers=receives_from_peers,
+            slot_owner=slot_owner,
+        )
+
+
+def check_storage_translates_host_indices(
+    mem_pool_host, storage_backend, storage_backend_name: str
+) -> None:
+    """Page accessors used by L3 (get_data_page, set_from_flat_data_page,
+    get_page_buffer_meta) index host buffers with logical ids; only L2
+    transfers go through translate_host_indices."""
+    for pool in host_pools(mem_pool_host):
+        if (
+            isinstance(pool, HostKVCache)
+            and pool.allocator.remaps_host_indices
+            and not storage_backend.translates_host_indices()
+        ):
+            raise ValueError(
+                f"Host allocator {type(pool.allocator).__name__} remaps host "
+                f"indices, but storage backend {storage_backend_name!r} reads and "
+                "writes host pages by logical index. Use a backend that "
+                "translates host indices itself."
+            )
+
+
 class HiCacheController:
     # Some unit tests construct controllers without running __init__.
     storage_backend = None
@@ -421,6 +482,11 @@ class HiCacheController:
         self.mem_pool_device = mem_pool_device
         self.mem_pool_host = mem_pool_host
         self.storage_host_pool = mem_pool_host
+        validate_host_allocators(
+            mem_pool_host,
+            shares_host_tree=self._shares_host_tree,
+            receives_from_peers=self._receives_from_peers,
+        )
         self.write_policy = write_policy
         self.page_size = page_size
         self.io_backend = io_backend
@@ -503,6 +569,24 @@ class HiCacheController:
                 torch.distributed.get_world_size(group=self.attn_cp_group),
             )
         return 0, 1
+
+    @staticmethod
+    def _receives_from_peers() -> bool:
+        """Whether decode host receive lets a transfer peer write host slots."""
+        return get_disagg().disaggregation_decode_host_receive_threshold < 1
+
+    def _shares_host_tree(self) -> bool:
+        """Whether other ranks commit this rank's host allocations (attention
+        TP / CP, or TP without attention groups, and PP)."""
+        if self.attn_cp_group is not None or self.attn_tp_group is not None:
+            groups = [self.attn_cp_group, self.attn_tp_group]
+        else:
+            groups = [self.tp_group]
+        groups.append(self.pp_group)
+        return any(
+            group is not None and torch.distributed.get_world_size(group=group) > 1
+            for group in groups
+        )
 
     def _create_sync_groups(self) -> List[torch.distributed.ProcessGroup]:
         from sglang.srt.distributed.parallel_state import create_custom_parallel_group
@@ -832,6 +916,9 @@ class HiCacheController:
         try:
             self.storage_backend = StorageBackendFactory.create_backend(
                 storage_backend, self.storage_config, self.storage_host_pool
+            )
+            check_storage_translates_host_indices(
+                self.mem_pool_host, self.storage_backend, storage_backend
             )
             self.storage_backend.register_mem_pool_host(self.storage_host_pool)
             if finish_registration is not None:
