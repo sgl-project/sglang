@@ -107,8 +107,8 @@ sgl-eval run aime25 \\
 
   dockerImages: {
     h200:  "lmsysorg/sglang:latest",
-    b300:  "lmsysorg/sglang:dev",
-    gb300: "lmsysorg/sglang:dev",
+    b300:  "lmsysorg/sglang-nightly:dev",
+    gb300: "lmsysorg/sglang-nightly:dev",
   },
 
   github: {

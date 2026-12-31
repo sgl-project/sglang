@@ -29,6 +29,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_lora,
     get_model,
@@ -58,6 +59,12 @@ FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS = frozenset()
 def get_flashinfer_autotune_skip_ops() -> set[str]:
     skip_ops = set(get_exec().kernel.flashinfer_autotune_skip_ops or ())
     skip_ops.update(FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS)
+    if get_exec().moe.moe_runner_backend == "flashinfer_prims_ts":
+        from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts_plans import (
+            prims_ts_autotune_skip_ops,
+        )
+
+        skip_ops.update(prims_ts_autotune_skip_ops())
     return skip_ops
 
 
@@ -79,10 +86,68 @@ def _serves_block_fp8_as_mxfp8_on_flashinfer(model_runner: ModelRunner) -> bool:
     return False
 
 
+def is_solo_elastic_ep_joiner_warmup(model_runner: ModelRunner) -> bool:
+    """A joiner not deferred to cohort recapture warms up alone; a dummy forward would hang in NIXL connect_ranks."""
+    return bool(
+        get_exec().moe.is_ep_offset_joiner
+        and not model_runner._joiner_ready_is_deferred()
+    )
+
+
+def maybe_load_flashinfer_autotune_cache(model_runner: ModelRunner) -> bool:
+    """Load persisted per-rank FlashInfer tactics without running a warmup forward."""
+    mr = model_runner
+    if (
+        not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+        or not _supports_flashinfer_autotune(
+            mr, for_speculative_draft=mr.is_draft_worker
+        )
+    ):
+        return False
+
+    # Skip TP agreement: tactics affect only numerics, and deterministic inference is excluded above.
+    cache_path = flashinfer_autotune_cache_path(mr, create_dir=False)
+    loaded = False
+    level = logging.INFO
+    if cache_path.is_file():
+        from flashinfer.autotuner import AutoTuner
+
+        try:
+            loaded = AutoTuner.get().load_configs(str(cache_path)) is not False
+            reason = (
+                "loaded cached tactics"
+                if loaded
+                else "cached tactics did not match; serving with defaults"
+            )
+        except (OSError, ValueError) as exc:
+            level = logging.WARNING
+            reason = f"failed to load cached tactics ({exc}); serving with defaults"
+    else:
+        reason = "no cached tactics; serving with defaults"
+
+    logger.log(
+        level,
+        "Skipping FlashInfer autotune warmup forward on elastic-EP joiner (%s): %s.",
+        cache_path,
+        reason,
+    )
+    return loaded
+
+
 def should_run_flashinfer_autotune(
     model_runner: ModelRunner, *, for_speculative_draft: bool = False
 ) -> bool:
     """Check if flashinfer autotune should be run."""
+    if is_solo_elastic_ep_joiner_warmup(model_runner):
+        return False
+    return _supports_flashinfer_autotune(
+        model_runner, for_speculative_draft=for_speculative_draft
+    )
+
+
+def _supports_flashinfer_autotune(
+    model_runner: ModelRunner, *, for_speculative_draft: bool
+) -> bool:
     mr = model_runner
     if mr.device != "cuda":
         return False
@@ -102,14 +167,28 @@ def should_run_flashinfer_autotune(
     )
 
 
+def should_run_flashinfer_tuning_pass(
+    model_runner: ModelRunner, *, for_speculative_draft: bool = False
+) -> bool:
+    # Graph persistence never tunes: a pass would allocate inside the recorded layout.
+    return not get_foundry_adapter().enabled and should_run_flashinfer_autotune(
+        model_runner, for_speculative_draft=for_speculative_draft
+    )
+
+
 def _kernels_take_flashinfer_tactics(
     model_runner: ModelRunner, *, for_speculative_draft: bool
 ) -> bool:
     mr = model_runner
     if for_speculative_draft:
-        from sglang.srt.configs.model_execution import draft_moe_backend_names
+        entry = mr.execution_config if mr.is_draft_worker else None
+        if entry is not None and entry.moe_backends is not None:
+            backend_str = entry.moe_backends.runner_backend.value
+            a2a_backend_str = entry.moe_backends.a2a_backend.value
+        else:
+            from sglang.srt.configs.model_execution import draft_moe_backend_names
 
-        backend_str, a2a_backend_str = draft_moe_backend_names()
+            backend_str, a2a_backend_str = draft_moe_backend_names()
     else:
         backend_str = get_exec().moe.moe_runner_backend
         a2a_backend_str = get_exec().moe.moe_a2a_backend
@@ -130,6 +209,7 @@ def _kernels_take_flashinfer_tactics(
         "flashinfer_cutedsl",
         "flashinfer_cutlass",
         "flashinfer_megamoe",
+        "flashinfer_prims_ts",
     ]
 
     from sglang.srt.layers.quantization.fp4_utils import (
@@ -151,7 +231,7 @@ def _kernels_take_flashinfer_tactics(
         resolve_mxfp8_dense_gemm_backend,
     )
 
-    if model_quantization == "mxfp8" or model_quantization == "minimax_m3_nvfp4":
+    if model_quantization in ("mxfp8", "minimax_m3_nvfp4", "mistral5_mx"):
         fp8_gemm_needs_autotune = resolve_mxfp8_dense_gemm_backend().is_flashinfer()
     elif model_quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
         fp8_gemm_needs_autotune = flashinfer_per_tensor_fp8_supported()
@@ -180,21 +260,65 @@ def _kernels_take_flashinfer_tactics(
 def flashinfer_tactics_cache_for_persistence(
     model_runner: ModelRunner,
 ) -> Optional[str]:
-    """Tactics file Foundry archives on SAVE and replaces with the archived one on LOAD;
-    None without persistence or FlashInfer-tuned kernels."""
+    """Tactics Foundry SAVE reads: the managed store root or this rank's JSON file;
+    None without persistence or tuned kernels."""
     mr = model_runner
-    if (
-        not get_foundry_adapter().enabled
-        or mr.device != "cuda"
-        or not _kernels_take_flashinfer_tactics(
-            mr, for_speculative_draft=mr.is_draft_worker
-        )
+    foundry = get_foundry_adapter()
+    if not foundry.enabled or not should_run_flashinfer_autotune(
+        mr, for_speculative_draft=mr.is_draft_worker
     ):
         return None
-    return str(flashinfer_autotune_cache_path(mr))
+    if foundry.mode == "save" and not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        # SAVE never tunes: it captures with tactics an earlier start stored, and
+        # with reuse off every start has a store of its own. LOAD restores graphs
+        # that already hold their kernels, so it stays as it is.
+        foundry.deactivate(
+            step="FlashInfer tactics",
+            reason="SAVE needs the FlashInfer tactics an earlier start stored, and "
+            "SGLANG_FLASHINFER_AUTOTUNE_CACHE=0 gives every start a fresh store; "
+            "set SGLANG_FLASHINFER_AUTOTUNE_CACHE=1",
+        )
+        return None
+    root = _process_managed_cache_root(mr)
+    return str(flashinfer_autotune_cache_path(mr) if root is None else root)
 
 
-def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
+def _autotune_cache_key(
+    *,
+    dtype: str | torch.dtype,
+    config_class: Optional[str] = None,
+    extra_parts: tuple[str, ...] = (),
+) -> str:
+    parallel = get_parallel()
+    parts = [
+        str(get_model().model_path),
+        str(dtype),
+        # The served model's method: a draft adds its own via extra_parts.
+        str(target_model_quantization()),
+        str(get_exec().moe.moe_runner_backend),
+        str(parallel.tp_size),
+        str(parallel.pp_size),
+        str(parallel.attn_dp_size),
+        str(parallel.moe_ep_size),
+    ]
+    if config_class is not None:
+        parts.append(config_class)
+    # Retune caches created before FlashInfer's default tactic joined the race.
+    parts.append("candidate_selection=v2_default")
+    parts.append("dummy_tokens=varied")
+    # A different skip policy must not reuse previously tuned tactics.
+    parts.append("skip_ops=" + ",".join(sorted(get_flashinfer_autotune_skip_ops())))
+    disagg_mode = get_disagg().disaggregation_mode
+    if disagg_mode != "null":
+        # Omit "null" to keep non-PD cache keys stable.
+        parts.append(f"disaggregation_mode={disagg_mode}")
+    parts.extend(extra_parts)
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
+def flashinfer_autotune_cache_path(
+    model_runner: ModelRunner, *, create_dir: bool = True
+) -> Path:
     import flashinfer
 
     mr = model_runner
@@ -202,28 +326,14 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     arch = f"sm{major}{minor}"
     flashinfer_version = getattr(flashinfer, "__version__", "unknown")
 
-    model_key_parts = [
-        str(get_model().model_path),
-        str(mr.dtype),
-        # The served model's method: a draft adds its own below.
-        str(target_model_quantization()),
-        str(get_exec().moe.moe_runner_backend),
-        str(get_parallel().tp_size),
-        str(get_parallel().pp_size),
-        str(get_parallel().attn_dp_size),
-        str(get_parallel().moe_ep_size),
-        str(mr.model_config.hf_config.__class__.__name__),
-    ]
-    # Retune caches created before FlashInfer's default tactic joined the race.
-    model_key_parts.append("candidate_selection=v2_default")
-    model_key_parts.append("dummy_tokens=varied")
-    # A different skip policy must not reuse previously tuned tactics.
-    skip_ops = get_flashinfer_autotune_skip_ops()
-    model_key_parts.append("skip_ops=" + ",".join(sorted(skip_ops)))
-    if mr.is_draft_worker:
-        model_key_parts.append(f"draft_quant={mr.model_config.quantization}")
-    model_key = "|".join(model_key_parts)
-    cache_key = hashlib.sha256(model_key.encode()).hexdigest()[:16]
+    extra_parts = (
+        (f"draft_quant={mr.model_config.quantization}",) if mr.is_draft_worker else ()
+    )
+    cache_key = _autotune_cache_key(
+        dtype=mr.dtype,
+        config_class=mr.model_config.hf_config.__class__.__name__,
+        extra_parts=extra_parts,
+    )
     cache_dir = (
         Path(envs.SGLANG_CACHE_DIR.get())
         / "flashinfer"
@@ -232,7 +342,8 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
         / arch
         / cache_key
     )
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    if create_dir:
+        cache_dir.mkdir(parents=True, exist_ok=True)
     rank_key = _rank_key()
     if (
         get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
@@ -256,17 +367,15 @@ def _rank_key() -> str:
 
 
 # FlashInfer's managed store is selected only where its lifecycle was validated
-# end to end: SM90 and SM100-family GPUs.
-_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10)
+# end to end: SM90, SM100-family, SM110 and SM120-family GPUs. Below SM90 nothing
+# autotunes. On SM110 / SM12x the multi-rank layouts are validated on SM9x / SM10x.
+_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10, 11, 12)
 
 
 def uses_flashinfer_managed_autotune_cache() -> bool:
     """Whether the parallel layout in scope keeps its tactics in the managed store.
     Runners ask through ``_process_managed_cache_root``, where the target's answer
     holds for its draft too."""
-    # Disabled reuse writes a fresh per-run JSON file instead.
-    if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
-        return False
     # Multi-rank only on the layouts validated so far; elastic EP capacity counts as ranks.
     if get_parallel().max_world_size > 1 and not _managed_cache_covers_multi_rank():
         return False
@@ -297,26 +406,10 @@ def flashinfer_managed_autotune_cache_root() -> Path:
     """This rank's store in the parallel layout in scope. Runners attach and tune
     through ``_process_managed_cache_root``, which a draft's narrower scope can't
     change."""
-    skip_ops = get_flashinfer_autotune_skip_ops()
-    model_key = "|".join(
-        [
-            # FlashInfer keys its version and the GPU below the root. A single
-            # rank adds no rank, so data-parallel replicas share one store; each
-            # rank of a multi-rank deployment gets its own (below).
-            str(get_model().model_path),
-            str(get_model().dtype),
-            str(target_model_quantization()),
-            str(get_exec().moe.moe_runner_backend),
-            str(get_parallel().tp_size),
-            str(get_parallel().pp_size),
-            str(get_parallel().attn_dp_size),
-            str(get_parallel().moe_ep_size),
-            "candidate_selection=v2_default",
-            "dummy_tokens=varied",
-            "skip_ops=" + ",".join(sorted(skip_ops)),
-        ]
-    )
-    cache_key = hashlib.sha256(model_key.encode()).hexdigest()[:16]
+    # FlashInfer keys its version and the GPU below the root. A single
+    # rank adds no rank, so data-parallel replicas share one store; each
+    # rank of a multi-rank deployment gets its own (below).
+    cache_key = _autotune_cache_key(dtype=get_model().dtype)
     root = (
         Path(envs.SGLANG_CACHE_DIR.get()).expanduser()
         / "flashinfer"
@@ -324,6 +417,10 @@ def flashinfer_managed_autotune_cache_root() -> Path:
         / "managed"
         / cache_key
     )
+    if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        # Reuse off tunes into a store no earlier run wrote, kept beside the
+        # canonical one (which it leaves untouched) for inspection.
+        return root / "runs" / f"{_rank_key()}.{_autotune_run_id()}"
     # One writer per store, as with the per-rank JSON files: the ranks agree on
     # every winner while tuning, and no other rank overwrites it afterwards.
     if get_parallel().max_world_size > 1:
@@ -331,19 +428,34 @@ def flashinfer_managed_autotune_cache_root() -> Path:
     return root
 
 
-def _process_managed_cache_root(model_runner: ModelRunner) -> Optional[Path]:
+def _autotune_run_id() -> str:
+    """This process's run, drawn once: every root it computes must name one store."""
+    resources = get_resources()
+    if resources.flashinfer_autotune_run_id is None:
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        resources.flashinfer_autotune_run_id = f"{timestamp}.{uuid.uuid4().hex}"
+    return resources.flashinfer_autotune_run_id
+
+
+def _process_managed_cache_root(
+    model_runner: ModelRunner, *, refresh: bool = False
+) -> Optional[Path]:
     """The one store this process tunes into and serves from; None keeps the
     per-rank JSON cache.
 
-    The target decides for the process and its draft follows. A draft runs in a
-    narrower layout (``patch_tensor_parallel_group`` under DP attention or
-    attention CP, ``draft_pp_context`` under pipeline stages), whose widths and
-    ranks name another store, or admit the store where the target keeps the JSON
-    cache. Attaching a second store replaces the first for every later lookup in
-    the process.
+    The target decides when attaching and its draft follows; later lookups
+    (capture, persistence, live PD role switches) keep that root so they stay
+    aligned with FlashInfer's attached store. A draft runs in a narrower layout
+    (``patch_tensor_parallel_group`` under DP attention or attention CP,
+    ``draft_pp_context`` under pipeline stages), whose widths and ranks name
+    another store, or admit the store where the target keeps the JSON cache.
+    Attaching a second store replaces the first for every later lookup in the
+    process.
     """
     resources = get_resources()
-    if not model_runner.is_draft_worker or resources.flashinfer_autotune_root is None:
+    if resources.flashinfer_autotune_root is None or (
+        refresh and not model_runner.is_draft_worker
+    ):
         resources.flashinfer_autotune_root = (
             flashinfer_managed_autotune_cache_root()
             if uses_flashinfer_managed_autotune_cache()
@@ -357,7 +469,7 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
     mr = model_runner
     # First, so a target decides for the process even when it attaches nothing:
     # its draft then follows it, and never a target of an earlier engine.
-    root = _process_managed_cache_root(mr)
+    root = _process_managed_cache_root(mr, refresh=True)
     if root is None:
         return
     # Else the store would serve tuned tactics to a process that declines them.
@@ -425,26 +537,27 @@ def capture_with_flashinfer_replay(
 ) -> None:
     """Capture one decode shape from stored tactics, tuning any it lacks first."""
     if not uses_flashinfer_capture_replay(runner):
+        persisting = get_foundry_adapter().enabled
         capture()
+        if persisting and uses_flashinfer_capture_replay(runner):
+            # Foundry SAVE fell back and captured this shape with the default tactic;
+            # tune it so that the next SAVE finds it.
+            _tune_decode_shape(
+                store=_capture_store(runner.model_runner),
+                forward_fn=forward_fn,
+                post_warmup_hook=post_warmup_hook,
+            )
         return
 
-    # The process's own store, selected for these contexts only.
-    store = dict(
-        cache_root=_process_managed_cache_root(runner.model_runner),
-        cache_scope="context",
-        skip_ops=get_flashinfer_autotune_skip_ops(),
-    )
+    store = _capture_store(runner.model_runner)
     miss = _capture_strictly(store, capture)
     if miss is None:
         return
     logger.info("FlashInfer autotune: %s; tuning this decode shape.", miss)
     # The miss raised in an eager warmup or in capture, neither of which kept a graph.
-    try:
-        with _managed_autotune_v2(mode="tune", **store):
-            forward_fn()
-    finally:
-        if post_warmup_hook is not None:
-            post_warmup_hook()
+    _tune_decode_shape(
+        store=store, forward_fn=forward_fn, post_warmup_hook=post_warmup_hook
+    )
     miss = _capture_strictly(store, capture)
     if miss is None:
         return
@@ -455,6 +568,29 @@ def capture_with_flashinfer_replay(
         miss,
     )
     capture()
+
+
+def _capture_store(model_runner: ModelRunner) -> dict:
+    # The process's own store, selected for the capture contexts only.
+    return dict(
+        cache_root=_process_managed_cache_root(model_runner),
+        cache_scope="context",
+        skip_ops=get_flashinfer_autotune_skip_ops(),
+    )
+
+
+def _tune_decode_shape(
+    *,
+    store: dict,
+    forward_fn: Callable[[], object],
+    post_warmup_hook: Optional[Callable[[], None]],
+) -> None:
+    try:
+        with _managed_autotune_v2(mode="tune", **store):
+            forward_fn()
+    finally:
+        if post_warmup_hook is not None:
+            post_warmup_hook()
 
 
 def _capture_strictly(
@@ -597,7 +733,14 @@ def _managed_cache_autotune(root: Path):
     the group agreed on.
     """
     sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
-    logger.info("Running FlashInfer autotune with managed cache: %s", root)
+    if envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        logger.info("Running FlashInfer autotune with managed cache: %s", root)
+    else:
+        logger.info(
+            "Running FlashInfer autotune (cache reuse DISABLED via "
+            "SGLANG_FLASHINFER_AUTOTUNE_CACHE=0) with a fresh managed cache: %s",
+            root,
+        )
     with (
         _autotune_process_group(sync_group),
         _managed_autotune_v2(
@@ -731,7 +874,7 @@ def maybe_flashinfer_autotune_speculative_draft(
     if (
         not mr.spec_algorithm.is_speculative()
         or not mr.is_draft_worker
-        or not should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+        or not should_run_flashinfer_tuning_pass(mr, for_speculative_draft=True)
     ):
         return
 

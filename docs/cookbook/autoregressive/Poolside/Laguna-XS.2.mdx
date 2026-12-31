@@ -78,9 +78,10 @@ For the full Docker setup and other installation methods, please refer to the [o
 
 **Interactive Command Generator**: Use the configuration selector below to generate a launch command for your hardware.
 
-import { LagunaXS2Deployment } from '/src/snippets/autoregressive/laguna-xs2-deployment.jsx';
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/poolside/laguna-xs2.jsx";
 
-<LagunaXS2Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 

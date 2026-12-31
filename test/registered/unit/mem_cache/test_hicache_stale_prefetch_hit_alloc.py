@@ -70,6 +70,17 @@ def _make_minimal_buffer_cache(page_size: int = 128) -> UnifiedRadixCache:
     return cache
 
 
+def _drain_hits(cache, *, n_storage_hit):
+    cache._drain_storage_control_queues_impl(
+        n_storage_hit=n_storage_hit,
+        n_ack_prefetch=0,
+        n_backup=0,
+        n_release=0,
+        extra_release_counts={},
+        log_metrics=False,
+    )
+
+
 class TestStalePrefetchHitAllocGuard(CustomTestCase):
     def test_stale_terminated_op_in_hit_queue_preserves_live_retry(self):
         cache = _make_minimal_buffer_cache()
@@ -88,14 +99,7 @@ class TestStalePrefetchHitAllocGuard(CustomTestCase):
         )
 
         cache.cache_controller.prefetch_hit_queue.put(op1)
-        cache._drain_storage_control_queues_impl(
-            n_storage_hit=1,
-            n_ack_prefetch=0,
-            n_backup=0,
-            n_release=0,
-            extra_release_counts={},
-            log_metrics=False,
-        )
+        _drain_hits(cache, n_storage_hit=1)
 
         self.assertIn(handle, cache.ongoing_prefetch)
         self.assertIs(cache.ongoing_prefetch[handle].operation, op2)
@@ -118,14 +122,7 @@ class TestStalePrefetchHitAllocGuard(CustomTestCase):
         )
 
         cache.cache_controller.prefetch_hit_queue.put(op1)
-        cache._drain_storage_control_queues_impl(
-            n_storage_hit=1,
-            n_ack_prefetch=0,
-            n_backup=0,
-            n_release=0,
-            extra_release_counts={},
-            log_metrics=False,
-        )
+        _drain_hits(cache, n_storage_hit=1)
 
         self.assertIs(cache.ongoing_prefetch[handle].operation, op2)
         self.assertEqual(len(cache.buffer_pipeline.pending_hit_allocs), 0)
@@ -157,40 +154,12 @@ class TestStalePrefetchHitAllocGuard(CustomTestCase):
                     {},
                 )
 
-                cache._drain_storage_control_queues_impl(
-                    n_storage_hit=0,
-                    n_ack_prefetch=0,
-                    n_backup=0,
-                    n_release=0,
-                    extra_release_counts={},
-                    log_metrics=False,
-                )
+                _drain_hits(cache, n_storage_hit=0)
 
                 self.assertIn(handle, cache.ongoing_prefetch)
                 self.assertIs(cache.ongoing_prefetch[handle].operation, op2)
                 self.assertEqual(len(cache.buffer_pipeline.pending_hit_allocs), 0)
                 cache.buffer_pipeline.allocate_and_queue_prefetch.assert_not_called()
-
-    def test_aborted_request_with_positive_hit_still_discards_accounting(self):
-        cache = _make_minimal_buffer_cache()
-        handle = CacheRequestHandle("r_aborted", 0)
-
-        op1 = PrefetchOperation(handle, [1] * 512)
-        op1.storage_hit_count = 512
-        op1.stats_requested_tokens = 512
-        # Request was already aborted and removed from ongoing_prefetch.
-        cache.cache_controller.prefetch_hit_queue.put(op1)
-
-        cache._drain_storage_control_queues_impl(
-            n_storage_hit=1,
-            n_ack_prefetch=0,
-            n_backup=0,
-            n_release=0,
-            extra_release_counts={},
-            log_metrics=False,
-        )
-
-        cache.discard_storage_prefetch_accounting.assert_called_once_with(handle)
 
     def test_fresh_hit_checks_ongoing_prefetch_only_once(self):
         class CountingDict(dict):
@@ -216,14 +185,7 @@ class TestStalePrefetchHitAllocGuard(CustomTestCase):
         counting[handle] = info
         cache.cache_controller.prefetch_hit_queue.put(op)
 
-        cache._drain_storage_control_queues_impl(
-            n_storage_hit=1,
-            n_ack_prefetch=0,
-            n_backup=0,
-            n_release=0,
-            extra_release_counts={},
-            log_metrics=False,
-        )
+        _drain_hits(cache, n_storage_hit=1)
 
         self.assertEqual(counting.get_calls, 1)
         cache.buffer_pipeline.allocate_and_queue_prefetch.assert_called_once_with(

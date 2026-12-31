@@ -6,11 +6,17 @@ from typing import Any, ClassVar
 
 import msgspec
 
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MediaFieldSpec,
+    SamplingParams,
+)
 from sglang.multimodal_gen.configs.utils import optional_positive_finite_float
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
     MINIMAX_H3_DEFAULT_REFERENCE_RESIZE_MODE,
     MINIMAX_H3_REFERENCE_RESIZE_MODES,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
+    MiniMaxH3ResolvedPlan,
 )
 
 _MINIMAX_H3_MAX_SIGNED_SEED = (1 << 63) - 1
@@ -29,6 +35,7 @@ def _optional_unit_float(value: Any, field_name: str) -> float | None:
 
 @dataclass
 class MiniMaxH3SamplingParams(SamplingParams):
+    request_extra_types: ClassVar[tuple[type, ...]] = (MiniMaxH3ResolvedPlan,)
     min_num_inference_steps: ClassVar[int] = 1
     # Single-partition releases name their partition; None infers it from
     # --model-variant or the model path.
@@ -73,6 +80,13 @@ class MiniMaxH3SamplingParams(SamplingParams):
                 "reference_resize_mode",
             }
         )
+
+    @classmethod
+    def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
+        return {
+            **super().request_media_fields(),
+            "conditions": MediaFieldSpec(keys=frozenset({"uri"})),
+        }
 
     @staticmethod
     def _video_hooks():
@@ -298,7 +312,8 @@ class MiniMaxH3SamplingParams(SamplingParams):
         self.reference_resize_mode = str(self.reference_resize_mode).strip().lower()
         if self.reference_resize_mode not in MINIMAX_H3_REFERENCE_RESIZE_MODES:
             raise ValueError(
-                "reference_resize_mode must be one of {'match', 'max', 'diffusers'}, "
+                "reference_resize_mode must be one of "
+                f"{sorted(MINIMAX_H3_REFERENCE_RESIZE_MODES)}, "
                 f"got {self.reference_resize_mode!r}"
             )
 

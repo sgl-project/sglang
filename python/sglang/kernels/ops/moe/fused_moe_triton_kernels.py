@@ -9,8 +9,14 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.numerics import silu_approx_f32
+from sglang.kernels.ops.moe.fused_moe_triton_host_copy import (
+    matmul_with_host_expert,
+    paged_expert_kernel_kwargs,
+    spread_missing_expert_blocks,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_token_group_quant_fp8,
     scaled_fp8_quant,
@@ -27,6 +33,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import get_moe_padding_size
 from sglang.srt.utils import (
     is_cuda,
+    is_gfx95_supported,
     is_hip,
     is_sm90_supported,
 )
@@ -35,7 +42,7 @@ try:
     from triton.tools.tensor_descriptor import TensorDescriptor
 
     _support_tensor_descriptor = True
-except:
+except ImportError:
     _support_tensor_descriptor = False
 
 _is_hip = is_hip()
@@ -128,6 +135,9 @@ def fused_moe_kernel_gptq_awq(
     use_int4_w4a16: tl.constexpr,
     use_int8_w8a16: tl.constexpr,
     even_Ks: tl.constexpr,
+    # int4 only: load each packed byte once and reconstruct logical K from
+    # both nibbles. False keeps the original per-logical-K byte load.
+    INT4_LOAD_PACKED_ONCE: tl.constexpr = False,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -203,7 +213,16 @@ def fused_moe_kernel_gptq_awq(
         offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
     )
 
-    if use_int4_w4a16:
+    if use_int4_w4a16 and INT4_LOAD_PACKED_ONCE:
+        # [BLOCK_SIZE_K // 2, BLOCK_SIZE_N] packed bytes, each loaded once.
+        offs_kb = tl.arange(0, BLOCK_SIZE_K // 2)
+        b_ptrs = (
+            b_ptr
+            + off_experts * stride_be
+            + offs_kb[:, None] * stride_bk
+            + offs_bn[None, :] * stride_bn
+        )
+    elif use_int4_w4a16:
         b_ptrs = (
             b_ptr
             + off_experts * stride_be
@@ -248,9 +267,31 @@ def fused_moe_kernel_gptq_awq(
             mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
             other=0.0,
         )
-        b = tl.load(b_ptrs, mask=k_mask, other=k_other)
-        if use_int4_w4a16:
-            b = (b >> b_shifter) & 0xF
+        if use_int4_w4a16 and INT4_LOAD_PACKED_ONCE:
+            if not even_Ks:
+                # A packed byte is needed if its low nibble (logical k = 2 * byte)
+                # is inside K.
+                b = tl.load(
+                    b_ptrs,
+                    mask=offs_kb[:, None] * 2 < K - k * BLOCK_SIZE_K,
+                    other=0,
+                )
+            else:
+                b = tl.load(b_ptrs)
+            # Reconstruct logical K: [BK/2, BN] bytes -> [BK/2, 2, BN] with the
+            # low nibble at even k -> [BK, BN].
+            b = tl.reshape(
+                tl.permute(tl.join(b & 0xF, (b >> 4) & 0xF), (0, 2, 1)),
+                (BLOCK_SIZE_K, BLOCK_SIZE_N),
+            )
+            if not even_Ks:
+                # Zero the nibbles past K (incl. the high nibble of a partial
+                # last byte), as the per-logical-K masked load does.
+                b = tl.where(k_mask, b, 0)
+        else:
+            b = tl.load(b_ptrs, mask=k_mask, other=k_other)
+            if use_int4_w4a16:
+                b = (b >> b_shifter) & 0xF
 
         b_scale_ptrs = (
             b_scale_ptr
@@ -380,6 +421,13 @@ def fused_moe_kernel(
     SWIGLU_ALPHA: tl.constexpr = 0.0,
     SWIGLU_LIMIT: tl.constexpr = 0.0,
     HAS_SWIGLU_ALPHA: tl.constexpr = False,
+    # Paged experts, fused host copy (fused_moe_triton_host_copy.py); off without b_host_ptr.
+    HOST_IDS_START: tl.constexpr = 0,
+    b_host_ptr=None,
+    expert_slot_ptr=None,
+    missing_expert_count_ptr=None,
+    SWAP_AB: tl.constexpr = None,
+    STATIC_LAYOUT: tl.constexpr = None,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -408,6 +456,11 @@ def fused_moe_kernel(
     BLOCK_SIZE_M, which is necessary to maintain consistency in block matrix
     multiplication across different blocks processed by the same expert.
     """
+    # The tuned tile can override the default operand order via **config.
+    use_swap_ab: tl.constexpr = swap_ab if SWAP_AB is None else SWAP_AB
+    if STATIC_LAYOUT is not None:
+        N, K, stride_am, stride_bn, stride_be, stride_asm = STATIC_LAYOUT
+
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
         if GDC_EARLY:
@@ -440,6 +493,10 @@ def fused_moe_kernel(
     # `a_ptrs` is a block of [BLOCK_SIZE_M, BLOCK_SIZE_K] pointers
     # `b_ptrs` is a block of [BLOCK_SIZE_K, BLOCK_SIZE_N] pointers
     num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+    if b_host_ptr is not None:
+        pid_m = spread_missing_expert_blocks(
+            pid_m, num_tokens_post_padded, missing_expert_count_ptr, BLOCK_SIZE_M
+        )
     if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
         return
     offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
@@ -553,11 +610,31 @@ def fused_moe_kernel(
     # We accumulate into a `[BLOCK_SIZE_M, BLOCK_SIZE_N]` block
     # of fp32 values for higher accuracy.
     # `accumulator` will be converted back to fp16 after the loop.
-    if swap_ab:
+    if use_swap_ab:
         accumulator = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
     else:
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
+    if b_host_ptr is not None:
+        accumulator, K = matmul_with_host_expert(
+            accumulator,
+            a_ptrs,
+            token_mask,
+            K,
+            stride_ak,
+            b_ptr,
+            b_host_ptr,
+            expert_slot_ptr,
+            off_experts,
+            offs_k,
+            offs_bn,
+            stride_be,
+            stride_bk,
+            stride_bn,
+            HOST_IDS_START,
+            BLOCK_SIZE_K,
+            even_Ks,
+        )
     for k_start in range(0, K, BLOCK_SIZE_K):
         # Load the next block of A and B, generate a mask by checking the
         # K dimension.
@@ -599,12 +676,12 @@ def fused_moe_kernel(
                 b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk)
                 if use_fp8_w8a8 and b_scale.dtype == tl.uint8:
                     b_scale = ue8m0_to_fp32(b_scale)
-                if swap_ab:
+                if use_swap_ab:
                     a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
                     a_scale, b_scale = b_scale, a_scale
                 if BLOCK_SIZE_N > group_n:
                     accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
-                elif swap_ab:
+                elif use_swap_ab:
                     # After the swap, a_scale is the scalar weight block scale
                     # and b_scale contains per-token scales along the last axis.
                     accumulator += tl.dot(a, b) * (a_scale * b_scale[None, :])
@@ -612,7 +689,7 @@ def fused_moe_kernel(
                     accumulator += tl.dot(a, b) * (a_scale[:, None] * b_scale)
             else:
                 if use_fp8_w8a8:
-                    if swap_ab:
+                    if use_swap_ab:
                         a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
                     accumulator = tl.dot(a, b, acc=accumulator)
                 else:
@@ -625,7 +702,7 @@ def fused_moe_kernel(
         if b_desc is None:
             b_ptrs += BLOCK_SIZE_K * stride_bk
 
-    if swap_ab:
+    if use_swap_ab:
         accumulator = tl.trans(accumulator, (1, 0))
 
     if use_int8_w8a16:
@@ -846,6 +923,9 @@ def invoke_fused_moe_kernel(
     a_output_slices: int = 1,
     swiglu_alpha: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
+    # Paged experts, fused host copy (fused_moe_triton_host_copy.py): for B, its experts in
+    # pinned host memory, the layer's expert -> slot table and its count of missing experts.
+    paged_expert_info: Optional[dict] = None,
 ) -> None:
     """Skip inactive experts, including with filter_expert=False.
 
@@ -954,16 +1034,17 @@ def invoke_fused_moe_kernel(
         assert A_scale is None
         assert B_scale is None
 
+    shape = B.shape
+    N, K = shape[1], shape[2] - padded_size
     grid = lambda META: (
         triton.cdiv(sorted_token_ids.shape[0], META["BLOCK_SIZE_M"])
         * (
-            triton.cdiv(B.shape[1], META["BLOCK_SIZE_N"])
+            triton.cdiv(N, META["BLOCK_SIZE_N"])
             if a_output_slices == 1
             else 2 * triton.cdiv(a_output_slice_width, META["BLOCK_SIZE_N"])
         ),
     )
 
-    K = B.shape[2] - padded_size
     if K % config["BLOCK_SIZE_K"] == 0:
         even_Ks = True
     else:
@@ -1002,6 +1083,9 @@ def invoke_fused_moe_kernel(
         assert B_scale is not None and B_scale.ndim == 3
         assert B_zp is None or B_zp.ndim == 3
         assert bias is None
+        assert paged_expert_info is None, (
+            "Paged experts: fused host copy is not supported for GPTQ/AWQ kernels"
+        )
         group_size = block_shape[1]
         num_groups = triton.cdiv(A.shape[1], group_size)
         if B_scale.shape[2] != num_groups:
@@ -1050,6 +1134,7 @@ def invoke_fused_moe_kernel(
             use_int8_w8a16=use_int8_w8a16,
             # This kernel iterates over logical K, not the int4 packed width.
             even_Ks=A.shape[1] % config["BLOCK_SIZE_K"] == 0,
+            INT4_LOAD_PACKED_ONCE=use_int4_w4a16 and is_gfx95_supported(A.device.index),
             **config,
         )
 
@@ -1078,6 +1163,40 @@ def invoke_fused_moe_kernel(
             if is_arch_support_pdl()
             else {}
         )
+        extra_kwargs = {}
+        if paged_expert_info is not None:
+            assert not b_use_tma and bias is None and B_scale is None and not swap_ab, (
+                "Paged experts: fused host copy supports only unquantized weights, "
+                "without bias, TMA or swapped operands"
+            )
+            extra_kwargs = paged_expert_kernel_kwargs(
+                B=B, paged_expert_info=paged_expert_info
+            )
+        stride_am = A.stride(0)
+        stride_be, stride_bn = B.stride(0), B.stride(1)
+        stride_asm = (
+            A_scale.stride(0) if A_scale is not None and A_scale.ndim == 2 else 0
+        )
+        # Specialize the three-block down projection without padding the weights.
+        if (
+            K == 320
+            and N == 4096
+            and shape[0] == 513
+            and use_fp8_w8a8
+            and block_shape is not None
+            and block_n == block_k == 128
+            and A_scale.ndim == 2
+            and topk_ids.shape[0] >= 16
+            and current_arch().is_sm(10, 3)
+        ):
+            extra_kwargs["STATIC_LAYOUT"] = (
+                N,
+                K,
+                stride_am,
+                stride_bn,
+                stride_be,
+                stride_asm,
+            )
         fused_moe_kernel[grid](
             A,
             a_desc,
@@ -1092,20 +1211,20 @@ def invoke_fused_moe_kernel(
             expert_ids,
             num_tokens_post_padded,
             add_output_mask,
-            B.shape[1],
-            B.shape[2] - padded_size,
+            N,
+            K,
             sorted_token_ids.shape[0],
             topk_ids.numel(),
-            A.stride(0),
+            stride_am,
             A.stride(1),
-            B.stride(0),
+            stride_be,
             B.stride(2),
-            B.stride(1),
+            stride_bn,
             bias.stride(0) if bias is not None else 0,
             bias.stride(1) if bias is not None else 0,
             C.stride(-2),
             C.stride(-1),
-            A_scale.stride(0) if A_scale is not None and A_scale.ndim == 2 else 0,
+            stride_asm,
             A_scale.stride(1) if A_scale is not None and A_scale.ndim == 2 else 0,
             B_scale.stride(0) if B_scale is not None and B_scale.ndim >= 2 else 0,
             B_scale.stride(2) if B_scale is not None and B_scale.ndim == 3 else 0,
@@ -1133,6 +1252,7 @@ def invoke_fused_moe_kernel(
             SWIGLU_ALPHA=float(swiglu_alpha or 0.0),
             SWIGLU_LIMIT=float(swiglu_limit or 0.0),
             HAS_SWIGLU_ALPHA=swiglu_alpha is not None,
+            **extra_kwargs,
             **pdl_kwargs,
             **config,
         )
