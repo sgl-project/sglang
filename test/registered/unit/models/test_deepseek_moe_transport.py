@@ -437,8 +437,8 @@ class TestAttnTpScatterAllGather(CustomTestCase):
             torch.testing.assert_close(out, source * 2.0)
         return per_rank_calls
 
-    def test_cuda_equal_chunks_use_tensor_all_gather(self):
-        for attn_tp_size, total_rows in ((2, 2), (2, 8), (4, 4), (4, 12)):
+    def test_cuda_equal_tp4_tp8_chunks_use_tensor_all_gather(self):
+        for attn_tp_size, total_rows in ((4, 4), (4, 12), (8, 8), (8, 16)):
             with self.subTest(attn_tp_size=attn_tp_size, total_rows=total_rows):
                 per_rank_calls = self._run_all_ranks(
                     total_rows, attn_tp_size, is_cuda=True, is_hip=False
@@ -447,8 +447,20 @@ class TestAttnTpScatterAllGather(CustomTestCase):
                 for calls in per_rank_calls:
                     self.assertEqual(calls, [("tensor", (total_rows, 4), (shard, 4))])
 
-    def test_cuda_uneven_and_empty_chunks_keep_list_all_gather(self):
-        cases = ((2, 0), (2, 1), (2, 3), (4, 1), (4, 5), (8, 3))
+    def test_cuda_other_sizes_and_splits_keep_list_all_gather(self):
+        cases = (
+            (2, 0),
+            (2, 1),
+            (2, 2),
+            (2, 3),
+            (2, 256),
+            (4, 0),
+            (4, 1),
+            (4, 5),
+            (8, 3),
+            (8, 19),
+            (16, 16),
+        )
         for attn_tp_size, total_rows in cases:
             with self.subTest(attn_tp_size=attn_tp_size, total_rows=total_rows):
                 per_rank_calls = self._run_all_ranks(
@@ -466,7 +478,7 @@ class TestAttnTpScatterAllGather(CustomTestCase):
                 for calls in per_rank_calls:
                     self.assertEqual([kind for kind, _, _ in calls], ["tensor"])
 
-        per_rank_calls = self._run_all_ranks(4, 2, is_cuda=False, is_hip=False)
+        per_rank_calls = self._run_all_ranks(4, 4, is_cuda=False, is_hip=False)
         for calls in per_rank_calls:
             self.assertEqual([kind for kind, _, _ in calls], ["list"])
 

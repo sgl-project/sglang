@@ -385,6 +385,8 @@ class MoeRowTransport(ComputeTransport):
                 )
             elif (
                 _is_cuda
+                # Tensor all-gather can increase TP2 CUDA graph latency.
+                and len(_a2a_scatter_chunks) in (4, 8)
                 and (shard_rows := _a2a_scatter_chunks[0].shape[0]) > 0
                 and all(t.shape[0] == shard_rows for t in _a2a_scatter_chunks)
             ):
