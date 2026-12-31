@@ -7,7 +7,9 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from sglang.multimodal_gen.runtime.distributed import sage_ulysses as adapter
+from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+    sage_ulysses as adapter,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
     prepared_sage_attention as attention_backend,
 )
@@ -235,7 +237,9 @@ def test_invalid_prepared_qkv_configuration_is_rejected(monkeypatch, config):
 def test_geometry_guards_precede_collectives(monkeypatch, case):
     from contextlib import nullcontext
 
-    from sglang.multimodal_gen.runtime.distributed import sage_ulysses_route as route
+    from sglang.multimodal_gen.runtime.layers.attention.parallel import (
+        sage_ulysses_route as route,
+    )
 
     monkeypatch.setattr(torch.version, "hip", "test" if case == "rocm" else None)
     monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV", raising=False)
@@ -526,7 +530,9 @@ def test_prepared_exchange_zeros_only_rank_local_padding(
 
 
 def test_subblock_routing_budget_declines_before_shared_exchange(monkeypatch):
-    from sglang.multimodal_gen.runtime.distributed import sage_ulysses_route
+    from sglang.multimodal_gen.runtime.layers.attention.parallel import (
+        sage_ulysses_route,
+    )
 
     monkeypatch.setattr(
         sage_ulysses_route,

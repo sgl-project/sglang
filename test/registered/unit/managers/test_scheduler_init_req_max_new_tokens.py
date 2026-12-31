@@ -14,14 +14,18 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
 )
+from sglang.srt.managers.utils import compute_num_reserved_tokens
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
 from sglang.srt.mem_cache.radix_cache import RadixCache
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel, get_spec
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -36,6 +40,11 @@ maybe_stub_sgl_kernel()
 
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
 
 
 def setUpModule():
@@ -53,7 +62,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
     """Property tests for Scheduler.init_req_max_new_tokens.
 
     Rules enforced when clipping a request's max_new_tokens:
-      1. context: input_len + max_new_tokens <= max_req_len
+      1. context: input_len + max_new_tokens + num_reserved_tokens <= max_req_len
       2. admission budget (PrefillAdder):
          ceil_page(input_len) + max_new_tokens + page_size * shard_widening
          < max_total_num_tokens * shard_widening
@@ -98,6 +107,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.transfer_backend = TransferBackend.NIXL
         scheduler.max_req_len = max_req_len
+        scheduler.num_reserved_tokens = compute_num_reserved_tokens()
         scheduler.max_total_num_tokens = max_total_num_tokens
         scheduler.page_size = page_size
         scheduler.kv_shard_widening = kv_shard_widening
@@ -153,7 +163,10 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         limit_active = limit is not None and limit > 0
 
         def satisfies_rules(candidate: int) -> bool:
-            context_ok = input_len + candidate <= scheduler.max_req_len
+            context_ok = (
+                input_len + candidate + scheduler.num_reserved_tokens
+                <= scheduler.max_req_len
+            )
             budget_ok = (
                 paged_input_len + candidate + page_size * shard_widening
                 < scheduler.max_total_num_tokens * shard_widening
@@ -194,6 +207,37 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             req.sampling_params.max_new_tokens,
             context_len - input_len,
         )
+
+    def test_speculative_context_boundary(self):
+        """Default and explicit budgets leave the same space for the draft."""
+        with get_spec().override(
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        ):
+            scheduler = self._new_scheduler(max_req_len=100)
+            # 80 prompt + 16 completion + 4 draft slots exactly fills the context.
+            for requested, expected in ((None, 16), (20, 16), (16, 16), (8, 8), (0, 0)):
+                with self.subTest(requested=requested):
+                    req = self._new_req(
+                        max_new_tokens=requested,
+                        input_len=80,
+                        min_new_tokens=requested or 0,
+                    )
+                    self.assertEqual(self._init_and_check(scheduler, req), expected)
+
+    def test_speculative_context_uses_largest_draft(self):
+        with get_spec().override(
+            speculative_algorithm="EAGLE3",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+            max_speculative_num_draft_tokens=8,
+        ):
+            scheduler = self._new_scheduler(max_req_len=100)
+            req = self._new_req(max_new_tokens=None, input_len=80)
+            self.assertEqual(self._init_and_check(scheduler, req), 12)
 
     def test_budget_rule_binds_tighter_than_limit(self):
         max_total_num_tokens, page_size, input_len = 24, 4, 8
@@ -311,19 +355,16 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
                 tree_cache=cache,
                 token_to_kv_pool_allocator=allocator,
                 running_batch=ScheduleBatch(reqs=[]),
-                new_token_ratio=0.7,
+                estimator=DecodeTokenEstimator.fixed(0.7),
                 rem_input_tokens=2048,
                 rem_chunk_tokens=None,
                 block_tokens=block_quota(scheduler.dllm_config, input_tokens=2048),
             )
             with cache.prefill_scan(adder.memory_budget, num_candidates=1) as scan:
                 with scan.match(req) as scope:
-                    outcome = DllmAdmission(req.dllm_config, adder).add_incoming(
-                        req, truncation_align_size=None
+                    return DllmAdmission(req.dllm_config, adder).add_incoming(
+                        req, truncation_align_size=None, match=scope
                     )
-                    if outcome.admitted:
-                        scope.keep()
-                    return outcome
 
         blocked = try_admit()
         self.assertFalse(blocked.admitted)
@@ -466,6 +507,52 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         self.assertEqual(
             req.sampling_params.max_new_tokens, scheduler.max_req_len - input_len
         )
+
+    def test_pd_decode_prices_no_prefill_retire_lag(self):
+        """A PD decode binding only window tails receives the prompt's KV and
+        never runs its prefill, so a prefill retire lag that leaves no room for
+        the prompt elsewhere does not cut its decode."""
+        for mode, tails, expected in (
+            ("decode", True, 32),
+            ("decode", False, 0),
+            ("null", True, 0),
+        ):
+            with self.subTest(mode=mode, binds_window_tails=tails):
+                scheduler = self._new_unified_scheduler()
+                size_full = scheduler.token_to_kv_pool_allocator.size_full
+                scheduler.max_total_num_tokens = size_full
+                scheduler.max_req_len = size_full
+                get_context().override("test", disaggregation_mode=mode)
+                req = self._new_req(max_new_tokens=32, input_len=size_full // 2 + 60)
+                req.set_finish_with_abort = lambda msg: None
+                scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
+                    preallocator=SimpleNamespace(bind_window_tails=tails, reserve=0)
+                )
+                with patch(
+                    "sglang.srt.managers.scheduler.window_retirement",
+                    return_value=WindowRetirement(size_full, 0, 1),
+                ):
+                    scheduler.init_req_max_new_tokens(req)
+                self.assertEqual(req.sampling_params.max_new_tokens, expected)
+
+    def test_pd_decode_prices_growth_per_candidate_budget(self):
+        """A tail-binding PD decode prices each window's decode growth by the
+        budget it tries: a request asking past the clip and past what fits is
+        cut to what fits rather than refused."""
+        scheduler = self._new_unified_scheduler()
+        size_full = scheduler.token_to_kv_pool_allocator.size_full
+        scheduler.max_total_num_tokens = size_full
+        scheduler.max_req_len = 4 * size_full
+        get_context().override("test", disaggregation_mode="decode")
+        req = self._new_req(max_new_tokens=8192, input_len=size_full // 2)
+        aborts = []
+        req.set_finish_with_abort = aborts.append
+        scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
+            preallocator=SimpleNamespace(bind_window_tails=True, reserve=0)
+        )
+        scheduler.init_req_max_new_tokens(req)
+        self.assertEqual(aborts, [])
+        self.assertEqual(req.sampling_params.max_new_tokens, 76)
 
     def test_pd_prefill_forces_one_handoff_token(self):
         """Bug regression: a PD-prefill request whose memory budget clamps to

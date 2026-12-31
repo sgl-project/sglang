@@ -102,6 +102,43 @@ def _indexer(metadata):
 
 
 class TestGetTopkNpu(CustomTestCase):
+    def test_fp8_query_descale_keeps_token_and_head_axes(self):
+        from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_FP8
+
+        pool = _FakePool()
+        pool.indexer_quant_mode = QUANT_MODE_TOKEN_FP8
+        pool.indexer_hadamard_128 = torch.eye(128, dtype=torch.bfloat16)
+        pool.index_k_store_dtype = torch.float8_e4m3fn
+        pool.index_k_scale_dtype = torch.float32
+        pool.index_k = torch.zeros(2, 4, 1, 128, dtype=pool.index_k_store_dtype)
+        k_scale = torch.ones(2, 4, 1)
+        pool.get_index_k_scale_buffer = MagicMock(return_value=k_scale)
+        # A single head must survive removal of the trailing scale dimension.
+        query = torch.zeros(2, 1, 128, dtype=torch.bfloat16)
+        weights = torch.ones(2, 1)
+        scales = torch.tensor([0.5, 0.25])
+        metadata = _indexer(_make_metadata(pool_query_ends=torch.tensor([1, 2])))
+        indexer = MagicMock()
+        indexer.prepare_pool_key_indexer_inputs.side_effect = lambda *args: args
+        indexer.pool_key_indexer.return_value = (torch.zeros(2, 2), None)
+        indexer.pack_pool_key_indexer_indices.return_value = torch.zeros(2, 11)
+        with (
+            patch.dict(sys.modules, {"sgl_kernel_npu.operators.indexer": indexer}),
+            patch.object(dsa_mod, "get_token_to_kv_pool", return_value=pool),
+            patch.object(
+                torch.ops.npu,
+                "npu_dynamic_quant",
+                create=True,
+                return_value=(query.to(torch.float8_e4m3fn), scales),
+            ),
+        ):
+            _get_topk_npu(0, query, weights, torch.tensor([3, 4]), metadata, 8, 4)
+
+        kwargs = indexer.pool_key_indexer.call_args.kwargs
+        self.assertEqual(kwargs["quant_mode"], 0)
+        torch.testing.assert_close(kwargs["q_descale"], scales.view(2, 1))
+        self.assertIs(kwargs["k_descale"], k_scale)
+
     def test_packs_pooled_indices(self):
         metadata = _indexer(_make_metadata())
         pool = _FakePool()
@@ -159,26 +196,6 @@ class TestCompressWriteDispatch(CustomTestCase):
                 index_kpool=4,
             )
         return mtp, decode, extend
-
-    def test_target_verify_dispatches_to_mtp(self):
-        mtp, decode, extend = self._dispatch(ForwardMode.TARGET_VERIFY)
-        mtp.assert_called_once()
-        decode.assert_not_called()
-        extend.assert_not_called()
-
-    def test_draft_extend_v2_dispatches_to_mtp(self):
-        mtp, decode, extend = self._dispatch(ForwardMode.DRAFT_EXTEND_V2)
-        mtp.assert_called_once()
-
-    def test_decode_dispatches_to_decode(self):
-        mtp, decode, extend = self._dispatch(ForwardMode.DECODE)
-        decode.assert_called_once()
-        mtp.assert_not_called()
-
-    def test_extend_dispatches_to_extend(self):
-        mtp, decode, extend = self._dispatch(ForwardMode.EXTEND)
-        extend.assert_called_once()
-        decode.assert_not_called()
 
     def test_unsupported_mode_raises(self):
         with self.assertRaises(NotImplementedError):
@@ -243,7 +260,9 @@ class TestCompressWriteDecode(CustomTestCase):
         pool = _FakePool(index_page_size=32)
         metadata = _indexer(_make_metadata())
         forward_batch = _forward_batch(
-            req_pool_indices=torch.tensor([0, 1]), out_cache_loc=torch.tensor([0, 1])
+            req_pool_indices=torch.tensor([0, 1]),
+            req_pool_indices_cpu=None,
+            out_cache_loc=torch.tensor([0, 1]),
         )
         kernel = MagicMock()
         mem_cache_mod = _module(
@@ -296,65 +315,6 @@ class TestCompressWriteExtend(CustomTestCase):
         )
         return SimpleNamespace(writes=writes, tails=tails)
 
-    def test_writes_and_tail_scatter_both_run(self):
-        pool = _FakePool()
-        metadata = _indexer(_make_metadata(kpool_extend_plan=self._plan()))
-        assemble = MagicMock()
-        scatter = MagicMock()
-        mem_cache_mod = _module(
-            "sgl_kernel_npu.operators.mem_cache",
-            kpool_assemble_softmax_rotate_write_cache=assemble,
-            scatter_kpool_tail_updates=scatter,
-        )
-        with (
-            patch.dict(
-                sys.modules, {"sgl_kernel_npu.operators.mem_cache": mem_cache_mod}
-            ),
-            patch.object(dsa_mod, "get_token_to_kv_pool", MagicMock(return_value=pool)),
-        ):
-            _compress_write_extend_npu(
-                key=torch.zeros(4, 8),
-                gate_score=torch.zeros(4, 2),
-                layer_id=0,
-                metadata=metadata,
-                compress_ape=torch.zeros(8),
-            )
-        assemble.assert_called_once()
-        scatter.assert_called_once()
-        self.assertIs(assemble.call_args.kwargs["index_k_cache"], pool.index_k)
-        self.assertIs(scatter.call_args.kwargs["pool"], pool)
-
-    def test_empty_writes_and_tails_skip_kernels(self):
-        metadata = _indexer(
-            _make_metadata(
-                kpool_extend_plan=self._plan(writes_empty=True, tails_empty=True)
-            )
-        )
-        assemble = MagicMock()
-        scatter = MagicMock()
-        mem_cache_mod = _module(
-            "sgl_kernel_npu.operators.mem_cache",
-            kpool_assemble_softmax_rotate_write_cache=assemble,
-            scatter_kpool_tail_updates=scatter,
-        )
-        with (
-            patch.dict(
-                sys.modules, {"sgl_kernel_npu.operators.mem_cache": mem_cache_mod}
-            ),
-            patch.object(
-                dsa_mod, "get_token_to_kv_pool", MagicMock(return_value=_FakePool())
-            ),
-        ):
-            _compress_write_extend_npu(
-                key=torch.zeros(4, 8),
-                gate_score=torch.zeros(4, 2),
-                layer_id=0,
-                metadata=metadata,
-                compress_ape=torch.zeros(8),
-            )
-        assemble.assert_not_called()
-        scatter.assert_not_called()
-
     def test_missing_plan_raises(self):
         with (
             patch.object(
@@ -383,7 +343,10 @@ def _make_backend(*, kpool=1, page_size=128, drafts=3, step=0, table_rows=8):
             table_rows, 64
         )
     )
+    backend.req_to_token = backend.req_to_token_pool.req_to_token
     backend.token_to_kv_pool = SimpleNamespace(index_page_size=64)
+    backend.graph_mode = False
+    backend.graph_metadata = {}
     # The base __init__ sizes this from the request table width.
     backend.max_kv_len = backend.req_to_token_pool.req_to_token.shape[1]
     return backend
@@ -393,10 +356,13 @@ def _make_forward_batch(mode, **overrides) -> Any:
     forward_batch = SimpleNamespace(
         batch_size=2,
         req_pool_indices=torch.tensor([0, 1]),
+        req_pool_indices_cpu=None,
         forward_mode=mode,
         seq_lens=torch.tensor([4, 5], dtype=torch.int32),
         seq_lens_cpu=torch.tensor([4, 5]),
         extend_seq_lens=torch.tensor([4, 1]),
+        extend_seq_lens_cpu=None,
+        extend_prefix_lens_cpu=None,
         spec_info=None,
         out_cache_loc=torch.tensor([0, 1]),
         actual_forward_mode=mode,
@@ -409,13 +375,23 @@ def _make_forward_batch(mode, **overrides) -> Any:
 
 
 class TestInit(CustomTestCase):
-    def _build(self, page_size, kpool):
+    def _build(
+        self,
+        page_size,
+        kpool,
+        *,
+        dsa_dcp_target=False,
+        use_fias_v2_bsnd=False,
+    ):
         model_runner: Any = SimpleNamespace(
             model_config=SimpleNamespace(hf_config=SimpleNamespace(index_kpool=kpool))
         )
 
         def _base_init(self, model_runner, speculative_step_id=0):
             self.page_size = page_size
+            self.dsa_dcp_target = dsa_dcp_target
+            self.use_fias_v2_bsnd = use_fias_v2_bsnd
+            self.needs_cpu_seq_lens = True
 
         with patch.object(AscendAttnBackend, "__init__", _base_init):
             return AscendDSAAttnBackend(model_runner)
@@ -424,16 +400,34 @@ class TestInit(CustomTestCase):
         backend = self._build(page_size=128, kpool=1)
         self.assertEqual(backend.page_size, 128)
         self.assertEqual(backend.dsa_index_kpool, 1)
-        self.assertTrue(backend.needs_cpu_seq_lens)
+        self.assertFalse(backend.needs_cpu_seq_lens)
 
     def test_kpool_divides_page_size(self):
         backend = self._build(page_size=128, kpool=4)
         self.assertEqual(backend.page_size, 32)
         self.assertEqual(backend.dsa_index_kpool, 4)
+        self.assertFalse(backend.needs_cpu_seq_lens)
 
     def test_kpool_must_divide_page_size(self):
         with self.assertRaises(AssertionError):
             self._build(page_size=100, kpool=3)
+
+    def test_dspark_fias_flag_allows_init_and_rejects_dense_mtp(self):
+        backend = self._build(page_size=128, kpool=4, use_fias_v2_bsnd=True)
+        self.assertFalse(backend.needs_cpu_seq_lens)
+        with self.assertRaises(NotImplementedError):
+            backend.forward_mtp(
+                None,
+                None,
+                None,
+                None,
+                _forward_batch(),
+                save_kv_cache=False,
+            )
+
+    def test_dcp_target_rejected(self):
+        with self.assertRaises(NotImplementedError):
+            self._build(page_size=128, kpool=4, dsa_dcp_target=True)
 
 
 class TestMetadataDataclasses(CustomTestCase):
@@ -487,83 +481,103 @@ class TestMetadataDataclasses(CustomTestCase):
 
 class TestQueryLensDevice(CustomTestCase):
     def setUp(self):
-        self.backend = _make_backend(drafts=3)
+        self.backend = _make_backend(kpool=4, page_size=4, drafts=3)
+
+    def _query_ends(self, forward_batch):
+        with (
+            patch.object(
+                dsa_mod,
+                "init_kpool_extend_metadata",
+                MagicMock(return_value=SimpleNamespace(kpool_extend_plan="ext")),
+            ),
+            patch.object(
+                dsa_mod,
+                "init_kpool_write_plan_capture",
+                MagicMock(return_value=SimpleNamespace(kpool_write_plan="wr")),
+            ),
+            patch.object(dsa_mod, "update_kpool_write_plan"),
+        ):
+            self.backend.init_forward_metadata(forward_batch)
+        return self.backend.forward_metadata.pool_query_ends
 
     def test_target_verify(self):
-        lens = self.backend._query_lens_device(
-            _make_forward_batch(ForwardMode.TARGET_VERIFY)
-        )
-        self.assertTrue(torch.equal(lens, torch.tensor([3, 3], dtype=torch.int32)))
+        ends = self._query_ends(_make_forward_batch(ForwardMode.TARGET_VERIFY))
+        self.assertTrue(torch.equal(ends, torch.tensor([3, 6], dtype=torch.int64)))
 
     def test_draft_extend_v2(self):
-        lens = self.backend._query_lens_device(
-            _make_forward_batch(ForwardMode.DRAFT_EXTEND_V2)
+        ends = self._query_ends(
+            _make_forward_batch(
+                ForwardMode.DRAFT_EXTEND_V2,
+                spec_info=SimpleNamespace(
+                    num_accept_tokens=torch.tensor([3, 2], dtype=torch.int32)
+                ),
+            )
         )
-        self.assertTrue(torch.equal(lens, torch.tensor([3, 3], dtype=torch.int32)))
+        self.assertTrue(torch.equal(ends, torch.tensor([3, 6], dtype=torch.int64)))
 
     def test_extend_uses_extend_seq_lens(self):
-        lens = self.backend._query_lens_device(_make_forward_batch(ForwardMode.EXTEND))
-        self.assertTrue(torch.equal(lens, torch.tensor([4, 1], dtype=torch.int32)))
+        ends = self._query_ends(_make_forward_batch(ForwardMode.EXTEND))
+        self.assertTrue(torch.equal(ends, torch.tensor([4, 5], dtype=torch.int64)))
 
     def test_decode_is_one_per_request(self):
-        lens = self.backend._query_lens_device(_make_forward_batch(ForwardMode.DECODE))
-        self.assertTrue(torch.equal(lens, torch.tensor([1, 1], dtype=torch.int32)))
+        ends = self._query_ends(_make_forward_batch(ForwardMode.DECODE))
+        self.assertTrue(torch.equal(ends, torch.tensor([1, 2], dtype=torch.int64)))
 
     def test_decode_with_padding_zeroes_tail(self):
-        lens = self.backend._query_lens_device(
-            _make_forward_batch(ForwardMode.DECODE, num_padding=1)
-        )
-        self.assertTrue(torch.equal(lens, torch.tensor([1, 0], dtype=torch.int32)))
+        ends = self._query_ends(_make_forward_batch(ForwardMode.DECODE, num_padding=1))
+        self.assertTrue(torch.equal(ends, torch.tensor([1, 1], dtype=torch.int64)))
 
     def test_idle_zeroes_all_rows(self):
-        lens = self.backend._query_lens_device(
+        ends = self._query_ends(
             _make_forward_batch(ForwardMode.IDLE, actual_forward_mode=ForwardMode.IDLE)
         )
-        self.assertTrue(torch.equal(lens, torch.tensor([0, 0], dtype=torch.int32)))
+        self.assertTrue(torch.equal(ends, torch.tensor([0, 0], dtype=torch.int64)))
 
 
 class TestCacheLensAndMaxKvLen(CustomTestCase):
     def setUp(self):
-        self.backend = _make_backend(drafts=3, step=1)
+        self.backend = _make_backend(kpool=1, page_size=1, drafts=3, step=1)
 
     def test_target_verify_adds_draft_tokens(self):
         forward_batch = _make_forward_batch(ForwardMode.TARGET_VERIFY)
+        self.backend.init_forward_metadata(forward_batch)
+        metadata = self.backend.forward_metadata
         self.assertTrue(
             torch.equal(
-                self.backend._cache_lens_device(forward_batch),
-                torch.tensor([7, 8], dtype=torch.int32),
+                metadata.cache_lens_int32, torch.tensor([7, 8], dtype=torch.int32)
             )
         )
-        self.assertEqual(self.backend._batch_max_kv_len(forward_batch), 8)
+        self.assertEqual(metadata.real_page_table.shape[1], 8)
 
     def test_decode_with_spec_info_adds_step(self):
         forward_batch = _make_forward_batch(
             ForwardMode.DECODE, spec_info=SimpleNamespace()
         )
+        self.backend.init_forward_metadata(forward_batch)
+        metadata = self.backend.forward_metadata
         self.assertTrue(
             torch.equal(
-                self.backend._cache_lens_device(forward_batch),
-                torch.tensor([6, 7], dtype=torch.int32),
+                metadata.cache_lens_int32, torch.tensor([6, 7], dtype=torch.int32)
             )
         )
-        self.assertEqual(self.backend._batch_max_kv_len(forward_batch), 7)
+        self.assertEqual(metadata.real_page_table.shape[1], 7)
 
     def test_plain_decode_passes_through(self):
         forward_batch = _make_forward_batch(ForwardMode.DECODE)
+        self.backend.init_forward_metadata(forward_batch)
+        metadata = self.backend.forward_metadata
         self.assertTrue(
             torch.equal(
-                self.backend._cache_lens_device(forward_batch),
-                torch.tensor([4, 5], dtype=torch.int32),
+                metadata.cache_lens_int32, torch.tensor([4, 5], dtype=torch.int32)
             )
         )
-        self.assertEqual(self.backend._batch_max_kv_len(forward_batch), 5)
+        self.assertEqual(metadata.real_page_table.shape[1], 5)
 
 
 class TestInitializeDsaMetadata(CustomTestCase):
     def test_kpool_one_decode_sets_page_table_only(self):
         backend = _make_backend(kpool=1, page_size=1)
-        backend.forward_metadata = AscendDSAForwardMetadata(page_size=1)
-        backend._initialize_dsa_metadata(_make_forward_batch(ForwardMode.DECODE))
+        backend.init_forward_metadata(_make_forward_batch(ForwardMode.DECODE))
 
         metadata = backend.forward_metadata
         self.assertIsNotNone(metadata.cache_lens_int32)
@@ -580,23 +594,61 @@ class TestInitializeDsaMetadata(CustomTestCase):
 
     def test_capture_allocates_padded_page_table(self):
         backend = _make_backend(kpool=1, page_size=1)
-        backend.forward_metadata = AscendDSAForwardMetadata(page_size=1)
-        backend._initialize_dsa_metadata(
-            _make_forward_batch(ForwardMode.DECODE), capture=True
+        backend.graph_metadata["block_tables"] = torch.full(
+            (8, 64), -99, dtype=torch.int32
         )
-        # max_num_pages grows to the full request table width.
+        backend.init_forward_metadata_out_graph(
+            _make_forward_batch(ForwardMode.DECODE), in_capture=True
+        )
         metadata = backend.forward_metadata
-        self.assertIsNotNone(metadata.real_page_table)
-        self.assertEqual(metadata.real_page_table.shape, (2, 64))
+        self.assertTrue(backend.graph_mode)
+        self.assertIs(backend.graph_metadata[2], metadata)
+        self.assertIs(metadata.real_page_table, metadata.block_tables)
+        self.assertEqual(metadata.block_tables.shape, (2, 64))
+        self.assertTrue(
+            torch.equal(
+                metadata.block_tables[:, :5],
+                backend.req_to_token[:2, :5],
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                metadata.block_tables[:, 5:],
+                torch.zeros(2, 59, dtype=torch.int32),
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                metadata.actual_seq_lengths_q,
+                torch.tensor([1, 2], dtype=torch.int32),
+            )
+        )
+        self.assertIs(metadata.seq_lens, metadata.cache_lens_int32)
+
+    def test_mirrorless_uses_max_seq_len_host_bound(self):
+        backend = _make_backend(kpool=1, page_size=1)
+        backend.init_forward_metadata(
+            _make_forward_batch(
+                ForwardMode.DECODE,
+                seq_lens_cpu=None,
+                max_seq_len_host=6,
+            )
+        )
+        metadata = backend.forward_metadata
+        self.assertEqual(metadata.real_page_table.shape, (2, 6))
+        self.assertTrue(
+            torch.equal(
+                metadata.cache_lens_int32, torch.tensor([4, 5], dtype=torch.int32)
+            )
+        )
 
     def test_extend_builds_kpool_extend_plan(self):
         backend = _make_backend(kpool=4, page_size=4)
-        backend.forward_metadata = AscendDSAForwardMetadata(page_size=4)
         plan = SimpleNamespace(kpool_extend_plan="extend_plan")
         with patch.object(
             dsa_mod, "init_kpool_extend_metadata", MagicMock(return_value=plan)
         ) as build:
-            backend._initialize_dsa_metadata(_make_forward_batch(ForwardMode.EXTEND))
+            backend.init_forward_metadata(_make_forward_batch(ForwardMode.EXTEND))
 
         metadata = backend.forward_metadata
         self.assertEqual(metadata.kpool_extend_plan, "extend_plan")
@@ -622,53 +674,34 @@ class TestInitializeDsaMetadata(CustomTestCase):
 
     def test_target_verify_builds_write_plan_and_updates_mtp(self):
         backend = _make_backend(kpool=4, page_size=4)
-        backend.forward_metadata = AscendDSAForwardMetadata(page_size=4)
         plan = SimpleNamespace(kpool_write_plan="write_plan")
-        backend._mtp_update_metadata = MagicMock()
-        with patch.object(
-            dsa_mod, "init_kpool_write_plan_capture", MagicMock(return_value=plan)
-        ) as build:
-            backend._initialize_dsa_metadata(
+        with (
+            patch.object(
+                dsa_mod, "init_kpool_write_plan_capture", MagicMock(return_value=plan)
+            ) as build,
+            patch.object(dsa_mod, "update_kpool_write_plan") as update,
+        ):
+            backend.init_forward_metadata(
                 _make_forward_batch(ForwardMode.TARGET_VERIFY)
             )
         self.assertEqual(backend.forward_metadata.kpool_write_plan, "write_plan")
         self.assertFalse(build.call_args.kwargs["is_v2"])
-        backend._mtp_update_metadata.assert_called_once()
-
-    def test_draft_extend_v2_marks_v2(self):
-        backend = _make_backend(kpool=4, page_size=4)
-        backend.forward_metadata = AscendDSAForwardMetadata(page_size=4)
-        backend._mtp_update_metadata = MagicMock()
-        with patch.object(
-            dsa_mod,
-            "init_kpool_write_plan_capture",
-            MagicMock(return_value=SimpleNamespace(kpool_write_plan="p")),
-        ) as build:
-            backend._initialize_dsa_metadata(
-                _make_forward_batch(ForwardMode.DRAFT_EXTEND_V2)
-            )
-        self.assertTrue(build.call_args.kwargs["is_v2"])
-
-    def test_decode_with_kpool_skips_write_plans(self):
-        backend = _make_backend(kpool=4, page_size=4)
-        backend.forward_metadata = AscendDSAForwardMetadata(page_size=4)
-        backend._mtp_update_metadata = MagicMock()
-        with (
-            patch.object(dsa_mod, "init_kpool_extend_metadata") as extend_build,
-            patch.object(dsa_mod, "init_kpool_write_plan_capture") as write_build,
-        ):
-            backend._initialize_dsa_metadata(_make_forward_batch(ForwardMode.DECODE))
-        extend_build.assert_not_called()
-        write_build.assert_not_called()
-        backend._mtp_update_metadata.assert_not_called()
+        update.assert_called_once()
 
 
 class TestReplayDsaMetadata(CustomTestCase):
-    def _captured_metadata(self, kpool):
+    def _captured_metadata(self, query_ends=None):
+        block_tables = torch.zeros(2, 8, dtype=torch.int32)
         return AscendDSAForwardMetadata(
             page_size=1,
+            block_tables=block_tables,
             cache_lens_int32=torch.zeros(2, dtype=torch.int32),
-            real_page_table=torch.zeros(2, 8, dtype=torch.int32),
+            actual_seq_lengths_q=(
+                query_ends
+                if query_ends is not None
+                else torch.tensor([1, 2], dtype=torch.int32)
+            ),
+            real_page_table=block_tables,
             pool_query_ends=torch.zeros(2, dtype=torch.int64),
             pool_key_lens=torch.zeros(2, dtype=torch.int64),
             pool_tail_lens=torch.zeros(2, dtype=torch.int64),
@@ -677,9 +710,12 @@ class TestReplayDsaMetadata(CustomTestCase):
 
     def test_replay_refreshes_core_metadata(self):
         backend = _make_backend(kpool=1, page_size=1)
-        backend.forward_metadata = self._captured_metadata(kpool=1)
-        backend._replay_dsa_metadata(_make_forward_batch(ForwardMode.DECODE))
-        metadata = backend.forward_metadata
+        metadata = self._captured_metadata()
+        backend.forward_metadata = metadata
+        backend.graph_mode = True
+        backend._update_dsa_metadata(
+            _make_forward_batch(ForwardMode.DECODE), metadata, in_capture=False
+        )
         self.assertIsInstance(metadata, AscendDSAForwardMetadata)
         self.assertIsNotNone(metadata.cache_lens_int32)
         self.assertTrue(
@@ -691,11 +727,18 @@ class TestReplayDsaMetadata(CustomTestCase):
 
     def test_replay_refreshes_pool_metadata_for_target_verify(self):
         backend = _make_backend(kpool=4, page_size=1)
-        backend.forward_metadata = self._captured_metadata(kpool=4)
-        backend._mtp_update_metadata = MagicMock()
-        backend._replay_dsa_metadata(_make_forward_batch(ForwardMode.TARGET_VERIFY))
+        metadata = self._captured_metadata(
+            query_ends=torch.tensor([3, 6], dtype=torch.int32)
+        )
+        backend.forward_metadata = metadata
+        backend.graph_mode = True
+        with patch.object(dsa_mod, "update_kpool_write_plan") as update:
+            backend._update_dsa_metadata(
+                _make_forward_batch(ForwardMode.TARGET_VERIFY),
+                metadata,
+                in_capture=False,
+            )
         # cache_lens [4, 5] + 3 draft tokens -> [7, 8] // 4 -> [1, 2].
-        metadata = backend.forward_metadata
         self.assertIsInstance(metadata, AscendDSAForwardMetadata)
         self.assertIsNotNone(metadata.pool_key_lens)
         self.assertTrue(
@@ -704,24 +747,36 @@ class TestReplayDsaMetadata(CustomTestCase):
                 torch.tensor([1, 2], dtype=torch.int64),
             )
         )
-        backend._mtp_update_metadata.assert_called_once()
-
-    def test_replay_extend_skips_mtp_update(self):
-        backend = _make_backend(kpool=4, page_size=1)
-        backend.forward_metadata = self._captured_metadata(kpool=4)
-        backend._mtp_update_metadata = MagicMock()
-        backend._replay_dsa_metadata(_make_forward_batch(ForwardMode.EXTEND))
-        backend._mtp_update_metadata.assert_not_called()
+        update.assert_called_once()
 
 
 class TestMtpUpdateMetadata(CustomTestCase):
     def test_target_verify_write_start_is_seq_len(self):
         backend = _make_backend(kpool=4, page_size=4, drafts=3)
-        backend.forward_metadata = AscendDSAForwardMetadata(
+        metadata = AscendDSAForwardMetadata(
             page_size=4, real_page_table=torch.zeros(2, 2, dtype=torch.int32)
         )
-        with patch.object(dsa_mod, "update_kpool_write_plan") as update:
-            backend._mtp_update_metadata(_make_forward_batch(ForwardMode.TARGET_VERIFY))
+        forward_batch = _make_forward_batch(ForwardMode.TARGET_VERIFY)
+        metadata.cache_lens_int32 = forward_batch.seq_lens + 3
+        with (
+            patch.object(
+                dsa_mod,
+                "init_kpool_write_plan_capture",
+                MagicMock(return_value=SimpleNamespace(kpool_write_plan="p")),
+            ),
+            patch.object(dsa_mod, "update_kpool_write_plan") as update,
+        ):
+            backend._update_kpool_metadata(
+                forward_batch,
+                metadata,
+                torch.tensor([3, 6], dtype=torch.int32),
+                forward_batch.seq_lens,
+                width=3,
+                is_prefill=False,
+                is_verify=True,
+                is_draft_extend=False,
+                in_capture=False,
+            )
         kwargs = update.call_args.kwargs
         self.assertTrue(
             torch.equal(kwargs["write_start"], torch.tensor([4, 5], dtype=torch.int32))
@@ -730,7 +785,7 @@ class TestMtpUpdateMetadata(CustomTestCase):
 
     def test_draft_extend_v2_shifts_write_start_and_passes_accepts(self):
         backend = _make_backend(kpool=4, page_size=4, drafts=3)
-        backend.forward_metadata = AscendDSAForwardMetadata(
+        metadata = AscendDSAForwardMetadata(
             page_size=4, real_page_table=torch.zeros(2, 2, dtype=torch.int32)
         )
         accepts = torch.tensor([3, 2], dtype=torch.int32)
@@ -738,8 +793,26 @@ class TestMtpUpdateMetadata(CustomTestCase):
             ForwardMode.DRAFT_EXTEND_V2,
             spec_info=SimpleNamespace(num_accept_tokens=accepts),
         )
-        with patch.object(dsa_mod, "update_kpool_write_plan") as update:
-            backend._mtp_update_metadata(forward_batch)
+        metadata.cache_lens_int32 = forward_batch.seq_lens
+        with (
+            patch.object(
+                dsa_mod,
+                "init_kpool_write_plan_capture",
+                MagicMock(return_value=SimpleNamespace(kpool_write_plan="p")),
+            ),
+            patch.object(dsa_mod, "update_kpool_write_plan") as update,
+        ):
+            backend._update_kpool_metadata(
+                forward_batch,
+                metadata,
+                torch.tensor([3, 6], dtype=torch.int32),
+                forward_batch.seq_lens,
+                width=3,
+                is_prefill=False,
+                is_verify=False,
+                is_draft_extend=True,
+                in_capture=False,
+            )
         kwargs = update.call_args.kwargs
         self.assertTrue(
             torch.equal(kwargs["write_start"], torch.tensor([1, 2], dtype=torch.int32))
@@ -748,51 +821,18 @@ class TestMtpUpdateMetadata(CustomTestCase):
 
 
 class TestInitAndGetIndexer(CustomTestCase):
-    def test_eager_init_delegates_to_base_then_initializes(self):
-        backend = _make_backend()
-        backend._initialize_dsa_metadata = MagicMock()
-        with patch.object(AscendAttnBackend, "init_forward_metadata") as base:
-            backend.init_forward_metadata(_make_forward_batch(ForwardMode.DECODE))
-        base.assert_called_once()
-        backend._initialize_dsa_metadata.assert_called_once()
-
-    def test_out_graph_capture_initializes(self):
-        backend = _make_backend()
-        backend._initialize_dsa_metadata = MagicMock()
-        backend._replay_dsa_metadata = MagicMock()
-        with patch.object(AscendAttnBackend, "init_forward_metadata_out_graph") as base:
-            backend.init_forward_metadata_out_graph(
-                _make_forward_batch(ForwardMode.DECODE), in_capture=True
-            )
-        base.assert_called_once()
-        self.assertTrue(backend._initialize_dsa_metadata.call_args.kwargs["capture"])
-        backend._replay_dsa_metadata.assert_not_called()
-
-    def test_out_graph_replay_calls_replay(self):
-        backend = _make_backend()
-        backend._initialize_dsa_metadata = MagicMock()
-        backend._replay_dsa_metadata = MagicMock()
-        with patch.object(AscendAttnBackend, "init_forward_metadata_out_graph"):
-            backend.init_forward_metadata_out_graph(
-                _make_forward_batch(ForwardMode.DECODE), in_capture=False
-            )
-        backend._replay_dsa_metadata.assert_called_once()
-        backend._initialize_dsa_metadata.assert_not_called()
-
     def test_cuda_graph_metadata_clones_seq_lens(self):
-        backend = _make_backend()
-        base_metadata = AscendDSAForwardMetadata(page_size=1)
+        backend = _make_backend(kpool=1, page_size=1)
+        backend.graph_metadata["block_tables"] = torch.zeros(8, 8, dtype=torch.int32)
         seq_lens = torch.tensor([4, 5], dtype=torch.int32)
-        with patch.object(
-            AscendAttnBackend,
-            "_init_cuda_graph_metadata",
-            MagicMock(return_value=base_metadata),
-        ):
-            metadata = backend._init_cuda_graph_metadata(
-                2, ForwardMode.DECODE, seq_lens
-            )
-        self.assertIs(metadata, base_metadata)
+        backend.init_forward_metadata_out_graph(
+            _make_forward_batch(ForwardMode.DECODE, seq_lens=seq_lens),
+            in_capture=True,
+        )
+        metadata = backend.forward_metadata
+        self.assertIs(metadata, backend.graph_metadata[2])
         self.assertIsNotNone(metadata.seq_lens)
+        self.assertIs(metadata.seq_lens, metadata.cache_lens_int32)
         self.assertTrue(torch.equal(metadata.seq_lens, seq_lens))
         self.assertIsNot(metadata.seq_lens, seq_lens)
 
