@@ -716,6 +716,8 @@ def _deferring_queue(decode_reqs):
         enable_hisparse=False,
         enable_lora=False,
         enable_decode_hicache=False,
+        # No local prefill: an auto-created MagicMock queue would read truthy.
+        disagg_decode_prebuilt_queue=None,
     )
     queue.scheduler.running_batch.reqs = []
     queue.preallocator = DecodePreallocator(
@@ -1285,6 +1287,7 @@ class TestDecodePreallocReclaim(CustomTestCase):
                     running_batch=SimpleNamespace(reqs=[]),
                     waiting_queue=[],
                     last_batch=None,
+                    disagg_decode_prebuilt_queue=None,
                     enable_hisparse=False,
                     tp_worker=SimpleNamespace(is_hybrid_swa=False),
                 )

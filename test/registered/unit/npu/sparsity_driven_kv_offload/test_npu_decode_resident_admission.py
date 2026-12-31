@@ -34,6 +34,7 @@ class TestDecodeResidentAdmission(CustomTestCase):
                 scheduler = SchedulerDisaggregationDecodeMixin()
                 scheduler.scheduler_stage_metrics = None
                 scheduler.chunked_req = None
+                scheduler.disagg_decode_prebuilt_queue = None
                 scheduler.enable_hisparse = False
                 scheduler.get_new_prebuilt_batch = Mock(return_value=prebuilt)
                 scheduler.batch_result_processor = Mock()

@@ -51,6 +51,7 @@ _VALID = dict(
     prefill_graph_max_tokens=16384,
     chunked_prefill_size=16384,
     max_prefill_buffer_tokens=16384,
+    decode_only=False,
 )
 
 
@@ -199,8 +200,15 @@ class TestAutoKVSizingDecision(CustomTestCase):
         no_prefill = dict(prefill_graph_backend=Backend.DISABLED, **on)
         self.assertTrue(_decide(disaggregation_mode="prefill", **no_decode).active)
         self.assertFalse(_decide(disaggregation_mode="prefill", **no_prefill).active)
-        self.assertTrue(_decide(disaggregation_mode="decode", **no_prefill).active)
-        self.assertFalse(_decide(disaggregation_mode="decode", **no_decode).active)
+        decode = dict(disaggregation_mode="decode", decode_only=True)
+        self.assertTrue(_decide(**decode, **no_prefill).active)
+        self.assertFalse(_decide(**decode, **no_decode).active)
+        # A decode server that prefills locally needs prefill graphs too.
+        self.assertFalse(
+            _decide(
+                disaggregation_mode="decode", decode_only=False, **no_prefill
+            ).active
+        )
 
     def test_disabled_prefill_graphs_suggest_breakable_capture(self):
         decision = _decide(

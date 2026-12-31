@@ -323,6 +323,8 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         scheduler.enable_lora = False
         scheduler.waiting_queue = []
         scheduler.last_batch = None
+        # No local prefill: an auto-created MagicMock queue would read truthy.
+        scheduler.disagg_decode_prebuilt_queue = None
         scheduler.output_streamer = MagicMock()
         queue.scheduler = scheduler
         queue.request_retirer = leaving_retirer()

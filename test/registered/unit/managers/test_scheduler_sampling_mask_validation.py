@@ -181,7 +181,9 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
             with self.subTest(mode=mode, host=host, spec=spec, params=params):
                 message = validate_sampling_mask_request(
                     SimpleNamespace(
-                        bootstrap_host=host, sampling_params=SamplingParams(**params)
+                        bootstrap_host=host,
+                        disagg_local_prefill=False,
+                        sampling_params=SamplingParams(**params),
                     ),
                     max_tokens=64,
                     spec_algorithm=spec,
@@ -197,6 +199,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         enter_scope(self, published_topology())
         req = SimpleNamespace(
             bootstrap_host=None,
+            disagg_local_prefill=False,
             return_sampling_mask=True,
             sampling_params=SamplingParams(top_p=0.7),
         )
