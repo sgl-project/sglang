@@ -236,12 +236,7 @@ def rotate_hidden_for_eager_sampling_head(
     sampling_lm_head,
 ) -> torch.Tensor:
     """Rotate hidden states only when eager sampling borrows the target head."""
-    draft_config = getattr(draft_model, "draft_config", None)
-    if (
-        not getattr(draft_config, "has_own_lm_head", False)
-        and lm_head is sampling_lm_head
-        and hasattr(draft_model, "rotate_hidden_for_target_lm_head")
-    ):
+    if not draft_model.draft_config.has_own_lm_head and lm_head is sampling_lm_head:
         return draft_model.rotate_hidden_for_target_lm_head(hidden_states)
     return hidden_states
 
@@ -258,7 +253,7 @@ def build_draft_noise_embedding(
     """Assemble draft noise embeddings while keeping standalone masks in target space under QuaRot."""
     bs = int(block_ids.shape[0])
     draft_ids = block_ids[:, :draft_block_size]
-    draft_mask_embedding = getattr(draft_model, "mask_embedding", None)
+    draft_mask_embedding = draft_model.mask_embedding
     if draft_mask_embedding is not None:
         anchor_ids = block_ids[:, :1]
         if full_embed_gpu is not None:
@@ -268,9 +263,7 @@ def build_draft_noise_embedding(
         if noise_embed_scale != 1.0:
             anchor_embed = anchor_embed * noise_embed_scale
         mask_vec = draft_mask_embedding.to(anchor_embed.dtype)
-        if getattr(draft_model, "embed_tokens", None) is None and hasattr(
-            draft_model, "rotate_hidden_for_target_lm_head"
-        ):
+        if draft_model.embed_tokens is None:
             mask_vec = draft_model.rotate_hidden_for_target_lm_head(
                 mask_vec.unsqueeze(0)
             )
@@ -865,12 +858,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 validate_dflash_quarot_draft_loader,
             )
 
-            target_load_config = getattr(
-                target_worker.model_runner, "load_config", None
-            )
-            download_dir = getattr(target_load_config, "download_dir", None)
+            download_dir = target_worker.model_runner.load_config.download_dir
             if download_dir is None:
-                download_dir = getattr(server_args, "download_dir", None)
+                download_dir = server_args.download_dir
             quarot_config = build_dflash_quarot_config(
                 device=self.device,
                 mode=quarot_mode,
@@ -2024,7 +2014,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             # states.  QuaRot is only needed when this sampler borrows the
             # target head, whose input space is rotated.
             quarot_q=(
-                getattr(self.draft_model, "_quarot_q", None)
+                self.draft_model._quarot_q
                 if not self.draft_model.draft_config.has_own_lm_head
                 else None
             ),
@@ -2449,10 +2439,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         token_id = self._mask_token_id
-        if hasattr(self.draft_model, "rotate_hidden_for_target_lm_head"):
-            embedding_tensor = self.draft_model.rotate_hidden_for_target_lm_head(
-                embedding_tensor.to(embed_module.weight.dtype)
-            )
+        embedding_tensor = self.draft_model.rotate_hidden_for_target_lm_head(
+            embedding_tensor.to(embed_module.weight.dtype)
+        )
         shard_indices = getattr(embed_module, "shard_indices", None)
         with torch.no_grad():
             if shard_indices is not None:

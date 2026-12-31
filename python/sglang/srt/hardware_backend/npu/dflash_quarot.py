@@ -23,6 +23,7 @@ import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import Enum
 from pathlib import Path
 from typing import Optional
 
@@ -97,7 +98,7 @@ def validate_dflash_quarot_draft_loader(
             "DFlashDraftModel.load_weights()."
         )
 
-    normalized = getattr(load_format, "value", load_format)
+    normalized = load_format.value if isinstance(load_format, Enum) else load_format
     normalized = "auto" if normalized is None else str(normalized).lower()
     if normalized not in _DRAFT_LOAD_FORMATS_CALLING_LOAD_WEIGHTS:
         supported = ", ".join(sorted(_DRAFT_LOAD_FORMATS_CALLING_LOAD_WEIGHTS))
@@ -168,7 +169,7 @@ def _is_hf_hub_offline_or_readonly() -> bool:
     try:
         import huggingface_hub.constants as hf_constants
 
-        if bool(getattr(hf_constants, "HF_HUB_OFFLINE", False)):
+        if bool(hf_constants.HF_HUB_OFFLINE):
             return True
     except Exception:
         pass
@@ -720,12 +721,12 @@ def fold_dflash_quarot_fc(
 def log_dflash_quarot_runtime_status(
     *, mode: Optional[str], draft_model
 ) -> None:
-    config = getattr(draft_model, "_dflash_quarot_config", None)
+    config = draft_model._dflash_quarot_config
     enabled = config is not None
     logger.info(
         "DFlash QuaRot runtime: mode=%s enabled=%s q_path=%s has_runtime_q=%s",
         mode,
         enabled,
         config.rotation_path if enabled else None,
-        getattr(draft_model, "_quarot_q", None) is not None,
+        draft_model._buffers.get("_quarot_q") is not None,
     )

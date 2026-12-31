@@ -1338,6 +1338,8 @@ class DFlashDraftModel(nn.Module):
     token_shards_context_fc = False
     _embed_cast_dtype: Optional[torch.dtype] = None
     _checkpoint_loaded = False
+    _dflash_quarot_config = None
+    _fc_is_quantized = False
     mask_embedding: Optional[nn.Parameter]
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
@@ -1757,7 +1759,7 @@ class DFlashDraftModel(nn.Module):
 
     def unrotate_target_embeds(self, embeds: torch.Tensor) -> torch.Tensor:
         """Map borrowed target QuaRot embeddings (e @ Q) back into draft space (e)."""
-        q = getattr(self, "_quarot_q", None)
+        q = self._buffers.get("_quarot_q")
         if q is None:
             return embeds
         if q.dtype != embeds.dtype:
@@ -1766,7 +1768,7 @@ class DFlashDraftModel(nn.Module):
 
     def rotate_hidden_for_target_lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
         """Map unrotated draft hidden states into the rotated target lm_head space (h @ Q)."""
-        q = getattr(self, "_quarot_q", None)
+        q = self._buffers.get("_quarot_q")
         if q is None:
             return hidden
         if q.dtype != hidden.dtype:
@@ -1797,7 +1799,7 @@ class DFlashDraftModel(nn.Module):
                 )
         if (
             not used_own_embed
-            and getattr(self, "_quarot_q", None) is not None
+            and self._buffers.get("_quarot_q") is not None
             and self.embed_tokens is None
         ):
             input_embeds = self.unrotate_target_embeds(input_embeds)
@@ -1971,10 +1973,10 @@ class DFlashDraftModel(nn.Module):
                             f"(num_context_features={self.num_context_features}, target_hidden_size={self.target_hidden_size}), "
                             f"but got {loaded_shape} for weight '{name}'."
                         )
-                    quarot_config = getattr(self, "_dflash_quarot_config", None)
+                    quarot_config = self._dflash_quarot_config
                     if quarot_config is not None:
                         if (
-                            getattr(self, "_fc_is_quantized", False)
+                            self._fc_is_quantized
                             or not loaded_weight.is_floating_point()
                         ):
                             if quarot_config.mode == "on":
@@ -2114,13 +2116,10 @@ class DFlashDraftModel(nn.Module):
 
     def post_load_weights(self) -> None:
         """Loaders that bypass load_weights call this directly."""
-        quarot_config = getattr(self, "_dflash_quarot_config", None)
+        quarot_config = self._dflash_quarot_config
         if quarot_config is not None:
             fc_weight = self.fc.weight
-            if (
-                getattr(self, "_fc_is_quantized", False)
-                or not fc_weight.is_floating_point()
-            ):
+            if self._fc_is_quantized or not fc_weight.is_floating_point():
                 if quarot_config.mode == "on":
                     raise ValueError(
                         "DFlash QuaRot correction does not support quantized "
@@ -2143,7 +2142,7 @@ class DFlashDraftModel(nn.Module):
                     device=fc_weight.device,
                     dtype=fc_weight.dtype,
                 )
-                existing_q = getattr(self, "_quarot_q", None)
+                existing_q = self._buffers.get("_quarot_q")
                 if (
                     existing_q is not None
                     and existing_q.shape == loaded_q.shape
@@ -2643,8 +2642,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
-        rotate_fn = getattr(self, "rotate_hidden_for_target_lm_head", None)
-        lm_hidden = rotate_fn(hidden) if rotate_fn is not None else hidden
+        lm_hidden = self.rotate_hidden_for_target_lm_head(hidden)
         if self.hot_head_weight is not None:
             w = self.hot_head_weight
             h = lm_hidden.to(w.dtype)
