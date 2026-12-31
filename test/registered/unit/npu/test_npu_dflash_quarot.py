@@ -1014,6 +1014,31 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                         target_model=target_model,
                     )
 
+    def test_post_load_weights_preserves_quarot_buffer_storage_in_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h = 16
+            q1 = _random_orthogonal(h, seed=101)
+            q2 = _random_orthogonal(h, seed=202)
+            q_path = Path(tmp) / "quarot.safetensors"
+            save_file({"global_rotation": q1}, str(q_path))
+            cfg = DFlashQuaRotConfig(str(q_path), h, tmp)
+
+            model = _make_real_dflash_model(hidden_size=h, quarot_config=cfg)
+            model.post_load_weights()
+            first_q = model._quarot_q
+            self.assertIsNotNone(first_q)
+            first_ptr = first_q.data_ptr()
+
+            # Simulate re-entering post_load_weights() after an online tensor
+            # update: the registered buffer object and storage address stay fixed.
+            save_file({"global_rotation": q2}, str(q_path))
+            model.post_load_weights()
+            self.assertIs(model._quarot_q, first_q)
+            self.assertEqual(model._quarot_q.data_ptr(), first_ptr)
+            torch.testing.assert_close(
+                model._quarot_q, q2.to(dtype=first_q.dtype), atol=1e-4, rtol=1e-4
+            )
+
     def test_quantized_fc_draft_disables_auto_quarot_and_rejects_forced_on(self):
         with tempfile.TemporaryDirectory() as tmp:
             h, k = 16, 2

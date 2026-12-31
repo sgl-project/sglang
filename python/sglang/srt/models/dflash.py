@@ -1527,7 +1527,7 @@ class DFlashDraftModel(nn.Module):
             quant_config, fc_prefix
         )
         if self._dflash_quarot_config is not None and self._fc_is_quantized:
-            if getattr(self._dflash_quarot_config, "mode", "auto") == "on":
+            if self._dflash_quarot_config.mode == "on":
                 raise ValueError(
                     "DFlash QuaRot correction does not support quantized draft "
                     "`fc` weights (floating-point fc.weight is required for "
@@ -1977,7 +1977,7 @@ class DFlashDraftModel(nn.Module):
                             getattr(self, "_fc_is_quantized", False)
                             or not loaded_weight.is_floating_point()
                         ):
-                            if getattr(quarot_config, "mode", "auto") == "on":
+                            if quarot_config.mode == "on":
                                 raise ValueError(
                                     "DFlash QuaRot correction does not support "
                                     "quantized or non-floating draft fc.weight."
@@ -2121,7 +2121,7 @@ class DFlashDraftModel(nn.Module):
                 getattr(self, "_fc_is_quantized", False)
                 or not fc_weight.is_floating_point()
             ):
-                if getattr(quarot_config, "mode", "auto") == "on":
+                if quarot_config.mode == "on":
                     raise ValueError(
                         "DFlash QuaRot correction does not support quantized "
                         "or non-floating draft fc.weight."
@@ -2138,11 +2138,22 @@ class DFlashDraftModel(nn.Module):
                     load_dflash_quarot_matrix,
                 )
 
-                self._quarot_q = load_dflash_quarot_matrix(
+                loaded_q = load_dflash_quarot_matrix(
                     quarot_config,
                     device=fc_weight.device,
                     dtype=fc_weight.dtype,
                 )
+                existing_q = getattr(self, "_quarot_q", None)
+                if (
+                    existing_q is not None
+                    and existing_q.shape == loaded_q.shape
+                    and existing_q.device == loaded_q.device
+                    and existing_q.dtype == loaded_q.dtype
+                ):
+                    with torch.no_grad():
+                        existing_q.copy_(loaded_q)
+                else:
+                    self._quarot_q = loaded_q
         self._checkpoint_loaded = True
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
