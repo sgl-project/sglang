@@ -14,6 +14,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fp4_kv_gather_paged_triton,
     qwen_sparse_kv_extraction_compact_triton,
 )
+from sglang.srt.layers.quantization.kvfp4_tensor import FP4MXBlock16KVQuantizeUtil
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.deepseek_v4 import dsv41_kv_quant_reference as tq
 
@@ -102,6 +103,24 @@ def test_store_pair_matches_single_stores():
     store_compressed_kv_fp4_pair(k, v, loc, *bufs[4:])
     for a, b in zip(bufs[:4], bufs[4:]):
         assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_store_pair_matches_mx_block16_quantizer():
+    k, v = _kv(37, 7), _kv(74, 8)[::2]
+    # Scale one isolates midpoint ties and the sign of values rounding to zero.
+    k[1, 0, :10] = k.new_tensor([6, 0.25, -0.125, -0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5])
+    loc = torch.randperm(79, device="cuda")[:37]
+    loc[0] = -1
+    bufs = [
+        torch.zeros(80, HEADS, d, device="cuda", dtype=torch.uint8)
+        for d in (DIM // 2, DIM // 16) * 2
+    ]
+    store_compressed_kv_fp4_pair(k, v, loc, *bufs, mx_block16=True)
+    for x, codes, scales in ((k, *bufs[:2]), (v, *bufs[2:])):
+        packed, sf = FP4MXBlock16KVQuantizeUtil.batched_quantize(x.float())
+        assert torch.equal(codes[loc], packed)
+        assert torch.equal(scales[loc].flatten(1), sf)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

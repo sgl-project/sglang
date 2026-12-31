@@ -38,20 +38,36 @@ def fp4_quant_blocks(
 
 
 @triton.jit
-def _store_fp4_row(x_ptr, codes_ptr, scales_ptr, src, dst, D: tl.constexpr):
-    v = tl.load(x_ptr + src + tl.arange(0, D))
-    q, scale = fp4_quant_blocks(v.to(tl.float32), D, 16, 0.0, True)
+def _maximum_with_nan(x, y):
+    return tl.maximum(x, y, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def _store_fp4_row(
+    x_ptr, codes_ptr, scales_ptr, src, dst, D: tl.constexpr, MX_BLOCK16: tl.constexpr
+):
+    v = tl.load(x_ptr + src + tl.arange(0, D)).to(tl.float32)
+    if MX_BLOCK16:
+        blocks = tl.reshape(v, (D // 16, 16))
+        # torch.max propagates NaNs to the entire block, unlike tl.max.
+        amax = tl.reduce(tl.abs(blocks), 1, _maximum_with_nan)
+        exponent = tl.ceil(tl.log2(_maximum_with_nan(amax / 6.0, 1e-10)))
+        q = tl.reshape(blocks / tl.exp2(exponent)[:, None], (D,))
+        scale_byte = (exponent + 127).to(tl.uint8)
+    else:
+        q, scale = fp4_quant_blocks(v, D, 16, 0.0, True)
+        scale_byte = scale.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     a = tl.abs(q)
     mag = tl.where(a < 2.0, a * 2.0, tl.where(a < 4.0, a + 2.0, a * 0.5 + 4.0))
+    if MX_BLOCK16:
+        # FP4-MX rounds midpoint magnitudes up and keeps the sign of tiny negatives.
+        mag = tl.where(a == a, mag + 0.5, 0.0)
     code = mag.to(tl.int32) | tl.where(q < 0, 8, 0)
     lo, hi = tl.split(tl.reshape(code, (D // 2, 2)))
     tl.store(
         codes_ptr + dst * (D // 2) + tl.arange(0, D // 2), (lo | (hi << 4)).to(tl.uint8)
     )
-    tl.store(
-        scales_ptr + dst * (D // 16) + tl.arange(0, D // 16),
-        scale.to(tl.float8e4nv).to(tl.uint8, bitcast=True),
-    )
+    tl.store(scales_ptr + dst * (D // 16) + tl.arange(0, D // 16), scale_byte)
 
 
 @triton.jit
@@ -70,17 +86,39 @@ def _store_compressed_kv_fp4_kernel(
     H: tl.constexpr,
     D: tl.constexpr,
     HAS_V: tl.constexpr,
+    MX_BLOCK16: tl.constexpr = False,
+    num_slots=None,
 ):
     r = tl.program_id(0)
     t = (r // H).to(tl.int64)
     h = r % H
-    dst = tl.load(loc_ptr + t).to(tl.int64) * H + h
+    slot = tl.load(loc_ptr + t).to(tl.int64)
+    if MX_BLOCK16:
+        # Preserve negative indexing from the tensor scatter.
+        slot = tl.where(slot < 0, slot + num_slots, slot)
+        invalid = (slot < 0) | (slot >= num_slots)
+        tl.device_assert(~invalid, "FP4-MX KV slot out of bounds")
+        if invalid:
+            return
+    dst = slot * H + h
     _store_fp4_row(
-        k_ptr, k_codes_ptr, k_scales_ptr, t * k_stride_t + h * k_stride_h, dst, D
+        k_ptr,
+        k_codes_ptr,
+        k_scales_ptr,
+        t * k_stride_t + h * k_stride_h,
+        dst,
+        D,
+        MX_BLOCK16,
     )
     if HAS_V:
         _store_fp4_row(
-            v_ptr, v_codes_ptr, v_scales_ptr, t * v_stride_t + h * v_stride_h, dst, D
+            v_ptr,
+            v_codes_ptr,
+            v_scales_ptr,
+            t * v_stride_t + h * v_stride_h,
+            dst,
+            D,
+            MX_BLOCK16,
         )
 
 
@@ -126,6 +164,8 @@ def store_compressed_kv_fp4_pair(
     k_scales: torch.Tensor,
     v_codes: torch.Tensor,
     v_scales: torch.Tensor,
+    *,
+    mx_block16: bool = False,
 ) -> None:
     _check_store(k, loc, k_codes, k_scales)
     _check_store(v, loc, v_codes, v_scales)
@@ -148,7 +188,9 @@ def store_compressed_kv_fp4_pair(
         H=h,
         D=d,
         HAS_V=True,
-        num_warps=4,
+        MX_BLOCK16=mx_block16,
+        num_slots=k_codes.shape[0] if mx_block16 else None,
+        num_warps=2 if mx_block16 else 4,
     )
 
 
