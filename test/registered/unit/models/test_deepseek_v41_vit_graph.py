@@ -1,3 +1,4 @@
+import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -179,3 +180,7 @@ def test_graph_runner_full_cache_keeps_other_grids_eager(fake_cuda_graph):
 
     assert list(runner.graphs) == [(1, 1), (1, 2)]
     assert calls == {"eager": 3, "capture": 2}
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
