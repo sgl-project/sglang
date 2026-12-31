@@ -84,6 +84,7 @@ __all__ = [
     "async_d2h",
     "MappedHostTensor",
     "allocate_mapped_host_tensor",
+    "map_pinned_host_tensor",
     "get_dispatch_device_backend",
     "get_device_module",
     "create_device_stream",
@@ -761,15 +762,26 @@ def allocate_mapped_host_tensor(
         if zero:
             raw_host.zero_()
         host = raw_host.view(dtype).view(shape_tuple)
-        with torch.cuda.device(target_device):
-            raw_device = torch.as_tensor(_MappedHostOwner(host), device=target_device)
+        return map_pinned_host_tensor(host, device=target_device)
     except RuntimeError as exc:
         raise RuntimeError(
             f"{location}: allocation or CUDA mapping failed: {exc}"
         ) from exc
-    device_view = raw_device.view(dtype).view(shape_tuple)
+
+
+def map_pinned_host_tensor(
+    host: torch.Tensor, *, device: torch.device
+) -> MappedHostTensor:
+    """Keep the pinned allocation alive for the lifetime of its CUDA views."""
+    if device.type != "cuda":
+        raise ValueError(f"Expected a CUDA device, got {device}")
+    if not (host.is_cpu and host.is_contiguous() and host.is_pinned()):
+        raise ValueError("Expected a contiguous pinned CPU tensor")
+    with torch.cuda.device(device):
+        raw_device = torch.as_tensor(_MappedHostOwner(host), device=device)
+    device_view = raw_device.view(host.dtype).view(host.shape)
     if device_view.data_ptr() != host.data_ptr() or not device_view.is_cuda:
-        raise RuntimeError(f"{location}: device view did not alias the host memory")
+        raise RuntimeError("CUDA view did not alias the pinned host tensor")
     return MappedHostTensor(host=host, device=device_view)
 
 
