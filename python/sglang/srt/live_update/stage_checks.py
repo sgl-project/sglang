@@ -8,6 +8,7 @@ separate registration here.
 from __future__ import annotations
 
 import ast
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Iterator, Mapping, Optional, Sequence
 
@@ -52,6 +53,10 @@ _OVERLAP_BOUNDARIES = (
 # Independent expectations for the boundaries checked below. Iterating just
 # STAGE_MARKERS would miss a deleted marker or one assigned to the wrong stage.
 _REQUIRED_MARKERS = {
+    WORKER_MARKER: Stage.POST_CAPTURE,
+    FORWARD_MARKER: Stage.FWD,
+    (SCHED, "Scheduler.__init__"): Stage.SCHED_INIT,
+    (LOADER, "*.load_weights_and_postprocess"): Stage.WEIGHTS,
     **{(SCHED, f"Scheduler.{name}"): stage for name, stage in _WORKER_STAGES.items()},
     (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
     (LOADER, "*.load_model"): Stage.WEIGHTS,
@@ -201,6 +206,20 @@ def _check_init_model_worker(
     return errors
 
 
+def _declares_stage(defs, pattern, stage):
+    # The innermost decorator sees the method before any wrapper can hide it.
+    targets = [
+        fn
+        for name, fn in defs.items()
+        if fnmatchcase(name, pattern) and isinstance(fn, ast.FunctionDef)
+    ]
+    return bool(targets) and all(
+        fn.decorator_list
+        and ast.unparse(fn.decorator_list[-1]) == f"mark_stage(Stage.{stage.name})"
+        for fn in targets
+    )
+
+
 def check_stage_markers(
     sglang_root: Optional[Path] = None,
     markers: Mapping[tuple[str, str], Stage] = STAGE_MARKERS,
@@ -215,15 +234,8 @@ def check_stage_markers(
     # A caller can validate a subset of markers. A full worker check also
     # requires the boundaries themselves to be present.
     check_worker = WORKER_MARKER in all_specs
-    for key, expected in _REQUIRED_MARKERS.items():
-        if not check_worker and key not in markers:
-            continue
-        actual = markers.get(key)
-        if actual != expected:
-            errors.append(
-                f"{key[0]}::{key[1]} must be marked {expected}, "
-                f"got {actual if actual is not None else 'no marker'}"
-            )
+    if check_worker:
+        all_specs.update(dict.fromkeys(_REQUIRED_MARKERS))
     if check_worker and STAGE_LEVEL.get(Stage.WEIGHTS) != Level.WARM_RESTART:
         errors.append("Stage.WEIGHTS must require Level.WARM_RESTART")
 
@@ -235,6 +247,20 @@ def check_stage_markers(
         if fp not in parsed:
             tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
             parsed[fp] = _collect_qualnames(tree)
+        key = (rel_path, pattern)
+        expected = _REQUIRED_MARKERS.get(key)
+        if expected is not None and (check_worker or key in markers):
+            actual = markers.get(key)
+            if markers is STAGE_MARKERS and (
+                actual is None or not pattern.startswith("*.")
+            ):
+                actual = (
+                    expected if _declares_stage(parsed[fp], pattern, expected) else None
+                )
+            if actual != expected:
+                errors.append(
+                    f"{rel_path}::{pattern} must be marked {expected}, got {actual}"
+                )
         if not _matches_sync_qualname(parsed[fp], pattern):
             errors.append(
                 f"Synchronous marker callable not found: {rel_path}::{pattern}"

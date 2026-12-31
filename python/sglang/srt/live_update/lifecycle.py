@@ -9,9 +9,6 @@ SCHED = "srt/managers/scheduler.py"
 LOADER = "srt/model_loader/loader.py"
 LOAD_MODEL_UTILS = "srt/model_executor/model_runner_components/load_model_utils.py"
 RUNNER = "srt/model_executor/model_runner.py"
-EXPERT_PACK_LOADER = "srt/model_loader/expert_pack_loader.py"
-SNAPSHOT_LOADER = "srt/weight_cache/snapshot_loader.py"
-WEIGHT_DAEMON = "srt/weight_cache/daemon.py"
 
 
 class ProcessRole(str, enum.Enum):
@@ -42,45 +39,7 @@ class Stage(str, enum.Enum):
 
 _PACKAGE_ROOT = Path(__file__).parents[2]
 
-# Fixed engine boundaries. Modules add their own markers when imported.
-STAGE_MARKERS: dict[tuple[str, str], Stage] = {
-    (SCHED, "Scheduler.init_tp_model_worker"): Stage.LOAD_OTHER,
-    (LOADER, "_initialize_model"): Stage.CONSTRUCT,
-    (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
-    (LOADER, "*.load_model"): Stage.WEIGHTS,
-    (EXPERT_PACK_LOADER, "ExpertPackModelLoader.load_model"): Stage.WEIGHTS,
-    (SNAPSHOT_LOADER, "WeightSnapshotLoader.load_model"): Stage.WEIGHTS,
-    (WEIGHT_DAEMON, "WeightCacheDaemon.load"): Stage.WEIGHTS,
-    (LOADER, "*.load_weights_and_postprocess"): Stage.WEIGHTS,
-    (RUNNER, "ModelRunner.start_startup_weight_load"): Stage.WEIGHTS,
-    (RUNNER, "ModelRunner.finalize_startup_weight_load"): Stage.WEIGHTS,
-    (SCHED, "Scheduler.init_memory_pools"): Stage.POOLS,
-    (SCHED, "Scheduler.init_all_attention_backends"): Stage.BACKENDS,
-    (SCHED, "Scheduler.init_all_cuda_graphs"): Stage.GRAPHS,
-    (SCHED, "Scheduler.init_model_worker"): Stage.POST_CAPTURE,
-    (SCHED, "Scheduler.__init__"): Stage.SCHED_INIT,
-    (RUNNER, "ModelRunner.init_decode_cuda_graph"): Stage.GRAPHS,
-    (RUNNER, "ModelRunner.init_prefill_cuda_graph"): Stage.GRAPHS,
-    (RUNNER, "ModelRunner.forward"): Stage.FWD,
-    ("kernels/jit/cute_aot_cache.py", "get_jit_cache"): Stage.WORKER_STATE,
-    (
-        "srt/model_executor/runner/base_runner.py",
-        "BaseRunner._warmup",
-    ): Stage.WORKER_STATE,
-    ("srt/model_executor/runner/base_runner.py", "BaseRunner._dummy_run"): Stage.GRAPHS,
-    (
-        "srt/model_executor/model_runner_components/attention_backend_setup.py",
-        "build_attention_backends",
-    ): Stage.BACKENDS,
-    **{
-        ("srt/model_executor/runner/" + module + ".py", name): Stage.GRAPHS
-        for module, name in (
-            ("decode_cuda_graph_runner", "DecodeCudaGraphRunner.capture"),
-            ("prefill_cuda_graph_runner", "PrefillCudaGraphRunner.capture"),
-            ("row_bucket_graph_runner", "RowBucketGraphRunner._capture"),
-        )
-    },
-}
+STAGE_MARKERS: dict[tuple[str, str], Stage] = {}
 
 
 def mark_stage(stage: Stage):

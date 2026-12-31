@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Hashable, TypeAlias
 
 from sglang.kernels.arch import current_arch
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 
 logger = logging.getLogger(__name__)
 
@@ -393,6 +394,7 @@ class JITPersistentCache(JITCache):
             child.unlink()
 
 
+@mark_stage(Stage.WORKER_STATE)
 def get_jit_cache(
     name: str | None = None,
     *,

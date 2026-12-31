@@ -149,6 +149,7 @@ from sglang.srt.layers.offloader import (
     set_offloader,
 )
 from sglang.srt.layers.sampler import create_sampler
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.req_types import sanity_check_mm_pad_shift_value
@@ -1868,10 +1869,12 @@ class ModelRunner:
         # Pre-expand RoPE cache before CUDA Graph capture
         reserve_rope_cache_for_long_sequences(self.model, self.model_config)
 
+    @mark_stage(Stage.WEIGHTS)
     def start_startup_weight_load(self) -> None:
         assert self.startup_weight_load is not None
         self.startup_weight_load.start_prefetch()
 
+    @mark_stage(Stage.WEIGHTS)
     def finalize_startup_weight_load(self) -> None:
         """Report readiness only after replacing and validating the sentinels."""
         assert self.startup_weight_load is not None
@@ -2099,6 +2102,7 @@ class ModelRunner:
         return self.canary_manager.suspend_checks_for_graph_capture()
 
     @_in_model_scope
+    @mark_stage(Stage.GRAPHS)
     def init_decode_cuda_graph(self):
         with self._canary_capture_guard(decode_graph_recapture_refusal(self)):
             release_decode_cuda_graph(
@@ -2165,6 +2169,7 @@ class ModelRunner:
         self.init_decode_cuda_graph()
 
     @_in_model_scope
+    @mark_stage(Stage.GRAPHS)
     def init_prefill_cuda_graph(self, force_for_draft_worker: bool = False):
         self.prefill_cuda_graph_runner = None
         self.prefill_cuda_graph_runner = capture_prefill_graph(
@@ -2261,6 +2266,7 @@ class ModelRunner:
             kwargs["get_embedding"] = True
         return kwargs
 
+    @mark_stage(Stage.FWD)
     def forward(
         self,
         forward_batch: ForwardBatch,
