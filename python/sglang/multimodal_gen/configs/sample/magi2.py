@@ -120,6 +120,8 @@ class Magi2SamplingParams(SamplingParams):
             raise ValueError("num_inference_steps must be >= 1")
         if self.refiner_num_inference_steps < 1:
             raise ValueError("refiner_num_inference_steps must be >= 1")
+        if not isinstance(self.generate_audio, bool):
+            raise ValueError("generate_audio must be a boolean")
 
         for name in ("attention_backend_override", "skip_softmax_params"):
             if getattr(self, name, None) is not None:
@@ -158,7 +160,19 @@ class Magi2SamplingParams(SamplingParams):
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
-        return super().video_request_extra_fields() | {"refiner_num_inference_steps"}
+        return frozenset(
+            {
+                "audio_guidance_scale",
+                "generate_audio",
+                "preview_height",
+                "preview_width",
+                "refiner_audio_guidance_scale",
+                "refiner_guidance_scale",
+                "refiner_num_inference_steps",
+                "skimmed_guidance_scale",
+                "use_skimmed_guidance",
+            }
+        )
 
     @classmethod
     def lower_video_request_kwargs(

@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
+    _clamped_silu_and_mul,
     _clamped_swiglu_oai,
 )
 
@@ -43,6 +44,18 @@ def test_clamped_swiglu_clamps_gate_and_up():
     torch.testing.assert_close(
         out, torch.full((1, inter), float(expected)), rtol=1e-4, atol=1e-4
     )
+
+
+def test_clamped_silu_clamps_before_the_silu():
+    limit = 4.0
+    gate = torch.tensor([[20.0, -4.0, 1.0, 20.0]])
+    up = torch.tensor([[30.0, -20.0, 0.0, 2.0]])
+    silu = torch.nn.functional.silu
+    out = _clamped_silu_and_mul(torch.cat([gate, up], dim=-1), 4, limit)
+    clamped_up = up.clamp(min=-limit, max=limit)
+    torch.testing.assert_close(out, silu(gate.clamp(max=limit)) * clamped_up)
+    # Clamping after the SiLU, as gemm1_clamp_limit does, gives other values here.
+    assert not torch.allclose(out, silu(gate).clamp(max=limit) * clamped_up)
 
 
 if __name__ == "__main__":
