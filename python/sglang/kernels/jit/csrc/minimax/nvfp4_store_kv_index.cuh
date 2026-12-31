@@ -1,6 +1,8 @@
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize/DType/Device
 #include <sgl_kernel/utils.h>   // For RuntimeCheck, div_ceil, pointer::offset
 
+#include <sgl_kernel/math.cuh>   // For fast_mod_div_u32_t, math::abs/max
+#include <sgl_kernel/type.cuh>   // For bf16x2_t, fp32x2_t, cast
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE, PDL helpers
 #include <sgl_kernel/vec.cuh>    // For AlignedVector
 
@@ -34,8 +36,38 @@ namespace minimax_nvfp4 {
 /// scale to zero.
 SGL_DEVICE float rcp_approx(float a) {
   float b;
-  asm volatile("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(b) : "f"(a));
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(b) : "f"(a));
   return b;
+}
+
+/// \brief Convert fp32 scale to E4M3 byte via hardware `cvt.rn.satfinite.e4m3x2.f32`.
+SGL_DEVICE uint32_t cvt_f32_to_e4m3(float a) {
+  uint32_t r;
+  asm("{\n"
+      ".reg .b16 pair;\n"
+      "cvt.rn.satfinite.e4m3x2.f32 pair, 0f00000000, %1;\n"
+      "cvt.u32.u16 %0, pair;\n"
+      "}"
+      : "=r"(r)
+      : "f"(a));
+  return r & 0xFFu;
+}
+
+/// \brief Decode E4M3 byte back to fp32 via hardware `cvt.rn.f16x2.e4m3x2`.
+SGL_DEVICE float cvt_e4m3_to_f32(uint32_t fp8) {
+  float r;
+  asm("{\n"
+      ".reg .b16 fp8_pair;\n"
+      ".reg .b32 h2_32;\n"
+      ".reg .b16 h_lo, h_hi;\n"
+      "cvt.u16.u32 fp8_pair, %1;\n"
+      "cvt.rn.f16x2.e4m3x2 h2_32, fp8_pair;\n"
+      "mov.b32 {h_lo, h_hi}, h2_32;\n"
+      "cvt.f32.f16 %0, h_lo;\n"
+      "}"
+      : "=f"(r)
+      : "r"(fp8));
+  return r;
 }
 
 /// \brief Convert eight scaled fp32 values to eight packed e2m1 codes.
@@ -45,8 +77,7 @@ SGL_DEVICE float rcp_approx(float a) {
 /// arch-specific target (sm_100a / sm_103a).
 SGL_DEVICE uint32_t f32x8_to_e2m1x8(const float (&x)[8]) {
   uint32_t out;
-  asm volatile(
-      "{\n"
+  asm("{\n"
       ".reg .b8 b0;\n.reg .b8 b1;\n.reg .b8 b2;\n.reg .b8 b3;\n"
       "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
       "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
@@ -59,41 +90,44 @@ SGL_DEVICE uint32_t f32x8_to_e2m1x8(const float (&x)[8]) {
   return out;
 }
 
-/// \brief Quantize one 16-element BF16 block to NVFP4.
+/// \brief Quantize one 16-element BF16 block (held in an `AlignedVector<bf16x2_t, 8>`) to NVFP4.
 ///
 /// Reproduces the reference operation order exactly:
 ///   `sf  = rcp(gs) * (amax * rcp(6))`, rounded to E4M3 and read back,
 ///   `osc = sf != 0 ? rcp(sf * gs) : 0`, so a block whose scale underflows
 ///   to zero stores an all-zero payload,
 ///   each value scaled by `osc` then `cvt.rn.satfinite.e2m1x2.f32`.
-/// `amax` is exact regardless of reduction order because `fabsf` of a BF16
-/// value is representable in BF16.
-///
-/// \param src Sixteen contiguous BF16 elements.
-/// \param global_scale The pool's outer scale (unit in production).
-/// \param scale_out Receives the E4M3 scale byte.
-/// \return The eight packed payload bytes.
-SGL_DEVICE uint64_t quantize_block(const bf16_t* __restrict__ src, float global_scale, uint8_t* scale_out) {
-  float v[kNvfp4BlockSize];
-  float amax = 0.0f;
-#pragma unroll
-  for (int i = 0; i < kNvfp4BlockSize; ++i) {
-    v[i] = static_cast<float>(src[i]);
-    const float a = fabsf(v[i]);
-    amax = a > amax ? a : amax;
-  }
+/// `amax` is exact in BF16 because `fabsf` and `fmaxf` of BF16 values are
+/// representable in BF16.
+SGL_DEVICE uint64_t quantize_block_vec(
+    const device::AlignedVector<bf16x2_t, 8>& x_vec,
+    float global_scale,
+    float rcp_global_scale,
+    float rcp_6,
+    uint32_t* scale_out) {
+  using namespace device;
+  const bf16x2_t m0 = math::max(math::abs(x_vec[0]), math::abs(x_vec[1]));
+  const bf16x2_t m1 = math::max(math::abs(x_vec[2]), math::abs(x_vec[3]));
+  const bf16x2_t m2 = math::max(math::abs(x_vec[4]), math::abs(x_vec[5]));
+  const bf16x2_t m3 = math::max(math::abs(x_vec[6]), math::abs(x_vec[7]));
+  const auto bm2 = cast<fp32x2_t>(math::max(math::max(m0, m1), math::max(m2, m3)));
+  const float amax = fmaxf(bm2.x, bm2.y);
 
-  float sf = rcp_approx(global_scale) * (amax * rcp_approx(6.0f));
-  const __nv_fp8_e4m3 sf_e4m3 = __nv_fp8_e4m3(sf);
-  *scale_out = sf_e4m3.__x;
-  sf = static_cast<float>(sf_e4m3);
-  const float osc = sf != 0.0f ? rcp_approx(sf * global_scale) : 0.0f;
+  const float sf_raw = rcp_global_scale * (amax * rcp_6);
+  const uint32_t sf_u8 = cvt_f32_to_e4m3(sf_raw);
+  *scale_out = sf_u8;
+  const float sf_f32 = cvt_e4m3_to_f32(sf_u8);
+  const float osc = sf_f32 != 0.0f ? rcp_approx(sf_f32 * global_scale) : 0.0f;
 
   float lo[8], hi[8];
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    lo[i] = v[i] * osc;
-    hi[i] = v[i + 8] * osc;
+  for (int i = 0; i < 4; ++i) {
+    const auto v_lo = cast<fp32x2_t>(x_vec[i]);
+    lo[2 * i] = v_lo.x * osc;
+    lo[2 * i + 1] = v_lo.y * osc;
+    const auto v_hi = cast<fp32x2_t>(x_vec[i + 4]);
+    hi[2 * i] = v_hi.x * osc;
+    hi[2 * i + 1] = v_hi.y * osc;
   }
   return (static_cast<uint64_t>(f32x8_to_e2m1x8(hi)) << 32) | f32x8_to_e2m1x8(lo);
 }
@@ -116,8 +150,8 @@ struct Nvfp4StoreParams {
   const void* __restrict__ indices;
   const float* __restrict__ global_scale;
   uint32_t num_kv_heads;
-  uint32_t num_total_heads;  // 2 * num_kv_heads + 1
-  uint32_t page_size;
+  device::math::fast_mod_div_u32_t total_heads_div{1u};  // 2 * num_kv_heads + 1
+  device::math::fast_mod_div_u32_t page_size_div{1u};
   uint32_t total_jobs;  // num_tokens * num_total_heads
 };
 
@@ -127,57 +161,105 @@ struct Nvfp4StoreTrait {
   /// One thread per 16-element block; the whole head is one worker group.
   static constexpr uint32_t kWorkerSize = kHeadDim / kNvfp4BlockSize;
 
-  template <typename T>
+  template <typename T, bool kAlignedIn32, bool kPackScale32>
   SGL_DEVICE static void forward(const Nvfp4StoreParams& params) {
     using namespace device;
+    using Vec256 = AlignedVector<bf16x2_t, 8>;
+
+    // Keep all threads converged across PDLWaitPrimary, warp scale packing, and PDLTriggerSecondary.
+    PDLWaitPrimary<kUsePDL>();
+
     const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t work_id = tid / kWorkerSize;   // which (token, head) job
     const uint32_t block_id = tid % kWorkerSize;  // which 16-element block
-    if (work_id >= params.total_jobs) return;
+    const bool valid = (work_id < params.total_jobs);
 
-    const uint32_t num_kv_heads = params.num_kv_heads;
-    const uint32_t token_id = work_id / params.num_total_heads;
-    const uint32_t slot_id = work_id % params.num_total_heads;
+    uint32_t scale_u8 = 0u;
+    void* scale = nullptr;
 
-    uint32_t branch, head_id;
-    if (slot_id < num_kv_heads) {
-      branch = kMainK;
-      head_id = slot_id;
-    } else if (slot_id < 2 * num_kv_heads) {
-      branch = kMainV;
-      head_id = slot_id - num_kv_heads;
-    } else {
-      branch = kIndexK;
-      head_id = 0;
+    if (valid) {
+      const float gs = __ldg(params.global_scale);
+      const float rcp_gs = minimax_nvfp4::rcp_approx(gs);
+      const float rcp_6 = minimax_nvfp4::rcp_approx(6.0f);
+
+      const uint32_t num_kv_heads = params.num_kv_heads;
+      const uint32_t token_id = work_id / params.total_heads_div;
+      const uint32_t slot_id = work_id - token_id * static_cast<uint32_t>(params.total_heads_div);
+
+      uint32_t branch, head_id;
+      if (slot_id < num_kv_heads) {
+        branch = kMainK;
+        head_id = slot_id;
+      } else if (slot_id < 2 * num_kv_heads) {
+        branch = kMainV;
+        head_id = slot_id - num_kv_heads;
+      } else {
+        branch = kIndexK;
+        head_id = 0;
+      }
+
+      const auto src = assume_global(
+          static_cast<const bf16_t*>(params.in_ptrs[branch]) +
+          static_cast<int64_t>(token_id) * params.in_token_stride[branch] +
+          static_cast<int64_t>(head_id) * params.in_head_stride[branch] +
+          static_cast<int64_t>(block_id) * kNvfp4BlockSize);
+
+      const uint32_t uloc = static_cast<uint32_t>(__ldg(static_cast<const T*>(params.indices) + token_id));
+      const uint32_t page = uloc / params.page_size_div;
+      const uint32_t row = uloc - page * static_cast<uint32_t>(params.page_size_div);
+
+      const auto& pay_s = params.payload_strides[branch];
+      const auto& sc_s = params.scale_strides[branch];
+      const auto payload = assume_global(pointer::offset(
+          params.payload_ptrs[branch],
+          static_cast<int64_t>(page) * pay_s[0],
+          static_cast<int64_t>(head_id) * pay_s[1],
+          static_cast<int64_t>(row) * pay_s[2],
+          static_cast<int64_t>(block_id) * kNvfp4BlockBytes));
+      scale = assume_global(pointer::offset(
+          params.scale_ptrs[branch],
+          static_cast<int64_t>(page) * sc_s[0],
+          static_cast<int64_t>(head_id) * sc_s[1],
+          static_cast<int64_t>(row) * sc_s[2],
+          static_cast<int64_t>(block_id)));
+
+      Vec256 x_vec;
+      if constexpr (kAlignedIn32) {
+        x_vec.load(src, 0);
+      } else {
+        auto* elems = reinterpret_cast<bf16_t*>(&x_vec);
+#pragma unroll
+        for (int i = 0; i < kNvfp4BlockSize; ++i) {
+          elems[i] = src[i];
+        }
+      }
+
+      const uint64_t packed = minimax_nvfp4::quantize_block_vec(x_vec, gs, rcp_gs, rcp_6, &scale_u8);
+      *static_cast<uint64_t*>(payload) = packed;
     }
 
-    const auto src = static_cast<const bf16_t*>(params.in_ptrs[branch]) + token_id * params.in_token_stride[branch] +
-                     head_id * params.in_head_stride[branch] + block_id * kNvfp4BlockSize;
-
-    // Every global read, `indices` included, stays behind the PDL wait.
-    PDLWaitPrimary<kUsePDL>();
-    const auto loc = static_cast<int64_t>(static_cast<const T*>(params.indices)[token_id]);
-    const int64_t page = loc / params.page_size;
-    const int64_t row = loc % params.page_size;
-
-    const auto& pay_s = params.payload_strides[branch];
-    const auto& sc_s = params.scale_strides[branch];
-    const auto payload = pointer::offset(
-        params.payload_ptrs[branch], page * pay_s[0], head_id * pay_s[1], row * pay_s[2], block_id * kNvfp4BlockBytes);
-    const auto scale =
-        pointer::offset(params.scale_ptrs[branch], page * sc_s[0], head_id * sc_s[1], row * sc_s[2], block_id);
-
-    uint8_t scale_byte;
-    const uint64_t packed = minimax_nvfp4::quantize_block(src, *params.global_scale, &scale_byte);
-    *static_cast<uint64_t*>(payload) = packed;
-    *static_cast<uint8_t*>(scale) = scale_byte;
+    if constexpr (kPackScale32 && (kWorkerSize % 4 == 0)) {
+      // Pack 4 consecutive E4M3 scale bytes across 4 lanes of the same (token, head)
+      // into a single coalesced 32-bit store. All 32 lanes stay converged for the shuffle,
+      // and since kWorkerSize % 4 == 0, all 4 lanes in [base, base + 3] share `valid` and `work_id`.
+      const uint32_t base = (threadIdx.x & 31u) & ~3u;
+      const uint32_t s0 = __shfl_sync(0xffffffffu, scale_u8, base);
+      const uint32_t s1 = __shfl_sync(0xffffffffu, scale_u8, base + 1u);
+      const uint32_t s2 = __shfl_sync(0xffffffffu, scale_u8, base + 2u);
+      const uint32_t s3 = __shfl_sync(0xffffffffu, scale_u8, base + 3u);
+      if (valid && (block_id & 3u) == 0u) {
+        *static_cast<uint32_t*>(scale) = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+      }
+    } else if (valid) {
+      *static_cast<uint8_t*>(scale) = static_cast<uint8_t>(scale_u8);
+    }
     PDLTriggerSecondary<kUsePDL>();
   }
 };
 
-template <typename Trait, typename T>
-__global__ void nvfp4_store_kv_index_kernel(const __grid_constant__ Nvfp4StoreParams params) {
-  Trait::template forward<T>(params);
+template <typename Trait, typename T, bool kAlignedIn32, bool kPackScale32>
+__global__ void __launch_bounds__(256) nvfp4_store_kv_index_kernel(const __grid_constant__ Nvfp4StoreParams params) {
+  Trait::template forward<T, kAlignedIn32, kPackScale32>(params);
 }
 
 /// \brief Quantize main K/V and index K to NVFP4 and scatter into their caches.
@@ -281,6 +363,7 @@ void nvfp4_store_kv_index(
 
   CHECK_HOST(R.unwrap() == page_size) << "page size " << page_size << " does not match the cache row count "
                                       << R.unwrap();
+  CHECK_HOST(P.unwrap() * page_size < (1LL << 31)) << "total cache slots must fit in signed 32-bit range";
 
   const int64_t num_tokens = T.unwrap();
   const int64_t num_kv_heads = H.unwrap();
@@ -325,19 +408,55 @@ void nvfp4_store_kv_index(
   params.indices = indices.data_ptr();
   params.global_scale = static_cast<const float*>(global_scale.data_ptr());
   params.num_kv_heads = static_cast<uint32_t>(num_kv_heads);
-  params.num_total_heads = static_cast<uint32_t>(num_total_heads);
-  params.page_size = static_cast<uint32_t>(page_size);
+  params.total_heads_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(num_total_heads));
+  params.page_size_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(page_size));
   params.total_jobs = static_cast<uint32_t>(num_tokens * num_total_heads);
   if (params.total_jobs == 0) return;
 
+  bool aligned_in32 = true;
+  for (int b = 0; b < 3; ++b) {
+    if ((reinterpret_cast<uintptr_t>(params.in_ptrs[b]) % 32 != 0) ||
+        (params.in_token_stride[b] % kNvfp4BlockSize != 0) ||
+        (params.in_head_stride[b] % kNvfp4BlockSize != 0)) {
+      aligned_in32 = false;
+      break;
+    }
+  }
+
   using Trait = Nvfp4StoreTrait<kHeadDim, kUsePDL>;
+  bool pack_scale32 = (Trait::kWorkerSize % 4 == 0);
+  if (pack_scale32) {
+    for (int b = 0; b < 3; ++b) {
+      if ((reinterpret_cast<uintptr_t>(params.scale_ptrs[b]) % 4 != 0) ||
+          (params.scale_strides[b][0] % 4 != 0) || (params.scale_strides[b][1] % 4 != 0)) {
+        pack_scale32 = false;
+        break;
+      }
+    }
+  }
+
   constexpr uint32_t kBlockSize = 256u;
   const uint32_t num_blocks = div_ceil(params.total_jobs * Trait::kWorkerSize, kBlockSize);
-  const auto kernel = indice_dtype.is_type<int32_t>()  //
-                          ? nvfp4_store_kv_index_kernel<Trait, int32_t>
-                          : nvfp4_store_kv_index_kernel<Trait, int64_t>;
-  LaunchKernel(num_blocks, kBlockSize, device.unwrap())  //
-      .enable_pdl(kUsePDL)(kernel, params);
+  auto launch = [&]<typename IndexT>() {
+    if (aligned_in32 && pack_scale32) {
+      LaunchKernel(num_blocks, kBlockSize, device.unwrap())
+          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IndexT, true, true>, params);
+    } else if (aligned_in32) {
+      LaunchKernel(num_blocks, kBlockSize, device.unwrap())
+          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IndexT, true, false>, params);
+    } else if (pack_scale32) {
+      LaunchKernel(num_blocks, kBlockSize, device.unwrap())
+          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IndexT, false, true>, params);
+    } else {
+      LaunchKernel(num_blocks, kBlockSize, device.unwrap())
+          .enable_pdl(kUsePDL)(nvfp4_store_kv_index_kernel<Trait, IndexT, false, false>, params);
+    }
+  };
+  if (indice_dtype.is_type<int32_t>()) {
+    launch.template operator()<int32_t>();
+  } else {
+    launch.template operator()<int64_t>();
+  }
 }
 
 }  // namespace sglang
