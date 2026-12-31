@@ -8,7 +8,6 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.hc_mix_sm120 import (
-    can_use_hc_mix_sm120,
     hc_mix_sm120,
     hc_norm_mix_sm120,
 )
@@ -59,7 +58,6 @@ def _make_inputs(rows: int, seed: int = 0):
 def test_hc_mix_sm120_parity_and_determinism(rows: int):
     x, norm_w, down, up = _make_inputs(rows, seed=300 + rows)
     eps = 1e-6
-    assert can_use_hc_mix_sm120(x, down, up, 4, 2048, norm_w)
 
     mixed, normed = hc_norm_mix_sm120(x, norm_w, down, up, eps)
     ref_normed = grouped_gemma_rmsnorm(x, norm_w, 2048, eps)
