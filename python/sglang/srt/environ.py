@@ -971,6 +971,10 @@ class Envs:
     # Enable deferred decode pre-allocation and non-blocking admission under
     # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
+    # Capture a seedless ("no_dsa_seed") EAGLE draft CUDA graph variant on CUDA
+    # disaggregated decode so newly admitted batches without step-0 DSA seeds
+    # avoid eager fallback; set False to opt out.
+    SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH = EnvBool(True)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -1199,14 +1203,14 @@ class Envs:
     # MXFP4 trtllm-gen MoE: deferred-finalize calls above 32 rows pass the finalized
     # output shape, so they hit FlashInfer's tuned tactics (off: only 97-384 rows do).
     SGLANG_OPT_MXFP4_DEFERRED_FINALIZED_SHAPE = EnvBool(_nv_mega_default)
-    # MXFP4 trtllm-gen MoE on SM100 / SM103: calls with <= 256 tokens run the JIT
+    # MXFP4 trtllm-gen MoE on SM100 / SM103: calls with <= 512 tokens run the JIT
     # routing + persistent FC1 / FC2 kernels (kernels/ops/moe/mxfp4_decode_moe.py) on
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
-    # Kimi K3.1 full-expert (TP=1/EP=1 or DWDP) MXFP4 MoE on SM100 / SM103:
-    # self-contained CUDA JIT path with no FlashInfer dependency (<= 256 tokens ->
-    # mxfp4_decode_moe, 257..65536 tokens -> mxfp4_prefill_moe).
+    # MXFP4 MoE on SM100 / SM103 (TP, EP, or full-expert shapes; SiTU or clamped
+    # SwiGLU): self-contained CUDA JIT path with no FlashInfer dependency
+    # (<= 512 tokens -> mxfp4_decode_moe, 513..65536 tokens -> mxfp4_prefill_moe).
     SGLANG_USE_CUDA_MXFP4_PREFILL_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
@@ -1322,6 +1326,14 @@ class Envs:
     # hash top-k) also MXFP8-quantizes the MoE input, and the sort places those scales, in place
     # of aiter's sort + stage1 quant (kernels/ops/moe/rocm_dsv4_tp_router/). Routing is bit-equal.
     SGLANG_HIP_DSV4_TP_MOE_ROUTER_SORT = EnvBool(False)
+    # GLM-5.x (E=288, top-8, aiter MoE runner, gfx950): for 1..128 rows one launch runs the router
+    # GEMV, top-k, this EP rank's aiter MoE sort, the stage1 FP8 quant and the output zeroing
+    # (kernels/ops/moe/glm_moe_front_gfx950/), in place of 7 launches. Routing is bit-equal.
+    SGLANG_HIP_GLM5_MOE_FRONT = EnvBool(False)
+    # GLM-5.x under EP > 1 (aiter runner, no a2a): fuse the shared expert as one extra local expert
+    # per EP rank, each token's shared slot striped onto rank (row % ep_size) as id 288 + rank,
+    # instead of the TP-sharded shared MLP and its add (+1 expert of weights per rank).
+    SGLANG_HIP_GLM5_SHARED_EP_FUSION = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.
@@ -1419,6 +1431,9 @@ class Envs:
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
+    # gfx950 GLM-5.3 prefill sparse attention reads the KV pool through a window below
+    # 2 GiB so Triton keeps its buffer-op lowering (kernels/ops/attention/dsa/triton_sparse_mla)
+    SGLANG_ROCM_SPARSE_MLA_KV_WINDOW = EnvBool(True)
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
     # any other value keeps the unfused KDA decode.
     SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND = EnvStr("gfx950")
@@ -1752,6 +1767,10 @@ class Envs:
     # gfx950 MLA decode stage-1: pick the launch geometry and split count per batch.
     # Reorders the fp32 accumulation, so off by default.
     SGLANG_MLA_DECODE_TUNE = EnvBool(False)
+    # gfx950 BF16 GQA decode with FP fusion, 64 Q / 4 KV heads, width 128,
+    # page size 1, 16 split slots and batch 1/2/3/4/8. Tuned for long prompts.
+    # Also applies to short contexts of this shape, where it can be slower.
+    SGLANG_TRITON_GQA_DECODE_TUNE = EnvBool(False)
     # Native FP8 prefill for exact gfx950 Kimi-K3 zero-prefix and absorbed
     # cached-prefix shapes. Validated at 98% GSM8K accuracy.
     SGLANG_TRITON_FP8_PREFILL_ATTN = EnvBool(True)
@@ -1796,6 +1815,10 @@ class Envs:
     # Consume MXFP4 weights and MMA scales directly; mutually exclusive with the
     # Marlin/VALU mode above.
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
+    # Select FP8 activations for SAIL MegaMoE; mutually exclusive with W4A16.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
+    # Overlap the shared expert with routed experts for eligible Qwen verification batches.
+    SGLANG_SAIL_QWEN_MEGAMOE_OVERLAP = EnvBool(True)
     # Use gather-read for GEMM1 in TP MoE; the physical scatter path stays the default.
     SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
@@ -2565,6 +2588,11 @@ class Envs:
     SGLANG_OPT_FUSED_WO_B_AR_SHAPE_LOG = EnvBool(False)
     # Debug: run both the fused and the unfused wo_b and log their relative L2.
     SGLANG_DEBUG_FUSED_WO_B_AR = EnvBool(False)
+    # BF16 x BF16 -> FP32 GEMMs (routers, DSv4 compressor, FP32 LM head):
+    # "cublas" (default), "hpc" (HPC-Ops, sm90a), "deep_gemm", or "triton"
+    # (split-K Triton kernel whose bits do not depend on operand addresses;
+    # for SM80, where hpc and deep_gemm are unavailable). Deterministic inference
+    # keeps its batch-invariant matmul instead of "triton".
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one

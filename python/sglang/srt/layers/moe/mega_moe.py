@@ -41,6 +41,7 @@ from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import (
     get_disagg,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     side_stream_reserved_sms,
@@ -545,6 +546,10 @@ def _destroy_mega_moe_localizer() -> None:
 
 
 def is_mega_moe_experts_ready(experts) -> bool:
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe import mega_moe
+
+        return mega_moe.is_mega_moe_experts_ready(experts)
     if not experts._mega_moe_weights_built:
         return False
     if _device_sm == 90:
@@ -554,6 +559,10 @@ def is_mega_moe_experts_ready(experts) -> bool:
 
 
 def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe import mega_moe
+
+        return mega_moe.should_use_mega_moe(moe, hidden_states)
     if _use_amd_flydsl_mega_moe(moe.moe_a2a_backend):
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             should_use_mega_moe as should_use_flydsl_mega_moe,
@@ -607,6 +616,12 @@ def forward_mega_moe(
     forward_batch: Optional[ForwardBatch] = None,
     input_ids_global: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe import mega_moe
+
+        return mega_moe.forward_mega_moe(
+            moe, hidden_states, forward_batch, input_ids_global
+        )
     if _use_amd_flydsl_mega_moe(moe.moe_a2a_backend):
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             forward_mega_moe as forward_flydsl_mega_moe,
@@ -616,6 +631,19 @@ def forward_mega_moe(
             moe, hidden_states, forward_batch, input_ids_global
         )
 
+    return _forward_mega_moe(
+        moe,
+        hidden_states,
+        forward_batch,
+        input_ids_global,
+        _run_mega_routed,
+        _local_eplb_load_row,
+    )
+
+
+def _forward_mega_moe(
+    moe, hidden_states, forward_batch, input_ids_global, routed_forward, load_row
+):
     num_tokens = hidden_states.shape[0]
     fused_shared = moe.mega_shared_l1_weights is not None
     fork_mega_moe = (
@@ -636,7 +664,7 @@ def forward_mega_moe(
     shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
 
     # MegaMoE counts the layer's EPLB load in-kernel; the router must not count it too.
-    eplb_load_row = _local_eplb_load_row(moe)
+    eplb_load_row = load_row(moe)
     with (
         mega_stream_ctx,
         (
@@ -645,7 +673,7 @@ def forward_mega_moe(
             else nullcontext()
         ),
     ):
-        y = _run_mega_routed(
+        y = routed_forward(
             moe,
             hidden_states,
             forward_batch,
@@ -663,28 +691,18 @@ def forward_mega_moe(
 
 
 def _mega_moe_buffer(moe: DeepseekV2MoE):
-    from sglang.srt.runtime_context import get_parallel
-
-    return _get_mega_moe_symm_buffer(
-        get_parallel().moe_ep_group.device_group,
-        num_experts=moe.experts.num_experts,
-        num_max_tokens_per_rank=mega_moe_num_max_tokens_per_rank(),
-        num_topk=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
-        hidden=moe.config.hidden_size,
-        intermediate_hidden=moe.config.moe_intermediate_size,
+    return mega_moe_symm_buffer(
+        moe.experts,
+        top_k=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        hidden_size=moe.config.hidden_size,
+        intermediate_size=moe.config.moe_intermediate_size,
         num_shared_experts=(
             0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
         ),
-        mma_type=_mega_moe_mma_type(moe.experts),
     )
 
 
-def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
-    """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
-    KV budget charges them like the weights rather than the runtime slack."""
-    a2a_backend = get_moe_a2a_backend()
-    if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
-        return
+def _collect_mega_moe_buffers(model):
     buffers = {}
     for module in model.modules():
         # Each MoE block that can run MegaMoE sizes its own buffer.
@@ -697,6 +715,32 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             buf = module.allocate_mega_moe_buffer()
             if buf is not None:
                 buffers[id(buf)] = buf
+        elif get_platform().is_sail and hasattr(module, "experts"):
+            from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+                reserve_expert_workspace,
+            )
+
+            buf = reserve_expert_workspace(module)
+            if buf is not None:
+                buffers[id(buf)] = buf
+    return buffers
+
+
+def allocate_mega_moe_buffers(model: torch.nn.Module, forward_stream=None) -> None:
+    """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
+    KV budget charges them like the weights rather than the runtime slack."""
+    a2a_backend = get_moe_a2a_backend()
+    if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
+        return
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+            mega_moe_allocation_stream,
+        )
+
+        with mega_moe_allocation_stream(forward_stream):
+            buffers = _collect_mega_moe_buffers(model)
+    else:
+        buffers = _collect_mega_moe_buffers(model)
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "
@@ -809,6 +853,35 @@ def _run_mega_routed(
                 forward_batch,
             )
 
+    topk_ids, topk_weights, routed_scaling_factor = _select_mega_moe_routes(
+        moe, hidden_states, forward_batch, input_ids_global, num_tokens, routing
+    )
+
+    return run_mega_routed_experts(
+        moe.experts,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        hidden_size=hidden_size,
+        intermediate_size=moe.config.moe_intermediate_size,
+        top_k=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        num_tokens=num_tokens,
+        activation_clamp=moe.experts.moe_runner_config.swiglu_limit,
+        routed_scaling_factor=routed_scaling_factor,
+        num_shared_experts=(
+            0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
+        ),
+        shared_l1_weights=moe.mega_shared_l1_weights,
+        shared_l2_weights=moe.mega_shared_l2_weights,
+        routing_in_buffer=routing is not None and routing.in_buffer,
+        buf=buf,
+        eplb_load_row=eplb_load_row,
+    )
+
+
+def _select_mega_moe_routes(
+    moe, hidden_states, forward_batch, input_ids_global, num_tokens, routing
+):
     if routing is not None:
         topk_ids = routing.topk_ids
         topk_weights = routing.topk_weights
@@ -842,27 +915,7 @@ def _run_mega_routed(
             if moe.routed_scaling_factor_fused_in_topk
             else float(moe.routed_scaling_factor)
         )
-
-    return run_mega_routed_experts(
-        moe.experts,
-        hidden_states,
-        topk_ids,
-        topk_weights,
-        hidden_size=hidden_size,
-        intermediate_size=moe.config.moe_intermediate_size,
-        top_k=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
-        num_tokens=num_tokens,
-        activation_clamp=moe.experts.moe_runner_config.swiglu_limit,
-        routed_scaling_factor=routed_scaling_factor,
-        num_shared_experts=(
-            0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
-        ),
-        shared_l1_weights=moe.mega_shared_l1_weights,
-        shared_l2_weights=moe.mega_shared_l2_weights,
-        routing_in_buffer=routing is not None and routing.in_buffer,
-        buf=buf,
-        eplb_load_row=eplb_load_row,
-    )
+    return topk_ids, topk_weights, routed_scaling_factor
 
 
 def _local_eplb_load_row(moe: DeepseekV2MoE) -> Optional[torch.Tensor]:
@@ -904,6 +957,20 @@ def mega_moe_symm_buffer(
 
     if num_max_tokens_per_rank is None:
         num_max_tokens_per_rank = mega_moe_num_max_tokens_per_rank()
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe import mega_moe
+
+        return mega_moe._get_mega_moe_symm_buffer(
+            get_parallel().moe_ep_group.device_group,
+            num_experts=experts.num_experts,
+            num_max_tokens_per_rank=num_max_tokens_per_rank,
+            num_topk=top_k,
+            hidden=hidden_size,
+            intermediate_hidden=intermediate_size,
+            num_shared_experts=num_shared_experts,
+            mma_type=mma_type or mega_moe._mega_moe_mma_type(experts),
+            activation=activation,
+        )
     return _get_mega_moe_symm_buffer(
         get_parallel().moe_ep_group.device_group,
         num_experts=experts.num_experts,
@@ -940,6 +1007,31 @@ def run_mega_routed_experts(
     combine_epilogue=None,
     inputs_staged: bool = False,
 ) -> torch.Tensor:
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe import mega_moe
+
+        return mega_moe.run_mega_routed_experts(
+            experts,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            num_tokens=num_tokens,
+            activation_clamp=activation_clamp,
+            routed_scaling_factor=routed_scaling_factor,
+            activation=activation,
+            num_shared_experts=num_shared_experts,
+            shared_l1_weights=shared_l1_weights,
+            shared_l2_weights=shared_l2_weights,
+            routing_in_buffer=routing_in_buffer,
+            buf=buf,
+            eplb_load_row=eplb_load_row,
+            min_reserved_num_sms=min_reserved_num_sms,
+            combine_epilogue=combine_epilogue,
+            inputs_staged=inputs_staged,
+        )
     # Rows are this rank's tokens; the returned rows are fully combined.
     # min_reserved_num_sms: SMs to leave for kernels the caller overlaps on another stream.
     # inputs_staged: the routing and the nvfp4 activations are already in `buf`

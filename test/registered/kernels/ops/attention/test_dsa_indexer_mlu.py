@@ -14,13 +14,13 @@ from unittest.mock import Mock, patch
 import torch
 import torch_mlu_ops
 
-from sglang.srt.layers.attention import mqa_logits_utils
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.test.ci.ci_register import register_mlu_ci
 from sglang.test.kernels.dsa_indexer_mlu import (
     create_forward_batch,
     create_indexer,
     enter_mlu_indexer_scope,
+    run_indexer,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -93,44 +93,20 @@ class TestDSAIndexerMLU(CustomTestCase):
                         wraps=torch_mlu_ops.get_indexer_paged_mqa_logits_metadata,
                     ) as scheduling,
                 ):
-                    indexer = create_indexer()
                     case = create_forward_batch(
                         prefill=prefill, short=short, page_size=page_size
                     )
                     self.assertEqual(scheduling.call_count, 0)
-                    q, k, weights = (
-                        t.to("mlu") for t in (case.q, case.k, case.weights)
-                    )
+                    rows = case.q.shape[0]
                     scorer = (
                         "indexer_mqa_logits" if prefill else "indexer_paged_mqa_logits"
                     )
-                    with (
-                        forward_context(ForwardContext(attn_backend=case.backend)),
-                        patch.multiple(
-                            indexer,
-                            _get_q_k_bf16=Mock(return_value=(q, k, None)),
-                            _get_k_bf16=Mock(return_value=k),
-                            _project_and_scale_head_gates=Mock(return_value=weights),
-                            _get_mqa_logits_budget_bytes=Mock(
-                                return_value=1024 if chunked else 2**30
-                            ),
-                        ),
-                        patch.object(
-                            mqa_logits_utils, "MQA_LOGITS_STATIC_SKIP_ELEMS", 0
-                        ),
-                        patch.object(
-                            torch_mlu_ops, scorer, wraps=getattr(torch_mlu_ops, scorer)
-                        ) as scoring,
-                    ):
-                        actual = indexer.forward_mlu(
-                            x=k,
-                            q_lora=q,
-                            positions=torch.arange(q.shape[0], device="mlu"),
-                            forward_batch=case.batch,
-                            layer_id=0,
-                        ).cpu()
+                    with patch.object(
+                        torch_mlu_ops, scorer, wraps=getattr(torch_mlu_ops, scorer)
+                    ) as scoring:
+                        actual = run_indexer(case, chunked=chunked).cpu()
                     self.assertEqual(
-                        scoring.call_count, 0 if short else q.shape[0] if chunked else 1
+                        scoring.call_count, 0 if short else rows if chunked else 1
                     )
                     if prefill and chunked:
                         # The tiny budget forces one whole request per K gather.
@@ -142,7 +118,7 @@ class TestDSAIndexerMLU(CustomTestCase):
                         )
                     self.assertEqual(
                         scheduling.call_count,
-                        0 if prefill else q.shape[0] if chunked else 1,
+                        0 if prefill else rows if chunked else 1,
                     )
                     torch.testing.assert_close(
                         actual.sort(1).values,
