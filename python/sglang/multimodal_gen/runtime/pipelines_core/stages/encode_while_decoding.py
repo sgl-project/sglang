@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 
 import torch
@@ -15,15 +14,16 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_replica_group,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.observability.logging import log_saved_output
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.pipelines_core.stages.media_encode import (
+    STREAMED_VIDEO_QUEUE_BYTES,
+    MediaEncodeStage,
+    MediaEncodeStreamSession,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-
-logger = init_logger(__name__)
 
 # Converted frames the encoder may hold on the GPU before the decode waits for it.
-_STREAMED_VIDEO_QUEUE_BYTES = 256 * 1024 * 1024
+_STREAMED_VIDEO_QUEUE_BYTES = STREAMED_VIDEO_QUEUE_BYTES
 
 
 def can_encode_while_decoding(
@@ -107,6 +107,8 @@ def output_rank_saved(saved: bool) -> bool:
 class EncodeWhileDecoding:
     """Feed each run of finished frames to the MP4 encoder while the VAE decodes the rest.
 
+    Delegates bounded chunk buffering and encoder lifecycle to
+    :class:`MediaEncodeStage` / :class:`MediaEncodeStreamSession`.
     ``audio`` may be a zero-argument callable (``CudaVideoEncoder.open``).
     """
 
@@ -118,118 +120,35 @@ class EncodeWhileDecoding:
         audio=None,
         audio_sample_rate: int | None = None,
         use_nvenc: bool = False,
+        stage: MediaEncodeStage | None = None,
     ):
         self.save_file_path = save_file_path
-        self._batch = batch
-        self._finish_frames = finish_frames
-        self._audio = audio
-        self._audio_sample_rate = audio_sample_rate
         self._use_nvenc = use_nvenc
-        self._encoder = None
-        self._failed = False
-        self._nvenc_started = False
-        self._encoded_frames = 0
+        self._stage = stage if stage is not None else MediaEncodeStage()
+        self._session: MediaEncodeStreamSession = self._stage.open_stream_session(
+            save_file_path,
+            batch,
+            finish_frames=finish_frames,
+            audio=audio,
+            audio_sample_rate=audio_sample_rate,
+            use_nvenc=use_nvenc,
+            max_bytes=_STREAMED_VIDEO_QUEUE_BYTES,
+        )
+
+    @property
+    def session(self) -> MediaEncodeStreamSession:
+        return self._session
 
     def __call__(self, frames: torch.Tensor) -> None:
         """Encode frames that are [1, 3, t, H, W] in [0, 1] after ``finish_frames``."""
-        if self._failed:
-            return
-        try:
-            # Untiled decoders can hand over an entire clip. Bound FP32
-            # postprocessing too, not just the queued uint8 frame copies.
-            height, width = frames.shape[-2:]
-            float_frame_bytes = 3 * height * width * 4
-            chunk_frames = max(
-                1, (_STREAMED_VIDEO_QUEUE_BYTES // 4) // float_frame_bytes
-            )
-            for chunk in frames.split(chunk_frames, dim=2):
-                if self._finish_frames is not None:
-                    chunk = self._finish_frames(chunk)
-                chunk = chunk[0]
-                if self._encoder is None:
-                    self._encoder = self._open(chunk)
-                    if self._encoder is None:
-                        self._failed = True
-                        return
-                self._encoder.write(chunk)
-                self._encoded_frames += int(chunk.shape[1])
-        except Exception:
-            self._fail()
+        self._session.push(frames)
 
     def _open(self, frames: torch.Tensor):
-        from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
-            CudaVideoEncoder,
-        )
-
-        height, width = int(frames.shape[-2]), int(frames.shape[-1])
-        os.makedirs(os.path.dirname(self.save_file_path) or ".", exist_ok=True)
-        kwargs = dict(
-            device=frames.device,
-            height=height,
-            width=width,
-            fps=self._batch.fps,
-            num_frames=self._batch.num_frames or int(frames.shape[1]),
-            audio_sample_rate=self._audio_sample_rate,
-            output_compression=self._batch.output_compression,
-            x264_preset=self._batch.x264_preset,
-        )
-        if self._use_nvenc:
-            from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
-                NvencVideoEncoder,
-            )
-
-            encoder = NvencVideoEncoder.try_open(
-                self.save_file_path,
-                audio=None,
-                **kwargs,
-                # These queued frames are FP32 until the worker converts them.
-                max_queued_frames=max(
-                    1, _STREAMED_VIDEO_QUEUE_BYTES // (12 * height * width)
-                ),
-            )
-            if encoder is not None:
-                self._nvenc_started = True
-                return encoder
-        return CudaVideoEncoder.open(
-            self.save_file_path,
-            audio=self._audio,
-            **kwargs,
-            max_queued_frames=_STREAMED_VIDEO_QUEUE_BYTES // (3 * height * width),
-        )
+        return self._session.open_encoder(frames)
 
     def finish(self) -> list[str] | None:
         """The saved path, or None when the worker has to save the frames instead."""
-        if self._failed or self._encoder is None:
-            return None
-        try:
-            self._encoder.close()
-            if self._nvenc_started and self._audio is not None:
-                from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
-                    _maybe_mux_audio_into_mp4,
-                )
-
-                _maybe_mux_audio_into_mp4(
-                    save_file_path=self.save_file_path,
-                    audio=self._audio,
-                    frames=range(self._encoded_frames),
-                    fps=self._batch.fps,
-                    audio_sample_rate=self._audio_sample_rate,
-                )
-        except Exception:
-            self._fail()
-            return None
-        log_saved_output(logger, self.save_file_path)
-        return [self.save_file_path]
+        return self._session.finish()
 
     def abort(self) -> None:
-        if self._encoder is not None:
-            self._encoder.abort()
-
-    def _fail(self) -> None:
-        self._failed = True
-        self.abort()
-        logger.warning_once(
-            "Encoding the video while it decodes failed; saving it after the "
-            "decode instead. Enable debug logging for exception details."
-        )
-        logger.debug("Streamed video encode failure", exc_info=True)
+        self._session.abort()

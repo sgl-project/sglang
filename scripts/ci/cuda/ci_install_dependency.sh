@@ -1055,11 +1055,11 @@ install_msa() {
         touch "${msa_dir}/.complete"
     fi
     $PIP_CMD install --no-deps -e "$msa_dir" $PIP_INSTALL_SUFFIX
-    if [ -f "${msa_dir}/integrations/sglang/pyproject.toml" ]; then
-        $PIP_CMD install --no-deps -e "${msa_dir}/integrations/sglang" $PIP_INSTALL_SUFFIX
-    fi
     flock --unlock 8
     exec 8>&-
+    # MSA no longer ships an SGLang plugin. Blackwell runners keep their venv across
+    # jobs, so remove the one an older MSA_COMMIT installed.
+    $PIP_UNINSTALL_CMD sglang-msa-mono $PIP_UNINSTALL_SUFFIX || true
     python3 -c "import inference, msa_v1; print(f'MSA {inference.__file__}')"
 
     mark_step_done "${FUNCNAME[0]}"
