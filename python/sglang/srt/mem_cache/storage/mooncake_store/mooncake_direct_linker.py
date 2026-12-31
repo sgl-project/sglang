@@ -130,19 +130,30 @@ def _storage_sharing(
     return suffixes, offload_pools, tp_shared
 
 
-def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> list[int]:
-    num_pages = len(page_exists)
-    if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-        boundary = page_exists.index(False) if False in page_exists else num_pages
-        return list(range(1, boundary + 1))
-    if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-        window = max(1, len(transfer.keys))
-        return [
-            prefix
-            for prefix in range(1, num_pages + 1)
-            if all(page_exists[max(0, prefix - window) : prefix])
-        ]
-    raise ValueError(f"Unsupported pool hit policy under PP: {transfer.hit_policy}")
+def _pp_restorable_prefixes(
+    transfers: list[PoolTransfer], hits: np.ndarray
+) -> list[int]:
+    # Every stage needs the same pages for a given pool. Intersect stages
+    # before computing windows so each pool only scans the sequence once.
+    present = hits.all(axis=0)
+    valid = np.ones(present.shape[1], dtype=bool)
+    for transfer, pages in zip(transfers, present, strict=True):
+        if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+            valid &= np.logical_and.accumulate(pages)
+        elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+            window = max(1, len(transfer.keys))
+            if window == 1:
+                valid &= pages
+                continue
+            # Subtract earlier misses only once a full window fits.
+            misses = np.cumsum(~pages)
+            misses[window:] -= misses[:-window]
+            valid &= misses == 0
+        else:
+            raise ValueError(
+                f"Unsupported pool hit policy under PP: {transfer.hit_policy}"
+            )
+    return (np.flatnonzero(valid) + 1).tolist()
 
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
@@ -485,27 +496,23 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             page_keys = list(kv.keys)
             if not expanded or not page_keys:
                 continue
-            rows = []
+            start = len(keys)
             for stage_suffixes in self.pp_stage_suffixes:
                 for transfer in expanded:
                     component_keys, _ = self.storage._get_hybrid_page_component_keys(
                         page_keys, transfer, stage_suffixes[transfer.name]
                     )
-                    rows.append((transfer, len(keys)))
                     keys.extend(self.storage._tag_keys(component_keys))
-            plans.append((index, len(page_keys), rows))
+            plans.append((index, expanded, len(page_keys), start, len(keys)))
         exists = self.storage._batch_exist(keys) if keys else []
         results: list[list[int]] = [[] for _ in requests]
-        for index, num_pages, rows in plans:
-            restorable = set(range(1, num_pages + 1))
-            for transfer, start in rows:
-                page_exists = [
-                    result == 1 for result in exists[start : start + num_pages]
-                ]
-                restorable.intersection_update(
-                    _restorable_prefixes(transfer, page_exists)
-                )
-            results[index] = sorted(restorable)
+        for index, expanded, num_pages, start, end in plans:
+            # The rank-keyed direct linker probes one object per stage, pool and page.
+            hits = np.asarray(exists[start:end]) == 1
+            results[index] = _pp_restorable_prefixes(
+                expanded,
+                hits.reshape(len(self.pp_stage_suffixes), len(expanded), num_pages),
+            )
             self._record_lookup(requests[index][0], results[index])
         return results
 
