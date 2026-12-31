@@ -101,13 +101,11 @@ def try_sm100_per_tensor_fp8_linear(
     if input_2d.shape[0] < _SM100_CUBLASLT_MIN_M:
         return None
 
-    if is_batch_invariant_mode_enabled():
+    if is_batch_invariant_mode_enabled() or not request_allows_lossless():
         return None
 
     if input_2d.dtype == torch.float8_e4m3fn:
-        output_dtype = pre_quant_output_dtype or (
-            bias.dtype if bias is not None else torch.bfloat16
-        )
+        output_dtype = pre_quant_output_dtype or torch.bfloat16
         qinput = input_2d.contiguous()
         x_scale = input_scale.view(1)
     elif input_2d.dtype in (torch.bfloat16, torch.float16):
@@ -415,6 +413,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
             input_scale=layer.input_scale,
             bias=bias,
             uniform_weight_scale=layer._sm100_uniform_weight_scale,
+            pre_quant_output_dtype=getattr(layer, "params_dtype", None),
         )
         if sm100_out is not None:
             return sm100_out

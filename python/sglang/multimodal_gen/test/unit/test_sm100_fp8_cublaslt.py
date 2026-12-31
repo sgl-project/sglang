@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt import fp8 as fp8_mod
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 
 
 @pytest.mark.skipif(
@@ -19,17 +22,18 @@ def test_sm100_per_tensor_fp8_matches_fp64_oracle_and_cuda_graph(prequant, with_
     from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
 
     torch.manual_seed(0)
+    dtype = torch.float16 if prequant else torch.bfloat16
     m, n, k = 512, 1024, 1024
-    x = torch.randn((1, m, k), device="cuda", dtype=torch.bfloat16) * 1.5
+    x = torch.randn((1, m, k), device="cuda", dtype=dtype) * 1.5
     w_kn = (
-        (torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.5)
+        (torch.randn((n, k), device="cuda", dtype=dtype) * 0.5)
         .to(torch.float8_e4m3fn)
         .t()
     )
     ins = torch.tensor(0.03, device="cuda", dtype=torch.float32)
     ws_scalar = torch.tensor(0.02, device="cuda", dtype=torch.float32)
     ws_chan = torch.full((n, 1), 0.02, device="cuda", dtype=torch.float32)
-    bias = torch.randn((n,), device="cuda", dtype=torch.bfloat16) if with_bias else None
+    bias = torch.randn((n,), device="cuda", dtype=dtype) if with_bias else None
 
     q_flat, _ = static_quant_fp8(x.view(-1, k), ins, repeat_scale=False)
     inp = q_flat.view(1, m, k) if prequant else x
@@ -38,18 +42,38 @@ def test_sm100_per_tensor_fp8_matches_fp64_oracle_and_cuda_graph(prequant, with_
         input=inp, weight=w_kn, weight_scale=ws_chan, input_scale=ins, bias=bias
     )
 
-    def run():
-        return fp8_mod.try_sm100_per_tensor_fp8_linear(
-            **args, uniform_weight_scale=True
-        )
+    layer = SimpleNamespace(
+        weight=w_kn,
+        weight_scale=ws_chan,
+        input_scale=ins,
+        params_dtype=dtype,
+        use_flashinfer_bmm=False,
+        _sm100_uniform_weight_scale=True,
+    )
+    method = fp8_mod.ModelOptFp8LinearMethod(
+        fp8_mod.ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+    )
+    out_cutlass = apply_fp8_linear(
+        **args, cutlass_fp8_supported=True, pre_quant_output_dtype=dtype
+    )
+    batch = SimpleNamespace(sampling_params=SimpleNamespace(quality="exact"))
+    with set_forward_context(0, None, batch):
+        assert torch.equal(method.apply(layer, inp, bias), out_cutlass)
 
-    # A vector of scales without a uniformity guarantee must stay on CUTLASS.
-    assert fp8_mod.try_sm100_per_tensor_fp8_linear(**args) is None
+    batch.sampling_params.quality = "lossless"
+
+    def run():
+        with set_forward_context(0, None, batch):
+            return method.apply(layer, inp, bias)
+
+    with set_forward_context(0, None, batch):
+        assert fp8_mod.try_sm100_per_tensor_fp8_linear(**args) is None
+        fast = fp8_mod.try_sm100_per_tensor_fp8_linear(
+            **args, uniform_weight_scale=True, pre_quant_output_dtype=dtype
+        )
     out_sm100 = run()
-    assert out_sm100 is not None
-    assert out_sm100.shape == (1, m, n)
-    assert out_sm100.dtype == torch.bfloat16
-    out_cutlass = apply_fp8_linear(**args, cutlass_fp8_supported=True)
+    assert out_sm100.dtype == dtype
+    assert torch.equal(out_sm100, fast)
 
     ref64 = (q_flat.to(torch.float64) @ w_kn.to(torch.float64)) * (
         ins.item() * ws_scalar.item()

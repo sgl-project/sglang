@@ -689,6 +689,7 @@ class Fp8LinearMethod(LinearMethodBase):
             input_scale=layer.input_scale,
             bias=bias,
             uniform_weight_scale=layer._sm100_uniform_weight_scale,
+            pre_quant_output_dtype=layer.orig_dtype,
         )
         if sm100_out is not None:
             return sm100_out
