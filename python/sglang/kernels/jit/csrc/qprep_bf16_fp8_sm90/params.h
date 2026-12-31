@@ -20,7 +20,6 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
-#include <cuda_runtime.h>
 
 namespace sglang {
 
@@ -49,8 +48,6 @@ struct QprepBf16Fp8Sm90Params {
   // 16B-aligned out rows (base pointer and both strides) -> smem-staged
   // coalesced uint4 stores for the nope half (else direct u16 stores)
   bool out_vec16;
-
-  cudaStream_t stream;
 };
 
 }  // namespace sglang
