@@ -20,7 +20,10 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
     BitsAndBytesConfig,
 )
-from sglang.multimodal_gen.runtime.loader import fsdp_load, rank_local_checkpoint
+from sglang.multimodal_gen.runtime.loader import fsdp_load
+from sglang.multimodal_gen.runtime.loader.checkpoints import (
+    rank_local as rank_local_checkpoint,
+)
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 

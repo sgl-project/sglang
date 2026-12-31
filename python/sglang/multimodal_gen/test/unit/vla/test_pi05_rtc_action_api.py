@@ -20,7 +20,7 @@ from sglang.multimodal_gen.runtime.models.vlas import pi05_policy
 from sglang.multimodal_gen.runtime.models.vlas.pi05_policy import Pi05PolicyModel
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.pipelines_core.stages import vla
-from sglang.multimodal_gen.runtime.vla.pi05_rtc import Pi05RTCGuidance
+from sglang.multimodal_gen.runtime.vla.pi05.rtc import Pi05RTCGuidance
 
 H = 8  # action horizon of the toy policy and of the test server
 STEPS = 10

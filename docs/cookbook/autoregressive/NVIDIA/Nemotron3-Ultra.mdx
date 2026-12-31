@@ -116,7 +116,7 @@ The generator only emits a runnable command for combinations that NVIDIA / SGLan
 ## 4. Model Invocation
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16 \
   --trust-remote-code \
   --tp 8 \
@@ -446,7 +446,7 @@ Content:
 - Model Deployment Command:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4 \
   --trust-remote-code \
   --tp 4 \
@@ -522,7 +522,7 @@ Max ITL (ms):                            2466.36
 
 **Launch Model**
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4 \
   --trust-remote-code \
   --tp 4 \

@@ -29,6 +29,7 @@ from sglang.srt.layers.quantization.gptq import (
 )
 from sglang.srt.layers.quantization.humming import HummingConfig
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4Config
+from sglang.srt.layers.quantization.mistral5_mx import Mistral5MxConfig
 from sglang.srt.layers.quantization.mlx import MlxQuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
@@ -94,6 +95,7 @@ BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
     "quark_int4fp8_moe": QuarkInt4Fp8Config,
     "humming": HummingConfig,
     "mxfp_w4a8": Mxfp4W4A8Config,
+    "mistral5_mx": Mistral5MxConfig,
 }
 
 

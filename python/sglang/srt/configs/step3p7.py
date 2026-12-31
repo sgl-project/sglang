@@ -2,6 +2,8 @@ from typing import Optional, Union
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
+
 
 class Step3p7VisionEncoderConfig(PretrainedConfig):
     model_type = "perception_encoder"
@@ -95,3 +97,8 @@ class Step3p7Config(PretrainedConfig):
         self.vision_select_layer = vision_select_layer
 
         super().__init__(**kwargs)
+
+
+register_draft_model_arch(
+    "Step3p7ForConditionalGeneration", "Step3p5MTP", promote_text_config=True
+)

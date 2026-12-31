@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 import torch
 
-from sglang.multimodal_gen.runtime import ipc_array
-from sglang.multimodal_gen.runtime.ipc_array import (
+from sglang.multimodal_gen.runtime.ipc import array as ipc_array
+from sglang.multimodal_gen.runtime.ipc.array import (
     NumpyArrayFileRef,
     TorchTensorFileRef,
     array_ipc_request,

@@ -8,6 +8,9 @@ import triton.language as tl
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 ATTN_RES_MAX_SOURCES = 16
+# The single-read kernel holds every source in registers; past 9 it loses to the chunked
+# and split kernels (MI350X: +5..+87% per call at 13-16 sources).
+ATTN_RES_1PASS_MAX_SOURCES = 9
 
 
 @triton.jit
@@ -353,10 +356,12 @@ _ROW_COUNTERS: dict = {}
 
 
 def _split_chunk(tokens, n, n_queries):
-    """Chunk width for the split kernel, or 0 for the one-CTA kernel. Swept on
-    MI350X (idle, hidden 4608, fused RMSNorm): the split wins with more sources
-    and queries, the one-CTA kernel with more rows (each split barrier writes back
-    and invalidates the XCD L2 once per CTA); wider chunks mean fewer CTAs."""
+    """Chunk width for the split kernel, or 0 for the one-CTA kernel, for the calls
+    the single-read kernel leaves (10+ sources, or more than 3 queries). From an
+    MI350X sweep over all source counts (idle, hidden 4608, fused RMSNorm), not
+    re-swept for this range: the split wins with more sources and queries, the
+    one-CTA kernel with more rows (each split barrier writes back and invalidates
+    the XCD L2 once per CTA); wider chunks mean fewer CTAs."""
     if tokens <= 8:
         return 512 if n_queries > 1 or n >= 5 else 0
     min_sources = (2, 3, 6) if n_queries > 1 else (7, 9, n + 1)
@@ -399,7 +404,9 @@ def attn_res(
     partial_addend) for each row of queries (n_queries, hidden; already scaled by
     hidden**-0.5). Returns one FP32 (tokens, hidden) tensor per query, or with norms
     (one (weight, pre_weight, eps, dtype) per query) those tensors RMS-normalized in
-    dtype, written into out (n_queries, tokens, hidden) when given."""
+    dtype, written into out (n_queries, tokens, hidden) when given. split / split_chunk
+    steer the chunked and split kernels only, which serve calls beyond the single-read
+    kernel's 3 queries and 9 sources, and batch-invariant mode."""
     n, (tokens, hidden) = len(sources), sources[0].shape
     if n > ATTN_RES_MAX_SOURCES:
         raise ValueError(f"attn_res supports at most {ATTN_RES_MAX_SOURCES} sources")
@@ -409,8 +416,19 @@ def attn_res(
     queries = queries.float().contiguous()
     n_queries = queries.shape[0]
     device = sources[0].device
-    scratch = torch.empty(
-        (n_queries, tokens, hidden), dtype=torch.float32, device=device
+    single_read = (
+        tokens > 0
+        and n_queries <= 3
+        and n <= ATTN_RES_1PASS_MAX_SOURCES
+        and not is_batch_invariant_mode_enabled()
+    )
+    # FP32 per query; the normalized single-read path writes normed directly
+    scratch = (
+        None
+        if single_read and norms is not None
+        else torch.empty(
+            (n_queries, tokens, hidden), dtype=torch.float32, device=device
+        )
     )
     norm_w = norm_pw = normed = None
     eps = 0.0
@@ -431,6 +449,26 @@ def attn_res(
             )
         )
         assert normed.shape == (n_queries, tokens, hidden) and normed.is_contiguous()
+    # The single-read kernel takes up to 3 queries and 9 sources; the chunked and split
+    # kernels below serve the rest. Batch-invariant mode also takes them: the single-read
+    # grid layout (and so the reduction order) changes with the row count.
+    if single_read:
+        from sglang.kernels.ops.layernorm.inkling2_attn_res_1pass_hip import (
+            attn_res_1pass,
+        )
+
+        attn_res_1pass(
+            sources=sources,
+            addend=partial_addend,
+            queries=queries,
+            scratch=scratch,
+            norm_w=norm_w,
+            norm_pw=norm_pw,
+            normed=normed,
+            eps=eps,
+            normalize_values=normalize_values,
+        )
+        return tuple((normed if norms is not None else scratch).unbind(0))
     # the split kernel and the wide chunk follow the batch size
     invariant = is_batch_invariant_mode_enabled()
     split = split and not invariant
@@ -476,7 +514,7 @@ def attn_res(
         return tuple((normed if norms is not None else scratch).unbind(0))
     # Swept on MI350X (idle, hidden 4608): small batches with few sources take the
     # whole hidden row in one 8192-wide chunk; otherwise 1024-wide chunks.
-    if tokens <= 64 and (n <= 5 or (n <= 9 and n_queries == 1)) and not invariant:
+    if tokens <= 64 and n <= 5 and not invariant:
         block, num_warps = 8192, 16
     else:
         block, num_warps = 1024, 4
