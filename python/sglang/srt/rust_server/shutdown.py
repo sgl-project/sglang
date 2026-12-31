@@ -34,13 +34,13 @@ the other DP groups (``DPShutdownVote``), so every rank on every node leaves
 the event loop at the same step.
 
 A launcher that got no SIGTERM (another node's, or one scheduler's own, began
-the drain) treats its first scheduler exiting 0 as that gang shutdown: it
-stops its subprocess watchdog and bounds the other schedulers by the same
-exit bound. A crashed scheduler exits non-zero after sending SIGQUIT to this
-process, whose handler kills the process tree; with a
+the drain) treats its first scheduler exiting 0 (with no crashed peer) as that
+gang shutdown: it stops its subprocess watchdog and bounds the other schedulers
+by the same exit bound. A crashed scheduler exits non-zero after sending SIGQUIT
+to this process, whose handler kills the process tree; with a
 ``--custom-sigquit-handler`` that does not, the same bound applies with the
 watchdog left armed, so the other schedulers are killed once it expires and
-the launcher returns. Without a local
+the launcher raises. Without a local
 listener-hosting scheduler (elastic EP joiners and plain data parallelism,
 whose schedulers the DP controller starts) the main process keeps its previous
 SIGTERM behavior.
@@ -57,6 +57,7 @@ import time
 from typing import Any, List, Optional
 
 from sglang.srt.managers.tokenizer_manager import _SCHEDULER_EXIT_TIMEOUT_SECS
+from sglang.srt.utils.watchdog import is_expected_drain_exit
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +119,48 @@ class RustServerSigtermDrain:
         except BlockingIOError:
             pass
 
+    def _scan_procs(
+        self,
+        seen_exited: dict[int, Optional[int]],
+        latched_failures: dict[int, tuple[Optional[int], Optional[int]]],
+        graceful_killed: set[int],
+    ) -> List[Any]:
+        """Single-pass snapshot of scheduler liveness and exits.
+
+        Observes each child exit at most once, sampling ``_sigterm_received``
+        immediately at that observation and latching failures before any
+        branch decision or logging so a SIGTERM arriving mid-scan or during
+        logging cannot erase an already-observed pre-SIGTERM crash.
+        """
+        alive: List[Any] = []
+        for idx, proc in enumerate(self._scheduler_procs):
+            if idx in seen_exited:
+                continue
+            if proc.is_alive():
+                alive.append(proc)
+                continue
+            sigterm_now = self._sigterm_received
+            code = proc.exitcode
+            seen_exited[idx] = code
+            if code == 0:
+                continue
+            if proc.pid in graceful_killed and code == -signal.SIGKILL:
+                continue
+            if sigterm_now and is_expected_drain_exit(code):
+                continue
+            latched_failures.setdefault(idx, (proc.pid, code))
+        return alive
+
+    @staticmethod
+    def _raise_latched_failures(
+        latched_failures: dict[int, tuple[Optional[int], Optional[int]]],
+    ) -> None:
+        if latched_failures:
+            details = ", ".join(
+                f"pid={pid} exitcode={code}" for pid, code in latched_failures.values()
+            )
+            raise RuntimeError(f"Scheduler process exited non-zero: {details}")
+
     def wait(self) -> None:
         """Block until every scheduler exited, or, once draining (or once a
         scheduler exited without a SIGTERM here), until Python's
@@ -125,11 +168,20 @@ class RustServerSigtermDrain:
         are killed and reaped, as Python's drain does, so a caller without the
         CLI's process-tree cleanup (a multiprocessing target) does not wait on
         them at exit. As in Python, a scheduler not reaped within
-        ``_REAP_TIMEOUT_SECS`` raises ``RuntimeError``."""
+        ``_REAP_TIMEOUT_SECS`` raises ``RuntimeError``. Latches non-zero exits
+        observed before SIGTERM (even if SIGTERM arrives before ``wait()``
+        returns) as well as post-SIGTERM fatal signals other than ``-SIGTERM``
+        and our own graceful deadline ``SIGKILL``s, and raises ``RuntimeError``."""
         procs = self._scheduler_procs
         exit_deadline = None
         announced = False
-        while alive := [proc for proc in procs if proc.is_alive()]:
+        clean_gang_shutdown = False
+        graceful_killed: set[int] = set()
+        seen_exited: dict[int, Optional[int]] = {}
+        latched_failures: dict[int, tuple[Optional[int], Optional[int]]] = {}
+        while alive := self._scan_procs(
+            seen_exited, latched_failures, graceful_killed
+        ):
             self._poll_notify()
             if self._sigterm_received and not announced:
                 announced = True
@@ -146,9 +198,11 @@ class RustServerSigtermDrain:
             elif (
                 exit_deadline is None
                 and not self._sigterm_received
-                and any(proc.exitcode == 0 for proc in procs)
+                and any(code == 0 for code in seen_exited.values())
+                and not latched_failures
             ):
                 # Killing the stragglers must not read as a crash.
+                clean_gang_shutdown = True
                 self._stop_watchdog()
                 exit_deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
                 logger.warning(
@@ -159,9 +213,9 @@ class RustServerSigtermDrain:
             elif (
                 exit_deadline is None
                 and not self._sigterm_received
-                and any(proc.exitcode is not None for proc in procs)
+                and latched_failures
             ):
-                # A crash: the watchdog stays armed so it is still reported.
+                # A crash: already latched above; watchdog stays armed.
                 exit_deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
                 logger.warning(
                     "Scheduler crashed; bounding the others by "
@@ -172,17 +226,33 @@ class RustServerSigtermDrain:
                     _SCHEDULER_EXIT_TIMEOUT_SECS + time.monotonic() - exit_deadline
                 )
                 logger.info(
-                    f"Scheduler exit deadline reached after {elapsed:.1f}s; sending "
-                    f"SIGKILL to unreaped schedulers: {[proc.pid for proc in alive]}"
+                    f"Scheduler exit deadline reached after {elapsed:.1f}s; "
+                    "sending SIGKILL to unreaped schedulers: "
+                    f"{[proc.pid for proc in alive]}"
                 )
+                # Recheck each PID immediately before killing so a child that
+                # died on its own during logging is observed rather than
+                # misattributed to our deadline SIGKILL.
+                killed_procs: List[Any] = []
                 for proc in alive:
+                    if not proc.is_alive():
+                        self._scan_procs(
+                            seen_exited, latched_failures, graceful_killed
+                        )
+                        continue
+                    if self._sigterm_received or clean_gang_shutdown:
+                        if proc.pid is not None:
+                            graceful_killed.add(proc.pid)
                     proc.kill()
+                    killed_procs.append(proc)
                 # Polled: join(timeout) blocks in waitpid once the sentinel
                 # closes, which a process in exit teardown does before it is
                 # reapable.
                 reap_deadline = time.monotonic() + _REAP_TIMEOUT_SECS
                 while (
-                    unreaped := [proc.pid for proc in alive if proc.is_alive()]
+                    unreaped := [
+                        proc.pid for proc in killed_procs if proc.is_alive()
+                    ]
                 ) and time.monotonic() < reap_deadline:
                     time.sleep(_REAP_POLL_SECS)
                 if unreaped:
@@ -192,11 +262,15 @@ class RustServerSigtermDrain:
                     )
                     logger.error(message)
                     raise RuntimeError(message)
+                self._scan_procs(seen_exited, latched_failures, graceful_killed)
+                self._raise_latched_failures(latched_failures)
                 return
             multiprocessing.connection.wait(
                 [proc.sentinel for proc in alive] + [self._notify],
                 timeout=_POLL_SECS,
             )
+        self._scan_procs(seen_exited, latched_failures, graceful_killed)
         log = logger.info if self._sigterm_received else logger.error
         for proc in procs:
             log(f"Scheduler {proc.pid} terminated with {proc.exitcode}")
+        self._raise_latched_failures(latched_failures)
