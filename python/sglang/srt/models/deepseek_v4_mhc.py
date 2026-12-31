@@ -753,12 +753,20 @@ def _compute_triplet(
     return coefficients
 
 
+def _npu_mega_mhc_available(device: torch.device) -> bool:
+    try:
+        from sgl_kernel_npu.operators.hyper_conn import mhc_mega_boundary_available
+    except ImportError:
+        return False
+    return mhc_mega_boundary_available(device)
+
+
 def can_use_mega_mhc(cfg: HcConfig, device: torch.device) -> bool:
     """Single-pass Mega-mHC boundary.
 
     SM100 keeps DeepGEMM behind its opt-in prefill flag. gfx950 DeepSeek-V4.1
     (hc_mult 4, hidden 5120) uses aiter ``flydsl_mega_mhc``. Ascend runs the
-    DeepGEMM-Ascend kernel for both prefill and decode. Context-parallel
+    operator from sgl-kernel-npu for both prefill and decode. Context-parallel
     prefill is unsupported everywhere.
     """
     if cfg.cp_prefill:
@@ -768,9 +776,7 @@ def can_use_mega_mhc(cfg: HcConfig, device: torch.device) -> bool:
             return False
         if is_batch_invariant_mode_enabled():
             return False
-        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-        return is_npu_arch35() and get_mega_mhc_kernel(device) is not None
+        return _npu_mega_mhc_available(device)
     if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
         return False
     if _is_hip:

@@ -4989,7 +4989,6 @@ class DeepseekV4Model(nn.Module):
                 hidden_states = input_embeds
             from sglang.kernels.ops.layernorm.mhc import hc_broadcast
 
-            op = None
             if (
                 hidden_states.device.type == "npu"
                 and self.hc_pre_from_prev_sublayer
@@ -4999,20 +4998,21 @@ class DeepseekV4Model(nn.Module):
                 and hidden_states.shape[-1] % 128 == 0
                 and hidden_states.is_contiguous()
             ):
-                from sglang.srt.hardware_backend.npu.dsv4.tile_kernels import (
-                    get_tile_kernels_op,
-                )
-
-                op = get_tile_kernels_op(
-                    hidden_states.device, "mhc", "expand_to_mhc_fwd"
-                )
-            if op is not None:
-                expanded = hidden_states.new_empty(
-                    hidden_states.shape[0], self.hc_mult, hidden_states.shape[-1]
-                )
-                op(hidden_states, expanded)
-                hidden_states = expanded
-                del expanded  # Let the layer loop release the initial streams.
+                op = None
+                try:
+                    from sgl_kernel_npu.operators.hyper_conn import (
+                        mhc_expand,
+                        mhc_expand_available,
+                    )
+                except ImportError:
+                    pass
+                else:
+                    if mhc_expand_available():
+                        op = mhc_expand
+                if op is not None:
+                    hidden_states = op(hidden_states, self.hc_mult)
+                else:
+                    hidden_states = hc_broadcast(hidden_states, self.hc_mult)
             else:
                 hidden_states = hc_broadcast(hidden_states, self.hc_mult)
         else:
@@ -5187,33 +5187,34 @@ class DeepseekV4Model(nn.Module):
         if self.hc_pre_from_prev_sublayer:
             from sglang.kernels.ops.layernorm.mhc import mhc_combine
 
-            op = None
             if (
                 pre_hc_head.device.type == "npu"
                 and self.hc_mult == 4
                 and pre_hc_head.shape[0] > 0
                 and pre_hc_head.dtype == torch.bfloat16
                 and pre_hc_head.is_contiguous()
+                and last_pre is not None
             ):
-                from sglang.srt.hardware_backend.npu.dsv4.tile_kernels import (
-                    get_tile_kernels_op,
-                )
-
-                op = get_tile_kernels_op(
-                    pre_hc_head.device, "mhc", "mhc_pre_apply_mix_fwd"
-                )
-            if op is not None and last_pre is not None:
-                streams = pre_hc_head.view(pre_hc_head.shape[0], self.hc_mult, -1)
-                mix = (
-                    last_pre.reshape(pre_hc_head.shape[0], self.hc_mult)
-                    .float()
-                    .contiguous()
-                )
-                hidden_states = pre_hc_head.new_empty(
-                    streams.shape[0], streams.shape[2]
-                )
-                op(streams, mix, hidden_states)
-            else:
+                try:
+                    from sgl_kernel_npu.operators.hyper_conn import (
+                        mhc_pre_apply_mix,
+                        mhc_pre_apply_mix_available,
+                    )
+                except ImportError:
+                    pass
+                else:
+                    if mhc_pre_apply_mix_available():
+                        streams = pre_hc_head.view(
+                            pre_hc_head.shape[0], self.hc_mult, -1
+                        )
+                        mix = (
+                            last_pre.reshape(pre_hc_head.shape[0], self.hc_mult)
+                            .float()
+                            .contiguous()
+                        )
+                        hidden_states = mhc_pre_apply_mix(streams, mix)
+                        last_pre = None
+            if last_pre is not None:
                 # The kernel widens each element to fp32 as it loads it.
                 hidden_states = mhc_combine(
                     pre_hc_head, last_pre, self.hc_mult, hidden_states.dtype

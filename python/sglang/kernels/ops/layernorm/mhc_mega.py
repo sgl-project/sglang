@@ -1,4 +1,4 @@
-"""DeepGEMM Mega-mHC for CUDA prefill and Ascend prefill and decode.
+"""DeepGEMM Mega-mHC wrapper for CUDA prefill; Ascend delegates to sgl-kernel-npu.
 
 Credit: DeepSeek's DeepGEMM project provides the fused Mega mHC kernel.
 https://github.com/deepseek-ai/DeepGEMM
@@ -14,21 +14,12 @@ import torch
 @cache
 def get_mega_mhc_kernel(device: torch.device) -> Optional[Callable]:
     # ROCm tensors also report "cuda" but use AITER instead of DeepGEMM.
-    if device.type != "npu" and not (
-        device.type == "cuda" and torch.version.cuda is not None
-    ):
+    if device.type != "cuda" or torch.version.cuda is None:
         return None
     try:
         deep_gemm = import_module("deep_gemm")
         kernel = deep_gemm.mega_mhc
-        if not callable(kernel):
-            return None
-        if device.type == "npu":
-            # DeepGEMM-Ascend requires 32 AI cores and queries the current device.
-            with torch.get_device_module(device).device(device):
-                if not callable(deep_gemm.get_num_sms) or deep_gemm.get_num_sms() != 32:
-                    return None
-        return kernel
+        return kernel if callable(kernel) else None
     except (ImportError, AttributeError, OSError, RuntimeError):
         return None
 
@@ -55,12 +46,39 @@ def mhc_mega_boundary(
 
     The collapse uses ``pre`` from the preceding sublayer, not the new pre
     produced from the updated residual. Preserve this DSv4.1 shifted ordering.
-    Used by the opt-in SM10x prefill path and by Ascend prefill and decode.
+    Used by the opt-in SM10x prefill path; Ascend calls the registered
+    ``sgl_kernel_npu.operators.hyper_conn.mhc_mega_boundary`` operator.
     Before CUDA graph capture, warm up on the capture stream to initialize
     DeepGEMM's per-stream barriers.
 
     ``y_fp8`` / ``y_gemm_sf`` also receive the normed rows as a DeepGEMM MXFP8 pair.
     """
+    if x.device.type == "npu":
+        if y_fp8 is not None or y_gemm_sf is not None or moe_input is not None:
+            raise ValueError(
+                "DeepGEMM-Ascend Mega-mHC does not support optional outputs"
+            )
+        from sgl_kernel_npu.operators.hyper_conn import (
+            mhc_mega_boundary as npu_mhc_mega_boundary,
+        )
+
+        return npu_mhc_mega_boundary(
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            fn,
+            scale,
+            base,
+            weight,
+            rms_eps,
+            hc_eps,
+            norm_eps,
+            sinkhorn_iters,
+            impl="auto",
+        )
+
     kernel = get_mega_mhc_kernel(x.device)
     if kernel is None:
         raise RuntimeError(f"DeepGEMM Mega-mHC is unavailable on {x.device}")

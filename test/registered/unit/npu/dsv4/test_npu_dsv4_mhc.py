@@ -2,7 +2,6 @@
 
 import sys
 import unittest
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -37,65 +36,40 @@ class TestNpuDsv4Mhc(CustomTestCase):
 
     def test_mega_mhc_requires_a_compatible_npu_provider(self):
         """The Ascend kernel rejects nonempty calls on 28-core cards."""
-        from sglang.kernels.ops.layernorm import mhc_mega
-        from sglang.srt.hardware_backend.npu import utils as npu_utils
         from sglang.srt.models import deepseek_v4_mhc as mhc
 
         cfg = SimpleNamespace(cp_prefill=False, mult=4, hidden=5120)
-        lookup = mhc_mega.get_mega_mhc_kernel
-        lookup.cache_clear()
-        self.addCleanup(lookup.cache_clear)
+        device = Mock(type="npu")
         with (
             patch.object(mhc, "_is_npu", True),
             patch.object(
                 mhc, "is_batch_invariant_mode_enabled", return_value=False
             ) as invariant,
-            patch.object(npu_utils, "is_npu_arch35", return_value=True) as arch35,
-            patch.object(
-                torch,
-                "get_device_module",
-                return_value=SimpleNamespace(device=nullcontext),
-            ),
-            patch.object(mhc_mega, "import_module") as load,
+            patch.object(mhc, "_npu_mega_mhc_available") as available,
         ):
-            load.side_effect = ImportError("DeepGEMM not installed")
-            self.assertFalse(mhc.can_use_mega_mhc(cfg, Mock(type="npu")))
-            load.side_effect = None
-            load.return_value = SimpleNamespace()
-            self.assertFalse(mhc.can_use_mega_mhc(cfg, Mock(type="npu")))
-
-            # A second probe on either device would exhaust this sequence.
-            load.return_value = SimpleNamespace(
-                mega_mhc=lambda: None, get_num_sms=Mock(side_effect=[28, 32])
-            )
-            small, large = Mock(type="npu"), Mock(type="npu")
-            for _ in range(2):
-                self.assertFalse(mhc.can_use_mega_mhc(cfg, small))
-                self.assertTrue(mhc.can_use_mega_mhc(cfg, large))
+            available.return_value = False
+            self.assertFalse(mhc.can_use_mega_mhc(cfg, device))
+            available.return_value = True
+            self.assertTrue(mhc.can_use_mega_mhc(cfg, device))
             invariant.return_value = True
-            self.assertFalse(mhc.can_use_mega_mhc(cfg, large))
+            self.assertFalse(mhc.can_use_mega_mhc(cfg, device))
             invariant.return_value = False
-            arch35.return_value = False
-            self.assertFalse(mhc.can_use_mega_mhc(cfg, large))
-
-    def test_optional_tile_kernel_discovery(self):
-        """A partial TileKernels install must leave the ordinary mHC path usable."""
-        from sglang.srt.hardware_backend.npu.dsv4 import tile_kernels
-
-        load = tile_kernels._load_tile_kernels_op
-        self.addCleanup(load.cache_clear)
-        for probe, module in (
-            ([True, True, OSError("missing shared library")], None),
-            ([True] * 3, ModuleNotFoundError("tile_kernels.mhc")),
-            ([True] * 3, SimpleNamespace(expand_to_mhc_fwd=42)),
-        ):
-            with (
-                self.subTest(probe=probe, module=module),
-                patch.object(tile_kernels, "find_spec", side_effect=probe),
-                patch.object(tile_kernels, "import_module", side_effect=[module]),
-            ):
-                load.cache_clear()
-                self.assertIsNone(load("mhc", "expand_to_mhc_fwd"))
+            available.return_value = False
+            self.assertFalse(
+                mhc.can_use_mega_mhc(
+                    SimpleNamespace(cp_prefill=True, mult=4, hidden=5120), device
+                )
+            )
+            self.assertFalse(
+                mhc.can_use_mega_mhc(
+                    SimpleNamespace(cp_prefill=False, mult=2, hidden=5120), device
+                )
+            )
+            self.assertFalse(
+                mhc.can_use_mega_mhc(
+                    SimpleNamespace(cp_prefill=False, mult=4, hidden=2048), device
+                )
+            )
 
     def test_pre_uses_kernel_default_with_shifted_mix(self):
         """Pinning a backend by CANN version bypassed the fused pre-mix on 9.3."""
