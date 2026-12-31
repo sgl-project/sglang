@@ -34,10 +34,12 @@ from sglang.srt.model_executor.encoder_swa_replay import (
     _fold_batch,
     drop_folded_rows,
     folded_replay_rows,
+    prepare_prefill_replay_resets,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+from sglang.srt.models.deepseek_v4_replay_tail import mm_items_required_for_prefill
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -201,6 +203,56 @@ class TestPrefillReplayResets(CustomTestCase):
             ):
                 batch.prepare_for_extend()
             self.assertEqual(batch.encoder_swa_reset, [True, False, True])
+
+    def test_replay_window_rejects_overlapping_metadata_only_image(self):
+        """An image ending inside the 128-token replay window needs an embedding on
+        prefill; an image ending strictly before prefix_len - 128 does not."""
+        before = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(10, 71)])
+        touching = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(10, 72)])
+        in_extend = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(210, 219)])
+        after = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(220, 240)])
+        self.assertEqual(
+            mm_items_required_for_prefill(
+                [before, touching, in_extend, after],
+                prefix_len=200,
+                replay_window=128,
+                seq_len=220,
+            ),
+            [touching, in_extend],
+        )
+
+        def make_req(rid: str, item: MultimodalDataItem) -> Req:
+            req = Req(
+                rid, None, array("q", [1] * 220), SamplingParams(max_new_tokens=1)
+            )
+            req.refresh_fill_ids()
+            req.prefix_len = 200
+            req.extend_end = 220
+            req.multimodal_inputs = MultimodalInputs(mm_items=[item], im_token_id=42)
+            return req
+
+        emb_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(10, 72)],
+            precomputed_embeddings=torch.zeros(63, 4),
+        )
+        with (
+            get_context().override_server_args(enable_encoder_swa_bounded_replay=True),
+            patch(
+                "sglang.srt.model_executor.encoder_swa_replay.get_platform",
+                return_value=SimpleNamespace(is_cuda=True),
+            ),
+        ):
+            self.assertEqual(
+                prepare_prefill_replay_resets(
+                    [make_req("ok-before", before), make_req("ok-emb", emb_item)]
+                ),
+                [True, True],
+            )
+            with self.assertRaisesRegex(
+                ValueError, "Encoder SWA replay overlaps a metadata-only multimodal"
+            ):
+                prepare_prefill_replay_resets([make_req("bad-replay", touching)])
 
 
 class TestFoldedExtendRows(CustomTestCase):

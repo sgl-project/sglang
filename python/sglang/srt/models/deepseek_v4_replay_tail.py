@@ -14,7 +14,7 @@ from __future__ import annotations
 import copy
 import logging
 from contextlib import contextmanager, nullcontext
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -68,9 +68,47 @@ from sglang.srt.utils import is_cuda, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsv4.late_layer_tail import LateLayerTail
+    from sglang.srt.managers.req_types import MultimodalDataItem
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_REPLAY_WINDOW = 128
+
+
+def mm_items_required_for_prefill(
+    mm_items: Sequence[Optional[MultimodalDataItem]],
+    prefix_len: int,
+    replay_window: int = DEFAULT_REPLAY_WINDOW,
+    seq_len: Optional[int] = None,
+) -> List[MultimodalDataItem]:
+    """Return multimodal items overlapping ``[max(0, prefix_len - replay_window), seq_len)``.
+
+    Inclusive ``item.offsets`` spans are checked against the half-open active
+    prefill + SWA replay window; when ``seq_len`` is None, any item extending
+    to or past ``max(0, prefix_len - replay_window)`` is returned.
+    """
+    if prefix_len < 0:
+        raise ValueError(f"prefix_len must be non-negative, got {prefix_len}")
+    if replay_window < 0:
+        raise ValueError(f"replay_window must be non-negative, got {replay_window}")
+    window_start = max(0, prefix_len - replay_window)
+    if seq_len is not None and seq_len <= window_start:
+        return []
+    required: List[MultimodalDataItem] = []
+    for item in mm_items:
+        if item is None:
+            continue
+        if item.offsets is None:
+            required.append(item)
+            continue
+        if any(
+            end >= window_start and (seq_len is None or start < seq_len)
+            for start, end in item.offsets
+        ):
+            required.append(item)
+    return required
+
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()

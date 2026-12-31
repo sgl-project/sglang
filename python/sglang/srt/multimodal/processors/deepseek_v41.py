@@ -2,10 +2,12 @@
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from functools import partial
 from typing import Optional
 
 import msgspec
+import numpy as np
 import torch
 
 from sglang.srt.environ import envs
@@ -31,7 +33,7 @@ from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactInput,
 )
 from sglang.srt.multimodal.media_io import ImageData
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
@@ -51,6 +53,126 @@ def _pack_patches(patches: torch.Tensor) -> Optional[torch.Tensor]:
     if not torch.equal(unpack_patches(packed, patches.dtype), patches):
         return None
     return packed
+
+
+_PRECOMPUTED_RESERVED_KEYS = frozenset(
+    {
+        "precomputed_embeddings",
+        "format",
+        "modality",
+        "offsets",
+        "hash",
+        "pad_value",
+        "identity",
+        "num_tokens",
+        "image_grid_thw",
+        "grid_thw",
+    }
+)
+
+
+def _is_precomputed_image_input(item) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    if "precomputed_embeddings" in item:
+        return True
+    fmt = item.get("format")
+    return fmt in (
+        MultimodalInputFormat.PRECOMPUTED_EMBEDDING,
+        MultimodalInputFormat.PRECOMPUTED_EMBEDDING.value,
+        MultimodalInputFormat.PROCESSOR_OUTPUT,
+        MultimodalInputFormat.PROCESSOR_OUTPUT.value,
+    )
+
+
+def _iter_grid_entries(img_grid_thw) -> list:
+    if isinstance(img_grid_thw, torch.Tensor):
+        tensor = img_grid_thw.detach().cpu()
+        return [tensor] if tensor.ndim == 1 else list(tensor)
+    if isinstance(img_grid_thw, np.ndarray):
+        return [img_grid_thw] if img_grid_thw.ndim == 1 else list(img_grid_thw)
+    return list(img_grid_thw)
+
+
+def _parse_dsv41_grid(grid, downsample_ratio: int) -> tuple[int, int, int]:
+    if isinstance(grid, torch.Tensor):
+        vals = grid.detach().cpu().reshape(-1).tolist()
+    elif isinstance(grid, np.ndarray):
+        vals = grid.reshape(-1).tolist()
+    else:
+        vals = np.asarray(grid).reshape(-1).tolist()
+    if len(vals) not in (2, 3):
+        raise ValueError(
+            f"Invalid DeepSeek-V4.1 image grid {vals}; expected [h, w] or [t, h, w]"
+        )
+    h, w = int(vals[-2]), int(vals[-1])
+    lh = (h + downsample_ratio - 1) // downsample_ratio
+    lw = (w + downsample_ratio - 1) // downsample_ratio
+    return h, w, num_image_tokens(lh, lw)
+
+
+def _resolve_image_spans(
+    ids: list[int], image_token_id: int, counts: list[int]
+) -> tuple[list[int], list[tuple[int, int]]]:
+    """Resolve image offsets for both unexpanded (EPD) and pre-expanded (TEPD) prompts."""
+    num_placeholders = ids.count(image_token_id)
+    if not counts:
+        if num_placeholders != 0:
+            raise ValueError(
+                f"Prompt has {num_placeholders} image placeholders but 0 images were provided"
+            )
+        return list(ids), []
+    if any(count <= 0 for count in counts):
+        raise ValueError(f"Image token counts must be positive, got {counts}")
+
+    if num_placeholders == len(counts):
+        tokens: list[int] = []
+        offsets: list[tuple[int, int]] = []
+        img_idx = 0
+        for token in ids:
+            if token != image_token_id:
+                tokens.append(token)
+                continue
+            count = counts[img_idx]
+            start = len(tokens)
+            tokens.extend([image_token_id] * count)
+            offsets.append((start, start + count - 1))
+            img_idx += 1
+        return tokens, offsets
+
+    expected_expanded = sum(counts)
+    if num_placeholders == expected_expanded:
+        tokens = list(ids)
+        offsets = []
+        pos = 0
+        img_idx = 0
+        n_ids = len(tokens)
+        while pos < n_ids:
+            if tokens[pos] != image_token_id:
+                pos += 1
+                continue
+            if img_idx >= len(counts):
+                raise ValueError("More pre-expanded image spans than image entries")
+            count = counts[img_idx]
+            end = pos + count
+            if end > n_ids or any(t != image_token_id for t in tokens[pos:end]):
+                raise ValueError(
+                    f"Pre-expanded image span {img_idx} at offset {pos} "
+                    f"does not have {count} contiguous image tokens"
+                )
+            offsets.append((pos, end - 1))
+            pos = end
+            img_idx += 1
+        if img_idx != len(counts):
+            raise ValueError(
+                f"Found {img_idx} pre-expanded image spans for {len(counts)} images"
+            )
+        return tokens, offsets
+
+    raise ValueError(
+        f"Prompt has {num_placeholders} image tokens, expected {len(counts)} "
+        f"(unexpanded) or {expected_expanded} (pre-expanded)"
+    )
 
 
 class DeepseekV41ImageArtifact(msgspec.Struct, frozen=True):
@@ -169,11 +291,185 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
         return patches, plan, h, w, lh, lw
 
+    def _tokenize_prompt(self, prompt) -> list[int]:
+        if isinstance(prompt, list):
+            return list(prompt)
+        if isinstance(prompt, torch.Tensor):
+            return prompt.flatten().tolist()
+        return self._processor.encode(prompt)
+
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        ids = self._tokenize_prompt(prompt)
+        img_grid_thw = kwargs.get("img_grid_thw")
+        image_embeddings = (
+            embeddings.get(Modality.IMAGE) if embeddings is not None else None
+        )
+        downsample_ratio = self.hf_config.vision_downsample_ratio
+
+        if img_grid_thw is not None:
+            parsed = [
+                _parse_dsv41_grid(grid, downsample_ratio)
+                for grid in _iter_grid_entries(img_grid_thw)
+            ]
+            counts = [count for _, _, count in parsed]
+            metadata_list = [{"n_vit_h": h, "n_vit_w": w} for h, w, _ in parsed]
+        elif isinstance(image_embeddings, (list, tuple)):
+            counts = [int(torch.as_tensor(emb).shape[0]) for emb in image_embeddings]
+            metadata_list = [{} for _ in counts]
+        elif image_embeddings is None:
+            counts = []
+            metadata_list = []
+        else:
+            raise ValueError(
+                "DeepseekV41ImageProcessor.get_mm_data requires img_grid_thw "
+                "for concatenated image embeddings"
+            )
+
+        if not counts:
+            per_image_embeddings = []
+        elif isinstance(image_embeddings, torch.Tensor):
+            total_tokens = sum(counts)
+            if image_embeddings.shape[0] != total_tokens:
+                raise ValueError(
+                    f"Received {image_embeddings.shape[0]} image embedding rows, "
+                    f"expected {total_tokens} from img_grid_thw"
+                )
+            per_image_embeddings = []
+            row = 0
+            for count in counts:
+                per_image_embeddings.append(image_embeddings[row : row + count])
+                row += count
+        elif isinstance(image_embeddings, (list, tuple)):
+            if len(image_embeddings) != len(counts):
+                raise ValueError(
+                    f"Received {len(image_embeddings)} image embedding tensors "
+                    f"for {len(counts)} grids"
+                )
+            per_image_embeddings = []
+            for emb, count in zip(image_embeddings, counts):
+                tensor = emb if isinstance(emb, torch.Tensor) else torch.as_tensor(emb)
+                if tensor.shape[0] != count:
+                    raise ValueError(
+                        f"Image embedding length {tensor.shape[0]} does not match "
+                        f"expected token count {count}"
+                    )
+                per_image_embeddings.append(tensor)
+        else:
+            raise ValueError(
+                "DeepseekV41ImageProcessor.get_mm_data requires image embeddings "
+                f"for {len(counts)} grids"
+            )
+
+        tokens, offsets = _resolve_image_spans(ids, self.image_token_id, counts)
+        items = [
+            MultimodalDataItem(
+                modality=Modality.IMAGE,
+                offsets=[offset],
+                precomputed_embeddings=emb,
+                model_specific_data=metadata,
+            )
+            for offset, emb, metadata in zip(
+                offsets, per_image_embeddings, metadata_list
+            )
+        ]
+        return MultimodalProcessorOutput(
+            input_ids=tokens,
+            mm_items=items,
+            im_token_id=self.image_token_id,
+        )
+
+    def _process_precomputed_images(
+        self, ids: list[int], image_data
+    ) -> MultimodalProcessorOutput:
+        if not all(_is_precomputed_image_input(entry) for entry in image_data):
+            raise ValueError(
+                "Cannot mix raw image inputs and precomputed embeddings in one request"
+            )
+        downsample_ratio = self.hf_config.vision_downsample_ratio
+        counts: list[int] = []
+        parsed_entries = []
+        for entry in image_data:
+            raw_emb = entry.get("precomputed_embeddings")
+            emb = (
+                None
+                if raw_emb is None
+                else (
+                    raw_emb
+                    if isinstance(raw_emb, torch.Tensor)
+                    else torch.as_tensor(raw_emb)
+                )
+            )
+            metadata = {
+                k: v for k, v in entry.items() if k not in _PRECOMPUTED_RESERVED_KEYS
+            }
+            grid_count = None
+            if entry.get("n_vit_h") is not None and entry.get("n_vit_w") is not None:
+                h, w, grid_count = _parse_dsv41_grid(
+                    (entry["n_vit_h"], entry["n_vit_w"]), downsample_ratio
+                )
+                metadata["n_vit_h"] = h
+                metadata["n_vit_w"] = w
+            else:
+                grid = entry.get("image_grid_thw")
+                if grid is None:
+                    grid = entry.get("grid_thw")
+                if grid is not None:
+                    h, w, grid_count = _parse_dsv41_grid(grid, downsample_ratio)
+                    metadata["n_vit_h"] = h
+                    metadata["n_vit_w"] = w
+
+            if emb is not None:
+                count = int(emb.shape[0])
+                if grid_count is not None and count != grid_count:
+                    raise ValueError(
+                        f"Precomputed embedding length {count} does not match "
+                        f"grid token count {grid_count}"
+                    )
+            elif grid_count is not None:
+                count = grid_count
+            elif entry.get("offsets") is not None:
+                count = sum(
+                    int(end) - int(start) + 1 for start, end in entry["offsets"]
+                )
+            elif entry.get("num_tokens") is not None:
+                count = int(entry["num_tokens"])
+            else:
+                raise ValueError(
+                    "Precomputed image entry requires precomputed_embeddings, "
+                    "grid metadata, offsets, or num_tokens"
+                )
+            counts.append(count)
+            parsed_entries.append((entry, emb, metadata))
+
+        tokens, offsets = _resolve_image_spans(ids, self.image_token_id, counts)
+        items = []
+        for (entry, emb, metadata), offset in zip(parsed_entries, offsets):
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                offsets=[offset],
+                precomputed_embeddings=emb,
+                format=MultimodalInputFormat.PRECOMPUTED_EMBEDDING,
+                hash=entry.get("hash"),
+                pad_value=entry.get("pad_value"),
+                model_specific_data=metadata,
+            )
+            identity = entry.get("identity")
+            if identity is not None:
+                item.set_identity(identity)
+            items.append(item)
+        return MultimodalProcessorOutput(
+            input_ids=tokens,
+            mm_items=self._prepare_mm_items_for_transport(items),
+            im_token_id=self.image_token_id,
+        )
+
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
     ):
         is_tokenized = isinstance(input_text, list)
         ids = input_text if is_tokenized else self._processor.encode(input_text)
+        if image_data and any(_is_precomputed_image_input(item) for item in image_data):
+            return self._process_precomputed_images(ids, image_data)
         # Count request images before the legacy loader can drop unmatched ones.
         # For tokenized prompts, the IDs distinguish placeholders from literal text.
         num_placeholders = ids.count(self.image_token_id)

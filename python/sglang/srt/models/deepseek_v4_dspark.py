@@ -685,6 +685,7 @@ def _uses_stage_local_draft_weights() -> bool:
 
 
 class DeepseekV4ForCausalLMDSpark(nn.Module):
+    supports_pd_decode_metadata_only_mm_inputs = True
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
 
     precompile_kernels_after_loading = (

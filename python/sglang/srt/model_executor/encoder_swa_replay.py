@@ -56,20 +56,43 @@ def prepare_prefill_replay_resets(reqs) -> list[bool] | None:
     """Validate replay inputs and capture reset decisions before slot allocation."""
     if not get_exec().features.enable_encoder_swa_bounded_replay:
         return None
+    resets = []
     for req in reqs:
+        reset = resets_swa_window(req)
         mm = req.multimodal_inputs
-        if mm is not None and (
-            not get_platform().is_cuda
-            or any(item.modality != Modality.IMAGE for item in mm.mm_items)
-        ):
-            raise ValueError(
-                "encoder SWA replay supports multimodal inputs only for image requests on CUDA"
+        if mm is not None:
+            if not get_platform().is_cuda or any(
+                item.modality != Modality.IMAGE for item in mm.mm_items
+            ):
+                raise ValueError(
+                    "encoder SWA replay supports multimodal inputs only for image requests on CUDA"
+                )
+            from sglang.srt.models.deepseek_v4_replay_tail import (
+                mm_items_required_for_prefill,
             )
+
+            window = replay_len(req.prefix_len) if reset else 0
+            required = mm_items_required_for_prefill(
+                mm.mm_items,
+                prefix_len=req.prefix_len,
+                replay_window=window,
+                seq_len=req.extend_end,
+            )
+            if any(
+                item.feature is None and item.precomputed_embeddings is None
+                for item in required
+            ):
+                raise ValueError(
+                    "Encoder SWA replay overlaps a metadata-only multimodal "
+                    f"item in [{max(0, req.prefix_len - window)}, {req.extend_end}) "
+                    f"for req {req.rid} without feature or precomputed_embeddings"
+                )
         if req.input_embeds is not None or req.positional_embed_overrides is not None:
             raise ValueError(
                 "encoder SWA replay does not support input_embeds or positional_embed_overrides"
             )
-    return [resets_swa_window(req) for req in reqs]
+        resets.append(reset)
+    return resets
 
 
 def folded_replay_lens(batch) -> list[int]:

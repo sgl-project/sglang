@@ -16,12 +16,14 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     PACKED_PATCHES_KEY,
     image_token_types,
     materialize_image_gpu,
+    num_image_tokens,
     patchify_image,
     plan_image_grid,
     prepare_image_gpu,
     unpack_patches,
 )
 from sglang.srt.multimodal.media_io import ImageData
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.deepseek_v41 import (
     DeepseekV41ImageProcessor,
     _pack_patches,
@@ -474,6 +476,90 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
             ValueError, "0 image placeholders but 1 image input"
         ):
             self._process([], images)
+
+
+class TestDeepseekV41PrecomputedEmbeddings(CustomTestCase):
+    """Precomputed-embedding layout parity across unexpanded (EPD) and pre-expanded (TEPD) prompts."""
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        args = ServerArgs(
+            model_path="dummy", image_processor_backend="pil", mm_process_config={}
+        )
+        publish(args, role="tokenizer")
+        self.image_token_id = 999
+        self.config = SimpleNamespace(
+            image_token_id=self.image_token_id,
+            vision_patch_size=14,
+            vision_downsample_ratio=3,
+            vision_max_n_token=1024,
+            vision_min_pixels=295936,
+            vision_max_wh_ratio=None,
+        )
+        tokenizer = SimpleNamespace(
+            convert_ids_to_tokens=lambda tid: (
+                "<image>" if tid == self.image_token_id else str(tid)
+            ),
+            encode=lambda text: [1, self.image_token_id, 2],
+        )
+        self.processor = DeepseekV41ImageProcessor(
+            self.config, args, tokenizer, "default"
+        )
+
+    def test_epd_unexpanded_and_tepd_preexpanded_produce_identical_layout(self):
+        grids = torch.tensor([[1, 6, 9], [1, 9, 6]], dtype=torch.int64)
+        c0 = num_image_tokens(2, 3)
+        c1 = num_image_tokens(3, 2)
+        emb = torch.arange((c0 + c1) * 4, dtype=torch.float32).reshape(c0 + c1, 4)
+
+        unexpanded = [10, self.image_token_id, 20, self.image_token_id, 30]
+        preexpanded = (
+            [10] + [self.image_token_id] * c0 + [20] + [self.image_token_id] * c1 + [30]
+        )
+        epd_out = self.processor.get_validated_mm_data(
+            unexpanded, {Modality.IMAGE: emb}, img_grid_thw=grids
+        )
+        tepd_out = self.processor.get_validated_mm_data(
+            preexpanded, {Modality.IMAGE: emb}, img_grid_thw=grids
+        )
+        self.assertEqual(epd_out.input_ids, preexpanded)
+        self.assertEqual(tepd_out.input_ids, preexpanded)
+        self.assertEqual(
+            [item.offsets for item in epd_out.mm_items],
+            [item.offsets for item in tepd_out.mm_items],
+        )
+        torch.testing.assert_close(epd_out.mm_items[0].precomputed_embeddings, emb[:c0])
+        torch.testing.assert_close(
+            tepd_out.mm_items[1].precomputed_embeddings, emb[c0:]
+        )
+
+        # Adjacent pre-expanded images with no separating text token.
+        adjacent = [10] + [self.image_token_id] * (c0 + c1) + [30]
+        adj_out = self.processor.get_validated_mm_data(
+            adjacent, {Modality.IMAGE: emb}, img_grid_thw=grids
+        )
+        self.assertEqual(
+            [item.offsets for item in adj_out.mm_items],
+            [[(1, c0)], [(c0 + 1, c0 + c1)]],
+        )
+
+        # process_mm_data_async supports precomputed + metadata-only entries on both layouts.
+        entries = [
+            {"precomputed_embeddings": None, "image_grid_thw": grids[0], "hash": 11},
+            {
+                "precomputed_embeddings": emb[c0:],
+                "image_grid_thw": grids[1],
+                "hash": 22,
+            },
+        ]
+        for ids in (unexpanded, preexpanded):
+            out = asyncio.run(
+                self.processor.process_mm_data_async(entries, ids, request_obj=None)
+            )
+            self.assertEqual(out.input_ids, preexpanded)
+            self.assertIsNone(out.mm_items[0].precomputed_embeddings)
+            torch.testing.assert_close(out.mm_items[1].precomputed_embeddings, emb[c0:])
 
 
 if __name__ == "__main__":
