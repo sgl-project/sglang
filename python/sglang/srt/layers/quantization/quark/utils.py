@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import re
+import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -28,6 +28,14 @@ except ImportError:
 
     dynamic_mxfp4_quant = raise_aiter_import_error
 from torch import nn
+
+from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.utils import (
+    is_equal_or_regex_match as _is_equal_or_regex_match,
+)
+from sglang.srt.utils import log_info_on_rank0
+
+logger = logging.getLogger(__name__)
 
 
 def deep_compare(dict1: Any, dict2: Any) -> bool:
@@ -120,27 +128,6 @@ def check_equal_or_regex_match(layer_name: str, targets: Iterable[str]) -> bool:
     return False
 
 
-def _is_equal_or_regex_match(
-    value: str, target: str, check_contains: bool = False
-) -> bool:
-    """
-    Checks whether a value is exactly equal or a regex match for target
-    if target starts with 're:'. If check_contains is set to True,
-    additionally checks if the target string is contained within the value.
-    """
-
-    if target.startswith("re:"):
-        pattern = target[3:]
-        if re.match(pattern, value):
-            return True
-    elif check_contains:
-        if target.lower() in value.lower():
-            return True
-    elif target == value:
-        return True
-    return False
-
-
 # utility for tensor dims > 2 cases
 def b_dynamic_mxfp4_quant(x):
     h, b, d = x.shape
@@ -190,8 +177,45 @@ def e8m0_to_f32(x):
     return x_f32
 
 
+_mla_absorb_bf16_logged = set()
+
+
+def _keep_mla_absorb_bf16(w: torch.Tensor) -> bool:
+    """Whether SGLANG_USE_MLA_ABSORB_BF16 keeps this kv_b_proj out of mxfp4.
+
+    Only a kv_b_proj the checkpoint stores in BF16 can stay BF16. One already
+    stored as mxfp4 has no full-precision values to keep, so the flag is
+    ignored for it with a warning. Reports each outcome once.
+    """
+    if not envs.SGLANG_USE_MLA_ABSORB_BF16.get():
+        return False
+    keep = w.dtype == torch.bfloat16
+    if keep not in _mla_absorb_bf16_logged:
+        _mla_absorb_bf16_logged.add(keep)
+        if keep:
+            log_info_on_rank0(
+                logger,
+                "SGLANG_USE_MLA_ABSORB_BF16=1: keeping kv_b_proj MLA-absorb "
+                "weights in BF16 (skipping quark mxfp4 re-quant)",
+            )
+        else:
+            logger.warning(
+                "SGLANG_USE_MLA_ABSORB_BF16=1 has no effect: kv_b_proj is stored "
+                "as %s, not BF16, so the MLA-absorb weights stay mxfp4",
+                w.dtype,
+            )
+    return keep
+
+
 def quark_post_load_weights(self_attn: nn.Module, w: torch.Tensor, quant_format: str):
     if "mxfp4" in quant_format:
+        if _keep_mla_absorb_bf16(w):
+            # Hand back the plain BF16 split with no mxfp4 scales; the ROCm
+            # absorb then runs it as a BF16 bmm.
+            w_kc, w_vc = w.unflatten(
+                0, (-1, self_attn.qk_nope_head_dim + self_attn.v_head_dim)
+            ).split([self_attn.qk_nope_head_dim, self_attn.v_head_dim], dim=1)
+            return w_kc, None, w_vc, None
         # when dtype is bf16, the processing flow is to dynamic quantize bf16 tensor to uint8 tensor
         # do w_kc (bf16) first to get the w_kc(uint8) w_s_kc(uint8)
         # and w_vc repeating the same procedure of w_kc to get  w_vc(uint8) w_s_vc(uint8)

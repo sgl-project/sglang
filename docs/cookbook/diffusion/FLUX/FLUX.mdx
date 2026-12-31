@@ -4,11 +4,12 @@ description: "Deploy FLUX diffusion models with SGLang - 12B/32B rectified flow 
 metatags:
     description: "Deploy FLUX diffusion models with SGLang - 12B/32B rectified flow transformers for high-quality text-to-image generation."
 modalities: [image]
+use_cases: [image-generation]
+capabilities: [t2i, image-editing]
+highlights: ["multi-reference", "rectified flow"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "image editing", "multi-reference", "rectified flow"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><a href="/cookbook/browse/by-modality?tag=i2i">I2I</a><a href="/cookbook/browse/by-modality?tag=image-editing">Image Editing</a><span>multi-reference</span><span>rectified flow</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/BlackForestLabs/flux.jsx';
@@ -33,6 +34,15 @@ FLUX is a strong default when prompt adherence, polished image quality, or refer
 | --- | --- | --- |
 | `black-forest-labs/FLUX.1-dev` | High-quality text-to-image with the lighter FLUX deployment | No native multi-reference editing path |
 | `black-forest-labs/FLUX.2-dev` | Text-to-image, editing, and reference-guided composition in one model | 32B model with a larger memory footprint |
+
+For FLUX.2, the registry also recognizes the following checkpoints. The dev
+recipes below do not validate the memory or sampling settings for these variants.
+
+| Variant | Checkpoint IDs |
+| --- | --- |
+| NVFP4 | `black-forest-labs/FLUX.2-dev-NVFP4` |
+| Klein | `black-forest-labs/FLUX.2-klein-4B`, `black-forest-labs/FLUX.2-klein-9B` |
+| Klein Base | `black-forest-labs/FLUX.2-klein-base-4B`, `black-forest-labs/FLUX.2-klein-base-9B` |
 
 ## 3. Model Deployment
 
@@ -79,7 +89,7 @@ CUDA_VISIBLE_DEVICES=0,1 sglang generate \
 
 Confirm `[Diffusion BCG] captured` in the log, then compare warmed request latency with eager execution on the same GPUs. Capture time and graph memory are additional startup costs. Add other served resolutions to `--warmup-resolutions`; a request with an uncaptured signature falls back to eager.
 
-FLUX.1-dev uses a fixed 512-token T5 conditioning sequence, so changing `--bcg-text-buckets` does not create additional prompt-length graphs. BCG captures graphs only at the quality level of the warmup request, which is the server's default request level (`lossless`) unless `--warmup-sampling-params '{"quality": "exact"}'` sets it, as in the command above. A request at any other level (for example `high`, which mounts request-gated DiT fusions) has no captured graph and runs eager. FLUX.2 and quantized transformer overrides require separate validation.
+FLUX.1-dev uses a fixed 512-token T5 conditioning sequence, so changing `--bcg-text-buckets` does not create additional prompt-length graphs. The command above warms only `quality=exact`; requests at other quality levels run eagerly with this configuration. FLUX.2 and quantized transformer overrides require separate validation.
 
 ## 4. API Usage
 
@@ -270,7 +280,7 @@ city96's files keep BFL tensor names; SGLang splits the fused `qkv` and `linear1
 
 ### 5.1 Speedup Benchmark
 
-#### 5.1.1 Generate a image
+#### 5.1.1 Generate an image
 
 Test Environment:
 

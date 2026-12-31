@@ -82,6 +82,7 @@ class TestTokenizeFormattingOptions(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
         tm = Mock()
         tm.tokenizer, tm.processor = _tokenizer(), None
+        tm.mm_processor = None
         tm.model_config = Mock(is_multimodal=multimodal, context_len=4096)
         tm.model_config.get_default_sampling_params.return_value = {}
         tm.model_config.hf_config = Mock(architectures=["LlamaForCausalLM"])

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
 import os
 from dataclasses import dataclass, field
 
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
+    Magi2BaseConfig,
     Magi2PreviewConfig,
     Magi2RefinerConfig,
 )
@@ -17,7 +19,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -253,8 +255,117 @@ class Magi2PipelineConfig(PipelineConfig):
                 )
 
 
+@dataclass
+class Magi2BasePipelineConfig(PipelineConfig):
+    """Single-stage MAGI-2 joint audio-video generation with optional media conditioning."""
+
+    task_type: ModelTaskType = ModelTaskType.TI2V
+    skip_input_image_preprocess: bool = True
+    vae_precision: str = "fp32"
+    native_only_components: tuple[str, ...] = (
+        "text_encoder",
+        "tokenizer",
+        "transformer",
+        "vae",
+        "turbo_vae",
+        "audio_vae",
+    )
+    dit_config: Magi2BaseConfig = field(default_factory=Magi2BaseConfig)
+    npu_shard_text: bool = True
+    dit_precision: str = "bf16"
+    vae_config: Magi2VideoVAEConfig = field(default_factory=Magi2VideoVAEConfig)
+    audio_vae_precision: str = "fp32"
+    text_encoder_configs: tuple[Magi2TextEncoderConfig, ...] = field(
+        default_factory=lambda: (Magi2TextEncoderConfig(),)
+    )
+    text_encoder_precisions: tuple[str, ...] = ("bf16",)
+    text_encoder_extra_args: list[dict] = field(default_factory=lambda: [{}])
+    output_audio_sample_rate: int = 44100
+    output_audio_channels: int = 2
+    should_use_guidance: bool = False
+    flow_shift: float = 7.0
+    audio_shift: float = 3.0
+    ep_size: int | None = None
+
+    @staticmethod
+    def add_pipeline_cli_args(parser):
+        parser.add_argument(
+            "--target",
+            type=json.loads,
+            help="MAGI-2 Base output as JSON, e.g. "
+            '{"resolution":"540p","aspect_ratio":"16:9","fps":12.5,"duration_seconds":10}.',
+        )
+        parser.add_argument(
+            "--reference-groups",
+            type=str,
+            help="Ordered JSON list of MAGI-2 image, video and audio reference groups.",
+        )
+
+    def get_model_deployment_config(self) -> ModelDeploymentConfig:
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        return ModelDeploymentConfig(
+            supports_cfg_parallel=False,
+            auto_enable_cfg_parallel=False,
+            keep_resident_components=()
+            if current_platform.is_npu()
+            else ("turbo_vae", "audio_vae"),
+        )
+
+    def supports_disaggregation(self) -> bool:
+        return False
+
+    def validate_server_args(self, server_args) -> None:
+        super().validate_server_args(server_args)
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if current_platform.is_npu():
+            for component in ("text_encoder", "vae", "turbo_vae", "audio_vae"):
+                if server_args.explicit_residency_mode(component) is None:
+                    server_args.component_residency = {
+                        **(server_args.component_residency or {}),
+                        component: "component-offload",
+                    }
+        else:
+            Magi2PipelineConfig._stream_text_encoder_by_default(server_args)
+        allowed_backends = (
+            (None, "fa", "ascend_sparse_attn")
+            if current_platform.is_npu()
+            else (None, "fa", "aiter", "sol_attn")
+        )
+        if server_args.attention_backend not in allowed_backends or (
+            server_args.attention_backend == "sol_attn" and current_platform.is_rocm()
+        ):
+            raise ValueError(
+                "MAGI-2 requires FlashAttention (CUDA), opt-in sol_attn (CUDA), AITer (ROCm) or ascend_sparse_attn (Ascend) with sink support"
+            )
+        if server_args.enable_cfg_parallel or any(
+            n != 1 for n in (server_args.dp_size, server_args.ring_degree)
+        ):
+            raise ValueError("MAGI-2 requires DP=Ring=1 and no CFG parallelism")
+        if server_args.tp_size > 1 and (
+            not current_platform.is_cuda()
+            or server_args.attention_backend not in (None, "fa")
+            or (server_args.component_attention_backends or {}).get("transformer")
+            not in (None, "fa")
+            or server_args.tp_size * server_args.ulysses_degree != server_args.num_gpus
+        ):
+            raise ValueError("MAGI-2 TP requires CUDA FA and TP x Ulysses = num_gpus")
+        size = server_args.num_gpus
+        arch = self.dit_config.arch_config
+        if self.ep_size not in (None, size) or any(
+            n % size for n in (arch.num_query_groups, arch.moe_num_heads)
+        ):
+            raise ValueError(
+                "MAGI-2 requires EP=TP x Ulysses=num_gpus dividing KV and MoE heads"
+            )
+
+
 def register():
-    from sglang.multimodal_gen.configs.sample.magi2 import Magi2SamplingParams
+    from sglang.multimodal_gen.configs.sample.magi2 import (
+        Magi2BaseSamplingParams,
+        Magi2SamplingParams,
+    )
     from sglang.multimodal_gen.registry import register_configs
 
     register_configs(
@@ -267,4 +378,11 @@ def register():
                 or "magi2-preview" in model_id.lower()
             )
         ],
+    )
+
+    register_configs(
+        sampling_param_cls=Magi2BaseSamplingParams,
+        pipeline_config_cls=Magi2BasePipelineConfig,
+        hf_model_paths=["sand-ai/MAGI-2"],
+        model_detectors=[lambda name: name.lower() == "magi2basepipeline"],
     )

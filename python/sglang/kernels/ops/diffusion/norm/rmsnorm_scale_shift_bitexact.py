@@ -302,6 +302,7 @@ def _fake_scale_residual_norm_scale_shift(
     mutates_args=[],
     fake_impl=_fake_scale_residual_norm_scale_shift,
 )
+@replay_launches
 def fused_scale_residual_rmsnorm_scale_shift_bitexact(
     residual: torch.Tensor,
     update: torch.Tensor,

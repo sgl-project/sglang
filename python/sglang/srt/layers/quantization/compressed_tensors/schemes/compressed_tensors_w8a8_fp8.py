@@ -30,12 +30,11 @@ from sglang.srt.layers.quantization.fp8_utils import (
     validate_fp8_block_shape,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
-from sglang.srt.utils import is_cpu, is_hip, is_xpu
+from sglang.srt.utils import is_cpu, is_xpu
 from sglang.srt.utils.aiter import use_aiter
 
 __all__ = ["CompressedTensorsW8A8Fp8"]
 
-_is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _use_aiter = use_aiter()

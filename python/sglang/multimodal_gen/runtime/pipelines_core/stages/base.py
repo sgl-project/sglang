@@ -33,6 +33,7 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import (
     is_request_cancel_enabled,
     raise_if_cancelled,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.dedup import StageDedupMixin
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
@@ -41,10 +42,28 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES, media_budget
 
 logger = init_logger(__name__)
+
+
+class StageExecutionDomain(str, Enum):
+    """Hardware/runtime domain where a pipeline stage primarily executes."""
+
+    GPU = "gpu"
+    CPU = "cpu"
+    MEDIA_CODEC = "media_codec"
+
+
+class StageExecutionMode(str, Enum):
+    """Scheduling contract between a stage and the pipeline forward loop."""
+
+    SYNC = "sync"
+    # Runs detached off the main GPU compute stream after a recorded device
+    # event so output materialization/encoding overlaps with the next request.
+    ASYNC_TAIL = "async_tail"
+    # Consumes bounded chunks concurrently while an upstream stage produces them.
+    STREAMING = "streaming"
 
 
 class StageParallelismType(Enum):
@@ -84,6 +103,9 @@ class PipelineStage(StageDedupMixin, ABC):
     _registered_stage_name: str | None = None
     _profile_stage_name: str | None = None
     _progress_range: tuple[float, float] = (0.0, 1.0)
+    # Default execution contract: synchronous GPU stage inline in forward().
+    execution_domain: StageExecutionDomain = StageExecutionDomain.GPU
+    execution_mode: StageExecutionMode = StageExecutionMode.SYNC
     # MAIN_RANK_ONLY_AND_SEND_TO_OTHERS: move the received batch's device tensors,
     # unpickled on the sender's device index, to the receiving rank's device.
     relocate_broadcast_batch: bool = False
@@ -424,7 +446,13 @@ class PipelineStage(StageDedupMixin, ABC):
         metrics = batch.metrics
         if metrics is not None and self.role_affinity == RoleType.DENOISER:
             metrics.denoising_stages.add(stage_name)
+        warmup_metrics = metrics if batch.is_warmup else None
+        previous_active_stage = (
+            warmup_metrics.active_stage_name if warmup_metrics is not None else None
+        )
         self._current_batch_is_warmup = batch.is_warmup
+        if warmup_metrics is not None:
+            warmup_metrics.active_stage_name = stage_name
         try:
             with StageProfiler(
                 stage_name,
@@ -443,6 +471,8 @@ class PipelineStage(StageDedupMixin, ABC):
                     result = self.forward(batch, server_args)
                     batch.media_bytes_remaining = budget.remaining
         finally:
+            if warmup_metrics is not None:
+                warmup_metrics.active_stage_name = previous_active_stage
             self._current_batch_is_warmup = previous_batch_is_warmup
             self._current_use_nvtx = False
 

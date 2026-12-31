@@ -4,6 +4,7 @@
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/model_executor/layers/layernorm.py
 """Custom normalization layers."""
 
+import functools
 from typing import Optional, Tuple, Union
 
 import torch
@@ -54,8 +55,16 @@ _is_npu = current_platform.is_npu()
 _is_musa = current_platform.is_musa()
 _is_cpu = current_platform.is_cpu()
 _is_xpu = current_platform.is_xpu()
-_use_rocm_flydsl = get_bool_env_var("SGLANG_USE_ROCM_FLYDSL")
-_npu_layer_norm = None
+_use_rocm_flydsl = envs.SGLANG_USE_ROCM_FLYDSL
+# SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT=true is set on the serve command line by whoever
+# wants the FP32-compute Triton LayerNorm + scale/shift on ROCm Wan. It is off by
+# default because its output differs from the default norm at BF16 rounding, and a
+# 40-step Wan2.2 run has not matched the default path yet.
+_use_rocm_triton_norm = _is_rocm and envs.SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT
+if _use_rocm_triton_norm:
+    from sglang.kernels.ops.diffusion.norm.rocm_norm_scale_shift_triton import (
+        rocm_norm_scale_shift,
+    )
 
 if _is_cuda or _is_xpu:
     from sgl_kernel import fused_add_rmsnorm, rmsnorm
@@ -63,26 +72,6 @@ if _is_cuda or _is_xpu:
 if _is_npu:
     from sgl_kernel_npu.operators import norm as npu_norm_ops
     from sgl_kernel_npu.operators.norm import fused_rmsnorm_without_weight
-
-    try:
-        from sgl_kernel_npu.operators.norm import layer_norm as _npu_layer_norm
-
-        # An older sgl_kernel_npu may provide the Python facade without the
-        # CANN layernorm operator, so probe the registered torch op as well.
-        if not hasattr(torch.ops.npu, "layernorm"):
-            _npu_layer_norm = None
-    except (ImportError, RuntimeError):
-        _npu_layer_norm = None
-
-    if _npu_layer_norm is None:
-        from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-
-        logger = init_logger(__name__)  # pylint: disable=invalid-name
-        logger.warning_once(
-            "The NPU layernorm operator is unavailable. Falling back to native layernorm. "
-            "Upgrade sgl_kernel_npu to enable it. "
-            "See: sgl-project/sgl-kernel-npu"
-        )
 
 if _is_musa:
     from sgl_kernel import fused_add_rmsnorm
@@ -103,6 +92,26 @@ if not _is_cpu:
     from sglang.kernels.ops.diffusion import norm_infer, rms_norm_fn
 
 _QK_NORM_ROPE_DICT: dict[tuple[int, bool], RotaryEmbedding] = {}
+
+
+@functools.lru_cache(maxsize=None)
+def _has_sgl_kernel_op(name: str) -> bool:
+    try:
+        import sgl_kernel  # noqa: F401
+    except ImportError:
+        available = False
+    else:
+        available = hasattr(torch.ops.sgl_kernel, name)
+    if not available:
+        from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+        init_logger(__name__).warning(
+            "torch.ops.sgl_kernel.%s is missing from this sgl-kernel build. "
+            "This layer will use the native path. On a GPU host, platform "
+            "detection may have fallen back to CPU.",
+            name,
+        )
+    return available
 
 
 # Copied and adapted from sglang
@@ -269,12 +278,17 @@ class RMSNorm(CustomOp):
         x: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        weight = self.weight.data
+        # aclnnRmsNorm rejects FP32 activations paired with BF16/FP16 weights
+        # (e.g., MiniMax-H3 Image VAE ViT decoder with FP32 norm and BF16 weights).
+        if x.dtype == torch.float32 and weight.dtype != torch.float32:
+            weight = weight.to(torch.float32)
         if residual is not None:
             out, _, residual_out = npu_norm_ops.add_rms_norm(
-                residual, x, self.weight.data, self.variance_epsilon
+                residual, x, weight, self.variance_epsilon
             )
             return out, residual_out
-        return npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        return npu_norm_ops.rms_norm(x, weight, self.variance_epsilon)[0]
 
     def forward_hip(
         self,
@@ -361,6 +375,8 @@ class RMSNorm(CustomOp):
         else:
             weight = self._get_weight(x.dtype)
             out = F.rms_norm(x, (self.hidden_size,), weight, self.variance_epsilon)
+            if out.dtype != x.dtype:
+                out = out.to(x.dtype)
         out = out.view(shape)
         return out
 
@@ -402,7 +418,26 @@ class RMSNormNoWeight(CustomOp):
             return self.forward_native(x, eps=eps)
 
     def forward_npu(self, x: torch.Tensor, eps: float) -> torch.Tensor:
+        # fused_rmsnorm_without_weight serves 3-D [B, L, C]; callers also feed
+        # other ranks (1-D, 2-D, 4-D). Normalization runs over the last dim, so
+        # reshaping to [N, 1, C] and back is equivalent.
+        if x.dim() != 3:
+            shape = x.shape
+            return fused_rmsnorm_without_weight(
+                x.reshape(-1, 1, shape[-1]), eps
+            ).reshape(shape)
         return fused_rmsnorm_without_weight(x, eps)
+
+
+class BoundRMSNormNoWeight(RMSNormNoWeight):
+    """RMSNormNoWeight with eps bound at construction; called as ``norm(x)``."""
+
+    def __init__(self, eps: float) -> None:
+        super().__init__()
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._forward_method(x, self.eps)
 
 
 # Copied and adapted from sglang
@@ -511,9 +546,6 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         )
         self._forward_method = self.dispatch_forward()
 
-        if _is_npu and _npu_layer_norm is None:
-            self._forward_method = self.forward_native
-
     def _cached_fp32_param(
         self, attr: str, param: torch.Tensor | None, device: torch.device
     ) -> torch.Tensor | None:
@@ -557,20 +589,24 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         return self.forward_native(inputs)
 
     def forward_npu(self, inputs: torch.Tensor) -> torch.Tensor:
-        origin_dtype = inputs.dtype
+        # TODO Explicitly cast input data to fp32 type with the quality parameter set to "exact"
+        if inputs.dtype != torch.bfloat16:
+            return self.forward_native(inputs)
+
         device = inputs.device
         weight = self._cached_fp32_param("_weight_fp32_cache", self.weight, device)
         bias = self._cached_fp32_param("_bias_fp32_cache", self.bias, device)
 
-        output, _, _ = _npu_layer_norm(
-            input=inputs,
-            normalized_shape=list(self.normalized_shape),
-            weight=weight,
-            bias=bias,
-            eps=self.eps,
-            impl_mode=0,
-        )
-        return output.to(origin_dtype)
+        # CANN accepts BF16 activations with FP32 affine parameters. Disable
+        # autocast to avoid allocating an FP32 copy of the input.
+        with torch.autocast(device_type=inputs.device.type, enabled=False):
+            return F.layer_norm(
+                inputs,
+                self.normalized_shape,
+                weight,
+                bias,
+                self.eps,
+            )
 
     def forward_xpu(self, inputs: torch.Tensor) -> torch.Tensor:
         def matches_input(param: torch.Tensor | None) -> bool:
@@ -723,6 +759,19 @@ class _ScaleResidualNormScaleShift(CustomOp):
             WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.metadata(self) is not None
             and not WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.is_enabled(self)
         ):
+            if _use_rocm_triton_norm and self.norm_type == "layer":
+                fused = rocm_norm_scale_shift(
+                    x,
+                    getattr(self.norm, "weight", None),
+                    getattr(self.norm, "bias", None),
+                    scale,
+                    shift,
+                    self.eps,
+                    residual=residual,
+                    gate=gate,
+                )
+                if fused is not None:
+                    return fused
             return self.forward_native(residual, x, gate, shift, scale)
 
         try:
@@ -876,15 +925,21 @@ class _ScaleResidualNormScaleShift(CustomOp):
         shift: torch.Tensor,
         scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        weight = getattr(self.norm, "weight", None)
-        bias = getattr(self.norm, "bias", None)
-
         if isinstance(gate, torch.Tensor):
             gate_tensor = gate
         elif gate == 1:
             gate_tensor = None
         else:
             return self.forward_native(residual, x, gate, shift, scale)
+
+        if not _has_sgl_kernel_op("fused_scale_residual_norm_scale_shift_cpu"):
+            modulated, residual_output = self.forward_native(
+                residual, x, gate, shift, scale
+            )
+            return modulated.to(x.dtype), residual_output.to(x.dtype)
+
+        weight = getattr(self.norm, "weight", None)
+        bias = getattr(self.norm, "bias", None)
 
         scale = expand_scale_shift_cpu_param(scale, x)
         shift = expand_scale_shift_cpu_param(shift, x)
@@ -975,6 +1030,17 @@ class _NormScaleShift(CustomOp):
             WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.metadata(self) is not None
             and not WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.is_enabled(self)
         ):
+            if _use_rocm_triton_norm and self.norm_type == "layer":
+                fused = rocm_norm_scale_shift(
+                    x,
+                    getattr(self.norm, "weight", None),
+                    getattr(self.norm, "bias", None),
+                    scale,
+                    shift,
+                    self.eps,
+                )
+                if fused is not None:
+                    return fused[0]
             return self.forward_native(x, shift, scale)
 
         try:
@@ -1045,6 +1111,9 @@ class _NormScaleShift(CustomOp):
         shift: torch.Tensor,
         scale: torch.Tensor,
     ) -> torch.Tensor:
+        if not _has_sgl_kernel_op("fused_norm_scale_shift_cpu"):
+            return self.forward_native(x, shift, scale)
+
         weight = getattr(self.norm, "weight", None)
         bias = getattr(self.norm, "bias", None)
 
