@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -12,6 +14,7 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cuda_fp8.h>
@@ -86,10 +89,11 @@ struct FusedStoreCacheIndexerKernel {
   static constexpr int32_t kLogSize = std::countr_zero(kPageSize);
   /// NOTE: 132 = 128 + 4 (128 represent K and 4 represent scale)
   static constexpr int64_t kPageBytes = 132 * kPageSize;
+  static constexpr uint32_t kBlockSize = 128;
+  static constexpr uint32_t kWarpsPerBlock = kBlockSize / device::kWarpThreads;
+  static constexpr int64_t kInputAlign = alignof(device::AlignedVector<packed_t<KeyT>, 2>);
+  static constexpr int64_t kCacheAlign = std::max(alignof(device::AlignedVector<fp8x2_e4m3_t, 2>), alignof(float));
   static constexpr auto kernel = fused_store_indexer_cache<KeyT, IndicesT, kLogSize, kUsePDL>;
-
-  static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
-  static_assert(1 << kLogSize == kPageSize);
 
   static void
   run(tvm::ffi::TensorView input,
@@ -100,32 +104,29 @@ struct FusedStoreCacheIndexerKernel {
     using namespace host;
 
     auto N = SymbolicSize{"num_tokens"};
-    auto page_stride = SymbolicSize{"page_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
     TensorMatcher({N, 128})  // input
         .with_dtype<KeyT>()
         .with_device(device_)
+        .ensure_alignment(kInputAlign)
         .verify(input);
-    auto num_pages = SymbolicSize{"num_pages"};
-    TensorMatcher({num_pages, kPageBytes})  // cache: one row per page, rows may be strided
-        .with_strides({page_stride, 1})
+    TensorMatcher({-1, kPageBytes})  // cache
+        .with_strides({-1, 1})
         .with_dtype<uint8_t>()
         .with_device(device_)
+        .ensure_alignment(kCacheAlign)
         .verify(cache);
     TensorMatcher({N})  // indices
         .with_dtype<IndicesT>()
         .with_device(device_)
         .verify(indices);
-    RuntimeCheck(
-        dcp_size >= 1 && dcp_rank >= 0 && dcp_rank < dcp_size, "invalid dcp_size/dcp_rank: ", dcp_size, ", ", dcp_rank);
+    CHECK_HOST(dcp_size >= 1 && dcp_rank >= 0 && dcp_rank < dcp_size) << dcp_size << ' ' << dcp_rank;
+    const auto num_pages = cache.size(0);
+    CHECK_HOST(num_pages > 0);
     // A single-page view may report any row stride (DLPack normalizes it).
-    const int64_t cache_page_stride = num_pages.unwrap() > 1 ? page_stride.unwrap() : kPageBytes;
-    // the fp32 scales need 4-byte alignment in every page
-    RuntimeCheck(
-        cache_page_stride >= kPageBytes && cache_page_stride % 4 == 0,
-        "invalid index-K page stride: ",
-        cache_page_stride);
+    const auto cache_page_stride = num_pages > 1 ? cache.stride(0) : kPageBytes;
+    CHECK_HOST(cache_page_stride >= kPageBytes) << cache_page_stride;
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     const auto params = FusedStoreCacheParam{
         .input = input.data_ptr(),
@@ -136,8 +137,7 @@ struct FusedStoreCacheIndexerKernel {
         .dcp_size = dcp_size,
         .dcp_rank = dcp_rank,
     };
-    const auto kBlockSize = 128;
-    const auto num_blocks = div_ceil(num_tokens * 32, kBlockSize);
+    const auto num_blocks = div_ceil(num_tokens, kWarpsPerBlock);
     LaunchKernel(num_blocks, kBlockSize, device_.unwrap()).enable_pdl(kUsePDL)(kernel, params);
   }
 };
