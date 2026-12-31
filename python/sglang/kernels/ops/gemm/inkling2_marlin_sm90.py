@@ -11,17 +11,11 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.jit.utils import empty_sentinel, is_arch_support_pdl, load_jit
+from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.ops.moe.inkling2_experts_sm90 import (
     ROW_LOOP_MIN_ROWS,
     _nvfp4_values,
     _ue8m0,
-)
-from sglang.kernels.ops.moe.inkling2_experts_sm90 import (
-    fake_quantize as _triton_fake_quantize,
-)
-from sglang.kernels.ops.moe.inkling2_experts_sm90 import (
-    fake_quantize_mxfp8 as _triton_fake_quantize_mxfp8,
 )
 from sglang.kernels.ops.moe.inkling2_moe import (
     _capped_swiglu,
@@ -29,27 +23,10 @@ from sglang.kernels.ops.moe.inkling2_moe import (
     _rcp_rn,
 )
 from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
-from sglang.kernels.ops.quantization.gptq_marlin_repack import gptq_marlin_repack
-from sglang.srt.layers.quantization.marlin_utils import (
-    marlin_make_workspace,
-    marlin_permute_scales,
-)
-from sglang.srt.layers.quantization.marlin_utils_fp4 import (
-    _permute_moe_fp4_scales_for_marlin,
-    _repack_moe_fp4_weight_for_marlin,
-    nvfp4_marlin_process_global_scale,
-    nvfp4_marlin_process_scales,
-)
-from sglang.srt.layers.quantization.marlin_utils_fp8 import (
-    fp8_fused_exponent_bias_into_scales,
-    pack_fp8_to_int32,
-)
-from sglang.srt.layers.quantization.utils import get_scalar_types
 
-_, _scalar_types = get_scalar_types()
 ROUTE_BLOCKS = 256
 GEMV_MAX_EXPERTS = 128
-# kTileK in marlin_gemv.cuh.
+# kTileK in marlin_moe_gemv.cuh.
 GEMV_TILE_K = 16
 SWIGLU_BLOCK = 256
 # Min expected rows per global expert where torch._grouped_mm amortizes on-the-fly
@@ -70,67 +47,12 @@ OPS_MAX_INTER = 1152
 OPS_MAX_TOP_K = 32
 
 
-def repack(weight, scales):
-    """(experts, n, k // 2) packed weights and (experts, n, k // 16) e4m3 scales ->
-    Marlin weights, Marlin scales, and unit global scales."""
-    experts, n, half_k = weight.shape
-    k = half_k * 2
-    perm = torch.empty(0, dtype=torch.int, device=weight.device)
-    marlin_weight = _repack_moe_fp4_weight_for_marlin(
-        weight, num_experts=experts, size_n=n, size_k=k, perm=perm
-    )
-    marlin_scales = _permute_moe_fp4_scales_for_marlin(
-        scales.to(torch.bfloat16),
-        num_experts=experts,
-        size_n=n,
-        size_k=k,
-        group_size=16,
-        process_scales=nvfp4_marlin_process_scales,
-    )
-    global_scale = nvfp4_marlin_process_global_scale(
-        torch.ones(experts, dtype=torch.bfloat16, device=weight.device)
-    )
-    return marlin_weight, marlin_scales, global_scale
-
-
-def repack_mxfp8(weight, scales):
-    """(experts, n, k) e4m3 weights and (experts, n, k // 32) e8m0 scales -> Marlin
-    weights and Marlin BF16 scales (no global scale)."""
-    experts, n, k = weight.shape
-    if int(scales.max()) >= 135:
-        raise ValueError("MXFP8 scales overflow Marlin's BF16 exponent-bias fold")
-    perm = torch.empty(0, dtype=torch.int, device=weight.device)
-    marlin_weight = torch.stack(
-        [
-            gptq_marlin_repack(
-                b_q_weight=pack_fp8_to_int32(
-                    weight[e], size_k_first=False
-                ).T.contiguous(),
-                perm=perm,
-                size_k=k,
-                size_n=n,
-                num_bits=8,
-            )
-            for e in range(experts)
-        ]
-    )
-    bf16_scales = torch.exp2(scales.float() - 127).to(torch.bfloat16)
-    marlin_scales = torch.stack(
-        [
-            fp8_fused_exponent_bias_into_scales(
-                marlin_permute_scales(
-                    s=bf16_scales[e].T.contiguous(), size_k=k, size_n=n, group_size=32
-                )
-            )
-            for e in range(experts)
-        ]
-    )
-    return marlin_weight, marlin_scales, None
-
-
 @functools.cache
 def _workspace(device, stream):
-    return marlin_make_workspace(device, 4), torch.zeros(1, device=device)
+    return (
+        torch.zeros(current_arch().num_sms * 4, dtype=torch.int32, device=device),
+        torch.zeros(1, device=device),
+    )
 
 
 @triton.jit
@@ -227,6 +149,8 @@ def gemm(xq, marlin, out_size, routing, top_k, verify_gemm=False):
     rows, width = xq.shape
     out = torch.empty((rows * top_k, out_size), dtype=torch.bfloat16, device=xq.device)
     if rows:
+        from sgl_kernel.scalar_type import scalar_types
+
         sorted_ids, expert_ids, num_padded, size = routing
         workspace, topk_weights = _workspace(
             xq.device, torch.cuda.current_stream(xq.device).cuda_stream
@@ -251,9 +175,9 @@ def gemm(xq, marlin, out_size, routing, top_k, verify_gemm=False):
             mul_topk_weights=False,
             is_ep=False,
             b_q_type=(
-                _scalar_types.float4_e2m1f
+                scalar_types.float4_e2m1f
                 if global_scale is not None
-                else _scalar_types.float8_e4m3fn
+                else scalar_types.float8_e4m3fn
             ),
             size_m=rows,
             size_n=out_size,
@@ -267,8 +191,22 @@ def gemm(xq, marlin, out_size, routing, top_k, verify_gemm=False):
     return out
 
 
-@functools.cache
-def _gemv_module(nvfp4, n, k, splits, warps):
+@cache_once
+def _gemv_module(nvfp4: bool, n: int, k: int, splits: int, warps: int):
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("marlin_moe_gemv requires CUDA SM90+")
+    if (
+        n <= 0
+        or n % 64 != 0
+        or k <= 0
+        or splits <= 0
+        or not 0 < warps <= 32
+        or k % (GEMV_TILE_K * splits * warps) != 0
+        or (not nvfp4 and k % (2 * GEMV_TILE_K) != 0)
+    ):
+        raise ValueError(
+            f"Marlin MoE GEMV invalid config: N={n}, K={k}, splits={splits}, warps={warps}"
+        )
     args = f"{str(nvfp4).lower()}, {n}, {k}, {splits}, {warps}"
     return load_jit(
         "marlin_moe_gemv",
@@ -276,12 +214,6 @@ def _gemv_module(nvfp4, n, k, splits, warps):
         cuda_files=["gemm/marlin_moe/marlin_moe_gemv.cuh"],
         cuda_wrappers=[("run", f"marlin_moe_gemv::run<{args}>")],
     )
-
-
-def uses_gemv(marlin, tokens, num_local):
-    """Whether gemv() beats gemm() for this many tokens (rows per expert <= tokens)."""
-    nvfp4 = marlin[2] is not None
-    return num_local <= GEMV_MAX_EXPERTS and tokens <= (8 if nvfp4 else 2)
 
 
 def _gemv_config(tokens, width, nvfp4=False, num_local=None):
@@ -312,20 +244,13 @@ def gemv(xq, marlin, out_size, metadata, top_k, tokens, splits=None, warps=None)
     weight, scales, global_scale = marlin
     counts, offsets, dst2src = metadata
     rows, width = xq.shape
-    out = torch.empty((rows * top_k, out_size), dtype=torch.bfloat16, device=xq.device)
+    nvfp4 = global_scale is not None
     if splits is None:
-        splits, warps = _gemv_config(
-            tokens, width, global_scale is not None, counts.numel()
-        )
-    if out_size % 64 or width % (16 * splits * warps):
-        raise ValueError(
-            f"Marlin MoE GEMV needs N % 64 == 0 and K % {16 * splits * warps} == 0,"
-            f" got N={out_size}, K={width}"
-        )
+        splits, warps = _gemv_config(tokens, width, nvfp4, counts.numel())
+    module = _gemv_module(nvfp4, out_size, width, splits, warps)
+    out = torch.empty((rows * top_k, out_size), dtype=torch.bfloat16, device=xq.device)
     slots = min(counts.numel(), rows * top_k)
-    if slots:
-        module = _gemv_module(global_scale is not None, out_size, width, splits, warps)
-        module.run(xq, weight, scales, out, counts, offsets, dst2src, slots, top_k)
+    module.run(xq, weight, scales, out, counts, offsets, dst2src, slots, top_k)
     return out
 
 
@@ -710,53 +635,50 @@ def swiglu_fake_quantize_mxfp8(acc, ids, gammas, start, num_local, caps):
     return y
 
 
-@functools.cache
-def _is_sm90_device(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index) == (9, 0)
-
-
-def uses_grouped_gemm(
-    marlin_w13,
-    marlin_w2,
-    tokens: int,
+def can_use_grouped_gemm(
     num_local: int,
     top_k: int,
-    num_global: int,
     hidden: int,
     w13_n: int,
     w2_n: int,
+    nvfp4_w13: bool,
+    nvfp4_w2: bool,
 ) -> bool:
-    """Whether large-M Hopper prefill should dequantize Marlin experts on the
-    fly into BF16 and run native WGMMA grouped GEMM (torch._grouped_mm).
-    Fully CUDA-graph-capture safe (zero D2H synchronization)."""
+    """Static eligibility for the large-M Hopper grouped GEMM path (on-the-fly
+    Marlin->BF16 dequant + torch._grouped_mm). Callers combine this with the
+    call-varying token threshold (tokens * top_k >= num_global * GROUPED_MIN_ROWS_PER_EXPERT)."""
     if (
-        not hasattr(torch, "_grouped_mm")
-        or tokens <= 0
+        not current_arch().is_sm(9, 0)
+        or not hasattr(torch, "_grouped_mm")
         or num_local <= 0
         or num_local > DECODE_COMPACT_MAX_EXPERTS
         or top_k <= 0
         or top_k > OPS_MAX_TOP_K
-        or tokens * top_k < num_global * GROUPED_MIN_ROWS_PER_EXPERT
     ):
-        return False
-    weight = marlin_w13[0]
-    if not weight.is_cuda or not _is_sm90_device(weight.device.index):
         return False
     if w13_n <= 0 or w13_n % 64 != 0 or w2_n <= 0 or w2_n % 64 != 0:
         return False
     inter = w13_n // 2
-    if hidden > OPS_MAX_HIDDEN or inter > OPS_MAX_INTER or w2_n > OPS_MAX_HIDDEN:
+    if (
+        hidden <= 0
+        or hidden > OPS_MAX_HIDDEN
+        or inter > OPS_MAX_INTER
+        or w2_n > OPS_MAX_HIDDEN
+    ):
         return False
-    k_align_w13 = 16 if marlin_w13[2] is not None else 32
-    k_align_w2 = 16 if marlin_w2[2] is not None else 32
+    k_align_w13 = 16 if nvfp4_w13 else 32
+    k_align_w2 = 16 if nvfp4_w2 else 32
     if hidden % k_align_w13 != 0 or inter % k_align_w2 != 0:
         return False
     max_weight_bytes = num_local * max(w13_n * hidden, w2_n * inter) * 2
     return max_weight_bytes <= MAX_DEQUANT_BYTES
 
 
-@functools.cache
-def _dequant_module(nvfp4: bool, use_pdl: bool):
+@cache_once
+def _dequant_module(nvfp4: bool):
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("marlin_moe_dequant requires CUDA SM80+")
+    use_pdl = current_arch().supports_pdl
     args = f"{str(nvfp4).lower()}, {str(use_pdl).lower()}"
     return load_jit(
         "marlin_moe_dequant",
@@ -771,21 +693,34 @@ def dequant(marlin, out_size: int, width: int) -> torch.Tensor:
     """Dequantize Marlin-packed NVFP4 or MXFP8 expert weights into contiguous
     (num_experts, out_size, width) BF16."""
     weight, scales, global_scale = marlin
+    nvfp4 = global_scale is not None
+    mod = _dequant_module(nvfp4)
     num_experts = weight.shape[0]
     out = torch.empty(
         (num_experts, out_size, width), dtype=torch.bfloat16, device=weight.device
     )
-    if num_experts:
-        nvfp4 = global_scale is not None
-        use_pdl = is_arch_support_pdl()
-        _dequant_module(nvfp4, use_pdl).run(weight, scales, out, out_size, width)
+    mod.run(weight, scales, out, out_size, width)
     return out
 
 
-@functools.cache
-def _decode_module(
-    nvfp4: bool, input_sorted: bool, n: int, k: int, warps: int, use_pdl: bool
-):
+@cache_once
+def _decode_module(nvfp4: bool, input_sorted: bool, n: int, k: int, warps: int):
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("marlin_moe_decode_sm90 requires CUDA SM90+")
+    k_align = 16 if nvfp4 else 32
+    if (
+        n <= 0
+        or n % 64 != 0
+        or k <= 0
+        or k % k_align != 0
+        or not 0 < warps <= 32
+        or (k // 16) % warps != 0
+        or (not nvfp4 and ((k // 16) // warps) % 2 != 0)
+    ):
+        raise ValueError(
+            f"Marlin decode SM90 invalid config: N={n}, K={k}, warps={warps}"
+        )
+    use_pdl = current_arch().supports_pdl
     args = (
         f"{str(nvfp4).lower()}, {str(input_sorted).lower()}, "
         f"{n}, {k}, {warps}, {str(use_pdl).lower()}"
@@ -798,8 +733,11 @@ def _decode_module(
     )
 
 
-@functools.cache
-def _ops_module(use_pdl: bool):
+@cache_once
+def _ops_module():
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("marlin_moe_ops_sm90 requires CUDA SM90+")
+    use_pdl = current_arch().supports_pdl
     pdl = str(use_pdl).lower()
     return load_jit(
         "marlin_moe_ops_sm90",
@@ -861,83 +799,69 @@ def _decode_warps(nvfp4: bool, k: int) -> int:
     return 0
 
 
-def uses_decode_compact(
-    marlin_w13,
-    marlin_w2,
-    tokens: int,
+def can_use_decode_compact(
     num_local: int,
     top_k: int,
     hidden: int,
     w13_n: int,
     w2_n: int,
+    nvfp4_w13: bool,
+    nvfp4_w2: bool,
 ) -> bool:
-    """Whether decode/low-M Hopper MoE should run the compact SM90 Marlin
-    pipeline (1-CTA local counting sort + 16-row m_block scheduler, direct
-    Marlin->MMA persistent GEMM, single-pass SwiGLU+quant, CUDA top-k partial).
-    Fully CUDA-graph-capture safe (zero D2H synchronization)."""
-    n = tokens * top_k
+    """Static eligibility for the compact Hopper decode/low-M Marlin MoE pipeline.
+    Callers combine this with call-varying token bounds (above GEMV, at most
+    DECODE_COMPACT_MAX_IDS routed rows)."""
     if (
-        tokens <= 0
-        or n > DECODE_COMPACT_MAX_IDS
+        not current_arch().is_sm(9, 0)
         or num_local <= 0
         or num_local > DECODE_COMPACT_MAX_EXPERTS
         or top_k <= 0
         or top_k > OPS_MAX_TOP_K
     ):
         return False
-    if uses_gemv(marlin_w13, tokens, num_local):
-        return False
-    weight = marlin_w13[0]
-    if not weight.is_cuda or not _is_sm90_device(weight.device.index):
-        return False
     if w13_n <= 0 or w13_n % 64 != 0 or w2_n <= 0 or w2_n % 64 != 0:
         return False
     inter = w13_n // 2
-    if hidden > OPS_MAX_HIDDEN or inter > OPS_MAX_INTER or w2_n > OPS_MAX_HIDDEN:
+    if (
+        hidden <= 0
+        or hidden > OPS_MAX_HIDDEN
+        or inter > OPS_MAX_INTER
+        or w2_n > OPS_MAX_HIDDEN
+    ):
         return False
-    nvfp4_w13 = marlin_w13[2] is not None
-    nvfp4_w2 = marlin_w2[2] is not None
     if nvfp4_w13 != nvfp4_w2:
         return False
     return _decode_warps(nvfp4_w13, hidden) > 0 and _decode_warps(nvfp4_w2, inter) > 0
 
 
-def fake_quantize_sm90(x: torch.Tensor, nvfp4: bool):
-    """Single-pass Hopper SM90 CUDA activation fake-quantization (NVFP4 or
-    MXFP8) with PDL; falls back to Triton experts_sm90 when ineligible."""
-    rows, width = x.shape
+def can_use_fake_quantize_sm90(width: int, nvfp4: bool) -> bool:
+    """Static eligibility for the SM90 CUDA activation fake-quantize fast path."""
     k_align = 16 if nvfp4 else 32
-    use_cuda = (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and x.data_ptr() % 16 == 0
-        and _is_sm90_device(x.device.index)
+    return (
+        current_arch().is_sm(9, 0)
         and 0 < width <= OPS_MAX_HIDDEN
         and width % k_align == 0
     )
-    if not use_cuda:
-        return _triton_fake_quantize(x) if nvfp4 else _triton_fake_quantize_mxfp8(x)
+
+
+def fake_quantize_sm90(x: torch.Tensor, nvfp4: bool):
+    """Single-pass SM90+ CUDA activation fake-quantization (NVFP4 or MXFP8)."""
+    mod = _ops_module()
+    rows, width = x.shape
     y = torch.empty((rows, width), dtype=torch.bfloat16, device=x.device)
     if nvfp4:
         amax = torch.empty(rows, dtype=torch.float32, device=x.device)
-        if rows:
-            _ops_module(is_arch_support_pdl()).fake_quantize_nvfp4(x, y, amax)
+        mod.fake_quantize_nvfp4(x, y, amax)
         return y, amax
-    if rows:
-        _ops_module(is_arch_support_pdl()).fake_quantize_mxfp8(x, y)
+    mod.fake_quantize_mxfp8(x, y)
     return y
 
 
 def decode_route(ids: torch.Tensor, weights: torch.Tensor, start: int, num_local: int):
-    """Single-CTA Hopper local counting sort and 16-row m_block scheduler.
+    """Single-CTA SM90+ local counting sort and 16-row m_block scheduler.
     Zero D2H synchronization; safe under CUDA graph capture and replay."""
-    flat = ids.contiguous().flatten()
-    if flat.dtype != torch.int32:
-        flat = flat.to(torch.int32)
-    gammas = weights.contiguous().flatten()
-    if gammas.dtype != torch.float32:
-        gammas = gammas.float()
+    flat = ids if ids.ndim == 1 else ids.view(-1)
+    gammas = weights if weights.ndim == 1 else weights.view(-1)
     n = flat.numel()
     device = flat.device
     max_m_blocks = n if n <= num_local else num_local + (n - num_local) // 16
@@ -950,8 +874,8 @@ def decode_route(ids: torch.Tensor, weights: torch.Tensor, start: int, num_local
     m_block_row0 = torch.empty(max_m_blocks, dtype=torch.int32, device=device)
     m_block_rows = torch.empty(max_m_blocks, dtype=torch.int32, device=device)
     num_m_blocks = torch.empty(1, dtype=torch.int32, device=device)
-    if n and num_local > 0:
-        _ops_module(is_arch_support_pdl()).decode_route(
+    if n:
+        _ops_module().decode_route(
             flat,
             gammas,
             local_offsets,
@@ -990,7 +914,7 @@ def decode_gemm(
     top_k: int,
     n_rows: int,
 ) -> torch.Tensor:
-    """Compact Hopper SM90 Marlin decode GEMM emitting active sorted rows
+    """Compact SM90+ Marlin decode GEMM emitting active sorted rows
     into out[:local_rows]. Zero D2H synchronization."""
     weight, scales, global_scale = marlin
     (
@@ -1008,27 +932,21 @@ def decode_gemm(
     width = x.shape[1]
     nvfp4 = global_scale is not None
     warps = _decode_warps(nvfp4, width)
-    if out_size % 64 != 0 or warps == 0:
-        raise ValueError(
-            f"Marlin decode SM90 needs N % 64 == 0 and valid K, got N={out_size}, K={width}"
-        )
+    mod = _decode_module(nvfp4, input_sorted, out_size, width, warps)
     out = torch.empty((n_rows, out_size), dtype=torch.bfloat16, device=x.device)
-    if max_m_blocks > 0 and n_rows > 0:
-        use_pdl = is_arch_support_pdl()
-        mod = _decode_module(nvfp4, input_sorted, out_size, width, warps, use_pdl)
-        mod.run(
-            x,
-            weight,
-            scales,
-            out,
-            m_block_expert,
-            m_block_row0,
-            m_block_rows,
-            num_m_blocks,
-            local_dst2src,
-            max_m_blocks,
-            top_k,
-        )
+    mod.run(
+        x,
+        weight,
+        scales,
+        out,
+        m_block_expert,
+        m_block_row0,
+        m_block_rows,
+        num_m_blocks,
+        local_dst2src,
+        max_m_blocks,
+        top_k,
+    )
     return out
 
 
@@ -1040,14 +958,10 @@ def prefill_route_gather(
     num_local: int,
     top_k: int,
 ):
-    """Three-stage Hopper local counting sort + 128-bit coalesced gather
+    """Three-stage SM90+ local counting sort + 128-bit coalesced gather
     for large-M grouped GEMMs. Zero D2H synchronization."""
-    flat = ids.contiguous().flatten()
-    if flat.dtype != torch.int32:
-        flat = flat.to(torch.int32)
-    gammas = weights.contiguous().flatten()
-    if gammas.dtype != torch.float32:
-        gammas = gammas.float()
+    flat = ids if ids.ndim == 1 else ids.view(-1)
+    gammas = weights if weights.ndim == 1 else weights.view(-1)
     n = flat.numel()
     width = xq.shape[1]
     device = flat.device
@@ -1058,7 +972,7 @@ def prefill_route_gather(
     local_expert = torch.empty(n, dtype=torch.int32, device=device)
     local_gamma = torch.empty(n, dtype=torch.float32, device=device)
     x_sorted = torch.empty((n, width), dtype=xq.dtype, device=device)
-    if n and num_local > 0:
+    if n:
         tile_sz = (n + PREFILL_ROUTE_TILES - 1) // PREFILL_ROUTE_TILES
         num_tiles = (n + tile_sz - 1) // tile_sz
         tile_counts = torch.empty(
@@ -1067,7 +981,7 @@ def prefill_route_gather(
         tile_offsets = torch.empty(
             num_tiles * num_local, dtype=torch.int32, device=device
         )
-        _ops_module(is_arch_support_pdl()).prefill_route_gather(
+        _ops_module().prefill_route_gather(
             flat,
             gammas,
             xq,
@@ -1107,29 +1021,29 @@ def swiglu_fake_quantize_compact(
     top_k: int,
     caps,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single-pass Hopper CUDA SwiGLU + NVFP4 fake-quantize over compact
+    """Single-pass SM90+ CUDA SwiGLU + NVFP4 fake-quantize over compact
     sorted local rows acc[:local_rows] (zero D2H sync)."""
+    mod = _ops_module()
     rows, width = acc.shape[0], acc.shape[1] // 2
     y = torch.empty((rows, width), dtype=torch.bfloat16, device=acc.device)
     amax = torch.empty(rows, dtype=torch.float32, device=acc.device)
-    if rows and num_local > 0:
-        x_amax, w_amax, w_denominator = scales
-        _ops_module(is_arch_support_pdl()).swiglu_fake_quantize_compact_nvfp4(
-            acc,
-            local_dst2src,
-            local_expert,
-            local_gamma,
-            local_offsets,
-            x_amax,
-            w_amax,
-            w_denominator,
-            y,
-            amax,
-            num_local,
-            top_k,
-            float(caps[0]),
-            float(caps[1]),
-        )
+    x_amax, w_amax, w_denominator = scales
+    mod.swiglu_fake_quantize_compact_nvfp4(
+        acc,
+        local_dst2src,
+        local_expert,
+        local_gamma,
+        local_offsets,
+        x_amax,
+        w_amax,
+        w_denominator,
+        y,
+        amax,
+        num_local,
+        top_k,
+        caps[0],
+        caps[1],
+    )
     return y, amax
 
 
@@ -1140,20 +1054,20 @@ def swiglu_fake_quantize_compact_mxfp8(
     num_local: int,
     caps,
 ) -> torch.Tensor:
-    """Single-pass Hopper CUDA SwiGLU + MXFP8 fake-quantize over compact
+    """Single-pass SM90+ CUDA SwiGLU + MXFP8 fake-quantize over compact
     sorted local rows acc[:local_rows] (zero D2H sync)."""
+    mod = _ops_module()
     rows, width = acc.shape[0], acc.shape[1] // 2
     y = torch.empty((rows, width), dtype=torch.bfloat16, device=acc.device)
-    if rows and num_local > 0:
-        _ops_module(is_arch_support_pdl()).swiglu_fake_quantize_compact_mxfp8(
-            acc,
-            local_gamma,
-            local_offsets,
-            y,
-            num_local,
-            float(caps[0]),
-            float(caps[1]),
-        )
+    mod.swiglu_fake_quantize_compact_mxfp8(
+        acc,
+        local_gamma,
+        local_offsets,
+        y,
+        num_local,
+        caps[0],
+        caps[1],
+    )
     return y
 
 
@@ -1162,33 +1076,13 @@ def sorted_partial(
 ) -> torch.Tensor:
     """FP32 per-token sums, in exact top-k order, of this rank's compact
     expert-sorted output rows x[local_src2dst[row]]."""
-    tokens = ids.numel() // top_k
-    width = x.shape[1]
+    mod = _ops_module()
+    ids_i32 = ids if ids.ndim == 1 else ids.view(-1)
+    src2dst_i32 = local_src2dst if local_src2dst.ndim == 1 else local_src2dst.view(-1)
     if out is None:
-        out = torch.empty((tokens, width), dtype=torch.float32, device=x.device)
-    if not out.numel():
-        return out
-    assert (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and x.data_ptr() % 16 == 0
-        and out.is_contiguous()
-        and out.data_ptr() % 16 == 0
-        and out.dtype in (torch.bfloat16, torch.float32)
-        and _is_sm90_device(x.device.index)
-        and 0 < width <= OPS_MAX_HIDDEN
-        and width % 8 == 0
-        and 0 < top_k <= OPS_MAX_TOP_K
-    ), "sorted_partial requires SM90 contiguous BF16 inputs within op bounds"
-    ids_i32 = ids.contiguous().flatten()
-    if ids_i32.dtype != torch.int32:
-        ids_i32 = ids_i32.to(torch.int32)
-    src2dst_i32 = local_src2dst.contiguous().flatten()
-    if src2dst_i32.dtype != torch.int32:
-        src2dst_i32 = src2dst_i32.to(torch.int32)
+        tokens = ids_i32.numel() // top_k
+        out = torch.empty((tokens, x.shape[1]), dtype=torch.float32, device=x.device)
     out_bf16 = out.dtype == torch.bfloat16
-    mod = _ops_module(is_arch_support_pdl())
     if scales[0] is not None:
         y_amax, w2_amax, w2_denom = scales
         fn = mod.sorted_partial_nvfp4_bf16 if out_bf16 else mod.sorted_partial_nvfp4_f32
@@ -1205,15 +1099,14 @@ def sorted_partial(
             top_k,
         )
     else:
-        empty_f32 = empty_sentinel(x.device, torch.float32)
         fn = mod.sorted_partial_mxfp8_bf16 if out_bf16 else mod.sorted_partial_mxfp8_f32
         fn(
             x,
             ids_i32,
             src2dst_i32,
-            empty_f32,
-            empty_f32,
-            empty_f32,
+            None,
+            None,
+            None,
             out,
             start,
             num_local,

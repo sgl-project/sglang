@@ -6,6 +6,8 @@
 // per MMA are the B operand. The K splits of an n tile form a cluster and are
 // summed in split order through distributed shared memory.
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 
 #include <sgl_kernel/type.cuh>
@@ -13,6 +15,8 @@
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
+#include <bit>
 #include <cooperative_groups.h>
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -299,32 +303,43 @@ void run(
     tvm::ffi::TensorView offsets,
     tvm::ffi::TensorView dst2src,
     int64_t slots,
-    int64_t top_k) {
+    int32_t top_k) {
   using namespace host;
   using ScaleT = std::conditional_t<kNvfp4, fp8_e4m3_t, bf16_t>;
   constexpr int64_t kExpertWords = static_cast<int64_t>(kK) * kN / (kNvfp4 ? 8 : 4);
   constexpr int64_t kExpertScales = static_cast<int64_t>(kK) / (kNvfp4 ? 16 : 32) * kN;
+  constexpr uintptr_t kScaleAlign = kNvfp4 ? 8 : 16;
+
+  CHECK_HOST(top_k > 0) << top_k;
+
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
   auto M = SymbolicSize{"tokens"};
   auto R = SymbolicSize{"routed_rows"};
   auto E = SymbolicSize{"num_experts"};
   auto O = SymbolicSize{"num_offsets"};
-  TensorMatcher({M, kK}).with_dtype<bf16_t>().with_device(device).verify(x);
+  TensorMatcher({M, kK}).with_dtype<bf16_t>().with_device(device).ensure_alignment(4).verify(x);
   TensorMatcher({R, kN}).with_dtype<bf16_t>().with_device(device).verify(y);
   TensorMatcher({-1, -1, -1}).with_dtype<int32_t>().with_device(device).verify(weight);
   TensorMatcher({-1, -1, -1}).with_dtype<ScaleT>().with_device(device).verify(scales);
   TensorMatcher({E}).with_dtype<int32_t>().with_device(device).verify(counts);
   TensorMatcher({O}).with_dtype<int32_t>().with_device(device).verify(offsets);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(dst2src);
-  RuntimeCheck(R.unwrap() == M.unwrap() * top_k, "y must have tokens * top_k rows");
-  RuntimeCheck(E.unwrap() <= kMaxExperts && O.unwrap() >= E.unwrap(), "Unsupported Marlin GEMV expert count");
-  RuntimeCheck(
-      weight.size(0) >= E.unwrap() && weight.size(1) * weight.size(2) == kExpertWords,
-      "weight is not Marlin-packed (K, N) experts");
-  RuntimeCheck(
-      scales.size(0) == weight.size(0) && scales.size(1) * scales.size(2) == kExpertScales,
-      "scales do not match the Marlin weights");
+
+  CHECK_HOST(std::bit_cast<uintptr_t>(weight.data_ptr()) % 16 == 0);
+  CHECK_HOST(std::bit_cast<uintptr_t>(scales.data_ptr()) % kScaleAlign == 0);
+
+  const auto tokens = M.unwrap();
+  const auto routed_rows = R.unwrap();
+  const auto num_experts = E.unwrap();
+  CHECK_HOST(routed_rows == tokens * top_k) << routed_rows << ' ' << tokens << ' ' << top_k;
+  CHECK_HOST(num_experts <= kMaxExperts && O.unwrap() >= num_experts) << num_experts << ' ' << O.unwrap();
+  CHECK_HOST(dst2src.size(0) >= routed_rows) << dst2src.size(0) << ' ' << routed_rows;
+  CHECK_HOST(weight.size(0) >= num_experts && weight.size(1) * weight.size(2) == kExpertWords);
+  CHECK_HOST(scales.size(0) == weight.size(0) && scales.size(1) * scales.size(2) == kExpertScales);
+
+  if (tokens == 0 || num_experts == 0 || slots <= 0) return;
+
   constexpr auto kernel = marlin_gemv<kNvfp4, kN, kK, kSplits, kWarps>;
   static const int max_clusters = [] {
     cudaLaunchConfig_t config = {};
@@ -336,11 +351,12 @@ void run(
     config.attrs = &attr;
     config.numAttrs = 1;
     int clusters = 0;
-    host::RuntimeDeviceCheck(cudaOccupancyMaxActiveClusters(&clusters, kernel, &config));
+    CHECK_CUDA(cudaOccupancyMaxActiveClusters(&clusters, kernel, &config));
+    CHECK_HOST(clusters > 0) << kSplits;
     return clusters;
   }();
-  const int items = static_cast<int>(slots) * (kN / kTileN);
-  const int clusters = items < max_clusters ? items : max_clusters;
+  const auto items = std::min<int64_t>(slots, num_experts) * (kN / kTileN);
+  const auto clusters = std::min<int64_t>(items, max_clusters);
   host::LaunchKernel(dim3(static_cast<unsigned>(clusters * kSplits)), kWarps * 32, x.device())
       .config({.use_pdl = true, .cluster_dim = dim3(kSplits, 1, 1)})(
           kernel,
@@ -351,7 +367,7 @@ void run(
           static_cast<const int*>(counts.data_ptr()),
           static_cast<const int*>(offsets.data_ptr()),
           static_cast<const int*>(dst2src.data_ptr()),
-          static_cast<int>(counts.size(0)),
+          static_cast<int>(num_experts),
           static_cast<int>(top_k));
 }
 
