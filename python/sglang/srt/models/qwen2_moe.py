@@ -124,6 +124,7 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
     is_cuda,
+    is_gfx1250_supported,
     is_hip,
     is_npu,
     use_intel_amx_backend,
@@ -138,6 +139,7 @@ _is_cuda = is_cuda()
 _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_hip = is_hip()
+_is_gfx1250 = _is_hip and is_gfx1250_supported()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
 
@@ -778,8 +780,43 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_output = _smallm_router_topk_output(self, hidden_states)
             if topk_output is not None:
                 return self.experts(hidden_states, topk_output)
+            # The fused routing front is a gfx1250 Gluon kernel; routing_for_block
+            # returns None where it does not apply.
+            if _is_gfx1250:
+                try:
+                    from sglang.kernels.ops.moe.qwen38_router_topk import (
+                        clear_presort,
+                        routing_for_block,
+                    )
+                except ImportError:
+                    pass
+                else:
+                    try:
+                        topk_output = routing_for_block(self, hidden_states)
+                        if topk_output is not None:
+                            return self.experts(hidden_states, topk_output)
+                    finally:
+                        clear_presort()
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
+        if (
+            _is_gfx1250
+            and _use_aiter
+            and self.enable_shared_expert_fusion
+            and not defer_finalize
+        ):
+            # Top-k gating softmax + shared-expert append as one Gluon launch, same
+            # ids and weights; None where the served TopK + append must run.
+            try:
+                from sglang.kernels.ops.moe.qwen38_topk_append import (
+                    topk_append_for_block,
+                )
+            except ImportError:
+                pass
+            else:
+                topk_output = topk_append_for_block(self, hidden_states, router_logits)
+                if topk_output is not None:
+                    return self.experts(hidden_states, topk_output)
         topk_output = self.topk(hidden_states, router_logits)
         if defer_finalize:
             if not self.supports_deferred_finalize:
