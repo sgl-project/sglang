@@ -324,6 +324,17 @@ class Parallel(msgspec.Struct):
         "on both paths. Must be a captured prefill CUDA graph bucket, or at or "
         "above the largest one.",
     ] = 0
+    layernorm_sp_overlap_min_tokens: A[
+        int,
+        "With --enable-layernorm-sp on GLM-5.3-Flash, run a prefill pass of at least "
+        "this many tokens in two token blocks that take turns: the reduce-scatters "
+        "and all-gathers of one block run on the GPUs' copy engines while the other "
+        "block computes. 0 (the default) turns it off. The break-even point is "
+        "deployment-specific; 9216 was best on 4x MI355X. Must be larger than the "
+        "largest prefill CUDA graph and at most --chunked-prefill-size. On AMD/ROCm "
+        "it needs gfx950 and SGLANG_USE_AITER=1. Needs a single node and NCCL 2.29.2 "
+        "or RCCL 2.30.4 or later.",
+    ] = 0
     enable_megamoe_for_layernorm_sp: A[
         Optional[bool],
         Arg(

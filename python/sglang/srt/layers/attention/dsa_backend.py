@@ -893,6 +893,8 @@ class DeepseekSparseAttnBackend(
     # the D2H sync. The eager fallback derives lengths from GPU seq_lens, and the
     # KPool indexer reads the host mirror only for extend, which always has it.
     needs_cpu_seq_lens: bool = False
+    # set_dsa_prefill_impl picks the attention implementation per batch.
+    per_batch_attributes: tuple = ("forward_metadata", "use_mha", "dsa_prefill_impl")
     # init_cuda_graph_state sizes this for every backend, but only the TRT-LLM
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None

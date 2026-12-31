@@ -156,6 +156,10 @@ class AttentionBackend(ABC):
     # (metadata glue graph) can read it off any backend without hasattr.
     forward_metadata: Optional[object] = None
 
+    # The attributes that init_forward_metadata sets for one batch. A pass that runs its
+    # batch in two token blocks (layernorm_sp_overlap) switches them with the block.
+    per_batch_attributes: tuple = ("forward_metadata",)
+
     # The runner's RunnerIds; backends that read through it set the
     # instance attribute in __init__. None means "no translate" -- a backend
     # that never set it cannot serve the unified pool, which the server-args

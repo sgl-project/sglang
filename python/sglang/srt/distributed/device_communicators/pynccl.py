@@ -35,6 +35,7 @@ class PyNcclCommunicator:
         library_path: Optional[str] = None,
         is_symmetric_memory_enabled: bool = False,
         cta_policy: Optional[int] = None,
+        max_ctas: Optional[int] = None,
     ):
         """
         Args:
@@ -48,6 +49,9 @@ class PyNcclCommunicator:
             cta_policy: ncclConfig_t.CTAPolicy for this communicator, e.g.
                 NCCL_CTA_POLICY_ZERO; None keeps the NCCL default.
                 The global NCCL_CTA_POLICY environment variable overrides it.
+            max_ctas: ncclConfig_t.maxCTAs, the most channels that this
+                communicator opens; None keeps the NCCL default.
+                The global NCCL_MAX_CTAS environment variable overrides it.
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device.
         """
@@ -114,7 +118,11 @@ class PyNcclCommunicator:
         # `torch.cuda.device` is a context manager that changes the
         # current cuda device to the specified one
         with torch.cuda.device(device):
-            if is_symmetric_memory_enabled or cta_policy is not None:
+            if (
+                is_symmetric_memory_enabled
+                or cta_policy is not None
+                or max_ctas is not None
+            ):
                 config = ncclConfig_t.create()
                 if is_symmetric_memory_enabled:
                     # When symmetric memory is enabled, disable internal
@@ -122,6 +130,8 @@ class PyNcclCommunicator:
                     config.graphUsageMode = 1
                 if cta_policy is not None:
                     config.CTAPolicy = cta_policy
+                if max_ctas is not None:
+                    config.maxCTAs = max_ctas
                 self.comm: ncclComm_t = self.nccl.ncclCommInitRankConfig(
                     self.world_size, self.unique_id, self.rank, config
                 )
@@ -380,6 +390,23 @@ class PyNcclCommunicator:
                 cudaStream_t(stream.cuda_stream),
             )
         self.nccl.ncclGroupEnd()
+
+    def all_to_all(self, output_tensor: torch.Tensor, input_tensor: torch.Tensor):
+        """``all_to_all_single`` as one ncclAlltoAll, which NCCL 2.29.2 and later can run
+        on the copy engines (NCCL_CTA_POLICY_ZERO) when the output is a symmetric window."""
+        if self.disabled:
+            return
+        assert input_tensor.device == self.device == output_tensor.device
+        count, rest = divmod(input_tensor.numel(), self.world_size)
+        assert rest == 0 and output_tensor.numel() == input_tensor.numel()
+        self.nccl.ncclAlltoAll(
+            buffer_type(input_tensor.data_ptr()),
+            buffer_type(output_tensor.data_ptr()),
+            count,
+            ncclDataTypeEnum.from_torch(input_tensor.dtype),
+            self.comm,
+            cudaStream_t(self._resolve_stream().cuda_stream),
+        )
 
     def broadcast(self, tensor: torch.Tensor, src: int):
         if self.disabled:
