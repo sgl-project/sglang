@@ -57,6 +57,7 @@ else:
         DEFAULT_EST_TIME_SECONDS,
         DEFAULT_STANDALONE_EST_TIME_SECONDS,
         FILE_SUITES,
+        FOUR_GPU_B200_CASES,
         ONE_GPU_B200_CASES,
         ONE_GPU_CASES,
         PARAMETRIZED_CASE_GROUPS,
@@ -456,6 +457,14 @@ def _run_b200_servers(test_file: str) -> int:
         case.server_args.num_gpus != 1 for case in ONE_GPU_B200_CASES
     ):
         return run_pytest([test_file])[0]
+
+    # The four-rank cases need the whole runner before the single-GPU split.
+    if any(Path(c.server_args.model_path).exists() for c in FOUR_GPU_B200_CASES):
+        code, _, _ = run_pytest([f"{test_file}::TestDiffusionServerFourGpuB200"])
+        if code:
+            return code
+    else:
+        print("Skipping four-GPU B200 cases: no checkpoint mounted", flush=True)
 
     # reverse one lane so the two H3 cases at the tail load at opposite ends
     groups = (case_ids[1::2], list(reversed(case_ids[::2])))
