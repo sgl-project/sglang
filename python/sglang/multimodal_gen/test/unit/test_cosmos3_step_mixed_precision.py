@@ -289,7 +289,10 @@ class TestCosmos3AsyncTP(CustomTestCase):
         model.step_precision_controller = None
         self.assertIsNone(model.async_tp_mode)
         model.step_precision_controller = StepMixedPrecisionController(3, 3)
-        self.assertEqual(model.async_tp_mode, "fp8")
+        with mock.patch.object(cosmos3video, "_fp8_gemm", return_value="fp8_scaled_mm"):
+            self.assertEqual(model.async_tp_mode, "fp8")
+        with mock.patch.object(cosmos3video, "_fp8_gemm", return_value=None):
+            self.assertIsNone(model.async_tp_mode)
         model._gen_layers_torch_compiled = True
         self.assertIsNone(model.async_tp_mode)
 
@@ -319,12 +322,12 @@ class TestCosmos3AsyncTP(CustomTestCase):
         with row.register_forward_hook(lambda *_: None):
             self.assertFalse(tp._standard_layer(*args))
 
-        wrapped = torch.nn.Identity()
-        wrapped.register_forward_hook(lambda _, args, out: (out + 1, None))
+        layer.mlp.down_proj = torch.nn.Identity()
+        self.assertFalse(tp._standard_layer(*args))
+        layer.mlp.down_proj.register_forward_hook(lambda _, args, out: (out + 1, None))
         x = torch.ones(2, 4)
-        for plan in (None, AsyncTpPlan(2)):
-            actual = tp.cosmos3_row_parallel(wrapped, x, x, plan=plan)
-            self.assertTrue(torch.equal(actual, x + 1))
+        actual = tp.cosmos3_row_parallel(layer.mlp.down_proj, x, x)
+        self.assertTrue(torch.equal(actual, x + 1))
 
     def test_w8a16_rounds_scale_before_multiplication(self):
         weight = torch.tensor([[3.0, 5.0, 7.0], [7.0, 5.0, 3.0]]).to(
@@ -392,6 +395,7 @@ class TestCosmos3AsyncTP(CustomTestCase):
                 "static_quant_fp8",
                 side_effect=lambda x, scale: ((x / scale).to(torch.float8_e4m3fn),),
             ) as quantize,
+            mock.patch.object(tp, "_fp8_gemm", return_value="fp8_scaled_mm_out"),
             mock.patch.object(tp, "fp8_scaled_mm_out", side_effect=gemm) as write,
             mock.patch.object(
                 tp,
@@ -412,36 +416,38 @@ class TestCosmos3AsyncTP(CustomTestCase):
             )
 
     def test_publishes_each_actual_chunk(self):
-        # Five rows split into 2 + 2 + 1. Chunk 3 is already the final one.
-        for rows, expected in ((1, ()), (2, (1,)), (5, (1, 2)), (10560, (1, 2, 3))):
-            self.assertEqual(tp._band_plan(rows).publish_after, expected)
+        # Seven rows yield four chunks (2 + 2 + 2 + 1). The last is implicit.
+        for rows, expected in ((1, ()), (2, (1,)), (7, (1, 2, 3))):
+            self.assertEqual(tp._band_plan(rows, chunks=6).publish_after, expected)
 
     @torch.no_grad()
     def test_async_tp_plans_for_request_quality_and_step_precision(self):
         args = SimpleNamespace(
             enable_async_tp=True, allow_bf16_reduced_precision_reduction=False
         )
-        hidden = mock.Mock(
-            is_cuda=True, device="cpu", dtype=torch.bfloat16, shape=(10560, 4)
-        )
-        hidden.numel.return_value = 10560 * 4
+        hidden = mock.Mock(is_cuda=True, device="cpu", dtype=torch.bfloat16)
         hidden.is_contiguous.return_value = True
         layers = [object(), object()]
         group = SimpleNamespace(world_size=2, device_group=object())
+
+        def set_shape(rows, width):
+            hidden.shape = (1, rows, width)
+            hidden.numel.return_value = rows * width
 
         def plan(quality, controller=None):
             batch = SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
             with set_forward_context(0, None, batch):
                 return cosmos3video._plan_async_tp(layers, hidden, controller)
 
-        def check_schedule(controller, chunks, quality="lossless"):
+        def expected_plans(chunks):
             bands = AsyncTpPlan(chunks, tuple(range(1, chunks)))
-            expected = [
+            return [
                 tp.LayerPlan(bands, bands),
                 tp.LayerPlan(bands, AsyncTpPlan(chunks)),
             ]
-            self.assertEqual(plan(quality, controller), expected)
-            return expected
+
+        set_shape(10560, 4096)
+        plans = expected_plans(6)
 
         with (
             mock.patch.multiple(
@@ -473,14 +479,39 @@ class TestCosmos3AsyncTP(CustomTestCase):
                 with self.subTest(mode=mode):
                     fp8.set_step(1, 3)
                     args.allow_bf16_reduced_precision_reduction = False
-                    plans = check_schedule(controller, 6)
+                    self.assertEqual(plan("lossless", controller), plans)
                     with mock.patch.object(tp.ASYNC_TP.comm, "copy_stream", None):
-                        check_schedule(controller, 4)
+                        self.assertIsNone(plan("high", controller))
                     args.allow_bf16_reduced_precision_reduction = True
                     self.assertEqual(plan("high", controller), plans)
-                    self.assertEqual(
-                        plan("lossless", controller), plans if mode == "w8a8" else None
-                    )
+                    vote.reset_mock()
+                    if mode == "bf16":
+                        self.assertIsNone(plan("lossless"))
+                        vote.assert_not_called()
+                    else:
+                        self.assertEqual(plan("lossless", controller), plans)
+                        vote.assert_called_once()
+
+            for width, rows, bf16_chunks, fp8_chunks in (
+                (4096, 511, None, None),
+                (4096, 512, 1, None),
+                (4096, 920, 2, None),
+                (4096, 1280, 2, 2),
+                (5120, 767, 1, None),
+                (5120, 768, 2, 2),
+                (5120, 3072, 3, 3),
+            ):
+                set_shape(rows, width)
+                for controller, chunks in ((None, bf16_chunks), (fp8, fp8_chunks)):
+                    if chunks is None:
+                        vote.reset_mock()
+                        self.assertIsNone(plan("high", controller))
+                        vote.assert_not_called()
+                        continue
+                    band = AsyncTpPlan(chunks, tuple(range(1, chunks)))
+                    first, last = plan("high", controller)
+                    self.assertEqual(first, tp.LayerPlan(band, band))
+                    self.assertEqual(last.down, AsyncTpPlan(chunks))
 
             fp8.set_step(0, 3)
             vote.reset_mock()
@@ -490,14 +521,17 @@ class TestCosmos3AsyncTP(CustomTestCase):
             self.assertEqual(plan("high", fp8), [edge, edge])
             args.allow_bf16_reduced_precision_reduction = False
             self.assertEqual(plan("lossless", fp8), [edge, edge])
+            set_shape(920, 4096)
+            self.assertIsNone(plan("high", fp8))
 
             # TP4 changes the order of additions even with BF16 reduction disabled.
             group.world_size = 4
+            set_shape(10560, 5120)
             with mock.patch.object(tp, "_shared_input_scales", return_value=False):
                 for controller, step in ((None, 0), (fp8, 0), (fp8, 1)):
                     fp8.set_step(step, 3)
                     self.assertIsNone(plan("lossless", controller))
-                    check_schedule(controller, 4, "high")
+                    self.assertEqual(plan("high", controller), expected_plans(4))
 
     @torch.no_grad()
     def test_tp4_sharded_residual_and_next_column_scales(self):
@@ -532,7 +566,11 @@ class TestCosmos3AsyncTP(CustomTestCase):
             ),
             mock.patch.object(torch.distributed, "all_reduce"),
             mock.patch.object(tp.ASYNC_TP, "ready", return_value=True),
-            mock.patch.object(tp.ASYNC_TP, "comm", SimpleNamespace(shard_ranks=owners)),
+            mock.patch.object(
+                tp.ASYNC_TP,
+                "comm",
+                SimpleNamespace(shard_ranks=owners, copy_stream=object()),
+            ),
         ):
             group.all_gather = lambda s: torch.stack([s, s, s, s + 1])
             fallback = tp.plan_projections(layers, x, None, "w8a8", allowed=True)
@@ -576,7 +614,9 @@ class TestCosmos3AsyncTP(CustomTestCase):
 
         attn.attn.forward = attend
         with mock.patch.object(tp.ASYNC_TP, "submit", submit):
-            out = tp.project_attention_rows(attn, q, k, v, residual, tp._band_plan(7))
+            out = tp.project_attention_rows(
+                attn, q, k, v, residual, tp._band_plan(7, chunks=4)
+            )
         torch.testing.assert_close(out, q.flatten(2).repeat(1, 1, 2))
 
     def test_tp2_requires_a_common_precision_mode(self):

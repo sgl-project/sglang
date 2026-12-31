@@ -179,6 +179,19 @@ class TestExplicitCliArgs(unittest.TestCase):
         ):
             ServerArgs._validate_parallelism(enabled)
 
+        model = "nvidia/Cosmos3-Nano"
+        with self.assertRaisesRegex(ValueError, "DiT layerwise offload"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": model,
+                    "num_gpus": 2,
+                    "tp_size": 2,
+                    "enable_async_tp": True,
+                    "performance_mode": "memory",
+                },
+                Cosmos3Config(model_path=model),
+            )
+
     def test_prepare_uses_its_argv_not_process_flags(self):
         argv = [
             "--model-path",

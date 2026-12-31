@@ -2759,11 +2759,13 @@ class ServerArgs(DisaggServerArgsMixin):
             action=StoreBoolean,
             default=ServerArgs.enable_async_tp,
             help=(
-                "Enable asynchronous tensor parallelism for Cosmos3 BF16 and "
-                "ModelOpt FP8 at TP size 2 or 4. Both sizes support chunking "
-                "at high quality. At lossless quality, TP4 uses standard TP "
-                "and TP2 chunks BF16 GEMMs (including W8A16 steps) only with "
-                "--allow-bf16-reduced-precision-reduction false."
+                "Overlap Cosmos3 BF16 or ModelOpt FP8 projections with PCIe "
+                "transfers. Use --tp-size 2 or 4 and --enable-torch-compile false. "
+                "At lossless quality, TP4 uses standard TP and TP2 chunks BF16 "
+                "GEMMs (including W8A16 steps) only with "
+                "--allow-bf16-reduced-precision-reduction false. "
+                "Use --enable-topology-aware-placement to keep TP pairs "
+                "within a NUMA node when possible."
             ),
         )
         parser.add_argument(
@@ -4588,6 +4590,11 @@ class ServerArgs(DisaggServerArgsMixin):
     def _validate_parallelism(self):
         if self.enable_async_tp and self.tp_size not in (2, 4):
             raise ValueError("--enable-async-tp requires --tp-size 2 or 4")
+        if self.enable_async_tp and self.is_dit_layerwise_offload_selected:
+            raise ValueError(
+                "--enable-async-tp is incompatible with DiT layerwise offload. "
+                "Disable Async TP or keep the DiT resident."
+            )
 
         if self.enable_topology_aware_placement and (
             not current_platform.is_cuda()

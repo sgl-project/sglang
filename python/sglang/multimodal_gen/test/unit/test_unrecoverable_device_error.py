@@ -2,7 +2,6 @@
 """A non-OOM device error (#38167) must exit the worker instead of serving on a
 broken device while /health still reports ok."""
 
-import sys
 import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -181,34 +180,21 @@ def test_grouped_request_quoting_a_domain_name_fails_only_that_request(
 
 
 @pytest.mark.parametrize(
-    "mode, wrapper, extension, peer, error",
+    "mode, peer, error",
     [
-        ("bf16", False, False, (True, True, "bf16", False), None),
-        ("bf16", False, False, (True, True, "fp8", True), "same precision"),
-        ("bf16", False, False, (True, True, None, False), "unsupported on rank 1"),
-        ("fp8", True, True, (True, True, "fp8", True), None),
-        ("fp8", True, True, (False, True, "fp8", False), "CUDA.*Rank 1"),
-        ("fp8", True, True, (True, False, "fp8", True), "TP_PEER_PARTIALS"),
-        ("fp8", True, True, (True, True, "fp8", False), "sgl_kernel.*rank 1"),
-        ("fp8", False, True, (True, True, "fp8", True), "sgl_kernel.*rank 0"),
-        ("fp8", True, False, (True, True, "fp8", True), "sgl_kernel.*rank 0"),
+        ("bf16", (True, True, "bf16"), None),
+        ("bf16", (True, True, "fp8"), "same precision"),
+        ("bf16", (True, True, None), "unsupported on rank 1"),
+        ("fp8", (True, True, "fp8"), None),
+        ("fp8", (False, True, "fp8"), "CUDA.*Rank 1"),
+        ("bf16", (True, False, "bf16"), "TP_PEER_PARTIALS"),
     ],
 )
-def test_async_tp_checks_all_ranks_before_ipc(
-    monkeypatch, mode, wrapper, extension, peer, error
-):
+def test_async_tp_checks_all_ranks_before_ipc(monkeypatch, mode, peer, error):
     world = SimpleNamespace(world_size=2, cpu_group=object())
     monkeypatch.setattr(gpu_worker_module, "get_world_group", lambda: world)
     monkeypatch.setattr(gpu_worker_module.current_platform, "is_cuda", lambda: True)
     monkeypatch.setenv("SGLANG_DIFFUSION_TP_PEER_PARTIALS", "1")
-    # The installed Python wrapper and the loaded extension can be out of sync.
-    available = SimpleNamespace(fp8_scaled_mm_out=Mock())
-    monkeypatch.setitem(
-        sys.modules, "sgl_kernel", available if wrapper else SimpleNamespace()
-    )
-    monkeypatch.setattr(
-        torch.ops, "sgl_kernel", available if extension else SimpleNamespace()
-    )
 
     def gather(devices, local, group):
         assert group is world.cpu_group
@@ -223,18 +209,22 @@ def test_async_tp_checks_all_ranks_before_ipc(
         ready.assert_not_called()
         return
 
-    def reject_peer(local, *, op, group):
+    def vote(local, *, op, group):
         assert group is world.cpu_group and op == torch.distributed.ReduceOp.MIN
-        assert local.item() == 1
-        local.zero_()
+        torch.minimum(local, peer_status, out=local)
 
     monkeypatch.setattr(gpu_worker_module, "get_tp_group", lambda: world)
-    vote = Mock()
     monkeypatch.setattr(torch.distributed, "all_reduce", vote)
+    monkeypatch.setattr(gpu_worker_module.ASYNC_TP.comm, "copy_stream", object())
+    peer_status = torch.tensor([1, 1])
     gpu_worker_module._init_async_tp(mode)
     ready.assert_called_once_with(world)
-    # Only the remote group failed to establish IPC.
-    vote.side_effect = reject_peer
+
+    # A remote NVLink group must also stop this PCIe group at startup.
+    peer_status[1] = 0
+    with pytest.raises(ValueError, match="NVLink.*Remove --enable-async-tp"):
+        gpu_worker_module._init_async_tp(mode)
+    peer_status[0] = 0
     with pytest.raises(RuntimeError, match="P2P and IPC"):
         gpu_worker_module._init_async_tp(mode)
 

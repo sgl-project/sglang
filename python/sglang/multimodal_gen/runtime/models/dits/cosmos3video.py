@@ -84,6 +84,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_async_tp import (
     LayerPlan,
+    _fp8_gemm,
     cosmos3_row_parallel,
     gather_residual,
     plan_projections,
@@ -109,7 +110,6 @@ def is_cosmos_layer(name: str, _module: object) -> bool:
 
 
 def _plan_async_tp(layers, hidden, controller) -> list[LayerPlan] | None:
-    """Select the Cosmos3 projections that can be chunked for this request."""
     if (
         torch.compiler.is_compiling()
         or not hidden.is_cuda
@@ -149,6 +149,11 @@ def _plan_async_tp(layers, hidden, controller) -> list[LayerPlan] | None:
                 "when reduced-precision reduction is enabled. Set "
                 "--allow-bf16-reduced-precision-reduction false to allow chunking."
             )
+
+            # Native BF16 is fixed across ranks. Mixed-precision ranks still
+            # need to agree on the controller's choice for this step.
+            if controller is None:
+                return None
 
     return plan_projections(layers, hidden, controller, precision, allowed=allowed)
 
@@ -2592,7 +2597,18 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         if type(self) is not Cosmos3OmniTransformer or self._gen_layers_torch_compiled:
             return None
         if self.modelopt_fp8_checkpoint:
-            return "fp8" if self.step_precision_controller is not None else None
+            if self.step_precision_controller is None:
+                return None
+            kernel = _fp8_gemm()
+            if kernel is None:
+                logger.error("Cosmos3 FP8 Async TP requires sgl_kernel.fp8_scaled_mm.")
+                return None
+            if kernel == "fp8_scaled_mm":
+                logger.warning(
+                    "sgl_kernel lacks fp8_scaled_mm_out. Async TP will copy the result "
+                    "of fp8_scaled_mm into each output chunk."
+                )
+            return "fp8"
         if self.step_precision_controller is None and all(
             type(layer.mlp) is Cosmos3GatedMLP
             and supports_projections(layer, None, "bf16")

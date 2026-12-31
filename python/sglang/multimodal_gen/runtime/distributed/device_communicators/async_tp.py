@@ -6,9 +6,9 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import NamedTuple
 
+import msgspec
 import torch
 import torch.distributed as dist
 
@@ -116,8 +116,7 @@ class AsyncTpPlan(NamedTuple):
         return chunks
 
 
-@dataclass
-class PendingPartials:
+class PendingPartials(msgspec.Struct):
     """A single-use view of one TP slot. Callbacks must enqueue all reads on
     the issuing stream and must not retain the views after returning.
     """
