@@ -1,11 +1,13 @@
 import logging
 import os
 import time
+from functools import partial
 
 import msgspec
 import numpy as np
 import torch
 import torchvision
+from PIL import Image
 from torchvision.transforms import InterpolationMode
 
 from sglang.media_input.vision_geometry import (
@@ -91,14 +93,80 @@ def normalize_qwen_chat_messages(processor, messages, template_kwargs):
     )
 
 
-def _get_processor_video_config(video_config, video_metadata):
+def _get_processor_video_config(video_config, video_metadata, *, valid_keys=None):
     if video_metadata and all(metadata is not None for metadata in video_metadata):
         return {
             key: value
             for key, value in video_config.items()
             if key not in QWEN_VIDEO_PREPROCESS_CONFIG_KEYS
+            and key != "do_sample_frames"
         }
+    if valid_keys is not None and video_config:
+        return {key: value for key, value in video_config.items() if key in valid_keys}
     return None
+
+
+def _is_predecoded_video(video) -> bool:
+    return isinstance(video, (list, tuple, np.ndarray, torch.Tensor))
+
+
+def _normalize_predecoded_video(video_processor, video, video_config):
+    valid_keys = video_processor.valid_kwargs.__annotations__
+    kwargs = {key: value for key, value in video_config.items() if key in valid_keys}
+    do_sample_frames = kwargs.pop("do_sample_frames", video_processor.do_sample_frames)
+    do_convert_rgb = kwargs.pop("do_convert_rgb", video_processor.do_convert_rgb)
+    input_data_format = kwargs.pop(
+        "input_data_format", video_processor.input_data_format
+    )
+    kwargs.pop("device", None)
+    kwargs.pop("video_metadata", None)
+    if "fps" not in kwargs and "num_frames" not in kwargs:
+        kwargs["fps"] = video_processor.fps
+        kwargs["num_frames"] = video_processor.num_frames
+
+    if do_convert_rgb and isinstance(video, (list, tuple)):
+        video = [
+            frame.convert("RGB")
+            if isinstance(frame, Image.Image) and frame.mode != "RGB"
+            else frame
+            for frame in video
+        ]
+
+    sample_indices_fn = (
+        partial(video_processor.sample_frames, **kwargs) if do_sample_frames else None
+    )
+    videos_norm, metas_norm = video_processor._decode_and_sample_videos(
+        [video],
+        video_metadata=None,
+        do_sample_frames=do_sample_frames,
+        sample_indices_fn=sample_indices_fn,
+    )
+    tchw_video = video_processor._prepare_input_videos(
+        videos=videos_norm,
+        do_convert_rgb=do_convert_rgb,
+        input_data_format=input_data_format,
+        device=None,
+    )[0]
+    return tchw_video, dict(metas_norm[0])
+
+
+def _resize_video_with_processor(video_processor, video, video_config):
+    valid_keys = video_processor.valid_kwargs.__annotations__
+    kwargs = {key: value for key, value in video_config.items() if key in valid_keys}
+    for kwarg_name in valid_keys:
+        kwargs.setdefault(kwarg_name, getattr(video_processor, kwarg_name, None))
+    kwargs = video_processor._standardize_kwargs(**kwargs)
+    if not kwargs.get("do_resize", False):
+        return video
+    return video_processor.resize(
+        videos=video.unsqueeze(0),
+        size=kwargs["size"],
+        resample=kwargs["resample"],
+        factor=kwargs["patch_size"] * kwargs["merge_size"],
+        temporal_factor=kwargs["temporal_patch_size"],
+        cap_pixels_per_frame=kwargs.get("cap_pixels_per_frame"),
+        max_video_tokens=kwargs.get("max_video_tokens"),
+    )[0]
 
 
 def smart_resize(

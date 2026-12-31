@@ -49,6 +49,7 @@ from sglang.srt.multimodal.cache import preprocess_cache as cache_module
 from sglang.srt.multimodal.cache import (
     snapshot_media,
 )
+from sglang.srt.multimodal.media_artifacts import base as media_artifacts_base
 from sglang.srt.multimodal.media_artifacts.base import _ClaimedMiss
 from sglang.srt.multimodal.media_io import VideoData
 from sglang.srt.multimodal.modality import Modality
@@ -1301,6 +1302,308 @@ class TestVideoPreprocessCache(CustomTestCase):
 
         with patch.object(proc, "prepare_media_artifacts", side_effect=fake_prepare):
             asyncio.run(run_and_verify_before_loop_shutdown())
+
+    def test_frame_sequence_video_decodes_bytes_rgba_and_hits_cache(self):
+        """Cached video frame sequences decode bytes/PIL modes on CPU and hit on reuse."""
+        prompt = "Describe <|vision_start|><|video_pad|><|vision_end|>"
+        cached = self._build_processor(
+            model_type="qwen3_vl", cache_mb=64, admission="all"
+        )
+        cached.gpu_image_decode = True
+        uncached = self._build_processor(model_type="qwen3_vl", cache_mb=0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            frame_paths = []
+            pil_frames = []
+            for seed in range(4):
+                jpeg = _make_jpeg_bytes(seed=seed)
+                p = Path(tmpdir) / f"frame_{seed}.jpg"
+                p.write_bytes(jpeg)
+                frame_paths.append(str(p))
+                with Image.open(io.BytesIO(jpeg)) as img:
+                    pil_frames.append(img.convert("RGB"))
+
+            ref = asyncio.run(
+                uncached.process_mm_data_async(
+                    [], prompt, GenerateReqInput(text=prompt, video_data=[pil_frames])
+                )
+            )
+            seen_gpu_flags = []
+            orig_load_image = media_artifacts_base.load_image
+
+            def recording_load_image(data, gpu_image_decode=True, **kw):
+                seen_gpu_flags.append(gpu_image_decode)
+                return orig_load_image(data, gpu_image_decode=gpu_image_decode, **kw)
+
+            with patch.object(
+                media_artifacts_base, "load_image", side_effect=recording_load_image
+            ):
+                t1 = asyncio.run(
+                    cached.process_mm_data_async(
+                        [],
+                        prompt,
+                        GenerateReqInput(text=prompt, video_data=[frame_paths]),
+                    )
+                )
+                t2 = asyncio.run(
+                    cached.process_mm_data_async(
+                        [],
+                        prompt,
+                        GenerateReqInput(text=prompt, video_data=[frame_paths]),
+                    )
+                )
+
+        self.assertEqual(seen_gpu_flags, [False] * 4)
+        self.assertEqual(cached.mm_preprocess_cache.misses, 1)
+        self.assertEqual(cached.mm_preprocess_cache.hits, 1)
+        self.assertEqual(t1.input_ids, ref.input_ids)
+        self.assertEqual(t2.input_ids, ref.input_ids)
+        self.assertTrue(
+            torch.equal(
+                t1.mm_items[0].model_specific_data["video_grid_thw"],
+                ref.mm_items[0].model_specific_data["video_grid_thw"],
+            )
+        )
+        _assert_bitwise_equal(self, t1.mm_items[0].feature, t2.mm_items[0].feature)
+        unpacked = materialize_pixel_features(
+            [t1.mm_items[0]], device=torch.device("cpu"), dtype=torch.bfloat16
+        )
+        _assert_bitwise_equal(self, unpacked, ref.mm_items[0].feature)
+
+        with self.assertRaises(ValueError):
+            cached.decode_media_snapshot(
+                media_artifacts_base.MediaSnapshot(
+                    data=[], content_digest="empty", size_bytes=0, source="test"
+                ),
+                Modality.VIDEO,
+            )
+
+        for mode, color in (
+            ("RGBA", (80, 120, 160, 128)),
+            ("LA", (110, 128)),
+            ("L", 140),
+            ("P", 7),
+        ):
+            with self.subTest(mode=mode):
+                frames = [Image.new(mode, (96, 96), color) for _ in range(4)]
+                expected_rgb = [cached._ensure_rgb_image(f) for f in frames]
+                mode_ref = asyncio.run(
+                    uncached.process_mm_data_async(
+                        [],
+                        prompt,
+                        GenerateReqInput(text=prompt, video_data=[expected_rgb]),
+                    )
+                )
+                mode_out = asyncio.run(
+                    cached.process_mm_data_async(
+                        [], prompt, GenerateReqInput(text=prompt, video_data=[frames])
+                    )
+                )
+                self.assertEqual(mode_out.input_ids, mode_ref.input_ids)
+                mode_unpacked = materialize_pixel_features(
+                    [mode_out.mm_items[0]],
+                    device=torch.device("cpu"),
+                    dtype=torch.bfloat16,
+                )
+                _assert_bitwise_equal(self, mode_unpacked, mode_ref.mm_items[0].feature)
+
+                uncached_mode_out = asyncio.run(
+                    uncached.process_mm_data_async(
+                        [], prompt, GenerateReqInput(text=prompt, video_data=[frames])
+                    )
+                )
+                self.assertEqual(uncached_mode_out.input_ids, mode_ref.input_ids)
+                _assert_bitwise_equal(
+                    self,
+                    uncached_mode_out.mm_items[0].feature,
+                    mode_ref.mm_items[0].feature,
+                )
+
+    def test_uncached_qwen3_vl_predecoded_and_mixed_videos(self):
+        """Uncached Qwen3-VL matches cached outputs for pre-decoded and mixed video batches."""
+        single_prompt = "Describe <|vision_start|><|video_pad|><|vision_end|>"
+        mixed_prompt = (
+            "Describe <|vision_start|><|video_pad|><|vision_end|> and "
+            "<|vision_start|><|video_pad|><|vision_end|>"
+        )
+        video_cfg = {"fps": 2.0, "max_frames": 4, "max_pixels": 64 * 28 * 28}
+        uncached = self._build_processor(
+            model_type="qwen3_vl", cache_mb=0, video_config=video_cfg
+        )
+        cached = self._build_processor(
+            model_type="qwen3_vl",
+            cache_mb=64,
+            admission="all",
+            video_config=video_cfg,
+        )
+
+        pil_frames = [Image.new("RGB", (96, 96), (i * 40, 20, 30)) for i in range(4)]
+        tensor_tchw = torch.randint(
+            0,
+            255,
+            (4, 3, 96, 96),
+            dtype=torch.uint8,
+            generator=torch.Generator().manual_seed(0),
+        )
+        tensor_nhwc = tensor_tchw.permute(0, 2, 3, 1).contiguous()
+        tensor_24 = torch.randint(
+            0,
+            255,
+            (24, 3, 96, 96),
+            dtype=torch.uint8,
+            generator=torch.Generator().manual_seed(1),
+        )
+
+        for name, video in (
+            ("pil_frames", pil_frames),
+            ("tensor_tchw", tensor_tchw),
+            ("tensor_nhwc", tensor_nhwc),
+            ("tensor_24", tensor_24),
+        ):
+            with self.subTest(single=name):
+                u_out = asyncio.run(
+                    uncached.process_mm_data_async(
+                        [],
+                        single_prompt,
+                        GenerateReqInput(text=single_prompt, video_data=[video]),
+                    )
+                )
+                c_out = asyncio.run(
+                    cached.process_mm_data_async(
+                        [],
+                        single_prompt,
+                        GenerateReqInput(text=single_prompt, video_data=[video]),
+                    )
+                )
+                self.assertEqual(u_out.input_ids, c_out.input_ids)
+                self.assertTrue(
+                    torch.equal(
+                        u_out.mm_items[0].model_specific_data["video_grid_thw"],
+                        c_out.mm_items[0].model_specific_data["video_grid_thw"],
+                    )
+                )
+                unpacked = materialize_pixel_features(
+                    [c_out.mm_items[0]],
+                    device=torch.device("cpu"),
+                    dtype=torch.bfloat16,
+                )
+                _assert_bitwise_equal(self, u_out.mm_items[0].feature, unpacked)
+
+        for name, batch in (
+            ("mp4_pil", [self.mp4_a, pil_frames]),
+            ("pil_mp4", [pil_frames, self.mp4_a]),
+            ("mp4_nhwc", [self.mp4_a, tensor_nhwc]),
+            ("nhwc_mp4", [tensor_nhwc, self.mp4_a]),
+            ("mp4_tensor24", [self.mp4_a, tensor_24]),
+            ("tchw_pil", [tensor_tchw, pil_frames]),
+            ("pil_tchw", [pil_frames, tensor_tchw]),
+            ("tchw_nhwc", [tensor_tchw, tensor_nhwc]),
+            ("nhwc_tchw", [tensor_nhwc, tensor_tchw]),
+        ):
+            with self.subTest(mixed=name):
+                u_out = asyncio.run(
+                    uncached.process_mm_data_async(
+                        [],
+                        mixed_prompt,
+                        GenerateReqInput(text=mixed_prompt, video_data=batch),
+                    )
+                )
+                c_out = asyncio.run(
+                    cached.process_mm_data_async(
+                        [],
+                        mixed_prompt,
+                        GenerateReqInput(text=mixed_prompt, video_data=batch),
+                    )
+                )
+                self.assertEqual(u_out.input_ids, c_out.input_ids)
+                self.assertEqual(len(u_out.mm_items), 2)
+                for u_item, c_item in zip(u_out.mm_items, c_out.mm_items):
+                    self.assertTrue(
+                        torch.equal(
+                            u_item.model_specific_data["video_grid_thw"],
+                            c_item.model_specific_data["video_grid_thw"],
+                        )
+                    )
+                    unpacked = materialize_pixel_features(
+                        [c_item], device=torch.device("cpu"), dtype=torch.bfloat16
+                    )
+                    _assert_bitwise_equal(self, u_item.feature, unpacked)
+
+        big_pil = [Image.new("RGB", (560, 560), (i * 40, 20, 30)) for i in range(4)]
+        for model_type in ("qwen2_vl", "qwen2_5_vl"):
+            for cfg_name, q2_cfg in (
+                (
+                    "max_pixels",
+                    {"fps": 2.0, "max_frames": 4, "max_pixels": 64 * 28 * 28},
+                ),
+                (
+                    "do_sample_frames",
+                    {
+                        "num_frames": 4,
+                        "max_pixels": 64 * 28 * 28,
+                        "do_sample_frames": True,
+                    },
+                ),
+            ):
+                q2_uncached = self._build_processor(
+                    model_type=model_type,
+                    patch_size=14,
+                    cache_mb=0,
+                    video_config=q2_cfg,
+                )
+                q2_cached = self._build_processor(
+                    model_type=model_type,
+                    patch_size=14,
+                    cache_mb=64,
+                    admission="all",
+                    video_config=q2_cfg,
+                )
+                for name, batch in (
+                    ("mp4_big_pil", [self.mp4_a, big_pil]),
+                    ("big_pil_mp4", [big_pil, self.mp4_a]),
+                    ("tchw_pil", [tensor_tchw, pil_frames]),
+                ):
+                    with self.subTest(model_type=model_type, cfg=cfg_name, mixed=name):
+                        u_out = asyncio.run(
+                            q2_uncached.process_mm_data_async(
+                                [],
+                                mixed_prompt,
+                                GenerateReqInput(text=mixed_prompt, video_data=batch),
+                            )
+                        )
+                        c_out = asyncio.run(
+                            q2_cached.process_mm_data_async(
+                                [],
+                                mixed_prompt,
+                                GenerateReqInput(text=mixed_prompt, video_data=batch),
+                            )
+                        )
+                        self.assertEqual(u_out.input_ids, c_out.input_ids)
+                        u_grids = torch.cat(
+                            [
+                                item.model_specific_data["video_grid_thw"]
+                                for item in u_out.mm_items
+                            ],
+                            dim=0,
+                        )
+                        c_grids = torch.cat(
+                            [
+                                item.model_specific_data["video_grid_thw"]
+                                for item in c_out.mm_items
+                            ],
+                            dim=0,
+                        )
+                        self.assertEqual(u_grids.shape[0], 2)
+                        self.assertTrue(torch.equal(u_grids, c_grids))
+                        u_feat = torch.cat(
+                            [item.feature for item in u_out.mm_items], dim=0
+                        )
+                        c_feat = materialize_pixel_features(
+                            c_out.mm_items,
+                            device=torch.device("cpu"),
+                            dtype=torch.bfloat16,
+                        )
+                        _assert_bitwise_equal(self, u_feat, c_feat)
 
 
 if __name__ == "__main__":

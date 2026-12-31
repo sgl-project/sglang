@@ -76,6 +76,9 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     VIDEO_TOTAL_PIXELS,
     DeferredVideoRetry,
     _get_processor_video_config,
+    _is_predecoded_video,
+    _normalize_predecoded_video,
+    _resize_video_with_processor,
     is_qwen4_vl_processor,
     normalize_qwen_chat_messages,
     preprocess_video_sync,
@@ -1182,7 +1185,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             finally:
                 _close_video_decoder(entry.media)
 
-            proc_cfg = _get_processor_video_config(cfg, [raw_meta])
+            valid_video_keys = vp.valid_kwargs.__annotations__
+            proc_cfg = _get_processor_video_config(
+                cfg, [raw_meta], valid_keys=valid_video_keys
+            )
             vp_kw = dict(proc_cfg if proc_cfg is not None else cfg)
             if use_ts and raw_meta is not None:
                 vp_kw.update(video_metadata=[raw_meta], do_sample_frames=False)
@@ -1880,18 +1886,119 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
             if add_special_tokens is not None:
                 processor_kwargs["add_special_tokens"] = add_special_tokens
-            processor_video_config = _get_processor_video_config(
-                self.video_config, video_metadata
+            raw_video_indices = [
+                i
+                for i, video in enumerate(base_output.videos or ())
+                if not isinstance(video, dict)
+            ]
+            raw_video_metadata = (
+                [video_metadata[i] for i in raw_video_indices]
+                if video_metadata
+                else None
             )
+            valid_video_keys = None
+            processor_video_config = None
+            if raw_video_metadata:
+                vp = self._processor.video_processor
+                vp_valid_keys = vp.valid_kwargs.__annotations__
+                valid_video_keys = set(vp_valid_keys)
+                proc_kwargs_cls = getattr(
+                    self._processor, "valid_processor_kwargs", None
+                )
+                if proc_kwargs_cls is not None:
+                    proc_videos_kwargs = proc_kwargs_cls.__annotations__.get(
+                        "videos_kwargs"
+                    )
+                    if proc_videos_kwargs is not None:
+                        valid_video_keys.update(
+                            key
+                            for key in proc_videos_kwargs.__annotations__
+                            if key not in {"min_pixels", "max_pixels"}
+                        )
+                had_decoder_video = any(
+                    metadata is not None for metadata in raw_video_metadata
+                )
+                predecoded_positions = [
+                    idx_pos
+                    for idx_pos, metadata in enumerate(raw_video_metadata)
+                    if metadata is None
+                    and _is_predecoded_video(
+                        base_output.videos[raw_video_indices[idx_pos]]
+                    )
+                ]
+                if predecoded_positions:
+                    for idx_pos in predecoded_positions:
+                        vid_idx = raw_video_indices[idx_pos]
+                        tchw_video, meta = _normalize_predecoded_video(
+                            vp, base_output.videos[vid_idx], self.video_config
+                        )
+                        base_output.videos[vid_idx] = tchw_video
+                        video_metadata[vid_idx] = meta
+                        raw_video_metadata[idx_pos] = meta
+                if had_decoder_video:
+                    processor_video_config = _get_processor_video_config(
+                        self.video_config,
+                        raw_video_metadata,
+                        valid_keys=valid_video_keys,
+                    )
+                    if (
+                        predecoded_positions
+                        and (
+                            {"min_pixels", "max_pixels"}
+                            & self.video_config.keys()
+                            & vp_valid_keys.keys()
+                        )
+                        and self.video_config.get("do_resize", vp.do_resize)
+                    ):
+                        predecoded_set = set(predecoded_positions)
+                        decoder_cfg = processor_video_config or {}
+                        for idx_pos, vid_idx in enumerate(raw_video_indices):
+                            cfg_for_video = (
+                                self.video_config
+                                if idx_pos in predecoded_set
+                                else decoder_cfg
+                            )
+                            base_output.videos[vid_idx] = _resize_video_with_processor(
+                                vp, base_output.videos[vid_idx], cfg_for_video
+                            )
+                        processor_video_config = {
+                            **decoder_cfg,
+                            "do_resize": False,
+                        }
+                elif predecoded_positions:
+                    processor_video_config = (
+                        _get_processor_video_config(
+                            self.video_config,
+                            [None],
+                            valid_keys=valid_video_keys,
+                        )
+                        or {}
+                    )
+                else:
+                    processor_video_config = _get_processor_video_config(
+                        self.video_config,
+                        raw_video_metadata,
+                        valid_keys=valid_video_keys,
+                    )
+                if all(metadata is not None for metadata in raw_video_metadata):
+                    processor_video_config = {
+                        **(processor_video_config or {}),
+                        "do_sample_frames": False,
+                    }
+            else:
+                processor_video_config = _get_processor_video_config(
+                    self.video_config, raw_video_metadata, valid_keys=valid_video_keys
+                )
             if processor_video_config is not None:
                 processor_kwargs["processor_video_config"] = processor_video_config
 
-            # NOTE: for qwen3-vl, video_meta need to be passed in, since do_sample_frames is already done in preprocess_video
-            if self.hf_config.model_type in _QWEN_TIMESTAMP_VIDEO_MODEL_TYPES:
-                processor_kwargs.update(
-                    video_metadata=video_metadata,
-                    do_sample_frames=False,
-                )
+            # Pass sampled video metadata when every raw video was already preprocessed.
+            if (
+                self.hf_config.model_type in _QWEN_TIMESTAMP_VIDEO_MODEL_TYPES
+                and raw_video_metadata
+                and all(metadata is not None for metadata in raw_video_metadata)
+            ):
+                processor_kwargs["video_metadata"] = raw_video_metadata
 
             if self._hf_processor_takes_input_ids and isinstance(
                 base_output.input_ids, list

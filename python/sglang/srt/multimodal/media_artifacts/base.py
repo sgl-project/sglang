@@ -283,12 +283,40 @@ class MediaArtifactCacheMixin:
             preprocess_kwargs=self.artifact_preprocess_kwargs(source, modality),
         )
 
+    def _decode_image_data(self, data: Any, *, gpu_image_decode: Any = None) -> Any:
+        if isinstance(data, torch.Tensor):
+            return data
+        if isinstance(data, np.ndarray):
+            return torch.from_numpy(data)
+        use_gpu_decode = (
+            self.gpu_image_decode if gpu_image_decode is None else gpu_image_decode
+        )
+        try:
+            with decoding_admitted_media(data):
+                image, _ = load_image(
+                    data,
+                    use_gpu_decode,
+                    apply_exif_orientation=self.apply_exif_orientation,
+                )
+            if isinstance(image, Image.Image):
+                image.load()
+        except CLIENT_MEDIA_EXCEPTIONS as e:
+            raise ValueError(f"Could not load image: {e}") from e
+        return self._ensure_rgb_image(image)
+
     def decode_media_snapshot(self, snapshot: MediaSnapshot, modality: Modality) -> Any:
         """Decode an immutable snapshot for the model adapter."""
         if modality == Modality.VIDEO:
             data = snapshot.data
-            if isinstance(data, (torch.Tensor, list, tuple)):
+            if isinstance(data, torch.Tensor):
                 return data
+            if isinstance(data, (list, tuple)):
+                if not data:
+                    raise ValueError("Video frame sequence must not be empty")
+                return [
+                    self._decode_image_data(frame, gpu_image_decode=False)
+                    for frame in data
+                ]
             if isinstance(data, np.ndarray):
                 return torch.from_numpy(data)
             device = (
@@ -306,23 +334,7 @@ class MediaArtifactCacheMixin:
             raise NotImplementedError(
                 f"{modality.name.lower()} artifact decoding requires a model adapter"
             )
-        data = snapshot.data
-        if isinstance(data, torch.Tensor):
-            return data
-        if isinstance(data, np.ndarray):
-            return torch.from_numpy(data)
-        try:
-            with decoding_admitted_media(data):
-                image, _ = load_image(
-                    data,
-                    self.gpu_image_decode,
-                    apply_exif_orientation=self.apply_exif_orientation,
-                )
-            if isinstance(image, Image.Image):
-                image.load()
-        except CLIENT_MEDIA_EXCEPTIONS as e:
-            raise ValueError(f"Could not load image: {e}") from e
-        return self._ensure_rgb_image(image)
+        return self._decode_image_data(snapshot.data)
 
     def _ensure_rgb_image(self, image: Any) -> Any:
         """Match the default legacy loader RGB conversion before processing."""
