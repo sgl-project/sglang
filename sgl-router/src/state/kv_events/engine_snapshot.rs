@@ -2,6 +2,7 @@
 //!
 //! Wire contract: `ZmqEventPublisher._service_snapshot` in `disaggregation/kv_events.py`;
 //! replies carry `[b"", KVSnapshotHeader, KVEventBatch]`, numbered `0..total`.
+//! A cursor request is answered by `[b"", KVSnapshotHeader]` alone.
 
 use std::fmt;
 use std::future::Future;
@@ -14,7 +15,7 @@ use serde::de::{self, Deserializer, IgnoredAny, Visitor};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
 use super::subscriber::{SnapshotStep, WorkerEvent};
@@ -23,12 +24,16 @@ use super::wire::{decode_event_batch, KvEventBatch};
 
 /// `SNAPSHOT_REQUEST` in `kv_events.py`.
 const SNAPSHOT_REQUEST: &[u8] = b"snapshot";
+/// `CURSOR_REQUEST` in `kv_events.py`.
+const CURSOR_REQUEST: &[u8] = b"cursor";
 /// `SNAPSHOT_FORMAT` in `kv_events.py`.
 const SNAPSHOT_FORMAT: u32 = 1;
 /// `SnapshotStatus.OK` in `kv_events.py`.
 const STATUS_OK: u32 = 0;
 /// `ZmqEventPublisher.REPLAY_IDLE_TIMEOUT`, after which the engine drops a waiting request.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long live batches may wait behind one cursor request; arbitrary.
+const CURSOR_TIMEOUT: Duration = Duration::from_secs(2);
 /// Least time from the end of one snapshot request to the next; arbitrary.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(30);
 /// Live messages kept for one snapshot; past it the request is given up. Arbitrary.
@@ -66,7 +71,16 @@ struct Header {
     _topic: IgnoredAny,
 }
 
-/// The live batches a loaded snapshot already includes.
+impl Header {
+    fn into_coverage(self) -> Coverage {
+        Coverage {
+            cursor: self.cursor,
+            publisher_id: self.publisher_id,
+        }
+    }
+}
+
+/// The live batches of one publisher up to `cursor`.
 #[derive(Debug)]
 pub(super) struct Coverage {
     pub cursor: i64,
@@ -74,7 +88,17 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
-    /// Whether the snapshot includes this live message.
+    /// An unknown `earlier` counts as the same publisher.
+    pub fn continues(&self, earlier: Option<&Coverage>) -> bool {
+        earlier.is_none_or(|e| e.publisher_id == self.publisher_id)
+    }
+
+    /// The same publisher before its first batch.
+    pub fn at_origin(self) -> Self {
+        Self { cursor: -1, ..self }
+    }
+
+    /// Whether this live message is one of them.
     /// A restarted publisher reuses sequence numbers under another id, so both must match.
     fn includes(&self, live: &ZmqMessage) -> bool {
         let seq = live.get(1).and_then(|seq| seq.as_ref().try_into().ok());
@@ -91,6 +115,14 @@ impl Coverage {
     }
 }
 
+/// The engine's answer to a cursor request.
+pub(super) struct StreamHead {
+    /// Every live batch published so far.
+    pub published: Coverage,
+    /// Whether the engine still keeps the state that a snapshot is taken from.
+    pub has_snapshot: bool,
+}
+
 /// Keeps a rank's state equal to its engine's cache:
 /// while the two may differ, loads a snapshot beside the live stream and swaps it in.
 pub(super) struct SnapshotSync {
@@ -99,7 +131,7 @@ pub(super) struct SnapshotSync {
     in_doubt: bool,
     next_request: Instant,
     load: Option<Load>,
-    /// What the last snapshot includes.
+    /// How far the engine's last snapshot or cursor reaches.
     pub coverage: Option<Coverage>,
 }
 
@@ -126,6 +158,19 @@ impl SnapshotSync {
     /// Makes [`Self::loaded`] request a snapshot, if the engine advertises one.
     pub fn doubt(&mut self) {
         self.in_doubt = self.endpoint.is_some();
+    }
+
+    /// The publisher restarted: what a running load brings belongs to the old one.
+    pub fn restarted(&mut self, now: Option<Coverage>) {
+        self.load = None;
+        self.next_request = Instant::now();
+        self.coverage = now;
+        self.doubt();
+    }
+
+    /// The snapshot endpoint, unless a load is running.
+    pub fn idle(&self) -> Option<&str> {
+        self.endpoint.as_deref().filter(|_| self.load.is_none())
     }
 
     pub fn includes(&self, live: &ZmqMessage) -> bool {
@@ -275,27 +320,60 @@ pub(super) async fn report_slow_connect<T>(
     connect.await
 }
 
+/// Asks where the engine's live stream is, without a snapshot export.
+/// `None` when no valid answer arrives in time.
+pub(super) async fn request_cursor(id: &KvWorkerId, endpoint: &str) -> Option<StreamHead> {
+    let answer = async {
+        let mut dealer = send_request(endpoint, CURSOR_REQUEST).await?;
+        let (header, _) = recv_reply(&mut dealer, 2).await?;
+        anyhow::Ok(StreamHead {
+            has_snapshot: header.status == STATUS_OK,
+            published: header.into_coverage(),
+        })
+    };
+    let answer = tokio::time::timeout(CURSOR_TIMEOUT, answer)
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("no answer within {CURSOR_TIMEOUT:?}")));
+    if let Err(e) = &answer {
+        debug!(worker = ?id, endpoint, error = %e, "kv-events: no cursor for this rank");
+    }
+    answer.ok()
+}
+
+async fn send_request(endpoint: &str, kind: &'static [u8]) -> anyhow::Result<DealerSocket> {
+    let mut dealer = DealerSocket::new();
+    dealer.connect(endpoint).await?;
+    let mut request = ZmqMessage::from(Bytes::new());
+    request.push_back(Bytes::from_static(kind));
+    dealer.send(request).await?;
+    Ok(dealer)
+}
+
+async fn recv_reply(
+    dealer: &mut DealerSocket,
+    frames: usize,
+) -> anyhow::Result<(Header, ZmqMessage)> {
+    let reply = dealer.recv().await?;
+    ensure!(reply.len() == frames, "reply has {} frames", reply.len());
+    let header = reply.get(1).context("header frame")?;
+    let header: Header = rmp_serde::from_slice(header).context("header")?;
+    let format = header.format;
+    ensure!(format == SNAPSHOT_FORMAT, "unknown format {format}");
+    Ok((header, reply))
+}
+
 /// Forwards each chunk as it arrives.
 async fn request_snapshot(
     id: &KvWorkerId,
     endpoint: &str,
     tx: &mpsc::Sender<WorkerEvent>,
 ) -> anyhow::Result<Coverage> {
-    let mut dealer = DealerSocket::new();
-    dealer.connect(endpoint).await?;
-    let mut request = ZmqMessage::from(Bytes::new());
-    request.push_back(Bytes::from_static(SNAPSHOT_REQUEST));
-    dealer.send(request).await?;
-
+    let mut dealer = send_request(endpoint, SNAPSHOT_REQUEST).await?;
     forward(id, SnapshotStep::Start, tx).await.context("pump")?;
     let mut received = 0;
     loop {
-        let reply = dealer.recv().await?;
-        ensure!(reply.len() == 3, "reply has {} frames", reply.len());
-        let header = reply.get(1).context("header frame")?;
-        let header: Header = rmp_serde::from_slice(header).context("header")?;
-        let (format, status) = (header.format, header.status);
-        ensure!(format == SNAPSHOT_FORMAT, "unknown format {format}");
+        let (header, reply) = recv_reply(&mut dealer, 3).await?;
+        let status = header.status;
         ensure!(status == STATUS_OK, "engine answered status {status}");
         let (index, total) = (header.index, header.total);
         ensure!(
@@ -308,10 +386,7 @@ async fn request_snapshot(
             .context("pump")?;
         received += 1;
         if received == total {
-            return Ok(Coverage {
-                cursor: header.cursor,
-                publisher_id: header.publisher_id,
-            });
+            return Ok(header.into_coverage());
         }
     }
 }

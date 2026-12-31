@@ -30,10 +30,14 @@
 //! # Engine snapshot
 //!
 //! When `/server_info` advertises a snapshot ROUTER,
-//! [`SnapshotSync`] asks it for the engine's cache after the first subscribe and a gap that replay leaves open,
+//! [`SnapshotSync`] asks it for the engine's cache after the first subscribe, a gap that replay leaves open, and a restart,
 //! again every 30 s if there is none to have.
 //! Live batches are applied meanwhile, and those after the snapshot once more on top of it;
 //! those it already includes are dropped, by publisher id and sequence.
+//!
+//! While the live stream is silent, [`CursorCheck`] asks the same ROUTER for the engine's cursor.
+//! It finds batches lost at the end of the stream, a connection that delivers nothing,
+//! and a restarted publisher.
 //!
 //! # Endpoint construction
 //!
@@ -80,6 +84,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
 use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, SubSocket, ZmqMessage};
 
+use super::cursor_check::{CursorCheck, Finding};
 use super::discovery::EventConfig;
 use super::engine_snapshot::{report_slow_connect, SnapshotSync};
 use super::index::STREAM_ORIGIN_SEQ;
@@ -458,8 +463,9 @@ async fn run_subscriber(
 
     let mut errors_in_a_row = 0u32;
     let mut sync = SnapshotSync::new(snapshot);
-    // Last seq this rank's own engine sent, live or as a snapshot cursor; never a peer's cursor.
+    // Last seq this rank's own engine sent, live or as a cursor; never a peer's cursor.
     let mut last_seq: Option<i64> = None;
+    let mut cursor_check = CursorCheck::new();
     loop {
         tokio::select! {
             biased;
@@ -475,6 +481,7 @@ async fn run_subscriber(
                 match res {
                     Ok(msg) => {
                         errors_in_a_row = 0;
+                        cursor_check = CursorCheck::new();
                         if sync.includes(&msg) {
                             continue;
                         }
@@ -503,6 +510,13 @@ async fn run_subscriber(
                             .is_some_and(|(from, to)| to - from > events.len() as i64)
                         {
                             sync.doubt();
+                        }
+                        let restarted = matches!(events.last(), Some(WorkerEvent::Batch { seq, .. })
+                            if before.is_some_and(|before| *seq <= before));
+                        if restarted {
+                            // The new publisher's id is unknown so far,
+                            // and its first batches may be missing.
+                            sync.restarted(None);
                         }
                         for event in events {
                             if tx.send(event).await.is_err() {
@@ -556,7 +570,94 @@ async fn run_subscriber(
                 let Some(last) = sync.install(&id, loaded, &tx).await else { return };
                 last_seq = Some(last);
             }
+            // Below `recv`, so that batches already received are applied first.
+            _ = tokio::time::sleep_until(cursor_check.due()),
+                if sync.idle().is_some() =>
+            {
+                let Some(snapshots) = sync.idle() else { continue };
+                let found = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    found = cursor_check.step(&id, snapshots, last_seq, sync.coverage.as_ref()) => found,
+                };
+                let Some((finding, head)) = found else { continue };
+                let cursor = head.published.cursor;
+                match finding {
+                    Finding::Current => sync.coverage = Some(head.published),
+                    Finding::TailLost { last } => {
+                        warn!(
+                            worker = ?id,
+                            last,
+                            cursor,
+                            "kv-events: batches lost at the end of the stream",
+                        );
+                        let replayed = replay_tail(&id, replay.as_deref(), last, cursor, &tally);
+                        let batches = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            batches = replayed => batches,
+                        };
+                        if batches.len() as i64 == cursor - last || !head.has_snapshot {
+                            last_seq = Some(cursor);
+                            sync.coverage = Some(head.published);
+                            for batch in batches {
+                                if tx.send(batch).await.is_err() {
+                                    return;
+                                }
+                            }
+                        } else {
+                            // `last_seq` stays behind, so the next cursor shows the loss again.
+                            sync.doubt();
+                        }
+                    }
+                    Finding::Stalled => {
+                        warn!(
+                            worker = ?id,
+                            ?last_seq,
+                            cursor,
+                            "kv-events: live connection delivers nothing; reconnecting",
+                        );
+                        let Some(fresh) =
+                            connect_with_backoff(&id, &endpoint, &topic, &cancel).await
+                        else {
+                            return;
+                        };
+                        sub = fresh;
+                        errors_in_a_row = 0;
+                        sync.doubt();
+                    }
+                    Finding::Restarted => {
+                        warn!(
+                            worker = ?id,
+                            ?last_seq,
+                            cursor,
+                            "kv-events: publisher restarted; resetting this rank",
+                        );
+                        let worker = id.clone();
+                        if tx.send(WorkerEvent::PublisherReset { worker }).await.is_err() {
+                            return;
+                        }
+                        let origin = head.published.at_origin();
+                        last_seq = Some(origin.cursor);
+                        sync.restarted(Some(origin));
+                    }
+                }
+            }
         }
+    }
+}
+
+/// Empty if the engine advertises no replay.
+async fn replay_tail(
+    id: &KvWorkerId,
+    replay: Option<&str>,
+    last: i64,
+    cursor: i64,
+    tally: &EventTally,
+) -> Vec<WorkerEvent> {
+    match replay {
+        Some(endpoint) => fill_gap(id, endpoint, last + 1, cursor + 1, tally).await,
+        None => Vec::new(),
     }
 }
 

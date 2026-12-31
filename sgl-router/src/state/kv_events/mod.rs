@@ -22,6 +22,7 @@
 
 pub mod block_size_oracle;
 pub mod bootstrap;
+mod cursor_check;
 pub mod discovery;
 mod engine_snapshot;
 pub mod hash;
