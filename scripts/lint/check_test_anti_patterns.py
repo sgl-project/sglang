@@ -13,6 +13,8 @@ Pre-commit hook: diff-ratchet rejecting newly added test anti-patterns:
 4. Niche-hardware tests (`test/registered/unit/npu/`,
    `test/registered/unit/hardware_backend/{musa,mlu,mlx}/`) registering in
    `base-a-test-cpu`.
+5. `mp.spawn` / `multiprocessing.spawn` / `get_context("spawn")` in
+   `register_cpu_ci` test files under `test/registered/`.
 
 Totals over the touched files are compared against the base commit, so moves
 and file splits stay neutral while existing debt cannot grow.
@@ -22,12 +24,11 @@ from __future__ import annotations
 
 import ast
 import os
-import subprocess
 import sys
 import warnings
-from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+from _diff_ratchet import MAIN_REFS, REPO_ROOT, changed_files, find_base, git
+
 ALL_SCAN_PATHS = ("test/registered/", "python/sglang/test/")
 TEST_ONLY_PATHS = ("test/registered/",)
 NICHE_HW_CPU_PATHS = (
@@ -36,8 +37,6 @@ NICHE_HW_CPU_PATHS = (
     "test/registered/unit/hardware_backend/mlu/",
     "test/registered/unit/hardware_backend/mlx/",
 )
-# Fork clones name the upstream repo `upstream`.
-MAIN_REFS = ("upstream/main", "origin/main")
 
 MOCK_ASSERT_ATTRS = frozenset(
     {
@@ -94,29 +93,13 @@ RULE_MESSAGES = {
         "Register hardware-specific tests on their own backend suite instead "
         "of `base-a-test-cpu` (see .claude/rules/unit-test-admission.md).",
     ),
+    "cpu_mp_spawn": (
+        "`mp.spawn` / `get_context('spawn')` in `register_cpu_ci` tests",
+        "Use `fork_ranks` or `get_context('fork')` with `run_in_child` from "
+        "`sglang.test.test_utils` so CPU Gloo ranks inherit preloaded imports "
+        "instead of re-importing torch and sglang in every child process.",
+    ),
 }
-
-
-def git(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True)
-
-
-def has_commit(ref: str) -> bool:
-    return git("rev-parse", "-q", "--verify", f"{ref}^{{commit}}").returncode == 0
-
-
-def find_base(in_ci: bool) -> str | None:
-    if in_ci:
-        # A PR's merge commit has the base tip as first parent; a push, the previous commit.
-        result = git("rev-parse", "-q", "--verify", "HEAD^1^{commit}")
-    else:
-        mains = [ref for ref in MAIN_REFS if has_commit(ref)]
-        if not mains:
-            return None
-        # A merge being committed already contains MERGE_HEAD's calls.
-        merging = ["MERGE_HEAD"] if has_commit("MERGE_HEAD") else []
-        result = git("merge-base", "HEAD", *mains, *merging)
-    return result.stdout.decode().strip() if result.returncode == 0 else None
 
 
 def _call_name(call: ast.Call) -> str:
@@ -177,19 +160,76 @@ def _is_base_cpu_ci_registration(call: ast.Call) -> bool:
     )
 
 
+MP_MODULES = frozenset({"multiprocessing", "torch.multiprocessing"})
+
+
+def _is_spawn_call(
+    call: ast.Call, mp_aliases: set[str], direct_spawn: set[str]
+) -> bool:
+    fn = call.func
+    if isinstance(fn, ast.Name):
+        return fn.id in direct_spawn
+    if not isinstance(fn, ast.Attribute):
+        return False
+    is_mp_receiver = (isinstance(fn.value, ast.Name) and fn.value.id in mp_aliases) or (
+        isinstance(fn.value, ast.Attribute)
+        and fn.value.attr == "multiprocessing"
+        and isinstance(fn.value.value, ast.Name)
+        and fn.value.value.id == "torch"
+    )
+    if not is_mp_receiver:
+        return False
+    if fn.attr == "spawn":
+        return True
+    if fn.attr != "get_context":
+        return False
+    method = (
+        call.args[0]
+        if call.args
+        else next((kw.value for kw in call.keywords if kw.arg == "method"), None)
+    )
+    return isinstance(method, ast.Constant) and method.value == "spawn"
+
+
 def scan_source(source: bytes, path: str) -> dict[str, list[int]]:
     hits: dict[str, list[int]] = {rule: [] for rule in RULE_MESSAGES}
     tree = ast.parse(source, filename=path)
     in_tests = path.startswith(TEST_ONLY_PATHS)
     in_niche_hw = path.startswith(NICHE_HW_CPU_PATHS)
+    reg_calls = (
+        {
+            _call_name(n)
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and _call_name(n).startswith("register_")
+        }
+        if in_tests
+        else set()
+    )
+    # Dual-registered CPU + GPU files may hold CUDA/NCCL multiprocess tests that cannot fork.
+    is_cpu_only_ci = "register_cpu_ci" in reg_calls and reg_calls == {"register_cpu_ci"}
 
     direct_scan_names: set[str] = set()
+    mp_aliases: set[str] = set()
+    direct_spawn_names: set[str] = set()
     if in_tests:
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module in ("ast", "inspect"):
+            if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if (node.module, alias.name) in SOURCE_SCAN_CALLS:
-                        direct_scan_names.add(alias.asname or alias.name)
+                    if alias.name in MP_MODULES:
+                        mp_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module in ("ast", "inspect"):
+                    for alias in node.names:
+                        if (node.module, alias.name) in SOURCE_SCAN_CALLS:
+                            direct_scan_names.add(alias.asname or alias.name)
+                elif node.module in MP_MODULES:
+                    for alias in node.names:
+                        if alias.name == "spawn":
+                            direct_spawn_names.add(alias.asname or alias.name)
+                elif node.module == "torch":
+                    for alias in node.names:
+                        if alias.name == "multiprocessing":
+                            mp_aliases.add(alias.asname or alias.name)
 
         candidates = [
             item
@@ -226,6 +266,8 @@ def scan_source(source: bytes, path: str) -> dict[str, list[int]]:
 
         if in_niche_hw and _is_base_cpu_ci_registration(node):
             hits["niche_hw_cpu_ci"].append(node.lineno)
+        if is_cpu_only_ci and _is_spawn_call(node, mp_aliases, direct_spawn_names):
+            hits["cpu_mp_spawn"].append(node.lineno)
 
     for lines in hits.values():
         lines.sort()
@@ -234,26 +276,6 @@ def scan_source(source: bytes, path: str) -> dict[str, list[int]]:
 
 def scanned(path: str) -> bool:
     return path.startswith(ALL_SCAN_PATHS) and path.endswith(".py")
-
-
-def changed_files(base: str) -> tuple[list[str], list[str]]:
-    """Scanned paths the change touches, as they were at base and as they are now."""
-    fields = git("diff", "-M", "--name-status", "-z", base).stdout.split(b"\0")
-    before, after = [], []
-    i = 0
-    while i < len(fields) - 1:
-        status = fields[i].decode()[0]
-        if status in "RC":
-            old, new = os.fsdecode(fields[i + 1]), os.fsdecode(fields[i + 2])
-            i += 3
-        else:
-            old = new = os.fsdecode(fields[i + 1])
-            i += 2
-        if status in "DMR" and scanned(old):
-            before.append(old)
-        if status in "AMRC" and scanned(new):
-            after.append(new)
-    return before, after
 
 
 def main() -> int:
@@ -269,7 +291,7 @@ def main() -> int:
 
     # Old escape sequences in some tests are not this check's business.
     warnings.simplefilter("ignore", SyntaxWarning)
-    old_paths, new_paths = changed_files(base)
+    old_paths, new_paths = changed_files(base, scanned)
 
     before = {rule: 0 for rule in RULE_MESSAGES}
     for path in old_paths:

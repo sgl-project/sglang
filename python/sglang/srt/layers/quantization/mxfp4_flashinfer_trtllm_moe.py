@@ -27,7 +27,6 @@ from sglang.srt.utils.triton_utils import next_power_of_2
 _MXFP8_QUANTIZE_BACKEND = "cute-dsl" if get_platform().is_sm100 else "cuda"
 
 if is_flashinfer_available():
-    from flashinfer import shuffle_matrix_a, shuffle_matrix_sf_a
     from flashinfer.fp4_quantization import block_scale_interleave
     from flashinfer.fused_moe import (
         trtllm_fp4_block_scale_moe,
@@ -44,14 +43,8 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
     from sglang.srt.layers.moe.topk import TopKConfig
 
-from sglang.srt.utils.common import get_bool_env_var
 
-_USE_OFFICIAL_SHUFFLE = get_bool_env_var(
-    "SGLANG_MXFP4_USE_OFFICIAL_SHUFFLE", default="true"
-)
-
-
-def _pad_intermediate_size(layer: Module) -> None:
+def _pad_intermediate_size(layer: Module, warn: bool = True) -> None:
     intermediate_size = layer.w13_weight.shape[1] // 2
     padded_size = (intermediate_size + 127) // 128 * 128
     if padded_size == intermediate_size:
@@ -92,6 +85,8 @@ def _pad_intermediate_size(layer: Module) -> None:
         param.data = padded
 
     layer.intermediate_size_per_partition = padded_size
+    if not warn:
+        return
     print_warning_once(
         f"flashinfer_mxfp4 MoE padded the local intermediate size from "
         f"{intermediate_size} to {padded_size} for 128-element kernel alignment "
@@ -118,6 +113,7 @@ class Mxfp8RoutedInputPreQuant(NamedTuple):
 
 class Mxfp4FlashinferTrtllmMoEMethod:
     fuse_routed_scaling_factor_in_topk = True
+    _bypassed_routing_method: Optional[RoutingMethodType] = None
 
     def configure_bypassed_topk(self, config: TopKConfig) -> bool:
         """Select the FlashInfer routing contract before Top-K can be bypassed."""
@@ -271,59 +267,48 @@ class Mxfp4FlashinferTrtllmMoEMethod:
 
         epilogue_tile_m = 128
         g1_w, g1_s, g2_w, g2_s = [], [], [], []
-        if _USE_OFFICIAL_SHUFFLE:
-            cache: dict = {}
-            for i in range(num_experts):
-                w13_u8 = w13[i].view(torch.uint8)
-                w13_s_u8 = w13_scale[i].view(torch.uint8)
-                w2_u8 = w2[i].view(torch.uint8)
-                w2_s_u8 = w2_scale[i].view(torch.uint8)
+        # The gated GEMM needs the W3/W1 row permutation before the tile
+        # shuffle. Apply the matching permutation to the scale factors.
+        cache: dict = {}
+        for i in range(num_experts):
+            w13_u8 = w13[i].view(torch.uint8)
+            w13_s_u8 = w13_scale[i].view(torch.uint8)
+            w2_u8 = w2[i].view(torch.uint8)
+            w2_s_u8 = w2_scale[i].view(torch.uint8)
 
-                perm = _maybe_get_cached_w3_w1_permute_indices(
-                    cache,
-                    w13_u8,
-                    epilogue_tile_m,
+            perm = _maybe_get_cached_w3_w1_permute_indices(
+                cache,
+                w13_u8,
+                epilogue_tile_m,
+            )
+            g1_w.append(w13_u8[perm.to(w13_u8.device)].contiguous())
+            perm_sf = _maybe_get_cached_w3_w1_permute_indices(
+                cache,
+                w13_s_u8,
+                epilogue_tile_m,
+                num_elts_per_sf=16,
+            )
+            g1_s.append(
+                block_scale_interleave(
+                    w13_s_u8[perm_sf.to(w13_s_u8.device)].contiguous()
                 )
-                g1_w.append(w13_u8[perm.to(w13_u8.device)].contiguous())
-                perm_sf = _maybe_get_cached_w3_w1_permute_indices(
-                    cache,
-                    w13_s_u8,
-                    epilogue_tile_m,
-                    num_elts_per_sf=16,
-                )
-                g1_s.append(
-                    block_scale_interleave(
-                        w13_s_u8[perm_sf.to(w13_s_u8.device)].contiguous()
-                    )
-                )
+            )
 
-                perm = get_w2_permute_indices_with_cache(
-                    cache,
-                    w2_u8,
-                    epilogue_tile_m,
-                )
-                g2_w.append(w2_u8[perm.to(w2_u8.device)].contiguous())
-                perm_sf = get_w2_permute_indices_with_cache(
-                    cache,
-                    w2_s_u8,
-                    epilogue_tile_m,
-                    num_elts_per_sf=16,
-                )
-                g2_s.append(
-                    block_scale_interleave(
-                        w2_s_u8[perm_sf.to(w2_s_u8.device)].contiguous()
-                    )
-                )
-        else:
-            for i in range(num_experts):
-                g1_w.append(shuffle_matrix_a(w13[i].view(torch.uint8), epilogue_tile_m))
-                g1_s.append(
-                    shuffle_matrix_sf_a(w13_scale[i].view(torch.uint8), epilogue_tile_m)
-                )
-                g2_w.append(shuffle_matrix_a(w2[i].view(torch.uint8), epilogue_tile_m))
-                g2_s.append(
-                    shuffle_matrix_sf_a(w2_scale[i].view(torch.uint8), epilogue_tile_m)
-                )
+            perm = get_w2_permute_indices_with_cache(
+                cache,
+                w2_u8,
+                epilogue_tile_m,
+            )
+            g2_w.append(w2_u8[perm.to(w2_u8.device)].contiguous())
+            perm_sf = get_w2_permute_indices_with_cache(
+                cache,
+                w2_s_u8,
+                epilogue_tile_m,
+                num_elts_per_sf=16,
+            )
+            g2_s.append(
+                block_scale_interleave(w2_s_u8[perm_sf.to(w2_s_u8.device)].contiguous())
+            )
 
         layer.w13_weight = Parameter(torch.stack(g1_w), requires_grad=False)
         layer.w13_weight_scale_inv = Parameter(
@@ -345,16 +330,54 @@ class Mxfp4FlashinferTrtllmMoEMethod:
 
         from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
             cuda_mxfp4_decode_moe_supported,
+            cuda_mxfp4_prefill_moe_supported,
         )
 
         # apply() calls flashinfer with its default SwiGLU and the per-expert clamp
-        layer.use_cuda_mxfp4_decode_moe = cuda_mxfp4_decode_moe_supported(
-            layer,
-            "swiglu",
-            layer.w2_weight.shape[2] * 2,  # after the 128 padding
-            routed_hidden_size(layer),
-            with_bias=False,
-            precision=self.flashinfer_mxfp4_moe_precision,
+        padded_inter = layer.w2_weight.shape[2] * 2  # after the 128 padding
+        hidden_size = routed_hidden_size(layer)
+        can_use_cuda_moe = self._bypassed_routing_method is None
+        layer.use_cuda_mxfp4_decode_moe = (
+            can_use_cuda_moe
+            and cuda_mxfp4_decode_moe_supported(
+                layer,
+                "swiglu",
+                padded_inter,
+                hidden_size,
+                with_bias=False,
+                precision=self.flashinfer_mxfp4_moe_precision,
+            )
+        )
+        layer.use_cuda_mxfp4_prefill_moe = (
+            can_use_cuda_moe
+            and cuda_mxfp4_prefill_moe_supported(
+                layer,
+                "swiglu",
+                padded_inter,
+                hidden_size,
+                with_bias=False,
+                precision=self.flashinfer_mxfp4_moe_precision,
+            )
+        )
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            reserve_trtllm_moe_workspace,
+        )
+
+        reserve_trtllm_moe_workspace(
+            layer=layer,
+            hidden_size=routed_hidden_size(layer),
+            intermediate_size=(
+                layer.w2_weight.shape[2] * 2
+                if layer.w2_weight.dtype == torch.uint8
+                else layer.w2_weight.shape[2]
+            ),
+            quant_mode=(
+                "mxfp4_mxfp8"
+                if self.flashinfer_mxfp4_moe_precision == "default"
+                else "mxfp4_bf16"
+            ),
+            weight_scale_1=layer.w13_weight_scale_inv,
+            weight_scale_2=layer.w2_weight_scale_inv,
         )
 
     def _register_static_scale_ones(self, layer: Module) -> None:
@@ -478,9 +501,10 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         else:
             raise NotImplementedError(f"Unsupported mxfp4 moe precision: {precision}")
 
-        from sglang.kernels.ops.moe import mxfp4_decode_moe
+        from sglang.kernels.ops.moe import mxfp4_decode_moe, mxfp4_prefill_moe
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             _make_deferred_finalize_output,
+            get_trtllm_moe_workspace,
             is_deferred_finalize_enabled,
             trtllm_moe_enable_pdl,
         )
@@ -495,10 +519,15 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             deferred_output_shape = num_tokens > 32
         else:
             deferred_output_shape = 96 < num_tokens <= 384
-        use_cuda_moe = (
-            layer.use_cuda_mxfp4_decode_moe
-            and not bypassed
-            and num_tokens <= mxfp4_decode_moe.MAX_TOKENS
+        use_cuda_moe = (not bypassed) and (
+            (
+                layer.use_cuda_mxfp4_decode_moe
+                and num_tokens <= mxfp4_decode_moe.MAX_TOKENS
+            )
+            or (
+                layer.use_cuda_mxfp4_prefill_moe
+                and num_tokens <= mxfp4_prefill_moe.MAX_TOKENS
+            )
         )
         symm_output = None
         if not defer_finalize or (deferred_output_shape and not use_cuda_moe):
@@ -569,6 +598,9 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             tune_max_num_tokens=next_power_of_2(num_tokens),
             output=symm_output,
             enable_pdl=trtllm_moe_enable_pdl(num_tokens),
+            workspace_buffer=(
+                None if defer_finalize else get_trtllm_moe_workspace(x_quant.device)
+            ),
         )
         if defer_finalize:
             output = _make_deferred_finalize_output(result, top_k=top_k)
