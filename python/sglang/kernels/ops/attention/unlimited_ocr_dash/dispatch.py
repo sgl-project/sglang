@@ -1,9 +1,9 @@
-"""Device dispatch wrappers for Unlimited-OCR v2 DASH operators.
+"""Platform dispatch wrappers for Unlimited-OCR v2 DASH operators.
 
-The Triton entry points in ``attend``, ``route``, ``decode_meta`` and
-``page2d_rope`` are registered as CUDA-only Triton kernels; this module
-dispatches MPS tensors to ``mps`` / ``metal`` and forwards everything else to
-those Triton entry points so the kernel registry stays accurate.
+This module is the single router for the DASH operator family: MPS tensors use
+the ``mps`` / ``metal`` implementation, NPU tensors use the adapters backed by
+``sgl-kernel-npu``, and remaining devices forward to the in-tree Triton/CUDA
+entry points in ``attend``, ``route``, ``decode_meta`` and ``page2d_rope``.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from sglang.kernels.ops.attention.unlimited_ocr_dash import (
 from sglang.kernels.ops.attention.unlimited_ocr_dash import page2d_rope as _page2d_rope
 from sglang.kernels.ops.attention.unlimited_ocr_dash import route as _route
 from sglang.kernels.ops.attention.unlimited_ocr_dash.common import SPARSE_BLOCK_SIZE
+from sglang.srt.utils import is_npu
 
 
 def dash_sparse_attn(
@@ -39,6 +40,8 @@ def dash_sparse_attn(
     output: torch.Tensor,
     local_blocks: int = 0,
     sparse_block_size: int = SPARSE_BLOCK_SIZE,
+    cu_seqlens_q_host: Optional[list[int]] = None,
+    prefix_lens_host: Optional[list[int]] = None,
 ) -> None:
     if q.device.type == "mps":
         return mps.dash_sparse_attn(
@@ -56,6 +59,28 @@ def dash_sparse_attn(
             output,
             local_blocks=local_blocks,
             sparse_block_size=sparse_block_size,
+        )
+    if is_npu():
+        from sglang.kernels.ops.attention.unlimited_ocr_dash import npu_ops
+
+        return npu_ops.dash_sparse_attn_prefill(
+            q,
+            k_cache,
+            v_cache,
+            topk_idx,
+            blk_bias,
+            block_table,
+            cu_seqlens_q,
+            seq_lens,
+            prefix_lens,
+            max_query_len,
+            num_kv_heads,
+            sm_scale,
+            output,
+            local_blocks=local_blocks,
+            sparse_block_size=sparse_block_size,
+            cu_seqlens_q_host=cu_seqlens_q_host,
+            prefix_lens_host=prefix_lens_host,
         )
     return _attend.dash_sparse_attn(
         q,
@@ -92,6 +117,7 @@ def dash_sparse_attn_decode(
     sparse_block_size: int = SPARSE_BLOCK_SIZE,
     chunk_width: Optional[int] = None,
     cg_rows: Optional[int] = None,
+    real_topk: Optional[int] = None,
 ) -> None:
     if q.device.type == "mps":
         total_q = q.shape[0]
@@ -110,6 +136,25 @@ def dash_sparse_attn_decode(
             decode_query_len,
             local_blocks=local_blocks,
             sparse_block_size=sparse_block_size,
+        )
+    if is_npu():
+        from sglang.kernels.ops.attention.unlimited_ocr_dash import npu_ops
+
+        return npu_ops.dash_sparse_attn_decode(
+            q,
+            k_cache,
+            v_cache,
+            topk_idx,
+            blk_bias,
+            block_table,
+            seq_lens,
+            num_kv_heads,
+            sm_scale,
+            output,
+            decode_query_len,
+            local_blocks=local_blocks,
+            sparse_block_size=sparse_block_size,
+            real_topk=real_topk,
         )
     return _attend.dash_sparse_attn_decode(
         q,
@@ -193,6 +238,10 @@ def route_prefill(
     q_chunk: int = 2048,
     out_slots: int | None = None,
     score_buf: torch.Tensor | None = None,
+    cu_seqlens_q_host: Optional[list[int]] = None,
+    context_lens_host: Optional[list[int]] = None,
+    seq_lens_host: Optional[list[int]] = None,
+    score_geom: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ):
     if idx_q.device.type == "mps":
         M = _route._check_out_slots(out_slots, topm, out_idx)
@@ -217,6 +266,36 @@ def route_prefill(
             M=M,
         )
         return M, None, 0
+    if is_npu():
+        from sglang.kernels.ops.attention.unlimited_ocr_dash import npu_ops
+
+        return npu_ops.route_prefill(
+            idx_q=idx_q,
+            k_bar=k_bar,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            cu_seqlens_q=cu_seqlens_q,
+            context_lens=context_lens,
+            row2req=row2req,
+            image_allow=image_allow,
+            out_idx=out_idx,
+            out_bias=out_bias,
+            max_block=max_block,
+            block_size=block_size,
+            local_blocks=local_blocks,
+            idx_scale=idx_scale,
+            prior_floor=prior_floor,
+            sigma=sigma,
+            topm=topm,
+            budget=budget,
+            q_chunk=q_chunk,
+            out_slots=out_slots,
+            score_buf=score_buf,
+            cu_seqlens_q_host=cu_seqlens_q_host,
+            context_lens_host=context_lens_host,
+            seq_lens_host=seq_lens_host,
+            score_geom=score_geom,
+        )
     return _route.route_prefill_triton(
         idx_q=idx_q,
         k_bar=k_bar,
@@ -323,6 +402,34 @@ def route_decode(
             sigma=sigma,
             budget=max(1, min(int(budget or M), M)),
             M=M,
+        )
+    if is_npu():
+        from sglang.kernels.ops.attention.unlimited_ocr_dash import npu_ops
+
+        return npu_ops.route_decode(
+            idx_q=idx_q,
+            k_bar=k_bar,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            image_allow=image_allow,
+            out_idx=out_idx,
+            out_bias=out_bias,
+            max_block=max_block,
+            block_size=block_size,
+            local_blocks=local_blocks,
+            decode_query_len=decode_query_len,
+            idx_scale=idx_scale,
+            prior_floor=prior_floor,
+            sigma=sigma,
+            topm=topm,
+            score_buf=score_buf,
+            budget=budget,
+            out_slots=out_slots,
+            entmax_base=entmax_base,
+            entmax_fit=entmax_fit,
+            entmax_width=entmax_width,
+            score_buf_win=score_buf_win,
+            bounds=bounds,
         )
     return _route.route_decode_triton(
         idx_q=idx_q,
@@ -528,4 +635,8 @@ def apply_page2d_rope_pair(
             _page2d_rope.apply_page2d_rope(x, cos, sin, head_dim),
             _page2d_rope.apply_page2d_rope(y, cos, sin, head_dim),
         )
+    if is_npu():
+        from sglang.kernels.ops.attention.unlimited_ocr_dash import npu_rope
+
+        return npu_rope.apply_page2d_rope_pair(x, y, cos, sin, head_dim)
     return _page2d_rope.apply_page2d_rope_pair(x, y, cos, sin, head_dim)

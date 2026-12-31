@@ -1,7 +1,15 @@
 export const config = {
   modelName: "Ling-3.3-flash",
   supportedHardware: ["gb300", "b300", "b200", "h200"],
-  matchDims: [],
+  matchDims: [
+    {
+      id: "quant", title: "Precision", default: "fp8",
+      options: [
+        { id: "fp8", label: "FP8" },
+        { id: "mxfp4", label: "MXFP4" },
+      ],
+    },
+  ],
   overlayDims: [
     {
       id: "spec", title: "Spec Decode", default: "off",
@@ -21,7 +29,10 @@ export const config = {
     },
   ],
 
-  modelNames: { default: "inclusionAI/Ling-3.3-flash" },
+  modelNames: {
+    fp8: "inclusionAI/Ling-3.3-flash",
+    mxfp4: "inclusionAI/Ling-3.3-flash-mxfp4",
+  },
   dockerImages: {
     gb300: "lmsysorg/sglang:ling-3.3-flash",
     b300: "lmsysorg/sglang:ling-3.3-flash",
@@ -67,15 +78,23 @@ sgl-eval run gsm8k \\
           id: "tp", label: "TP",
           values: [
             null,
-            { value: 4, disable: { hw: ["h200"] }, disableReason: "Four H200 GPUs cannot fit the target weights and serving buffers." },
+            {
+              value: 2,
+              disable: [
+                { when: { quant: ["fp8"] }, reason: "Use at least four GPUs for FP8 weights and serving buffers." },
+                { when: { hw: ["b200", "h200"] }, reason: "Use at least four GPUs on B200 or H200 to leave room for serving buffers." },
+              ],
+            },
+            { value: 4, disable: { hw: ["h200"], quant: ["fp8"] }, disableReason: "Four H200 GPUs cannot fit the FP8 weights and serving buffers." },
             { value: 8, disable: { hw: ["gb300"] }, disableReason: "This GB300 layout has four GPUs." },
           ],
         },
         {
           id: "dpAttn", label: "DP-Attention",
           values: [
-            null, false, 2, 4,
-            { value: 8, disable: { effTp: [4] }, disableReason: "The attention DP size must divide TP." },
+            null, false, 2,
+            { value: 4, disable: { effTp: [2] }, disableReason: "The attention DP size must divide TP." },
+            { value: 8, disable: { effTp: [2, 4] }, disableReason: "The attention DP size must divide TP." },
           ],
           forceOff: [{
             when: { spec: ["dspark"] },
@@ -89,11 +108,18 @@ sgl-eval run gsm8k \\
         options: [
           { id: null, label: "Inherited" },
           { id: "auto", label: "Auto", flags: ["--moe-runner-backend auto"] },
-          { id: "triton", label: "Triton", flags: ["--moe-runner-backend triton"] },
+          {
+            id: "triton", label: "Triton", flags: ["--moe-runner-backend triton"],
+            disable: { quant: ["mxfp4"] }, disableReason: "Use FlashInfer for MXFP4 routed experts.",
+          },
+          {
+            id: "flashinfer_mxfp4", label: "FlashInfer MXFP4", flags: ["--moe-runner-backend flashinfer_mxfp4"],
+            disable: { quant: ["fp8"] }, disableReason: "This backend requires MXFP4 routed experts.",
+          },
           {
             id: "deep_gemm", label: "DeepGEMM",
             flags: ["--moe-runner-backend deep_gemm"],
-            disabled: true,
+            disabled: true, hide: { quant: ["mxfp4"] },
             disableReason: ({ hw }) => hw === "h200"
               ? "On H200 at TP8, DeepGEMM requires EP 4 or 8. Use Auto or Triton to switch EP freely."
               : "On Blackwell, DeepGEMM requires FP8 expert shards aligned to 512 channels. Use Triton for this layout.",
@@ -104,9 +130,27 @@ sgl-eval run gsm8k \\
         label: "EP",
         values: [
           null, 1,
-          { value: 2, disable: { effTp: [8] }, disableReason: "At TP8, EP=2 leaves 320 channels per expert shard, which is not divisible by the 128-channel FP8 block size. Use EP 1, 4 or 8." },
-          4,
-          { value: 8, disable: { effTp: [4] }, disableReason: "EP cannot exceed the number of TP ranks." },
+          {
+            value: 2,
+            disable: [
+              { when: { quant: ["mxfp4"], effTp: [4, 8] }, reason: "Keep EP 1 for the shared FP8 expert at TP4 and TP8." },
+              { when: { effTp: [8] }, reason: "At TP8, EP 2 splits a 128-channel FP8 block. Use EP 1, 4 or 8." },
+            ],
+          },
+          {
+            value: 4,
+            disable: [
+              { when: { effTp: [2] }, reason: "EP cannot exceed TP." },
+              { when: { quant: ["mxfp4"] }, reason: "Keep EP 1 for the shared FP8 expert at TP4 and TP8." },
+            ],
+          },
+          {
+            value: 8,
+            disable: [
+              { when: { effTp: [2, 4] }, reason: "EP cannot exceed TP." },
+              { when: { quant: ["mxfp4"] }, reason: "Keep EP 1 for the shared FP8 expert at TP4 and TP8." },
+            ],
+          },
         ],
       },
     },
@@ -157,50 +201,33 @@ sgl-eval run gsm8k \\
   },
 
   cells: [
+    { hw: "gb300", quant: "fp8", tp: 4, verificationStatus: "verified" },
     {
-      match: { hw: "gb300" }, nnodes: 1, env: [],
-      verificationStatus: "verified",
-      flags: [
-        "--model-path {{MODEL_NAME}}", "--tp-size 4",
-        "--bf16-gemm-backend torch",
-        "--trust-remote-code",
-        "--reasoning-parser auto", "--tool-call-parser auto",
-        "--host {{HOST_IP}}", "--port {{PORT}}",
-      ],
-    },
-    {
-      match: { hw: "b300" }, nnodes: 1, env: [],
-      verificationStatus: "unverified",
+      hw: "b300", quant: "fp8", tp: 4,
       warn: "The GB300 TP4 layout has not been tested on B300. Check memory headroom before increasing concurrency.",
-      flags: [
-        "--model-path {{MODEL_NAME}}", "--tp-size 4",
-        "--bf16-gemm-backend torch",
-        "--trust-remote-code",
-        "--reasoning-parser auto", "--tool-call-parser auto",
-        "--host {{HOST_IP}}", "--port {{PORT}}",
-      ],
     },
     {
-      match: { hw: "b200" }, nnodes: 1, env: [],
-      verificationStatus: "unverified",
+      hw: "b200", quant: "fp8", tp: 8,
       warn: "This TP8 recipe has not been tested on B200. Check startup and output quality on your system.",
-      flags: [
-        "--model-path {{MODEL_NAME}}", "--tp-size 8",
-        "--trust-remote-code",
-        "--reasoning-parser auto", "--tool-call-parser auto",
-        "--host {{HOST_IP}}", "--port {{PORT}}",
-      ],
     },
     {
-      match: { hw: "h200" }, nnodes: 1, env: [],
-      verificationStatus: "unverified",
+      hw: "h200", quant: "fp8", tp: 8,
       warn: "This TP8 recipe has not been tested on H200. Check KV cache capacity before sending long prompts.",
-      flags: [
-        "--model-path {{MODEL_NAME}}", "--tp-size 8",
-        "--trust-remote-code",
-        "--reasoning-parser auto", "--tool-call-parser auto",
-        "--host {{HOST_IP}}", "--port {{PORT}}",
-      ],
     },
-  ],
+    { hw: "gb300", quant: "mxfp4", tp: 2, verified: false },
+    { hw: "b300", quant: "mxfp4", tp: 2, verified: true },
+    { hw: "b200", quant: "mxfp4", tp: 4, verified: false },
+    { hw: "h200", quant: "mxfp4", tp: 4, verified: true },
+  ].map(({ hw, quant, tp, ...cell }) => ({
+    match: { hw, quant },
+    nnodes: 1, env: [],
+    ...cell,
+    flags: [
+      "--model-path {{MODEL_NAME}}", `--tp-size ${tp}`,
+      ...(["gb300", "b300"].includes(hw) ? ["--bf16-gemm-backend torch"] : []),
+      "--trust-remote-code",
+      "--reasoning-parser auto", "--tool-call-parser auto",
+      "--host {{HOST_IP}}", "--port {{PORT}}",
+    ],
+  })),
 };

@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
 )
+from sglang.srt.disaggregation.decode_readiness import DecodeReadinessPacer
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
@@ -376,12 +377,12 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         ]
         return state_page_indices(kv_indices_full)
 
-    def _block_scale_suffix_payload():
-        # Block scales follow the KV pages they describe: send only the
-        # pages past the decode's cached prefix (decode_prefix_len,
-        # page-aligned), positionally matching decode's
-        # _block_scale_suffix_payload, as _dsa_pages_payload does. Prefix 0
-        # sends the same pages as _full_kv_pages_payload.
+    def _kv_suffix_pages_payload():
+        # Block scales and canary labels follow the KV pages they describe: send
+        # only the pages past the decode's cached prefix (decode_prefix_len,
+        # page-aligned), positionally matching decode's _kv_suffix_pages_payload,
+        # as _dsa_pages_payload does. Prefix 0 sends the same pages as
+        # _full_kv_pages_payload.
         return state_page_indices(
             scheduler.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
@@ -469,7 +470,7 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         StateType.CORRECTOR_RING: _corrector_ring_payload,
         StateType.DSV4_REQUEST_STATE: _request_state_payload,
         StateType.REQUEST_ROW: _request_row_payload,
-        StateType.BLOCK_SCALE: _block_scale_suffix_payload,
+        StateType.BLOCK_SCALE: _kv_suffix_pages_payload,
         StateType.BLOCK_SCALE_SWA: _swa_payload,
     }
     if _is_npu and isinstance(
@@ -494,6 +495,7 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         state_types,
         payloads,
         _swa_payload,
+        suffix_payload=_kv_suffix_pages_payload,
     )
     # State rides the last segment's send, whose indices_event is
     # recorded behind these copies on the same stream. The host
@@ -632,6 +634,7 @@ class PrefillBootstrapQueue:
 
     corrector_context: Optional[CorrectorContext] = None
     corrector_on_wire: bool = False
+    readiness_pacer: Optional[DecodeReadinessPacer] = None
 
     def __init__(
         self,
@@ -693,6 +696,17 @@ class PrefillBootstrapQueue:
             abort=self._abort_room_waiters,
             req_of=lambda waiter: waiter[0],
         )
+        # Readiness from any PP stage admits a room, and stage 0 schedules first.
+        if (
+            get_disagg().disaggregation_decode_allocation_policy == "just_in_time"
+            and self.pp_rank == 0
+        ):
+            sizer = self.scheduler.dynamic_chunk_sizer
+            self.readiness_pacer = DecodeReadinessPacer(
+                chunk_tokens=self.scheduler.chunked_prefill_size,
+                next_chunk_tokens=sizer.predict if sizer is not None else None,
+                pipelined=self.pp_size > 1,
+            )
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             if self.is_mla_backend:
                 raise RuntimeError(
@@ -945,6 +959,8 @@ class PrefillBootstrapQueue:
             return False
 
         req.time_stats.set_bootstrap_done_time()
+        if self.readiness_pacer is not None:
+            self.readiness_pacer.on_bootstrap_done(req)
         self.init_sender(req, req.disagg_kv_sender.pop_decode_prefix_len())
         req.pending_bootstrap = False
         return True
@@ -1293,6 +1309,12 @@ class SchedulerDisaggregationPrefillMixin:
                 # pending and the post-forward check resolves it.
                 self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
 
+    def pace_decode_readiness(self: Scheduler, batch: Optional[ScheduleBatch]) -> None:
+        """Signal decode readiness for pending requests whose prefill nears its end."""
+        pacer = self.disagg_prefill_bootstrap_queue.readiness_pacer
+        if pacer is not None:
+            pacer.on_round(batch.reqs if batch is not None else [])
+
     def has_bootstrapped_parked_chunk(self: Scheduler) -> bool:
         """A bootstrapped request between two chunks that got no chunk in the
         last admission pass: its extend_end stays at prefix_len."""
@@ -1362,13 +1384,17 @@ class SchedulerDisaggregationPrefillMixin:
             or get_disagg().disaggregation_decode_allocation_policy != "prefill_start"
         ):
             return
+        signaled_rids: List[str] = []
         for req in batch.reqs:
             if (
                 req.pending_bootstrap
                 and not is_aborted(req)
                 and req.disagg_kv_sender is not None
             ):
-                req.disagg_kv_sender.signal_decode_readiness()
+                if req.disagg_kv_sender.signal_decode_readiness():
+                    signaled_rids.append(req.rid)
+        if signaled_rids and self.rust_server is not None:
+            self.rust_server.push_prefill_started(signaled_rids)
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_disagg_prefill_batch_to_run(
@@ -1402,6 +1428,7 @@ class SchedulerDisaggregationPrefillMixin:
         batch = prefill_plan.batch_to_run
         running_batch = prefill_plan.running_batch
         self.signal_prefill_start_decode_readiness(batch)
+        self.pace_decode_readiness(batch)
         batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
 
         if batch:
@@ -1757,7 +1784,6 @@ class SchedulerDisaggregationPrefillMixin:
         # row decode reads. The consumer of the step's auxiliary output may add
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
-        assert batch.spec_info is result.next_draft_input
         draft_topk_p = None
         draft_topk_index = None
         draft_hidden_states = None
@@ -1931,6 +1957,9 @@ class SchedulerDisaggregationPrefillMixin:
                         i, req, logits_output
                     )
                 if defers_decode_allocation():
+                    pacer = self.disagg_prefill_bootstrap_queue.readiness_pacer
+                    if pacer is not None:
+                        pacer.on_prefill_finished(req)
                     if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
                         if auxiliary_output is None or answered_by_prefill(
                             req,
@@ -2370,6 +2399,9 @@ class SchedulerDisaggregationPrefillMixin:
         """The room left Bootstrapping with the held send queued, or failed; only
         the bookkeeping is left."""
         req.time_stats.set_bootstrap_done_time()
+        pacer = self.disagg_prefill_bootstrap_queue.readiness_pacer
+        if pacer is not None:
+            pacer.on_bootstrap_done(req)
         req.pending_bootstrap = False
 
     def check_bootstrap(self: Scheduler, req: Req) -> bool:

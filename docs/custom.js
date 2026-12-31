@@ -146,7 +146,7 @@
 
   const PROVIDER_MARKS =
     /* BEGIN GENERATED: provider-mark-urls */
-    [["/cards/providers/amazon.svg"],["/cards/providers/answerai.png"],["/cards/providers/baidu-light.svg","/cards/providers/baidu-dark.svg"],["/cards/providers/blackforestlabs-light.svg","/cards/providers/blackforestlabs-dark.svg"],["/cards/providers/cloudflare.svg"],["/cards/providers/deepreinforce.png"],["/cards/providers/deepseek.svg"],["/cards/providers/diffuspace.png"],["/cards/providers/fireredteam.png"],["/cards/providers/flashlabs.png"],["/cards/providers/glm-light.svg","/cards/providers/glm-dark.svg"],["/cards/providers/genspi-light.png","/cards/providers/genspi-dark.png"],["/cards/providers/gigachat-light.svg","/cards/providers/gigachat-dark.svg"],["/cards/providers/google.svg"],["/cards/providers/hidream.png"],["/cards/providers/ibm-light.svg","/cards/providers/ibm-dark.svg"],["/cards/providers/ifm-light.svg","/cards/providers/ifm-dark.svg"],["/cards/providers/iquestlab-light.png","/cards/providers/iquestlab-dark.png"],["/cards/providers/ideogram-light.svg","/cards/providers/ideogram-dark.svg"],["/cards/providers/inclusionai.png"],["/cards/providers/internlm-light.svg","/cards/providers/internlm-dark.svg"],["/cards/providers/internvl.png"],["/cards/providers/jd.png"],["/cards/providers/jina.svg"],["/cards/providers/kandinsky.svg"],["/cards/providers/moonshotai-light.svg","/cards/providers/moonshotai-dark.svg"],["/cards/providers/krea-light.svg","/cards/providers/krea-dark.svg"],["/cards/providers/lightricks-light.svg","/cards/providers/lightricks-dark.svg"],["/cards/providers/liquidai-light.svg","/cards/providers/liquidai-dark.svg"],["/cards/providers/meituan.png"],["/cards/providers/meta.svg"],["/cards/providers/minimax.svg"],["/cards/providers/mistral.svg"],["/cards/providers/nvidia.svg"],["/cards/providers/openai-light.svg","/cards/providers/openai-dark.svg"],["/cards/providers/openbmb.svg"],["/cards/providers/openmoss-light.svg","/cards/providers/openmoss-dark.png"],["/cards/providers/openpi-light.png","/cards/providers/openpi-dark.png"],["/cards/providers/perplexity-light.svg","/cards/providers/perplexity-dark.svg"],["/cards/providers/poolside-light.svg","/cards/providers/poolside-dark.svg"],["/cards/providers/qwen-light.svg","/cards/providers/qwen-dark.svg"],["/cards/providers/radixark.svg"],["/cards/providers/recursive-light.svg","/cards/providers/recursive-dark.svg"],["/cards/providers/rednote.svg"],["/cards/providers/reflection-light.svg","/cards/providers/reflection-dark.svg"],["/cards/providers/robbyant-light.svg","/cards/providers/robbyant-dark.svg"],["/cards/providers/runway-light.svg","/cards/providers/runway-dark.svg"],["/cards/providers/magi-light.svg","/cards/providers/magi-dark.svg"],["/cards/providers/sensenova.png"],["/cards/providers/stepfun-light.svg","/cards/providers/stepfun-dark.svg"],["/cards/providers/tencent.svg"],["/cards/providers/thinkingmachines-light.svg","/cards/providers/thinkingmachines-dark.svg"],["/cards/providers/tongyimai.png"],["/cards/providers/wan.png"],["/cards/providers/xiaomi.png"],["/cards/providers/zyphra-light.svg","/cards/providers/zyphra-dark.svg"]]
+    {"autoregressive":[["/cards/providers/glm-light.svg","/cards/providers/glm-dark.svg"],["/cards/providers/inclusionai.png"],["/cards/providers/qwen-light.svg","/cards/providers/qwen-dark.svg"],["/cards/providers/deepseek.svg"],["/cards/providers/nvidia.svg"],["/cards/providers/moonshotai-light.svg","/cards/providers/moonshotai-dark.svg"],["/cards/providers/baidu-light.svg","/cards/providers/baidu-dark.svg"],["/cards/providers/meta.svg"],["/cards/providers/mistral.svg"],["/cards/providers/tencent.svg"],["/cards/providers/minimax.svg"],["/cards/providers/google.svg"],["/cards/providers/poolside-light.svg","/cards/providers/poolside-dark.svg"],["/cards/providers/stepfun-light.svg","/cards/providers/stepfun-dark.svg"],["/cards/providers/thinkingmachines-light.svg","/cards/providers/thinkingmachines-dark.svg"],["/cards/providers/gigachat-light.svg","/cards/providers/gigachat-dark.svg"],["/cards/providers/internlm-light.svg","/cards/providers/internlm-dark.svg"],["/cards/providers/openbmb.svg"],["/cards/providers/xiaomi.png"],["/cards/providers/amazon.svg"],["/cards/providers/cloudflare.svg"],["/cards/providers/deepreinforce.png"],["/cards/providers/ifm-light.svg","/cards/providers/ifm-dark.svg"],["/cards/providers/liquidai-light.svg","/cards/providers/liquidai-dark.svg"],["/cards/providers/perplexity-light.svg","/cards/providers/perplexity-dark.svg"],["/cards/providers/answerai.png"],["/cards/providers/diffuspace.png"],["/cards/providers/flashlabs.png"],["/cards/providers/ibm-light.svg","/cards/providers/ibm-dark.svg"],["/cards/providers/internvl.png"],["/cards/providers/iquestlab-light.png","/cards/providers/iquestlab-dark.png"],["/cards/providers/jina.svg"],["/cards/providers/meituan.png"],["/cards/providers/openai-light.svg","/cards/providers/openai-dark.svg"],["/cards/providers/radixark.svg"],["/cards/providers/recursive-light.svg","/cards/providers/recursive-dark.svg"],["/cards/providers/rednote.svg"],["/cards/providers/reflection-light.svg","/cards/providers/reflection-dark.svg"],["/cards/providers/zyphra-light.svg","/cards/providers/zyphra-dark.svg"]],"diffusion":[["/cards/providers/nvidia.svg"],["/cards/providers/robbyant-light.svg","/cards/providers/robbyant-dark.svg"],["/cards/providers/tencent.svg"],["/cards/providers/blackforestlabs-light.svg","/cards/providers/blackforestlabs-dark.svg"],["/cards/providers/qwen-light.svg","/cards/providers/qwen-dark.svg"],["/cards/providers/wan.png"],["/cards/providers/genspi-light.png","/cards/providers/genspi-dark.png"],["/cards/providers/jd.png"],["/cards/providers/kandinsky.svg"],["/cards/providers/lightricks-light.svg","/cards/providers/lightricks-dark.svg"],["/cards/providers/minimax.svg"],["/cards/providers/openmoss-light.svg","/cards/providers/openmoss-dark.png"],["/cards/providers/magi-light.svg","/cards/providers/magi-dark.svg"],["/cards/providers/baidu-light.svg","/cards/providers/baidu-dark.svg"],["/cards/providers/fireredteam.png"],["/cards/providers/hidream.png"],["/cards/providers/ideogram-light.svg","/cards/providers/ideogram-dark.svg"],["/cards/providers/inclusionai.png"],["/cards/providers/krea-light.svg","/cards/providers/krea-dark.svg"],["/cards/providers/meituan.png"],["/cards/providers/openpi-light.png","/cards/providers/openpi-dark.png"],["/cards/providers/runway-light.svg","/cards/providers/runway-dark.svg"],["/cards/providers/sensenova.png"]]}
     /* END GENERATED: provider-mark-urls */
   ;
 
@@ -155,90 +155,64 @@
     "https://raw.githubusercontent.com/sgl-project/sglang/main/assets/sglang-diffusion/logo-dark.svg",
   ];
 
-  // Prebuffer and decode the SGLang Diffusion logo and cookbook provider marks during idle time
-  // so AR and Diffusion overviews paint all logos together on first visit without staggered loading.
+  // Warm provider marks for the active theme, a few at a time, so an overview opened later paints
+  // them at once. A pointer or focus on a Diffusion or Autoregressive entry moves that section to the
+  // front of the queue. The Diffusion logo loads only for a Diffusion target.
+  const MAX_CONCURRENT = 4;
+  const OVERVIEW_SETTLE_MS = 2500;
   const preloadedMarks = (window.__sgPreloadedMarks = window.__sgPreloadedMarks || new Map());
-  let markPreloadStarted = false;
-  let rawOriginPreconnected = false;
-  const preconnectRawOrigin = () => {
-    if (rawOriginPreconnected || !document.head) return;
-    rawOriginPreconnected = true;
-    const link = document.createElement("link");
-    link.rel = "preconnect";
-    link.href = "https://raw.githubusercontent.com";
-    document.head.appendChild(link);
-  };
-  const decodeMarkUrl = (url) => {
-    if (!url) return Promise.resolve();
-    const existing = preloadedMarks.get(url);
-    if (existing) {
-      if (existing.complete && existing.naturalWidth > 0) return Promise.resolve();
-      return typeof existing.decode === "function" ? existing.decode().catch(() => {}) : Promise.resolve();
-    }
-    const img = new Image();
-    img.decoding = "async";
-    preloadedMarks.set(url, img);
-    return new Promise((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
+  const markQueue = [];
+  let activeMarkLoads = 0;
+  const loadMark = (url) =>
+    new Promise((resolve) => {
+      const img = new Image();
+      preloadedMarks.set(url, img);
+      img.decoding = "async";
       img.onload = () => {
-        if (typeof img.decode === "function") img.decode().catch(() => {}).finally(done);
-        else done();
+        if (typeof img.decode === "function") img.decode().catch(() => {}).then(resolve);
+        else resolve();
       };
-      img.onerror = done;
+      img.onerror = resolve;
       img.src = url;
-      if (img.complete && img.naturalWidth > 0) done();
     });
+  const drainMarkQueue = () => {
+    while (activeMarkLoads < MAX_CONCURRENT && markQueue.length) {
+      const url = markQueue.shift();
+      if (preloadedMarks.has(url)) continue;
+      activeMarkLoads += 1;
+      loadMark(url).then(() => {
+        activeMarkLoads -= 1;
+        drainMarkQueue();
+      });
+    }
+  };
+  const prebufferProviderMarks = (sections, withLogo = false) => {
+    const root = document.documentElement;
+    const dark = root.classList.contains("dark") || root.getAttribute("data-theme") === "dark" ? 1 : 0;
+    const urls = sections.flatMap((section) => PROVIDER_MARKS[section].map((pair) => pair[dark] || pair[0]));
+    if (withLogo) urls.unshift(DIFFUSION_LOGO_PAIR[dark]);
+    markQueue.unshift(...urls.filter((url) => !preloadedMarks.has(url)));
+    drainMarkQueue();
   };
 
   const warmOnCookbookIntent = (event) => {
     const target = event.target && event.target.closest
       ? event.target.closest('a[href*="/cookbook/"], a[href*="/docs/sglang-diffusion"], #navbar button, #sidebar button, #mobile-nav button')
       : null;
-    if (target) prebufferProviderMarks(true);
-  };
-  const detachWarmListeners = () => {
-    document.removeEventListener("pointerover", warmOnCookbookIntent, true);
-    document.removeEventListener("touchstart", warmOnCookbookIntent, true);
-    document.removeEventListener("focusin", warmOnCookbookIntent, true);
-  };
-
-  const prebufferProviderMarks = (urgent = false) => {
-    if (markPreloadStarted || !PROVIDER_MARKS.length) return;
-    const conn = navigator.connection;
-    if (!urgent && conn && (conn.saveData || conn.effectiveType === "slow-2g" || conn.effectiveType === "2g")) {
-      return;
-    }
-    markPreloadStarted = true;
-    detachWarmListeners();
-    preconnectRawOrigin();
-    const root = document.documentElement;
-    const dark = root.classList.contains("dark") || root.getAttribute("data-theme") === "dark";
-    const primary = [dark ? DIFFUSION_LOGO_PAIR[1] : DIFFUSION_LOGO_PAIR[0]];
-    const secondary = [dark ? DIFFUSION_LOGO_PAIR[0] : DIFFUSION_LOGO_PAIR[1]];
-    for (const pair of PROVIDER_MARKS) {
-      const lightUrl = pair[0];
-      const darkUrl = pair[1] || null;
-      primary.push(dark && darkUrl ? darkUrl : lightUrl);
-      if (darkUrl) secondary.push(dark ? lightUrl : darkUrl);
-    }
-    Promise.all(primary.map(decodeMarkUrl)).then(() => {
-      window.__sgMarksPrebuffered = true;
-      secondary.forEach(decodeMarkUrl);
-    });
+    if (!target) return;
+    const hint = target.getAttribute("href") || target.textContent || "";
+    if (/diffusion/i.test(hint)) prebufferProviderMarks(["diffusion"], true);
+    else if (/autoregressive/i.test(hint)) prebufferProviderMarks(["autoregressive"]);
   };
 
   const scheduleMarkPrebuffer = () => {
-    preconnectRawOrigin();
-    if (typeof window.requestIdleCallback === "function") {
-      window.requestIdleCallback(() => prebufferProviderMarks(false), { timeout: 600 });
-    } else {
-      setTimeout(() => prebufferProviderMarks(false), 150);
-    }
+    const conn = navigator.connection;
+    if (conn && (conn.saveData || conn.effectiveType === "slow-2g" || conn.effectiveType === "2g")) return;
+    const warm = () => prebufferProviderMarks(["autoregressive", "diffusion"]);
+    // An overview requests its own marks, so the rest wait until it has settled.
+    if (/\/cookbook\/(autoregressive|diffusion)\/intro\/?$/.test(window.location.pathname)) setTimeout(warm, OVERVIEW_SETTLE_MS);
+    else if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(warm, { timeout: 600 });
+    else setTimeout(warm, 150);
   };
   if (document.readyState === "complete") scheduleMarkPrebuffer();
   else window.addEventListener("load", scheduleMarkPrebuffer, { once: true });
