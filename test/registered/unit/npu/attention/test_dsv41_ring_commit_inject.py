@@ -56,19 +56,22 @@ def _assert_verify_epilogue_commit_gate(
     pool = SimpleNamespace(swa_req_ring_size=ring_stride)
 
     recorded = []
-    epilogue = DsparkVerifyEpilogue.__new__(DsparkVerifyEpilogue)
-    epilogue.stride = stride
-    epilogue.inject_gate_buf = torch.tensor(1, dtype=torch.int32, device=device)
-    epilogue.strided_hidden = torch.zeros((bs * stride, 4), device=device)
-    epilogue.commit_ctx = SimpleNamespace(
-        resolve_pool=lambda: pool,
-        block_pos_offsets=offsets,
-        draft_model=SimpleNamespace(
-            write_target_hidden_kv=lambda *, swa_loc, positions, **_: recorded.append(
-                (swa_loc.clone(), positions.clone())
-            )
+
+    def _record_write(*, swa_loc, positions, **_):
+        recorded.append((swa_loc.clone(), positions.clone()))
+
+    epilogue = DsparkVerifyEpilogue(
+        max_bs=bs,
+        verify_num_draft_tokens=stride,
+        device=device,
+        tp_sync=None,
+        commit_ctx=SimpleNamespace(
+            resolve_pool=lambda: pool,
+            block_pos_offsets=offsets,
+            draft_model=SimpleNamespace(write_target_hidden_kv=_record_write),
         ),
     )
+    epilogue.strided_hidden = torch.zeros((bs * stride, 4), device=device)
 
     with (
         envs.SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT.override(fused),
@@ -142,9 +145,7 @@ class TestRingCommitInjectLayoutDispatch(unittest.TestCase):
                     BuildRingCommitInjectLayout, "torch", return_value=sentinel
                 ) as mock_torch,
             ):
-                BuildRingCommitInjectLayout.execute(
-                    req_pool_indices=req_pool, **kwargs
-                )
+                BuildRingCommitInjectLayout.execute(req_pool_indices=req_pool, **kwargs)
                 self.assertEqual(mock_triton.call_count, int(expect_triton))
                 self.assertEqual(mock_torch.call_count, int(not expect_triton))
 
@@ -226,9 +227,9 @@ class TestRingCommitInjectLayoutDispatch(unittest.TestCase):
 
         self.assertEqual(out.dtype, torch.int32)
         self.assertTrue(torch.all(out[: chunk_len - window] == -1))
-        expected_tail = (
-            ring + torch.arange(chunk_len - window, chunk_len) % ring
-        ).to(torch.int32)
+        expected_tail = (ring + torch.arange(chunk_len - window, chunk_len) % ring).to(
+            torch.int32
+        )
         torch.testing.assert_close(out[chunk_len - window :], expected_tail)
 
     def test_missing_npu_operator_raises_actionable_import_error(self):
