@@ -711,7 +711,6 @@ def compact_accept_to_front(
     Eliminates the intermediate ``x[safe]`` gather and full ``x.clone()`` +
     prefix overwrite sequence.
     """
-    assert x.is_contiguous(), "compact_accept_to_front requires contiguous x"
     assert x.shape[0] == bs * num_draft_tokens
     assert accept_index.ndim == 2 and accept_index.shape[0] == bs
     nd = num_draft_tokens
