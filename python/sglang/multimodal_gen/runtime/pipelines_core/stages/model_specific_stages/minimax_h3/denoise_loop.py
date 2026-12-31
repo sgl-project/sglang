@@ -193,6 +193,128 @@ def _build_local_embedding_layout(
     }
 
 
+def _contiguous_span_host(pos_host: torch.Tensor) -> tuple[int, int] | None:
+    n = int(pos_host.numel())
+    if n == 0:
+        return (0, 0)
+    start = int(pos_host[0].item())
+    stop = int(pos_host[-1].item()) + 1
+    if stop - start == n and torch.equal(
+        pos_host, torch.arange(start, stop, dtype=pos_host.dtype)
+    ):
+        return (start, stop)
+    return None
+
+
+def _build_modality_sp_plan(
+    *,
+    pos_host: torch.Tensor,
+    local_seq_len: int,
+    world_size: int,
+    rank: int,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Precompute per-SP-rank valid row indices and gather/restore plan on CPU."""
+    pos_host = pos_host.view(-1).to(dtype=torch.long)
+    total = int(pos_host.numel())
+    global_slice = _contiguous_span_host(pos_host)
+    if total == 0:
+        return {
+            "total": 0,
+            "global_slice": (0, 0),
+            "single_owner": None,
+            "per_rank_counts": (0,) * world_size,
+            "max_rows": 0,
+        }
+    per_rank_local: list[torch.Tensor] = []
+    per_rank_out: list[torch.Tensor] = []
+    per_rank_counts: list[int] = []
+    owners: list[int] = []
+    for r in range(world_size):
+        rs = r * local_seq_len
+        re = rs + local_seq_len
+        oi = torch.nonzero((pos_host >= rs) & (pos_host < re), as_tuple=False).view(-1)
+        li = pos_host.index_select(0, oi) - rs
+        cnt = int(oi.numel())
+        per_rank_local.append(li)
+        per_rank_out.append(oi)
+        per_rank_counts.append(cnt)
+        if cnt:
+            owners.append(r)
+
+    my_li_host = per_rank_local[rank]
+    my_local_slice = _contiguous_span_host(my_li_host)
+    out_order_host = torch.cat(per_rank_out, dim=0)
+    is_identity_order = torch.equal(
+        out_order_host, torch.arange(total, dtype=torch.long)
+    )
+    single_owner = owners[0] if len(owners) == 1 else None
+    plan: dict[str, Any] = {
+        "total": total,
+        "global_slice": global_slice,
+        "single_owner": single_owner,
+        "per_rank_counts": tuple(per_rank_counts),
+        "max_rows": max(per_rank_counts),
+        "my_count": per_rank_counts[rank],
+        "my_local_slice": my_local_slice,
+        "my_local_idx": None if my_local_slice is not None else my_li_host.to(device),
+        "is_identity_order": is_identity_order,
+        "out_order": None if is_identity_order else out_order_host.to(device),
+    }
+    return plan
+
+
+def _build_local_logits_layout(
+    *,
+    seq_len: int,
+    infer_out_pos: torch.Tensor,
+    audio_pos: torch.Tensor,
+    world_size: int,
+    rank: int,
+    device: torch.device,
+) -> dict[str, Any] | None:
+    if world_size <= 1:
+        return None
+    if seq_len % world_size:
+        raise ValueError(
+            f"packed seq_len {seq_len} not divisible by the combined "
+            f"sequence-parallel world size {world_size}"
+        )
+    local_seq_len = seq_len // world_size
+    video_plan = _build_modality_sp_plan(
+        pos_host=infer_out_pos,
+        local_seq_len=local_seq_len,
+        world_size=world_size,
+        rank=rank,
+        device=device,
+    )
+    audio_plan = _build_modality_sp_plan(
+        pos_host=audio_pos,
+        local_seq_len=local_seq_len,
+        world_size=world_size,
+        rank=rank,
+        device=device,
+    )
+    # Only pack video rows before all_gather when dead rows are both large
+    # enough in absolute size (>= 16K saved rows, >= 6 MiB in FP32) and >25% of
+    # the sequence; otherwise direct all_gather on contiguous video_logits avoids
+    # pack copy overhead while still skipping all audio columns and dead audio rows.
+    saved_video_rows = seq_len - world_size * video_plan["max_rows"]
+    video_plan["pack_before_gather"] = (
+        video_plan["total"] > 0
+        and video_plan["single_owner"] is None
+        and saved_video_rows >= 16384
+        and world_size * video_plan["max_rows"] * 100 < seq_len * 75
+    )
+    return {
+        "seq_len": seq_len,
+        "world_size": world_size,
+        "rank": rank,
+        "video": video_plan,
+        "audio": audio_plan,
+    }
+
+
 class _StepTimesteps(NamedTuple):
     unique: torch.Tensor
     inverse_indices: torch.Tensor
@@ -242,6 +364,7 @@ class MiniMaxH3DenoiseBranch:
         token_tags: torch.Tensor,
         device: torch.device,
         video_query_indices: torch.Tensor | None = None,
+        include_condition_rows: bool = False,
     ) -> None:
         seq_len = int(packed["seq_len"])
         self.seq_len = seq_len
@@ -287,7 +410,13 @@ class MiniMaxH3DenoiseBranch:
         self.audio_target_seq_idx_host = self.audio_pos[self.audio_update_mask]
         self.audio_ref_seq_idx_host = self.audio_pos[~self.audio_update_mask]
         self.img_cond_seq_idx = self.img_pos_dev[~self.update_mask_dev]
-        self.img_target_seq_idx = self.img_pos_dev[self.update_mask_dev]
+        img_target_pos = self.img_pos[self.update_mask]
+        self.img_target_seq_idx = img_target_pos.to(device)
+        # Image editing masks reference rows after gathering; video only returns targets.
+        if include_condition_rows:
+            infer_out_pos, infer_out_pos_dev = self.img_pos, self.img_pos_dev
+        else:
+            infer_out_pos, infer_out_pos_dev = img_target_pos, self.img_target_seq_idx
         self.audio_target_seq_idx = self.audio_pos_dev[self.audio_update_mask_dev]
         self.audio_ref_seq_idx = self.audio_pos_dev[~self.audio_update_mask_dev]
         self.cond_row_idx = torch.nonzero(~self.update_mask_dev).view(-1)
@@ -356,16 +485,24 @@ class MiniMaxH3DenoiseBranch:
             .to(device),
             "update_mask": self.update_mask_dev,
             "block_token_tags": self.block_token_tags,
-            "skip_mask_out_condition": True,
+            "skip_mask_out_condition": not include_condition_rows,
             "prompt_embeds": text_embeddings.to(device),
             "img_pos_info": {"position_ids": self.img_pos_dev},
             "audio_pos_info": {"position_ids": self.audio_pos_dev},
             "text_pos_info": {"position_ids": text_pos_dev},
-            "img_pos_for_infer_output_info": {"position_ids": self.img_target_seq_idx},
+            "img_pos_for_infer_output_info": {"position_ids": infer_out_pos_dev},
             "local_embedding_layout": _build_local_embedding_layout(
                 seq_len=seq_len,
                 text_pos=text_pos,
                 img_pos=self.img_pos,
+                audio_pos=self.audio_pos,
+                world_size=sp_world_size,
+                rank=sp_rank,
+                device=device,
+            ),
+            "local_logits_layout": _build_local_logits_layout(
+                seq_len=seq_len,
+                infer_out_pos=infer_out_pos,
                 audio_pos=self.audio_pos,
                 world_size=sp_world_size,
                 rank=sp_rank,
@@ -902,6 +1039,7 @@ def minimax_h3_image_denoise_loop(
         text_embeddings=positive.text_embeddings,
         token_tags=positive.token_tags,
         device=device,
+        include_condition_rows=n_cond > 0,
     )
     if prepare_branch is not None:
         prepare_branch(branch)
@@ -966,8 +1104,6 @@ def minimax_h3_image_denoise_loop(
         # The image loop forwards and returns every image row, references
         # included; the video helper forwards target rows only.
         kwargs["x"][0].index_copy_(0, branch.img_pos_dev, video_rows)
-        kwargs["img_pos_for_infer_output_info"] = {"position_ids": branch.img_pos_dev}
-        kwargs["skip_mask_out_condition"] = n_cond == 0
         metadata = positive.attn_metadata
         if metadata is not None:
             metadata.current_timestep = step

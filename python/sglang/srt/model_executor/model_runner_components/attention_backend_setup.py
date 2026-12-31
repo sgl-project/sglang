@@ -18,6 +18,7 @@ from sglang.srt.layers.attention.attention_registry import (
     attn_backend_wrapper,
 )
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
     decode_graph_capture_skipped,
 )
@@ -134,6 +135,7 @@ def fa4_mla_decode_executes(*, model_runner: ModelRunner, decode_backend: str) -
     )
 
 
+@mark_stage(Stage.BACKENDS)
 def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
     """Init attention kernel backend."""
     from sglang.srt.configs.model_config import AttentionArch

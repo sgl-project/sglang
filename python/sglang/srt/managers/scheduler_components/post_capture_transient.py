@@ -224,8 +224,6 @@ def _speculative_step(scheduler: Scheduler) -> int:
             batch.prefill_input_ids_cpu = None
         with _backed_slots_ctx(scheduler, batch):
             result = worker.forward_batch_generation(batch)
-        # As the scheduler carries a round's result into the next decode round.
-        batch.spec_info = result.next_draft_input
         if (
             result.new_seq_lens is not None
             and result.new_seq_lens is not batch.seq_lens
@@ -235,7 +233,14 @@ def _speculative_step(scheduler: Scheduler) -> int:
                 batch.seq_lens_cpu = result.new_seq_lens.to("cpu")
                 batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         batch.input_ids = None
+        batch.spec_info = None
         batch.prepare_for_decode()
+        # Install the prefill's draft output without overwriting intra-step
+        # decode-prep fields built by prepare_for_decode (DFlash/Clover/UNO).
+        if batch.spec_info is None:
+            batch.spec_info = result.next_draft_input
+        elif result.next_draft_input is not None:
+            batch.spec_info.bonus_tokens = result.next_draft_input.bonus_tokens
         _prepare_launch(batch, model_runner)
         with _backed_slots_ctx(scheduler, batch, decode_step=True):
             return _peak_growth(lambda: worker.forward_batch_generation(batch))
