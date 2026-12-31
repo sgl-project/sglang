@@ -45,7 +45,9 @@ def _hc_mix_down_kernel(
     for kk in tl.static_range(0, K_SPLIT, BLOCK_K):
         k = pid_s * K_SPLIT + kk + tl.arange(0, BLOCK_K)
         x = tl.load(
-            x_ptr + offs_m * stride_x + k[None, :], mask=offs_m < rows, other=0.0
+            x_ptr + offs_m.to(tl.int64) * stride_x + k[None, :],
+            mask=offs_m < rows,
+            other=0.0,
         )
         acc = tl.dot(x, tl.load(w_ptr + offs_r * K + k[:, None]), acc)
     tl.store(part_ptr + (pid_s * rows + offs_m) * R + offs_r, acc, mask=offs_m < rows)
@@ -103,7 +105,11 @@ def _hc_mix_up_kernel(
             other=0.0,
         )
         y = tl.dot(z, w).to(tl.bfloat16).to(tl.float32)
-        x = tl.load(x_ptr + offs_m * stride_x + b * HS + offs_h, mask=mask_m, other=0.0)
+        x = tl.load(
+            x_ptr + offs_m.to(tl.int64) * stride_x + b * HS + offs_h,
+            mask=mask_m,
+            other=0.0,
+        )
         acc += tl.sigmoid(y) * x.to(tl.float32)
     tl.store(
         out_ptr + offs_m * stride_out + offs_h,

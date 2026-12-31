@@ -78,6 +78,27 @@ def test_strided_rows():
     )
 
 
+@pytest.mark.parametrize("last_row_start", [2**31 - 32, 2**31, 2**32])
+def test_row_offsets_past_int32(last_row_start):
+    # The last row starts or ends past element 2**31, where a 32-bit row offset wraps.
+    rows = 33
+    stride = last_row_start // (rows - 1)
+    numel = last_row_start + HC * HS
+    if torch.cuda.mem_get_info()[0] < 2 * numel + 2**30:
+        pytest.skip("needs up to 10 GB of free GPU memory")
+    x, w_down, w_up = _inputs(rows)
+    buffer = torch.zeros(numel, device="cuda", dtype=torch.bfloat16)
+    view = buffer.as_strided((rows, HC * HS), (stride, 1))
+    view.copy_(x)
+    assert hc_mix_gfx942_supported(view, w_down, w_up, HC)
+    torch.testing.assert_close(
+        hc_mix_gfx942(view, w_down, w_up, HC, HS),
+        hc_mix_gfx942(x, w_down, w_up, HC, HS),
+        atol=0,
+        rtol=0,
+    )
+
+
 def test_cuda_graph_replay_is_bitwise_stable():
     x, w_down, w_up = _inputs(HC_MIX_GFX942_MAX_ROWS)
     eager = hc_mix_gfx942(x, w_down, w_up, HC, HS)
