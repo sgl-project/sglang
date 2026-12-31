@@ -26,6 +26,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <sgl_kernel/ptx/async.cuh>
@@ -1179,7 +1180,7 @@ struct CorrectorRolloutKernel {
       tvm::ffi::TensorView context_sin,
       tvm::ffi::TensorView tokens,
       tvm::ffi::TensorView q,
-      double eps,
+      float eps,
       bool overlap_previous) {
     using namespace host;
     using namespace corrector_rollout;
@@ -1188,42 +1189,132 @@ struct CorrectorRolloutKernel {
     SymbolicSize W4{"4 * width"}, W8{"8 * width"}, HALF{"head_dim / 2"}, THREE{"3"};
     SymbolicDevice device;
     device.set_options<kDLCUDA>();
-    TensorMatcher({B}).with_dtype<int64_t>().with_device(device).verify(anchors);
-    TensorMatcher({B, S, W}).with_dtype<bf16_t>().with_device(device).verify(hidden_query);
-    TensorMatcher({B, S, E}).with_dtype<float>().with_device(device).verify(hidden_part);
-    TensorMatcher({B, N, L, W2}).with_dtype<bf16_t>().with_device(device).verify(context_kv);
-    TensorMatcher({B, N}).with_dtype<uint8_t>().with_device(device).verify(context_valid);
-    TensorMatcher({B, SU}).with_strides({-1, 1}).with_dtype<int64_t>().with_device(device).verify(unary_picks);
-    TensorMatcher({B, SC, K}).with_dtype<float>().with_device(device).verify(unary_scores);
-    TensorMatcher({B, K}).with_dtype<int64_t>().with_device(device).verify(candidate_ids);
-    TensorMatcher({B, SC, K}).with_strides({-1, -1, -1}).with_dtype<float>().with_device(device).verify(noise);
-    TensorMatcher({B}).with_dtype<float>().with_device(device).verify(temperatures);
-    TensorMatcher({B}).with_dtype<uint8_t>().with_device(device).verify(greedy);
-    TensorMatcher({V, W}).with_dtype<bf16_t>().with_device(device).verify(token_table);
-    TensorMatcher({L, S, W3, W}).with_dtype<bf16_t>().with_device(device).verify(qkv);
-    TensorMatcher({L, W, W}).with_dtype<bf16_t>().with_device(device).verify(self_out);
-    TensorMatcher({L, S, W, W}).with_dtype<bf16_t>().with_device(device).verify(cross_q);
-    TensorMatcher({L, W, W}).with_dtype<bf16_t>().with_device(device).verify(cross_out);
-    TensorMatcher({L, W8, W}).with_dtype<bf16_t>().with_device(device).verify(gate_up);
-    TensorMatcher({L, W, W4}).with_dtype<bf16_t>().with_device(device).verify(down);
-    TensorMatcher({L, THREE, W}).with_dtype<bf16_t>().with_device(device).verify(norms);
-    TensorMatcher({W}).with_dtype<bf16_t>().with_device(device).verify(output_norm);
-    TensorMatcher({E, W}).with_strides({-1, 1}).with_dtype<bf16_t>().with_device(device).verify(state_proj);
-    TensorMatcher({V, E}).with_dtype<bf16_t>().with_device(device).verify(candidate_table);
-    TensorMatcher({N, HALF}).with_dtype<float>().with_device(device).verify(context_cos);
-    TensorMatcher({N, HALF}).with_dtype<float>().with_device(device).verify(context_sin);
-    TensorMatcher({B, S}).with_dtype<int64_t>().with_device(device).verify(tokens);
-    TensorMatcher({B, SC, K}).with_dtype<float>().with_device(device).verify(q);
+    TensorMatcher({B})  //
+        .with_dtype<int64_t>()
+        .with_device(device)
+        .verify(anchors);
+    TensorMatcher({B, S, W})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(hidden_query);
+    TensorMatcher({B, S, E})  //
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(hidden_part);
+    TensorMatcher({B, N, L, W2})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(context_kv);
+    TensorMatcher({B, N})  //
+        .with_dtype<uint8_t>()
+        .with_device(device)
+        .verify(context_valid);
+    TensorMatcher({B, SU})  //
+        .with_strides({-1, 1})
+        .with_dtype<int64_t>()
+        .with_device(device)
+        .verify(unary_picks);
+    TensorMatcher({B, SC, K})  //
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(unary_scores);
+    TensorMatcher({B, K})  //
+        .with_dtype<int64_t>()
+        .with_device(device)
+        .verify(candidate_ids);
+    TensorMatcher({B, SC, K})  //
+        .with_strides({-1, -1, -1})
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(noise);
+    TensorMatcher({B})  //
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(temperatures);
+    TensorMatcher({B})  //
+        .with_dtype<uint8_t>()
+        .with_device(device)
+        .verify(greedy);
+    TensorMatcher({V, W})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(token_table);
+    TensorMatcher({L, S, W3, W})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(qkv);
+    TensorMatcher({L, W, W})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(self_out);
+    TensorMatcher({L, S, W, W})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(cross_q);
+    TensorMatcher({L, W, W})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(cross_out);
+    TensorMatcher({L, W8, W})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(gate_up);
+    TensorMatcher({L, W, W4})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(down);
+    TensorMatcher({L, THREE, W})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(norms);
+    TensorMatcher({W})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(output_norm);
+    TensorMatcher({E, W})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(state_proj);
+    TensorMatcher({V, E})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(candidate_table);
+    TensorMatcher({N, HALF})  //
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(context_cos);
+    TensorMatcher({N, HALF})  //
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(context_sin);
+    TensorMatcher({B, S})  //
+        .with_dtype<int64_t>()
+        .with_device(device)
+        .verify(tokens);
+    TensorMatcher({B, SC, K})  //
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(q);
 
     const int64_t width = W.unwrap();
+    CHECK_HOST(width > 0 && S.unwrap() > 0 && L.unwrap() > 0 && K.unwrap() > 0 && E.unwrap() > 0 && V.unwrap() > 0);
     CHECK_HOST(W2.unwrap() == 2 * width && W3.unwrap() == 3 * width) << width;
     CHECK_HOST(W4.unwrap() == 4 * width && W8.unwrap() == 8 * width) << width;
     CHECK_HOST(THREE.unwrap() == 3 && HALF.unwrap() * 2 == kHeadDim) << HALF.unwrap();
     CHECK_HOST(width % kHeadDim == 0) << width;
     CHECK_HOST(SU.unwrap() + SC.unwrap() == S.unwrap()) << SU.unwrap() << " + " << SC.unwrap();
     // The products read rows as 16-byte vectors.
-    CHECK_HOST(width % 8 == 0 && E.unwrap() % 8 == 0 && state_proj.stride(0) % 8 == 0);
-    CHECK_HOST(reinterpret_cast<uintptr_t>(state_proj.data_ptr()) % 16 == 0);
+    CHECK_HOST(width % 8 == 0 && E.unwrap() % 8 == 0);
     const int64_t batch = B.unwrap();
     if (batch == 0) return;
 
@@ -1258,7 +1349,7 @@ struct CorrectorRolloutKernel {
     p.unary_stride = unary_picks.stride(0);
     for (int d = 0; d < 3; ++d)
       p.noise_stride[d] = noise.stride(d);
-    p.eps = static_cast<float>(eps);
+    p.eps = eps;
     p.width = static_cast<uint32_t>(width);
     p.slots = static_cast<uint32_t>(S.unwrap());
     p.unary_slots = static_cast<uint32_t>(SU.unwrap());
@@ -1273,9 +1364,6 @@ struct CorrectorRolloutKernel {
     CHECK_HOST(ctas > 0) << "corrector rollout: no cluster fits (width " << p.width << ", window " << p.window
                          << ", pool " << p.pool << ")";
     const auto kernel = rollout_kernel<kHeadDim>;
-    // Set on every launch (host only, free under graphs): plan() for another layout may have left it lower.
-    RuntimeDeviceCheck(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
     // overlap_previous: the previous kernel in the stream writes only the pool's inputs (candidate_ids, unary_picks,
     // unary_scores) and the noise, never what the prologue and slot 0's blocks read: the launch may then start while
     // it runs (programmatic dependent launch); the kernel waits for it before its first read of those.
@@ -1294,6 +1382,9 @@ struct CorrectorRolloutKernel {
       int64_t window,
       int64_t pool,
       int64_t emb_dim) {
+    if (hidden_size <= 0 || width <= 0 || slots <= 0 || unary_slots < 0 || unary_slots > slots || layers <= 0 ||
+        window < 0 || pool <= 0 || emb_dim <= 0)
+      return false;
     // The launch's alignment conditions: rows read as 16-byte vectors (width, emb_dim, and the state rows of
     // embed_proj[0], whose stride is hidden_size + width).
     if (width % 8 || emb_dim % 8 || (hidden_size + width) % 8 || width % kHeadDim) return false;
@@ -1306,7 +1397,7 @@ struct CorrectorRolloutKernel {
     p.pool = static_cast<uint32_t>(pool);
     p.emb_dim = static_cast<uint32_t>(emb_dim);
     int device = 0;
-    host::RuntimeDeviceCheck(cudaGetDevice(&device));
+    CHECK_CUDA(cudaGetDevice(&device));
     return plan(p, device).first > 0;
   }
 
@@ -1319,9 +1410,9 @@ struct CorrectorRolloutKernel {
     return corrector_rollout::Layout<kHeadDim>(p, ctas).total;
   }
 
-  // The cluster size and shared-memory bytes per CTA for this layout on `device`, or {0, 0} when none serves:
-  // the widest cluster (<= 16, CUDA's limit) with at least one CTA per head whose layout fits a CTA and which the
-  // device co-schedules. Computed once per (device, layout); the attributes are set then too.
+  // The cluster size and shared-memory bytes per CTA for this layout on `device` (assumed current), or {0, 0} when
+  // none serves: the widest cluster (<= 16, CUDA's limit) with at least one CTA per head whose layout fits a CTA and
+  // which the device co-schedules. Computed once per (device, layout).
   static std::pair<uint32_t, size_t> plan(const corrector_rollout::Params& p, int device) {
     using namespace host;
     using Key = std::tuple<int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
@@ -1329,30 +1420,20 @@ struct CorrectorRolloutKernel {
     const Key key{device, p.width, p.slots, p.unary_slots, p.layers, p.window, p.pool, p.emb_dim};
     if (const auto it = cache.find(key); it != cache.end()) return it->second;
     const auto kernel = corrector_rollout::rollout_kernel<kHeadDim>;
-    // The occupancy and attribute calls act on the current device: make it `device` for this plan.
-    struct DeviceGuard {  // back to the caller's device on every exit, a failed check included
-      int previous = 0;
-      explicit DeviceGuard(int device) {
-        RuntimeDeviceCheck(cudaGetDevice(&previous));
-        RuntimeDeviceCheck(cudaSetDevice(device));
-      }
-      ~DeviceGuard() {
-        cudaSetDevice(previous);
-      }
-    } guard(device);
-    int device_smem = 0;
-    RuntimeDeviceCheck(cudaDeviceGetAttribute(&device_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-    RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+    const auto device_smem = runtime::get_max_smem_per_block(device);
     cudaFuncAttributes attributes{};
-    RuntimeDeviceCheck(cudaFuncGetAttributes(&attributes, kernel));  // its static shared memory
+    CHECK_CUDA(cudaFuncGetAttributes(&attributes, kernel));  // its static shared memory
+    const auto max_dyn_smem = device_smem > attributes.sharedSizeBytes ? device_smem - attributes.sharedSizeBytes : 0u;
+    runtime::init_per_device(device, [kernel, max_dyn_smem] {
+      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+      if (max_dyn_smem > 0) runtime::set_max_dynamic_smem(kernel, max_dyn_smem);
+    });
     std::pair<uint32_t, size_t> chosen{0, 0};
     const uint32_t heads = p.width / kHeadDim;
     for (uint32_t ctas = kMaxCluster; ctas >= heads && ctas >= 1; --ctas) {
       const size_t smem = smem_bytes(p, ctas);
       // Not monotonic in ctas (the window chunks round), so every size is tried.
-      if (smem + attributes.sharedSizeBytes > static_cast<size_t>(device_smem)) continue;
-      RuntimeDeviceCheck(
-          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+      if (smem > max_dyn_smem) continue;
       cudaLaunchConfig_t config{};
       config.gridDim = dim3(ctas, 1);
       config.blockDim = dim3(corrector_rollout::kThreads);
@@ -1363,7 +1444,7 @@ struct CorrectorRolloutKernel {
       config.attrs = &attr;
       config.numAttrs = 1;
       int clusters = 0;
-      RuntimeDeviceCheck(cudaOccupancyMaxActiveClusters(&clusters, kernel, &config));
+      CHECK_CUDA(cudaOccupancyMaxActiveClusters(&clusters, kernel, &config));
       if (clusters > 0) {
         chosen = {ctas, smem};
         break;
