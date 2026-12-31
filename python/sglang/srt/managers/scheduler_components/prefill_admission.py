@@ -57,6 +57,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
+    _retract_victim,
     split_cached_prefix_by_tier,
 )
 from sglang.srt.mem_cache.allocation import retire_window
@@ -1722,14 +1723,18 @@ class PrefillAdder:
                     self._get_running_request_total_token_offset(running_req)
                 )
                 release_counter += 1
-                request_retirer.retract(
+                if _retract_victim(
                     running_req,
+                    request_retirer=request_retirer,
                     evict_for_req_count=len(self.running_batch.reqs) - release_counter,
-                    offload_kv=True,
-                )
+                ):
+                    self.preempt_list.append(running_req)
+                else:
+                    request_retirer.abort_retracted(
+                        running_req, reason=running_req.to_finish
+                    )
             else:
                 keep_indices.append(i)
         self.running_batch.filter_batch(keep_indices=keep_indices)
         self._running_decode_tokens = None
-        self.preempt_list.extend(preemptible_reqs)
         return True

@@ -125,8 +125,9 @@ class RequestRetirer:
         for re-admission; return whether it can resume. Also evicts tree cache
         for `evict_for_req_count` requests' next decode steps."""
         # Before the release: the snapshot reads rows through the request's KV slots.
+        snapshot_ok = True
         if (forcing := get_global_routed_experts_forcing()) is not None:
-            forcing.snapshot_on_retract(
+            snapshot_ok = forcing.snapshot_on_retract(
                 req, req_to_token=self.tree_cache.req_to_token_pool.req_to_token
             )
         if req.beam_group is not None:
@@ -144,7 +145,9 @@ class RequestRetirer:
 
         # PD decode backs the KV up to host to restore it without recompute; a caller
         # that will rebootstrap passes offload_kv=False to skip the copy.
-        if get_disagg().disaggregation_mode != "decode":
+        if not snapshot_ok:
+            resumable = False
+        elif get_disagg().disaggregation_mode != "decode":
             resumable = req.resumable_by_reprefill
         elif offload_kv:
             resumable = backup_kv_cache(
