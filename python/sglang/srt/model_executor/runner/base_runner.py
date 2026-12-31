@@ -61,7 +61,9 @@ from sglang.srt.model_executor.model_runner_components.capture_state import (
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
     attach_flashinfer_managed_autotune_cache,
     autotune_dummy_run_ctx,
+    is_solo_elastic_ep_joiner_warmup,
     maybe_flashinfer_autotune_extend,
+    maybe_load_flashinfer_autotune_cache,
     run_flashinfer_autotune_forward,
     should_run_flashinfer_tuning_pass,
 )
@@ -327,6 +329,8 @@ class BaseRunner(ABC):
             maybe_flashinfer_autotune_extend(
                 self, decode_num_tokens=self._decode_autotune_num_tokens(batch_size)
             )
+        elif is_solo_elastic_ep_joiner_warmup(self.model_runner):
+            maybe_load_flashinfer_autotune_cache(self.model_runner)
 
         if self.pp_size > 1:
             self._warmup_pp_kernels()
@@ -893,6 +897,8 @@ class BaseRunner(ABC):
             return_logprob=False,
             positions=positions,
             extend_num_tokens=extend_num_tokens,
+            # Dummy EXTEND runs bypass ForwardBatch.init_new and have no token padding.
+            global_num_token_non_padded_cpu=extend_num_tokens,
             extend_seq_lens=extend_seq_lens,
             extend_prefix_lens=extend_prefix_lens,
             extend_start_loc=extend_start_loc,
