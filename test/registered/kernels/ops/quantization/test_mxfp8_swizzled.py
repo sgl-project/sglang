@@ -101,5 +101,49 @@ def test_jit_mxfp8_quantize_swizzled_edge_values_and_bounds() -> None:
         )
 
 
+def test_jit_mxfp8_quant_dual_nonfinite() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA")
+    from sglang.kernels.ops.gemm.mxfp8_quant_dual import (
+        can_use_mxfp8_quant_dual,
+        mxfp8_quant_dual,
+    )
+
+    x = torch.ones((4, 128), dtype=torch.bfloat16, device="cuda")
+    if not can_use_mxfp8_quant_dual(x):
+        pytest.skip("Requires SM100/SM103")
+    x[0] = float("nan")
+    x[1] = float("inf")
+    x[2] = float("-inf")
+    q, scales_linear, scales_swizzled = mxfp8_quant_dual(x)
+    assert scales_linear.tolist() == [
+        [255] * 4,
+        [254] * 4,
+        [254] * 4,
+        [119] * 4,
+    ]
+    swizzled = scales_swizzled.view(torch.uint8)
+    assert [swizzled[r * 16 : r * 16 + 4].tolist() for r in range(4)] == [
+        [255] * 4,
+        [254] * 4,
+        [254] * 4,
+        [119] * 4,
+    ]
+    q_bytes = q.view(torch.uint8)
+    assert (q_bytes[2, :] == 0x7F).all()
+    assert (q_bytes[0, :] == 0x7F).all()
+    assert (q_bytes[1, :] == 0x7F).all()
+    assert (q_bytes[3, :] == 0x78).all()
+
+    x = torch.ones((1, 128), dtype=torch.bfloat16, device="cuda")
+    x[0, :32] = float("nan")
+    q, scales_linear, scales_swizzled = mxfp8_quant_dual(x)
+    assert scales_linear.tolist() == [[255, 119, 119, 119]]
+    assert scales_swizzled.view(torch.uint8)[:4].tolist() == [255, 119, 119, 119]
+    q_bytes = q.view(torch.uint8)
+    assert (q_bytes[0, :32] == 0x7F).all()
+    assert (q_bytes[0, 32:] == 0x78).all()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -57,7 +57,9 @@ __global__ void __launch_bounds__(256) mxfp8_quant_dual_kernel(
     const bool valid = row < num_rows;
 
     float vals[8];
-    float local_max = 0.0f;
+    // Start at NaN so fmaxf ignores a NaN alongside finite values but keeps an
+    // all-NaN group NaN, which maps to scale byte 255.
+    float local_max = __int_as_float(0x7FC00000);
     if (valid) {
       const uint64_t vec_offset = row * hidden_vecs + col_vec_base + lane16;
       InVec in;

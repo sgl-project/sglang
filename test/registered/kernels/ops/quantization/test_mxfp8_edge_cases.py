@@ -9,6 +9,10 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.activation.silu_mul_mxfp8_cuda import (
+    can_use_silu_mul_mxfp8_cuda,
+    silu_mul_mxfp8_cuda,
+)
 from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
     silu_mul_mxfp8,
     swiglu_oai_mxfp8,
@@ -197,6 +201,63 @@ def test_silu_mul_mxfp8_nonfinite_inputs() -> None:
     assert q_bytes[0, :4].tolist() == [0x7F] * 4
     assert q_bytes[1, :4].tolist() == [0x7F] * 4
     assert q_bytes[2, :4].tolist() == [0x7F] * 4
+
+
+def _row_scales(scales: torch.Tensor, rows: int, groups: int = 4) -> list[list[int]]:
+    return [[int(scales[r * 16 + g]) for g in range(groups)] for r in range(rows)]
+
+
+def test_silu_mul_mxfp8_cuda_nonfinite_inputs() -> None:
+    hidden = 128
+    gate = torch.ones((4, hidden), dtype=torch.bfloat16, device=DEVICE)
+    gate[0] = float("nan")
+    gate[1] = float("inf")
+    gate[2] = float("-inf")
+    up = torch.ones_like(gate)
+    x = torch.cat((gate, up), dim=-1)
+    assert can_use_silu_mul_mxfp8_cuda(x)
+    cuda_q, cuda_s = silu_mul_mxfp8_cuda(x)
+    triton_q, triton_s = silu_mul_mxfp8(x)
+    assert torch.equal(cuda_q.view(torch.uint8), triton_q.view(torch.uint8))
+    assert torch.equal(cuda_s, triton_s)
+    assert _row_scales(cuda_s, 4) == [[255] * 4, [254] * 4, [255] * 4, [118] * 4]
+    assert [int(cuda_q.view(torch.uint8)[r, 0]) for r in range(4)] == [
+        0x7F,
+        0x7F,
+        0x7F,
+        0x7C,
+    ]
+
+    gate = torch.ones((4, hidden), dtype=torch.bfloat16, device=DEVICE)
+    up = torch.ones_like(gate)
+    up[0] = float("nan")
+    up[1] = float("inf")
+    up[2] = float("-inf")
+    x = torch.cat((gate, up), dim=-1)
+    cuda_q, cuda_s = silu_mul_mxfp8_cuda(x)
+    triton_q, triton_s = silu_mul_mxfp8(x)
+    assert torch.equal(cuda_q.view(torch.uint8), triton_q.view(torch.uint8))
+    assert torch.equal(cuda_s, triton_s)
+    assert _row_scales(cuda_s, 4) == [[255] * 4, [254] * 4, [254] * 4, [118] * 4]
+
+    # Mixed NaN and finite values inside one 32-element group: the finite max
+    # wins, while the all-NaN group keeps scale byte 255.
+    gate = torch.ones((1, hidden), dtype=torch.bfloat16, device=DEVICE)
+    gate[0, :32] = float("nan")
+    gate[0, 32:48] = float("nan")
+    gate[0, 96:] = 0.0
+    x = torch.cat((gate, torch.ones_like(gate)), dim=-1)
+    cuda_q, cuda_s = silu_mul_mxfp8_cuda(x)
+    triton_q, triton_s = silu_mul_mxfp8(x)
+    assert torch.equal(cuda_q.view(torch.uint8), triton_q.view(torch.uint8))
+    assert torch.equal(cuda_s, triton_s)
+    assert cuda_s[:4].tolist() == [255, 118, 118, 0]
+    q_bytes = cuda_q.view(torch.uint8)
+    assert (q_bytes[0, :32] == 0x7F).all()
+    assert (q_bytes[0, 32:48] == 0x7F).all()
+    assert (q_bytes[0, 48:64] == 0x7C).all()
+    assert (q_bytes[0, 64:96] == 0x7C).all()
+    assert (q_bytes[0, 96:] == 0).all()
 
 
 def test_swiglu_oai_mxfp8_nonfinite_inputs() -> None:
