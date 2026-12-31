@@ -234,6 +234,7 @@ def test_prefill_indexer_dispatch(requests, env, chunks_taken):
     indexer = SimpleNamespace(
         index_topk=SAMPLED_TOPK_K,
         fp4_index_k=False,
+        use_sm120_fused_indexer=False,
         linear_gate=None,
         sampled_prefill_topk=None,
         _filter_topk=False,
