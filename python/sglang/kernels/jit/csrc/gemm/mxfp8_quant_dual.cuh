@@ -21,6 +21,7 @@ namespace sglang {
 
 namespace device::mxfp8_quant_dual {
 
+using device::mxfp8::swizzle_128x4_offset;
 using device::mxfp8::ue8m0_scale_from_amax;
 
 struct RowParams {
@@ -75,18 +76,16 @@ __global__ void __launch_bounds__(kBlockThreads) mxfp8_quant_dual_v16_kernel(con
     out.store(assume_global(p.q_out) + static_cast<uint64_t>(row) * p.hidden, v);
   }
   const uint32_t base_lane = (threadIdx.x & 31u) & ~7u;
-  const uint32_t sf0 = __shfl_sync(0xffffffffu, sf, base_lane);
-  const uint32_t sf1 = __shfl_sync(0xffffffffu, sf, base_lane + 2u);
-  const uint32_t sf2 = __shfl_sync(0xffffffffu, sf, base_lane + 4u);
-  const uint32_t sf3 = __shfl_sync(0xffffffffu, sf, base_lane + 6u);
+  const uint32_t sf0 = warp::broadcast(sf, base_lane);
+  const uint32_t sf1 = warp::broadcast(sf, base_lane + 2u);
+  const uint32_t sf2 = warp::broadcast(sf, base_lane + 4u);
+  const uint32_t sf3 = warp::broadcast(sf, base_lane + 6u);
   if (active && (v & 7u) == 0u) {
     const uint64_t cb = v >> 3;
     const uint64_t r = row;
     const uint32_t packed = sf0 | (sf1 << 8) | (sf2 << 16) | (sf3 << 24);
     p.scales_linear_u32[r * p.n_col_blocks + cb] = packed;
-    const uint64_t tile = (r >> 7) * p.n_col_blocks + cb;
-    const uint64_t word_off = (tile << 7) + ((r & 31ull) << 2) + ((r & 127ull) >> 5);
-    p.scales_swizzled_u32[word_off] = packed;
+    p.scales_swizzled_u32[swizzle_128x4_offset(r, cb << 2, p.n_col_blocks) >> 2] = packed;
   }
   const uint64_t cta_id = static_cast<uint64_t>(blockIdx.x) * gridDim.y + blockIdx.y;
   device::fp8::zero_padded_mxfp8_scales(
@@ -132,18 +131,16 @@ __global__ void __launch_bounds__(kBlockThreads) mxfp8_quant_dual_v8_kernel(cons
     out.store(assume_global(p.q_out) + static_cast<uint64_t>(row) * p.hidden, hvec);
   }
   const uint32_t base_lane = (threadIdx.x & 31u) & ~15u;
-  const uint32_t sf0 = __shfl_sync(0xffffffffu, sf, base_lane);
-  const uint32_t sf1 = __shfl_sync(0xffffffffu, sf, base_lane + 4u);
-  const uint32_t sf2 = __shfl_sync(0xffffffffu, sf, base_lane + 8u);
-  const uint32_t sf3 = __shfl_sync(0xffffffffu, sf, base_lane + 12u);
+  const uint32_t sf0 = warp::broadcast(sf, base_lane);
+  const uint32_t sf1 = warp::broadcast(sf, base_lane + 4u);
+  const uint32_t sf2 = warp::broadcast(sf, base_lane + 8u);
+  const uint32_t sf3 = warp::broadcast(sf, base_lane + 12u);
   if (active && (hvec & 15u) == 0u) {
     const uint64_t cb = hvec >> 4;
     const uint64_t r = row;
     const uint32_t packed = sf0 | (sf1 << 8) | (sf2 << 16) | (sf3 << 24);
     p.scales_linear_u32[r * p.n_col_blocks + cb] = packed;
-    const uint64_t tile = (r >> 7) * p.n_col_blocks + cb;
-    const uint64_t word_off = (tile << 7) + ((r & 31ull) << 2) + ((r & 127ull) >> 5);
-    p.scales_swizzled_u32[word_off] = packed;
+    p.scales_swizzled_u32[swizzle_128x4_offset(r, cb << 2, p.n_col_blocks) >> 2] = packed;
   }
   const uint64_t cta_id = static_cast<uint64_t>(blockIdx.x) * gridDim.y + blockIdx.y;
   device::fp8::zero_padded_mxfp8_scales(
