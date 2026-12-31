@@ -1,16 +1,15 @@
 """Contracts the live_update interfaces fix for the parts that implement them."""
 
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from sglang.srt.live_update import lifecycle
 from sglang.srt.live_update.lifecycle import (
-    LOAD_MODEL_UTILS,
-    LOADER,
-    SCHED,
     STAGE_LEVEL,
     Level,
     Stage,
@@ -59,10 +58,37 @@ class TestLiveUpdateInterface(CustomTestCase):
         )
         self.assertEqual(out.stdout.strip(), "[]")
 
+    def test_stage_follows_definition(self):
+        """A moved method registers its own code location and keeps its identity."""
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(lifecycle, "_PACKAGE_ROOT", Path(tmp)),
+            patch.dict(lifecycle.STAGE_MARKERS, clear=True),
+        ):
+            source = Path(tmp, "first.py")
+            source.write_text(
+                "class Moved:\n"
+                "    @mark_stage(Stage.FWD)\n"
+                "    def forward(self): return 42\n",
+                encoding="utf-8",
+            )
+            moved = source.rename(Path(tmp, "relocated.py"))
+            module = runpy.run_path(
+                str(moved),
+                init_globals={"mark_stage": lifecycle.mark_stage, "Stage": Stage},
+            )
+            method = module["Moved"].forward
+            self.assertEqual(method.__code__.co_filename, str(moved))
+            self.assertEqual(
+                lifecycle.STAGE_MARKERS, {("relocated.py", "Moved.forward"): Stage.FWD}
+            )
+            self.assertIs(lifecycle.mark_stage(Stage.FWD)(method), method)
+            self.assertEqual(module["Moved"]().forward(), 42)
+
     def test_stage_checks_detect_order_duplicate_indirect_and_nested_scope_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            sched_path = root / SCHED
+            sched_path = root / "moved/worker.py"
             sched_path.parent.mkdir(parents=True)
             # Reordered first two calls + conditional duplicate + indirect subscript call.
             sched_path.write_text(
@@ -79,7 +105,7 @@ class TestLiveUpdateInterface(CustomTestCase):
                 "        def _def_time(x=self.hooks[0]()): pass\n",
                 encoding="utf-8",
             )
-            lmu_path = root / LOAD_MODEL_UTILS
+            lmu_path = root / "loading/entry.py"
             lmu_path.parent.mkdir(parents=True)
             # Generator body is deferred and must not count as executing loader.load_model().
             lmu_path.write_text(
@@ -87,8 +113,7 @@ class TestLiveUpdateInterface(CustomTestCase):
                 "    _unused = (loader.load_model() for _ in range(1))\n",
                 encoding="utf-8",
             )
-            loader_path = root / LOADER
-            loader_path.parent.mkdir(parents=True)
+            loader_path = root / "loading/loader.py"
             # One async wildcard match alongside a sync one must fail!
             loader_path.write_text(
                 "class GoodLoader:\n"
@@ -100,9 +125,9 @@ class TestLiveUpdateInterface(CustomTestCase):
             errs = check_stage_markers(
                 root,
                 markers={
-                    (SCHED, "Scheduler.init_all_cuda_graphs"): Stage.GRAPHS,
-                    (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
-                    (LOADER, "*.load_model"): Stage.WEIGHTS,
+                    ("moved/worker.py", "Scheduler.init_all_cuda_graphs"): Stage.GRAPHS,
+                    ("loading/entry.py", "load_model_with_memory_saver"): Stage.WEIGHTS,
+                    ("loading/loader.py", "*.load_model"): Stage.WEIGHTS,
                 },
                 extra_markers=(),
             )

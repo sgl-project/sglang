@@ -5,11 +5,6 @@ from pathlib import Path
 
 API_VERSION = 3
 
-SCHED = "srt/managers/scheduler.py"
-LOADER = "srt/model_loader/loader.py"
-LOAD_MODEL_UTILS = "srt/model_executor/model_runner_components/load_model_utils.py"
-RUNNER = "srt/model_executor/model_runner.py"
-
 
 class ProcessRole(str, enum.Enum):
     """Role of a recorded process in an engine instance."""
@@ -60,8 +55,6 @@ def mark_stage(stage: Stage):
 
 # A nested marker can also contribute to its enclosing resource.
 RESOURCE_OWNERS = (Stage.WEIGHTS, Stage.POOLS, Stage.BACKENDS, Stage.GRAPHS)
-WORKER_MARKER = (SCHED, "Scheduler.init_model_worker")
-FORWARD_MARKER = (RUNNER, "ModelRunner.forward")
 
 
 class Level(str, enum.Enum):

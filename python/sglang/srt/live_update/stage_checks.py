@@ -8,22 +8,10 @@ separate registration here.
 from __future__ import annotations
 
 import ast
-from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Iterator, Mapping, Optional, Sequence
 
-from sglang.srt.live_update.lifecycle import (
-    FORWARD_MARKER,
-    LOAD_MODEL_UTILS,
-    LOADER,
-    RUNNER,
-    SCHED,
-    STAGE_LEVEL,
-    STAGE_MARKERS,
-    WORKER_MARKER,
-    Level,
-    Stage,
-)
+from sglang.srt.live_update.lifecycle import STAGE_LEVEL, STAGE_MARKERS, Level, Stage
 
 _SGLANG_ROOT = Path(__file__).resolve().parents[2]
 
@@ -50,19 +38,17 @@ _OVERLAP_BOUNDARIES = (
     ("tp_worker", _OVERLAP_FINALIZE),
 )
 
-# Independent expectations for the boundaries checked below. Iterating just
-# STAGE_MARKERS would miss a deleted marker or one assigned to the wrong stage.
-_REQUIRED_MARKERS = {
-    WORKER_MARKER: Stage.POST_CAPTURE,
-    FORWARD_MARKER: Stage.FWD,
-    (SCHED, "Scheduler.__init__"): Stage.SCHED_INIT,
-    (LOADER, "*.load_weights_and_postprocess"): Stage.WEIGHTS,
-    **{(SCHED, f"Scheduler.{name}"): stage for name, stage in _WORKER_STAGES.items()},
-    (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
-    (LOADER, "*.load_model"): Stage.WEIGHTS,
-    (RUNNER, f"ModelRunner.{_OVERLAP_START}"): Stage.WEIGHTS,
-    (RUNNER, f"ModelRunner.{_OVERLAP_FINALIZE}"): Stage.WEIGHTS,
+# Check critical declarations even before importing any of their modules.
+_REQUIRED_STAGES = {
+    "Scheduler.init_model_worker": Stage.POST_CAPTURE,
+    "Scheduler.__init__": Stage.SCHED_INIT,
+    "ModelRunner.forward": Stage.FWD,
+    **{f"Scheduler.{name}": stage for name, stage in _WORKER_STAGES.items()},
+    "load_model_with_memory_saver": Stage.WEIGHTS,
+    f"ModelRunner.{_OVERLAP_START}": Stage.WEIGHTS,
+    f"ModelRunner.{_OVERLAP_FINALIZE}": Stage.WEIGHTS,
 }
+_LOADER_METHODS = ("load_model", "load_weights_and_postprocess")
 
 
 def _collect_qualnames(tree: ast.Module) -> dict[str, ast.AST]:
@@ -206,89 +192,98 @@ def _check_init_model_worker(
     return errors
 
 
-def _declares_stage(defs, pattern, stage):
-    # The innermost decorator sees the method before any wrapper can hide it.
-    targets = [
-        fn
-        for name, fn in defs.items()
-        if fnmatchcase(name, pattern) and isinstance(fn, ast.FunctionDef)
-    ]
-    return bool(targets) and all(
-        fn.decorator_list
-        and ast.unparse(fn.decorator_list[-1]) == f"mark_stage(Stage.{stage.name})"
-        for fn in targets
-    )
+def _source_paths(root: Path) -> Iterator[str]:
+    # Only the opt-in source check scans files. The recorder uses the live registry.
+    for fp in root.rglob("*.py"):
+        source = fp.read_bytes()
+        if b"mark_stage" in source or b"ModelLoader" in source:
+            yield fp.relative_to(root).as_posix()
+
+
+def _check_declarations(path, defs, registered, missing, errors):
+    for name, fn in defs.items():
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        stage = _REQUIRED_STAGES.get(name)
+        if stage is not None:
+            missing.discard(name)
+        owner, _, method = name.rpartition(".")
+        cls = defs.get(owner)
+        if (
+            method in _LOADER_METHODS
+            and isinstance(cls, ast.ClassDef)
+            and (
+                "BaseModelLoader" in defs
+                or any(ast.unparse(base).endswith("ModelLoader") for base in cls.bases)
+            )
+        ):
+            stage = Stage.WEIGHTS
+            missing.discard(method)
+        stage = stage or registered.get((path, name))
+        if stage is not None:
+            expected = f"mark_stage(Stage.{stage.name})"
+            if not fn.decorator_list or ast.unparse(fn.decorator_list[-1]) != expected:
+                errors.append(
+                    f"{path}::{name} must declare @{expected} closest to the definition"
+                )
+        if isinstance(fn, ast.AsyncFunctionDef) and (
+            stage
+            or any(ast.unparse(d).startswith("mark_stage(") for d in fn.decorator_list)
+        ):
+            errors.append(f"{path}::{name} must be synchronous")
 
 
 def check_stage_markers(
     sglang_root: Optional[Path] = None,
-    markers: Mapping[tuple[str, str], Stage] = STAGE_MARKERS,
-    extra_markers: Sequence[tuple[str, str]] = (WORKER_MARKER, FORWARD_MARKER),
+    markers: Optional[Mapping[tuple[str, str], Stage]] = None,
+    extra_markers: Sequence[tuple[str, str]] = (),
 ) -> tuple[str, ...]:
-    """Return all marker and startup boundary errors (empty when valid)."""
+    """Check startup and decorator boundaries. Explicit markers select a subset."""
     root = sglang_root if sglang_root is not None else _SGLANG_ROOT
     errors: list[str] = []
-    parsed: dict[Path, dict[str, ast.AST]] = {}
+    full = markers is None
+    registered = dict(markers) if markers is not None else STAGE_MARKERS.copy()
+    files = {path for path, _ in (*registered, *extra_markers)}
+    missing = set(_REQUIRED_STAGES) | set(_LOADER_METHODS)
+    if full:
+        files.update(_source_paths(root))
+        if STAGE_LEVEL.get(Stage.WEIGHTS) != Level.WARM_RESTART:
+            errors.append("Stage.WEIGHTS must require Level.WARM_RESTART")
 
-    all_specs = dict.fromkeys((*markers, *extra_markers))
-    # A caller can validate a subset of markers. A full worker check also
-    # requires the boundaries themselves to be present.
-    check_worker = WORKER_MARKER in all_specs
-    if check_worker:
-        all_specs.update(dict.fromkeys(_REQUIRED_MARKERS))
-    if check_worker and STAGE_LEVEL.get(Stage.WEIGHTS) != Level.WARM_RESTART:
-        errors.append("Stage.WEIGHTS must require Level.WARM_RESTART")
-
-    for rel_path, pattern in all_specs:
-        fp = root / rel_path
+    for path in sorted(files):
+        fp = root / path
         if not fp.is_file():
-            errors.append(f"Marker file missing: {rel_path} ({pattern})")
+            errors.append(f"Marker file missing: {path}")
             continue
-        if fp not in parsed:
-            tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
-            parsed[fp] = _collect_qualnames(tree)
-        key = (rel_path, pattern)
-        expected = _REQUIRED_MARKERS.get(key)
-        if expected is not None and (check_worker or key in markers):
-            actual = markers.get(key)
-            if markers is STAGE_MARKERS and (
-                actual is None or not pattern.startswith("*.")
+        defs = _collect_qualnames(ast.parse(fp.read_bytes(), filename=path))
+        if full:
+            _check_declarations(path, defs, registered, missing, errors)
+        for src_path, pattern in (*registered, *extra_markers):
+            if src_path != path:
+                continue
+            if not _matches_sync_qualname(defs, pattern):
+                errors.append(
+                    f"Synchronous marker callable not found: {path}::{pattern}"
+                )
+            expected = _REQUIRED_STAGES.get(pattern)
+            if (
+                expected is not None
+                and registered.get((path, pattern), expected) != expected
             ):
-                actual = (
-                    expected if _declares_stage(parsed[fp], pattern, expected) else None
-                )
-            if actual != expected:
-                errors.append(
-                    f"{rel_path}::{pattern} must be marked {expected}, got {actual}"
-                )
-        if not _matches_sync_qualname(parsed[fp], pattern):
+                errors.append(f"{path}::{pattern} must be marked {expected}")
+
+        worker = defs.get("Scheduler.init_model_worker")
+        if isinstance(worker, ast.FunctionDef):
+            errors.extend(_check_init_model_worker(worker, require_overlap=full))
+        load = defs.get("load_model_with_memory_saver")
+        if isinstance(load, ast.FunctionDef) and not any(
+            _call_receiver_and_name(c.func) == ("loader", "load_model")
+            for c in _iter_immediate_calls(load.body)
+        ):
             errors.append(
-                f"Synchronous marker callable not found: {rel_path}::{pattern}"
+                "load_model_with_memory_saver no longer calls loader.load_model(...)"
             )
 
-    lmu_fp = root / LOAD_MODEL_UTILS
-    if lmu_fp in parsed:
-        lm_fn = parsed[lmu_fp].get("load_model_with_memory_saver")
-        if isinstance(lm_fn, ast.FunctionDef):
-            calls = [
-                _call_receiver_and_name(c.func)
-                for c in _iter_immediate_calls(lm_fn.body)
-            ]
-            if ("loader", "load_model") not in calls:
-                errors.append(
-                    "load_model_with_memory_saver no longer calls loader.load_model(...)"
-                )
-
-    sched_fp = root / SCHED
-    if sched_fp in parsed:
-        init_mw = parsed[sched_fp].get("Scheduler.init_model_worker")
-        if not isinstance(init_mw, ast.FunctionDef):
-            errors.append(
-                f"Synchronous Scheduler.init_model_worker not found in {SCHED}"
-            )
-        else:
-            errors.extend(
-                _check_init_model_worker(init_mw, require_overlap=check_worker)
-            )
-
+    if full:
+        errors.extend(f"Missing stage entry: {name}" for name in sorted(missing))
     return tuple(errors)
