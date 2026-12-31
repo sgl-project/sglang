@@ -201,6 +201,22 @@ def _anima_rope(seq_len):
     fused_rope_rotate_half_fp32(q, torch.randn_like(q), cos, torch.randn_like(cos))
 
 
+def _hunyuan_image3_rope2d(seq_len):
+    from sglang.kernels.ops.diffusion import fused_hunyuan_image3_rope2d
+
+    qkv = _bf16(seq_len, (32 + 2 * 8) * 128)
+    cos = torch.randn(1, seq_len, 128, device=DEVICE, dtype=torch.float32)
+    fused_hunyuan_image3_rope2d(
+        qkv[:, : 32 * 128],
+        qkv[:, 32 * 128 : 40 * 128],
+        cos,
+        torch.randn_like(cos),
+        32,
+        8,
+        128,
+    )
+
+
 def _nomas_qk_norm_mrope(seq_len):
     x = _bf16(1, seq_len, 2, 128)
     mean = torch.rand(1, seq_len, 2, 1, device=DEVICE, dtype=torch.float32)
@@ -236,6 +252,7 @@ LAUNCHES = {
     "wan_dup_up3d_cl_cf": lambda n: _wan_dup_up3d_layouts(n, "cl", "cf"),
     "ltx2_split_rotary": _ltx2_split_rotary,
     "anima_rope_rotate_half_fp32": _anima_rope,
+    "hunyuan_image3_rope2d": _hunyuan_image3_rope2d,
     "nomas_qk_norm_mrope": _nomas_qk_norm_mrope,
 }
 

@@ -642,7 +642,16 @@ class HunYuanAttention(nn.Module):
     ):
         """Apply the 2D image RoPE (diffusion path) or the 1D text RoPE."""
         if custom_pos_emb is not None:
-            return self.image_rope2d_emb(q, k, hidden_states, custom_pos_emb)
+            return self.image_rope2d_emb(
+                q,
+                k,
+                hidden_states,
+                custom_pos_emb,
+                # CLA followers reuse the master K/V and pass an uninitialized
+                # placeholder k whose RoPE output is discarded; keep them eager
+                # so the bit-exact gate never verifies against that memory.
+                allow_fused=not self.is_cross_attention,
+            )
         return self.rotary_emb(positions, q, k)
 
     def forward(
