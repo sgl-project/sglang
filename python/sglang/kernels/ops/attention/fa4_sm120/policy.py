@@ -13,12 +13,33 @@ LOW_HD_DECODE_LONG_MIN_TILES_PER_CTA = 8
 LOW_HD_VERIFY_MAX_SEQLEN_Q = 32
 
 
+def use_direct_uniform_batch(
+    *,
+    batch_size: int,
+    paged_kv: bool,
+    has_cu_seqlens_q: bool,
+    has_seqused_q: bool,
+    total_q: int,
+    max_seqlen_q: int,
+    num_m_blocks: int,
+) -> bool:
+    return (
+        batch_size > 0
+        and paged_kv
+        and has_cu_seqlens_q
+        and not has_seqused_q
+        and 1 <= max_seqlen_q <= LOW_HD_VERIFY_MAX_SEQLEN_Q
+        and total_q == batch_size * max_seqlen_q
+        and num_m_blocks >= 1
+    )
+
+
 def is_low_hd_small_paged_query(
     *,
     head_dim: int,
     head_dim_v: int,
     paged_kv: bool,
-    seqlen_q: Optional[int],
+    seqlen_q: int | None,
 ) -> bool:
     return (
         paged_kv

@@ -401,7 +401,7 @@ class FlashAttentionBackend(AttentionBackend):
             )
         self._init_flash_attention_functions(device_capability)
         self.supports_output_gate = (
-            self.fa_impl_ver == 4 and device_capability[0] == 12 and not self.use_mla
+            self.fa_impl_ver == 4 and get_platform().is_sm120 and not self.use_mla
         )
 
         # Store head info for precomputing FA3 scheduler metadata
@@ -1981,18 +1981,18 @@ class FlashAttentionBackend(AttentionBackend):
 
     def _prepare_fa4_output_gate(
         self,
-        output_gate: Optional[torch.Tensor],
+        output_gate: torch.Tensor | None,
         *,
         q: torch.Tensor,
         layer: RadixAttention,
         ver: int,
         eligible: bool,
-    ) -> Optional[torch.Tensor]:
+    ) -> torch.Tensor | None:
         if output_gate is None or not eligible:
             return None
         if (
             ver != 4
-            or self.device_capability[0] != 12
+            or not get_platform().is_sm120
             or self.use_mla
             or not q.is_cuda
             or q.dtype != torch.bfloat16
@@ -2065,7 +2065,7 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias_compact_decode: bool = False,
         rel_bias_decode_epilogue=None,
         rel_bias_presheared: bool = False,
-        output_gate: Optional[torch.Tensor] = None,
+        output_gate: torch.Tensor | None = None,
     ):
         output_gate_applied = False
         use_image_mask = self.forward_metadata.image_token_ranges is not None and (
@@ -2868,7 +2868,7 @@ class FlashAttentionBackend(AttentionBackend):
         return_lse: bool = False,
         rel_bias_compact_decode: bool = False,
         rel_bias_decode_epilogue=None,
-        output_gate: Optional[torch.Tensor] = None,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         output_gate_applied = False
         if layer.window_anchor_at_start:

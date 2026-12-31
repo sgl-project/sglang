@@ -29,8 +29,8 @@ from sglang.kernels.ops.attention.fa4_sm120.policy import (
     LOW_HD_DECODE_LONG_MIN_TILES_PER_CTA,
     LOW_HD_DECODE_MAX_SPLITS,
     LOW_HD_DECODE_SHAPES,
-    LOW_HD_VERIFY_MAX_SEQLEN_Q,
     is_low_hd_paged_decode_tile,
+    use_direct_uniform_batch,
     visible_decode_seqlen_k,
 )
 from sglang.kernels.ops.attention.flash_attn.cute import fa_logging
@@ -72,8 +72,8 @@ def _output_gate_error(
     expected_shape: tuple[int, ...],
     dtype: torch.dtype,
     device: torch.device,
-    out: Optional[torch.Tensor] = None,
-) -> Optional[str]:
+    out: torch.Tensor | None = None,
+) -> str | None:
     if output_gate.requires_grad:
         return "output_gate is only supported for forward-only inference"
     if dtype not in (torch.float16, torch.bfloat16):
@@ -102,7 +102,7 @@ def is_valid_output_gate(
     expected_shape: tuple[int, ...],
     dtype: torch.dtype,
     device: torch.device,
-    out: Optional[torch.Tensor] = None,
+    out: torch.Tensor | None = None,
 ) -> bool:
     return (
         _output_gate_error(
@@ -122,7 +122,7 @@ def validate_output_gate(
     expected_shape: tuple[int, ...],
     dtype: torch.dtype,
     device: torch.device,
-    out: Optional[torch.Tensor] = None,
+    out: torch.Tensor | None = None,
 ) -> None:
     err = _output_gate_error(
         output_gate,
@@ -618,7 +618,7 @@ class Sm120ForwardPolicy:
             generic_heuristic=generic_heuristic,
         )
         is_split_kv = num_splits > 1
-        direct_uniform_batch = cls.use_direct_uniform_batch(
+        direct_uniform_batch = use_direct_uniform_batch(
             batch_size=batch_size,
             paged_kv=paged_kv,
             has_cu_seqlens_q=has_cu_seqlens_q,
@@ -895,27 +895,6 @@ class Sm120ForwardPolicy:
             window_size_right=window_size_right,
         )
         return max(0, (visible_seqlen_k + tile_n - 1) // tile_n)
-
-    @staticmethod
-    def use_direct_uniform_batch(
-        *,
-        batch_size: int,
-        paged_kv: bool,
-        has_cu_seqlens_q: bool,
-        has_seqused_q: bool,
-        total_q: int,
-        max_seqlen_q: int,
-        num_m_blocks: int,
-    ) -> bool:
-        return (
-            batch_size > 0
-            and paged_kv
-            and has_cu_seqlens_q
-            and not has_seqused_q
-            and 1 <= max_seqlen_q <= LOW_HD_VERIFY_MAX_SEQLEN_Q
-            and total_q == batch_size * max_seqlen_q
-            and num_m_blocks >= 1
-        )
 
     @staticmethod
     def use_paged_decode_split_qk_n(
@@ -1236,7 +1215,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
         learnable_sink: Optional[torch.Tensor],
         pack_gqa: Optional[bool],
         out: Optional[torch.Tensor],
-        output_gate: Optional[torch.Tensor] = None,
+        output_gate: torch.Tensor | None = None,
     ) -> Optional[tuple[torch.Tensor, None]]:
         if (
             not self.supports_arch(arch)
@@ -1375,7 +1354,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
         learnable_sink: Optional[torch.Tensor],
         pack_gqa: bool,
         requested_num_splits: int,
-        output_gate: Optional[torch.Tensor] = None,
+        output_gate: torch.Tensor | None = None,
     ) -> tuple:
         sink_signature = (
             None if learnable_sink is None else _tensor_signature(learnable_sink)
@@ -1550,7 +1529,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
         requested_num_splits: int,
         pack_gqa: Optional[bool],
         out: Optional[torch.Tensor],
-        output_gate: Optional[torch.Tensor] = None,
+        output_gate: torch.Tensor | None = None,
     ) -> Optional[tuple[torch.Tensor, None]]:
         if (
             not self.supports_arch(arch)
@@ -1725,7 +1704,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
         requested_num_splits: int,
         out_partial: Optional[torch.Tensor],
         lse_partial: Optional[torch.Tensor],
-        output_gate: Optional[torch.Tensor] = None,
+        output_gate: torch.Tensor | None = None,
     ) -> None:
         qhead_per_kvhead = q.shape[1] // k.shape[-2]
         effective_q_rows = max_seqlen_q * (qhead_per_kvhead if pack_gqa else 1)
