@@ -88,6 +88,104 @@ class TestSmallMRouterGfx950(CustomTestCase):
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(gids, ids) and torch.equal(gw, w))
 
+    def test_non_finite_logits_match_unfused_path(self):
+        from sglang.kernels.ops.moe import smallm_router_gfx950 as R
+        from sglang.srt.layers.moe import topk as topk_mod
+
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        if not topk_mod._use_aiter or arch != "gfx950":
+            self.skipTest("needs SGLANG_USE_AITER=1 (set by AMD CI) and gfx950")
+        inf, nan = float("inf"), float("nan")
+        torch.manual_seed(0)
+        logits = self._ints(17, 512, bound=64).float() / 16
+        logits[1, 7] = inf
+        logits[2, [3, 400]] = inf
+        logits[3, 9] = nan
+        logits[4, [0, 100]] = torch.tensor([nan, inf], device="cuda")
+        logits[5, 11] = -inf
+        logits[6, 3:] = -inf
+        logits[7, 5:] = nan
+        logits[8] = nan
+        logits[9] = -inf
+        # 0 and 16 are the finite controls on each side of the 16-row cap
+        logits[10:16] = logits[1:7].flip(1)
+        # finite bf16 operands: x[m] reads gate columns m and m + 1280 with weight 2, so 2 * 2^127 overflows to
+        # +Inf and +Inf - Inf gives NaN
+        big = 2.0**127
+        wg = torch.zeros(512, 2560, device="cuda", dtype=torch.bfloat16)
+        wg[:, :17] = torch.nan_to_num(
+            logits / 2, nan=big, posinf=big, neginf=-big
+        ).T.bfloat16()
+        wg[:, 1280:1297] = torch.where(logits.isnan(), -big, 0.0).T.bfloat16()
+        rows = torch.arange(17, device="cuda")
+        x = torch.zeros(17, 2560, device="cuda", dtype=torch.bfloat16)
+        x[rows, rows] = x[rows, rows + 1280] = 2
+        self.assertTrue(bool(wg.isfinite().all()))
+        gate = torch.nn.functional.linear(x, wg)
+        torch.testing.assert_close(gate, logits.bfloat16(), equal_nan=True)
+
+        cfg = topk_mod.TopKConfig(top_k=10, renormalize=True)
+        ref = topk_mod.select_experts(x, gate, cfg)
+
+        def dense(ids, weights):
+            out = torch.zeros(ids.shape[0], 512, device="cuda")
+            return out.scatter_add_(1, ids.long(), weights.float())
+
+        ws = torch.zeros(1, 2560, device="cuda", dtype=torch.bfloat16)
+        self.assertFalse(R.smallm_router_supported(x))
+        for tok in (1, 2, 16):
+            for first in range(0, 17 - tok, tok):
+                part = slice(first, first + tok)
+                w, ids = R.smallm_router(x[part].contiguous(), wg, ws, 0.5)
+                w, ids = w[:, :10], ids[:, :10]
+                msg = f"tok={tok} first={first}"
+                self.assertTrue(bool(((ids >= 0) & (ids < 512)).all()), msg)
+                # experts of weight 0 may differ
+                torch.testing.assert_close(
+                    dense(ids, w),
+                    dense(ref.topk_ids[part], ref.topk_weights[part]),
+                    atol=1e-5,
+                    rtol=1e-5,
+                    msg=msg,
+                )
+
+    def test_qwen_routing_inputs(self):
+        """Expert dispatch (--ep-dispatch-algorithm fake too) and padded rows need the unfused path."""
+        from sglang.kernels.ops.moe import smallm_router_gfx950 as R
+        from sglang.srt.layers.moe import topk as topk_mod
+        from sglang.srt.models.qwen2_moe import _smallm_router_topk_output
+
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        if arch != "gfx950":
+            self.skipTest(f"hidden 2560 takes the unfused path on {arch}")
+        wg, ws = self._ints(512, 2560, bound=1) / 64, self._ints(1, 2560, bound=1) / 64
+        pad = []
+        block = SimpleNamespace(
+            _smallm_router_ok=True,
+            gate=SimpleNamespace(weight=wg),
+            shared_expert_gate=SimpleNamespace(weight=ws),
+            layer_id=0,
+            _shared_expert_scale=lambda: 0.5,
+            topk=SimpleNamespace(
+                topk_config=topk_mod.TopKConfig(top_k=10),
+                routing_inputs=lambda: topk_mod.resolve_routing_inputs(
+                    layer_id=0, is_draft=False, num_token_non_padded=pad[0]
+                ),
+            ),
+        )
+        fake = SimpleNamespace(ep_dispatch_algorithm="fake")
+        n = torch.tensor(1, dtype=torch.int32, device="cuda")
+        for tok in (1, 16, 17):
+            x = self._ints(tok, 2560, bound=2)
+            for info, bound in ((None, None), (fake, None), (None, n)):
+                pad[:] = [bound]
+                with mock.patch.object(
+                    topk_mod.ExpertLocationDispatchInfo, "init_new", return_value=info
+                ):
+                    out = _smallm_router_topk_output(block, x)
+                fused = info is None and bound is None and tok <= R._HIDDEN[2560][3]
+                self.assertEqual(out is not None, fused, f"tok={tok} info={info}")
+
     def test_glm_router(self):
         from sglang.kernels.ops.moe import smallm_router_gfx950 as R
 

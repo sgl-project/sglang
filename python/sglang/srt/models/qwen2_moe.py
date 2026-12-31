@@ -366,6 +366,9 @@ def _smallm_router_topk_output(block, hidden_states):
         or is_in_tc_piecewise_cuda_graph()
     ):
         return None
+    # The router neither masks padded rows nor applies expert dispatch ("fake" included).
+    if any(v is not None for v in block.topk.routing_inputs()):
+        return None
     out = smallm_router(hidden_states, gw, sw, block._shared_expert_scale())
     if out is None:
         return None

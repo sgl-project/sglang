@@ -34,6 +34,12 @@ __device__ __forceinline__ float key_value(uint32_t key) {
     const uint32_t k = key >> 16;
     return __uint_as_float(((k & 0x8000u) ? (k & 0x7fffu) : (~k & 0xffffu)) << 16);
 }
+// exp(v - vmax) for a row with NaN or an infinite max, as aiter's topk_gating: NaN weighs 0, and so does every
+// logit unless one is above -Inf; each logit equal to the max weighs 1
+__device__ __forceinline__ float non_finite_exp(float v, float vmax) {
+    if (!(vmax > -INFINITY) || v != v) return 0.f;
+    return v == vmax ? 1.f : __expf(v - vmax);
+}
 __device__ __forceinline__ float dot8(u32x4 w, u32x4 x, float acc) {
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
@@ -171,12 +177,19 @@ __device__ __forceinline__ void router_body(const Args& a) {
                 lm = max(lm, key[j]);
             }
         }
-        const float vmax = key_value(top);
+        const float vmax = key_value(top), vk = key_value(mine);
         float se = 0.f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) se += __expf(v[j] - vmax);
         se = wave_sum(se);
-        const float act = lane < TOPK ? __expf(key_value(mine) - vmax) / se : 0.f;
+        float act = lane < TOPK ? __expf(vk - vmax) / se : 0.f;
+        if (__builtin_expect(!(se < INFINITY), 0)) {
+            se = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) se += non_finite_exp(v[j], vmax);
+            se = wave_sum(se);
+            act = lane < TOPK && se > 0.f ? non_finite_exp(vk, vmax) / se : 0.f;
+        }
         float rsum = wave_sum(act);
         rsum = rsum > 0.f ? rsum : 1.f;
         if (lane < TOPK) {
