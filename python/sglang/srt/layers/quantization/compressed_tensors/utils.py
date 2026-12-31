@@ -2,14 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import re
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, List, Mapping, Optional
 
 from compressed_tensors import CompressionFormat
 from torch.nn import Module
 
-from sglang.srt.layers.quantization.utils import _FALLBACK_FUSED_SHARDS
+from sglang.srt.layers.quantization.utils import (
+    _FALLBACK_FUSED_SHARDS,
+)
+from sglang.srt.layers.quantization.utils import (
+    is_equal_or_regex_match as _is_equal_or_regex_match,
+)
 
 
 def is_activation_quantization_format(format: str) -> bool:
@@ -116,7 +120,7 @@ def check_equal_or_regex_match(layer_name: str, targets: Iterable[str]) -> bool:
 
 def find_matched_target(
     layer_name: Optional[str],
-    module: Module,
+    module: Module | type[Module],
     targets: Iterable[str],
     fused_mapping: Mapping[str, List[str]] = MappingProxyType({}),
     scheme_key: Optional[Callable[[str], Any]] = None,
@@ -139,7 +143,7 @@ def find_matched_target(
         successful. A successful match returns the first component target
 
     :param layer_name: layer name
-    :param module: torch.nn.Module
+    :param module: module instance, or its class before construction
     :param targets: list of targets to match the layer against
     :param fused_mapping: map from fused layer names to its components
     :param scheme_key: target -> what the loader builds from it; when given,
@@ -153,7 +157,11 @@ def find_matched_target(
 
     matched_target = (
         _find_first_match(layer_name, targets)
-        or _find_first_match(module.__class__.__name__, targets, True)
+        or _find_first_match(
+            module.__name__ if isinstance(module, type) else module.__class__.__name__,
+            targets,
+            True,
+        )
         or _match_fused_layer(
             layer_name=layer_name,
             target_layers=targets,
@@ -188,27 +196,6 @@ def _find_first_match(
         if _is_equal_or_regex_match(value, target, check_contains=check_contains):
             return target
     return None
-
-
-def _is_equal_or_regex_match(
-    value: str, target: str, check_contains: bool = False
-) -> bool:
-    """
-    Checks whether a value is exactly equal or a regex match for target
-    if target starts with 're:'. If check_contains is set to True,
-    additionally checks if the target string is contained within the value.
-    """
-
-    if target.startswith("re:"):
-        pattern = target[3:]
-        if re.match(pattern, value):
-            return True
-    elif check_contains:
-        if target.lower() in value.lower():
-            return True
-    elif target == value:
-        return True
-    return False
 
 
 def _match_fused_layer(

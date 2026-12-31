@@ -13,6 +13,7 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
 from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -718,6 +719,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         self._need_mamba_verify_commit = False
+        self._commit_attention_state = None
+        self._commit_after_verify = self._commit_target_mamba_states_after_verify
 
         self._observers = DsparkStepObservers(
             planner=self._verify_planner,
@@ -926,6 +929,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "DSpark prefill target-hidden projection runs before "
                 "sequence-parallel gather."
             )
+        verify_backend = self.model_runner.attn_backend.resolve(
+            ForwardMode.TARGET_VERIFY
+        )
+        self._commit_attention_state = verify_backend.commit_verify_state
+        self._commit_after_verify = (
+            self._commit_target_states_after_verify
+            if self._commit_attention_state is not None
+            else self._commit_target_mamba_states_after_verify
+        )
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -1177,16 +1189,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> GenerationBatchResult:
         if batch.forward_mode.is_idle():
+            metrics = None
             if get_parallel().attn_dp_enabled:
                 # Idle DP ranks still run the target to join its MoE collectives.
                 # On the last PP stage that forward consumes the previous stage's
                 # relay, so hand the received proxy through instead of dropping it.
-                self.target_worker.forward_batch_generation(
+                metrics = self.target_worker.forward_batch_generation(
                     batch,
                     pp_proxy_tensors=pp_proxy_tensors,
                     capture_hidden_mode=CaptureHiddenMode.FULL,
-                )
-            return self._decode_idle_result(on_publish=on_publish)
+                ).expert_distribution_metrics
+            return self._decode_idle_result(
+                on_publish=on_publish, expert_distribution_metrics=metrics
+            )
 
         # Placing the draft KV reads scheduler-shared tables, which prefill
         # read-done releases once the target forward's own reads end.
@@ -1290,6 +1305,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         *,
         on_publish,
+        expert_distribution_metrics: Optional[ExpertDistributionMetrics],
     ) -> GenerationBatchResult:
         next_draft_input = make_next_draft_input(
             bonus_tokens=torch.empty((0,), device=self.device, dtype=torch.int64),
@@ -1306,6 +1322,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             can_run_cuda_graph=False,
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=next_draft_input.new_seq_lens,
+            expert_distribution_metrics=expert_distribution_metrics,
         )
 
     def _vp_verify_needs_full_logits(
@@ -1429,6 +1446,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         if batch.forward_mode.is_idle():
             self._observers.note_idle_decode_step()
+            metrics = None
             if get_parallel().attn_dp_enabled:
                 if self._draft_requires_dp_sync:
                     self._proposer.run_idle_participation(batch)
@@ -1436,7 +1454,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     coordination_plan.apply(
                         batch, "target", rank, local_only=target_local_only
                     )
-                self._verify_executor.run_idle_participation(
+                metrics = self._verify_executor.run_idle_participation(
                     batch=batch,
                     idle_layout=self._idle_verify_ragged_layout(batch),
                     draft_sampler=self._draft_sampler,
@@ -1447,7 +1465,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                     sharded_accept=self._sharded_accept,
                     vp_shard=self._vp_shard,
                 )
-            return self._decode_idle_result(on_publish=on_publish)
+            return self._decode_idle_result(
+                on_publish=on_publish, expert_distribution_metrics=metrics
+            )
 
         batch.seq_lens.record_stream(
             torch.get_device_module(self.device).current_stream()
@@ -1714,7 +1734,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             else:
                 on_publish(accept.new_seq_lens)
 
-        self._commit_target_mamba_states_after_verify(
+        self._commit_after_verify(
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
@@ -1785,6 +1805,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             next_draft_input=next_draft_input,
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
+            expert_distribution_metrics=target_verify.expert_distribution_metrics,
         )
 
     def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
@@ -1910,6 +1931,27 @@ class DSparkWorkerV2(BaseSpecWorker):
                 aligns,
             )
         return ShardVerify(processor=processor, row_align=aligns[parallel.tp_rank])
+
+    def _commit_target_states_after_verify(
+        self,
+        *,
+        batch: ScheduleBatch,
+        seq_lens_pre_verify: torch.Tensor,
+        seq_lens_post_verify: torch.Tensor,
+        accept_lens: torch.Tensor,
+    ) -> None:
+        self._commit_target_mamba_states_after_verify(
+            batch=batch,
+            seq_lens_pre_verify=seq_lens_pre_verify,
+            seq_lens_post_verify=seq_lens_post_verify,
+            accept_lens=accept_lens,
+        )
+        # Keep both commits on the scheduler stream, including attention-only models.
+        self._commit_attention_state(
+            req_pool_indices=batch.req_pool_indices,
+            prefix_lens=seq_lens_pre_verify,
+            commit_lens=accept_lens,
+        )
 
     def _commit_target_mamba_states_after_verify(
         self,

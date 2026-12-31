@@ -126,6 +126,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
+    resolve_expert_param_name,
     sharded_weight_loader,
 )
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
@@ -166,6 +167,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_model,
     get_parallel,
+    get_platform,
     get_spec,
     linear_attn_parallel_group,
     linear_attn_tp_size,
@@ -1867,6 +1869,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
     }
     fall_back_to_pt_during_load = False
 
+    @classmethod
+    def _get_weights_mapper(
+        cls, quant_config: Optional[QuantizationConfig]
+    ) -> WeightsMapper:
+        if (
+            is_npu()
+            and getattr(quant_config, "requested_kv_cache_dtype", None) == "hif8"
+        ):
+            from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_hif8_per_tensor import (
+                HIF8_MLA_SCALE_MAPPER,
+            )
+
+            return cls.hf_to_sglang_mapper | HIF8_MLA_SCALE_MAPPER
+        return cls.hf_to_sglang_mapper
+
     def get_hidden_dim(self, module_name: str, layer_idx: int):
         if self.config.is_kda_layer(layer_idx):
             linear = self.config.linear_attn_config
@@ -2331,7 +2348,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
-        weights = Glm5NextForConditionalGeneration.hf_to_sglang_mapper.apply(weights)
+        mapper = Glm5NextForConditionalGeneration._get_weights_mapper(self.quant_config)
+        weights = mapper.apply(weights)
         if is_nextn:
             if hasattr(self.config, "num_nextn_predict_layers"):
                 num_nextn_layers = self.config.num_nextn_predict_layers
@@ -2497,6 +2515,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     is_expert_weight = True
                     name = name.replace(weight_name, param_name)
                     name = maybe_map_fp8_block_scale_name(name)
+                    if get_platform().is_sail and get_moe_a2a_backend().is_megamoe():
+                        name = resolve_expert_param_name(name, params_dict) or name
                     if name not in params_dict:
                         continue
                     param = params_dict[name]
