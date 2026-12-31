@@ -39,8 +39,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
 )
 from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     MixedPrecisionConfig,
-    parse_precision_rules,
     quant_sub_configs,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.precision_rules import (
+    parse_precision_rules,
 )
 from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     GGUFRuntimeLayout,

@@ -23,6 +23,7 @@ import ctypes
 import logging
 import sys
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -308,7 +309,9 @@ def bootstrap_stage_role(server_args: ServerArgsPayload) -> None:
 
 
 def bootstrap_http_server_process(
-    server_args: ServerArgsPayload, worker_pids: tuple[int, ...] = ()
+    server_args: ServerArgsPayload,
+    worker_pids: tuple[int, ...] = (),
+    defer_pipeline_import: bool = False,
 ) -> None:
     from sglang.multimodal_gen.runtime.utils.process import (
         defer_full_gc_for_imports,
@@ -330,8 +333,10 @@ def bootstrap_http_server_process(
         load_plugins()
         apply_plugin_hooks()
 
+        from sglang.multimodal_gen import registry
         from sglang.multimodal_gen.runtime.entrypoints import launch_server
 
         materialized = server_args.materialize()
 
-    launch_server.launch_http_server_only(materialized, worker_pids=worker_pids)
+    with registry.defer_pipeline_import() if defer_pipeline_import else nullcontext():
+        launch_server.launch_http_server_only(materialized, worker_pids=worker_pids)

@@ -13,11 +13,15 @@ from sglang.multimodal_gen.runtime.entrypoints.openai import common_api
 
 
 @pytest.mark.parametrize(
-    "name, class_name",
-    [("CustomPipeline", "CustomPipeline"), ("AnimaModularPipeline", "AnimaPipeline")],
+    "name, class_name, explicit",
+    [
+        ("CustomPipeline", "CustomPipeline", True),
+        ("AnimaModularPipeline", "AnimaPipeline", True),
+        ("AnimaModularPipeline", "AnimaPipeline", False),
+    ],
 )
 def test_explicit_pipeline_discovery_does_not_require_diffusers_index(
-    monkeypatch, name, class_name
+    monkeypatch, name, class_name, explicit
 ):
     class CustomPipeline:
         pipeline_name = "CustomPipeline"
@@ -27,7 +31,7 @@ def test_explicit_pipeline_discovery_does_not_require_diffusers_index(
 
     args = SimpleNamespace(
         model_path="/models/custom/dit.safetensors",
-        pipeline_class_name=name,
+        pipeline_class_name=name if explicit else None,
         pipeline_config=MultiConfig(task_type=ModelTaskType.T2V),
         num_gpus=1,
         served_model_name="custom",
@@ -35,15 +39,16 @@ def test_explicit_pipeline_discovery_does_not_require_diffusers_index(
         model_id=None,
     )
 
-    def unexpected_lookup(*args, **kwargs):
-        raise AssertionError(
+    def lookup(*args, **kwargs):
+        assert not explicit, (
             "Explicit pipeline must bypass Diffusers model_index lookup"
         )
+        return registry.ModelInfo(None, MultiConfig, name)
 
     def unexpected_import(module_name):
         raise AssertionError(f"A request handler must not import {module_name}")
 
-    monkeypatch.setattr(common_api, "get_model_info", unexpected_lookup)
+    monkeypatch.setattr(common_api, "get_model_info", lookup)
     monkeypatch.setattr(
         registry, "_PIPELINE_REGISTRY", {"CustomPipeline": CustomPipeline}
     )

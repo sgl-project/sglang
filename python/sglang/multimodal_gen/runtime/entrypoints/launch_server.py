@@ -15,6 +15,10 @@ from typing import TYPE_CHECKING
 
 import uvicorn
 
+from sglang.multimodal_gen.registry import (
+    defer_pipeline_import,
+    is_pipeline_import_deferred,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import ShutdownReq
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
@@ -204,7 +208,7 @@ def _report_preload(preload: Callable[[], None], writer: Connection) -> None:
     with writer, suppress(OSError):
         try:
             preload()
-        except Exception:
+        except BaseException:
             writer.send({"status": "error", "error": traceback.format_exc()})
         else:
             writer.send({"status": "ready"})
@@ -223,13 +227,11 @@ def _start_scheduler_processes(
     Each rank starts on its GPU's NUMA node (``numa_node``, or the node NVML
     reports), so its CPU work runs on local cores from the first import.
     """
-    from sglang.multimodal_gen.registry import is_pipeline_import_deferred
-
     context = mp.get_context("spawn")
     processes = []
     pending = {}
     # workers resolve the model the way this process did
-    defer_pipeline_import = is_pipeline_import_deferred()
+    import_deferred = is_pipeline_import_deferred()
     with ExitStack() as pipes:
         try:
             # all ranks must start before any waits for NCCL initialization
@@ -243,7 +245,7 @@ def _start_scheduler_processes(
                     server_args,
                     writer,
                     (ulysses_peer_devices or {}).get(local_rank, ()),
-                    defer_pipeline_import,
+                    import_deferred,
                 )
                 process = context.Process(
                     target=bootstrap_scheduler_process,
@@ -277,7 +279,7 @@ def _start_scheduler_processes(
                     if handle in sentinels:
                         process = sentinels[handle]
                         process.join()
-                        if defer_pipeline_import:
+                        if import_deferred:
                             _raise_if_pipeline_import_failed(process)
                         raise RuntimeError(
                             f"{process.name} exited during initialization "
@@ -288,7 +290,7 @@ def _start_scheduler_processes(
                     try:
                         data = reader.recv()
                     except EOFError as error:
-                        if defer_pipeline_import:
+                        if import_deferred:
                             # An exiting worker closes its pipe before its sentinel.
                             process.join(_WORKER_JOIN_TIMEOUT_S)
                             _raise_if_pipeline_import_failed(process)
@@ -298,7 +300,8 @@ def _start_scheduler_processes(
                         ) from error
                     if data["status"] != "ready":
                         raise RuntimeError(
-                            f"{process.name} failed to initialize: {data}"
+                            f"{process.name} failed to initialize: "
+                            f"{data.get('error', data)}"
                         )
                     reader.close()
         except BaseException:
@@ -391,7 +394,11 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
             logger.info("Launch FastAPI server in another process because of webui.")
             http_server_process = mp.get_context("spawn").Process(
                 target=bootstrap_http_server_process,
-                args=(server_args_payload, tuple(p.pid for p in processes)),
+                args=(
+                    server_args_payload,
+                    tuple(p.pid for p in processes),
+                    is_pipeline_import_deferred(),
+                ),
                 name="sglang-diffusion-webui",
                 daemon=True,
             )
@@ -856,8 +863,6 @@ def launch_by_pipeline_name(
     imported here, which falls back to Diffusers under ``--backend auto``, or
     reports why the model cannot be served.
     """
-    from sglang.multimodal_gen.registry import defer_pipeline_import
-
     environ = set(os.environ)
     # variables that resolving for the native pipeline set, such as auto-tune's
     # PYTORCH_CUDA_ALLOC_CONF

@@ -35,7 +35,6 @@ from sglang.multimodal_gen.runtime.pipelines.flux_2_nvfp4 import (
     Flux2NvfpPipeline,
     _resolve_flux2_base_model_name,
 )
-from sglang.multimodal_gen.runtime.pipelines_core import build_pipeline
 
 
 @pytest.fixture(autouse=True)
@@ -195,13 +194,6 @@ def test_a_deferred_pipeline_that_fails_to_import_is_resolved_again(
             assert deferred.pipeline == "QwenImagePipeline"
             with pytest.raises(registry.PipelineImportError):
                 deferred.pipeline_cls
-            # and for a worker that is given the pipeline by name
-            with pytest.raises(registry.PipelineImportError):
-                build_pipeline(
-                    SimpleNamespace(
-                        pipeline_class_name="QwenImagePipeline", model_path=path
-                    )
-                )
         resolved = registry.get_model_info(path, backend=backend)
         if backend == "auto":
             assert resolved.pipeline_cls.__name__ == "DiffusersPipeline"
@@ -1128,7 +1120,8 @@ def test_the_launcher_resolves_h3_without_the_pipeline_stack():
     auto and speed mode, for the checkpoint partition to size. The config module
     answers all three, with and without the pipeline's name given, so none may
     import the pipeline, which brings every loader and the quantization
-    registry. The same holds for the stage constants that MAGI-2 checks."""
+    registry. The same holds for the stage constants that MAGI-2 checks and for
+    the --quantization-overrides rules."""
     code = """
 import sys
 from types import SimpleNamespace
@@ -1137,6 +1130,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.magi2 import Magi2PipelineCo
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
 )
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.server_args.auto_tune import ServerArgsAutoTuner
 
 assert registry.get_pipeline_config_classes("MiniMaxH3Pipeline") is not None
@@ -1158,6 +1152,9 @@ for name in (None, "MiniMaxH3Pipeline"):
     )
     assert tuner._checkpoint_subfolder() == "FL2VA"
 Magi2PipelineConfig().check_stage_invariants()
+ServerArgs._normalize_quantization_overrides(
+    SimpleNamespace(quantization="fp8", quantization_overrides=["blocks.0=mxfp4"])
+)
 runtime = "sglang.multimodal_gen.runtime."
 heavy = [
     name

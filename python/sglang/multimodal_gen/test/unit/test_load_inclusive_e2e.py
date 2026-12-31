@@ -191,6 +191,8 @@ def test_server_load_clock_excludes_warmup(
     ):
         assert ulysses_peer_devices == {}
         assert numa_node is None
+        # The HTTP stack loads beside the workers.
+        assert preload is not None
         restored_args = payload.materialize()
         assert isinstance(restored_args, ServerArgs)
         assert restored_args.num_gpus == workers

@@ -4022,7 +4022,7 @@ class ServerArgs(DisaggServerArgsMixin):
         from sglang.multimodal_gen.runtime.layers.quantization import (
             MIXED_PRECISION_FORMATS,
         )
-        from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+        from sglang.multimodal_gen.runtime.layers.quantization.precision_rules import (
             parse_precision_rules,
         )
 
