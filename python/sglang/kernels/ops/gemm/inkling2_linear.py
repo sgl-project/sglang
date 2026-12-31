@@ -242,8 +242,33 @@ def _launch_k_group_partials(
     return partials
 
 
+def _is_sm100() -> bool:
+    arch = current_arch()
+    return arch.is_sm(10, 0) or arch.is_sm(10, 3)
+
+
+def _sm100_backend():
+    from sglang.kernels.ops.gemm import inkling2_linear_sm100
+
+    return inkling2_linear_sm100
+
+
+def can_use_sm100_direct_k_groups(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    if not x.is_cuda or not _is_sm100():
+        return False
+    return _sm100_backend().can_use_sm100_direct_k_groups(x, weight)
+
+
+def linear_k_groups_sm100(flat: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return _sm100_backend().linear_k_groups_sm100(flat, weight)
+
+
 def linear_k_group_partials(flat, weight, block_k=256, num_stages=3):
     """Per-1024-wide-K-group partial products of _linear_k_groups, shape (groups, m, n)."""
+    if block_k == 256 and num_stages == 3 and flat.is_cuda and _is_sm100():
+        backend = _sm100_backend()
+        if backend.can_use_sm100_k_group_partials(flat, weight):
+            return backend.linear_k_group_partials_sm100(flat, weight)
     groups = triton.cdiv(weight.shape[1], 1024)
     partials = torch.empty(
         (groups, flat.shape[0], weight.shape[0]),
@@ -348,6 +373,13 @@ def linear(
         return out.view(*x.shape[:-1], weight.shape[0])
     if uses_k_groups(x, weight):
         flat = x.reshape(-1, x.shape[-1])
+        if bias is None and out_dtype == torch.float32 and flat.is_cuda and _is_sm100():
+            backend = _sm100_backend()
+            if backend.can_use_sm100_direct_k_groups(
+                flat, weight, min_tokens=backend._SM100_LINEAR_DIRECT_MIN_TOKENS
+            ):
+                out = backend.linear_k_groups_sm100(flat, weight)
+                return out.view(*x.shape[:-1], weight.shape[0])
         out = torch.empty(
             (flat.shape[0], weight.shape[0]), device=x.device, dtype=out_dtype
         )
