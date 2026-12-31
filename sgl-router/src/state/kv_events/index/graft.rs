@@ -7,8 +7,10 @@ use tracing::{debug, info, warn};
 
 use super::fallback::{fail_rank, resolve_gap};
 use super::probe::PendingProof;
-use super::{apply_batch, PumpState};
+use super::{apply_batch, apply_events, LateJoin, ObligationBatch, PumpState, STREAM_ORIGIN_SEQ};
 use crate::state::kv_events::bootstrap::{BootstrapState, RankOutcome, VettedSnapshot};
+use crate::state::kv_events::subscriber::SnapshotStep;
+use crate::state::kv_events::tally::EventTally;
 use crate::state::kv_events::tree::KvWorkerId;
 use crate::state::kv_events::wire::KvEventBatch;
 
@@ -32,6 +34,62 @@ pub(super) fn still_owed(st: &PumpState<'_>, rank: &KvWorkerId, epoch: u64) -> b
     st.bootstrap.epoch_of(rank) == Some(epoch)
         && st.live_workers.lock().contains(rank)
         && st.bootstrap.state_of(rank) == Some(BootstrapState::Pending)
+}
+
+/// Load the engine's snapshot beside the rank's state and swap it in, or leave the rank to its peers.
+/// It needs no splice proof: the subscriber adds the later live batches before the swap.
+pub(super) fn apply_engine_snapshot(
+    st: &PumpState<'_>,
+    held: &mut HashMap<KvWorkerId, VecDeque<(i64, KvEventBatch)>>,
+    awaiting_splice_proof: &mut HashMap<KvWorkerId, PendingProof>,
+    rank: &KvWorkerId,
+    step: SnapshotStep,
+) {
+    let pending = st.bootstrap.state_of(rank) == Some(BootstrapState::Pending);
+    match step {
+        SnapshotStep::Start => return st.tree.discard_loaded(rank),
+        SnapshotStep::Batch(batch) => {
+            // `st.tally` counts the live stream only.
+            return apply_events(st.tree, &EventTally::new(), &rank.loading(), &batch);
+        }
+        SnapshotStep::Swap(cursor) => {
+            // A slow engine can answer after its peers did.
+            let untallied = awaiting_splice_proof.remove(rank).is_some() || pending;
+            held.remove(rank);
+            st.tree.swap_loaded(rank);
+            st.cursors.lock().remove(rank);
+            // Cursor -1: the engine has published nothing yet.
+            if cursor >= STREAM_ORIGIN_SEQ {
+                st.cursors.lock().insert(rank.clone(), cursor);
+            }
+            st.bootstrap.set(rank, BootstrapState::Recovered);
+            if untallied {
+                st.bootstrap
+                    .record_rank_outcome(RankOutcome::EngineSnapshot);
+            }
+        }
+        SnapshotStep::None => st.tree.discard_loaded(rank),
+    }
+    // Live batches can settle a rank before the first answer to its request,
+    // and `BootstrapTracker::seed_gate_open` still waits for one verdict then.
+    let owed = pending || st.bootstrap.sweep_result_counts().is_empty();
+    // `None` without peer bootstrap.
+    let Some(epoch) = st.bootstrap.epoch_of(rank).filter(|_| owed) else {
+        return;
+    };
+    // Also after a success: no sweep runs then,
+    // but `BootstrapTracker::seed_gate_open` waits for the coordinator's verdict.
+    let batch = ObligationBatch {
+        obligations: vec![(rank.clone(), epoch)],
+        holding_since: Instant::now(),
+        late_join: LateJoin::Refused,
+    };
+    if let Err(e) = st.bootstrap_tx.try_send(batch) {
+        warn!(worker = ?rank, "kv-bootstrap: could not queue a rank for its peers ({e})");
+        if pending {
+            fail_rank(st, held, rank, false, RankOutcome::Abandoned);
+        }
+    }
 }
 
 /// Graft a vetted snapshot, seed cursors, then release held batches.

@@ -254,7 +254,8 @@ impl HashTree {
                         continue;
                     };
                     carriers.clear();
-                    carriers.extend(node.workers.iter().map(|(w, tiers)| {
+                    let settled = node.workers.iter().filter(|(w, _)| !w.is_loading());
+                    carriers.extend(settled.map(|(w, tiers)| {
                         let idx = match worker_index.get(w) {
                             Some(&idx) => idx,
                             None => {

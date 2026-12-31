@@ -221,11 +221,13 @@ pub enum RankOutcome {
     /// The rank's first held batch was its publisher's first batch ever, so its
     /// history is complete without a snapshot and none was grafted.
     FromOrigin,
+    /// No peer was needed: the engine itself gave the rank's whole state.
+    EngineSnapshot,
 }
 
 impl RankOutcome {
     /// Every variant, so the metrics surface can emit a zero row per label.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Warm,
         Self::Gap,
         Self::WarmUnwitnessed,
@@ -235,6 +237,7 @@ impl RankOutcome {
         Self::PublisherReset,
         Self::TreeRejected,
         Self::FromOrigin,
+        Self::EngineSnapshot,
     ];
 
     pub fn as_label(self) -> &'static str {
@@ -248,6 +251,7 @@ impl RankOutcome {
             Self::PublisherReset => "publisher_reset",
             Self::TreeRejected => "tree_rejected",
             Self::FromOrigin => "from_origin",
+            Self::EngineSnapshot => "engine_snapshot",
         }
     }
 }

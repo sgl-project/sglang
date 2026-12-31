@@ -793,6 +793,7 @@ async fn add_worker_rejects_block_size_mismatch() {
         load_port_base: None,
         load_topic: None,
         replay_port_base: None,
+        snapshot_port_base: None,
         block_size: 128,
         dp_size: 1,
         is_bigram: false,
@@ -827,6 +828,7 @@ async fn add_worker_seeds_oracle_with_first_block_size() {
         load_port_base: None,
         load_topic: None,
         replay_port_base: None,
+        snapshot_port_base: None,
         block_size: 64,
         dp_size: 0,
         is_bigram: false,
@@ -853,6 +855,7 @@ async fn add_worker_seeds_bigram_flag_from_event_config() {
         load_port_base: None,
         load_topic: None,
         replay_port_base: None,
+        snapshot_port_base: None,
         block_size: 64,
         dp_size: 0,
         is_bigram: true,
@@ -881,6 +884,7 @@ async fn metadata_only_mode_keeps_the_load_subscriber() {
         load_port_base: Some(30410),
         load_topic: Some("load".into()),
         replay_port_base: None,
+        snapshot_port_base: None,
         block_size: 64,
         dp_size: 2,
         is_bigram: true,
@@ -912,6 +916,7 @@ async fn remove_worker_clears_engine_load() {
         load_port_base: Some(59223),
         load_topic: Some("load".into()),
         replay_port_base: None,
+        snapshot_port_base: None,
         block_size: 64,
         dp_size: 1,
         is_bigram: false,
@@ -967,6 +972,7 @@ async fn remove_worker_clears_every_rank_before_returning() {
         load_port_base: None,
         load_topic: None,
         replay_port_base: None,
+        snapshot_port_base: None,
         block_size: 64,
         dp_size: 2,
         is_bigram: false,
@@ -1080,6 +1086,7 @@ async fn partial_multinode_rank_endpoints_suppress_engine_load_aggregate() {
         load_port_base: Some(59720),
         load_topic: Some("load".into()),
         replay_port_base: None,
+        snapshot_port_base: None,
         block_size: 64,
         dp_size: 2,
         is_bigram: false,
@@ -1135,6 +1142,7 @@ async fn decode_worker_skips_oracle_and_kv_but_keeps_load_stream() {
         load_port_base: Some(30510),
         load_topic: Some("load".into()),
         replay_port_base: None,
+        snapshot_port_base: None,
         block_size: 128,
         dp_size: 1,
         is_bigram: true,
@@ -1164,6 +1172,7 @@ async fn decode_worker_skips_oracle_and_kv_but_keeps_load_stream() {
         load_port_base: None,
         load_topic: None,
         replay_port_base: None,
+        snapshot_port_base: None,
         block_size: 128,
         dp_size: 1,
         is_bigram: true,
@@ -1183,6 +1192,7 @@ async fn decode_worker_skips_oracle_and_kv_but_keeps_load_stream() {
         load_port_base: None,
         load_topic: None,
         replay_port_base: None,
+        snapshot_port_base: None,
         block_size: 64,
         dp_size: 1,
         is_bigram: false,
@@ -1195,4 +1205,218 @@ async fn decode_worker_skips_oracle_and_kv_but_keeps_load_stream() {
     assert_eq!(index.block_size_oracle().hash_config(), Some((64, false)));
     assert_eq!(index.known_worker_count(), 2);
     index.shutdown().await;
+}
+
+/// Live batches go on while the engine is asked, so its first batch can settle a rank;
+/// readiness then still needs the coordinator to hear of the rank.
+#[tokio::test]
+async fn pump_reports_a_rank_settled_before_its_engine_answered() {
+    let id = worker_id("http://w1", 0);
+    let tracker = pending_tracker(std::slice::from_ref(&id));
+    let mut h = spawn_pump_with_bootstrap(std::slice::from_ref(&id), tracker.clone());
+    let live = WorkerEvent::Batch {
+        worker: id.clone(),
+        seq: 0,
+        batch: KvEventBatch {
+            ts: 0.0,
+            events: vec![],
+            attn_dp_rank: None,
+        },
+    };
+    h.tx.send(live).await.unwrap();
+    let (worker, state) = (id.clone(), SnapshotStep::None);
+    h.tx.send(WorkerEvent::EngineSnapshot { worker, state })
+        .await
+        .unwrap();
+    drop(h.tx);
+    drop(h.ctrl_tx);
+    h.pump.await.unwrap();
+    assert_eq!(tracker.state_of(&id), Some(BootstrapState::Recovered));
+    let reported = h.bootstrap_rx.try_recv().expect("reported");
+    assert_eq!(reported.obligations[0].0, id);
+}
+
+mod late_start {
+    use axum::{routing::get, Json, Router};
+    use bytes::Bytes;
+    use serde_json::{json, Value};
+    use zeromq::{Endpoint, PubSocket, RouterSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
+
+    use super::*;
+    use crate::state::kv_events::tree::SnapshotNode;
+
+    /// An engine that cached blocks 11 and 22 before the router started,
+    /// and a sibling router whose tree has only block 99 for it.
+    struct LateStart {
+        url: String,
+        peer: String,
+        peer_queries: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        publisher: PubSocket,
+        tasks: [JoinHandle<()>; 2],
+    }
+
+    const SILENT: u32 = u32::MAX;
+
+    impl LateStart {
+        /// `fields` as one msgpack array, with the publisher id inserted at `id_at`.
+        fn pack(fields: &[Value], id_at: usize) -> Bytes {
+            let mut buf = Vec::new();
+            rmp::encode::write_array_len(&mut buf, fields.len() as u32 + 1).unwrap();
+            for i in 0..=fields.len() {
+                if i == id_at {
+                    rmp::encode::write_bin(&mut buf, &[7; 16]).unwrap();
+                }
+                if let Some(field) = fields.get(i) {
+                    rmp_serde::encode::write(&mut buf, field).unwrap();
+                }
+            }
+            buf.into()
+        }
+
+        fn store(hash: i64, parent: Option<i64>) -> Value {
+            json!({
+                "type": "BlockStored", "block_hashes": [hash], "parent_block_hash": parent,
+                "token_ids": [1, 2], "block_size": 2, "lora_id": null,
+            })
+        }
+
+        fn batch_of(event: Value) -> Bytes {
+            Self::pack(&[json!(0.0), json!([event]), json!(0)], 3)
+        }
+
+        /// `status` is the engine's `SnapshotStatus` for the one request it answers, or [`SILENT`].
+        async fn new(status: u32) -> Self {
+            let mut publisher = PubSocket::new();
+            let Endpoint::Tcp(_, port) = publisher.bind("tcp://127.0.0.1:0").await.unwrap() else {
+                panic!("tcp endpoint");
+            };
+            let mut snapshots = RouterSocket::new();
+            let Endpoint::Tcp(_, snapshot_port) =
+                snapshots.bind("tcp://127.0.0.1:0").await.unwrap()
+            else {
+                panic!("tcp endpoint");
+            };
+            let engine = tokio::spawn(async move {
+                let request = snapshots.recv().await.unwrap();
+                assert_eq!(request.get(2).unwrap().as_ref(), b"snapshot");
+                if status == SILENT {
+                    std::future::pending::<()>().await;
+                }
+                for (index, hash, parent) in [(0, 11, None), (1, 22, Some(11))] {
+                    let header = [1, status, 7, index, 2].map(|n| json!(n));
+                    let mut reply = ZmqMessage::from(request.get(0).unwrap().clone());
+                    reply.push_back(Bytes::new());
+                    reply.push_back(Self::pack(&[&header[..], &[json!("")]].concat(), 5));
+                    reply.push_back(Self::batch_of(Self::store(hash, parent)));
+                    snapshots.send(reply).await.unwrap();
+                }
+                std::future::pending::<()>().await;
+            });
+
+            let info = json!({"kv_events": {
+                "publisher": "zmq", "endpoint_host": "127.0.0.1", "endpoint_port_base": port,
+                "snapshot_endpoint_port_base": snapshot_port, "topic": "", "block_size": 2,
+                "dp_size": 1,
+            }});
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().route("/server_info", get(move || async move { Json(info) }));
+            let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let mut sibling = witness_snapshot(&[(&url, 0, 7)]);
+            (sibling.block_size, sibling.producer_ready) = (2, true);
+            sibling.nodes = vec![SnapshotNode {
+                parent: None,
+                block_hash: 99,
+                workers: vec![0],
+                tiers: vec![],
+            }];
+            let (peer, peer_queries) = serve_snapshot_sequence(vec![sibling]).await;
+            Self {
+                url,
+                peer,
+                peer_queries,
+                publisher,
+                tasks: [engine, http],
+            }
+        }
+
+        /// Adds the engine to `index`, publishes batches 7 and 8,
+        /// and returns how deep `[11, 22]`, `[33]` and `[99]` then match on it.
+        async fn join(&mut self, index: &KvEventIndex) -> [usize; 3] {
+            index.add_worker(&self.url, None).await;
+            // The PUB socket drops what it sends before the subscription reaches it.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Both snapshots have cursor 7, so they include the first of these.
+            let removed = json!({"type": "BlockRemoved", "block_hashes": [55]});
+            for (seq, event) in [(7i64, removed), (8, Self::store(33, None))] {
+                let mut live = ZmqMessage::from(Bytes::new());
+                live.push_back(Bytes::copy_from_slice(&seq.to_be_bytes()));
+                live.push_back(Self::batch_of(event));
+                self.publisher.send(live).await.unwrap();
+            }
+            let tree = index.tree();
+            for _ in 0..50 {
+                if !tree.prefix_depths(None, &[33]).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            [&[11, 22][..], &[33], &[99]].map(|chain| {
+                let depths = tree.prefix_depths(None, chain);
+                depths.get(&worker_id(&self.url, 0)).copied().unwrap_or(0)
+            })
+        }
+    }
+
+    impl Drop for LateStart {
+        fn drop(&mut self) {
+            self.tasks.iter().for_each(JoinHandle::abort);
+        }
+    }
+
+    /// A router that starts after the engine cached blocks takes them from the engine's snapshot,
+    /// then follows the live stream from the batch after its cursor.
+    #[tokio::test]
+    async fn engine_snapshot_seeds_a_router_that_starts_late() {
+        let index = KvEventIndex::new();
+        let mut late = LateStart::new(0).await;
+        assert_eq!(late.join(&index).await, [2, 1, 0]);
+        index.shutdown().await;
+    }
+
+    /// Live batches reach the tree while the engine leaves a snapshot request unanswered.
+    #[tokio::test]
+    async fn live_batches_do_not_wait_for_the_engine_snapshot() {
+        let index = KvEventIndex::new();
+        let mut late = LateStart::new(SILENT).await;
+        assert_eq!(late.join(&index).await, [0, 1, 0]);
+        index.shutdown().await;
+    }
+
+    /// With peer bootstrap on, a rank takes its engine's snapshot and asks no sibling;
+    /// siblings, whose trees can have holes, are for an engine with no snapshot to give.
+    #[tokio::test]
+    async fn engine_snapshot_comes_before_peers() {
+        for (status, blocks, asks_peer) in [(0, [2, 1, 0], false), (1, [0, 1, 1], true)] {
+            let tracker = Arc::new(BootstrapTracker::new_with_opts(
+                Duration::from_secs(3600),
+                Duration::from_secs(60),
+                true,
+            ));
+            let index = KvEventIndex::new_with_bootstrap(
+                reqwest::Client::new(),
+                BlockSizeOracle::new(),
+                Arc::clone(&tracker),
+            );
+            let mut late = LateStart::new(status).await;
+            index.peers().replace(vec![late.peer.clone()]);
+            assert_eq!(late.join(&index).await, blocks, "engine status {status}");
+            let asked = !late.peer_queries.lock().unwrap().is_empty();
+            assert_eq!(asked, asks_peer, "engine status {status}");
+            // The tracker has `seed_required` on, so this also needs a sweep verdict.
+            assert!(tracker.admit_ready(), "engine status {status}");
+            index.shutdown().await;
+        }
+    }
 }
