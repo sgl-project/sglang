@@ -53,7 +53,7 @@ ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
 ARG SGLANG_TAG=main
 
-ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post11
+ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post13
 
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
@@ -144,17 +144,15 @@ RUN set -eux; \
 
 ### Install MemFabric
 RUN set -eux; \
-    case "$DEVICE_TYPE" in \
+    case "${DEVICE_TYPE}" in \
       950) MF_SOC_VERSION="A5" ;; \
       a3)  MF_SOC_VERSION="A3" ;; \
-      *)   echo "Unsupported DEVICE_TYPE for mfcli kernel install: $DEVICE_TYPE" >&2; \
+      *)   echo "Unsupported DEVICE_TYPE for mfcli kernel install: ${DEVICE_TYPE}" >&2; \
            exit 1 ;; \
     esac; \
-    ${PIP_INSTALL} \
-        "memfabric-hybrid==1.5.0.dev20261214" \
-        -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
+    ${PIP_INSTALL} "memfabric-hybrid==1.5.0"; \
     command -v mfcli; \
-    TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "$MF_SOC_VERSION"
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "${MF_SOC_VERSION}"
 
 RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
 
