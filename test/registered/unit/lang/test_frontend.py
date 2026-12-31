@@ -19,6 +19,7 @@ import httpx
 import sglang as sgl
 from sglang.lang.backend import openai as openai_backend
 from sglang.lang.backend.anthropic import Anthropic
+from sglang.lang.backend.base_backend import BaseBackend
 from sglang.lang.backend.runtime_endpoint import Runtime, RuntimeEndpoint
 from sglang.lang.interpreter import StreamExecutor
 from sglang.lang.ir import SglSamplingParams
@@ -83,6 +84,62 @@ class TestRuntimeEndpointJoin(_StubServerTestCase):
 
         self.assertIsNone(state.error())
         self.assertEqual(state.text(), "A[0][1]")
+
+
+class _CannedBackend(BaseBackend):
+    """Answers each gen with the next of the given outputs."""
+
+    def __init__(self, *outputs):
+        super().__init__()
+        self.outputs = iter(outputs)
+
+    def generate(self, s, sampling_params):
+        return next(self.outputs), {}
+
+
+class TestSeparateReasoningText(CustomTestCase):
+    """separate_reasoning removes the reasoning from the text and nothing else."""
+
+    def _run(self, program, *outputs):
+        state = sgl.function(program).run(backend=_CannedBackend(*outputs))
+        self.assertIsNone(state.error())
+        return state
+
+    def test_text_before_the_gen_in_the_same_turn_is_kept(self):
+        def program(s):
+            s += sgl.user("2+2?")
+            s += sgl.assistant(
+                "Answer: " + sgl.separate_reasoning(sgl.gen("a"), model_type="qwen3")
+            )
+
+        state = self._run(program, "<think>add</think>4")
+
+        self.assertEqual(state.text(), "USER:2+2?\nASSISTANT:Answer: 4\n")
+        self.assertEqual(state.messages()[-1]["content"], "Answer: 4")
+        self.assertEqual(state["a_reasoning_content"], "add")
+
+    def test_raw_prompt_without_roles(self):
+        def program(s):
+            s += "Q: 2+2?\nA: "
+            s += sgl.separate_reasoning(sgl.gen("a"), model_type="qwen3")
+
+        state = self._run(program, "<think>add</think>4")
+
+        self.assertEqual(state.text(), "Q: 2+2?\nA: 4")
+
+    def test_every_gen_of_an_expression_is_separated(self):
+        def program(s):
+            s += sgl.assistant(
+                sgl.separate_reasoning(
+                    sgl.gen("a") + ", then " + sgl.gen("b"), model_type="qwen3"
+                )
+            )
+
+        state = self._run(program, "<think>r1</think>one", "<think>r2</think>two")
+
+        self.assertEqual(state.text(), "ASSISTANT:one, then two\n")
+        self.assertEqual((state["a"], state["a_reasoning_content"]), ("one", "r1"))
+        self.assertEqual((state["b"], state["b_reasoning_content"]), ("two", "r2"))
 
 
 class TestRuntimeStartProfile(_StubServerTestCase):
