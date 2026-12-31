@@ -37,10 +37,10 @@ Replace `<secret>` below with your [HuggingFace access token](https://huggingfac
 ```bash Command
 # Clone the SGLang repository
 git clone https://github.com/sgl-project/sglang.git
-cd sglang/docker
+cd sglang
 
 # Build the docker image
-docker build -t sglang-cpu:latest -f xeon.Dockerfile .
+docker build -t sglang-cpu:latest -f docker/xeon.Dockerfile .
 
 # Initiate a docker container
 docker run \

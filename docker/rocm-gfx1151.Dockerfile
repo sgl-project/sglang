@@ -169,4 +169,7 @@ RUN git clone --recursive ${AITER_REPO} /sgl-workspace/aiter \
 ENV SGLANG_USE_AITER=0
 
 WORKDIR /sgl-workspace/sglang
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["/bin/bash"]
