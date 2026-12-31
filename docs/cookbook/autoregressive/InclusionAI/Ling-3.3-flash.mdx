@@ -13,11 +13,11 @@ capabilities: [vlm, mllm, video-understanding, moe, reasoning, tool-calling]
 Ling-3.3-flash accepts text, images and video and generates text. It activates 25B of its 564B parameters per token. Choose a single-node layout with enough GPU memory for the weights and KV cache.
 
 - **FP8 (about 567 GB)** — 4× GB300 or B300 (288 GB each), or 8× B200 (192 GB) or H200 (141 GB). Standard and DSpark decoding are verified on 4× GB300.
-- **MXFP4 (about 288.6 GiB / 310 GB)** — 2× GB300 or B300 (288 GB each), or 4× B300, B200 or H200. We verified standard and DSpark decoding on 2× and 4× B300 using a source build. GB300, B200 and H200 remain unverified for MXFP4.
+- **MXFP4 (about 288.6 GiB / 310 GB)** — 2× GB300 or B300 (288 GB each), or 4× B300, B200 or H200. We verified standard and DSpark decoding on **2× B300 (TP2)**, 4× B300 (TP4) and **4× H200 (TP4)** using source builds. GB300 and B200 remain unverified for MXFP4.
 
 **Precision.** MXFP4 stores routed experts as FP4 E2M1 weights with one E8M0 scale per 32 weights. Dense layers, shared experts and quantized attention projections retain 128 × 128 block FP8.
 
-**Before launch**, reserve disk space for the selected weights, about **12.9 GB extra for DSpark** if enabled, and room for the image and JIT cache. Check checkpoint access and set `HF_TOKEN` in your shell if required. The native context is configured for **1M tokens**. The longest input measured on B300 with MXFP4 was **32K tokens**.
+**Before launch**, reserve disk space for the selected weights, about **12.9 GB extra for DSpark** if enabled, and room for the image and JIT cache. Check checkpoint access and set `HF_TOKEN` in your shell if required. The native context is configured for **1M tokens**. The longest input measured on B300 and H200 with MXFP4 was **32K tokens**.
 
 <a id="install" />
 
@@ -25,7 +25,7 @@ Ling-3.3-flash accepts text, images and video and generates text. It activates 2
 
 Use a Linux host with NVIDIA drivers and the [NVIDIA Container Toolkit](/docs/get-started/install#method-3-using-docker). The `lmsysorg/sglang:ling-3.3-flash` image supports [FP8](https://github.com/sgl-project/sglang/pull/62981) and [MXFP4](https://github.com/sgl-project/sglang/pull/63559) on `linux/amd64` and `linux/arm64`.
 
-For a source build, use `transformers==5.19.0` to match the B300 measurements. With `5.24.0.dev0`, the multimodal processor failed during warmup.
+For a source build, use `transformers==5.19.0` to match the B300 and H200 measurements. With `5.24.0.dev0`, the multimodal processor failed during warmup.
 
 - **FP8 target** — `inclusionAI/Ling-3.3-flash`
 - **MXFP4 target** — `inclusionAI/Ling-3.3-flash-mxfp4`
@@ -292,6 +292,40 @@ Each cell shows median time to first token (TTFT) and median time per output tok
 </Accordion>
 
 **Functional checks.** All four configurations passed thinking on and off, streaming, tool use and image recognition checks. Both standard runs retrieved the requested value from uncached 16K and 32K inputs.
+
+### H200 MXFP4 benchmarks
+
+On 4× H200 (TP4), we measured a source build of SGLang `7097e20d9fc` with [#63559](https://github.com/sgl-project/sglang/pull/63559) (`e807fc13d71`), `transformers==5.19.0` and `flashinfer==0.7.7`. The `lmsysorg/sglang:ling-3.3-flash` image includes this fix. FlashInfer selected SM90 CUTLASS W4A16 automatically. It pads the per-rank expert width from 320 to 384.
+
+**GSM8K.** Both modes used all 1,319 questions with `enable_thinking=false` and the same scoring and generation settings as the [B300 runs](#b300-mxfp4-benchmarks).
+
+<table style={{width: "100%", textAlign: "right"}}>
+  <thead><tr><th style={{textAlign: "left"}}>Configuration</th><th>Correct</th><th>Accuracy</th><th>Stop rate</th></tr></thead>
+  <tbody>
+    <tr><td style={{textAlign: "left"}}>TP4 standard</td><td>1,268/1,319</td><td>96.13%</td><td>99.09%</td></tr>
+    <tr><td style={{textAlign: "left"}}>TP4 DSpark</td><td>1,267/1,319</td><td>96.06%</td><td>99.32%</td></tr>
+  </tbody>
+</table>
+
+**DSpark acceptance length.** Across six real code and math prompts, DSpark averaged **4.39 tokens per verification**, weighted by the number of verification steps per request.
+
+**Throughput.** Each cell shows **aggregate output tok/s** followed by **total (input + output) tok/s per GPU**. Each mode ran one `sglang.benchmark.server_traffic --flush-cache` sweep with 512 output tokens per request and N = 2 × C timed requests per point (two at concurrency 1).
+
+<table style={{width: "100%", textAlign: "right"}}>
+  <thead><tr><th>Input</th><th>Clients</th><th>TP4 standard</th><th>TP4 DSpark</th></tr></thead>
+  <tbody>
+    <tr><td>1K</td><td>1</td><td>91.557 / 68.668</td><td>160.386 / 120.289</td></tr>
+    <tr><td>1K</td><td>8</td><td>476.039 / 357.030</td><td>626.562 / 469.921</td></tr>
+    <tr><td>1K</td><td>16</td><td>728.836 / 546.627</td><td>932.889 / 699.667</td></tr>
+    <tr><td>1K</td><td>32</td><td>1105.828 / 829.371</td><td>960.830 / 720.623</td></tr>
+    <tr><td>8K</td><td>1</td><td>87.260 / 370.856</td><td>240.986 / 1024.188</td></tr>
+    <tr><td>8K</td><td>4</td><td>236.784 / 1006.332</td><td>381.907 / 1623.103</td></tr>
+    <tr><td>32K</td><td>1</td><td>70.254 / 1141.635</td><td>147.507 / 2396.990</td></tr>
+    <tr><td>32K</td><td>4</td><td>148.047 / 2405.767</td><td>210.914 / 3427.360</td></tr>
+  </tbody>
+</table>
+
+DSpark increased output throughput at seven of eight points. With 1K input tokens and 32 clients, DSpark reached its `max_running_requests=16` limit and queued the remaining requests. Median time to first token including queueing was 8.13 seconds with DSpark and 1.54 seconds with standard decoding.
 
 For repeated prefixes, see [HiCache](#hicache). To run prefill and decode on separate hosts, see [disaggregated serving](#prefill-and-decode-disaggregation).
 

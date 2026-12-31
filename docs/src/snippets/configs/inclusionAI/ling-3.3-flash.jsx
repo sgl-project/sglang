@@ -217,7 +217,7 @@ sgl-eval run gsm8k \\
     { hw: "gb300", quant: "mxfp4", tp: 2, verified: false },
     { hw: "b300", quant: "mxfp4", tp: 2, verified: true },
     { hw: "b200", quant: "mxfp4", tp: 4, verified: false },
-    { hw: "h200", quant: "mxfp4", tp: 4, verified: false },
+    { hw: "h200", quant: "mxfp4", tp: 4, verified: true },
   ].map(({ hw, quant, tp, ...cell }) => ({
     match: { hw, quant },
     nnodes: 1, env: [],

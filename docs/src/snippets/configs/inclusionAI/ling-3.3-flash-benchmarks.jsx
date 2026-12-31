@@ -52,10 +52,10 @@ export const benchmarks = [
     ],
     accuracy: { gsm8k_pct: 96.51, stop_rate_pct: 99.77 },
   },
-  // B300 TP2 rows are [input tokens, concurrency, P50 TTFT, P50 TPOT, total tokens/s/GPU].
+  // MXFP4 rows are [input tokens, concurrency, P50 TTFT, P50 TPOT, total tokens/s/GPU].
   ...[
     {
-      spec: "off",
+      hw: "b300", spec: "off",
       accuracy: { gsm8k_pct: 95.91, stop_rate_pct: 99.01 },
       notes: "2× B300 TP2, standard. GSM8K had 1,306 stops and 13 length cutoffs. At concurrency 4, aggregate output was 329.321 tok/s at 8K and 227.062 tok/s at 32K.",
       rows: [
@@ -70,7 +70,7 @@ export const benchmarks = [
       ],
     },
     {
-      spec: "dspark",
+      hw: "b300", spec: "dspark",
       accuracy: { gsm8k_pct: 96.51, stop_rate_pct: 99.24 },
       notes: "2× B300 TP2, DSpark. GSM8K had 1,309 stops and 10 length cutoffs. Verify-weighted acceptance length was 4.25 tokens on six code and math prompts. At concurrency 4, aggregate output was 567.279 tok/s at 8K and 366.988 tok/s at 32K.",
       rows: [
@@ -84,12 +84,46 @@ export const benchmarks = [
         [32768, 4, 2902.372, 5.1011, 11927.115],
       ],
     },
-  ].map(({ spec, accuracy, notes, rows }) => ({
-    match: { hw: "b300", quant: "mxfp4", spec },
-    sglang_version: "7097e20d9fc",
+    {
+      hw: "h200", spec: "off",
+      accuracy: { gsm8k_pct: 96.13, stop_rate_pct: 99.09 },
+      notes: "4× H200 TP4, standard. GSM8K had 1,307 stops and 12 length cutoffs. At concurrency 4, aggregate output was 236.784 tok/s at 8K and 148.047 tok/s at 32K.",
+      rows: [
+        [1024, 1, 225.236, 10.4881, 68.668],
+        [1024, 8, 724.214, 15.3978, 357.030],
+        [1024, 16, 1028.020, 19.9171, 546.627],
+        [1024, 32, 1539.503, 25.9358, 829.371],
+        [8192, 1, 485.852, 10.5175, 370.856],
+        [8192, 4, 1571.858, 13.8338, 1006.332],
+        [32768, 1, 1903.202, 10.5236, 1141.635],
+        [32768, 4, 5118.428, 17.0316, 2405.767],
+      ],
+    },
+    {
+      hw: "h200", spec: "dspark",
+      accuracy: { gsm8k_pct: 96.06, stop_rate_pct: 99.32 },
+      notes: "4× H200 TP4, DSpark. GSM8K had 1,310 stops and 9 length cutoffs. Verify-weighted acceptance length was 4.39 tokens on six code and math prompts. At concurrency 4, aggregate output was 381.907 tok/s at 8K and 210.914 tok/s at 32K. At concurrency 32, DSpark saturated max_running_requests=16, so TTFT includes queueing.",
+      rows: [
+        [1024, 1, 244.020, 5.7525, 120.289],
+        [1024, 8, 724.654, 10.7597, 469.921],
+        [1024, 16, 790.133, 14.2075, 699.667],
+        [1024, 32, 8125.328, 14.3169, 720.623],
+        [8192, 1, 517.698, 3.1225, 1024.188],
+        [8192, 4, 696.426, 8.8569, 1623.103],
+        [32768, 1, 1915.878, 3.0277, 2396.990],
+        [32768, 4, 5142.745, 8.9146, 3427.360],
+      ],
+    },
+  ].map(({ hw, spec, accuracy, notes, rows }) => ({
+    match: { hw, quant: "mxfp4", spec },
+    sglang_version: hw === "h200" ? "e807fc13d71" : "7097e20d9fc",
     latencyPercentile: "P50",
-    notes: "The lmsysorg/sglang:ling-3.3-flash image uses nightly-dev-20261231-53c6433b with [sgl-project/sglang#63559](https://github.com/sgl-project/sglang/pull/63559). We measured a source build of SGLang 7097e20d9fc with the same MXFP4 changes, transformers==5.19.0 and --bf16-gemm-backend torch on B300 (SM103). One sglang.benchmark.server_traffic --flush-cache sweep per layout and mode, N = 2 × C (two timed requests at C = 1). All 1,319 GSM8K questions used enable_thinking=false. " +
-      notes + " Throughput per GPU includes input and output. See [B300 measurements](#b300-mxfp4-benchmarks).",
+    notes: "The lmsysorg/sglang:ling-3.3-flash image uses nightly-dev-20261231-53c6433b with [sgl-project/sglang#63559](https://github.com/sgl-project/sglang/pull/63559). " +
+      (hw === "h200"
+        ? "We measured SGLang 7097e20d9fc plus #63559 (e807fc13d71) from source with transformers==5.19.0 and flashinfer==0.7.7. SM90 CUTLASS W4A16 pads the per-rank expert width from 320 to 384."
+        : "We measured a source build of SGLang 7097e20d9fc with the same MXFP4 changes, transformers==5.19.0 and --bf16-gemm-backend torch on B300 (SM103).") +
+      " One sglang.benchmark.server_traffic --flush-cache sweep per layout and mode, N = 2 × C (two timed requests at C = 1). All 1,319 GSM8K questions used enable_thinking=false. " +
+      notes + ` Throughput per GPU includes input and output. See [${hw.toUpperCase()} measurements](#${hw}-mxfp4-benchmarks).`,
     speed: rows.map(([isl, max_concurrency, ttft_ms, tpot_ms, tokens_per_sec_per_gpu]) => ({
       workload: { dataset: "Travel prompts", isl, osl: 512, max_concurrency, num_prompts: 2 * max_concurrency },
       ttft_ms, tpot_ms, tokens_per_sec_per_gpu,
