@@ -2404,7 +2404,6 @@ def deinterleave_w13(weight: torch.Tensor, *, up_first: bool = False) -> torch.T
 
 
 _HUMMING_NVFP4_A16_COMPUTE_CONFIG = '{"use_f16_accum":false,"gemm_type":"dense"}'
-_HUMMING_NVFP4_SUPPORTED_SMS = frozenset({(9, 0), (10, 0), (10, 3), (12, 0), (12, 1)})
 _HUMMING_NVFP4_RAW_LOAD_FORMATS = frozenset(
     {
         "auto",
@@ -2417,17 +2416,6 @@ _HUMMING_NVFP4_RAW_LOAD_FORMATS = frozenset(
         "dummy",
     }
 )
-
-
-@lru_cache(maxsize=1)
-def _import_humming_nvfp4():
-    try:
-        from humming import ops as humming_ops
-        from humming.layer import HummingInputSchema, HummingMethod
-        from humming.schema.modelopt import ModeloptNvfp4WeightSchema
-    except ImportError:
-        return None
-    return HummingMethod, HummingInputSchema, ModeloptNvfp4WeightSchema, humming_ops
 
 
 def _humming_nvfp4_a16_gemm_fake(
@@ -2455,9 +2443,10 @@ def _humming_nvfp4_a16_gemm(
     compute_config: str,
     out_features: int,
 ) -> torch.Tensor:
+    from humming import ops as humming_ops
+
     if not inputs.is_contiguous() or inputs.data_ptr() % 16 != 0:
         inputs = inputs.clone(memory_format=torch.contiguous_format)
-    humming_ops = _import_humming_nvfp4()[3]
     out = humming_ops.humming_gemm(
         layer_config=layer_config,
         compute_config=compute_config,
@@ -2486,8 +2475,10 @@ def _dense_tensor(tensor: torch.Tensor) -> torch.Tensor:
 def _can_use_humming_nvfp4_a16(
     layer: torch.nn.Module, quant_config: ModelOptFp4Config
 ) -> bool:
+    platform = get_platform()
     if (
-        not is_cuda()
+        not platform.is_sm120
+        or platform.device_sm != 120
         or not layer.weight.is_cuda
         or quant_config.is_awq
         or layer.params_dtype not in (torch.float16, torch.bfloat16)
@@ -2495,8 +2486,6 @@ def _can_use_humming_nvfp4_a16(
         or layer.output_size_per_partition % 8 != 0
         or is_batch_invariant_mode_enabled()
     ):
-        return False
-    if get_device_capability(layer.weight.device) not in _HUMMING_NVFP4_SUPPORTED_SMS:
         return False
 
     ctx = get_context()
@@ -2528,8 +2517,10 @@ def _can_use_humming_nvfp4_a16(
     return True
 
 
-def _prepare_humming_nvfp4_a16(layer: torch.nn.Module, humming) -> None:
-    HummingMethod, HummingInputSchema, ModeloptNvfp4WeightSchema, _ = humming
+def _prepare_humming_nvfp4_a16(layer: torch.nn.Module) -> None:
+    from humming.layer import HummingInputSchema, HummingMethod
+    from humming.schema.modelopt import ModeloptNvfp4WeightSchema
+
     device = layer.weight.device
     tensors = {
         "weight": layer.weight.data,
@@ -2690,10 +2681,8 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         layer.quant_config = self.quant_config
 
         if equal_scales and _can_use_humming_nvfp4_a16(layer, self.quant_config):
-            humming = _import_humming_nvfp4()
-            if humming is not None:
-                _prepare_humming_nvfp4_a16(layer, humming)
-                return
+            _prepare_humming_nvfp4_a16(layer)
+            return
 
         if not equal_scales:
             logger.warning(

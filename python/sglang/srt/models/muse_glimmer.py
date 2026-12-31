@@ -194,7 +194,7 @@ _QKVG_RAW_LOAD_FORMATS = frozenset(
 )
 
 
-def _can_pack_qkvg(quant_config: Optional[QuantizationConfig], prefix: str) -> bool:
+def _can_pack_qkvg(quant_config: QuantizationConfig | None, prefix: str) -> bool:
     lora = get_lora()
     if lora.enable_lora or lora.lora_paths:
         return False
@@ -278,7 +278,7 @@ class MuseGlimmerAttention(nn.Module):
                 "projections: sharded_state and remote export expect separate "
                 "q/k/v/output_gate projections."
             )
-            self._derived_weight_cache_error = (
+            self.qkvg_proj._derived_weight_cache_error = (
                 "Online weight updates are not supported for packed W4A16 "
                 "NVFP4 QKVG projections: repacked weights cannot be restored in place."
             )
@@ -374,7 +374,7 @@ class MuseGlimmerAttention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
 
-    def finalize_qkvg(self) -> Optional[bool]:
+    def finalize_qkvg(self) -> bool | None:
         packed = self.qkvg_proj
         if packed is None or self._qkvg_finalized:
             return None
@@ -509,7 +509,7 @@ class MuseGlimmerDecoderLayer(nn.Module):
         residual: torch.Tensor,
         forward_batch: ForwardBatch,
         next_norm: RMSNorm,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         attn = self.self_attn(positions, normed, forward_batch)
         mlp_input, residual = self.sandwich_residual_norm(
             attn,
@@ -1187,7 +1187,7 @@ class MuseGlimmerForCausalLM(nn.Module):
                 f"Incomplete packed QKVG weights for Muse Glimmer: {missing}"
             )
 
-    def _normalize_weight_name(self, name: str) -> Optional[str]:
+    def _normalize_weight_name(self, name: str) -> str | None:
         # SGLang derives RoPE itself; the checkpoint ships a cached freqs buffer.
         if "rotary_emb.freqs" in name or "rotary_emb.inv_freq" in name:
             return None
@@ -1199,14 +1199,13 @@ class MuseGlimmerForCausalLM(nn.Module):
             return _vendor_weight_name(name)
         return name
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         from sglang.srt.layers.quantization.modelopt_quant import (
             ModelOptNvFp4A16LinearMethod,
         )
 
         qkvg_attns = {}
-        post_processed_qkvg: set[str] = set()
-        post_processed_shards: set[str] = set()
+        post_processed: set[str] = set()
         for i, layer in enumerate(self.model.layers):
             attn = layer.self_attn
             attn_prefix = f"model.layers.{i}.self_attn"
@@ -1217,7 +1216,10 @@ class MuseGlimmerForCausalLM(nn.Module):
                     "weight_scale_2" not in attn.qkvg_proj._parameters
                     or attn.qkvg_proj.weight.dtype != torch.uint8
                 ):
-                    post_processed_qkvg.add(qkvg_name)
+                    post_processed.add(qkvg_name)
+                    post_processed.update(
+                        f"{attn_prefix}.{name}" for name in _QKVG_SHARDS
+                    )
             elif attn.unfused_qkv:
                 for shard_name in _QKVG_SHARDS:
                     shard = attn._modules.get(shard_name)
@@ -1229,30 +1231,7 @@ class MuseGlimmerForCausalLM(nn.Module):
                             or shard.weight.dtype != torch.uint8
                         )
                     ):
-                        post_processed_shards.add(f"{attn_prefix}.{shard_name}")
-
-        if post_processed_qkvg or post_processed_shards:
-            weights = list(weights)
-            for raw_name, _ in weights:
-                name = self._normalize_weight_name(raw_name)
-                if name is None or name.endswith((".k_scale", ".v_scale")):
-                    continue
-                module_name = name.rsplit(".", 1)[0]
-                if (
-                    module_name in post_processed_qkvg
-                    or module_name in post_processed_shards
-                ):
-                    raise RuntimeError(
-                        f"Cannot reload post-processed W4A16 NVFP4 attention weight {name}"
-                    )
-                for shard_name in _QKVG_SHARDS:
-                    if f".{shard_name}." not in name:
-                        continue
-                    mapped = name.replace(f".{shard_name}.", ".qkvg_proj.")
-                    if mapped.rsplit(".", 1)[0] in post_processed_qkvg:
-                        raise RuntimeError(
-                            f"Cannot reload post-processed W4A16 NVFP4 attention weight {name}"
-                        )
+                        post_processed.add(f"{attn_prefix}.{shard_name}")
 
         has_packed_qkvg = bool(qkvg_attns)
         stacked_params_mapping = [
@@ -1288,6 +1267,10 @@ class MuseGlimmerForCausalLM(nn.Module):
                 if remapped is None:
                     continue
                 name = remapped
+            elif post_processed and name.rsplit(".", 1)[0] in post_processed:
+                raise RuntimeError(
+                    f"Cannot reload post-processed W4A16 NVFP4 attention weight {name}"
+                )
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if param_name == "qkvg_proj":

@@ -2407,16 +2407,21 @@ def should_apply_lm_head_quant_method(lm_head, quant_method) -> bool:
                 "input_size_per_partition",
                 "output_size_per_partition",
             ),
-        ) or _has_lm_head_runtime_attrs(
-            lm_head,
-            (
-                "humming_metas",
-                "weight_scale",
-                "weight_scale_2",
-                "locks",
-                "input_size_per_partition",
-                "output_size_per_partition",
-            ),
+        ) or (
+            _has_lm_head_runtime_attrs(
+                lm_head,
+                (
+                    "_humming_layer_config",
+                    "_humming_compute_config",
+                    "weight_scale",
+                    "weight_scale_2",
+                    "locks",
+                    "input_size_per_partition",
+                    "output_size_per_partition",
+                ),
+            )
+            and lm_head._humming_layer_config is not None
+            and lm_head._humming_compute_config is not None
         )
     if method_name == "ModelOptFp8LinearMethod":
         return (
