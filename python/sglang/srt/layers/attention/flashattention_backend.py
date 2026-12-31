@@ -2603,7 +2603,7 @@ class FlashAttentionBackend(AttentionBackend):
                     )
                 )
             else:
-                q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
                 # Only the SM120 FA4 verify policy plans on max_seqlen_k; the FA3
                 # wrapper does not take the argument.
                 if forward_max_seqlen_k is not None:
@@ -3129,9 +3129,7 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size = (-1, -1)
                     pa_swa_active = True
 
-                q_reshaped = q.contiguous().view(
-                    -1, layer.tp_q_head_num, layer.head_dim
-                )
+                q_reshaped = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
 
                 # Default: single-token self-attention
                 # The precomputed FA3 metadata assumes causal, full-context attention.
@@ -3154,7 +3152,7 @@ class FlashAttentionBackend(AttentionBackend):
 
                     result = rel_bias_decode_epilogue(
                         *rel_bias_partials(
-                            q_reshaped,
+                            q_reshaped.contiguous(),
                             key_cache,
                             value_cache,
                             page_table,
