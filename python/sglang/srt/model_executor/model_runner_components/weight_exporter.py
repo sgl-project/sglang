@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import init_custom_process_group
 from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
@@ -47,6 +48,15 @@ class WeightExporter:
         group_name,
         backend="nccl",
     ):
+        try:
+            pp_size = get_parallel().pp_size
+        except ValueError:
+            pp_size = 1
+        if pp_size > 1:
+            return (
+                False,
+                f"Pipeline parallelism ({pp_size=}) cannot seed a remote instance via NCCL.",
+            )
         if any(
             getattr(param, "_sglang_host_mapped", False)
             for param in self.get_model().parameters()

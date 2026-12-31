@@ -31,7 +31,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMHAAttnBackend,
     TRTLLMMHAMetadata,
 )
-from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.layout.mha import MHAView
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -92,7 +92,9 @@ def _draft_pool(*, hnd=False):
     )
 
 
-def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
+def _construct_backend(
+    runner, *, configured=0, xqa=False, native_fp4=False, max_draft_tokens=1
+):
     """Build a TRTLLMHAAttnBackend on CPU; returns it and the mocked
     ``_init_full_attn_kv_splits``."""
     access = (
@@ -158,6 +160,22 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
                 return_value=None,
             )
         )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    attn_tp_size=1, attn_dcp_size=1, attn_dcp_rank=0
+                ),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "max_speculative_num_draft_tokens",
+                return_value=max_draft_tokens,
+            )
+        )
         if native_fp4:
             stack.enter_context(
                 patch.object(
@@ -176,13 +194,6 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
             stack.enter_context(
                 patch.object(
                     trtllm_mha_backend,
-                    "max_speculative_num_draft_tokens",
-                    return_value=1,
-                )
-            )
-            stack.enter_context(
-                patch.object(
-                    trtllm_mha_backend,
                     "get_exec",
                     return_value=SimpleNamespace(
                         graph=SimpleNamespace(
@@ -191,13 +202,6 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
                             )
                         )
                     ),
-                )
-            )
-            stack.enter_context(
-                patch.object(
-                    trtllm_mha_backend,
-                    "get_parallel",
-                    return_value=SimpleNamespace(attn_tp_size=1),
                 )
             )
         initialize = stack.enter_context(
@@ -261,6 +265,8 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
 
     def test_graph_variants_keep_decode_prefix_sums_and_verify_row_map_alive(self):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
+        backend.dcp_rank = 0
         backend.device = "cpu"
         backend.max_num_pages = 4
         backend.speculative_num_draft_tokens = 3
@@ -355,6 +361,7 @@ class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
 
     def _backend(self, *, min_bs=12, max_split_ctas=1 << 20):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
         backend._full_attn_kv_splits = self.SPLITS
         backend._full_attn_kv_split_min_bs = min_bs
         backend._device_sm_count = self.SMS
@@ -550,8 +557,31 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
                 backend, _ = _construct_backend(runner, xqa=xqa, native_fp4=native_fp4)
                 self.assertEqual(backend.expand_encoder_only_verify, expected)
 
+    def test_folded_gqa_limit(self):
+        def layer(layer_id, attn_type, kv_heads):
+            return RadixAttention(
+                num_heads=32,
+                num_kv_heads=kv_heads,
+                head_dim=8,
+                scaling=8**-0.5,
+                layer_id=layer_id,
+                attn_type=attn_type,
+            )
+
+        # Only the encoder layer folds. Its local ratio is 16, so 8 tokens fit exactly.
+        model = torch.nn.Sequential(
+            layer(0, AttentionType.DECODER, 1),
+            layer(1, AttentionType.ENCODER_ONLY, 2),
+        )
+        runner = _fake_runner(req_to_token_row_width=64, model=model)
+        for window, expected in ((8, False), (9, True)):
+            with self.subTest(window=window):
+                backend, _ = _construct_backend(runner, max_draft_tokens=window)
+                self.assertEqual(backend.expand_encoder_only_verify, expected)
+
     def test_folded_path_skips_expanded_metadata_buffers(self):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
         backend.device = "cpu"
         backend.max_num_pages = 4
         backend.speculative_num_draft_tokens = 7
@@ -594,6 +624,7 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
         bs = int(seq_lens.shape[0])
         num_q_heads = kv_heads * group
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
         backend.uses_trtllm_gen_native_fp4 = False
         backend.prefill_uses_native_fp4 = False
         backend.decode_uses_native_fp4 = False

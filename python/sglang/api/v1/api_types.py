@@ -1733,6 +1733,19 @@ class GenerateStreamError(msgspec.Struct, kw_only=True, frozen=True):
         return encode_GenerateStreamError(self)
 
 
+class PrefillStarted(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.PrefillStarted: JSON object (unknown keys ignored)."""
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "PrefillStarted":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_PrefillStarted(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_PrefillStarted(self)
+
+
 class MediaRef(msgspec.Struct, kw_only=True, frozen=True):
     """sglang.api.v1.MediaRef: JSON object (unknown keys rejected)."""
 
@@ -4315,6 +4328,7 @@ class DeploymentInfo(msgspec.Struct, kw_only=True, frozen=True):
     kv_event_sources: List[KvEventSource] = []
     node_listeners: List[NodeRustListener] = []
     grpc_kv_events_block_size: Optional[int] = None
+    disaggregation_decode_allocation_policy: Optional[str] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "DeploymentInfo":
@@ -7555,6 +7569,16 @@ def encode_GenerateStreamError(v: GenerateStreamError) -> Dict[str, Any]:
         d["error"] = encode_ErrorBody(v.error)
     if v.index is not None:
         d["index"] = v.index
+    return d
+
+
+def decode_PrefillStarted(value: Any) -> PrefillStarted:
+    m = _expect_map(value, expected="struct PrefillStarted")
+    return PrefillStarted()
+
+
+def encode_PrefillStarted(v: PrefillStarted) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
     return d
 
 
@@ -12268,6 +12292,8 @@ def decode_DeploymentInfo(value: Any) -> DeploymentInfo:
             kw["node_listeners"] = [] if x is None else [decode_NodeRustListener(e) for e in _expect_seq(x, expected="a sequence")]
         elif key == "grpc_kv_events_block_size":
             kw["grpc_kv_events_block_size"] = None if x is None else _expect_uint(x, expected="u32")
+        elif key == "disaggregation_decode_allocation_policy":
+            kw["disaggregation_decode_allocation_policy"] = None if x is None else _expect_str(x, expected="a string")
     return DeploymentInfo(**kw)
 
 
@@ -12306,6 +12332,8 @@ def encode_DeploymentInfo(v: DeploymentInfo) -> Dict[str, Any]:
         d["node_listeners"] = [encode_NodeRustListener(e) for e in v.node_listeners]
     if v.grpc_kv_events_block_size is not None:
         d["grpc_kv_events_block_size"] = v.grpc_kv_events_block_size
+    if v.disaggregation_decode_allocation_policy is not None:
+        d["disaggregation_decode_allocation_policy"] = v.disaggregation_decode_allocation_policy
     return d
 
 
