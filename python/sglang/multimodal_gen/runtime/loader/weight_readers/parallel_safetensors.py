@@ -16,6 +16,7 @@ take over the memory of the windows, and every rank reads those itself.
 import ctypes
 import errno
 import functools
+import io
 import json
 import math
 import mmap
@@ -916,7 +917,8 @@ def checkpoint_metadata_check(
 
 
 def read_safetensors_header(path: str) -> tuple[int, dict[str, dict]]:
-    with open(path, "rb") as file:
+    # By default the buffer has the block size of the file system, 4 MiB on GPFS.
+    with open(path, "rb", buffering=io.DEFAULT_BUFFER_SIZE) as file:
         (header_bytes,) = struct.unpack("<Q", file.read(8))
         header = json.loads(file.read(header_bytes))
     header.pop("__metadata__", None)
