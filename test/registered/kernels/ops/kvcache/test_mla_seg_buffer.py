@@ -410,5 +410,16 @@ def test_backend_asm_needs_seg_pool(env_value, dcp_world_size):
         _backend_asm_init(env_value, dcp_world_size)
 
 
+@pytest.mark.parametrize(
+    "bs,fixed,splits",
+    [(32, 0, 3), (8, 0, 12), (10, 0, 9), (1, 0, 12), (200, 0, 1), (8, 5, 5)],
+)
+def test_backend_kv_splits(bs, fixed, splits):
+    from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
+
+    backend = SimpleNamespace(asm_mla_cu_num=96, asm_mla_fixed_splits=fixed)
+    assert AiterAttnBackend._asm_mla_num_kv_splits(backend, bs) == splits
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

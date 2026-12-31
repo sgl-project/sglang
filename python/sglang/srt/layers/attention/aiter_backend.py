@@ -289,10 +289,10 @@ def _check_gfx1250_fp8_prefill_attn_aiter() -> None:
 # Max qlen limitation of the asm ps kernels to handle q with bf16 dtype
 _MLA_ASM_PS_MAX_QLEN = 4
 
-# gfx1250 page-64 asm MLA decode KV splits: by default the power of two at or
-# below (2/3 CUs) / bs, capped at 8; tuned on 96 CUs at 9k context.
-_GFX1250_ASM_MLA_SPLIT_CU_SHARE = (2, 3)
-_GFX1250_ASM_MLA_MAX_AUTO_SPLITS = 8
+# gfx1250 page-64 asm MLA decode KV splits: by default CUs // bs, one split per
+# CU, capped at 12. On 96 CUs that is the tuned count at 32k x bs 32 (3),
+# 128k x bs 8 (12) and 256k x bs 10 (9).
+_GFX1250_ASM_MLA_MAX_AUTO_SPLITS = 12
 _GFX1250_ASM_MLA_MAX_SPLITS = 16
 
 # (query head count -> query lengths) at which aiter's scheduler treats the
@@ -6157,11 +6157,8 @@ class AiterAttnBackend(AttentionBackend):
     def _asm_mla_num_kv_splits(self, bs: int) -> int:
         if self.asm_mla_fixed_splits > 0:
             return min(_GFX1250_ASM_MLA_MAX_SPLITS, self.asm_mla_fixed_splits)
-        num, den = _GFX1250_ASM_MLA_SPLIT_CU_SHARE
-        target = (self.asm_mla_cu_num * num // den) // max(bs, 1)
-        if target < 1:
-            return 1
-        return min(_GFX1250_ASM_MLA_MAX_AUTO_SPLITS, 1 << (target.bit_length() - 1))
+        target = self.asm_mla_cu_num // max(bs, 1)
+        return max(1, min(_GFX1250_ASM_MLA_MAX_AUTO_SPLITS, target))
 
     def _forward_gfx1250_asm_mla_decode(
         self,
