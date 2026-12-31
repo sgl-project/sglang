@@ -2,8 +2,14 @@ import unittest
 
 import torch
 
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.runtime_context import get_context
 from sglang.test.kits.attention_unittest import case_checks, mla_cases
 from sglang.test.kits.attention_unittest.attention_methods.mla_attention import (
+    MLA_ATOL,
+    MLA_RTOL,
+    build_mla_attention_fixture,
+    expected_mla_fixture_output,
     make_mla_cases,
     run_mla_attention_case,
 )
@@ -78,6 +84,39 @@ class TestFlashInferMLAAttentionBackendCorrectness(CustomTestCase):
         case_checks.run_cases(
             self, self.CASES, run_mla_attention_case, **MLA_SHAPE_KWARGS
         )
+
+    @torch.inference_mode()
+    def test_zero_width_rope(self):
+        """Prefill and decode must match the reference with empty RoPE tensors."""
+        for case in (
+            mla_cases.extend(
+                "flashinfer", "nope_prefill", prefix_lens=(0,), extend_lens=(8,)
+            ),
+            mla_cases.decode("flashinfer", "nope_decode", prefix_lens=(4, 7)),
+        ):
+            with self.subTest(case=case.name):
+                fixture = build_mla_attention_fixture(
+                    self, case, kv_lora_rank=512, qk_rope_head_dim=0
+                )
+                module, batch = fixture.actual_module, fixture.forward_batch
+                with (
+                    get_context().override_server_args(
+                        flashinfer_mla_disable_ragged=False
+                    ),
+                    forward_context(ForwardContext(attn_backend=fixture.backend)),
+                ):
+                    fixture.backend.init_forward_metadata(batch)
+                    q, k, q_rope, k_rope = module.forward_absorb_prepare(
+                        fixture.input_hidden
+                    )
+                    out = module.attn_mqa(q, k, k, batch, q_rope=q_rope, k_rope=k_rope)
+                actual = fixture.reference_module.reconstruct_output(out.view_as(q))
+                torch.testing.assert_close(
+                    actual,
+                    expected_mla_fixture_output(fixture),
+                    atol=MLA_ATOL,
+                    rtol=MLA_RTOL,
+                )
 
     # Layout-robustness. See dense/test_triton.py for the full
     # rationale. FlashInfer MLA crashes with
