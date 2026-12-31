@@ -298,11 +298,9 @@ def prewarm_cutedsl_gdn(
     PrepMetaKernel.compile(chunk_size)
     Sm100ChunkUWKernel.compile(num_qk_heads, num_v_heads, head_k_dim, head_v_dim)
     Sm100ChunkHKernel.compile(
-        num_qk_heads, num_v_heads, head_k_dim, head_v_dim, h_dtype, chunk_size
+        num_qk_heads, num_v_heads, head_k_dim, head_v_dim, h_dtype, chunk_size, 2
     )
-    Sm100ChunkOKernel.compile(
-        num_qk_heads, num_v_heads, head_k_dim, head_v_dim, chunk_size
-    )
+    Sm100ChunkOKernel.compile(num_qk_heads, num_v_heads, head_k_dim, head_v_dim)
     return 4
 
 

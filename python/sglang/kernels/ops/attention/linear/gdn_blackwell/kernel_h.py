@@ -648,7 +648,7 @@ class Sm100ChunkHKernel:
         num_stages: int = 2,
     ):
         jit_cache = get_gdn_blackwell_jit_cache("h")
-        dtype_name = h_dtype.__name__ if hasattr(h_dtype, "__name__") else str(h_dtype)
+        dtype_name = h_dtype.__name__
         key = (
             H,
             Hv,
