@@ -5,6 +5,7 @@ update with the state-reusing kernel at 4 warps. Outputs and whole state pools
 TP1/TP2 head shards, decode batch widths, and pad / out-of-range slots.
 """
 
+import re
 import unittest
 
 import torch
@@ -24,6 +25,12 @@ STEPS = 3
 
 def _hip() -> bool:
     return torch.cuda.is_available() and torch.version.hip is not None
+
+
+def _nt_dwords(asm: str, op: str) -> int:
+    """Dwords per lane moved by the non-temporal vector memory `op`s in `asm`."""
+    pattern = rf"(?:buffer|global|flat)_{op}_dword(?:x(\d+))?\s[^\n;]*\bnt\b"
+    return sum(int(n or 1) for n in re.findall(pattern, asm))
 
 
 def _indices(batch: int, gen: torch.Generator) -> torch.Tensor:
@@ -100,6 +107,42 @@ class RecurrentPackedDecodeTest(CustomTestCase):
                         )
         finally:
             fr._stream_packed_decode_state = saved
+
+    def test_state_loads_stream_with_the_stores(self):
+        """Outputs cannot show a dropped cache hint, so read the emitted flags."""
+        from sglang.kernels.ops.attention.fla import fused_recurrent as fr
+
+        arch = torch.cuda.get_device_properties(0).gcnArchName
+        if not arch.startswith(("gfx94", "gfx95")):
+            self.skipTest(f"CDNA3/CDNA4 ISA flags only, got {arch}")
+        kernel = fr.fused_recurrent_gated_delta_rule_packed_decode_kernel
+        launch, compiled = kernel.run, []
+        saved = fr._stream_packed_decode_state
+        h, hv = HEADS[1]
+        inputs = [
+            (
+                torch.zeros(1, (2 * h + hv) * HEAD_DIM, dtype=torch.bfloat16).cuda(),
+                torch.zeros(1, hv, dtype=torch.bfloat16).cuda(),
+                torch.zeros(1, hv, dtype=torch.bfloat16).cuda(),
+                torch.zeros(hv).cuda(),
+                torch.zeros(hv).cuda(),
+                torch.ones(1, dtype=torch.int32).cuda(),
+            )
+        ]
+        state = torch.zeros(2, hv, HEAD_DIM, HEAD_DIM).cuda()
+        kernel.run = lambda *args, **kwargs: compiled.append(launch(*args, **kwargs))
+        try:
+            for tuned in (False, True):
+                self._run(fr, tuned, inputs, state)
+        finally:
+            del kernel.run
+            fr._stream_packed_decode_state = saved
+        stock, tuned = (k.asm["amdgcn"] for k in compiled)
+        self.assertEqual(
+            (_nt_dwords(stock, "load"), _nt_dwords(stock, "store")), (0, 0)
+        )
+        self.assertGreater(_nt_dwords(tuned, "store"), 0)
+        self.assertEqual(_nt_dwords(tuned, "load"), _nt_dwords(tuned, "store"))
 
 
 @unittest.skipUnless(_hip(), "ROCm only")

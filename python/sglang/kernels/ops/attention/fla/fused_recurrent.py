@@ -240,8 +240,9 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     p_h0 = h0 + state_idx * stride_init_state_token
     p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
     # Each state tile is read and written exactly once per step: keep it out of the caches.
+    # AMD Triton turns cache_modifier, not eviction_policy, into load flags.
     if STREAM_STATE:
-        b_h = tl.load(p_h0, mask=mask_h, other=0, eviction_policy="evict_first")
+        b_h = tl.load(p_h0, mask=mask_h, other=0, cache_modifier=".cs")
     else:
         b_h = tl.load(p_h0, mask=mask_h, other=0)
     b_h = b_h.to(tl.float32)
