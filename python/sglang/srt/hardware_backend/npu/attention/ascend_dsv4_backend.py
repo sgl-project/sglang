@@ -47,9 +47,11 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
+    late_layer_num_tokens,
+)
+from sglang.srt.layers.attention.dsv4.late_layer_tail import (
     LateLayerTail,
     _tail_rows,
-    late_layer_num_tokens,
     late_layer_whole_extend,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -3295,7 +3297,7 @@ class DeepseekV4AscendAttnBackend(
         self._dsv4_is_v41_model = any(ratio in (1, 2) for ratio in hf.compress_ratios)
         # Both DSpark workers must opt out before FutureMap can skip the D2H.
         # The draft clears its local ratios below, so use the model generation.
-        self._dsv41_device_seq_lens = self._dsv4_is_v41_model and is_npu_arch35()
+        self._dsv41_device_seq_lens = self._dsv4_is_v41_model
         if self._dsv41_device_seq_lens:
             self.needs_cpu_seq_lens = False
         if getattr(model_runner, "is_draft_worker", False):

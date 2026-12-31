@@ -30,6 +30,13 @@ def handle_hicache(server_args: Any):
         parse_linker_load_options,
     )
 
+    if cfg.hicache_mamba_size is not None:
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+        from sglang.srt.configs.hybrid_arch import uses_ssm_state
+
+        if not uses_ssm_state(model_config_of(server_args)):
+            raise ValueError("--hicache-mamba-size requires a model with Mamba state.")
+
     config = cfg.unified_cache_external_linker_config
     _, _, _, backend_config = parse_linker_load_options(config)
     if cfg.unified_cache_external_linker_backend == "dynamic" and (
@@ -154,7 +161,7 @@ def handle_hicache_ratio_default(server_args: Any):
     buffer_only stages in flight rather than retaining, so it needs only
     enough to cover the write backlog plus parked prefetches.
 
-    A decode server keeps the ratio unset here: kv_cache_builder resolves
+    A decode server keeps the ratio unset here: tree_cache_builder resolves
     it against the retraction-backup backend: a host_pool used only as the
     retraction backup gets 0.2 (raised, when --hicache-size is unset, to fit
     one maximum-length request, or two when
@@ -165,6 +172,17 @@ def handle_hicache_ratio_default(server_args: Any):
     """
     resolve_hicache_host_memory_mode(server_args)
     cfg = resolving_view(server_args)
+    if cfg.hicache_mamba_size is not None:
+        if cfg.hicache_mamba_size <= 0:
+            raise ValueError("--hicache-mamba-size must be positive.")
+        if not cfg.enable_hierarchical_cache:
+            raise ValueError(
+                "--hicache-mamba-size requires --enable-hierarchical-cache."
+            )
+        if cfg.enable_unified_memory:
+            raise ValueError(
+                "--hicache-mamba-size is incompatible with --enable-unified-memory."
+            )
     fraction = cfg.hicache_host_memory_fraction
     if fraction is not None and not 0 < fraction <= 1:
         raise ValueError("--hicache-host-memory-fraction must be in (0, 1].")
@@ -477,7 +495,7 @@ def validate_hicache_host_memory_mode(server_args: Any):
         )
 
     # Both modes are defaulted upstream (a decode server resolves the
-    # ratio later, in kv_cache_builder), so this fires only if that
+    # ratio later, in tree_cache_builder), so this fires only if that
     # defaulting regresses -- never build an unsized host pool.
     if (
         cfg.hicache_size <= 0
