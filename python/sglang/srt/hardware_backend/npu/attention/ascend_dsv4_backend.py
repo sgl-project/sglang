@@ -6,10 +6,10 @@ import math
 from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
 from copy import copy
-from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
+import msgspec
 import torch
 import torch.nn.functional as F
 import torch_npu
@@ -1368,8 +1368,7 @@ class C4IndexerAscendBackendMixin:
 _INDEXER_TP_SHARD_MIN_ROWS = 512
 
 
-@dataclass(frozen=True)
-class _DSV41IndexerShard:
+class _DSV41IndexerShard(msgspec.Struct, frozen=True):
     rows: slice
     rows_per_rank: int
     total_rows: int
