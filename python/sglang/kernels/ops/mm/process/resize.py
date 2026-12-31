@@ -2,6 +2,8 @@
 """Bit-exact GPU RGB resampling with optional crop, normalization and patch layout."""
 
 import math
+import threading
+from collections import OrderedDict, deque
 from functools import lru_cache
 
 import numpy as np
@@ -113,32 +115,118 @@ def _normalization(mean: tuple[float, float, float], std: tuple[float, float, fl
     )[:, None]
 
 
-def _upload(arrays: list[np.ndarray], device: torch.device) -> list[torch.Tensor]:
-    """Copy int32/float32 tables to the device in one pinned transfer.
-
-    Every table starts on a 16-byte boundary: Triton specializes pointer
-    arguments on 16-byte alignment, so unaligned views would compile another
-    kernel variant for some table sizes. The tables are not cached on the
-    device: callers may run inside a temporary CUDA memory pool, and a cached
-    tensor would pin its segments.
-    """
+def _pack(arrays: list[np.ndarray]) -> tuple[torch.Tensor, list[int]]:
+    """Pinned int32 copy of int32/float32 tables, and where each starts."""
     starts, end = [], 0
     for array in arrays:
         starts.append(end)
-        end += -(-array.size // 4) * 4
-    packed = np.zeros(end, dtype=np.int32)
-    for array, start in zip(arrays, starts):
-        packed[start : start + array.size] = array.ravel().view(np.int32)
-    packed = torch.from_numpy(packed).pin_memory().to(device, non_blocking=True)
-    views = []
-    for array, start in zip(arrays, starts):
-        view = packed[start : start + array.size]
-        views.append(view.view(torch.float32) if array.dtype == np.float32 else view)
-    return views
+        end += array.size
+    pieces = [array.reshape(-1).view(np.int32) for array in arrays]
+    return torch.from_numpy(np.concatenate(pieces)).pin_memory(), starts
 
 
+_pools: dict[int, torch.cuda.MemPool] = {}
+_pools_lock = threading.Lock()
+
+
+class _TableRing:
+    """Recent calls' tables in one device buffer, overwritten oldest first.
+
+    Each thread keeps a ring per device and stream and is its only writer, so
+    every kernel reading a slot is enqueued on that stream before the copy
+    that overwrites it. The buffer comes from a memory pool of its own:
+    callers may run inside a temporary pool, whose segment it would hold. It
+    is a normal tensor even when the first call runs in inference mode, so
+    later calls outside it can still write.
+    """
+
+    # At most 1 MiB, so rings share the allocator's 2 MiB small segments.
+    size = 1 << 20
+    entries = 512
+
+    def __init__(self, device: torch.device):
+        with _pools_lock:
+            pool = _pools.get(device.index)
+            if pool is None:
+                with torch.cuda.device(device):
+                    pool = _pools[device.index] = torch.cuda.MemPool()
+        with (
+            torch.inference_mode(False),
+            torch.cuda.use_mem_pool(pool, device=device),
+        ):
+            self.buffer = torch.empty(self.size // 4, dtype=torch.int32, device=device)
+            self.floats = self.buffer.view(torch.float32)
+        self.head = 0
+        self.tables: dict[tuple, list[int]] = {}
+        # (key, start) in write order: slots of the previous lap, at or after
+        # head, come before the slots of this lap.
+        self.slots: deque = deque()
+
+    def get(
+        self, key: tuple, arrays: list[np.ndarray]
+    ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+        starts = self.tables.get(key)
+        if starts is not None:
+            return self.buffer, self.floats, starts
+        host, starts = _pack(arrays)
+        count = host.numel()
+        # Tables over a quarter of the ring are uploaded for this call only.
+        if count > self.buffer.numel() // 4:
+            packed = host.to(self.buffer.device, non_blocking=True)
+            return packed, packed.view(torch.float32), starts
+        if self.head + count > self.buffer.numel():
+            self._forget_before(self.buffer.numel())
+            self.head = 0
+        end = self.head + count
+        self._forget_before(end)
+        self.buffer[self.head : end].copy_(host, non_blocking=True)
+        starts = self.tables[key] = [self.head + start for start in starts]
+        self.slots.append((key, self.head))
+        self.head = end
+        if len(self.slots) > self.entries:
+            del self.tables[self.slots.popleft()[0]]
+        return self.buffer, self.floats, starts
+
+    def _forget_before(self, end: int) -> None:
+        """Forget the slots of the previous lap that start in [head, end)."""
+        while self.slots and self.head <= self.slots[0][1] < end:
+            del self.tables[self.slots.popleft()[0]]
+
+
+class _Rings(threading.local):
+    def __init__(self):
+        self.rings: OrderedDict = OrderedDict()
+
+
+_rings = _Rings()
+
+
+def _device_tables(
+    key: tuple, arrays: list[np.ndarray], device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+    """``arrays`` on the device: an int32 buffer, its float32 view, and offsets.
+
+    The copy is reused while ``key`` stays in the calling thread's ring.
+    """
+    rings = _rings.rings
+    ring_key = (device.index, torch._C._cuda_getCurrentRawStream(device.index))
+    ring = rings.get(ring_key)
+    if ring is None:
+        ring = rings[ring_key] = _TableRing(device)
+        if len(rings) > 4:
+            rings.popitem(last=False)
+    elif len(rings) > 1:
+        rings.move_to_end(ring_key)
+    return ring.get(key, arrays)
+
+
+# Table offsets change with every image size; specializing them would compile
+# new kernel variants while serving.
 @triton.jit(
     do_not_specialize=[
+        "weights_at",
+        "bounds_at",
+        "lut_at",
         "output_height",
         "output_width",
         "canvas_height",
@@ -157,9 +245,11 @@ def _upload(arrays: list[np.ndarray], device: torch.device) -> list[torch.Tensor
 def _resample_pass(
     src,
     dst,
-    weights,
-    bounds,
+    tables,
     lut,
+    weights_at,
+    bounds_at,
+    lut_at,
     output_height,
     output_width,
     canvas_height,
@@ -205,6 +295,8 @@ def _resample_pass(
         position = out_y + y_offset
         tap_stride = stride_y
         base = (out_x + x_offset) * stride_x
+    weights = tables + weights_at
+    bounds = tables + bounds_at
     first = tl.load(bounds + position * 2, inside, 0)
     count = tl.load(bounds + position * 2 + 1, inside, 0)
     pixels = src + batch * stride_batch + base + channel * stride_channel
@@ -234,7 +326,7 @@ def _resample_pass(
         pixel = tl.where(keep, pixel, restored)
     pixel = tl.where(inside, pixel, 0)
     if normalize:
-        value = tl.load(lut + channel * 256 + pixel)
+        value = tl.load(lut + lut_at + channel * 256 + pixel)
     else:
         value = pixel.to(tl.uint8)
     out = dst + batch * dst_stride_batch
@@ -447,11 +539,20 @@ def resize_rgb(
         for axis in passes
     ]
     uploads = [array for table in tables for array in table[:2]]
+    lut_key = None
+    if mean is not None:
+        lut_key = (mean, std)
+    elif isinstance(lut, np.ndarray):
+        lut_key = lut.tobytes()
     if isinstance(lut, np.ndarray):
         uploads.append(lut)
-    device_arrays = _upload(uploads, image.device)
+    sizes = tuple((source_size[axis], target[axis]) for axis in passes)
+    table_buffer, float_buffer, starts = _device_tables(
+        (filter, reference, sizes, lut_key), uploads, image.device
+    )
+    lut_at = 0
     if isinstance(lut, np.ndarray):
-        lut = device_arrays[-1]
+        lut, lut_at = float_buffer, starts[-1]
     elif lut is not None:
         lut = lut.contiguous()
 
@@ -481,7 +582,6 @@ def resize_rgb(
             )
             canvas_rows, canvas_cols = rows, cols
         _, _, taps, precision = tables[step]
-        weights, bounds = device_arrays[2 * step : 2 * step + 2]
         # Triton launches on the current device, which need not be the input's.
         with torch.cuda.device(image.device):
             _resample_pass[
@@ -489,9 +589,11 @@ def resize_rgb(
             ](
                 src,
                 dst,
-                weights,
-                bounds,
+                table_buffer,
                 lut if last else None,
+                starts[2 * step],
+                starts[2 * step + 1],
+                lut_at,
                 rows,
                 cols,
                 canvas_rows,

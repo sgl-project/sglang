@@ -15,7 +15,6 @@ dispatch methods are forked here as well; the shared runner keeps the upstream
 ``DeepGemmRunnerCore`` unchanged.
 """
 
-import logging
 from typing import Optional
 
 import torch
@@ -24,7 +23,6 @@ import triton
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.deep_gemm import entrypoint as sail_entrypoint
 from sglang.srt.hardware_backend.sail.moe.activations import (
     apply_oai_swiglu,
@@ -46,8 +44,6 @@ from sglang.srt.layers.moe.moe_runner.deep_gemm import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import dispose_tensor, is_sail
-
-logger = logging.getLogger(__name__)
 
 _is_sail = is_sail()
 
@@ -166,10 +162,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         hidden_states_dtype = running_state["hidden_states_dtype"]
         hidden_states_shape = running_state["hidden_states_shape"]
         m_indices = runner_input.m_indices
-        trace_deepep_v2_contig = (
-            envs.SGLANG_DEEPEP_V2_TRACE_CONTIG.get()
-            and running_state.get("deepep_v2_expanded", False)
-        )
         m_rows = running_state.get("m_rows")
 
         N = quant_info.w13_weight.size(1)
@@ -177,8 +169,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         scale_block_size = quant_info.block_shape[1] if quant_info.use_mxfp8 else 128
 
         if all_tokens == 0:
-            if trace_deepep_v2_contig:
-                logger.warning("DeepEP v2 expanded contig runner empty return")
             dispose_tensor(hidden_states)
             dispose_tensor(hidden_states_scale)
             return torch.empty(
@@ -212,9 +202,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
             m_indices,
             m_rows,
         )
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig gateup GEMM returned")
 
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
@@ -347,9 +334,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
             )
             del down_input
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig activation returned")
 
         deepep_v2_expanded = running_state.get("deepep_v2_expanded", False)
         # Folding the row weight into down_input_scale needs a non-power-of-two
@@ -390,9 +374,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
             m_indices,
             m_rows,
         )
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig down GEMM returned")
 
         return down_output
 
@@ -613,6 +594,10 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         quant_info: DeepGemmMoeQuantInfo,
         running_state: dict,
     ) -> torch.Tensor:
+        from sglang.kernels.ops.activation.silu_mul_quant import (
+            can_fuse_silu_mul_int8,
+            silu_and_mul_post_per_token_quant_int8,
+        )
         from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 
         hidden_states = runner_input.hidden_states
@@ -651,38 +636,50 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
 
-        if self.config.activation == "situ":
-            # See the fp8/channel fork: SiTU's beta / linear_beta are not the
-            # oai-swiglu pair, so it needs its own activation before the int8
-            # per-token quant below.
-            down_input = torch.empty(
-                (all_tokens, N // 2),
-                device=gateup_output.device,
-                dtype=torch.bfloat16,
+        if (
+            self.config.activation != "situ"
+            and self.config.gemm1_alpha is None
+            and can_fuse_silu_mul_int8(N // 2)
+        ):
+            down_input_int8, down_input_scale = silu_and_mul_post_per_token_quant_int8(
+                gateup_output, swiglu_limit=self.swiglu_limit
             )
-            self._apply_situ_and_mul(gateup_output.view(-1, N), down_input)
-        elif self.config.gemm1_alpha is not None:
-            down_input = apply_oai_swiglu(
-                gateup_output,
-                self.config.gemm1_alpha,
-                self.config.gemm1_clamp_limit,
-                self.config.gate_up_interleaved,
-            )
+            del gateup_output
         else:
-            if self.swiglu_limit is not None:
-                gateup_output = _apply_swiglu_limit(
-                    gateup_output, swiglu_limit=self.swiglu_limit
+            # Two-step fallback: BF16 intermediate, half-away-from-zero rounding;
+            # the fused path is FP32 + RNE.
+            if self.config.activation == "situ":
+                # See the fp8/channel fork: SiTU's beta / linear_beta are not the
+                # oai-swiglu pair, so it needs its own activation before the int8
+                # per-token quant below.
+                down_input = torch.empty(
+                    (all_tokens, N // 2),
+                    device=gateup_output.device,
+                    dtype=torch.bfloat16,
                 )
-            down_input = torch.empty(
-                (all_tokens, N // 2),
-                device=gateup_output.device,
-                dtype=torch.bfloat16,
-            )
-            _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
-        del gateup_output
+                self._apply_situ_and_mul(gateup_output.view(-1, N), down_input)
+            elif self.config.gemm1_alpha is not None:
+                down_input = apply_oai_swiglu(
+                    gateup_output,
+                    self.config.gemm1_alpha,
+                    self.config.gemm1_clamp_limit,
+                    self.config.gate_up_interleaved,
+                )
+            else:
+                if self.swiglu_limit is not None:
+                    gateup_output = _apply_swiglu_limit(
+                        gateup_output, swiglu_limit=self.swiglu_limit
+                    )
+                down_input = torch.empty(
+                    (all_tokens, N // 2),
+                    device=gateup_output.device,
+                    dtype=torch.bfloat16,
+                )
+                _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+            del gateup_output
 
-        down_input_int8, down_input_scale = per_token_quant_int8(down_input)
-        del down_input
+            down_input_int8, down_input_scale = per_token_quant_int8(down_input)
+            del down_input
 
         down_output = torch.empty(
             (all_tokens, K),
@@ -1004,7 +1001,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
             and hidden_states.dtype == torch.float8_e4m3fn
             and scale_block_size > 0
             and scale_block_size % 8 == 0
-            and envs.SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA.get()
         ):
             # SAIL: fused SiLU+Mul + per-token fp8 quant via the JIT kernel.
             from sglang.kernels.ops.activation.silu_mul_quant import (

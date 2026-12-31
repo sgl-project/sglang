@@ -42,6 +42,14 @@ def next_layer():
 
 
 class TestIndependentStageConstruction(CustomTestCase):
+    def test_attention_facts_preserve_cp_gather_ownership(self):
+        from sglang.srt.layers.layer_boundary import SumGroup
+
+        baseline = facts_of(declare_attn(tp_group=SumGroup.TP))
+        owned = facts_of(declare_attn(tp_group=SumGroup.TP, gathers_attn_cp_input=True))
+        self.assertFalse(baseline.gathers_attn_cp_input)
+        self.assertEqual(owned, replace(baseline, gathers_attn_cp_input=True))
+
     def test_line_connections_carry_the_stack_decisions(self):
         # Dense FFNs on this rank's rows (attention DP, dense TP 1): one before
         # a trailing attention that always leaves its sum, one ending the line.
