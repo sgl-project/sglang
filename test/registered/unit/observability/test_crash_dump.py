@@ -30,7 +30,6 @@ from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.observability import request_dump as crash_dump_module  # noqa: E402
 from sglang.srt.observability.request_dump import (  # noqa: E402
     CrashDumpGrace,
-    wait_for_crash_dumps,
     write_crash_dump,
 )
 from sglang.srt.runtime_context import create_context, use_context  # noqa: E402
@@ -484,13 +483,6 @@ class TestCrashDumpGrace(CustomTestCase):
     """Rust mode's main process waits for a dump under way (its writer holds a
     marker) before a child's SIGQUIT kills the tree, and does not wait when
     no dump is being written."""
-
-    def _wait(self, folder, pids, **kwargs):
-        start = time.monotonic()
-        reason = wait_for_crash_dumps(
-            folder, "host-a", pids, poll_interval=0.01, **kwargs
-        )
-        return reason, time.monotonic() - start
 
     def test_first_sigquit_waits_then_the_old_handler_kills_on_the_main_thread(self):
         """After the wait the grace signals the process again, and that

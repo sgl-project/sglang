@@ -168,6 +168,14 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
             self.server_args.model_subfolder = semantic_subfolder
         model_index = super()._load_config()
         self.release_metadata = MiniMaxH3ReleaseMetadata.from_model_index(model_index)
+        if (
+            self.release_metadata.video_output == "dwd"
+            and self.server_args.pipeline_config.light_decoder_path
+        ):
+            raise ValueError(
+                "Light decoders are not supported for PI-H3 DWD: "
+                "the model produces video pixels directly and bypasses VAE decoding."
+            )
         if self.release_metadata.is_image == self.is_video_pipeline:
             raise ValueError(
                 f"{self.pipeline_name} cannot serve the "
@@ -555,6 +563,9 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
     """One image checkpoint for its declared t2i/edit tasks: H3 stages without audio."""
 
     pipeline_name = "MiniMaxH3ImagePipeline"
+    # RGB materialization, PNG encoding and transport are independent of
+    # the next forward. The worker bounds overlap with its finalize queue.
+    overlap_image_encoding = True
     default_model_subfolder = None
     is_video_pipeline = False
     pipeline_config_cls = MiniMaxH3ImagePipelineConfig

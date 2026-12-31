@@ -5,6 +5,8 @@ from unittest.mock import Mock
 import msgspec
 import torch
 
+from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
@@ -15,12 +17,10 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 from sglang.test.ci.ci_register import (
     register_amd_ci,
-    register_cpu_ci,
     register_cuda_ci,
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -138,6 +138,52 @@ class TestAcceptTailParity(CustomTestCase):
                         None if simulated is None else torch.tensor([simulated])
                     )
                     self._run(simulated_num_correct_drafts, verify_lens)
+
+
+class _NoSiteTpSync(_RecordingTpSync):
+    def enabled(self, site):
+        return False
+
+
+class TestTargetVerifyMetrics(CustomTestCase):
+    def test_target_verify_preserves_expert_metrics(self):
+        """DSpark verification must retain the target's expert balancedness sample."""
+        metrics = ExpertDistributionMetrics(
+            forward_pass_id=7,
+            eplb_balancedness=torch.tensor(1.25),
+            gpu_physical_count_sum=torch.tensor(12),
+            reset_server_log_history=False,
+        )
+        target_out = GenerationBatchResult(expert_distribution_metrics=metrics)
+        target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(model_type="deepseek_v41")
+                )
+            ),
+            forward_batch_generation=lambda **kwargs: target_out,
+        )
+        executor = TargetVerifyExecutor(
+            target_worker=target_worker,
+            gamma=STRIDE - 1,
+            verify_num_draft_tokens=STRIDE,
+            model_runner=None,
+            tp_sync=_NoSiteTpSync(),
+        )
+        forward_batch = SimpleNamespace(mark_forward_metadata_ready=lambda: None)
+        verify_input = SimpleNamespace(
+            live_seq_lens_cpu=torch.tensor([10]),
+            prepare_for_verify=lambda *args, **kwargs: (forward_batch, None),
+        )
+
+        result = executor._forward_prepared_verify(
+            batch=SimpleNamespace(),
+            verify_input=verify_input,
+            seq_lens_cpu_backup=verify_input.live_seq_lens_cpu,
+            seq_lens_sum_backup=10,
+        )
+
+        self.assertIs(result.expert_distribution_metrics, metrics)
 
 
 class TestNativeStaticCommit(CustomTestCase):

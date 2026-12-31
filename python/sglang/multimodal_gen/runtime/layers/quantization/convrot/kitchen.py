@@ -16,11 +16,11 @@ Comfy checkpoints instead load their INT8 weights and row scales directly.
 from __future__ import annotations
 
 import functools
-import os
 
 import torch
 from torch.nn.parameter import Parameter
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.linear import (
     LinearMethodBase,
     UnquantizedLinearMethod,
@@ -39,10 +39,10 @@ _OUT_DTYPE_CODE = {torch.float32: 0, torch.float16: 1, torch.bfloat16: 2}
 # narrow-N GEMMs off comfy_kitchen's Stream-K schedule, but every extra call also
 # copies its slice of the output, and whole-model MiniMax-H3 runs (comfy-kitchen
 # 0.2.37, pruned INT8) are 1.3-3.9% faster unsplit on RTX 4090, RTX 5090 and H200.
-_MAX_ROWS_PER_CALL = int(os.environ.get("SGLANG_KITCHEN_INT8_MAX_ROWS", "0"))
+_MAX_ROWS_PER_CALL = envs.SGLANG_KITCHEN_INT8_MAX_ROWS
 # Narrow outputs do not recover the cost of writing results back through a
 # preallocated buffer; H3's out_proj and fc2 (N=5376) both measure slower split.
-_MIN_SPLIT_OUTPUT = int(os.environ.get("SGLANG_KITCHEN_INT8_MIN_SPLIT_N", "8192"))
+_MIN_SPLIT_OUTPUT = envs.SGLANG_KITCHEN_INT8_MIN_SPLIT_N
 
 
 def _row_split(rows: int, out_features: int) -> int | None:
