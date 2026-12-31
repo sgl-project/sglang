@@ -17,6 +17,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, List, Optional
 
 import addict
+import msgspec
 import yaml
 
 from sglang.multimodal_gen import envs
@@ -32,7 +33,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.quantization.qvg_kv import QVGKVQuantArgs
 from sglang.multimodal_gen.configs.sample.lora import parse_lora_paths
-from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
@@ -88,6 +88,7 @@ from sglang.multimodal_gen.runtime.platforms import (
 from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     PERFORMANCE_MODES,
     ServerArgsAutoTuner,
+    proposed_encoder_folding,
 )
 from sglang.multimodal_gen.runtime.server_args.disagg import DisaggServerArgsMixin
 from sglang.multimodal_gen.runtime.utils.argparse import (
@@ -261,6 +262,16 @@ def _bcg_checkpoint_names(model_ref: str | None) -> set[str]:
         names.add(hf_cache_repo.rsplit("--", 1)[-1])
 
     return names
+
+
+class _ResolvedParallelism(msgspec.Struct, frozen=True):
+    tp_size: int
+    dp_size: int
+    cfg_parallel_degree: int
+    enable_cfg_parallel: bool
+    sp_degree: int
+    auto_cfg_enabled: bool = False
+    auto_cfg_disabled: bool = False
 
 
 @dataclasses.dataclass
@@ -700,6 +711,10 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _adjust_parameters(self):
         """set defaults and normalize values."""
+        if self.admin_api_key is None:
+            # --admin-api-key wins; without it the server takes SGLANG_ADMIN_API_KEY.
+            # Resolve before auto-tuning so sizing and validation see the same key.
+            self.admin_api_key = srt_envs.SGLANG_ADMIN_API_KEY.get() or None
         self._normalize_component_residency()
         self._adjust_cpu_offload_components()
         auto_tuner = ServerArgsAutoTuner(self)
@@ -716,9 +731,6 @@ class ServerArgs(DisaggServerArgsMixin):
         self._adjust_path()
         if self.served_model_name is None:
             self.served_model_name = self.model_id or self.model_path
-        if self.admin_api_key is None:
-            # --admin-api-key wins; without it the server takes SGLANG_ADMIN_API_KEY.
-            self.admin_api_key = srt_envs.SGLANG_ADMIN_API_KEY.get() or None
         self._adjust_quant_config()
         self._adjust_breakable_cuda_graph_support()
         self._adjust_warmup()
@@ -1055,32 +1067,12 @@ class ServerArgs(DisaggServerArgsMixin):
         tp_size = self.tp_size or 1
         dp_size = self.dp_size or 1
         sp_degree = self.sp_degree or 1
-        # one replica = all its GPUs
         replica_size = (self.num_gpus or tp_size) // dp_size
 
-        fold_world = dp_size == 1 and not self.disagg_mode and replica_size > tp_size
-        # An explicit fold policy is honored for any multi-rank replica —
-        # pure-TP (replica == tp) and dp>1 shapes included. Encoder layout is
-        # independent of the DiT's parallelism; the replica group is simply
-        # "the ranks that share this batch". `auto` keeps its conservative
-        # proposals below and never folds a pure-TP replica.
-        fold_replica = (
-            self.encoder_parallel == "fold"
-            and not self.disagg_mode
-            and replica_size > 1
+        mode, _ = proposed_encoder_folding(
+            self, tp_size=tp_size, dp_size=dp_size, sp_degree=sp_degree
         )
-
-        if self.pipeline_config.task_type == ModelTaskType.S2V:
-            return
-
-        if fold_replica:
-            mode = "replica"
-        elif fold_world:
-            mode = "world"
-        elif tp_size == 1 and sp_degree > 1:
-            # Preserve prior behavior for dp>1 / disaggregated SP runs.
-            mode = "sp"
-        else:
+        if mode is None:
             return
 
         # propose the fold group from the parallelism alone; the loader keeps it
@@ -1121,7 +1113,7 @@ class ServerArgs(DisaggServerArgsMixin):
                 self.vae_cpu_offload = False
             return
 
-        if (
+        if (self.direct_gpu_weight_loading and self.dit_cpu_offload is None) or (
             self.use_fsdp_inference
             and self.num_gpus > 1
             # FSDP shards across same-(dp, pp, tp) ranks; keep component offload
@@ -1132,7 +1124,8 @@ class ServerArgs(DisaggServerArgsMixin):
             # a GGUF or pre-quantized override may not support FSDP
             and self.transformer_weights_path is None
         ):
-            # FSDP shards only resident components; component offload would bypass it
+            # Direct GPU loading and FSDP keep an unset DiT resident while
+            # remaining free to offload auxiliary components.
             self.dit_cpu_offload = False
 
         # TODO: to be handled by each platform
@@ -1785,12 +1778,96 @@ class ServerArgs(DisaggServerArgsMixin):
                     self.master_port, 37, avoid=settled_ports
                 )
 
-    def _adjust_parallelism(self):
+    def _resolve_cfg_and_sp_degrees(self) -> "_ResolvedParallelism":
+        """Read-only resolution of effective TP/DP/PP/CFG/SP degrees, shared
+        between startup auto-tuning and ``_adjust_parallelism``."""
         sp_unspecified = self.sp_degree is None
         ulysses_unspecified = self.ulysses_degree is None
         ring_unspecified = self.ring_degree is None
         cfg_unspecified = self.enable_cfg_parallel is None
 
+        tp_size = self.tp_size or 1
+        dp_size = self.dp_size or 1
+        pp_size = max(1, self.pp_size or 1)
+        num_gpus = (
+            tp_size if (current_platform.is_cpu() and tp_size > 1) else self.num_gpus
+        )
+
+        enable_cfg = self.enable_cfg_parallel
+        cfg_degree = self.cfg_parallel_degree
+        auto_cfg_enabled = False
+        auto_cfg_disabled = False
+
+        # --cfg-parallel-size takes precedence over --enable-cfg-parallel bool.
+        if cfg_degree is not None:
+            if cfg_degree == 1:
+                enable_cfg = False
+            elif cfg_degree > 1:
+                enable_cfg = True
+            cfg_unspecified = False
+
+        # Auto-enable CFG parallel when user hasn't set any parallelism flags
+        # and there are enough GPUs. Only auto-enable for models whose default
+        # SamplingParams use classifier-free guidance (negative_prompt is not None),
+        # because non-CFG models (e.g. FLUX) crash when CFG parallel splits ranks.
+        if cfg_unspecified:
+            deployment_config = self.pipeline_config.get_model_deployment_config()
+            auto_cfg_parallel_degree = deployment_config.get_auto_cfg_parallel_degree(
+                num_gpus
+            )
+            if auto_cfg_parallel_degree < 1:
+                enable_cfg = False
+            else:
+                cfg_group_size = dp_size * tp_size * pp_size * auto_cfg_parallel_degree
+                if (
+                    (self.performance_mode or "auto").lower() != "manual"
+                    and deployment_config.auto_enable_cfg_parallel
+                    and num_gpus >= 2
+                    and num_gpus % cfg_group_size == 0
+                    and sp_unspecified
+                    and ulysses_unspecified
+                    and ring_unspecified
+                    # K/V gather must span the whole SP group left after CFG.
+                    and self.kv_gather_degree in (None, num_gpus // cfg_group_size)
+                    and self._model_default_uses_cfg()
+                ):
+                    cfg_degree = auto_cfg_parallel_degree
+                    enable_cfg = auto_cfg_parallel_degree > 1
+                    auto_cfg_enabled = enable_cfg
+                    auto_cfg_disabled = not enable_cfg
+                else:
+                    enable_cfg = False
+
+        if cfg_degree is None:
+            cfg_degree = 2 if enable_cfg else 1
+
+        # adjust sp_degree: allocate all remaining GPUs after TP, PP and DP
+        if self.sp_degree is not None:
+            sp_degree = self.sp_degree
+        elif current_platform.is_cpu():
+            # CPU supports Ulysses / KV-Gather SP.
+            sp_degree = self.ulysses_degree or self.kv_gather_degree or 1
+        else:
+            num_gpus_per_group = dp_size * tp_size * pp_size
+            if enable_cfg:
+                num_gpus_per_group *= cfg_degree
+            if num_gpus % num_gpus_per_group == 0:
+                sp_degree = num_gpus // num_gpus_per_group
+            else:
+                # Will be validated later
+                sp_degree = 1
+
+        return _ResolvedParallelism(
+            tp_size=tp_size,
+            dp_size=dp_size,
+            cfg_parallel_degree=cfg_degree,
+            enable_cfg_parallel=bool(enable_cfg),
+            sp_degree=max(1, sp_degree),
+            auto_cfg_enabled=auto_cfg_enabled,
+            auto_cfg_disabled=auto_cfg_disabled,
+        )
+
+    def _adjust_parallelism(self):
         if self.tp_size is None:
             self.tp_size = 1
 
@@ -1798,82 +1875,27 @@ class ServerArgs(DisaggServerArgsMixin):
             # CPU platform reuse num_gpus to represent num cpu numa nodes as devices
             self.num_gpus = self.tp_size
 
-        # --cfg-parallel-size takes precedence over --enable-cfg-parallel bool.
-        if self.cfg_parallel_degree is not None:
-            if self.cfg_parallel_degree == 1:
-                self.enable_cfg_parallel = False
-            elif self.cfg_parallel_degree > 1:
-                self.enable_cfg_parallel = True
-            cfg_unspecified = False
-
-        # Auto-enable CFG parallel when user hasn't set any parallelism flags
-        # and there are enough GPUs.  Only auto-enable for models whose default
-        # SamplingParams use classifier-free guidance (negative_prompt is not None),
-        # because non-CFG models (e.g. FLUX) crash when CFG parallel splits ranks.
-        if cfg_unspecified:
-            deployment_config = self.pipeline_config.get_model_deployment_config()
-            auto_cfg_parallel_degree = deployment_config.get_auto_cfg_parallel_degree(
-                self.num_gpus
+        resolved = self._resolve_cfg_and_sp_degrees()
+        self.enable_cfg_parallel = resolved.enable_cfg_parallel
+        self.cfg_parallel_degree = resolved.cfg_parallel_degree
+        if resolved.auto_cfg_enabled:
+            logger.info(
+                "Automatically enabled CFG parallel at degree %d for %d GPUs "
+                "because this model uses classifier-free guidance by default. "
+                "A request that turns CFG off still runs, but it has one branch, "
+                "so the other CFG rank(s) recompute it redundantly. Override with "
+                "--cfg-parallel-size 1, --tp-size, or --sp-degree / --ulysses-degree.",
+                self.cfg_parallel_degree,
+                self.num_gpus,
             )
-            if auto_cfg_parallel_degree < 1:
-                self.enable_cfg_parallel = False
-            else:
-                cfg_group_size = (
-                    self.dp_size
-                    * self.tp_size
-                    * max(1, self.pp_size)
-                    * auto_cfg_parallel_degree
-                )
-                if (
-                    self.performance_mode != "manual"
-                    and deployment_config.auto_enable_cfg_parallel
-                    and self.num_gpus >= 2
-                    and self.num_gpus % cfg_group_size == 0
-                    and sp_unspecified
-                    and ulysses_unspecified
-                    and ring_unspecified
-                    # K/V gather must span the whole SP group left after CFG.
-                    and self.kv_gather_degree in (None, self.num_gpus // cfg_group_size)
-                    and self._model_default_uses_cfg()
-                ):
-                    self.cfg_parallel_degree = auto_cfg_parallel_degree
-                    self.enable_cfg_parallel = auto_cfg_parallel_degree > 1
-                    if self.enable_cfg_parallel:
-                        logger.info(
-                            "Automatically enabled CFG parallel at degree %d for %d GPUs "
-                            "because this model uses classifier-free guidance by default. "
-                            "A request that turns CFG off still runs, but it has one branch, "
-                            "so the other CFG rank(s) recompute it redundantly. Override with "
-                            "--cfg-parallel-size 1, --tp-size, or --sp-degree / --ulysses-degree.",
-                            self.cfg_parallel_degree,
-                            self.num_gpus,
-                        )
-                    else:
-                        logger.info(
-                            "Automatically disabled CFG parallel for %d GPUs based on model deployment config.",
-                            self.num_gpus,
-                        )
-                else:
-                    self.enable_cfg_parallel = False
+        elif resolved.auto_cfg_disabled:
+            logger.info(
+                "Automatically disabled CFG parallel for %d GPUs based on model deployment config.",
+                self.num_gpus,
+            )
 
-        # Resolve cfg_parallel_degree to a concrete int now that enable_cfg_parallel is settled.
-        if self.cfg_parallel_degree is None:
-            self.cfg_parallel_degree = 2 if self.enable_cfg_parallel else 1
-
-        # adjust sp_degree: allocate all remaining GPUs after TP, PP and DP
         if self.sp_degree is None:
-            if current_platform.is_cpu():
-                # CPU supports Ulysses / KV-Gather SP.
-                self.sp_degree = self.ulysses_degree or self.kv_gather_degree or 1
-            else:
-                num_gpus_per_group = self.dp_size * self.tp_size * max(1, self.pp_size)
-                if self.enable_cfg_parallel:
-                    num_gpus_per_group *= self.cfg_parallel_degree
-                if self.num_gpus % num_gpus_per_group == 0:
-                    self.sp_degree = self.num_gpus // num_gpus_per_group
-                else:
-                    # Will be validated later
-                    self.sp_degree = 1
+            self.sp_degree = resolved.sp_degree
         if (
             self.ulysses_degree is None
             and self.ring_degree is None
@@ -1941,6 +1963,17 @@ class ServerArgs(DisaggServerArgsMixin):
 
         fsdp_domain_size = self.sp_degree * self.cfg_parallel_degree
         if self.hsdp_shard_dim is None:
+            if self.dp_size > 1 and self.hsdp_replicate_dim > 1:
+                raise ValueError(
+                    "With --dp-size > 1, --hsdp-replicate-dim is scoped within "
+                    "each DP replica's non-TP domain (sp_degree * "
+                    f"cfg_parallel_degree = {fsdp_domain_size}) rather than "
+                    f"across global DP replicas (got dp_size={self.dp_size}, "
+                    f"hsdp_replicate_dim={self.hsdp_replicate_dim}). Omit "
+                    "--hsdp-replicate-dim to default to hsdp_replicate_dim=1, "
+                    f"hsdp_shard_dim={fsdp_domain_size}, or pass "
+                    "--hsdp-shard-dim explicitly to confirm intra-replica HSDP."
+                )
             fsdp_bound = (
                 fsdp_domain_size
                 if self.tp_size > 1 or self.dp_size > 1 or self.pp_size > 1
@@ -2929,13 +2962,20 @@ class ServerArgs(DisaggServerArgsMixin):
             "--hsdp-replicate-dim",
             type=int,
             default=ServerArgs.hsdp_replicate_dim,
-            help="The data parallelism size.",
+            help=(
+                "HSDP replicate dimension (scoped within each DP replica's "
+                "non-TP domain when --dp-size, --tp-size, or --pp-size > 1)."
+            ),
         )
         parser.add_argument(
             "--hsdp-shard-dim",
             type=int,
             default=None,
-            help="The data parallelism shards. Defaults to num_gpus if not specified.",
+            help=(
+                "HSDP shard dimension. Defaults to the non-TP intra-replica "
+                "domain (or num_gpus when dp=tp=pp=1) divided by "
+                "--hsdp-replicate-dim."
+            ),
         )
         parser.add_argument(
             "--dist-timeout",
@@ -4701,7 +4741,7 @@ class ServerArgs(DisaggServerArgsMixin):
             )
 
         fsdp_domain_size = self.sp_degree * self.cfg_parallel_degree
-        scoped_fsdp = self.tp_size > 1 or self.dp_size > 1
+        scoped_fsdp = self.tp_size > 1 or self.dp_size > 1 or self.pp_size > 1
         if (
             scoped_fsdp
             and self.use_fsdp_inference

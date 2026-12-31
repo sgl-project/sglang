@@ -958,6 +958,10 @@ class Envs:
     # Enable deferred decode pre-allocation and non-blocking admission under
     # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
+    # Capture a seedless ("no_dsa_seed") EAGLE draft CUDA graph variant on CUDA
+    # disaggregated decode so newly admitted batches without step-0 DSA seeds
+    # avoid eager fallback; set False to opt out.
+    SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH = EnvBool(True)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -1186,14 +1190,14 @@ class Envs:
     # MXFP4 trtllm-gen MoE: deferred-finalize calls above 32 rows pass the finalized
     # output shape, so they hit FlashInfer's tuned tactics (off: only 97-384 rows do).
     SGLANG_OPT_MXFP4_DEFERRED_FINALIZED_SHAPE = EnvBool(_nv_mega_default)
-    # MXFP4 trtllm-gen MoE on SM100 / SM103: calls with <= 256 tokens run the JIT
+    # MXFP4 trtllm-gen MoE on SM100 / SM103: calls with <= 512 tokens run the JIT
     # routing + persistent FC1 / FC2 kernels (kernels/ops/moe/mxfp4_decode_moe.py) on
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
-    # Kimi K3.1 full-expert (TP=1/EP=1 or DWDP) MXFP4 MoE on SM100 / SM103:
-    # self-contained CUDA JIT path with no FlashInfer dependency (<= 256 tokens ->
-    # mxfp4_decode_moe, 257..65536 tokens -> mxfp4_prefill_moe).
+    # MXFP4 MoE on SM100 / SM103 (TP, EP, or full-expert shapes; SiTU or clamped
+    # SwiGLU): self-contained CUDA JIT path with no FlashInfer dependency
+    # (<= 512 tokens -> mxfp4_decode_moe, 513..65536 tokens -> mxfp4_prefill_moe).
     SGLANG_USE_CUDA_MXFP4_PREFILL_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
@@ -2541,6 +2545,11 @@ class Envs:
     SGLANG_OPT_FUSED_WO_B_AR_SHAPE_LOG = EnvBool(False)
     # Debug: run both the fused and the unfused wo_b and log their relative L2.
     SGLANG_DEBUG_FUSED_WO_B_AR = EnvBool(False)
+    # BF16 x BF16 -> FP32 GEMMs (routers, DSv4 compressor, FP32 LM head):
+    # "cublas" (default), "hpc" (HPC-Ops, sm90a), "deep_gemm", or "triton"
+    # (split-K Triton kernel whose bits do not depend on operand addresses;
+    # for SM80, where hpc and deep_gemm are unavailable). Deterministic inference
+    # keeps its batch-invariant matmul instead of "triton".
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one
