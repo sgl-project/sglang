@@ -17,6 +17,9 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
+from sglang.srt.layers.attention.dsa.utils import (
+    should_use_eagle_draft_noseed_cuda_graph,
+)
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
 from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
@@ -742,6 +745,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             and self.seed_dsa_topk_from_draft_extend
             and draft_input.dsa_topk_indices is None
             and not get_parallel().attn_dp_enabled
+            and not should_use_eagle_draft_noseed_cuda_graph()
         ):
             can_run_decode_cuda_graph = False
         self.draft_runtime.begin_draft_round(
