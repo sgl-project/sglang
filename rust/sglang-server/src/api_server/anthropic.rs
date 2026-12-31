@@ -26,8 +26,8 @@ use tonic::{Code, Status};
 use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
-    OutputParsing, SamplingDefaults, chat_event_stream, chat_sampling, prepare_chat_prompt,
-    resolve_chat_reasoning_state, unary_chat_response,
+    OutputParsing, SamplingDefaults, chat_chunk_stream, chat_sampling, chat_sse_data,
+    prepare_chat_prompt, resolve_chat_reasoning_state, unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
 use super::http::openai::{ChatFormatter, ChatTemplateKwargs, unix_seconds_u32};
@@ -770,7 +770,7 @@ impl Anthropic<'_> {
     ) -> Result<Events, AnthropicFailure> {
         let model = request.model.clone();
         let submitted = self.submit(request, true).await?;
-        let chunks = chat_event_stream(
+        let chunks = chat_chunk_stream(
             vec![(0, submitted.call)],
             message_id(),
             submitted.model,
@@ -783,7 +783,7 @@ impl Anthropic<'_> {
             None,
             false,
         );
-        Ok(Box::pin(anthropic_events(chunks, model)))
+        Ok(Box::pin(anthropic_events(chat_sse_data(chunks), model)))
     }
 
     /// `POST /v1/messages/count_tokens`: the rendered prompt's token count.

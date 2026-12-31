@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response, sse::Event},
     routing::post,
 };
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use sglang_processor::dynamo_parsers::tool_calling::jail::Annotated;
@@ -874,7 +874,7 @@ async fn chat_completions(
         },
     };
     if stream {
-        let event_stream = chat_event_stream(
+        let chunks = chat_chunk_stream(
             submitted,
             response_id,
             model,
@@ -886,8 +886,9 @@ async fn chat_completions(
             parallel_tool_calls,
             service_tier,
             state.server_args.enable_cache_report,
-        )
-        .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
+        );
+        let event_stream =
+            chat_sse_data(chunks).map(|data| Ok::<_, Infallible>(Event::default().data(data)));
         sse_response(event_stream)
     } else {
         unary_chat(
@@ -1278,7 +1279,7 @@ pub(crate) async fn unary_chat_response(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn chat_event_stream(
+pub(crate) fn chat_chunk_stream(
     submitted: Vec<(usize, CoreCall)>,
     response_id: String,
     model: String,
@@ -1290,7 +1291,7 @@ pub(crate) fn chat_event_stream(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
-) -> impl futures::Stream<Item = String> {
+) -> impl Stream<Item = Result<CreateChatCompletionStreamResponse, String>> {
     let count = submitted.len();
     let (reasoning_parser, reasoning_options, parser, tools, tool_options, deepseek) = match parsing
     {
@@ -1536,7 +1537,7 @@ pub(crate) fn chat_event_stream(
     };
 
     let parsed: std::pin::Pin<
-        Box<dyn futures::Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send>,
+        Box<dyn Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send>,
     > = if let Some(parser) = parser.filter(|_| !recipe_parses) {
         tool_call_stream(
             &parser,
@@ -1554,8 +1555,8 @@ pub(crate) fn chat_event_stream(
         // fragments, for some parsers) alone pass without parallel tool calls.
         let mut first_tool_call: Vec<Option<u32>> = vec![None; count];
         futures::pin_mut!(parsed);
-        while let Some(mut item) = parsed.next().await {
-            if let Some(response) = item.data.as_mut() {
+        while let Some(item) = parsed.next().await {
+            if let Some(mut response) = item.data {
                 // recipe's calls pass whole, as Python's recipe path passes them.
                 if !parallel_tool_calls && !recipe_parses {
                     for choice in &mut response.choices {
@@ -1575,12 +1576,11 @@ pub(crate) fn chat_event_stream(
                         }
                     }
                 }
-                yield serialize_chat_stream_response(response);
+                yield Ok(response);
             } else if let Some(error) = item.error {
-                yield error;
+                yield Err(error);
             }
         }
-        yield "[DONE]".to_string();
     }
 }
 
@@ -1658,6 +1658,17 @@ fn stopped(output: &CoreOutput) -> bool {
         output.finish_reason,
         Some(FinishReason::Known(FinishKind::Stop(_)))
     )
+}
+
+pub(crate) fn chat_sse_data(
+    chunks: impl Stream<Item = Result<CreateChatCompletionStreamResponse, String>>,
+) -> impl Stream<Item = String> {
+    chunks
+        .map(|item| match item {
+            Ok(chunk) => serialize_chat_stream_response(&chunk),
+            Err(error) => error,
+        })
+        .chain(futures::stream::once(async { "[DONE]".to_string() }))
 }
 
 fn serialize_chat_stream_response(response: &CreateChatCompletionStreamResponse) -> String {
@@ -1748,8 +1759,8 @@ mod tests {
         gemma4_tool_reply_state, post_json, sse_frames, with_cached_tokens,
     };
     use super::{
-        OutputParsing, SamplingDefaults, chat_event_stream, chat_logprobs, chat_media,
-        chat_sampling_params, merge_template_stops, unary_chat,
+        OutputParsing, SamplingDefaults, chat_chunk_stream, chat_logprobs, chat_media,
+        chat_sampling_params, chat_sse_data, merge_template_stops, unary_chat,
     };
     use crate::message::config::{DefaultSamplingParams, ServerArgs};
     use crate::message::request::{Request, RequestKind};
@@ -2488,7 +2499,7 @@ mod tests {
                 .unwrap();
         });
         let parsing = OutputParsing::DeepSeek(deepseek_options(&formatter, body));
-        let stream = chat_event_stream(
+        let chunks = chat_chunk_stream(
             vec![choice],
             "id".into(),
             "model".into(),
@@ -2501,7 +2512,7 @@ mod tests {
             None,
             false,
         );
-        let frames: Vec<serde_json::Value> = stream
+        let frames: Vec<serde_json::Value> = chat_sse_data(chunks)
             .filter_map(|frame| async move { serde_json::from_str(&frame).ok() })
             .collect()
             .await;
@@ -2589,7 +2600,7 @@ mod tests {
             .unwrap();
         tx.send(chunk("r0", "is", true)).await.unwrap();
 
-        let stream = chat_event_stream(
+        let chunks = chat_chunk_stream(
             vec![choice],
             "chatcmpl-test".into(),
             "model".into(),
@@ -2602,8 +2613,7 @@ mod tests {
             None,
             false,
         );
-        futures::pin_mut!(stream);
-        let frames: Vec<String> = stream.collect().await;
+        let frames: Vec<String> = chat_sse_data(chunks).collect().await;
         let role: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
         let first_reasoning: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
         let second_reasoning: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
@@ -2728,7 +2738,7 @@ mod tests {
             tx.send(chunk("r0", "Par", false)).await.unwrap();
             tx.send(chunk("r0", "is", true)).await.unwrap();
 
-            let stream = chat_event_stream(
+            let chunks = chat_chunk_stream(
                 vec![choice],
                 "chatcmpl-test".into(),
                 "model".into(),
@@ -2741,8 +2751,7 @@ mod tests {
                 None,
                 cache_report,
             );
-            futures::pin_mut!(stream);
-            let frames: Vec<String> = stream.collect().await;
+            let frames: Vec<String> = chat_sse_data(chunks).collect().await;
             assert_eq!(frames.len(), 5);
             let role: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
             let delta: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
