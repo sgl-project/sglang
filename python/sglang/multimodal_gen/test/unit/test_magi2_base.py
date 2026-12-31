@@ -3,6 +3,7 @@
 
 import json
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -160,6 +161,103 @@ def test_base_sharded_load(tmp_path, rank, parallel, monkeypatch):
     assert torch.equal(m.router.expert_bias, w[key + "router.expert_bias"][rows])
 
 
+@pytest.mark.parametrize(
+    "shared,prefetch,tier",
+    [
+        (True, False, None),
+        (False, True, None),
+        (True, True, "gptq_int4"),
+        (True, True, "nvfp4_cost"),
+    ],
+)
+def test_expert_slots_require_shared_bf16_prefetch(
+    tmp_path, cuda_platform, shared, prefetch, tier
+):
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    with (
+        patch.object(
+            current_platform, "device_shares_host_memory", return_value=shared
+        ),
+        pytest.raises(ValueError, match="expert slots require"),
+    ):
+        loader.load_magi2_base_dit(
+            component_path=str(tmp_path),
+            config=_tiny(),
+            device=torch.device("cuda"),
+            quant_tier=tier,
+            expert_prefetch=prefetch,
+            expert_slots=2,
+        )
+
+
+def _tiny_gpu_inputs(seed):
+    ids = torch.tensor([0, 0, 1, 2, 1, 0, 2, 2], device="cuda")
+    coords = torch.ones(8, 10, device="cuda")
+    coords[:, 0] = torch.arange(8, device="cuda")
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(8, 8, device="cuda", generator=gen)
+    text = torch.randn(3, 12, device="cuda", generator=gen)
+    time = torch.randn(8, 8, device="cuda", generator=gen)
+    return x, text, coords, ids, time
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux"
+    or not torch.cuda.is_available()
+    or torch.version.cuda is None
+    or torch.cuda.get_device_capability()[0] not in (9, 10, 12),
+    reason="requires CUDA FlashAttention and mapped host memory",
+)
+@torch.inference_mode()
+def test_streamed_experts_match_resident_after_cancel(tmp_path, srt_runtime):
+    """A cancelled forward must leave the single slot reusable through the tail group."""
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    cfg = _tiny()
+    cfg.arch_config.head_dim = 128
+    cfg.arch_config.moe_num_heads = 4
+    cfg.arch_config.split_merge_intermediate_size = 4 * 128
+    cfg.arch_config.moe_expert_intermediate_size = 256
+    weights = _weights(cfg)
+    _save_shards(tmp_path / "base", weights)
+    device = torch.device("cuda")
+    args = dict(component_path=str(tmp_path), config=cfg, device=device)
+    resident = loader.load_magi2_base_dit(**args)
+    with patch.object(current_platform, "device_shares_host_memory", return_value=True):
+        model = loader.load_magi2_base_dit(
+            **args, expert_prefetch=True, expert_heads_per_slot=3, expert_slots=1
+        )
+    with pytest.raises(ValueError, match="streamed expert"):
+        model.validate_weight_update_source(weights_path=str(tmp_path))
+    with pytest.raises(ValueError, match="LoRA"):
+        model.validate_lora_layers(["blocks.1.mlp"])
+    stream = model.expert_stream
+    experts = model.blocks[1].mlp.moe_mlp.experts
+    assert experts.w13_weight.numel() == experts.w2.numel() == 0
+    with (
+        pytest.raises(RuntimeError, match="cancelled"),
+        stream.session(),
+        stream.run(device),
+        stream.acquire(experts, 0) as (gate_up, down),
+    ):
+        for name, tensor in (("W_gate_up", gate_up), ("W_down", down)):
+            table = weights[f"block.layers.1.mlp.moe_mlp.{name}"]
+            assert torch.equal(tensor.cpu(), table.chunk(experts.num_heads)[0])
+        raise RuntimeError("cancelled")
+
+    batch = SimpleNamespace(
+        sampling_params=SimpleNamespace(quality="lossless"), extra={}
+    )
+    with stream.session():
+        for step in range(2):
+            inputs = _tiny_gpu_inputs(42 + step)
+            with set_forward_context(
+                step, None, forward_batch=batch, quality="lossless"
+            ):
+                assert torch.equal(model(*inputs, 6), resident(*inputs, 6))
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.get_device_capability()[0] not in (9, 10),
@@ -191,13 +289,7 @@ def test_packed_gpu_forward(tmp_path, srt_runtime):
         plain = model.blocks[1].mlp.moe_mlp.experts.head_weights(head)
         for got, ref in zip(packed.head_weights(head), plain):
             assert torch.equal(got, ref)
-    ids = torch.tensor([0, 0, 1, 2, 1, 0, 2, 2], device="cuda")
-    coords = torch.ones(8, 10, device="cuda")
-    coords[:, 0] = torch.arange(8, device="cuda")
-    gen = torch.Generator(device="cuda").manual_seed(42)
-    x = torch.randn(8, 8, device="cuda", generator=gen)
-    text = torch.randn(3, 12, device="cuda", generator=gen)
-    time = torch.randn(8, 8, device="cuda", generator=gen)
+    x, text, coords, ids, time = _tiny_gpu_inputs(42)
     out = model(x, text, coords, ids, time, 6)
     assert out.shape == (8, 8) and out.dtype == torch.float32
     assert torch.isfinite(out).all()
