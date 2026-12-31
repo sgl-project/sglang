@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner.verify_metadata_runner import VerifyInputs
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -132,7 +133,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
 )
-from sglang.srt.utils.device import async_h2d, empty_device_cache
+from sglang.srt.utils.device import async_h2d, create_device_event, empty_device_cache
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -240,6 +241,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     _sim_step_raw = None
     _sim_seed_buf = None
     _prepare_inputs_once = False
+    _verify_inputs_ready = None
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _runtime = None
@@ -596,6 +598,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+        if (
+            _is_npu
+            and target_is_dsv41
+            and envs.SGLANG_NPU_DSV41_EARLY_VERIFY_METADATA.get()
+            and self._verify_planner.mode_value == "static"
+            and get_parallel().pp_size == 1
+        ):
+            self._verify_inputs_ready = create_device_event(self.device)
         self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
         static_pp1 = (
             self._verify_planner.mode_value == "static" and parallel.pp_size == 1
@@ -1087,6 +1097,40 @@ class DSparkWorkerV2(BaseSpecWorker):
             return None
         return input_ids[: max_bs * width].view(max_bs, width)
 
+    def _stage_verify_metadata_early(self, *, batch: ScheduleBatch, verify_window):
+        runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        metadata_runner = (
+            None if runner is None else getattr(runner, "verify_metadata_runner", None)
+        )
+        if metadata_runner is None:
+            return
+        bs = batch.seq_lens.shape[0]
+        if (
+            runner.require_mlp_tp_gather
+            and batch.global_num_tokens
+            and max(batch.global_num_tokens) != bs
+        ):
+            metadata_runner.discard()
+            return
+        inputs = VerifyInputs(
+            positions=verify_window.positions_2d.reshape(-1),
+            out_cache_loc=verify_window.verify_cache_loc,
+            req_pool_indices=batch.req_pool_indices,
+            seq_lens=batch.seq_lens,
+        )
+        if metadata_runner.can_run(inputs):
+            metadata_runner.run(inputs, after=self._verify_inputs_ready)
+        else:
+            metadata_runner.discard()
+
+    def _discard_verify_metadata_early(self) -> None:
+        runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        metadata_runner = (
+            None if runner is None else getattr(runner, "verify_metadata_runner", None)
+        )
+        if metadata_runner is not None:
+            metadata_runner.discard()
+
     def clear_cache_pool(self):
         if not self._hosts_draft:
             return
@@ -1501,6 +1545,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             anchor_ids=anchor_ids,
             draft_kv_ring=self.draft_kv_ring,
         )
+        if self._verify_inputs_ready is not None:
+            self._verify_inputs_ready.record()
 
         sampling_info = batch.sampling_info
         facts = batch.sampling_info.facts
@@ -1532,6 +1578,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
             )
+        if self._verify_inputs_ready is not None:
+            self._stage_verify_metadata_early(batch=batch, verify_window=verify_window)
         draft_block_ids = proposal.draft_block_ids
         draft_block = proposal.draft_block
         draft_tokens = draft_block.draft_tokens
@@ -1630,6 +1678,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
+        if self._verify_inputs_ready is not None and not can_run_cuda_graph:
+            self._discard_verify_metadata_early()
         target_on_shard = self._verify_executor.target_logits_on_shard(
             batch=batch, draft_block=draft_block, logits_output=logits_output
         )

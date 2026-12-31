@@ -30,6 +30,12 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_buffer_registry import same_tensor_view
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.utils.device import (
+    create_device_event,
+    create_device_stream,
+    current_device_stream,
+    device_stream_context,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -72,10 +78,17 @@ class VerifyMetadataRunner:
     def __init__(self, verify_runner: DecodeCudaGraphRunner, glue: MetadataGlueGraph):
         self._verify = verify_runner
         self._glue = glue
-        self._stream = torch.cuda.Stream(
-            device=verify_runner.device, priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
-        )
-        self._done = torch.cuda.Event()
+        self._device = torch.device(verify_runner.device)
+        self._is_npu = self._device.type == "npu"
+        if self._is_npu:
+            self._stream = create_device_stream(self._device)
+            self._done = create_device_event(self._device)
+        else:
+            self._stream = torch.cuda.Stream(
+                device=verify_runner.device,
+                priority=envs.SGLANG_PLB_STREAM_PRIORITY.get(),
+            )
+            self._done = torch.cuda.Event()
         self._prepared: Optional[_Prepared] = None
         verify_runner.attn_backend.use_verify_metadata_prepared_ahead()
 
@@ -125,17 +138,26 @@ class VerifyMetadataRunner:
             return False
         return self._glue.is_captured(key)
 
-    def run(self, inputs: VerifyInputs, *, after: torch.cuda.Event) -> None:
+    def run(self, inputs: VerifyInputs, *, after: Any) -> None:
         """Copy ``inputs`` into the verify slots and replay the glue graph on the side
         stream after ``after``; the caller checked ``can_run``."""
         self.discard()
         key = self._key(inputs)
         sources = _slot_sources(inputs)
         checkpoint_ids = self._verify._verify_checkpoint_ids
-        main = torch.cuda.current_stream()
+        main = (
+            current_device_stream(self._device)
+            if self._is_npu
+            else torch.cuda.current_stream()
+        )
+        stream_ctx = (
+            device_stream_context(self._stream)
+            if self._is_npu
+            else torch.cuda.stream(self._stream)
+        )
         track = None
         self._stream.wait_event(after)
-        with torch.cuda.stream(self._stream):
+        with stream_ctx:
             self._verify.buffer_registry.copy_slots(sources)
             if checkpoint_ids is not None:
                 # The glue replay reads the checkpoint ids.
@@ -191,7 +213,12 @@ class VerifyMetadataRunner:
         """Order the current stream after the prepared side-stream work and drop it;
         a verify that does not replay the graph calls this before it runs."""
         if self._prepared is not None:
-            torch.cuda.current_stream().wait_event(self._done)
+            main = (
+                current_device_stream(self._device)
+                if self._is_npu
+                else torch.cuda.current_stream()
+            )
+            main.wait_event(self._done)
             self._prepared = None
 
 

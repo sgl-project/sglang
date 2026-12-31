@@ -308,5 +308,28 @@ def test_discard_orders_a_verify_that_does_not_replay_after_the_record():
     assert (seq_lens_buf[:2] + 0).tolist() == inputs.seq_lens.tolist()
 
 
+def test_npu_glue_capture_failure_rebuilds_metadata_eagerly():
+    from unittest.mock import MagicMock
+
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
+
+    glue = MetadataGlueGraph("npu")
+    backend = MagicMock(attn_backend_list=None)
+    backend.requires_eager_metadata_for.return_value = False
+    batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+    with (
+        patch.object(torch, "device", return_value=SimpleNamespace(type="npu")),
+        patch.object(torch, "npu", create=True) as npu,
+    ):
+        npu.graph.side_effect = RuntimeError("capture failed")
+        for _ in range(glue.NUM_WARMUP + 1):
+            glue.run(backend, batch, key=1)
+    assert glue.disabled
+    assert not glue.is_captured(1)
+    assert glue.eager == 1
+    assert backend.init_forward_metadata_out_graph.call_count == glue.NUM_WARMUP + 1
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
