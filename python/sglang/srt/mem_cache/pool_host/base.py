@@ -451,6 +451,9 @@ class HostKVCache(abc.ABC):
     dcp_rank = 0
     shared_allocation_domain = None
     stores_page_envelope = False
+    # L3 layout ID for one contiguous KV page (e.g. "kv_with_scales_v1").
+    # None uses the pool's default storage format.
+    l3_packed_page_format: str | None = None
     # Names this pool's page byte format in storage keys when it has one of its
     # own, so pages persisted in another format miss instead of loading.
     storage_format_tag: Optional[str] = None
