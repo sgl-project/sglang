@@ -213,6 +213,7 @@ class TestBootstrapAuth(CustomTestCase):
     def test_http_server_proxy_forwards_admin_key_to_bootstrap(self):
         engine, _ = self.make_servers(self.admin_key)
         engine.transfer_engine_info[0] = ("seed-session", {"weight": [1, 2, 3]})
+        client = TestClient(app)
         with TestClient(engine.app) as bootstrap_client:
 
             def _forward_get(url, *, params=None, headers=None, timeout=None):
@@ -220,58 +221,54 @@ class TestBootstrapAuth(CustomTestCase):
                     urlsplit(url).path, params=params, headers=headers
                 )
 
-            with (
-                get_context().override_server_args(
-                    admin_api_key=self.admin_key, engine_info_bootstrap_port=6789
-                ),
-                patch.object(
-                    http_server._global_state,
-                    "tokenizer_manager",
-                    SimpleNamespace(server_args=get_server_args()),
-                ),
-                patch.object(http_server.requests, "get", side_effect=_forward_get),
-                TestClient(app) as client,
+            with get_context().override_server_args(
+                admin_api_key=self.admin_key, engine_info_bootstrap_port=6789
             ):
-                self.assertEqual(
-                    client.get(
-                        "/remote_instance_transfer_engine_info?rank=0"
-                    ).status_code,
-                    401,
+                fake_state = SimpleNamespace(
+                    tokenizer_manager=SimpleNamespace(server_args=get_server_args())
                 )
-                ok = client.get(
-                    "/remote_instance_transfer_engine_info?rank=0",
-                    headers=self.headers,
-                )
-                self.assertEqual(ok.status_code, 200)
-                self.assertEqual(
-                    ok.json(),
-                    {
-                        "rank": 0,
-                        "remote_instance_transfer_engine_info": [
-                            "seed-session",
-                            {"weight": [1, 2, 3]},
-                        ],
-                    },
-                )
+                with (
+                    patch.object(http_server, "_global_state", fake_state),
+                    patch.object(http_server.requests, "get", side_effect=_forward_get),
+                ):
+                    self.assertEqual(
+                        client.get(
+                            "/remote_instance_transfer_engine_info?rank=0"
+                        ).status_code,
+                        401,
+                    )
+                    ok = client.get(
+                        "/remote_instance_transfer_engine_info?rank=0",
+                        headers=self.headers,
+                    )
+                    self.assertEqual(ok.status_code, 200)
+                    self.assertEqual(
+                        ok.json(),
+                        {
+                            "rank": 0,
+                            "remote_instance_transfer_engine_info": [
+                                "seed-session",
+                                {"weight": [1, 2, 3]},
+                            ],
+                        },
+                    )
 
             # A proxy whose key differs from bootstrap's is refused by bootstrap.
-            with (
-                get_context().override_server_args(
-                    admin_api_key="other-admin", engine_info_bootstrap_port=6789
-                ),
-                patch.object(
-                    http_server._global_state,
-                    "tokenizer_manager",
-                    SimpleNamespace(server_args=get_server_args()),
-                ),
-                patch.object(http_server.requests, "get", side_effect=_forward_get),
-                TestClient(app) as client,
+            with get_context().override_server_args(
+                admin_api_key="other-admin", engine_info_bootstrap_port=6789
             ):
-                refused = client.get(
-                    "/remote_instance_transfer_engine_info?rank=0",
-                    headers={"Authorization": "Bearer other-admin"},
+                fake_state = SimpleNamespace(
+                    tokenizer_manager=SimpleNamespace(server_args=get_server_args())
                 )
-                self.assertEqual(refused.status_code, 400)
+                with (
+                    patch.object(http_server, "_global_state", fake_state),
+                    patch.object(http_server.requests, "get", side_effect=_forward_get),
+                ):
+                    refused = client.get(
+                        "/remote_instance_transfer_engine_info?rank=0",
+                        headers={"Authorization": "Bearer other-admin"},
+                    )
+                    self.assertEqual(refused.status_code, 400)
 
     def test_weight_transporter_sends_admin_key_to_bootstrap(self):
         for client_key, expected in (
