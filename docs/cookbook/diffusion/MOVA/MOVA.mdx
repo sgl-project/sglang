@@ -61,6 +61,7 @@ See [Performance Optimization](/docs/sglang-diffusion/performance-optimization) 
 - `--tp-size`: Tensor parallelism size. Text encoder offload does not require TP 1; see [Encoder Parallelism](/docs/sglang-diffusion/encoder_parallel) for encoder placement and sharding.
 - `--ring-degree`: The degree of ring attention-style SP in USP
 - `--ulysses-degree`: The degree of DeepSpeed-Ulysses-style SP in USP
+- `--kv-gather-degree`: The degree of K/V-gather SP in USP (composes with `--ulysses-degree`; mutually exclusive with `--ring-degree > 1`). On 8 GPUs, because the video (40 heads) and audio (12 heads) DiTs share `gcd(40, 12) = 4`, single-node alternatives to the benchmarked `--ulysses-degree 4 --ring-degree 2` layout include 2D `Ulysses 4 × K/V-Gather 2` (`--ulysses-degree 4 --kv-gather-degree 2`) and `CFG 2 × Ulysses 4` (`--enable-cfg-parallel --ulysses-degree 4`), both unbenchmarked; see [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism).
 - `--adjust-frames`: `sglang generate` / request sampling option that adjusts the frame count automatically; it already defaults to `false` for MOVA
 - `--enable-torch-compile`: Enable torch.compile for faster inference
 

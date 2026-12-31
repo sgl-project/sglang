@@ -62,16 +62,23 @@ See [Performance Optimization](/docs/sglang-diffusion/performance-optimization) 
 ### 3.3 Multi-GPU: tensor and sequence parallelism
 
 Krea-2 supports two multi-GPU axes that can be combined; `--num-gpus` must equal
-`tp_size × ulysses_degree`.
+`tp_size × sp_degree` (where `sp_degree = ulysses_degree × ring_degree × kv_gather_degree`,
+with at most one of `--ring-degree` or `--kv-gather-degree` above 1).
 
 - **Tensor parallelism (`--tp-size N`)** shards the DiT weights across GPUs, lowering
   per-GPU VRAM. Krea-2's attention heads (48 query / 12 KV) and text heads (20) are
   divisible by a tp size of 1, 2, or 4.
-- **Sequence parallelism / Ulysses (`--ulysses-degree N`)** shards the image-token
-  sequence across GPUs while keeping the text prefix replicated. It does **not** shard
-  weights (per-GPU VRAM is unchanged), but its output is **bitwise-identical** to
-  single-GPU. It currently requires a single prompt per request (ragged/padded
-  multi-prompt batches under SP are not supported — use `--tp-size` for those).
+- **Sequence parallelism (`--ulysses-degree N`, `--kv-gather-degree M`)** shards the
+  image-token sequence across GPUs while keeping the text prefix replicated. It does
+  **not** shard weights (per-GPU VRAM is unchanged), and 2-GPU Ulysses output is
+  **bitwise-identical** to single-GPU. On 8 GPUs, `--ulysses-degree 8` is supported via
+  automatic GQA KV-head replication (48 query heads divide 8, replicating the 12 KV
+  heads across ranks), or you can use 2D `Ulysses 4 × K/V-Gather 2`
+  (`--ulysses-degree 4 --kv-gather-degree 2`) to avoid KV replication (both 8-GPU
+  layouts are unbenchmarked; see
+  [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism)). SP currently
+  requires a single prompt per request (ragged/padded multi-prompt batches under SP
+  are not supported — use `--tp-size` for those).
 
 ```bash Command
 # Tensor parallel (2 GPUs) — lowest per-GPU VRAM (DiT weights sharded)

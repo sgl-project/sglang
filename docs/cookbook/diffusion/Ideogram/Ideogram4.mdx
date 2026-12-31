@@ -293,7 +293,7 @@ HF_TOKEN=$HF_TOKEN sglang serve \
   --port 30010
 ```
 
-Replace the model ID with `fal/ideogram-v4-fast` to use the same layouts for Fast. TP2 and Ulysses/SP2 are the validated configurations; Ring SP is not yet validated for this pipeline. Ideogram 4 has 18 attention heads, so any other TP degree must divide 18.
+Replace the model ID with `fal/ideogram-v4-fast` to use the same layouts for Fast. TP2 and Ulysses/SP2 are the validated configurations; Ring SP is not yet validated for this pipeline. Ideogram 4 has 18 attention heads, so any other TP or pure-Ulysses degree must divide 18. For 4- or 8-GPU sequence parallelism where 18 is not divisible by 4 or 8, SGLang supports 2D `Ulysses × K/V-Gather` (`--ulysses-degree 2 --kv-gather-degree 2` on 4 GPUs and `--ulysses-degree 2 --kv-gather-degree 4` on 8 GPUs, also auto-factored from `--sp-degree 4` / `8`; unvalidated on Ideogram 4 — see [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism)).
 
 ### Layerwise offload
 

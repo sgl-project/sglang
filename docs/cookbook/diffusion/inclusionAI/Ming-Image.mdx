@@ -98,6 +98,12 @@ sglang serve --model-path /models/Ming-Image-0.2-Design-Layer
 
 DiT parallelism reuses the native TP and sequence-parallel attention layers.
 The DiT has 30 attention heads: TP multiplied by Ulysses must divide 30.
+For 4- or 8-GPU sequence parallelism where 30 is not divisible by 4 or 8,
+2D `Ulysses × K/V-Gather` (`--ulysses-degree 2 --kv-gather-degree 2` on 4 GPUs
+or `--ulysses-degree 2 --kv-gather-degree 4` on 8 GPUs, auto-factored from
+`--sp-degree 4` / `8`) removes the head-count ceiling (unverified beyond the
+validated 2-GPU H200 layouts; see
+[Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism)).
 Encoder folding has its own head constraints; two-way folding is compatible
 with the 16-head language tower, 16-head vision tower, and 12-head connector.
 Do not infer encoder compatibility from the DiT's head count.

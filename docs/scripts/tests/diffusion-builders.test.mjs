@@ -1310,3 +1310,59 @@ test("Qwen-Image 2.1 multi-GPU consumer autoTopology shards weights with TP2", (
     assert.equal(resolve(qwen21, { hw, gpus_per_node: 1, placement: "offload" }).verified, true);
   }
 });
+
+test("shared deployment builder supports opt-in kv_gather_degree without changing non-opt-in pickers", () => {
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  // Opt-in gating keeps existing builder selections and URL hashes untouched.
+  assert.match(shared, /const supportsKvGather = Boolean\(/);
+  assert.match(shared, /"kv_gather_degree" in \(commandBuilder\.defaultSelection \|\| \{\}\)/);
+  assert.match(shared, /commandBuilder\.resource\?\.supportsKvGather/);
+  assert.match(shared, /const topologyKeys = supportsKvGather\s*\?\s*\["tp_size", "ulysses_degree", "ring_degree", "kv_gather_degree"\]\s*:\s*\["tp_size", "ulysses_degree", "ring_degree"\]/);
+  assert.match(shared, /Number\(topology\.kv_gather_degree\) > 1 && `K\/V gather \$\{topology\.kv_gather_degree\}`/);
+  assert.match(shared, /if \(supportsKvGather && parsed > 1\)/);
+  assert.match(shared, /if \(key === "kv_gather_degree"\) next\.ring_degree = 1;/);
+  assert.match(shared, /else if \(key === "ring_degree"\) next\.kv_gather_degree = 1;/);
+  assert.match(shared, /supportsKvGather \? \[\["kv_gather_degree", "K\/V gather", \[1, 2, 4, 8\]\]\] : \[\]/);
+
+  // COMMAND ENGINE anchors multi-node flags right after --kv-gather-degree.
+  const start = shared.indexOf("// ==== COMMAND ENGINE ====");
+  const end = shared.indexOf("// ==== end COMMAND ENGINE ====");
+  assert.ok(start >= 0 && end > start);
+  const createEngine = new Function(
+    "config",
+    `${shared.slice(start, end)}\nreturn { renderCommand };`,
+  );
+  const engine = createEngine({
+    modelName: "TestModel",
+    supportedHardware: ["h200"],
+    matchDims: [],
+    overlayDims: [],
+    cells: [],
+  });
+  const cmd = engine.renderCommand(
+    {
+      nnodes: 2,
+      flags: [
+        "--model-path org/test-model",
+        "--num-gpus 16",
+        "--ulysses-degree 4",
+        "--kv-gather-degree 4",
+        "--port 30000",
+      ],
+    },
+    { hw: "h200", nodes: 2 },
+    { NODE_RANK: "0", NODE0_IP: "10.0.0.1" },
+    "python",
+  );
+  assert.match(
+    cmd,
+    /--kv-gather-degree 4[\s\\\n]+--nnodes 2[\s\\\n]+--node-rank 0[\s\\\n]+--dist-init-addr 10\.0\.0\.1:20000[\s\\\n]+--port 30000/,
+  );
+
+  // Existing pickers stay untouched when they do not opt into kv_gather_degree.
+  for (const page of ["SandAI/MAGI-2.mdx", "Kandinsky/Kandinsky6-SR.mdx"]) {
+    const cfg = get(page);
+    assert.equal("kv_gather_degree" in (cfg.commandBuilder.defaultSelection || {}), false, page);
+    assert.equal(Boolean(cfg.commandBuilder.resource?.supportsKvGather), false, page);
+  }
+});
