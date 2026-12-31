@@ -86,10 +86,68 @@ def _serves_block_fp8_as_mxfp8_on_flashinfer(model_runner: ModelRunner) -> bool:
     return False
 
 
+def is_solo_elastic_ep_joiner_warmup(model_runner: ModelRunner) -> bool:
+    """A joiner not deferred to cohort recapture warms up alone; a dummy forward would hang in NIXL connect_ranks."""
+    return bool(
+        get_exec().moe.is_ep_offset_joiner
+        and not model_runner._joiner_ready_is_deferred()
+    )
+
+
+def maybe_load_flashinfer_autotune_cache(model_runner: ModelRunner) -> bool:
+    """Load persisted per-rank FlashInfer tactics without running a warmup forward."""
+    mr = model_runner
+    if (
+        not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+        or not _supports_flashinfer_autotune(
+            mr, for_speculative_draft=mr.is_draft_worker
+        )
+    ):
+        return False
+
+    # Skip TP agreement: tactics affect only numerics, and deterministic inference is excluded above.
+    cache_path = flashinfer_autotune_cache_path(mr, create_dir=False)
+    loaded = False
+    level = logging.INFO
+    if cache_path.is_file():
+        from flashinfer.autotuner import AutoTuner
+
+        try:
+            loaded = AutoTuner.get().load_configs(str(cache_path)) is not False
+            reason = (
+                "loaded cached tactics"
+                if loaded
+                else "cached tactics did not match; serving with defaults"
+            )
+        except (OSError, ValueError) as exc:
+            level = logging.WARNING
+            reason = f"failed to load cached tactics ({exc}); serving with defaults"
+    else:
+        reason = "no cached tactics; serving with defaults"
+
+    logger.log(
+        level,
+        "Skipping FlashInfer autotune warmup forward on elastic-EP joiner (%s): %s.",
+        cache_path,
+        reason,
+    )
+    return loaded
+
+
 def should_run_flashinfer_autotune(
     model_runner: ModelRunner, *, for_speculative_draft: bool = False
 ) -> bool:
     """Check if flashinfer autotune should be run."""
+    if is_solo_elastic_ep_joiner_warmup(model_runner):
+        return False
+    return _supports_flashinfer_autotune(
+        model_runner, for_speculative_draft=for_speculative_draft
+    )
+
+
+def _supports_flashinfer_autotune(
+    model_runner: ModelRunner, *, for_speculative_draft: bool
+) -> bool:
     mr = model_runner
     if mr.device != "cuda":
         return False
@@ -258,7 +316,9 @@ def _autotune_cache_key(
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
 
 
-def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
+def flashinfer_autotune_cache_path(
+    model_runner: ModelRunner, *, create_dir: bool = True
+) -> Path:
     import flashinfer
 
     mr = model_runner
@@ -282,7 +342,8 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
         / arch
         / cache_key
     )
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    if create_dir:
+        cache_dir.mkdir(parents=True, exist_ok=True)
     rank_key = _rank_key()
     if (
         get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
