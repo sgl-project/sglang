@@ -313,6 +313,24 @@ class Fp8BlockFormat(ExpertFormat):
         )
 
 
+class Fp8OnlineFormat(ExpertFormat):
+    label = "online FP8 on XPU"
+
+    @classmethod
+    def supports(cls, base_method, scheme) -> bool:
+        if accelerator_type() != "xpu":
+            return False
+        from sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe import (
+            XPUOnlineFp8MoEMethod,
+        )
+
+        return (
+            isinstance(base_method, XPUOnlineFp8MoEMethod)
+            and not base_method.block_quant
+            and base_method.quant_config.activation_scheme == "dynamic"
+        )
+
+
 class W8A8Fp8Format(ExpertFormat):
     label = "W8A8 FP8 (per-channel, dynamic activations)"
 
@@ -476,6 +494,7 @@ class _ThroughMarlinRunner:
 FORMATS = [
     UnquantizedFormat,
     Fp8BlockFormat,
+    Fp8OnlineFormat,
     W8A8Fp8Format,
     W8A8Int8Format,
     BlockInt8Format,
