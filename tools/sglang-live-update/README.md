@@ -77,6 +77,15 @@ but cannot authorize a swap. Inspect `plan.live_eligible` before applying.
 Reject the entire batch on stale evidence, startup dependencies, changed
 imports or signatures, or a kernel without a matching owner.
 
+## Reversible edits
+
+[swap.py](src/swap.py) checks the loaded bytecode and validates all bindings
+before changing any of them. Keep the returned undo entries until restoration.
+For a directly launched `@triton.jit` function, [kernels.py](src/kernels.py)
+keeps the original device caches for undo. This initial adapter rejects known
+inlined helpers and unsupported Triton layouts. It does not rebuild native
+extensions or replace autotuners.
+
 ## Scope and checks
 
 Use `diff_source(old, new)` to classify changes without executing a candidate.

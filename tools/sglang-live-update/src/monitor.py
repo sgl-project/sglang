@@ -184,6 +184,18 @@ class _RecorderState:
         return stage
 
     def on_start(self, code, offset):
+        # A Triton launch executes the shared JITFunction.run, not the kernel's
+        # Python body. Keep that event enabled for the next kernel and stage.
+        if code.co_qualname == "JITFunction.run":
+            frame = sys._getframe(1)
+            if frame.f_globals.get("__name__") == "triton.runtime.jit":
+                kernel = frame.f_locals["self"].fn
+                if key := self._key(kernel.__code__):
+                    with self.lock:
+                        hits = self.functions.setdefault(key, {})
+                        for current in self._stages():
+                            hits.setdefault(current, ())
+                return
         key = self._key(code)
         if not key:
             return sys.monitoring.DISABLE
