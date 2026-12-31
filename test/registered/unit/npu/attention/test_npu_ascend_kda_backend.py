@@ -22,7 +22,7 @@ from sglang.srt.hardware_backend.npu.attention import (  # noqa: E402
 from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (  # noqa: E402
     AscendKDAAttnBackend,
     _AscendKDAExtendKernel,
-    scatter_final_ssm_state,
+    _scatter_final_ssm_state,
 )
 from sglang.srt.layers.attention.linear.kda_backend import (  # noqa: E402
     KDAAttnBackend,
@@ -499,7 +499,7 @@ class TestScatterFinalSSMState(CustomTestCase):
         final_state = torch.arange(2 * 2 * 3 * 5, dtype=torch.float32).reshape(
             2, 2, 3, 5
         )
-        scatter_final_ssm_state(
+        _scatter_final_ssm_state(
             ssm_states,
             final_state,
             torch.tensor([3, -1], dtype=torch.int64),
@@ -507,31 +507,13 @@ class TestScatterFinalSSMState(CustomTestCase):
         torch.testing.assert_close(ssm_states[3], final_state[0].to(torch.bfloat16))
         self.assertTrue(torch.equal(ssm_states[0], torch.zeros_like(ssm_states[0])))
 
-    def test_npu_dispatches_triton_kernel_with_real_strides(self):
-        ssm_states = MagicMock()
-        ssm_states.device = SimpleNamespace(type="npu")
-        ssm_states.stride.return_value = (128, 32, 1, 8)
-        final_state = MagicMock()
-        final_state.numel.return_value = 2 * 4 * 128 * 128
-        final_state.shape = (2, 4, 128, 128)
-        final_state.stride.return_value = (65536, 16384, 128, 1)
-        source_indices = torch.tensor([5, -1], dtype=torch.int64)
-
-        launcher = MagicMock()
-        kernel_mock = MagicMock()
-        kernel_mock.__getitem__.return_value = launcher
-
-        with patch.object(kda_mod, "_scatter_final_ssm_state_kernel", kernel_mock):
-            scatter_final_ssm_state(ssm_states, final_state, source_indices)
-
-        kernel_mock.__getitem__.assert_called_once_with((2, 4))
-        launcher.assert_called_once()
-        args = launcher.call_args.args
-        kwargs = launcher.call_args.kwargs
-        self.assertEqual(args[3:7], (128, 32, 1, 8))
-        self.assertEqual(args[7:11], (65536, 16384, 128, 1))
-        self.assertEqual(args[11:13], (128, 128))
-        self.assertEqual(kwargs["BLOCK_K"], 128)
+        snapshot = ssm_states.clone()
+        _scatter_final_ssm_state(
+            ssm_states,
+            final_state,
+            torch.tensor([-1, -1], dtype=torch.int64),
+        )
+        self.assertTrue(torch.equal(ssm_states, snapshot))
 
 
 class TestScatterHelpers(CustomTestCase):
