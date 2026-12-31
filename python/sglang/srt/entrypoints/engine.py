@@ -137,6 +137,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
     get_exec,
+    get_memory,
     get_model,
     get_observability,
     get_parallel,
@@ -168,6 +169,7 @@ from sglang.srt.utils import (
     normalize_serialized_named_tensor_payloads,
     numa_utils,
     set_ulimit,
+    temp_set_env,
     warn_if_torch_cuda_untested,
 )
 from sglang.srt.utils.device import local_worker_rank_ranges
@@ -1343,9 +1345,15 @@ class Engine(EngineScoreMixin, EngineBase):
                 if placement_group is not None
                 else {}
             )
-            scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
-                server_args, port_args, run_scheduler_process_func, **launch_kwargs
-            )
+            with _scope_scala_cuda_connections(get_memory().enable_scala):
+                scheduler_init_result, scheduler_procs = (
+                    cls._launch_scheduler_processes(
+                        server_args,
+                        port_args,
+                        run_scheduler_process_func,
+                        **launch_kwargs,
+                    )
+                )
             scheduler_init_result.engine_info_bootstrap_server = (
                 engine_info_bootstrap_server
             )
@@ -2064,22 +2072,22 @@ class Engine(EngineScoreMixin, EngineBase):
     # score() and async_score() are provided by EngineScoreMixin
 
 
-# Restore the original queue count if a native engine follows SCALA.
-_pre_scala_cuda_connections: Optional[str] = None
+def _scope_scala_cuda_connections(enable_scala: bool):
+    if not enable_scala:
+        return contextlib.nullcontext()
 
-
-def _scope_scala_cuda_connections(enable_scala: bool) -> None:
-    global _pre_scala_cuda_connections
-    queues = "CUDA_DEVICE_MAX_CONNECTIONS"
-    if enable_scala:
-        if _pre_scala_cuda_connections is None:
-            _pre_scala_cuda_connections = os.environ[queues]
-        # Qwen3.8's six-GDN ring can deadlock with the native eight queues.
-        os.environ[queues] = "32"
-    elif _pre_scala_cuda_connections is not None:
-        if os.environ[queues] == "32":
-            os.environ[queues] = _pre_scala_cuda_connections
-        _pre_scala_cuda_connections = None
+    # Eight transfer streams can occupy all eight default queues waiting for
+    # CONSUMED, blocking the graph that would signal it.
+    current = os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS")
+    if current == "32":
+        return contextlib.nullcontext()
+    if current is not None:
+        logger.warning(
+            "SCALA workers will use CUDA_DEVICE_MAX_CONNECTIONS=32 during "
+            "decode to avoid blocking graph progress. The caller's setting "
+            "will be restored after launch."
+        )
+    return temp_set_env(CUDA_DEVICE_MAX_CONNECTIONS="32")
 
 
 def _set_envs_and_config(server_args: ServerArgs):
@@ -2106,8 +2114,8 @@ def _set_envs_and_config(server_args: ServerArgs):
         # details in https://github.com/NVIDIA/nccl-tests/issues/333#issuecomment-3103636985
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
-    os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "8")
-    _scope_scala_cuda_connections(cfg.enable_scala)
+    if not cfg.enable_scala:
+        os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "8")
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
     )

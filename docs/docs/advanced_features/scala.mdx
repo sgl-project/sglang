@@ -1,7 +1,6 @@
 ---
 title: "SCALA"
-metatags:
-    description: "Stream KV and recurrent state through reusable GPU layer buffers, keep selected Kimi layers resident, and configure NIXL disaggregation."
+description: "Stream KV and recurrent state through reusable GPU buffers, keep selected layers resident, and configure NIXL disaggregation."
 ---
 
 Use SCALA when context state limits how many tokens or concurrent requests
@@ -16,6 +15,11 @@ Use NVIDIA GPUs with the CUDA 12.8 or newer toolkit and compiler for the JIT
 transfer kernels. Reserve enough pinned host memory for all streamed layers.
 Use paged KV (`--page-size` greater than 1) and one pipeline stage. SCALA
 doesn't support speculative decoding, LoRA or external KV cache backends.
+
+SCALA launches scheduler workers with `CUDA_DEVICE_MAX_CONNECTIONS=32`.
+With fewer CUDA work queues, a transfer waiting for a layer to finish can
+block the GPU work that signals completion. The launch restores the parent
+process's setting after starting the workers.
 
 For a single GPU, set `MODEL_PATH` to a local dense Qwen3 checkpoint and run:
 
@@ -60,9 +64,8 @@ each GDN buffer holds `M + 1` rows of 61,440 BF16 convolution bytes and
 
 ## Resident layers
 
-On Kimi, trade spare HBM for fewer transfers by adding
-`--scala-resident-layers` to a launch with `--enable-scala`. Pass unique,
-zero-based global layer IDs, not a count or an index within a layer type.
+To trade spare GPU memory for fewer transfers, add `--scala-resident-layers`
+to a launch with `--enable-scala`. Pass unique, zero-based global layer IDs.
 You can mix KDA and MLA IDs. Placement stays fixed until restart.
 Omit the flag to stream all layers. Residency doesn't support ReplaySSM.
 
@@ -71,22 +74,14 @@ Omit the flag to stream all layers. Residency doesn't support ReplaySSM.
 | Kimi Linear 48B-A3B | 0 through 26 | `3 7 11 15 19 23 26` | All other IDs |
 | Kimi K3 | 0 through 92 | Every fourth ID from 3 through 91, plus 92 | All other IDs |
 
-For example, add `--scala-resident-layers 1 4 6 9 12 14 17 20 22 25` to
-keep ten Kimi Linear KDA layers resident. The other ten KDA layers and
-all seven MLA layers stream.
+For example, `--scala-resident-layers 0 3` keeps layer 0's KDA state and
+layer 3's MLA pages on the GPU for both models above. All other layers stream.
 
-- **KDA:** Each resident layer keeps its complete recurrent pool in HBM,
-  including cached and checkpoint slots. Streaming any KDA layers requires
-  two additional layer buffers. At fixed capacity, keeping 19 of 20 layers
-  resident therefore costs more HBM than keeping all 20 resident.
-- **MLA:** Each resident layer keeps its token pages in a dedicated HBM
-  buffer without a host copy. Only streamed layers share the remaining
-  buffers. SCALA defaults to two streaming buffers, or one when a single
-  MLA layer streams. Use `SGLANG_SCALA_MLA_ARENA_COUNT` to tune this
-  count. To keep every MLA layer resident, list all MLA layer IDs.
-
-For Kimi K3, `--scala-resident-layers 3 11 19 27 35 43 51 59 67 75 83 91`
-keeps half the MLA layers resident and streams all KDA layers.
+- Each resident KDA layer keeps its full recurrent pool, including checkpoints.
+  Streaming even one KDA layer requires two additional shared GPU buffers.
+- Each resident MLA layer keeps its KV pages on the GPU without a host copy.
+  Streamed MLA layers share two buffers by default, or one if only a single
+  MLA layer streams. Use `SGLANG_SCALA_MLA_ARENA_COUNT` to tune this count.
 
 ## Disaggregated serving
 

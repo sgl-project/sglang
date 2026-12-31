@@ -91,26 +91,33 @@ class TestQwen38Adapter(CustomTestCase):
             patch.object(engine.mp, "set_start_method"),
             envs.SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK.override(True),
         ):
-            os.environ.pop("CUDA_DEVICE_MAX_CONNECTIONS", None)
-            for step, (enabled, expected) in enumerate(
-                (
-                    (False, "8"),
-                    (True, "32"),
-                    (False, "8"),
-                    (False, "16"),
-                    (True, "32"),
-                    (False, "16"),
-                )
-            ):
-                if step == 3:
-                    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "16"
-                with self.subTest(scala=enabled):
-                    engine._set_envs_and_config(
-                        ServerArgs(model_path="dummy", enable_scala=enabled)
-                    )
-                    self.assertEqual(
-                        os.environ["CUDA_DEVICE_MAX_CONNECTIONS"], expected
-                    )
+            key = "CUDA_DEVICE_MAX_CONNECTIONS"
+            for initial in (None, "16", "32"):
+                if initial is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = initial
+                parent = initial
+                for enabled in (True, False, True, False):
+                    with self.subTest(initial=initial, scala=enabled):
+                        engine._set_envs_and_config(
+                            ServerArgs(model_path="dummy", enable_scala=enabled)
+                        )
+                        if not enabled and parent is None:
+                            parent = "8"
+                        self.assertEqual(os.environ.get(key), parent)
+                        with engine._scope_scala_cuda_connections(enabled):
+                            self.assertEqual(
+                                os.environ[key], "32" if enabled else parent
+                            )
+                        self.assertEqual(os.environ.get(key), parent)
+
+            os.environ[key] = "16"
+            with self.assertRaisesRegex(RuntimeError, "launch failed"):
+                with engine._scope_scala_cuda_connections(True):
+                    self.assertEqual(os.environ[key], "32")
+                    raise RuntimeError("launch failed")
+            self.assertEqual(os.environ[key], "16")
 
     def test_kda_extend_capture_is_scoped_to_the_scala_launch(self):
         """Only native launches may capture KDA, even after consecutive SCALA launches."""

@@ -2879,8 +2879,8 @@ class DeepseekV2AttentionMLA(
                 prev_topk_indices=prev_topk_indices,
             )
             return self.forward_core(s)
-        # SCALA: one state consumer per layer, around every attention call the
-        # layer makes (chunked-prefix MHA calls RadixAttention more than once).
+        # Both Kimi MLA implementations use this forward. Keep the layer's KV
+        # resident across all RadixAttention calls for the prefix chunks.
         with scala_state.managed_state_consumer(
             self.layer_id, decode=forward_batch.forward_mode.is_decode_or_idle()
         ):

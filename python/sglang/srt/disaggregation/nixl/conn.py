@@ -415,8 +415,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     enable_unified_memory: bool = False
     supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = nixl_v1.BODIES
-    # Memory kind the state buffers are registered and read as; a manager whose
-    # recurrent state lives in host memory overrides it.
+    # NIXL registers recurrent state as "VRAM" for GPU memory or "DRAM" for host memory.
     state_mem_kind: str = "VRAM"
     transport_class: type[NixlTransport] = NixlTransport
 

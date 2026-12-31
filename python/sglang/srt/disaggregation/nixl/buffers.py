@@ -131,7 +131,10 @@ def buffer_devices(
     has_staging: bool = False,
     state_mem_kind: str = "VRAM",
 ) -> List[int]:
-    """Device index per buffer in flat() order, plus staging when present."""
+    """Device index per buffer in flat() order, plus staging when present.
+
+    NIXL uses "VRAM" for GPU memory (gpu_id) and "DRAM" for host memory (-1).
+    """
     if len(kv_mem_kinds) != len(keys.kv):
         raise ValueError(
             f"Expected {len(keys.kv)} KV memory kinds, got {len(kv_mem_kinds)}"
