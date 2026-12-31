@@ -36,6 +36,7 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
 )
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.vocab_parallel_embedding import lm_head_vp_group
 from sglang.srt.managers.overlap_utils import (
@@ -112,6 +113,7 @@ def draft_folds_static_commit(
 class TargetVerifyResult(msgspec.Struct, frozen=True):
     logits_output: object
     can_run_cuda_graph: bool
+    expert_distribution_metrics: Optional[ExpertDistributionMetrics]
 
 
 def candidate_request_length_bound(
@@ -431,7 +433,7 @@ class TargetVerifyExecutor:
         greedy_draft: bool = False,
         sharded_accept: bool = False,
         vp_shard: DsparkVpShard | None = None,
-    ) -> None:
+    ) -> Optional[ExpertDistributionMetrics]:
         """Run a dummy target-verify forward so an idle DP rank joins the
         token-keyed collective ops of the busy ranks' verify step."""
         device = self.model_runner.device
@@ -477,11 +479,12 @@ class TargetVerifyExecutor:
             forward_batch=verify_forward_batch,
             is_verify=True,
         )
+        metrics = target_out.expert_distribution_metrics
         if vp_shard is None or not vp_shard.spans_replicas:
-            return
+            return metrics
         vp_group = vp_shard.group
         vp_size = vp_group.world_size
-        logits_output = target_out.logits_output if target_out is not None else None
+        logits_output = target_out.logits_output
         shard_meta = logits_output.vocab_slice if logits_output is not None else None
         has_draft_vp = draft_bsg > 0 and draft_sampler is not None and not greedy_draft
         slots = self.verify_num_draft_tokens
@@ -522,6 +525,7 @@ class TargetVerifyExecutor:
                 slots=slots,
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             )
+        return metrics
 
     def run_non_compact(
         self,
@@ -595,6 +599,7 @@ class TargetVerifyExecutor:
         return TargetVerifyResult(
             logits_output=target_out.logits_output,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
+            expert_distribution_metrics=target_out.expert_distribution_metrics,
         )
 
     def commit_hidden(

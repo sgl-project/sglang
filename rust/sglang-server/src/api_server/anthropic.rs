@@ -16,11 +16,11 @@ use sglang_api_types::api::v1::{
 };
 use sglang_processor::dynamo_parsers::ToolChoice as DynamoToolChoice;
 use sglang_processor::dynamo_protocols::types::{
-    ChatCompletionMessageContent, ChatCompletionToolChoiceOption, CompletionUsage,
-    CreateChatCompletionRequest, CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
+    ChatCompletionMessageContent, CompletionUsage, CreateChatCompletionRequest,
+    CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
     FinishReason as OpenAIFinishReason,
 };
-use sglang_processor::{ReasoningOptions, dynamo_tool_choice};
+use sglang_processor::{ReasoningOptions, ToolCallOptions, dynamo_tool_choice};
 use tonic::{Code, Status};
 
 use super::core::{CoreError, ReceivedAs};
@@ -125,8 +125,6 @@ struct Submitted {
     model: String,
     /// The served parsers over the reply, and whether it starts in reasoning.
     parsing: OutputParsing,
-    tool_choice: Option<ChatCompletionToolChoiceOption>,
-    uses_tool_call_structural_tag: bool,
 }
 
 fn is_server_tool(tool: &api::AnthropicTool) -> bool {
@@ -732,9 +730,11 @@ impl Anthropic<'_> {
                 },
                 tool_parser: parser,
                 tools,
+                tool_options: ToolCallOptions {
+                    choice: chat_request.tool_choice,
+                    uses_structural_tag: uses_tool_call_structural_tag,
+                },
             },
-            tool_choice: chat_request.tool_choice,
-            uses_tool_call_structural_tag,
         })
     }
 
@@ -779,8 +779,6 @@ impl Anthropic<'_> {
             true,
             submitted.parsing,
             0,
-            submitted.tool_choice,
-            submitted.uses_tool_call_structural_tag,
             true,
             None,
             false,
