@@ -9,14 +9,7 @@ from sgl_kernel_npu.operators.attention.kda import (
     fused_kda_gate,
     kda_target_verify,
 )
-from sgl_kernel_npu.operators.mamba import causal_conv1d
-
-try:
-    from sgl_kernel_npu.operators.mamba import (
-        scatter_final_ssm_state as _npu_scatter_final_ssm_state,
-    )
-except ImportError:
-    _npu_scatter_final_ssm_state = None
+from sgl_kernel_npu.operators.mamba import causal_conv1d, scatter_final_ssm_state
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.srt.environ import envs
@@ -26,33 +19,6 @@ from sglang.srt.layers.attention.linear.kda_backend import (
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-
-
-def _scatter_final_ssm_state(
-    ssm_states: torch.Tensor,
-    final_state: torch.Tensor,
-    source_indices: torch.Tensor,
-) -> None:
-    """Scatter [N, H, V, K] final recurrent states into ssm_states[source_indices].
-
-    Delegates to ``sgl_kernel_npu.operators.mamba.scatter_final_ssm_state`` on
-    NPU so padded (``-1``) slots are skipped on device without per-layer
-    ``nonzero()`` D2H stream synchronizations, falling back to ``index_copy_``
-    for non-NPU tensors or older ``sgl-kernel-npu`` builds.
-    """
-    if source_indices.shape[0] == 0 or final_state.numel() == 0:
-        return
-    if _npu_scatter_final_ssm_state is not None and ssm_states.device.type == "npu":
-        _npu_scatter_final_ssm_state(ssm_states, final_state, source_indices)
-        return
-    valid_positions = (source_indices >= 0).nonzero(as_tuple=False).flatten()
-    if valid_positions.numel() == 0:
-        return
-    ssm_states.index_copy_(
-        0,
-        source_indices.index_select(0, valid_positions),
-        final_state.index_select(0, valid_positions).to(dtype=ssm_states.dtype),
-    )
 
 
 @dataclass
@@ -257,7 +223,7 @@ class _AscendKDAExtendKernel:
             # Single-sequence extend avoids cu_seqlens->cpu() D2H syncs inside chunk_kda_fwd.
             cu_seqlens = (
                 None
-                if num_sequences == 1 and q.ndim == 4 and q.shape[0] == 1
+                if num_sequences == 1
                 else query_start_loc.to(dtype=torch.int64).contiguous()
             )
             outputs = chunk_kda_fwd(
@@ -293,7 +259,7 @@ class _AscendKDAExtendKernel:
                 output_h=return_intermediate_states,
                 flash_tracking=flash_tracking,
             )
-        _scatter_final_ssm_state(ssm_states, final_state, source_indices)
+        scatter_final_ssm_state(ssm_states, final_state, source_indices)
 
         if return_intermediate_states:
             return out, chunk_states
