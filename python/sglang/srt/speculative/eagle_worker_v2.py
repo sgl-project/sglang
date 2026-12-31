@@ -184,6 +184,28 @@ def _select_draft_decode_graph_runner_cls(
     )
 
 
+def _resolve_draft_probs_max_bs(speculative_num_steps: int) -> int:
+    """Rows the shared draft-probs buffer needs, or 0 when nothing writes there.
+
+    Only a captured draft decode graph takes it, so the decode graph's largest
+    batch bounds it -- not max_running_requests, which it used to inherit from
+    the topk=1 preallocs. A module function, since the shared EAGLE test harness
+    borrows the rebuild below unbound.
+    """
+    # Shared with the graph page tables, and validated on the same hardware;
+    # zero rows here means every draft stacks into its own tensor.
+    if not _is_hip:
+        return 0
+    # A single-step draft has no decode graph to capture, whatever the target
+    # keeps; see _select_draft_decode_graph_runner_cls.
+    if speculative_num_steps <= 1:
+        return 0
+    graph_config = get_exec().graph.cuda_graph_config
+    if graph_config is None or graph_config.decode.backend == Backend.DISABLED:
+        return 0
+    return graph_config.decode.max_bs
+
+
 class EAGLEWorkerV2(BaseSpecWorker):
     # Class defaults keep __new__-based unit-test harnesses and subclasses on stock values.
     draft_lm_head_nvfp4: bool = False
@@ -205,6 +227,15 @@ class EAGLEWorkerV2(BaseSpecWorker):
     use_fused_draft_sample: bool = False
     draft_probs_need_vocab_scatter: bool = False
     adaptive_controller: Optional[AdaptiveController] = None
+    # Stacked draft probs [max_bs, steps, vocab], shared by the draft graphs of every
+    # captured batch size; see _stack_draft_probs.
+    _draft_probs_out: Optional[torch.Tensor] = None
+    # Whether the last build wrote into that buffer, so the caller copies out only
+    # a result the next draft would overwrite, not one that owns its memory.
+    _draft_probs_aliased: bool = False
+    # Rows that buffer needs, resolved with the chain buffers; 0 means every draft
+    # stacks into its own tensor.
+    _draft_probs_max_bs: int = 0
     # Set before graph capture: the draft graphs keep their logits on vocab shards
     # and take the top-1 with distributed_argmax.
     vocab_shard_draft: bool = False
@@ -512,6 +543,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 device=self.device,
             )
         )
+        self._draft_probs_max_bs = _resolve_draft_probs_max_bs(
+            self.speculative_num_steps
+        )
 
     def _init_dsa_index_share_state(self) -> None:
         # Populate DSA index-share fields from the draft runner's hf_config.
@@ -794,6 +828,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
                         greedy=forward_batch.sampling_info.facts.all_greedy,
                     )
                 )
+                if draft_probs is not None and self._draft_probs_aliased:
+                    # The stack wrote into the buffer it shares across drafts, and
+                    # the next draft overwrites it. Copy out at the boundary the
+                    # graph path above copies at. A batch over the captured cap,
+                    # and the vocab scatter, already own what they return.
+                    draft_probs = draft_probs.clone()
 
         verify_input = build_eagle_verify_input(
             batch,
@@ -1035,6 +1075,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
         draft_probs_list: Optional[List[torch.Tensor]],
         draft_tokens: torch.Tensor,
     ) -> Optional[torch.Tensor]:
+        self._draft_probs_aliased = False
+        if draft_probs_list is not None and not self.draft_probs_need_vocab_scatter:
+            # The plain stack is the [bs, steps, vocab] result worth sharing; the
+            # scatter path builds its own output either way.
+            return self._stack_draft_probs(draft_probs_list)
         return build_verify_draft_probs(
             draft_probs_list,
             draft_tokens,
@@ -1042,6 +1087,34 @@ class EAGLEWorkerV2(BaseSpecWorker):
             target_vocab_size=self.target_vocab_size,
             need_vocab_scatter=self.draft_probs_need_vocab_scatter,
         )
+
+    def _stack_draft_probs(self, draft_probs_list: List[torch.Tensor]) -> torch.Tensor:
+        """``torch.stack(draft_probs_list, dim=1)`` written into one buffer sized for the
+        largest captured batch, so the draft graph of each captured batch size does not
+        keep its own [bs, steps, vocab] output alive. Sharing it is safe because verify
+        consumes the probs on the same stream before the next draft overwrites them.
+
+        The caller copies the eager path's result out at the verify boundary, the
+        same place the graph path copies its own output out: a view handed to an
+        eager draft would outlive the rule above, since with a PP>1 tail draft
+        another micro-batch drafts before this one verifies.
+        """
+        max_bs = self._draft_probs_max_bs
+        first = draft_probs_list[0]
+        bs = first.shape[0]
+        if bs > max_bs:
+            # Also the disabled case, where max_bs is 0.
+            return torch.stack(draft_probs_list, dim=1)
+        shape = (max_bs, len(draft_probs_list), first.shape[-1])
+        out = self._draft_probs_out
+        if out is None or out.shape != shape or out.dtype != first.dtype:
+            # Allocating inside a capture would place the buffer in that graph's pool.
+            if torch.cuda.is_current_stream_capturing():
+                return torch.stack(draft_probs_list, dim=1)
+            out = torch.empty(shape, dtype=first.dtype, device=first.device)
+            self._draft_probs_out = out
+        self._draft_probs_aliased = True
+        return torch.stack(draft_probs_list, dim=1, out=out[:bs])
 
     def _draft_forward_idle(
         self, forward_batch: ForwardBatch, spec_info: EagleDraftInput

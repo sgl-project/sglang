@@ -148,8 +148,10 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.dcp import is_dsa_dcp_gathered_prefill
 from sglang.srt.layers.dcp.layout import (
     dsa_shards_index_k,
+    dsa_shards_index_k_local_draft_extend,
     filter_dcp_local_chunk_kv_indices,
     get_dcp_lens,
+    remap_dcp_sparse_indices,
 )
 from sglang.srt.layers.dcp.prefill_route import DcpOwnedRoute
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
@@ -249,6 +251,42 @@ def _eager_max_seqlen_k(forward_batch, draft_token_num: int, static_width: int) 
     # Use the static width to avoid rank-divergent D2H syncs.
     # Top-k masks unused columns by cache_seqlens.
     return static_width
+
+
+# CUDA-graph page tables shared by every backend on a device (target verify, each
+# draft step, draft extend) and every captured batch size. Each replay rewrites the
+# rows it reads first, and the graphs replay one at a time in stream order.
+_shared_graph_tables: Dict[Tuple[str, str], torch.Tensor] = {}
+
+
+def _shared_graph_table(
+    kind: str, rows: int, cols: int, device: torch.device
+) -> torch.Tensor:
+    # Two-batch overlap fills both of its backends before the single replay, so
+    # one would read what the other wrote. The replay rule is otherwise platform
+    # neutral, but only MI355X has run the shared path. Either way the caller
+    # keeps the table it used to own.
+    if not _is_hip or get_exec().overlap.enable_two_batch_overlap:
+        return torch.zeros(rows, cols, dtype=torch.int32, device=device)
+    key = (str(device), kind)
+    table = _shared_graph_tables.get(key)
+    if table is None or table.shape[0] < rows or table.shape[1] != cols:
+        if table is not None:
+            # Graphs captured against the old table hold it, so from here the
+            # sharing, and the saving, only covers what is built after it.
+            logger.info(
+                "DSA %s graph table regrown from %dx%d to %dx%d on %s; graphs "
+                "captured against the previous one keep it alive",
+                kind,
+                table.shape[0],
+                table.shape[1],
+                rows,
+                cols,
+                device,
+            )
+        table = torch.zeros(rows, cols, dtype=torch.int32, device=device)
+        _shared_graph_tables[key] = table
+    return table[:rows]
 
 
 def _to_2d_context_lens(seqlens_32: torch.Tensor) -> torch.Tensor:
@@ -881,6 +919,8 @@ class DeepseekSparseAttnBackend(
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+    # Whether an MTP draft extend reads this rank's index-K shard; __init__ decides.
+    dsa_local_draft_extend: bool = False
     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
     dsa_fp4_index_k: bool = False
     _prims_ts_prefill_shard_q: bool = False
@@ -1040,6 +1080,11 @@ class DeepseekSparseAttnBackend(
         )
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
+        # Reading this rank's index-K shard in a draft extend; the model side asks
+        # the same predicate before it unpacks the partials we would return.
+        self.dsa_local_draft_extend = (
+            self.dsa_shards_index_k and dsa_shards_index_k_local_draft_extend()
+        )
         if (
             not _is_hip
             and self.token_to_kv_pool.dtype == torch.float8_e4m3fn
@@ -1606,7 +1651,10 @@ class DeepseekSparseAttnBackend(
             and get_platform().is_sm100
             and not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         )
-        if forward_mode.is_target_verify() and self.dsa_shards_index_k:
+        if self.dsa_shards_index_k and (
+            forward_mode.is_target_verify()
+            or self._dcp_local_draft_extend(forward_mode)
+        ):
             lens = _to_2d_context_lens(seqlens_expanded)
             if dg_native_verify and lens.numel() == batch_size * next_n:
                 lens = lens.view(batch_size, next_n)
@@ -1616,6 +1664,14 @@ class DeepseekSparseAttnBackend(
         if forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2():
             return _to_2d_context_lens(seqlens_expanded)
         return self._dcp_local_ctx_lens(_to_2d_context_lens(cache_seqlens_int32))
+
+    def _dcp_local_draft_extend(self, forward_mode: ForwardMode) -> bool:
+        """Whether this draft extend reads this rank's index-K shard directly.
+
+        Decode and target verify always may once index-K is sharded. A draft extend
+        is the opt-in case: see dsa_local_draft_extend.
+        """
+        return self.dsa_local_draft_extend and forward_mode.is_draft_extend_v2()
 
     def _dcp_local_ctx_lens(self, ctx_lens: torch.Tensor) -> torch.Tensor:
         if not self.dsa_shards_index_k:
@@ -1698,7 +1754,11 @@ class DeepseekSparseAttnBackend(
         # the sharded indexer writes each query row's local top-k count here
         if not (
             self.dsa_shards_index_k
-            and (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
+            and (
+                forward_mode.is_decode_or_idle()
+                or forward_mode.is_target_verify()
+                or self._dcp_local_draft_extend(forward_mode)
+            )
         ):
             return None
         return seqlens_expanded.new_empty(seqlens_expanded.shape[0])
@@ -1802,7 +1862,31 @@ class DeepseekSparseAttnBackend(
         physical_indices = page_table.index_select(
             0, topk_indices.masked_fill(padding, 0).reshape(-1).long()
         ).view_as(topk_indices)
-        return physical_indices.masked_fill(padding, -1)
+        physical_indices = physical_indices.masked_fill(padding, -1)
+        if self.dsa_shards_index_k:
+            # Those are global slots, but a sharded decode reads the seed as its
+            # own rows. Keep this rank's share as local rows, compacted to the
+            # front in score order -- which is what the decode's page table and
+            # adopt_carried_topk_indices' counts both expect.
+            physical_indices = remap_dcp_sparse_indices(
+                physical_indices, self.attn_dcp_size, self.attn_dcp_rank
+            )
+        return physical_indices
+
+    def adopt_carried_topk_indices(self, topk_indices: torch.Tensor) -> None:
+        """Rebuild the sharded per-row top-k counts for a carried (MTP) top-k.
+
+        A forward reusing another forward's top-k skips its indexer, which is
+        what fills dcp_topk_length. The sharded rows are compacted to the front
+        with -1 after, so the counts are the non-negative entries.
+        """
+        metadata = self.forward_metadata
+        lengths = None if metadata is None else metadata.dcp_topk_length
+        if lengths is None:
+            return
+        rows = min(lengths.shape[0], topk_indices.shape[0])
+        lengths[:rows].copy_((topk_indices[:rows] >= 0).sum(dim=-1))
+        lengths[rows:].zero_()
 
     def get_device_int32_arange(self, length: int) -> torch.Tensor:
         if length > len(self._arange_buf):
@@ -2566,11 +2650,8 @@ class DeepseekSparseAttnBackend(
             page_table = (
                 None
                 if self.dsa_drop_wide_page_table
-                else torch.zeros(
-                    max_num_tokens,
-                    self.max_kv_len,
-                    dtype=torch.int32,
-                    device=self.device,
+                else _shared_graph_table(
+                    "page_table", max_num_tokens, self.max_kv_len, self.device
                 )
             )
         self.decode_cuda_graph_metadata: Dict = {
@@ -2746,6 +2827,10 @@ class DeepseekSparseAttnBackend(
             ]
         else:
             real_page_table = self._transform_table_1_to_real(page_table_1)
+            if real_page_table is not page_table_1:
+                real_page_table = _shared_graph_table(
+                    "real_page_table", *real_page_table.shape, self.device
+                ).copy_(real_page_table)
 
         paged_mqa_schedule_metadata = None
         paged_mqa_ctx_lens_2d = None
@@ -3280,9 +3365,9 @@ class DeepseekSparseAttnBackend(
         if dcp_gathered:
             # The caller all-gathered the prefix and appended this extend's KV.
             kv_cache = forward_batch.attn_dcp_metadata.dcp_kv_buffer
-        if (
-            self.dsa_shards_index_k
-            and not forward_batch.forward_mode.is_target_verify()
+        if self.dsa_shards_index_k and not (
+            forward_batch.forward_mode.is_target_verify()
+            or self._dcp_local_draft_extend(forward_batch.forward_mode)
         ):
             kv_cache = self.dcp_gather_kv_cache(kv_cache, forward_batch, metadata)
 
@@ -3323,6 +3408,10 @@ class DeepseekSparseAttnBackend(
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
 
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
+        elif metadata.dcp_topk_length is not None:
+            # The sharded indexer already returned this rank's local KV rows;
+            # mapping them through the position page table reads foreign rows.
+            page_table_1 = self._pad_topk_indices(topk_indices, q_nope.shape[0])
         else:
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 if topk_indices is not None:
@@ -3414,7 +3503,10 @@ class DeepseekSparseAttnBackend(
             if (
                 _IS_GFX95
                 and self.dsa_shards_index_k
-                and forward_batch.forward_mode.is_target_verify()
+                and (
+                    forward_batch.forward_mode.is_target_verify()
+                    or self._dcp_local_draft_extend(forward_batch.forward_mode)
+                )
             ):
                 return dsa_backend_hip.forward_triton_dcp_partial(
                     self, q_nope, q_rope, kv_cache, page_table_1, layer
@@ -3590,7 +3682,10 @@ class DeepseekSparseAttnBackend(
                 page_table_1=page_table_1,
                 forward_batch=forward_batch,
                 dcp_partial=self.dsa_shards_index_k
-                and forward_batch.forward_mode.is_target_verify(),
+                and (
+                    forward_batch.forward_mode.is_target_verify()
+                    or self._dcp_local_draft_extend(forward_batch.forward_mode)
+                ),
             )
         elif dsa_impl == "fa3":
             return self._forward_fa3(
@@ -3727,6 +3822,9 @@ class DeepseekSparseAttnBackend(
             )
         elif self.use_fused_topk:
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
+        elif metadata.dcp_topk_length is not None:
+            # sharded index-K: already this rank's local KV rows
+            page_table_1 = topk_indices
         else:
             page_table_1 = transform_index_page_table_decode(
                 page_table=metadata.page_table_1,
@@ -5229,6 +5327,9 @@ class DeepseekSparseAttnBackend(
 
         if self.use_fused_topk:
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
+        elif dcp_partial:
+            # sharded index-K: already this rank's local KV rows
+            page_table_1 = topk_indices
         elif is_prefill:
             page_table_1 = transform_index_page_table_prefill(
                 page_table=metadata.page_table_1,

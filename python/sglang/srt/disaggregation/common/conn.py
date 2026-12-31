@@ -104,6 +104,7 @@ from sglang.srt.disaggregation.utils import (
     state_wire,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.page_interleave import get_kv_shard_group
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
 from sglang.srt.runtime_context import (
@@ -1378,6 +1379,24 @@ class CommonKVManager(BaseKVManager):
         if get_disagg().disaggregation_enable_kv_checksum and lens:
             return lens[:-1]
         return lens
+
+    def validate_prefill_index_k_layout(self, prefill_kv_layout: Optional[str]) -> None:
+        """Refuse a prefill that would scatter a token-sharded index-K wrongly.
+
+        The decode's ranks each take single tokens out of a page, so the sender has
+        to know how the page stores a key. Every size matches either way, so nothing
+        downstream notices a sender that does not: an older ROCm build moves whole
+        keys, and a CUDA prefill does not preshuffle at all.
+        """
+        if not dsa_shards_index_k() or self.kv_layout is None:
+            return
+        if prefill_kv_layout != self.kv_layout:
+            raise ValueError(
+                "DSA index-K layout mismatch: a decode that shards index-K across "
+                f"DCP ranks has kv_layout={self.kv_layout}, but the prefill has "
+                f"kv_layout={prefill_kv_layout}. Run the same build and GPU vendor "
+                "on both servers."
+            )
 
     def validate_prefill_aux_buffers(
         self, src_aux_item_lens: Optional[List[int]]
@@ -3861,6 +3880,7 @@ class CommonKVReceiver(BaseKVReceiver):
         if reason is None:
             try:
                 self.kv_mgr.validate_prefill_aux_buffers(info.aux_item_lens)
+                self.kv_mgr.validate_prefill_index_k_layout(info.kv_layout)
             except ValueError as exc:
                 reason = str(exc)
         if reason is not None:

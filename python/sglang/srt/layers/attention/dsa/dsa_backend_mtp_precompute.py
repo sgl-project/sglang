@@ -208,9 +208,9 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
             (rows, max_len), dtype=torch.int32, device=self.device
         )
         if self.physical_page_size > 1:
-            real_cols = (
-                max_len + self.physical_page_size - 1
-            ) // self.physical_page_size
+            # The fused kernels fill a real_page_span-token page per column, as the
+            # drop-wide branch above and _fused_*_metadata's argument both do.
+            real_cols = (max_len + self.real_page_span - 1) // self.real_page_span
             real_page_table = torch.empty(
                 (rows, real_cols), dtype=torch.int32, device=self.device
             )

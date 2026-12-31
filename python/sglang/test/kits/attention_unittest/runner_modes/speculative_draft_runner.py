@@ -188,6 +188,9 @@ class _EagleWorkerHarness:
         self._build_verify_draft_probs = MethodType(
             EAGLEWorkerV2._build_verify_draft_probs, self
         )
+        # A sampled round stacks the per-step probs through the shared buffer.
+        self._stack_draft_probs = MethodType(EAGLEWorkerV2._stack_draft_probs, self)
+        self._draft_probs_out = None
         # draft_forward's topk=1 fast path reads these prealloc buffers (built
         # in EAGLEWorkerV2.__init__, which the harness skips), so build them
         # here. _rebuild_topk1_chain_buffers asserts num_draft_tokens ==
