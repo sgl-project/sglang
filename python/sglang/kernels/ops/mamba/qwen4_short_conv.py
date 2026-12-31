@@ -5,8 +5,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import round_bf16_to_fp32
+from sglang.srt.utils import is_gfx1250_supported
 
 _QWEN4_MAX_SHORT_CONV_STATE_LEN = 16
+_is_gfx1250 = is_gfx1250_supported()
 
 
 @triton.jit
@@ -252,7 +254,7 @@ def can_fuse_qwen4_varlen_conv(
     token_offsets,
     dilation,
 ):
-    """Return whether ordinary PLE prefill can use the packed CUDA path."""
+    """Return whether ordinary PLE prefill can use the packed path."""
 
     requests = state_indices.shape[0] if state_indices.ndim == 1 else -1
     return (
@@ -351,7 +353,7 @@ def fused_qwen4_varlen_conv(
         raise ValueError("invalid Qwen4 packed-varlen track metadata")
 
     output = torch.empty_like(x)
-    block_channels = 128
+    block_channels = 512 if _is_gfx1250 else 128
     if x.shape[0]:
         _qwen4_varlen_conv_kernel[
             (x.shape[0], triton.cdiv(x.shape[1], block_channels))
@@ -505,6 +507,108 @@ def _qwen4_verify_conv_finish_kernel(
     tl.store(output_ptr + offsets, tl.where(valid, activated + residual, 0), mask)
 
 
+@triton.jit
+def _pack_4x16(a, b, c, d):
+    low = a.to(tl.uint16, bitcast=True).to(tl.uint32) | (
+        b.to(tl.uint16, bitcast=True).to(tl.uint32) << 16
+    )
+    high = c.to(tl.uint16, bitcast=True).to(tl.uint32) | (
+        d.to(tl.uint16, bitcast=True).to(tl.uint32) << 16
+    )
+    return low.to(tl.uint64) | (high.to(tl.uint64) << 32)
+
+
+@triton.jit
+def _qwen4_verify_conv_kernel(
+    x_ptr,
+    residual_ptr,
+    weight_ptr,
+    state_ptr,
+    indices_ptr,
+    intermediate_indices_ptr,
+    valid_ptr,
+    output_ptr,
+    intermediate_ptr,
+    weight_stride_channel,
+    weight_stride_tap,
+    state_stride_slot,
+    state_stride_channel,
+    index_stride,
+    intermediate_index_stride,
+    cache_stride_row,
+    cache_stride_step,
+    cache_stride_channel,
+    CHANNELS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+    TAPS: tl.constexpr,
+    DILATION: tl.constexpr,
+    HAS_INTERMEDIATE: tl.constexpr,
+    HAS_INTERMEDIATE_INDICES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # The prepare kernel, the depthwise convolution and the finish kernel for the channels
+    # [BLOCK] of one request. State and step windows are BF16 with contiguous columns.
+    req = tl.program_id(0)
+    channel = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = channel < CHANNELS
+    first = (req * WIDTH).to(tl.int64)
+    slot = tl.load(indices_ptr + req * index_stride).to(tl.int64)
+
+    # The columns of the request: its state, then its tokens.
+    state = state_ptr + slot * state_stride_slot + channel * state_stride_channel
+    window = ()
+    for col in tl.static_range(STATE_LEN):
+        window = window + (tl.load(state + col, mask, other=0),)
+    for step in tl.static_range(WIDTH):
+        tokens = x_ptr + (first + step) * CHANNELS + channel
+        window = window + (tl.load(tokens, mask, other=0),)
+    weights = ()
+    for tap in tl.static_range(TAPS):
+        weight = weight_ptr + channel * weight_stride_channel + tap * weight_stride_tap
+        weights = weights + (tl.load(weight, mask, other=0).to(tl.float32),)
+
+    if HAS_INTERMEDIATE:
+        cache_row = req.to(tl.int64)
+        if HAS_INTERMEDIATE_INDICES:
+            cache_row = tl.load(
+                intermediate_indices_ptr + req * intermediate_index_stride
+            ).to(tl.int64)
+        cache = (
+            intermediate_ptr
+            + cache_row * cache_stride_row
+            + channel * cache_stride_channel
+        )
+    for step in tl.static_range(WIDTH):
+        valid = tl.load(valid_ptr + first + step)
+        # Rounded to BF16 where the separate convolution and activation round.
+        conv = weights[0] * window[step].to(tl.float32)
+        for tap in tl.static_range(1, TAPS):
+            conv += weights[tap] * window[step + tap * DILATION].to(tl.float32)
+        conv = round_bf16_to_fp32(conv)
+        activated = round_bf16_to_fp32(conv * tl.sigmoid(conv))
+        offsets = (first + step) * CHANNELS + channel
+        residual = tl.load(residual_ptr + offsets, mask, other=0).to(tl.float32)
+        output = tl.where(valid, activated + residual, 0.0)
+        tl.store(output_ptr + offsets, output.to(output_ptr.dtype.element_ty), mask)
+        if HAS_INTERMEDIATE:
+            row = cache + step * cache_stride_step
+            for word in tl.static_range(STATE_LEN // 4):
+                packed = _pack_4x16(
+                    window[step + 1 + 4 * word],
+                    window[step + 2 + 4 * word],
+                    window[step + 3 + 4 * word],
+                    window[step + 4 + 4 * word],
+                )
+                tl.store(
+                    (row + 4 * word).to(tl.pointer_type(tl.uint64)),
+                    tl.where(valid, packed, 0),
+                    mask,
+                )
+            for col in tl.static_range(STATE_LEN // 4 * 4, STATE_LEN):
+                tl.store(row + col, tl.where(valid, window[step + 1 + col], 0), mask)
+
+
 def can_fuse_qwen4_verify_conv(
     x, residual, weight, state, state_indices, valid, width, dilation, intermediate
 ):
@@ -580,6 +684,45 @@ def fused_qwen4_verify_conv(
         return output
     requests = state_indices.numel()
     channels, state_len = state.shape[1:]
+    if (
+        _is_gfx1250
+        and state.dtype == x.dtype
+        and state.stride(2) == 1
+        and (
+            intermediate is None
+            or (intermediate.dtype == x.dtype and intermediate.stride(3) == 1)
+        )
+    ):
+        has_rows = intermediate_state_indices is not None
+        _qwen4_verify_conv_kernel[(requests, triton.cdiv(channels, 256))](
+            x,
+            residual,
+            weight,
+            state,
+            state_indices,
+            intermediate_state_indices,
+            valid,
+            output,
+            intermediate,
+            weight.stride(0),
+            weight.stride(2),
+            state.stride(0),
+            state.stride(1),
+            state_indices.stride(0),
+            intermediate_state_indices.stride(0) if has_rows else 0,
+            *(intermediate.stride()[:3] if intermediate is not None else (0, 0, 0)),
+            CHANNELS=channels,
+            WIDTH=width,
+            STATE_LEN=state_len,
+            TAPS=weight.shape[2],
+            DILATION=dilation,
+            HAS_INTERMEDIATE=intermediate is not None,
+            HAS_INTERMEDIATE_INDICES=has_rows,
+            BLOCK=256,
+            num_warps=8,
+            enable_fp_fusion=False,
+        )
+        return output
     conv_input = torch.empty(
         (requests, channels, state_len + width), dtype=x.dtype, device=x.device
     )

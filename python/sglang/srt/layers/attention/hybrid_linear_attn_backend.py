@@ -14,6 +14,7 @@ from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
 from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     fused_conv_window_scatter_with_mask,
     fused_mamba_state_scatter_with_mask,
+    fused_state_pairs_scatter_with_mask,
     scatter_mamba_states_after_mtp_verify,
     track_mamba_states_all_layers,
     track_mamba_states_if_needed,
@@ -63,7 +64,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import is_hip, is_pin_memory_available
+from sglang.srt.utils import is_gfx1250_supported, is_hip, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
@@ -1849,7 +1850,7 @@ def _reconstruct_ssm_from_tuples(
 class HybridLinearAttnBackend(AttentionBackend):
     """Manages a full and linear attention backend"""
 
-    # Off is main's cast path; __init__ turns it on for the ROCm Kimi-K3.1 master.
+    # Off is the cast path; __init__ turns it on where it is verified.
     conv_scatter_raw_indices: bool = False
 
     def window_capacity_children(self) -> list:
@@ -1874,9 +1875,10 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.supports_retained_recurrent_state = getattr(
             linear_attn_backend, "supports_retained_recurrent_state", False
         )
-        # uncast conv-window scatter indices are verified on ROCm only
-        self.conv_scatter_raw_indices = (
-            is_hip() and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        # uncast scatter indices are verified for Kimi-K3.1 on ROCm and on gfx1250
+        self.conv_scatter_raw_indices = is_hip() and (
+            is_gfx1250_supported()
+            or envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
         )
         self.attn_backend_list = [full_attn_backend, linear_attn_backend]
         self.token_to_kv_pool = full_attn_backend.token_to_kv_pool
@@ -2480,6 +2482,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 dst_indices_raw,
                 step_indices_raw,
                 src_indices_raw,
+                raw_indices=is_gfx1250_supported(),
             )
             return
 
@@ -2561,6 +2564,21 @@ def commit_ple_states_after_verify(
                 ngram_pool.intermediate_context.unsqueeze(0),
             )
         )
+
+    # verified on gfx1250 only; other GPUs scatter each state and index set by itself
+    if (
+        state_pairs
+        and is_gfx1250_supported()
+        and fused_state_pairs_scatter_with_mask(
+            state_pairs,
+            state_indices_tensor,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            src_indices_raw,
+        )
+    ):
+        return
 
     scatter = HybridLinearAttnBackend._scatter_speculative_state_with_mask
     for state, intermediate_state in state_pairs:
