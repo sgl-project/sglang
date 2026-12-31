@@ -20,7 +20,7 @@
 
 import logging
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import torch
 from torch import nn
@@ -152,7 +152,7 @@ class LoRAAdapter(nn.Module):
 
         # Get normalized target modules for filtering
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules, self.base_hf_config
+            self.config.target_modules, self.base_hf_config, self.base_model
         )
         for name, loaded_weight in loader._get_weights_iterator(
             DefaultModelLoader.Source(
@@ -165,7 +165,7 @@ class LoRAAdapter(nn.Module):
 
     def initialize_weights_from_tensors(self, tensors: Dict[str, torch.Tensor]):
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules, self.base_hf_config
+            self.config.target_modules, self.base_hf_config, self.base_model
         )
         for name, tensor in tensors.items():
             self._process_weight(name, tensor, normalized_target_modules)
@@ -178,11 +178,6 @@ class LoRAAdapter(nn.Module):
         loaded_weight: torch.Tensor,
         normalized_target_modules: set[str],
     ):
-        # Remap PEFT "unembed_tokens" key to "lm_head" so the weight is
-        # recognized and loaded into the correct buffer.
-        if "unembed_tokens" in name:
-            name = name.replace("unembed_tokens", "lm_head")
-
         # Miles exports DeepSeek-V4.1 layers.*.attn instead of self_attn.
         if ".attn." in name and is_dsv41_lora_config(self.base_hf_config):
             name = name.replace(".attn.", ".self_attn.")
@@ -190,7 +185,12 @@ class LoRAAdapter(nn.Module):
         layer_id = get_layer_id(name)
         if layer_id is not None:
             self.layers[layer_id].weights[name] = loaded_weight.cpu()
-        elif "embed_tokens" in name or "lm_head" in name:
+            return
+
+        # Remap PEFT embedding/unembedding aliases to embed_tokens / lm_head.
+        name = re.sub(r"(^|\.)(unembed_tokens|unembed)(?=\.)", r"\1lm_head", name)
+        name = re.sub(r"(^|\.)embed(?=\.)", r"\1embed_tokens", name)
+        if "embed_tokens" in name or "lm_head" in name:
             # Check if this module is declared in target_modules before loading.
             # When normalized_target_modules is {"all"} (e.g. target_modules was
             # "all-linear"), we allow loading since the server-level
@@ -215,7 +215,13 @@ class LoRAAdapter(nn.Module):
 
     def _normalize_weights(self):
         dsv41 = is_dsv41_lora_config(self.base_hf_config)
-        for layer in self.layers:
+        stacked_mapping = (
+            getattr(self.base_model, "lora_stacked_modules_mapping", None) or {}
+        )
+        stacked_sizes = self._build_stacked_output_sizes(
+            self.base_model, stacked_mapping
+        )
+        for layer_id, layer in enumerate(self.layers):
             weight_names = list(layer.weights.keys())
             if dsv41:
                 # Check split pairs before C2 fusion can mask a missing factor.
@@ -229,6 +235,15 @@ class LoRAAdapter(nn.Module):
                     other = "B" if ab == "A" else "A"
                     if f"{proj}.lora_{other}.{tail}" not in layer.weights:
                         raise ValueError(f"Missing LoRA {other} for {proj}")
+            if stacked_mapping:
+                for fused_name, members in stacked_mapping.items():
+                    self._normalize_stacked_proj(
+                        layer.weights,
+                        fused_name,
+                        members,
+                        stacked_sizes.get((layer_id, fused_name)),
+                    )
+                weight_names = list(layer.weights.keys())
             self.normalize_qkv_proj(weight_names, layer.weights)
             self.normalize_inkling_qkvr_proj(weight_names, layer.weights)
             self._normalize_shared_expert_moe(layer.weights)
@@ -241,6 +256,96 @@ class LoRAAdapter(nn.Module):
             self.normalize_gate_up_proj(weight_names, layer.weights)
             weight_names = list(layer.weights.keys())
             self.normalize_fused_qkv_a_proj(weight_names, layer.weights)
+
+    @staticmethod
+    def _build_stacked_output_sizes(
+        base_model: Optional[torch.nn.Module],
+        mapping: Dict[str, Sequence[str]],
+    ) -> Dict[tuple[int, str], List[int]]:
+        if base_model is None or not mapping:
+            return {}
+        from sglang.srt.lora.layers import unwrap_lora_layer
+
+        sizes: Dict[tuple[int, str], List[int]] = {}
+        for name, module in base_model.named_modules():
+            leaf = name.rsplit(".", 1)[-1]
+            if leaf not in mapping:
+                continue
+            layer_id = get_layer_id(name)
+            output_sizes = getattr(unwrap_lora_layer(module), "output_sizes", None)
+            if (
+                layer_id is not None
+                and output_sizes is not None
+                and len(output_sizes) >= len(mapping[leaf])
+            ):
+                sizes[(layer_id, leaf)] = list(output_sizes[: len(mapping[leaf])])
+        return sizes
+
+    def _normalize_stacked_proj(
+        self,
+        weights: Dict[str, torch.Tensor],
+        fused_name: str,
+        members: Sequence[str],
+        expected_rows: Optional[Sequence[int]] = None,
+    ) -> None:
+        """Fuse split member LoRA weights into ``fused_name`` and expand shared ``lora_A``."""
+        member_set = set(members)
+        groups: Dict[tuple[str, str], Dict[str, Dict[str, str]]] = {}
+        for weight_name in list(weights):
+            proj, sep, suffix = weight_name.rpartition(".lora_")
+            ab, _, tail = suffix.partition(".")
+            prefix, _, leaf = proj.rpartition(".")
+            if sep and tail and prefix and ab in ("A", "B") and leaf in member_set:
+                groups.setdefault((prefix, tail), {}).setdefault(leaf, {})[ab] = (
+                    weight_name
+                )
+
+        row_map = (
+            dict(zip(members, expected_rows)) if expected_rows is not None else None
+        )
+        for (prefix, tail), found in groups.items():
+            for leaf, factors in found.items():
+                if "A" not in factors or "B" not in factors:
+                    missing = "B" if "A" in factors else "A"
+                    raise ValueError(f"Missing LoRA {missing} for {prefix}.{leaf}")
+                b_rows = weights[factors["B"]].shape[-2]
+                if row_map is not None and b_rows != row_map[leaf]:
+                    raise ValueError(
+                        f"{factors['B']}: expected {row_map[leaf]} rows for "
+                        f"{leaf}, got {b_rows}"
+                    )
+            if row_map is None and len(found) < len(members):
+                continue
+
+            first = next(iter(found.values()))
+            ref_a, ref_b = weights[first["A"]], weights[first["B"]]
+            a_slices, b_slices = [], []
+            for leaf in members:
+                if leaf in found:
+                    a_slices.append(weights.pop(found[leaf]["A"]))
+                    b_slices.append(weights.pop(found[leaf]["B"]))
+                else:
+                    assert row_map is not None
+                    a_slices.append(torch.zeros_like(ref_a))
+                    b_slices.append(
+                        ref_b.new_zeros(
+                            (*ref_b.shape[:-2], row_map[leaf], ref_b.shape[-1])
+                        )
+                    )
+            weights[f"{prefix}.{fused_name}.lora_A.{tail}"] = torch.cat(
+                a_slices, dim=-2
+            )
+            weights[f"{prefix}.{fused_name}.lora_B.{tail}"] = torch.cat(
+                b_slices, dim=-2
+            )
+
+        marker = f".{fused_name}."
+        for name in list(weights):
+            w = weights[name]
+            if marker in name and "lora_A" in name and w.shape[-2] == self.config.r:
+                repeat_dims = [1] * w.dim()
+                repeat_dims[-2] = len(members)
+                weights[name] = w.repeat(*repeat_dims)
 
     def normalize_inkling_qkvr_proj(
         self, weight_names: List[str], weights: Dict[str, torch.Tensor]

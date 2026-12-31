@@ -155,6 +155,8 @@ class MoeLoraRunner:
         activation: ActivationFn = ActivationFn.SILU,
         is_gated: bool = True,
         swiglu_limit: float | None = None,
+        gate_softcap: float | None = None,
+        up_softcap: float | None = None,
         workspace: LoraWorkspace | None = None,
     ) -> None:
         if not providers:
@@ -189,6 +191,8 @@ class MoeLoraRunner:
         self.activation = activation
         self.is_gated = is_gated
         self.swiglu_limit = float(swiglu_limit) if swiglu_limit is not None else None
+        self.gate_softcap = float(gate_softcap) if gate_softcap else None
+        self.up_softcap = float(up_softcap) if up_softcap else None
         self.workspace = workspace if workspace is not None else LoraWorkspace()
         self.plans: dict[Phase, SelectedPlan] = {}
         # The adapter pools' rank; None serves base-only forwards.
@@ -290,6 +294,8 @@ class MoeLoraRunner:
             activation=activation,
             is_gated=bool(config.is_gated),
             swiglu_limit=config.swiglu_limit,
+            gate_softcap=config.gate_softcap,
+            up_softcap=config.up_softcap,
             workspace=workspace,
         )
         for sel in plans.values():
@@ -354,6 +360,19 @@ class MoeLoraRunner:
             raise NotImplementedError(
                 "Clamped SwiGLU requires gated SiLU with a finite positive "
                 "swiglu_limit and no gemm1_beta"
+            )
+        softcaps = [
+            c for c in (config.gate_softcap, config.up_softcap) if c not in (None, 0)
+        ]
+        if softcaps and (
+            config.activation != ActivationFn.SILU.value
+            or not config.is_gated
+            or limit is not None
+            or config.gemm1_beta is not None
+            or not all(0 < c < math.inf for c in softcaps)
+        ):
+            raise NotImplementedError(
+                "Softcapped SwiGLU requires gated SiLU with positive finite softcaps"
             )
         return family
 
@@ -546,6 +565,8 @@ class MoeLoraRunner:
                 None,
                 activation=self.activation.value,
                 swiglu_limit=self.swiglu_limit,
+                gate_softcap=self.gate_softcap,
+                up_softcap=self.up_softcap,
             )
             down_out = provider.down_output(row_state, self.workspace)
             provider.down(row_state, act_out, down_out)
@@ -1016,12 +1037,16 @@ class MoeLoraRunner:
                 act_pairs,
                 activation=self.activation.value,
                 swiglu_limit=self.swiglu_limit,
+                gate_softcap=self.gate_softcap,
+                up_softcap=self.up_softcap,
             )
         else:
             provider.fused_act(
                 base_gemm_state,
                 activation=self.activation.value,
                 swiglu_limit=self.swiglu_limit,
+                gate_softcap=self.gate_softcap,
+                up_softcap=self.up_softcap,
                 base_gateup=gateup_out,
                 act_rows=act_out,
                 act_pairs=act_pairs,

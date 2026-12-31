@@ -159,6 +159,8 @@ class MoeBaseProvider:
         *,
         activation: str = "silu",
         swiglu_limit: float | None = None,
+        gate_softcap: float | None = None,
+        up_softcap: float | None = None,
     ) -> None:
         from sglang.kernels.ops.lora.moe.activation_delta import act_delta
 
@@ -175,6 +177,8 @@ class MoeBaseProvider:
             interleaved=False,
             activation=activation,
             swiglu_limit=swiglu_limit,
+            gate_softcap=gate_softcap,
+            up_softcap=up_softcap,
             act_quant=act_quant,
         )
         self._set_act_quant_ready(row_state, act_quant is not None)
@@ -193,6 +197,8 @@ class MoeBaseProvider:
         b_gate_up: torch.Tensor | None = None,
         bridge_top_k: int = 1,
         swiglu_limit: float | None = None,
+        gate_softcap: float | None = None,
+        up_softcap: float | None = None,
     ) -> None:
         from sglang.kernels.ops.lora.moe.fused_act import fused_b_act
 
@@ -203,6 +209,8 @@ class MoeBaseProvider:
         fused_b_act(
             activation=activation,
             swiglu_limit=swiglu_limit,
+            gate_softcap=gate_softcap,
+            up_softcap=up_softcap,
             base_gateup=base_gateup,
             act_rows=act_rows,
             act_pairs=act_pairs,

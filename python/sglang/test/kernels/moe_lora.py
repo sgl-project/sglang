@@ -59,6 +59,8 @@ def check_marlin_lora_replay(
     check_distinct_slots=False,
     check_base_only=False,
     swiglu_limit=None,
+    gate_softcap=None,
+    up_softcap=None,
 ):
     """Check Marlin MoE LoRA against FP32 before and after changing graph inputs."""
     from sglang.kernels.ops.lora.moe.activation import ActivationFn
@@ -85,6 +87,8 @@ def check_marlin_lora_replay(
         activation=ActivationFn.SILU if slices == 2 else ActivationFn.RELU2,
         is_gated=slices == 2,
         swiglu_limit=swiglu_limit,
+        gate_softcap=gate_softcap,
+        up_softcap=up_softcap,
     )
     runner.validate_plan(selected.plan, base_gemm_rows=selected.base_gemm_rows)
     runner.plans = {phase: selected}
@@ -140,7 +144,12 @@ def check_marlin_lora_replay(
             if swiglu_limit is not None:
                 gate = gate.clamp(max=swiglu_limit)
                 up = up.clamp(-swiglu_limit, swiglu_limit)
-            act = torch.nn.functional.silu(gate) * up
+            sig = torch.sigmoid(gate)
+            if gate_softcap is not None:
+                gate = gate_softcap * torch.tanh(gate / gate_softcap)
+            if up_softcap is not None:
+                up = up_softcap * torch.tanh(up / up_softcap)
+            act = gate * sig * up
             if swiglu_limit is not None:
                 act = act.bfloat16().float()
         else:

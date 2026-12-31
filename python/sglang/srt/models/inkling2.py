@@ -16,6 +16,7 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.looped_layers import BoundLoop, LoopedLayerList
@@ -23,6 +24,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.mm_utils import (
     MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
@@ -507,12 +509,17 @@ class Inkling2CausalLLM(nn.Module):
             else torch.bfloat16,
         )
 
-    def get_input_embeddings(self):
-        def embed(input_ids):
-            return self.embed_norm(self.embed_tokens(input_ids))
+    def get_input_embeddings(self, *, unwrap_lora: bool = False):
+        tokens = None
+        if unwrap_lora:
+            tokens = unwrap_lora_layer(self.embed_tokens)
 
-        embed.weight = self.embed_tokens.weight
-        embed.num_embeddings = self.embed_tokens.num_embeddings
+        def embed(input_ids):
+            return self.embed_norm((tokens or self.embed_tokens)(input_ids))
+
+        ref = tokens or self.embed_tokens
+        embed.weight = ref.weight
+        embed.num_embeddings = ref.num_embeddings
         return embed
 
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -620,6 +627,15 @@ class Inkling2CausalLLM(nn.Module):
 class Inkling2ForConditionalGeneration(nn.Module):
     fall_back_to_pt_during_load = False
     allow_patterns_overrides = ["model*.safetensors"]
+    supported_lora_modules = [
+        "kvqr",
+        "wo_ud",
+        "gate_up_proj",
+        "down_proj",
+        "embed_tokens",
+        "lm_head",
+    ]
+    lora_stacked_modules_mapping = {"kvqr": QKVR_PROJECTION_NAMES}
 
     def __init__(self, config: Inkling2MMConfig, quant_config=None, prefix: str = ""):
         super().__init__()
@@ -719,6 +735,35 @@ class Inkling2ForConditionalGeneration(nn.Module):
     def lm_head(self):
         return self.llm.lm_head
 
+    def should_apply_lora(self, module_name: str) -> bool:
+        return module_name.startswith("llm.layers.")
+
+    def get_hidden_dim(self, module_name: str, layer_idx: int) -> tuple[int, int]:
+        config = self.text_config
+        hidden_size = config.hidden_size
+        if module_name == "kvqr":
+            kvqr = unwrap_lora_layer(self.llm.layers[layer_idx].attn.kvqr)
+            return kvqr.input_size, sum(kvqr.output_sizes[: len(QKVR_PROJECTION_NAMES)])
+        if module_name == "wo_ud":
+            wo_ud = unwrap_lora_layer(self.llm.layers[layer_idx].attn.wo_ud)
+            return wo_ud.input_size, wo_ud.output_size
+        if module_name in ("gate_up_proj", "gate_up_proj_moe"):
+            return hidden_size, config.intermediate_size * 2
+        if module_name in ("down_proj", "down_proj_moe"):
+            return config.intermediate_size, hidden_size
+        if module_name == "embed_tokens":
+            return config.padded_vocab_size, hidden_size
+        if module_name == "lm_head":
+            return hidden_size, config.padded_vocab_size
+        raise NotImplementedError(f"get_hidden_dim not implemented for {module_name}")
+
+    def get_stacked_multiply(self, module_name: str) -> int:
+        if module_name == "kvqr":
+            return len(QKVR_PROJECTION_NAMES)
+        if module_name in ("gate_up_proj", "gate_up_proj_moe"):
+            return 2
+        return 1
+
     @property
     def capture_aux_hidden_states(self) -> bool:
         return self.llm is not None and bool(self.llm.layers_to_capture)
@@ -742,7 +787,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
         return window if get_spec().speculative_algorithm == "DSPARK" else window - 1
 
     def get_draft_input_embeddings(self):
-        return self.llm.get_input_embeddings()
+        return self.llm.get_input_embeddings(unwrap_lora=True)
 
     def preprocess_mm_for_encoder(self, mm_data, modality, config):
         from sglang.srt.multimodal.inkling2.processor import build_encoder_inputs
@@ -795,7 +840,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
         weight: torch.Tensor,
         loader,
     ) -> None:
-        qkvr = self.get_submodule(name.rsplit(".", 1)[0])
+        qkvr = unwrap_lora_layer(self.get_submodule(name.rsplit(".", 1)[0]))
         if weight.ndim != param.ndim or weight.shape[1:] != param.shape[1:]:
             raise ValueError(
                 f"{checkpoint_name}: expected ndim={param.ndim} with trailing shape "
@@ -850,8 +895,97 @@ class Inkling2ForConditionalGeneration(nn.Module):
             or (self.llm is None and not name.startswith("visual."))
         )
 
+    @staticmethod
+    def _copy_fused_moe_shard(
+        experts: FusedMoE, param: torch.nn.Parameter, loaded: torch.Tensor, is_w13: bool
+    ) -> None:
+        dim = 1 if is_w13 else 2
+        expected = list(param.shape)
+        expected[0] *= experts.moe_ep_size
+        expected[dim] *= experts.moe_tp_size
+        if tuple(loaded.shape) != tuple(expected) or loaded.dtype != param.dtype:
+            raise ValueError(
+                f"Expert tensor mismatch: {tuple(loaded.shape)}/{loaded.dtype} "
+                f"!= {tuple(expected)}/{param.dtype}"
+            )
+        if experts.moe_ep_size > 1:
+            loaded = loaded.chunk(experts.moe_ep_size, dim=0)[experts.moe_ep_rank]
+        if experts.moe_tp_size > 1:
+            loaded = loaded.chunk(experts.moe_tp_size, dim=dim)[experts.moe_tp_rank]
+        if is_w13:
+            # Deinterleave [g0, u0, ...] -> contiguous [gate | up] per expert
+            # so load does not allocate a full-shard temporary buffer.
+            half = param.shape[1] // 2
+            for e in range(param.shape[0]):
+                param.data[e, :half].copy_(loaded[e, 0::2])
+                param.data[e, half:].copy_(loaded[e, 1::2])
+            return
+        param.data.copy_(loaded)
+
+    def _load_fused_moe_expert_weight(
+        self,
+        experts_path: str,
+        experts: FusedMoE,
+        leaf: str,
+        checkpoint_name: str,
+        weight: torch.Tensor,
+        params: dict[str, torch.nn.Parameter],
+        loaded: set[str],
+        staged_nvfp4_scales: dict[tuple[str, str], dict[str, torch.Tensor]],
+    ) -> None:
+        if leaf in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+            param_name = f"{experts_path}.{leaf}"
+            if param_name not in params and leaf.endswith("_scale"):
+                param_name += "_inv"
+            if param_name not in params:
+                raise ValueError(f"Unrecognized checkpoint tensor: {checkpoint_name}")
+            if param_name in loaded:
+                raise ValueError(f"Repeated checkpoint tensor: {checkpoint_name}")
+            self._copy_fused_moe_shard(
+                experts, params[param_name], weight, leaf.startswith("w13")
+            )
+            loaded.add(param_name)
+            return
+
+        if leaf in (
+            "w13_weight_amax",
+            "w13_weight_outer_scale_denominator",
+            "w2_weight_amax",
+            "w2_weight_outer_scale_denominator",
+        ):
+            which = "w13" if leaf.startswith("w13") else "w2"
+            kind = "amax" if leaf.endswith("_amax") else "denom"
+            scale2_name = f"{experts_path}.{which}_weight_scale_2"
+            if scale2_name not in params:
+                raise ValueError(f"Unrecognized checkpoint tensor: {checkpoint_name}")
+            staged = staged_nvfp4_scales.setdefault((experts_path, which), {})
+            if kind in staged:
+                raise ValueError(f"Repeated checkpoint tensor: {checkpoint_name}")
+            staged[kind] = (
+                weight.chunk(experts.moe_ep_size, dim=0)[experts.moe_ep_rank]
+                if kind == "amax" and experts.moe_ep_size > 1
+                else weight
+            )
+            if len(staged) == 2:
+                param = params[scale2_name]
+                scale2 = staged["amax"].to(param.device, torch.float32) / staged[
+                    "denom"
+                ].to(param.device, torch.float32)
+                param.data.copy_(
+                    scale2[:, None].expand_as(param) if param.ndim == 2 else scale2
+                )
+                loaded.add(scale2_name)
+            return
+
+        raise ValueError(f"Unrecognized checkpoint tensor: {checkpoint_name}")
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
+        fused_moe_modules = {
+            mod_name.removesuffix(".base_layer"): (mod_name, mod)
+            for mod_name, mod in self.named_modules()
+            if isinstance(mod, FusedMoE)
+        }
         for module in self.modules():
             if isinstance(module, Inkling2Experts):
                 module.discard_staged_reload()
@@ -868,6 +1002,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
                     )
         loaded = set()
         packed_shards: dict[str, set[int]] = {}
+        staged_nvfp4_scales: dict[tuple[str, str], dict[str, torch.Tensor]] = {}
         for checkpoint_name, weight in weights:
             name = checkpoint_name.removeprefix("model.")
             if self._should_skip_weight(name):
@@ -898,6 +1033,22 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 legacy_packed_qkvr = True
             for leaf in ("w13_weight", "w2_weight"):
                 name = name.replace(f".mlp.{leaf}", f".mlp.experts.{leaf}")
+            if fused_moe_modules and "." in name:
+                ckpt_path, expert_leaf = name.rsplit(".", 1)
+                entry = fused_moe_modules.get(ckpt_path)
+                if entry is not None:
+                    experts_path, experts = entry
+                    self._load_fused_moe_expert_weight(
+                        experts_path,
+                        experts,
+                        expert_leaf,
+                        checkpoint_name,
+                        weight,
+                        params,
+                        loaded,
+                        staged_nvfp4_scales,
+                    )
+                    continue
             for suffix in ("scale", "amax", "outer_scale_denominator"):
                 name = name.replace(f"_weight_{suffix}", f"_{suffix}")
             if name not in params:
@@ -915,7 +1066,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
                     )
                 if shard in packed_shards.get(name, set()):
                     raise ValueError(f"Repeated checkpoint tensor: {checkpoint_name}")
-                qkvr = self.get_submodule(name.rsplit(".", 1)[0])
+                qkvr = unwrap_lora_layer(self.get_submodule(name.rsplit(".", 1)[0]))
                 expected_shape = (
                     (qkvr.output_sizes[shard], qkvr.input_size)
                     if name.endswith(".weight")
@@ -955,6 +1106,11 @@ class Inkling2ForConditionalGeneration(nn.Module):
                     loader(param, weight)
             loaded.add(name)
         missing = set(params) - loaded
+        for experts_path, _ in fused_moe_modules.values():
+            if f"{experts_path}.w13_weight_scale_2" in params:
+                # Per-token NVFP4 uses dynamic row scales with no static input_scale.
+                missing.discard(f"{experts_path}.w13_input_scale")
+                missing.discard(f"{experts_path}.w2_input_scale")
         for name, shards in packed_shards.items():
             expected = (
                 set(range(len(QKVR_PROJECTION_NAMES)))

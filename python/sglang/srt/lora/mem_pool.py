@@ -262,7 +262,9 @@ class LoRAMemoryPool:
             if config.lora_added_tokens_size > self.lora_added_tokens_size:
                 return False
             target_module_names = get_normalized_target_modules(
-                config.target_modules, self.base_hf_config
+                config.target_modules,
+                self.base_hf_config,
+                getattr(self, "base_model", None),
             )
             if "all" in target_module_names:
                 return True
@@ -1384,7 +1386,6 @@ class LoRAMemoryPool:
                         target_buffer[buffer_id, :, lora_rank:].zero_()
 
         if lora_adapter.embedding_layers:
-            org_vocab_size = self.base_hf_config.vocab_size
             lora_added_tokens_size = lora_adapter.config.lora_added_tokens_size
             pinned_embedding_layers = lora_adapter.pinned_embedding_layers
             pinned_added_tokens_embeddings = lora_adapter.pinned_added_tokens_embeddings
@@ -1420,7 +1421,7 @@ class LoRAMemoryPool:
                     buffer_view = self.embedding_A_buffer[target_module][
                         buffer_id,
                         :lora_rank,
-                        : (org_vocab_size + lora_added_tokens_size),
+                        : weights.shape[-1],
                     ]
                     weights = self._get_maybe_cached_weight_for_transfer(
                         pinned_embedding_layers,

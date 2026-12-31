@@ -69,6 +69,7 @@ _CONFIG_FAMILIES = {
     "mxfp8": "mxfp8",
     "modelopt_fp4": "nvfp4",
     "w8a8_fp8": "fp8_channel",
+    "inkling2": "nvfp4",
 }
 _COMPRESSED_TENSORS_FP8_FAMILIES = {
     "block": "fp8",

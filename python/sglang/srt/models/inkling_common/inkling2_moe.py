@@ -70,10 +70,12 @@ from sglang.kernels.ops.quantization.inkling2_mxfp8_scales_sm120 import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.quantization.utils import swizzle_blockscale
-from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.models.inkling_common.moe import renorm_topk_logits_scaled
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
@@ -1692,12 +1694,31 @@ class Inkling2MoE(nn.Module):
             raise ValueError("Inkling2 experts support tensor or expert parallelism")
         self.gate = Inkling2Gate(config)
         checkpoint_prefix = "model." + prefix + ".experts."
+        if get_moe_runner_backend().is_lora():
+            self.experts = FusedMoE(
+                num_experts=config.n_routed_experts,
+                top_k=config.num_experts_per_tok,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                layer_id=layer_id,
+                params_dtype=torch.bfloat16,
+                reduce_results=True,
+                quant_config=quant_config,
+                prefix=add_prefix("experts", prefix),
+                gate_softcap=config.mlp_gate_softcap,
+                up_softcap=config.mlp_up_softcap,
+                gate_up_interleaved=False,
+                uses_expert_location=False,
+            )
+            return
         self.experts = Inkling2Experts(
             config, config.n_routed_experts, checkpoint_prefix, quant_config
         )
 
     def local_input_rows(self, tokens, combine):
         """(start, count) of the MoE-input rows this rank needs, or None for all."""
+        if not isinstance(self.experts, Inkling2Experts):
+            return None
         if not combine or get_parallel().moe_tp_size > 1:
             return None
         return self.experts.mega_local_input_rows(tokens)
@@ -1707,6 +1728,15 @@ class Inkling2MoE(nn.Module):
         With total_tokens, x holds only local_input_rows(total_tokens, combine)."""
         if x.shape[0] == 0:
             return x
+        if not isinstance(self.experts, Inkling2Experts):
+            weights, ids = self.gate(x)
+            topk_output = StandardTopKOutput(
+                topk_weights=weights,
+                topk_ids=ids,
+                router_logits=None,
+            )
+            out = self.experts(x, topk_output)
+            return out if combine else RoutedOutput(out, None, 0)
         if self.experts.uses_hip_path():
             from sglang.srt.models.inkling_common.inkling2_moe_hip import moe_forward
 
