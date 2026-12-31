@@ -134,7 +134,7 @@ def residual_gate_add2(
         and can_use_residual_gate_add2_cuda(residual, update_a, update_b, gate)
     ):
         try:
-            return residual_gate_add2_cuda(residual, update_a, update_b, gate)
+            return _residual_gate_add2_custom_op(residual, update_a, update_b, gate)
         except Exception as exc:
             if torch.compiler.is_compiling():
                 raise

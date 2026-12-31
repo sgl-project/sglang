@@ -76,6 +76,7 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
+from sglang.srt.disaggregation.nixl import conn as nixl_conn
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
@@ -94,7 +95,6 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
-    get_qsa_pending_state_indices,
     pp_sync_polls,
     should_send_replicated_state,
 )
@@ -102,18 +102,15 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import should_use_dsa_fused_topk
-from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
 from sglang.srt.mem_cache.deepseek_v4_compress_state import (
-    CompressStatePool,
     request_scoped_state_transfer_indices,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.qsa_kv_pool import (
     QSA_ROPE_STATE_LAYER_ID,
-    QSATokenToKVPool,
 )
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -1681,35 +1678,6 @@ class TestAuxRowSingleWriter(unittest.TestCase):
 
 
 class TestQwen4StateWire(unittest.TestCase):
-    @staticmethod
-    def _qsa_pool(layer_id: int):
-        pool = object.__new__(QSATokenToKVPool)
-        pool.full_kv_pool = object()
-        pool.get_state_buf_infos = lambda: ([10], [100], [20])
-        pool.get_state_dim_per_tensor = lambda: [4]
-        pool.get_state_conv_shard_groups = lambda: [None]
-        pool.get_state_slice_outer_counts = lambda: [1]
-        pool.get_state_layer_ids = lambda: [2]
-        pool.page_size = 4
-        pool.qsa_compress_ratio = 2
-        pool.qsa_ring_size = 4
-        pool.qsa_compressed_page_size = 2
-        pool.full_attention_layer_id_mapping = {layer_id: 0}
-        pool.qsa_key_state_buffer_pool = [torch.zeros((12, 1, 8), dtype=torch.bfloat16)]
-        pool.qsa_rope_position_buffer = torch.zeros((12, 3), dtype=torch.int64)
-        pool.qsa_compressed_k_buffer_pool = [
-            torch.zeros((6, 1, 8), dtype=torch.bfloat16)
-        ]
-        return pool
-
-    def test_qsa_pending_payload_uses_nested_request_pool_row(self):
-        req = SimpleNamespace(kv=ReqKvInfo(req_pool_idx=7))
-
-        np.testing.assert_array_equal(
-            get_qsa_pending_state_indices(req),
-            np.array([7], dtype=np.int32),
-        )
-
     def test_mori_qsa_ring_transfer_preserves_request_rows(self):
         """Peers size the pending ring from their own speculative width (4 rows
         without drafts, 8 with 4 draft tokens at ratio 4). MORI uses the source
@@ -2516,14 +2484,11 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         )
         prefill.enable_kv_packing = False
         prefill._prepared_state_plans = weakref.WeakKeyDictionary()
-        handles = list(
-            prefill.maybe_send_extra(
-                prefill._peers["decode"],
-                [np.array(src_items, dtype=np.int32)],
-                [dst_items],
-            )
+        prefill.maybe_send_extra(
+            prefill._peers["decode"],
+            [np.array(src_items, dtype=np.int32)],
+            [dst_items],
         )
-        self.assertEqual(len(handles), 1)
 
     def _prefill_manager(
         self,
@@ -3325,7 +3290,7 @@ class TestStagingScatterLifecycle(CustomTestCase):
         self.assertNotIn(room, context.room_receivers)
         self.assertNotIn(room, context.room_bootstrap)
 
-    def make_deferred_handler(self, defer=True):
+    def make_deferred_handler(self):
         room = 7
         receiver = SimpleNamespace(chunk_staging_infos=[(5, 4096, 0, 8192, 3)])
         request = SimpleNamespace(_chunk_events=[], _staging_all_success=False)
@@ -3346,7 +3311,7 @@ class TestStagingScatterLifecycle(CustomTestCase):
         handler._inflight_submits = {}
         handler._claimed_chunks = set()
         handler._closing_rooms = set()
-        handler._defer_scatter = defer
+        handler._defer_scatter = True
         handler._pending_scatters = deque()
         handler._scatter_region = Mock(return_value=True)
         handler._free_and_send_watermark = Mock()
@@ -3377,17 +3342,6 @@ class TestStagingScatterLifecycle(CustomTestCase):
         order.attach_mock(handler._free_and_send_watermark, "free")
         handler.release_room(7, request, receiver)
         self.assertEqual(order.mock_calls, [call.wait(), call.free(5, request)])
-
-    @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
-    def test_disabled_scatter_submits_on_background_stream(self, make_event):
-        handler, _, _ = self.make_deferred_handler(defer=False)
-        handler.num_writers_for.return_value = 1
-        self.assertTrue(handler.handle_chunk_arrived(7, 0, 0, 3, "writer"))
-        handler._scatter_region.assert_called_once()
-        make_event.return_value.record.assert_called_once_with(
-            handler.staging_allocator._scatter_stream
-        )
-        self.assertFalse(handler._pending_scatters)
 
 
 class TestMooncakeHiSparseSpecIndices(CustomTestCase):
@@ -3790,7 +3744,9 @@ class _RegistrationWireTests:
                     "sglang.srt.disaggregation.common.staging_handler.get_schedule",
                     return_value=SimpleNamespace(chunked_prefill_size=1),
                 ):
-                    strategy = PrefillStagingStrategy(prefill, staging_buffer=None)
+                    strategy = PrefillStagingStrategy(
+                        prefill, staging_buffer=SimpleNamespace(nixl_poisoned=False)
+                    )
 
                 def register_room(room):
                     self._receive(
@@ -4332,7 +4288,8 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
         manager.transfer_infos = {}
         manager.requires_dcp_relayout = Mock(return_value=False)
         manager._on_transfer_info_ready_locked = Mock()
-        manager.send_kvcache_staged = Mock(return_value=[])
+        manager.send_kvcache_staged = Mock()
+        manager.send_chunk_ready = Mock()
         return manager
 
     def test_registration_is_the_same_in_both_versions(self):
@@ -4395,10 +4352,20 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
         prefill.transport._agent.add_remote_agent.assert_called_once()
 
     def _check_staging_transfer(self, prefill, strategy, chunk, req, peer, deferred):
-        result = prefill._do_staging_transfer(
-            strategy, chunk, chunk.prefill_kv_indices, req, peer, FastQueue()
-        )
-        self.assertEqual(result, (None, True, 0) if deferred else ([], False, 0))
+        prefill.send_chunk_ready.reset_mock()
+        result = prefill._do_staging_transfer(strategy, chunk, req, peer)
+        self.assertIs(result, deferred)
+        if deferred:
+            prefill.send_chunk_ready.assert_not_called()
+        else:
+            prefill.send_chunk_ready.assert_called_once_with(
+                room=chunk.room,
+                chunk_idx=0,
+                page_start=0,
+                num_pages=1,
+                writer_id=peer.agent_name,
+                targets=[peer.addr],
+            )
 
     def test_encode_register_rejects_mismatched_exported_bases(self):
         info = self._manager()._registration()
@@ -5526,6 +5493,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             prefill_req.customized_info = {"token_ids": [101]}
             buffers.set_buf(prefill_req)
             queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+            tail = {}
+            queue._on_disagg_decode_commit = tail.update
             queue.scheduler = SimpleNamespace(
                 kv_checksum_computer=None,
                 batch_result_processor=SimpleNamespace(
@@ -5542,6 +5511,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 np.array([6, 2], np.int32), np.array([-0.25, -1.75], np.float32)
             )
             req = SimpleNamespace(
+                kv=SimpleNamespace(req_pool_idx=2),
+                origin_input_ids=range(67),
                 rid="r0",
                 bootstrap_host="127.0.0.1",
                 bootstrap_room=9,
@@ -5563,6 +5534,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 )
             )
 
+            self.assertEqual(tail, dict(slot=2, seq_len=68, is_fake_transfer=False))
             self.assertEqual(req.output_ids, [5, 6])
             self.assertEqual(req.customized_info, {"token_ids": [5, 6]})
             self.assertEqual(
@@ -5728,76 +5700,343 @@ class TestDSV4C128StateIndices(unittest.TestCase):
         )
 
 
-def _make_state_pool(*, ratio, request_scoped, online=False, ring_size=256):
-    pool = object.__new__(CompressStatePool)
-    pool.ratio = ratio
-    pool.request_scoped = request_scoped
-    pool.online = online
-    pool.ring_size = ring_size
-    return pool
+class TestStateTypeSendPaths(_MoriTestCase):
+    """Each state type reaches a send path on each backend. Mooncake and Ascend
+    silently drop unhandled types. NIXL and MORI fail the request. Explicitly
+    name unsupported types so a new type requires a decision on every backend."""
+
+    def test_every_state_type_has_a_send_path(self):
+        mooncake_own = {
+            StateType.MAMBA,
+            StateType.DSA_TAIL,
+            StateType.MINIMAX_INDEX_K,
+            StateType.MINIMAX_DENSE_KV,
+        }
+        nixl_own = {
+            StateType.MAMBA,
+            StateType.DSA,
+            StateType.DSA_TAIL,
+            StateType.DRAFT_RING,
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.MINIMAX_INDEX_K,
+            StateType.MINIMAX_DENSE_KV,
+        }
+        # Ascend-only pages; NIXL refuses them per request.
+        nixl_unsupported = {StateType.DSV4_C128}
+        mori_unsupported = {
+            StateType.DSA_TAIL,
+            StateType.DSV4_C128,
+            StateType.DRAFT_RING,
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.BLOCK_SCALE,
+            StateType.BLOCK_SCALE_SWA,
+        }
+        for st in StateType:
+            with self.subTest(state_type=st.value):
+                self.assertTrue(
+                    st in mooncake_own
+                    or MooncakeKVManager._is_generic_kvcache_state_type(None, st)
+                )
+                self.assertTrue(
+                    st in nixl_own
+                    or st in nixl_unsupported
+                    or st in nixl_conn._GENERIC_STATE_TYPES
+                )
+                self.assertTrue(
+                    st == StateType.MAMBA
+                    or st in mori_unsupported
+                    or st.value in self.mori_conn._SWA_DSA_STATE_TYPES
+                )
 
 
-class TestDSV4RequestStateTransfer(unittest.TestCase):
-    def _kv(self, *pools):
-        kv = object.__new__(DeepSeekV4TokenToKVPool)
-        kv.compress_state_pools = [None, *pools]
-        return kv
+class TestCanaryLabelPairing(CustomTestCase):
+    """The KV canary's label entries pair with a decode's pages by the rule of
+    the KV they label, on every transport. The full band's labels sit at the KV
+    suffix pages, which pair exactly; a window band's follow the window KV
+    entry, so a drift the KV tolerates is not refused only because the canary
+    is on."""
 
-    def test_pool_delegates_to_its_request_scoped_state_pools(self):
-        # One state pool per compressed layer; all c128 layers share the ring layout.
-        kv = self._kv(
-            _make_state_pool(ratio=4, request_scoped=False),
-            *[
-                _make_state_pool(ratio=128, request_scoped=True, ring_size=256)
-                for _ in range(20)
-            ],
+    ITEM = 64
+
+    def _mooncake(
+        self, state_types, sub_pools, src, dst, *, src_tp=1, dst_tp=1, engine_rank=0
+    ):
+        n = len(state_types)
+
+        class PairingManager(MooncakeKVManager):
+            def __init__(self):
+                self.attn_tp_size = src_tp
+                self.pp_size = 1
+
+        manager = PairingManager()
+        manager.request_status = {42: KVPoll.Transferring}
+        manager.is_mla_backend = manager.is_hybrid_mla_backend = False
+        manager.kv_args = SimpleNamespace(
+            engine_rank=engine_rank,
+            state_types=state_types,
+            state_sub_pools=sub_pools,
+            state_data_ptrs=[[1000 + i] for i in range(n)],
+            state_item_lens=[[self.ITEM]] * n,
+            state_dim_per_tensor=[[]] * n,
+            state_layer_ids=[[]] * n,
         )
-        np.testing.assert_array_equal(
-            kv.request_state_transfer_indices(7, 129),
-            request_scoped_state_transfer_indices(
-                7, 129, ratio=128, online=False, ring_size=256
+        sent = []
+        manager._send_kvcache_generic = lambda **kw: sent.append(_pages(kw)) or 0
+        peer = attach_mooncake_transport(
+            manager,
+            engine_writes(Mock(return_value=0)),
+            state=manager.kv_args.state_data_ptrs,
+            peer_state=[[2000 + i] for i in range(n)],
+            layout=peer_layout(
+                attn_tp_size=dst_tp,
+                state_item_lens=[[self.ITEM]] * n,
+                state_dim_per_tensor=[[]] * n,
+                state_layer_ids=[[]] * n,
+            ),
+        )["session"]
+        req = SimpleNamespace(
+            room=42, mooncake_session_id="session", dst_state_indices=dst
+        )
+        with get_context().override_server_args(enable_unified_memory=False):
+            MooncakeKVManager.maybe_send_extra(manager, req, src, None, peer=peer)
+        return sent
+
+    def _nixl(
+        self,
+        state_types,
+        sub_pools,
+        src,
+        dst,
+        *,
+        prepared=False,
+        src_tp=1,
+        dst_tp=1,
+        engine_rank=0,
+    ):
+        n = len(state_types)
+
+        class PairingManager(NixlKVManager):
+            def __init__(self):
+                self.attn_tp_size = src_tp
+                self.pp_size = 1
+
+        manager = PairingManager()
+        manager.is_mla_backend = False
+        manager._prepared_state_plans = {}
+        manager.kv_args = SimpleNamespace(
+            gpu_id=0,
+            engine_rank=engine_rank,
+            prefill_start_layer=0,
+            state_types=state_types,
+            state_sub_pools=sub_pools,
+            state_data_ptrs=[[1000 + i] for i in range(n)],
+            state_data_lens=[[16 * self.ITEM] for _ in range(n)],
+            state_item_lens=[[self.ITEM]] * n,
+            state_layer_ids=[[]] * n,
+        )
+        attach_nixl_transport(
+            manager,
+            _MemcpyNixlAgent(np.zeros(1, dtype=np.uint8)),
+            state=manager.kv_args.state_data_ptrs,
+            peers=("decode",),
+            peer_state=[[2000 + i] for i in range(n)],
+            peer_layout=nixl_peer_layout(
+                attn_tp_size=dst_tp,
+                state_data_lens=[[16 * self.ITEM] for _ in range(n)],
+                state_item_lens=[[self.ITEM]] * n,
+                state_dim_per_tensor=[[]] * n,
+                state_layer_ids=[[]] * n,
             ),
         )
-        np.testing.assert_array_equal(
-            kv.request_state_transfer_indices(7, 256), np.empty((0,), dtype=np.int32)
+        peer = manager._peers["decode"]
+        sent = []
+        if prepared:
+            planned_components = {}
+            for idx in range(n):
+                planned = manager._plan_prepared_state_component(index=idx, peer=peer)
+                if not isinstance(planned, str):
+                    planned_components[idx] = nixl_conn._PreparedStateComponent(
+                        src_offsets=np.array([0], dtype=np.int32),
+                        dst_offsets=np.array([0], dtype=np.int32),
+                        src_capacity=16,
+                        dst_capacity=16,
+                    )
+            if planned_components:
+                manager.transport.is_prepared = Mock(return_value=True)
+                manager._prepared_state_plans[peer] = nixl_conn._PreparedStatePlan(
+                    src_layout="state", components=planned_components
+                )
+            manager.transport.write_prepared = (
+                lambda *, src_indices, dst_indices, **kw: sent.append(
+                    (state_types[0], src_indices.tolist(), dst_indices.tolist())
+                )
+            )
+        manager._send_kvcache_generic = lambda **kw: sent.append(_pages(kw))
+        manager.maybe_send_extra(peer, src, dst)
+        return sent
+
+    def _mori(
+        self, state_types, sub_pools, src, dst, *, src_tp=1, dst_tp=1, engine_rank=0
+    ):
+        from sglang.test.mori_stub import mori_stub
+
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            self.addCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+
+        n = len(state_types)
+
+        class PairingManager(MoriKVManager):
+            def __init__(self):
+                self.attn_tp_size = src_tp
+                self.pp_size = 1
+
+        manager = PairingManager()
+        manager.state_tp_size = src_tp
+        manager.is_mla_backend = manager.is_hybrid_mla_backend = False
+        manager.kv_args = SimpleNamespace(
+            engine_rank=engine_rank,
+            state_types=state_types,
+            state_sub_pools=sub_pools,
+            state_item_lens=[[self.ITEM]] * n,
+            state_dim_per_tensor=[[]] * n,
+            state_layer_ids=[[]] * n,
         )
-
-    def test_requires_request_scoped_pools_with_one_ring_layout(self):
-        with self.assertRaises(AssertionError):
-            self._kv(
-                _make_state_pool(ratio=4, request_scoped=False)
-            ).request_state_transfer_indices(0, 5)
-        with self.assertRaises(AssertionError):
-            self._kv(
-                _make_state_pool(ratio=128, request_scoped=True, ring_size=128),
-                _make_state_pool(ratio=128, request_scoped=True, ring_size=256),
-            ).request_state_transfer_indices(0, 5)
-
-    def test_page_scoped_pool_has_no_transfer_indices(self):
-        with self.assertRaises(AssertionError):
-            _make_state_pool(ratio=4, request_scoped=False).transfer_indices(0, 5)
-
-
-class TestAscendHybridLayerSplitMetadata(CustomTestCase):
-    def test_owned_entries_keep_model_layer_ids(self):
-        """A compact CP shard must address the same model layers as decode."""
-        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-
-        pool = object.__new__(HybridLinearKVPool)
-        pool.use_mla = True
-        pool.full_attention_layer_id_mapping = {3: 0, 7: 1, 11: 2, 15: 3, 19: 4}
-        # Three buffer groups, one owned layer, fewer entries than model layers.
-        pool.full_kv_pool = SimpleNamespace(
-            get_kv_layer_ids=lambda: [2, 2, 2],
-            get_contiguous_buf_infos=lambda: ([10, 20, 30], [4096] * 3, [256] * 3),
+        manager._local_keys = SimpleNamespace(
+            state=[[("prefill", i)] for i in range(n)]
         )
-        with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
-            self.assertEqual(pool.get_kv_layer_ids(), [11, 11, 11])
-        pool.full_kv_pool = SimpleNamespace(
-            get_kv_layer_ids=lambda: [], get_contiguous_buf_infos=lambda: ([], [], [])
+        manager._peers = {
+            "decode": SimpleNamespace(
+                remote=None,
+                keys=SimpleNamespace(state=[[("decode", i)] for i in range(n)]),
+            )
+        }
+        sent = {}
+
+        def write(*, remote, src, dst, plan):
+            # Rows of (prefill offset, decode offset, bytes): one per run of pages.
+            for begin, end, count in plan.tolist():
+                for page in range(count // self.ITEM):
+                    sent.setdefault(src[1], []).append(
+                        (begin // self.ITEM + page, end // self.ITEM + page)
+                    )
+            return []
+
+        manager._submit_batch_transfer_plan = write
+        manager.send_state(
+            SimpleNamespace(
+                engine_key="decode",
+                decode_tp_size=dst_tp,
+                dst_state_mem_descs=[None] * n,
+                dst_state_item_lens=[[self.ITEM]] * n,
+                dst_state_dim_per_tensor=[[]] * n,
+                dst_state_layer_ids=[[]] * n,
+            ),
+            [np.array(pages, dtype=np.int32) for pages in src],
+            [np.array(pages, dtype=np.int32) for pages in dst],
         )
-        with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
-            self.assertEqual(pool.get_kv_layer_ids(), [])
+        return [
+            (state_types[i], *map(list, zip(*sorted(sent[i]))))
+            for i in range(n)
+            if i in sent
+        ]
+
+    @staticmethod
+    def _send_outcome(send, state_type, src, dst):
+        try:
+            return [pages for _, *pages in send([state_type], [None], src, dst)]
+        except RuntimeError as error:
+            if "mismatch" not in str(error):
+                raise
+            return "refused"
+
+    def test_full_labels_require_matching_pages_even_when_one_list_is_empty(self):
+        def nixl_prepared(*args):
+            return self._nixl(*args, prepared=True)
+
+        for send in (self._mooncake, self._nixl, nixl_prepared, self._mori):
+            for src, dst in (([], [9]), ([2], []), ([], [])):
+                with self.subTest(transport=send.__name__, src=src, dst=dst):
+                    outcome = self._send_outcome(
+                        send, StateType.KV_CANARY, [src], [dst]
+                    )
+                    self.assertEqual(outcome, "refused" if src or dst else [])
+
+    def test_window_labels_take_the_pages_their_window_kv_takes(self):
+        """A static window band's labels go through each transport by the
+        window KV entry's own path: lists of equal length pair page for page,
+        and for a longer source, whatever the transport does with the window
+        KV it does with its labels."""
+        for send in (self._mooncake, self._nixl, self._mori):
+            for src, dst in (([[4, 1]], [[2, 0]]), ([[4, 1, 5]], [[2, 0]])):
+                with self.subTest(transport=send.__name__, src=src, dst=dst):
+                    labels = self._send_outcome(send, StateType.KV_CANARY_SWA, src, dst)
+                    self.assertEqual(
+                        labels, self._send_outcome(send, StateType.SWA, src, dst)
+                    )
+                    if len(src[0]) == len(dst[0]):
+                        self.assertNotEqual(labels, "refused")
+                        self.assertEqual(len(labels), 1)
+
+    def test_a_short_source_pairs_each_label_type_by_its_kv(self):
+        """One prefill page for two decode pages, per transport: the full
+        band's labels are refused everywhere, and a window band's labels as
+        the window KV entry is."""
+        src, dst = [[5]], [[2, 0]]
+        for send in (self._mooncake, self._nixl, self._mori):
+            with self.subTest(transport=send.__name__):
+                self.assertEqual(
+                    self._send_outcome(send, StateType.KV_CANARY_SWA, src, dst),
+                    self._send_outcome(send, StateType.SWA, src, dst),
+                )
+                self.assertEqual(
+                    self._send_outcome(send, StateType.KV_CANARY, src, dst), "refused"
+                )
+
+    def test_fan_in_elects_one_canary_writer_per_destination_across_transports(self):
+        """Across Mooncake, NIXL (prepared and generic) and MORI, non-MLA
+        fan-in elects exactly one prefill rank to write each decode label range
+        and never falls back for omitted prepared components."""
+
+        def nixl_prepared(*args, **kw):
+            return self._nixl(*args, prepared=True, **kw)
+
+        for send in (self._mooncake, self._nixl, nixl_prepared, self._mori):
+            for src_tp, dst_tp, expected_writers in (
+                (2, 1, [0]),
+                (4, 2, [0, 2]),
+                (1, 2, [0]),
+                (2, 2, [0, 1]),
+            ):
+                with self.subTest(
+                    transport=send.__name__, src_tp=src_tp, dst_tp=dst_tp
+                ):
+                    writers = [
+                        rank
+                        for rank in range(src_tp)
+                        if send(
+                            [StateType.KV_CANARY],
+                            [None],
+                            [[2, 3]],
+                            [[4, 5]],
+                            src_tp=src_tp,
+                            dst_tp=dst_tp,
+                            engine_rank=rank,
+                        )
+                    ]
+                    self.assertEqual(writers, expected_writers)
+
+
+def _pages(kwargs) -> tuple:
+    return (
+        kwargs["state_type"],
+        kwargs["prefill_data_indices"].tolist(),
+        kwargs["dst_data_indices"].tolist(),
+    )
 
 
 def _construct_common_kv_manager(
