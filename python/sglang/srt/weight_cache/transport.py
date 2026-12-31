@@ -342,6 +342,9 @@ class VmmWeightStorage:
     its weights valid even if the daemon exits. ``close`` unmaps them and
     frees the address range. The IPC loader only closes it before any tensors
     may reference its mappings. After that the mappings stay until process exit.
+
+    On CUDA import, a nonzero ``requested_address`` requires the whole packed
+    range to start at that address in the reader. Zero lets the driver choose.
     """
 
     def __init__(
@@ -352,7 +355,11 @@ class VmmWeightStorage:
         granularity: int = 0,
         max_alloc_bytes: int = VMM_FD_MAX_ALLOC_BYTES,
         read_only_cuda_imports: bool = True,
+        requested_address: int = 0,
     ):
+        if type(requested_address) is not int or requested_address < 0:
+            raise ValueError("vmm_fd requested_address must be a non-negative integer")
+        self._requested_address = requested_address
         self._driver = (
             HipVmmDriver()
             if is_hip()
@@ -370,6 +377,11 @@ class VmmWeightStorage:
         # Engine: one storage per slot, so aliases share it.
         self._storages: Dict[Tuple[int, int, int], torch.UntypedStorage] = {}
         self.exported_bytes = 0
+
+    @property
+    def base_address(self) -> Optional[int]:
+        """Process-local base of the live reservation, or None when unmapped."""
+        return self._reservation.base if self._reservation is not None else None
 
     @property
     def num_allocations(self) -> int:
@@ -539,12 +551,17 @@ class VmmWeightStorage:
     def _map_imported(self, fds: Sequence[int], sizes: Sequence[int]) -> None:
         """Import each allocation and map them into a contiguous address range."""
         driver = self._driver
+        address = self._requested_address
         tic = time.perf_counter()
         if self._reservation is not None:
             raise RuntimeError("vmm_fd backend already holds a mapping")
         device_id = torch.cuda.current_device()
         self._device = torch.device("cuda", device_id)
         if not sizes:
+            if address:
+                raise ValueError(
+                    "Cannot request a vmm_fd address without shared allocations"
+                )
             return
         offsets = _prefix_offsets(sizes)
         handles = []
@@ -559,9 +576,20 @@ class VmmWeightStorage:
                     f"the {granularity}-byte allocation granularity"
                 )
             reservation = driver.reserve(
-                sum(sizes), prop, device_id, granularity, importing=True
+                sum(sizes),
+                prop,
+                device_id,
+                granularity,
+                importing=True,
+                requested_address=address,
             )
             try:
+                # CUDA treats the address as a hint. Saved pointers require an exact match.
+                if address and reservation.base != address:
+                    raise RuntimeError(
+                        f"vmm_fd requested base 0x{address:x}, "
+                        f"but CUDA reserved 0x{reservation.base:x}"
+                    )
                 for handle, offset, size in zip(handles, offsets, sizes):
                     reservation.map_existing(offset, size, handle)
             except BaseException:

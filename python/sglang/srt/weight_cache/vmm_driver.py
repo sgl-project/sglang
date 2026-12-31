@@ -66,12 +66,28 @@ class CudaVmmDriver:
             self.cuda._get_cuda_driver().cuMemRelease(handle), "cuMemRelease"
         )
 
-    def reserve(self, size, prop, device_id, granularity, *, importing=False):
+    def reserve(
+        self,
+        size,
+        prop,
+        device_id,
+        granularity,
+        *,
+        importing=False,
+        requested_address=0,
+    ):
+        if requested_address and (
+            requested_address % granularity or requested_address + size > (1 << 64)
+        ):
+            raise ValueError(
+                f"vmm_fd requires a valid address range aligned to {granularity} bytes"
+            )
         return self.cuda.VmmReservation(
             size,
             prop,
             device_id,
             alignment=granularity,
+            requested_address=requested_address,
             read_only=importing and self.read_only,
         )
 
@@ -141,7 +157,18 @@ class HipVmmDriver:
         if err := self.lib.hipMemRelease(handle):
             logger.warning("hipMemRelease -> %d", err)
 
-    def reserve(self, size, prop, device_id, granularity, *, importing=False):
+    def reserve(
+        self,
+        size,
+        prop,
+        device_id,
+        granularity,
+        *,
+        importing=False,
+        requested_address=0,
+    ):
+        if requested_address:
+            raise NotImplementedError("Requested vmm_fd addresses require CUDA")
         return HipReservation(self, size, prop, granularity, importing)
 
 
