@@ -56,36 +56,35 @@ class TestDraftEmbedShareTiming(CustomTestCase):
             ),
             mock.patch.object(eagle, "get_pp_stage_load_group", return_value=None),
             mock.patch.object(
-                eagle, "draft_tp_context", lambda _layout: contextlib.nullcontext()
+                eagle,
+                "draft_scope",
+                lambda *_args, **_kwargs: contextlib.nullcontext(),
             ),
-            mock.patch.object(eagle, "draft_pp_context", contextlib.nullcontext),
             mock.patch.object(eagle, "default_tree_mask_mode", return_value=None),
             mock.patch.object(
                 eagle, "get_plan_stream", return_value=(None, contextlib.nullcontext())
             ),
             mock.patch.object(eagle, "check_draft_branch_tail_copy"),
-            mock.patch.object(eagle.EagleDraftWorker, "_rebuild_topk1_chain_buffers"),
-            mock.patch.object(eagle.EagleDraftWorker, "_init_dsa_index_share_state"),
+            mock.patch.object(eagle.EAGLEWorkerV2, "_rebuild_topk1_chain_buffers"),
+            mock.patch.object(eagle.EAGLEWorkerV2, "_init_dsa_index_share_state"),
             mock.patch.object(
-                eagle.EagleDraftWorker,
+                eagle.EAGLEWorkerV2,
                 "_can_split_prefill_draft_extend",
                 return_value=False,
             ),
+            mock.patch.object(eagle.EAGLEWorkerV2, "_init_draft_probs_vocab_scatter"),
             mock.patch.object(
-                eagle.EagleDraftWorker, "_init_draft_probs_vocab_scatter"
+                eagle,
+                "init_draft_token_map",
+                side_effect=lambda _algo: events.append("init_token_map"),
             ),
             mock.patch.object(
-                eagle.EagleDraftWorker,
-                "init_token_map",
-                side_effect=lambda: events.append("init_token_map"),
-            ),
-            mock.patch.object(
-                eagle.EagleDraftWorker,
+                eagle.EAGLEWorkerV2,
                 "init_lm_head",
                 side_effect=lambda: events.append("init_lm_head"),
             ),
         ):
-            worker = eagle.EagleDraftWorker(
+            worker = eagle.EAGLEWorkerV2(
                 server_args=None,
                 gpu_id=0,
                 nccl_port=0,
@@ -142,10 +141,9 @@ class TestDraftEmbedShareTiming(CustomTestCase):
             ),
             mock.patch.object(
                 multi_layer,
-                "draft_tp_context",
-                lambda _layout: contextlib.nullcontext(),
+                "draft_scope",
+                lambda *_args, **_kwargs: contextlib.nullcontext(),
             ),
-            mock.patch.object(multi_layer, "draft_pp_context", contextlib.nullcontext),
             mock.patch.object(multi_layer, "default_tree_mask_mode", return_value=None),
             mock.patch.object(
                 multi_layer,
@@ -157,15 +155,15 @@ class TestDraftEmbedShareTiming(CustomTestCase):
                 multi_layer, "build_topk1_chain_buffers", return_value=(None, None)
             ),
             mock.patch.object(
-                multi_layer.MultiLayerEagleDraftWorker, "_init_boundary_kv_fix_state"
+                multi_layer.MultiLayerEagleWorkerV2, "_init_boundary_kv_fix_state"
             ),
             mock.patch.object(
-                multi_layer.MultiLayerEagleDraftWorker,
+                multi_layer.MultiLayerEagleWorkerV2,
                 "init_lm_head",
                 side_effect=lambda: events.append("init_lm_head"),
             ),
         ):
-            worker = multi_layer.MultiLayerEagleDraftWorker(
+            worker = multi_layer.MultiLayerEagleWorkerV2(
                 server_args=None,
                 gpu_id=0,
                 nccl_port=0,

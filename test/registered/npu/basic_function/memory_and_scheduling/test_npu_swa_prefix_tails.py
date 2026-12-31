@@ -82,6 +82,7 @@ class TestNpuDsv41SwaPrefixTails(CustomTestCase):
             attn_dp_size=1,
             pp_size=1,
             spec_algorithm=SpeculativeAlgorithm.NONE,
+            draft_runners=(),
             layer_info=SimpleNamespace(start_layer=0, end_layer=len(ratios)),
         )
         with patch(
