@@ -52,6 +52,8 @@ class DFlashVerifyInput(SpecInput):
     live_seq_lens_cpu: Optional[torch.Tensor] = None
     # Conservative request-lifetime bound for candidate graph dispatch.
     candidate_max_seq_len_upper_bound: Optional[int] = None
+    # Prepared [3, T] MRoPE positions from draft decode for fixed-width verify.
+    prepared_mrope_positions: Optional[torch.Tensor] = None
     # The iteration's plan when the caller planned the verify window, and the
     # part of it this verify writes (`IterationIds.write_ids`).
     iteration_ids: Optional[IterationIds] = None
@@ -125,6 +127,7 @@ class DFlashVerifyInput(SpecInput):
             capture_hidden_mode=self.capture_hidden_mode,
             return_hidden_states_before_norm=False,
             ragged_verify_layout=self.ragged_verify_layout,
+            spec_mrope_positions=self.prepared_mrope_positions,
             iteration_ids=self.iteration_ids,
             write_cols=self.iteration_cols,
         )

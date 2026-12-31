@@ -198,6 +198,17 @@ _ROPE_DIM_SUPERSEDED_KEYS = frozenset(
 )
 
 
+def _is_dflash_mrope_config(config) -> bool:
+    """Return True when the draft config uses multi-axis MRoPE positions."""
+    if (getattr(config, "dflash_config", None) or {}).get("mtp_t1_residual", False):
+        # DMTP uses DFlashHCAttention's 1-D BF16 text RoPE fast path (#60312).
+        return False
+    _, rope_scaling = get_rope_config(config)
+    if rope_scaling is None or "rope_dim" in rope_scaling:
+        return False
+    return rope_scaling.get("mrope_section") is not None
+
+
 def _is_ergo_model() -> bool:
     try:
         config = process_model_config()
@@ -261,7 +272,10 @@ class DFlashAttention(nn.Module):
 
         rope_theta, rope_scaling = get_rope_config(config)
         rotary_dim = head_dim
-        partial_rotary_factor = float(getattr(config, "partial_rotary_factor", 1.0))
+        raw_partial = (rope_scaling or {}).get("partial_rotary_factor")
+        if raw_partial is None:
+            raw_partial = getattr(config, "partial_rotary_factor", None)
+        partial_rotary_factor = float(1.0 if raw_partial is None else raw_partial)
         if rope_scaling is not None and "rope_dim" in rope_scaling:
             # An explicit rope_dim is the trained rotary width (HF Qwen3 ignores the
             # copied target partial/M-RoPE fields); drafts only see 1-D positions.
@@ -414,7 +428,18 @@ class DFlashAttention(nn.Module):
                 attn_output = self.apply_attention_output(attn_output, hidden_states)
                 output, _ = self.o_proj(attn_output)
                 return output
-            if self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
+            axis_map = (
+                getattr(self.rotary_emb, "axis_map", None)
+                if positions.ndim == 2
+                else None
+            )
+            if (
+                self.use_table_qk_norm_rope
+                and (positions.ndim == 1 or axis_map is not None)
+                and qkv.dtype == torch.bfloat16
+            ):
+                if axis_map is not None:
+                    self.rotary_emb._match_cos_sin_cache_dtype(qkv)
                 from sglang.kernels.ops.attention.table_qk_norm_rope import (
                     table_qk_norm_rope_,
                 )
@@ -440,6 +465,7 @@ class DFlashAttention(nn.Module):
                     self.num_kv_heads,
                     self.head_dim,
                     self.q_norm.variance_epsilon,
+                    axis_map=axis_map,
                     kv_out=kv_out,
                     q_out=q_out,
                     use_pdl=True,
@@ -1357,6 +1383,7 @@ class DFlashDraftModel(nn.Module):
         if use_gemma_norm:
             # Fused context KV materialization assumes ordinary RMSNorm weights.
             self.supports_fused_context_kv = False
+        self.is_mrope_enabled = _is_dflash_mrope_config(config)
         draft_config = self.draft_config = parse_dflash_draft_config(
             draft_hf_config=config
         )
@@ -1770,10 +1797,16 @@ class DFlashDraftModel(nn.Module):
                 device=hidden_states.device,
             )
 
+        layer_positions = (
+            forward_batch.mrope_positions
+            if self.is_mrope_enabled
+            and getattr(forward_batch, "mrope_positions", None) is not None
+            else positions
+        )
         output_conv = None
         for layer in self.layers:
             hidden_states, residual, output_conv = layer(
-                positions,
+                layer_positions,
                 hidden_states,
                 forward_batch,
                 residual,
