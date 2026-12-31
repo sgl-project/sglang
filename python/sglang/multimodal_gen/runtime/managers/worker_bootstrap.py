@@ -20,9 +20,7 @@ Keep module scope limited to the standard library and import-neutral types.
 from __future__ import annotations
 
 import ctypes
-import io
 import logging
-import pickle
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -32,6 +30,9 @@ if TYPE_CHECKING:
     from multiprocessing.connection import Connection
 
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+# A local SDMA failure can leave healthy peers blocked inside RCCL.
+SDMA_FAILURE_EXIT_CODE = 72
 
 _DIFFUSION_PREFIX = "sglang.multimodal_gen."
 _RUNTIME_NAMESPACES = (
@@ -81,43 +82,26 @@ def _warn_if_runtime_imported_early() -> None:
     )
 
 
-def _restore_config_tensor(data: bytes):
-    import torch
-
-    return torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
-
-
-class _ConfigPickler(pickle.Pickler):
-    def reducer_override(self, obj):
-        import torch
-
-        # Tensor subclasses may need globals rejected by the weights-only loader.
-        if type(obj) in (torch.Tensor, torch.nn.Parameter) and obj.device.type == "cpu":
-            # Tensor's pickle reducer uses legacy torch.save, which warns on NPU.
-            buffer = io.BytesIO()
-            torch.save(obj, buffer, _use_new_zipfile_serialization=True)
-            return _restore_config_tensor, (buffer.getvalue(),)
-        return NotImplemented
-
-
 @dataclass(frozen=True, slots=True)
 class ServerArgsPayload:
-    """A deferred ``ServerArgs`` snapshot safe to unpickle before bootstrap."""
+    """Defer configuration imports until after backend activation."""
 
-    _pickle: bytes = field(repr=False)
+    data: bytes = field(repr=False)
+    bindings: tuple[tuple[str, str], ...] = field(repr=False)
 
     @classmethod
     def capture(cls, server_args: ServerArgs) -> ServerArgsPayload:
-        buffer = io.BytesIO()
-        _ConfigPickler(buffer, protocol=pickle.HIGHEST_PROTOCOL).dump(server_args)
-        return cls(buffer.getvalue())
+        from sglang.multimodal_gen.runtime.managers.config_wire import ConfigEncoder
+
+        encoder = ConfigEncoder()
+        data = encoder.encode(server_args)
+        return cls(data, tuple(encoder.bindings))
 
     def materialize(self) -> ServerArgs:
-        # Importing ServerArgs pulls in pipeline configuration modules. This
-        # method must only be called after the process lifecycle is initialized.
+        from sglang.multimodal_gen.runtime.managers.config_wire import ConfigDecoder
         from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
-        server_args = pickle.loads(self._pickle)
+        server_args = ConfigDecoder(self.bindings).decode(self.data)
         if not isinstance(server_args, ServerArgs):
             raise TypeError("Bootstrap payload did not contain diffusion ServerArgs")
         return server_args
@@ -175,6 +159,13 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
 
         server_args = spec.server_args.materialize()
 
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        # Importing gpu_worker can initialize the NPU via Triton autotuning.
+        # CANN 9.2 must see MindIE-SD's custom operators before that happens.
+        if current_platform.is_npu():
+            _preload_mindiesd(server_args)
+
         # Resolve the function from its module after hook application. A ``from``
         # binding created earlier would retain the unpatched callable.
         from sglang.multimodal_gen.runtime.managers import gpu_worker
@@ -185,6 +176,56 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
         server_args=server_args,
         pipe_writer=spec.pipe_writer,
     )
+
+
+def _preload_mindiesd(server_args: ServerArgs) -> None:
+    from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+        MiniMaxH3DiTConfig,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
+
+    backends = set(server_args.component_attention_backends.values())
+    backends.add((server_args.attention_backend or "").lower())
+    for roles in server_args.component_attention_backend_roles.values():
+        backends.update(roles.values())
+    precision = (server_args.attention_backend_config or {}).get("precision")
+    if backends & {"ascend_sparse_attn", "laser_attn"} or (
+        "fa" in backends and precision not in (None, "bf16")
+    ):
+        import mindiesd  # noqa: F401
+
+        if "ascend_sparse_attn" in backends and isinstance(
+            server_args.pipeline_config, Magi2BasePipelineConfig
+        ):
+            # Check the plugin and the MAGI-2 options before the MXFP8 load.
+            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
+                magi2_mix_sparsity,
+                preflight_mixed_attention,
+            )
+
+            magi2_mix_sparsity(server_args.attention_backend_config)
+            preflight_mixed_attention()
+    elif isinstance(
+        getattr(server_args.pipeline_config, "dit_config", None),
+        MiniMaxH3DiTConfig,
+    ):
+        # MiniMax-H3 DiT blocks use MindIE-SD fused modulation ops, which must
+        # register their custom OPP library before NPU initialization.
+        try:
+            import mindiesd  # noqa: F401
+        except ImportError:
+            pass
+
+    elif isinstance(server_args.pipeline_config, Magi2BasePipelineConfig):
+        # Register custom operators before the NPU runtime initializes.
+        try:
+            import mindiesd  # noqa: F401
+        except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+            logging.getLogger(__name__).warning(
+                "Optional MindIE-SD preload failed: %s", exc
+            )
 
 
 def _enable_peer_access_early(device: int, peers: tuple[int, ...]) -> None:
@@ -261,7 +302,7 @@ def bootstrap_http_server_process(
         load_plugins()
         apply_plugin_hooks()
 
-        from sglang.multimodal_gen.runtime import launch_server
+        from sglang.multimodal_gen.runtime.entrypoints import launch_server
 
         materialized = server_args.materialize()
 

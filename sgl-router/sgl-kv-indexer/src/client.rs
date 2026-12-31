@@ -132,11 +132,18 @@ pub trait PrefixIndex: Send + Sync {
     /// Queries the longest contiguous prefix each worker holds for `hashes`
     /// (prompt order, `hashes[0]` first).
     async fn match_prefix(&self, hashes: Vec<i64>) -> Result<PrefixOutcome, PrefixIndexError>;
+
+    /// The gRPC target the index answers on, for a caller that records where
+    /// its query went; `None` for an index that answers no RPC.
+    fn endpoint(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// tonic-backed [`PrefixIndex`] with a lazily-established connection.
 pub struct GrpcPrefixIndex {
     channel: Channel,
+    endpoint: String,
     deadline: Duration,
     prefix_query_semaphore: Semaphore,
 }
@@ -150,8 +157,10 @@ impl GrpcPrefixIndex {
             config.max_inflight > 0,
             "prefix query max inflight must be greater than zero"
         );
+        let channel = parse_endpoint(&config.endpoint)?.connect_lazy();
         Ok(Self {
-            channel: parse_endpoint(&config.endpoint)?.connect_lazy(),
+            channel,
+            endpoint: config.endpoint,
             deadline: config.query_deadline,
             prefix_query_semaphore: Semaphore::new(config.max_inflight),
         })
@@ -172,6 +181,10 @@ fn truncate_prefix_query(hashes: &mut Vec<i64>) -> Option<usize> {
 
 #[tonic::async_trait]
 impl PrefixIndex for GrpcPrefixIndex {
+    fn endpoint(&self) -> Option<&str> {
+        Some(&self.endpoint)
+    }
+
     async fn match_prefix(&self, mut hashes: Vec<i64>) -> Result<PrefixOutcome, PrefixIndexError> {
         if hashes.is_empty() {
             return Ok(PrefixOutcome::Empty);

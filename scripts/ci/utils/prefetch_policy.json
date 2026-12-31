@@ -9,6 +9,7 @@
     "ideogram-ai/ideogram-4-nf4": {"revisions": ["f664347839e0a87bc495f5c9483cc0014b8e344e"]},
     "inclusionAI/LLaDA-Image": {"revisions": ["e4e2703f410f7ddb6ee8d6b09dac6a8ec5093039"]},
     "meta-models/Muse-Spark-Open-816B-A42B-NVFP4": {"skip": "its stage downloads it with HF_MUSE_SPARK_TOKEN, never on PR runs"},
+    "nvidia/Nemotron-3.5-Parse": {"revisions": ["4035ffb1d8f8bafcdb867dfaf6f7514f101464f9"]},
     "thinkingmachines/Inkling": {"revisions": ["test"]}
   }
 }
