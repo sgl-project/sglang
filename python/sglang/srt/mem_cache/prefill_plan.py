@@ -84,6 +84,7 @@ class PrefillCuts(msgspec.Struct, frozen=True, kw_only=True):
     grid: int = 1
     policy: GridPolicy = GridPolicy.PREFERRED
     branch_grid: int = 0
+    page_aligned_continuations: bool = False
     exact_fill: bool = False
 
     @classmethod
@@ -107,6 +108,12 @@ class PrefillCuts(msgspec.Struct, frozen=True, kw_only=True):
             grid=grid,
             policy=policy,
             branch_grid=branch_grid,
+            page_aligned_continuations=(
+                branch_grid > 0
+                and page_size > 1
+                and get_context().is_config_namespace_published("parallel")
+                and not get_parallel().dcp_enabled
+            ),
             exact_fill=(
                 exact_fill
                 and not (
@@ -195,11 +202,26 @@ class PrefillCuts(msgspec.Struct, frozen=True, kw_only=True):
             return max(limit // self.grid * self.grid, min(self.grid, remaining))
         return limit
 
-    def continuation_length(self, limit: int, remaining: int) -> int:
+    def continuation_length(
+        self,
+        limit: int,
+        remaining: int,
+        *,
+        prefix_len: int | None = None,
+        alignment: int | None = None,
+    ) -> int:
         """A final chunk may end anywhere. Only a soft grid permits a short cut."""
         if limit >= remaining:
             return remaining
         aligned = limit // self.grid * self.grid
         if not aligned and self.policy is GridPolicy.PREFERRED:
-            return limit
+            aligned = limit
+        if self.page_aligned_continuations and prefix_len is not None:
+            # Mamba checkpoints count from the start of each extend but
+            # publish a key rounded down to a page. Keep the next start on
+            # that same grid even after the memory budget shortens the cut.
+            if alignment:
+                aligned = aligned // alignment * alignment
+            end = (prefix_len + aligned) // self.page_size * self.page_size
+            return max(0, end - prefix_len)
         return aligned

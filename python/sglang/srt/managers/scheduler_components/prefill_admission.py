@@ -930,7 +930,12 @@ class PrefillAdder:
         )
         if _rem_tokens is None:
             return None
-        new_len = self.cuts.continuation_length(_rem_tokens, cand_extend_input_len)
+        new_len = self.cuts.continuation_length(
+            _rem_tokens,
+            cand_extend_input_len,
+            prefix_len=req.prefix_len if self.rem_block_tokens is None else None,
+            alignment=truncation_align_size,
+        )
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return None
