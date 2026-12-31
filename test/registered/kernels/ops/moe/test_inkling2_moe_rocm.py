@@ -296,14 +296,18 @@ def test_route_topk_counts_only_real_rows(renorm, tokens, real, minimum):
         assert torch.equal(counts.long(), expected)
 
 
-def test_route_topk_counts_real_rows_under_graph_replay():
+@pytest.mark.parametrize("rank,ranks", [(0, 1), (0, 8), (7, 8)])
+def test_route_topk_counts_real_rows_under_graph_replay(rank, ranks):
     """Captured once at the bucket's size, a replay counts the real rows its device integer holds at that replay:
-    steps of different sizes share one graph, and the ones under the minimum count nothing."""
+    steps of different sizes share one graph, and the ones under the minimum count nothing. Under sequence
+    parallelism a rank routes only its block of the bucket, whose rows count by their step row."""
     from sglang.kernels.ops.moe.inkling2_route import route_topk
 
     experts, bucket, minimum = 384, 8704, 8192
+    block = bucket // ranks
+    first = rank * block
     torch.manual_seed(bucket)
-    partials = torch.randn(5, bucket, experts, device="cuda") * 3
+    partials = torch.randn(5, block, experts, device="cuda") * 3
     bias = torch.randn(experts, device="cuda") * 0.1
     one = torch.ones((), device="cuda")
     counts = torch.zeros(experts, dtype=torch.int32, device="cuda")
@@ -311,7 +315,15 @@ def test_route_topk_counts_real_rows_under_graph_replay():
 
     def route():
         return route_topk(
-            partials, bias, 8, 8.0, one, counts, count_rows=rows, count_min_rows=minimum
+            partials,
+            bias,
+            8,
+            8.0,
+            one,
+            counts,
+            count_rows=rows,
+            count_min_rows=minimum,
+            count_first_row=first,
         )
 
     route()  # compiles outside the capture
@@ -324,7 +336,8 @@ def test_route_topk_counts_real_rows_under_graph_replay():
         rows.fill_(real)
         graph.replay()
         if real >= minimum:
-            expected += torch.bincount(ids[:real].flatten().long(), minlength=experts)
+            counted = ids[: max(real - first, 0)]
+            expected += torch.bincount(counted.flatten().long(), minlength=experts)
         assert torch.equal(counts.long(), expected), real
 
 

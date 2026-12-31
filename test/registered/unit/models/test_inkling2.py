@@ -1977,8 +1977,9 @@ EPLB_EXPERTS, EPLB_TOPK, EPLB_HIDDEN, EPLB_WORLD = 16, 8, 32, 8
 
 def _counting_gate(monkeypatch, rank):
     """An Inkling2Gate as InklingExpertPlacement leaves it on group rank `rank`, routed on CPU by route_topk's
-    counts contract (+1 per routed (row, expert); with count_rows, only the rows below it and only when it reaches
-    count_min_rows; the kernel's own checks are test_route_topk_counts_routed_rows and _only_real_rows)."""
+    counts contract (+1 per routed (row, expert); with count_rows, only the step rows below it (partials' row i is
+    step row count_first_row + i) and only when it reaches count_min_rows; the kernel's own checks are
+    test_route_topk_counts_routed_rows and _only_real_rows)."""
 
     def route_topk(
         partials,
@@ -1989,6 +1990,7 @@ def _counting_gate(monkeypatch, rank):
         counts=None,
         count_rows=None,
         count_min_rows=0,
+        count_first_row=0,
     ):
         logits = partials.sum(0)
         ids = (logits.sigmoid() + bias).topk(topk, dim=1).indices.to(torch.int32)
@@ -1996,7 +1998,8 @@ def _counting_gate(monkeypatch, rank):
             live = ids
             if count_rows is not None:
                 real = int(count_rows)
-                live = ids[:real] if real >= count_min_rows else ids[:0]
+                below = max(real - count_first_row, 0)
+                live = ids[:below] if real >= count_min_rows else ids[:0]
             counts += torch.bincount(live.flatten(), minlength=counts.numel()).int()
         return logits, ids, torch.full(ids.shape, 1.0 / topk)
 
@@ -2117,12 +2120,24 @@ def test_eplb_warm_counting_covers_the_real_rows_variant(monkeypatch):
     assert int(counts.sum()) == 0
 
 
-@pytest.mark.parametrize("below_min", [False, True])
-def test_eplb_counts_sequence_parallel_prefill_steps(monkeypatch, below_min):
-    """sp_moe on every rank of one sequence-parallel prefill step, each gate routing only its rank's block. In a
-    step of at least COUNT_MIN_TOKENS tokens every rank counts its block, and the ranks' counts sum to those of the
-    whole step, with the zero rows that pad a step of T % world != 0 tokens. A shorter step is counted nowhere,
-    although its padded rows reach COUNT_MIN_TOKENS: the gate gets the step's token count."""
+@pytest.mark.parametrize(
+    "step_extra, real_offset",
+    [
+        (0, 0),  # a step at the minimum
+        (3, 3),  # an eager step of T % world != 0 tokens: zero rows pad its last block
+        (0, -1),  # a captured bucket at the minimum, one real row under it: not counted
+        (512, 3),  # a larger captured bucket: real rows, then padding
+        (512, -1),  # ... one real row under the minimum: not counted
+        (-1, -1),  # under the minimum, padded rows reach it: not counted
+    ],
+)
+def test_eplb_counts_sequence_parallel_prefill_steps(
+    monkeypatch, step_extra, real_offset
+):
+    """sp_moe on every rank of one sequence-parallel prefill step, each gate routing only its rank's block, under the
+    forward context of an eager or captured step with `real` real rows. The ranks count exactly the step's real rows,
+    never padding (a captured bucket's, or the zero rows up to the block size), and only when those reach
+    COUNT_MIN_TOKENS; their counts sum to what on_forward_end adds to the refit's tokens."""
     from sglang.srt.models import inkling2_hip
     from sglang.srt.models.inkling_common import inkling2_eplb as eplb
     from sglang.srt.models.inkling_common import inkling2_moe_aiter, inkling2_sp_hip
@@ -2146,7 +2161,8 @@ def test_eplb_counts_sequence_parallel_prefill_steps(monkeypatch, below_min):
         all_gather_parts=lambda *parts: parts,
         reduce_scatter=lambda sums, halo_rows: sums,
     )
-    tokens = eplb.COUNT_MIN_TOKENS - 1 if below_min else eplb.COUNT_MIN_TOKENS + 3
+    minimum = eplb.COUNT_MIN_TOKENS
+    tokens, real = minimum + step_extra, minimum + real_offset
     meta = SimpleNamespace(
         precomputed=dict(
             si=torch.zeros(tokens, dtype=torch.int64),
@@ -2187,18 +2203,24 @@ def test_eplb_counts_sequence_parallel_prefill_steps(monkeypatch, below_min):
             layer_id=0, mlp=SimpleNamespace(gate=gate, experts=None), mlp_norm=norm
         )
         state = SimpleNamespace(blocks=[], partial=window, attn_res=attn_res)
-        inkling2_hip.sp_moe(layer, state, window, sp)
-        assert int(gate.eplb_counts.sum()) == (0 if below_min else sp.shard * EPLB_TOPK)
+        with _forward_with_real_rows(real):
+            inkling2_hip.sp_moe(layer, state, window, sp)
+        counted = max(min(real - rank * sp.shard, sp.shard), 0)
+        counted = counted if real >= minimum else 0
+        assert int(gate.eplb_counts.sum()) == counted * EPLB_TOPK
         total += gate.eplb_counts
 
-    if below_min:
-        assert sp.padded == eplb.COUNT_MIN_TOKENS
-        return
-    step = F.pad(rows, (0, 0, 0, sp.padded - tokens))
-    ids = ((step @ weight.T).sigmoid() + bias).topk(EPLB_TOPK, dim=1).indices
-    assert torch.equal(
-        total, torch.bincount(ids.flatten(), minlength=EPLB_EXPERTS).int()
+    ids = ((rows[:real] @ weight.T).sigmoid() + bias).topk(EPLB_TOPK, dim=1).indices
+    expected = torch.bincount(ids.flatten(), minlength=EPLB_EXPERTS).int()
+    assert torch.equal(total, expected if real >= minimum else 0 * expected)
+
+    p = _placement_stub(monkeypatch)
+    p.started = True
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND, input_ids=torch.empty(real)
     )
+    p.on_forward_end(batch)
+    assert p.tokens == int(total.sum()) // EPLB_TOPK
 
 
 def _eplb_model(encoder_only=False):

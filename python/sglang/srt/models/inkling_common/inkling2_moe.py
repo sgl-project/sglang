@@ -180,22 +180,22 @@ class Inkling2Gate(nn.Module):
             return linear_k_group_partials(x.contiguous(), self.weight)
         return linear(x, self.weight, out_dtype=torch.float32)[None]
 
-    def forward(self, x, sp_tokens=None):
-        """sp_tokens: the step's token count when x is this rank's block of a sequence-parallel prefill step;
-        None when x holds every row of the step."""
+    def forward(self, x, sp_tokens=None, sp_first_row=0):
+        """sp_tokens: the step's token count when x is this rank's block of a sequence-parallel prefill step, and
+        sp_first_row the step row of the block's first row; None and 0 when x holds every row of the step."""
         partials = self.partials(x)
         # The expert placement counts prefill steps of at least EPLB_COUNT_MIN_TOKENS tokens. Without SP every rank
         # routes every row and group rank 0 alone counts (eplb_counting); under SP each rank routes only its block,
         # so every rank counts it, whatever the block's size. The refit sums the ranks' counts. A captured graph's x
         # has its bucket's rows, fixed per graph, so a smaller bucket never counts. In a larger one, the rows past the
         # step's real ones are padding: the router counts only the real rows, and only when they reach the minimum,
-        # as on_forward_end adds the step's tokens (the count is read on device, since a replay has its own).
-        real_rows = None
+        # as on_forward_end adds the step's tokens (the count is read on device, since a replay has its own). Under
+        # SP a row is real by its row in the step (sp_first_row + its row in the block), not in the block.
         if sp_tokens is None:
             count = self.eplb_counting and x.shape[0] >= EPLB_COUNT_MIN_TOKENS
-            real_rows = _real_rows() if count else None
         else:
             count = self.eplb_counts is not None and sp_tokens >= EPLB_COUNT_MIN_TOKENS
+        real_rows = _real_rows() if count else None
         counts = self.eplb_counts if count else None
         if self.topk == 8:
             _, ids, weights = route_topk(
@@ -207,6 +207,7 @@ class Inkling2Gate(nn.Module):
                 counts,
                 count_rows=real_rows,
                 count_min_rows=EPLB_COUNT_MIN_TOKENS,
+                count_first_row=sp_first_row,
             )
             return weights, ids
         logits, ids = route_topk(
@@ -216,6 +217,7 @@ class Inkling2Gate(nn.Module):
             counts=counts,
             count_rows=real_rows,
             count_min_rows=EPLB_COUNT_MIN_TOKENS,
+            count_first_row=sp_first_row,
         )
         weights, _ = renorm_topk_logits_scaled(
             logits, ids, 0, self.route_scale, self._one
