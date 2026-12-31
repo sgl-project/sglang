@@ -79,8 +79,10 @@ def speculative_sampling_classic_kernel(
                 + (step - 1) * stride_dp_s
                 + draft_token * stride_dp_v
             )
+            p_is_prob = (p >= 0.0) & (p <= 1.0)
             q_is_prob = (q > 0.0) & (q <= 1.0)
-            prefix_prob = tl.where(q_is_prob, tl.minimum(prefix_prob * p / q, 1.0), 0.0)
+            ratio = tl.where(p_is_prob & q_is_prob, prefix_prob * p / q, 0.0)
+            prefix_prob = tl.where(ratio < 1.0, ratio, 1.0)
             prefix_probs += (prefix_prob,)
 
         for step in tl.static_range(NUM_SLOTS - 1, 0, -1):
@@ -116,9 +118,14 @@ def speculative_sampling_classic_kernel(
                                 mask=mask,
                                 other=0.0,
                             )
-                            residual_mass += tl.sum(
-                                tl.maximum(prefix_prob * p_next - q_next, 0.0)
+                            p_next = tl.where(
+                                (p_next >= 0.0) & (p_next <= 1.0), p_next, 0.0
                             )
+                            q_next = tl.where(
+                                (q_next >= 0.0) & (q_next <= 1.0), q_next, 0.0
+                            )
+                            diff = prefix_prob * p_next - q_next
+                            residual_mass += tl.sum(tl.where(diff > 0.0, diff, 0.0))
                         accept_prob = residual_mass / (
                             residual_mass + 1.0 - prefix_prob
                         )
@@ -155,9 +162,10 @@ def speculative_sampling_classic_kernel(
                 + draft_token * stride_dp_v
             )
             coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s)
-            # A proposal token must have positive probability under its draft distribution.
+            # A proposal token must have valid target/draft probabilities.
+            p_is_prob = (p >= 0.0) & (p <= 1.0)
             q_is_prob = (q > 0.0) & (q <= 1.0)
-            if q_is_prob & (coin * q < p):
+            if p_is_prob & q_is_prob & (coin * q < p):
                 num_accept += 1
                 cur_prob_row = step
                 tl.store(Predicts + last_accepted_global_idx, draft_token)
@@ -175,6 +183,7 @@ def speculative_sampling_classic_kernel(
     # Final Sampling
     all_drafts_accepted = num_accept == NUM_SLOTS - 1
     coin_final = tl.load(UniformSamplesFinal + pid)
+    coin_final = tl.where((coin_final >= 0.0) & (coin_final < 1.0), coin_final, 0.0)
 
     tp_base_ptr = TargetProbs + (pid * stride_tp_b) + (cur_prob_row * stride_tp_s)
     # DraftProbs has only num_steps rows (TargetProbs has num_steps + 1). When
@@ -193,6 +202,7 @@ def speculative_sampling_classic_kernel(
 
             p_ptr = tp_base_ptr + v_offsets * stride_tp_v
             p_val = tl.load(p_ptr, mask=mask, other=0.0)
+            p_val = tl.where((p_val >= 0.0) & (p_val <= 1.0), p_val, 0.0)
 
             if all_drafts_accepted:
                 val = p_val
@@ -208,13 +218,18 @@ def speculative_sampling_classic_kernel(
 
             norm_sum += tl.sum(val)
 
-    # Pass 2: CDF. Degenerate residual (norm_sum == 0, i.e. p == q everywhere on
-    # rejection) leaves the cumsum at 0 <= target_u, so final_token falls back to
-    # VOCAB_SIZE - 1; acceptable since this case is numerically near-impossible.
+    # Pass 2: CDF. If FP32 reduction drift leaves total_cumsum <= target_u at
+    # coin_final ~= 1.0, fall back to last_pos_idx (highest valid index with
+    # val > 0.0). If the residual is degenerate (norm_sum == 0.0), fall back to
+    # best_p_idx (argmax of valid finite p_val, or 0 if all p_val are invalid).
+    # Never fall back to VOCAB_SIZE - 1 (which may be a padded non-vocab token).
     target_u = coin_final * norm_sum
     cum_sum = 0.0
-    final_token = VOCAB_SIZE - 1
+    final_token = 0
     found = 0
+    last_pos_idx = -1
+    best_p_val = -1.0
+    best_p_idx = 0
 
     for v_start in range(0, VOCAB_SIZE, BLOCK_V):
         if found == 0:
@@ -223,6 +238,8 @@ def speculative_sampling_classic_kernel(
 
             p_ptr = tp_base_ptr + v_offsets * stride_tp_v
             p_val = tl.load(p_ptr, mask=mask, other=0.0)
+            p_valid = mask & (p_val >= 0.0) & (p_val <= 1.0)
+            p_val = tl.where(p_valid, p_val, 0.0)
 
             if all_drafts_accepted:
                 val = p_val
@@ -237,15 +254,30 @@ def speculative_sampling_classic_kernel(
             block_cumsum = tl.cumsum(val, axis=0)
             total_cumsum = cum_sum + block_cumsum
 
-            candidates_mask = total_cumsum > target_u
+            candidates_mask = mask & (total_cumsum > target_u)
             has_match = tl.max(candidates_mask, axis=0)
 
             if has_match:
                 match_idx = tl.argmax(candidates_mask.to(tl.int32), axis=0)
                 final_token = v_start + match_idx
                 found = 1
+            else:
+                pos_idx = tl.where(mask & (val > 0.0), v_offsets, -1)
+                block_last_pos = tl.max(pos_idx, axis=0)
+                last_pos_idx = tl.where(
+                    block_last_pos >= 0, block_last_pos, last_pos_idx
+                )
+
+                block_p_for_max = tl.where(p_valid, p_val, -1.0)
+                block_max_p = tl.max(block_p_for_max, axis=0)
+                if block_max_p > best_p_val:
+                    best_p_val = block_max_p
+                    best_p_idx = v_start + tl.argmax(block_p_for_max, axis=0)
 
             cum_sum += tl.sum(val)
+
+    if found == 0:
+        final_token = tl.where(last_pos_idx >= 0, last_pos_idx, best_p_idx)
 
     tl.store(Predicts + last_accepted_global_idx, final_token)
 
@@ -305,8 +337,9 @@ def _split_chain_walk(
             + draft_token * stride_dp_v
         )
         coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s)
+        p_is_prob = (p >= 0.0) & (p <= 1.0)
         q_is_prob = (q > 0.0) & (q <= 1.0)
-        if q_is_prob & (coin * q < p):
+        if p_is_prob & q_is_prob & (coin * q < p):
             num_accept += 1
             cur_prob_row = step
             if do_store:
@@ -342,12 +375,14 @@ def _split_residual_tile(
     BLOCK_V: tl.constexpr,
 ):
     """One tile of the residual distribution, identical to the tile body of both
-    full-vocabulary passes above, including the non-probability guard on q."""
+    full-vocabulary passes above, including the non-probability guards on p and q."""
     tp_base_ptr = TargetProbs + (pid * stride_tp_b) + (cur_prob_row * stride_tp_s)
     dp_base_ptr_safe = DraftProbs + (pid * stride_dp_b) + (cur_prob_row * stride_dp_s)
     v_offsets = v_start + tl.arange(0, BLOCK_V)
     mask = v_offsets < VOCAB_SIZE
     p_val = tl.load(tp_base_ptr + v_offsets * stride_tp_v, mask=mask, other=0.0)
+    p_valid = mask & (p_val >= 0.0) & (p_val <= 1.0)
+    p_val = tl.where(p_valid, p_val, 0.0)
     if all_drafts_accepted:
         val = p_val
     else:
@@ -357,7 +392,7 @@ def _split_residual_tile(
         q_val = tl.where((q_val >= 0.0) & (q_val <= 1.0), q_val, 0.0)
         diff = residual_scale * p_val - q_val
         val = tl.where(diff > 0.0, diff, 0.0)
-    return val
+    return val, p_val, p_valid, v_offsets, mask
 
 
 @triton.jit
@@ -371,6 +406,9 @@ def _split_sum_kernel(
     TargetProbs,
     DraftProbs,
     TileSums,
+    TileLastPos,
+    TileBestPVal,
+    TileBestPIdx,
     Result,
     stride_cand_b,
     stride_cand_s,
@@ -419,17 +457,18 @@ def _split_sum_kernel(
     )
     if tile == 0:
         tl.store(AcceptTokenNum + pid, num_accept)
-        # The stock fallback when no tile matches (degenerate residual).
-        tl.store(Result + pid, VOCAB_SIZE - 1)
+        # Sentinel >= VOCAB_SIZE when no tile matches; resolved via fallback below.
+        tl.store(Result + pid, VOCAB_SIZE)
     all_drafts_accepted = num_accept == NUM_SLOTS - 1
-    val = _split_residual_tile(
+    v_start = tile * BLOCK_V
+    val, p_val, p_valid, v_offsets, mask = _split_residual_tile(
         TargetProbs,
         DraftProbs,
         pid,
         cur_prob_row,
         all_drafts_accepted,
         1.0,
-        tile * BLOCK_V,
+        v_start,
         stride_tp_b,
         stride_tp_s,
         stride_tp_v,
@@ -439,7 +478,17 @@ def _split_sum_kernel(
         VOCAB_SIZE,
         BLOCK_V,
     )
-    tl.store(TileSums + pid * NUM_TILES + tile, tl.sum(val))
+    tile_offset = pid * NUM_TILES + tile
+    tl.store(TileSums + tile_offset, tl.sum(val))
+    pos_idx = tl.where(mask & (val > 0.0), v_offsets, -1)
+    tl.store(TileLastPos + tile_offset, tl.max(pos_idx, axis=0))
+    block_p_for_max = tl.where(p_valid, p_val, -1.0)
+    block_max_p = tl.max(block_p_for_max, axis=0)
+    block_best_idx = tl.where(
+        block_max_p >= 0.0, v_start + tl.argmax(block_p_for_max, axis=0), 0
+    )
+    tl.store(TileBestPVal + tile_offset, block_max_p)
+    tl.store(TileBestPIdx + tile_offset, block_best_idx)
 
 
 @triton.jit
@@ -452,6 +501,9 @@ def _split_cdf_kernel(
     TargetProbs,
     DraftProbs,
     TileSums,
+    TileLastPos,
+    TileBestPVal,
+    TileBestPIdx,
     Result,
     Arrived,
     stride_cand_b,
@@ -512,9 +564,11 @@ def _split_cdf_kernel(
             cum_sum = norm_sum
         norm_sum += tl.load(TileSums + pid * NUM_TILES + t)
 
-    target_u = tl.load(UniformSamplesFinal + pid) * norm_sum
+    coin_final = tl.load(UniformSamplesFinal + pid)
+    coin_final = tl.where((coin_final >= 0.0) & (coin_final < 1.0), coin_final, 0.0)
+    target_u = coin_final * norm_sum
     v_start = tile * BLOCK_V
-    val = _split_residual_tile(
+    val, _, _, _, mask = _split_residual_tile(
         TargetProbs,
         DraftProbs,
         pid,
@@ -532,7 +586,7 @@ def _split_cdf_kernel(
         BLOCK_V,
     )
     total_cumsum = cum_sum + tl.cumsum(val, axis=0)
-    candidates_mask = total_cumsum > target_u
+    candidates_mask = mask & (total_cumsum > target_u)
     if tl.max(candidates_mask, axis=0):
         match_idx = tl.argmax(candidates_mask.to(tl.int32), axis=0)
         tl.atomic_min(Result + pid, v_start + match_idx, sem="relaxed", scope="gpu")
@@ -546,15 +600,29 @@ def _split_cdf_kernel(
     arrived = tl.atomic_add(Arrived + pid, 1, sem="acq_rel", scope="gpu")
     if arrived == NUM_TILES - 1:
         final_token = tl.atomic_add(Result + pid, 0, sem="relaxed", scope="gpu")
+        if final_token >= VOCAB_SIZE:
+            last_pos_idx = -1
+            best_p_val = -1.0
+            best_p_idx = 0
+            for t in tl.static_range(NUM_TILES):
+                t_last_pos = tl.load(TileLastPos + pid * NUM_TILES + t)
+                last_pos_idx = tl.where(t_last_pos >= 0, t_last_pos, last_pos_idx)
+                t_p_val = tl.load(TileBestPVal + pid * NUM_TILES + t)
+                t_p_idx = tl.load(TileBestPIdx + pid * NUM_TILES + t)
+                if t_p_val > best_p_val:
+                    best_p_val = t_p_val
+                    best_p_idx = t_p_idx
+            final_token = tl.where(last_pos_idx >= 0, last_pos_idx, best_p_idx)
         tl.store(Predicts + last_idx, final_token)
         tl.atomic_xchg(Arrived + pid, 0, sem="relaxed", scope="gpu")
 
 
 def _split_scratch(device, num_tiles):
-    """Tile sums, sampled token and arrival counters, one set per (device, stream, tile
-    count), made once and never replaced, so pointers captured in a CUDA graph stay
-    valid. Returns ``None`` while capturing until an eager launch has made the set,
-    because a zero fill recorded under capture runs only when the graph replays."""
+    """Tile sums, sampled token, arrival counters, and per-tile fallback metadata, one
+    set per (device, stream, tile count), made once and never replaced, so pointers
+    captured in a CUDA graph stay valid. Returns ``None`` while capturing until an eager
+    launch has made the set, because a zero fill recorded under capture runs only when
+    the graph replays."""
     stream = torch._C._cuda_getCurrentRawStream(device.index)
     key = (device.index, stream, num_tiles)
     scratch = _SPLIT_SCRATCH.get(key)
@@ -568,6 +636,9 @@ def _split_scratch(device, num_tiles):
                 torch.empty((rows,), dtype=torch.int32, device=device),
                 # Left at zero; _split_cdf_kernel resets each counter it completes.
                 torch.zeros((rows,), dtype=torch.int32, device=device),
+                torch.empty((rows, num_tiles), dtype=torch.int32, device=device),
+                torch.empty((rows, num_tiles), dtype=torch.float32, device=device),
+                torch.empty((rows, num_tiles), dtype=torch.int32, device=device),
             ),
         )
     return scratch
@@ -610,7 +681,9 @@ def _chain_speculative_sampling_split(
     scratch = _split_scratch(device=target_probs.device, num_tiles=num_tiles)
     if scratch is None:
         return False
-    tile_sums, result, arrived = scratch
+    tile_sums, result, arrived, tile_last_pos, tile_best_p_val, tile_best_p_idx = (
+        scratch
+    )
     strides = (
         candidates.stride(0),
         candidates.stride(1),
@@ -642,6 +715,9 @@ def _chain_speculative_sampling_split(
         target_probs,
         draft_probs,
         tile_sums,
+        tile_last_pos,
+        tile_best_p_val,
+        tile_best_p_idx,
         result,
         *strides,
         **consts,
@@ -656,6 +732,9 @@ def _chain_speculative_sampling_split(
         target_probs,
         draft_probs,
         tile_sums,
+        tile_last_pos,
+        tile_best_p_val,
+        tile_best_p_idx,
         result,
         arrived,
         *strides,
@@ -696,8 +775,10 @@ def _block_prefix_prob(
         + (STEP - 1) * stride_dp_s
         + draft_token * stride_dp_v
     )
+    p_is_prob = (p >= 0.0) & (p <= 1.0)
     q_is_prob = (q > 0.0) & (q <= 1.0)
-    return tl.where(q_is_prob, tl.minimum(prefix_prob * p / q, 1.0), 0.0)
+    ratio = tl.where(p_is_prob & q_is_prob, prefix_prob * p / q, 0.0)
+    return tl.where(ratio < 1.0, ratio, 1.0)
 
 
 @triton.jit
@@ -841,9 +922,12 @@ def _block_split_mass_kernel(
                 mask=mask,
                 other=0.0,
             )
+            p_next = tl.where((p_next >= 0.0) & (p_next <= 1.0), p_next, 0.0)
+            q_next = tl.where((q_next >= 0.0) & (q_next <= 1.0), q_next, 0.0)
+            diff = prefix_prob * p_next - q_next
             tl.store(
                 Mass + (pid * (NUM_SLOTS - 2) + step - 1) * MASS_TILES + tile,
-                tl.sum(tl.maximum(prefix_prob * p_next - q_next, 0.0)),
+                tl.sum(tl.where(diff > 0.0, diff, 0.0)),
             )
 
 
@@ -855,6 +939,9 @@ def _block_split_tile_kernel(
     DraftProbs,
     Mass,
     TileStats,
+    TileLastPos,
+    TileBestPVal,
+    TileBestPIdx,
     stride_cand_b,
     stride_cand_s,
     stride_idx_b,
@@ -873,8 +960,8 @@ def _block_split_tile_kernel(
     MASS_TILES: tl.constexpr,
     NUM_TILES: tl.constexpr,
 ):
-    """Per BLOCK_V tile of the selected row: its sum, and the largest element of its
-    prefix sum."""
+    """Per BLOCK_V tile of the selected row: its sum, the largest element of its
+    prefix sum, and fallback metadata (last positive index and argmax(p))."""
     pid = tl.program_id(0)
     tile = tl.program_id(1)
     num_accept, residual_scale, _ = _block_accept(
@@ -897,14 +984,15 @@ def _block_split_tile_kernel(
         NUM_SLOTS,
         MASS_TILES,
     )
-    val = _split_residual_tile(
+    v_start = tile * BLOCK_V
+    val, p_val, p_valid, v_offsets, mask = _split_residual_tile(
         TargetProbs,
         DraftProbs,
         pid,
         num_accept,
         num_accept == NUM_SLOTS - 1,
         residual_scale,
-        tile * BLOCK_V,
+        v_start,
         stride_tp_b,
         stride_tp_s,
         stride_tp_v,
@@ -914,11 +1002,21 @@ def _block_split_tile_kernel(
         VOCAB_SIZE,
         BLOCK_V,
     )
-    stats = TileStats + (pid * NUM_TILES + tile) * 2
+    tile_offset = pid * NUM_TILES + tile
+    stats = TileStats + tile_offset * 2
     tl.store(stats, tl.sum(val))
     # The scan's last element need not round like tl.sum; and since fp32 addition is
     # monotonic, base + max(scan) > u exactly when some base + scan element is.
     tl.store(stats + 1, tl.max(tl.cumsum(val, axis=0), axis=0))
+    pos_idx = tl.where(mask & (val > 0.0), v_offsets, -1)
+    tl.store(TileLastPos + tile_offset, tl.max(pos_idx, axis=0))
+    block_p_for_max = tl.where(p_valid, p_val, -1.0)
+    block_max_p = tl.max(block_p_for_max, axis=0)
+    block_best_idx = tl.where(
+        block_max_p >= 0.0, v_start + tl.argmax(block_p_for_max, axis=0), 0
+    )
+    tl.store(TileBestPVal + tile_offset, block_max_p)
+    tl.store(TileBestPIdx + tile_offset, block_best_idx)
 
 
 @triton.jit
@@ -934,6 +1032,9 @@ def _block_split_final_kernel(
     DraftProbs,
     Mass,
     TileStats,
+    TileLastPos,
+    TileBestPVal,
+    TileBestPIdx,
     stride_cand_b,
     stride_cand_s,
     stride_idx_b,
@@ -994,7 +1095,9 @@ def _block_split_final_kernel(
         norm_sum = 0.0
         for t in range(NUM_TILES):
             norm_sum += tl.load(stats + t * 2)
-    target_u = tl.load(UniformSamplesFinal + pid) * norm_sum
+    coin_final = tl.load(UniformSamplesFinal + pid)
+    coin_final = tl.where((coin_final >= 0.0) & (coin_final < 1.0), coin_final, 0.0)
+    target_u = coin_final * norm_sum
     cum_sum = 0.0
     match_tile = -1
     match_base = 0.0
@@ -1005,10 +1108,8 @@ def _block_split_final_kernel(
                 match_base = cum_sum
             cum_sum += tl.load(stats + t * 2)
 
-    # The classic fallback when no tile matches (degenerate residual).
-    final_token = VOCAB_SIZE - 1
     if match_tile >= 0:
-        val = _split_residual_tile(
+        val, _, _, _, mask = _split_residual_tile(
             TargetProbs,
             DraftProbs,
             pid,
@@ -1025,10 +1126,23 @@ def _block_split_final_kernel(
             VOCAB_SIZE,
             BLOCK_V,
         )
-        candidates_mask = match_base + tl.cumsum(val, axis=0) > target_u
+        candidates_mask = mask & (match_base + tl.cumsum(val, axis=0) > target_u)
         final_token = match_tile * BLOCK_V + tl.argmax(
             candidates_mask.to(tl.int32), axis=0
         )
+    else:
+        last_pos_idx = -1
+        best_p_val = -1.0
+        best_p_idx = 0
+        for t in range(NUM_TILES):
+            t_last_pos = tl.load(TileLastPos + pid * NUM_TILES + t)
+            last_pos_idx = tl.where(t_last_pos >= 0, t_last_pos, last_pos_idx)
+            t_p_val = tl.load(TileBestPVal + pid * NUM_TILES + t)
+            t_p_idx = tl.load(TileBestPIdx + pid * NUM_TILES + t)
+            if t_p_val > best_p_val:
+                best_p_val = t_p_val
+                best_p_idx = t_p_idx
+        final_token = tl.where(last_pos_idx >= 0, last_pos_idx, best_p_idx)
     tl.store(Predicts + last_accepted_global_idx, final_token)
 
 
@@ -1064,6 +1178,15 @@ def _chain_speculative_sampling_block_split(
     tile_stats = torch.empty(
         (batch_size, num_tiles, 2), dtype=torch.float32, device=target_probs.device
     )
+    tile_last_pos = torch.empty(
+        (batch_size, num_tiles), dtype=torch.int32, device=target_probs.device
+    )
+    tile_best_p_val = torch.empty(
+        (batch_size, num_tiles), dtype=torch.float32, device=target_probs.device
+    )
+    tile_best_p_idx = torch.empty(
+        (batch_size, num_tiles), dtype=torch.int32, device=target_probs.device
+    )
     strides = (
         candidates.stride(0),
         candidates.stride(1),
@@ -1098,6 +1221,9 @@ def _chain_speculative_sampling_block_split(
         draft_probs,
         mass,
         tile_stats,
+        tile_last_pos,
+        tile_best_p_val,
+        tile_best_p_idx,
         *strides,
         **consts,
         BLOCK_V=block_v,
@@ -1116,6 +1242,9 @@ def _chain_speculative_sampling_block_split(
         draft_probs,
         mass,
         tile_stats,
+        tile_last_pos,
+        tile_best_p_val,
+        tile_best_p_idx,
         *strides,
         **consts,
         BLOCK_V=block_v,

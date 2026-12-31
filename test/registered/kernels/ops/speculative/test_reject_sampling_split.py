@@ -116,7 +116,7 @@ def test_scratch_is_never_replaced_and_counters_return_to_zero(monkeypatch):
     first = _run(small, split=True)
     (scratch,) = reject_sampling._SPLIT_SCRATCH.values()
     pointers = [t.data_ptr() for t in scratch]
-    _, result, arrived = scratch
+    _, result, arrived, *_ = scratch
     assert result.numel() > largest
     large = _inputs(largest, 4, 12288, seed=12)
     for a, b in zip(_run(large, split=False), _run(large, split=True)):
