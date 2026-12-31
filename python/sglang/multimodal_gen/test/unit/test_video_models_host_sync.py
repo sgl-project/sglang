@@ -28,6 +28,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.l
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising_av import (
     LTX2AVDenoisingStage,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.unit.host_sync_guard import (
     CountedUploads,
     SyncOnRead,
@@ -38,7 +39,7 @@ from sglang.test.test_utils import CustomTestCase
 JoyEchoDMDDenoisingStage = joy_echo_denoising.JoyEchoDMDDenoisingStage
 
 # the model's fused layers need a GPU on a GPU platform; elsewhere run on the CPU
-_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+_DEVICE = torch.device(current_platform.device_type)
 
 
 @pytest.mark.usefixtures("single_process_model_parallel")
@@ -81,6 +82,9 @@ class TestHunyuanVideoRopeUpload(CustomTestCase):
                         )
                 return outputs
 
+            # Inductor recompiles with dynamic shapes during the first forward,
+            # and on XPU that kernel differs from the static one by an ulp.
+            run_steps(None)
             # without a request every forward builds and uploads the tables itself
             per_forward = run_steps(None)
             rope = hunyuanvideo.get_rotary_pos_embed
