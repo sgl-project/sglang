@@ -228,15 +228,24 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 max_deferred_experts_per_token=layer_max_deferred,
             )
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+    def process_weights_after_loading(
+        self, layer: torch.nn.Module, *, dummy_weights: bool = False
+    ) -> None:
         """Process weights after loading from checkpoint.
 
         Args:
             layer: The MoE layer module
+            dummy_weights: No checkpoint shard was loaded; forwarded only to a
+                GPU method that takes it.
         """
         # 1. Process GPU weights
         if hasattr(self.gpu_method, "process_weights_after_loading"):
-            self.gpu_method.process_weights_after_loading(layer)
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+            if dummy_weights and isinstance(self.gpu_method, Mxfp4MoEMethod):
+                self.gpu_method.process_weights_after_loading(layer, dummy_weights=True)
+            else:
+                self.gpu_method.process_weights_after_loading(layer)
 
         # 2. Load CPU weights using KT wrapper
         if self.tp_rank == 0 and self.wrapper is not None:

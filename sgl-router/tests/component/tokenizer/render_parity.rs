@@ -30,8 +30,7 @@ struct Case {
     expected_token_ids: Vec<u32>,
 }
 
-/// String-to-array conversion is a known parity gap, so these templates must
-/// opt out of forwarding. This fixture needs no cached model files.
+/// Keep strings and typed parts in the shape the Python template receives.
 #[test]
 fn array_only_template_content_parity() {
     let fixture: serde_json::Value =
@@ -47,11 +46,7 @@ fn array_only_template_content_parity() {
         let request =
             serde_json::json!({"messages": [{"role": "user", "content": case["content"]}]});
         let ids = formatter.encode(&tokenizer, &request).unwrap();
-        assert_eq!(
-            serde_json::json!(ids) == case["engine_token_ids"],
-            case["content"].is_array(),
-            "{case}"
-        );
+        assert_eq!(serde_json::json!(ids), case["engine_token_ids"], "{case}");
     }
 }
 
@@ -317,37 +312,49 @@ fn processor_fixture_parity() {
         let fixture: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
         let model = fixture["model"].as_str().unwrap();
-        if fixture["tokenizer_fixture"].is_string() {
-            continue;
-        }
-        let revision = fixture["revision"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{model}: remote parity fixture missing revision"));
-        let snapshot = hub_cache().map(|hub| {
-            hub.join(format!("models--{}", model.replace('/', "--")))
-                .join("snapshots")
-                .join(revision)
-        });
-        let Some(tokenizer_path) = ["tokenizer.json", "tiktoken.model"]
-            .iter()
-            .filter_map(|file| Some(snapshot.as_ref()?.join(file)))
-            .find(|path| path.is_file())
-        else {
-            eprintln!("skip {model}: pinned snapshot not cached");
-            continue;
+        let tokenizer_path = if let Some(local) = fixture["tokenizer_fixture"].as_str() {
+            root.parent().unwrap().join(local).join("tokenizer.json")
+        } else {
+            let revision = fixture["revision"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{model}: remote parity fixture missing revision"));
+            let snapshot = hub_cache().map(|hub| {
+                hub.join(format!("models--{}", model.replace('/', "--")))
+                    .join("snapshots")
+                    .join(revision)
+            });
+            let Some(file) = ["tokenizer.json", "tiktoken.model"]
+                .iter()
+                .filter_map(|file| Some(snapshot.as_ref()?.join(file)))
+                .find(|file| file.is_file())
+            else {
+                assert!(
+                    fixture["tokenizer_files"].is_null()
+                        || std::env::var_os("SGLANG_TEST_REQUIRE_TOKENIZERS").is_none(),
+                    "missing tokenizer for {model}@{revision}"
+                );
+                eprintln!("skip {model}: pinned snapshot not cached");
+                continue;
+            };
+            file
         };
-        // `Qwen/Qwen3.5-9B` exercises strict generic Jinja rules not yet wired
-        // into `sgl-router`'s adapter; keep `qwen3-vl-2b-instruct` and other
-        // HuggingFace fixtures running.
-        if model == "Qwen/Qwen3.5-9B" {
-            eprintln!("skip {model}: strict Jinja fixture verified by sglang-processor parity");
+        // A worker's explicit template override stays at the worker.
+        if fixture["chat_template_name"].is_string() {
             continue;
         }
         // One registry per server `--default-chat-template-kwargs`.
         let mut registries: HashMap<String, TokenizerRegistry> = HashMap::new();
         for case in fixture["cases"].as_array().unwrap() {
-            // A server-side template override, or a render with images, is the processor's to check.
-            if case.get("chat_template").is_some() || case["with_images"] == true {
+            // A server-side template override, /v1/tokenize-only case, or a
+            // render with images is the processor's to check.
+            if case.get("chat_template").is_some()
+                || case.get("reasoning_parser").is_some()
+                || case.get("model_type").is_some()
+                || case.get("tool_call_parser").is_some()
+                || case.get("tokenize").is_some()
+                || case["with_images"] == true
+                || case["request"].get("input_ids").is_some()
+            {
                 continue;
             }
             let defaults = case["default_chat_template_kwargs"].clone();
@@ -356,7 +363,12 @@ fn processor_fixture_parity() {
                     .as_object()
                     .map(|d| d.clone().into_iter().collect())
                     .unwrap_or_default();
-                registry_with_defaults(model, tokenizer_path.clone(), defaults)
+                let reg = registry_with_defaults(model, tokenizer_path.clone(), defaults);
+                assert!(
+                    reg.has_chat_formatter(model),
+                    "{model}: chat formatter failed to load"
+                );
+                reg
             });
             let name = format!("{model} {}", case["name"]);
             let ids = reg.encode_chat(model, &case["request"]);
@@ -375,7 +387,11 @@ fn processor_fixture_parity() {
                 }
                 continue;
             }
-            if case.get("known_gap").is_some() {
+            if case.get("render_fallback").is_some() || case.get("known_gap").is_some() {
+                assert!(
+                    ids.is_none(),
+                    "{name}: unsafe prompt IDs must stay at the worker"
+                );
                 continue;
             }
             let ids = ids.unwrap_or_else(|| panic!("{name}: not rendered"));
