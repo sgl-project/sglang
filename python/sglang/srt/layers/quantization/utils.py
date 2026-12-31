@@ -61,6 +61,25 @@ def _module_path_match(ignored: str, prefix: str) -> bool:
     return ("." + ignored + ".") in ("." + prefix + ".")
 
 
+def is_equal_or_regex_match(
+    value: str, target: str, check_contains: bool = False
+) -> bool:
+    """Checks whether a value is exactly equal or a regex match for target
+    if target starts with 're:'. If check_contains is set to True,
+    additionally checks if the target string is contained within the value.
+    """
+    if target.startswith("re:"):
+        pattern = target[3:]
+        if re.match(pattern, value):
+            return True
+    elif check_contains:
+        if target.lower() in value.lower():
+            return True
+    elif target == value:
+        return True
+    return False
+
+
 # Known fused-linear -> shard names. Used as a fallback when the quant
 # config doesn't ship packed_modules_mapping (typical for HF FP8 configs).
 _FALLBACK_FUSED_SHARDS: Mapping[str, List[str]] = {
@@ -168,9 +187,12 @@ def is_layer_skipped(
 
 
 def per_tensor_dequantize(
-    tensor: torch.Tensor, inv_scale: Union[float, torch.Tensor]
+    tensor: torch.Tensor,
+    inv_scale: Union[float, torch.Tensor],
+    *,
+    dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
-    fake_qweight = tensor.to(torch.float16)
+    fake_qweight = tensor.to(dtype)
     dq_weight = fake_qweight * inv_scale
     return dq_weight
 
@@ -225,10 +247,13 @@ def requantize_with_max_scale(
 
     # If unfused checkpoint, need requanize with the single scale.
     if unfused_module_in_checkpoint:
+        dequant_dtype = torch.float32 if weight.is_cpu else torch.float16
         start = 0
         for idx, logical_width in enumerate(logical_widths):
             end = start + logical_width
-            weight_dq = per_tensor_dequantize(weight[start:end, :], weight_scale[idx])
+            weight_dq = per_tensor_dequantize(
+                weight[start:end, :], weight_scale[idx], dtype=dequant_dtype
+            )
             weight[start:end, :], _ = scaled_fp8_quant(weight_dq, max_w_scale)
             start = end
 

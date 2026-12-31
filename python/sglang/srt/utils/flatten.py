@@ -14,6 +14,22 @@ from array import array
 from itertools import chain, compress
 from typing import List
 
+# Extension producers may request packed base64 JSON for a column without changing
+# the Python, IPC or HTTP representation of existing named columns.
+PACKED_PROMPT_COLUMN_PREFIX = "base64:"
+
+
+def is_prompt_column_name(name: str) -> bool:
+    """Names start with ``input_``; the built-in logprob column families are reserved."""
+    return (
+        name.startswith("input_")
+        and len(name) > len("input_")
+        and not name.startswith(
+            ("input_top_logprobs", "input_token_logprobs", "input_token_ids_logprobs")
+        )
+    )
+
+
 # How one row of a request's hidden states nests in ``meta_info["hidden_states"]``.
 # ``HIDDEN_ROW_*`` in the Rust side's ``message/response.rs`` holds the same values.
 HIDDEN_ROW_WHOLE = 0  # the value itself is this one vector (``"last"``)

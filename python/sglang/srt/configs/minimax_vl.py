@@ -6,6 +6,8 @@ from typing import Optional
 from transformers.configuration_utils import PretrainedConfig
 from transformers.models.auto import CONFIG_MAPPING
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
+
 
 def _coerce_sub_config(
     sub_config: Optional[dict], default_model_type: str
@@ -109,3 +111,20 @@ def configure_minimax_m3_dspark(config):
     )
     text.quantization_config = getattr(config, "quantization_config", None)
     return text
+
+
+def _configure_minimax_m3_dspark_draft(model_config) -> None:
+    model_config.hf_config = configure_minimax_m3_dspark(model_config.hf_config)
+    model_config.hf_text_config = model_config.hf_config
+    if (
+        model_config.is_draft_quantization_explicit
+        and model_config.quantization is None
+    ):
+        model_config.hf_config.quantization_config = None
+
+
+register_draft_model_config(
+    "DSparkMiniMaxDraftModel",
+    _configure_minimax_m3_dspark_draft,
+    speculative_algorithm="DSPARK",
+)

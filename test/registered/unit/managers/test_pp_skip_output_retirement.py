@@ -118,19 +118,44 @@ def _launch(
     return forward_stream, mb_metadata[0]
 
 
-def _forward_result(unified_forward_done=None):
+def _forward_result(unified_forward_done=None, prefix_observation=None):
     return SimpleNamespace(
         can_run_cuda_graph=False,
         spec_verify_out_cache_loc=None,
         fpm_timing=None,
         forward_launch=None,
         unified_forward_done=unified_forward_done,
+        prefix_observation=prefix_observation,
         routed_experts_output=None,
         pp_failed_load_rids=(),
     )
 
 
 class TestSkippedOutputRetirement(CustomTestCase):
+    def test_last_stage_discards_draft_for_skipped_middle_chunk(self):
+        """PD prefill expects the batch and the result to share the same draft."""
+        stage = _local_stage(is_last_rank=True)
+        # run_batch leaves the last stage's local draft on the batch.
+        batch = _local_batch(
+            spec_algorithm=SpeculativeAlgorithm.EAGLE, contains_last_prefill_chunk=False
+        )
+        meta = PPBatchMetadata(can_run_cuda_graph=False)
+        features = SimpleNamespace(enable_return_routed_experts=False)
+        with (
+            envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.override(True),
+            mock.patch.object(
+                scheduler_pp_mixin,
+                "get_exec",
+                return_value=SimpleNamespace(features=features),
+            ),
+        ):
+            _, result, _, _ = _exchange(
+                stage, 1, 1, 0, [batch, None], [meta, None], deque()
+            )
+        self.assertTrue(result.skipped_output_comm)
+        self.assertIsNone(result.next_draft_input)
+        self.assertIs(batch.spec_info, result.next_draft_input)
+
     def test_completion_follows_the_local_forward(self):
         stage = _Stage()
         unified_forward_done = object()
@@ -160,6 +185,14 @@ class TestSkippedOutputRetirement(CustomTestCase):
         (forward_done,) = completion.stream.waited
         self.assertIs(forward_done.stream, forward_stream)
         self.assertEqual(stage.device_module.current.waited, [])
+
+    def test_skipped_output_preserves_prefix_observation_identity(self):
+        stage = _Stage()
+        sentinel = object()
+        _, meta = _launch(stage, _forward_result(prefix_observation=sentinel))
+        self.assertIs(meta.prefix_observation, sentinel)
+        _, result, _ = stage._pp_make_skip_output_result(_batch(), meta)
+        self.assertIs(result.prefix_observation, sentinel)
 
 
 class TestReceivedOutputRetirement(CustomTestCase):
@@ -257,6 +290,9 @@ class _LoopStage(mock.Mock):
     """A stage in the PD prefill loop: the launch and the output exchange are the
     real ones, every other step is a no-op."""
 
+    gracefully_exit = False
+    _pp_may_launch = SchedulerPPMixin._pp_may_launch
+    _pp_should_exit = SchedulerPPMixin._pp_should_exit
     event_loop_pp_disagg_prefill = SchedulerPPMixin.event_loop_pp_disagg_prefill
     _pp_launch_batch = SchedulerPPMixin._pp_launch_batch
     _pp_commit_send_output_work_and_preprocess_output_tensors = (
@@ -270,6 +306,7 @@ class _LoopStage(mock.Mock):
     _pp_make_local_result = SchedulerPPMixin._pp_make_local_result
     _pp_make_skip_output_result = SchedulerPPMixin._pp_make_skip_output_result
     _pp_result_done_event = SchedulerPPMixin._pp_result_done_event
+    _pp_prefill_draft_async_d2h = SchedulerPPMixin._pp_prefill_draft_async_d2h
 
 
 def _run_loop(is_last_rank, kv_writes, hf_config=None):
@@ -596,7 +633,6 @@ class TestLocalResult(CustomTestCase):
             mla=False,
             kv_entries=2 * 2,
             layer_ids=[],
-            npu=False,
             kv_sources=None,
         )
 
@@ -634,7 +670,6 @@ class TestLocalResult(CustomTestCase):
             )
             with (
                 envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.override(case["env"]),
-                mock.patch.object(scheduler_pp_mixin, "_is_npu", case["npu"]),
                 mock.patch.object(
                     scheduler_pp_mixin,
                     "get_parallel",
@@ -666,7 +701,6 @@ class TestLocalResult(CustomTestCase):
         for override in (
             dict(env=False),
             dict(pp_size=1),
-            dict(npu=True),
             # By position, a decode with draft pointers reads like one that runs PP,
             dict(kv_entries=2 * 2 + 2),
             # and so does one with compressed MLA's buffer groups or a page envelope.
@@ -755,32 +789,6 @@ class _BroadcastGroup:
 
 
 class TestLocalResultBootstrap(CustomTestCase):
-    def test_admission_uses_consensus_for_local_result_or_parked_requests(self):
-        for enabled in (False, True):
-            for policy in ("immediate", "prefill_complete"):
-                with self.subTest(enabled=enabled, policy=policy):
-                    stage = _Stage()
-                    stage._pp_pd_local_result_on = enabled
-                    stage.waiting_queue = []
-                    stage.disagg_prefill_bootstrap_queue = mock.Mock()
-                    stage.move_bootstrapped_and_resolve_parked_pp = mock.Mock()
-                    with mock.patch.object(
-                        scheduler_pp_mixin,
-                        "get_disagg",
-                        return_value=SimpleNamespace(
-                            disaggregation_decode_allocation_policy=policy
-                        ),
-                    ):
-                        stage.process_bootstrapped_queue()
-                    consensus = enabled or policy == "prefill_complete"
-                    self.assertEqual(
-                        stage.move_bootstrapped_and_resolve_parked_pp.called, consensus
-                    )
-                    self.assertEqual(
-                        stage.disagg_prefill_bootstrap_queue.move_bootstrapped.called,
-                        not consensus,
-                    )
-
     def _decisions(self, votes, *, pending=False, tp_cp_vote=True, enabled=True):
         """Each stage's choice for room 7, whose vote on PP stage i is votes[i]
         (None: that stage has no decode registration yet)."""
@@ -869,18 +877,17 @@ class TestLocalResultBootstrap(CustomTestCase):
             MooncakeKVManager.decode_pulls_last_pp_stage, manager
         )
         manager.is_mla_backend = False
-        manager.decode_kv_args_table = {
-            "decode": SimpleNamespace(dst_kv_layer_ids=list(range(8)))
-        }
-        info = SimpleNamespace(is_dummy=False, mooncake_session_id="decode")
-        # An MLA decode rank paired with another prefill TP rank takes neither KV
-        # nor aux from this one; it is skipped before its registration is read.
-        dummy = SimpleNamespace(is_dummy=True, mooncake_session_id="other")
-        manager.transfer_infos = {7: {"decode": info, "other": dummy}}
+        peer = mock.Mock()
+        peer.layout.kv_layer_ids = list(range(8))
+        info = SimpleNamespace(is_dummy=False)
+        # A dummy rank takes neither KV nor aux from this stage.
+        dummy = SimpleNamespace(is_dummy=True)
+        manager.transfer_infos = {7: {peer: info, mock.Mock(): dummy}}
         self.assertTrue(pulls_last(7, range(4, 8)))
-        manager.decode_kv_args_table["decode"].dst_kv_layer_ids = list(range(4))
+        peer.layout.kv_layer_ids = list(range(4))
         self.assertFalse(pulls_last(7, range(4, 8)))
-        manager.decode_kv_args_table.clear()
+        peer.layout.kv_layer_ids = []
+        peer.keys.kv = ()
         self.assertFalse(pulls_last(7, range(4, 8)))
         manager.transfer_infos.clear()
         self.assertFalse(pulls_last(7, range(4, 8)))

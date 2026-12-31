@@ -22,7 +22,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     LAYERWISE_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.platforms import (
@@ -37,8 +37,8 @@ logger = init_logger(__name__)
 # Dual-DiT deployments (fl2va+ref2va) divide this equally so total host pin
 # remains <= 8.0 GB/rank even before dynamic host-memory reserve clamping.
 DEFAULT_ONLINE_ADALN_HOST_CACHE_GB: float = 8.0
-# Resident adaln_proj is ~24.2 GiB / tp_size while the online GPU slab is
-# ~2.30 GiB unsharded; beyond tp_size=8 the slab would exceed sharded weights.
+# Resident adaln_proj is ~24.3 GiB / tp_size while the default GPU slab is
+# ~2.31 GiB unsharded; beyond tp_size=8 the slab would exceed sharded weights.
 DEFAULT_ONLINE_ADALN_MAX_TP_SIZE: int = 8
 
 
@@ -322,51 +322,100 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
         del server_args
         return True
 
-    def _configure_online_adaln(self, server_args) -> None:
+    def _is_auto_online_adaln_eligible(
+        self, server_args, *, check_residency: bool = True
+    ) -> bool:
         from sglang.multimodal_gen.runtime.loader.gguf_weights import (
             names_gguf_checkpoint,
         )
 
-        if server_args.minimax_h3_adaln_online is None:
-            dit_components = ("transformer", *self.extra_dit_components(server_args))
-            weights_override = server_args.transformer_weights_path
-            is_gguf_override = bool(
-                weights_override
-                and names_gguf_checkpoint(os.path.expanduser(weights_override))
+        dit_components = ("transformer", *self.extra_dit_components(server_args))
+        weights_override = server_args.transformer_weights_path
+        is_gguf_override = bool(
+            weights_override
+            and names_gguf_checkpoint(os.path.expanduser(weights_override))
+        )
+        component_quant_ok = all(
+            server_args.component_quantizations.get(comp) is None
+            for comp in dit_components
+        )
+        residency_ok = all(
+            (
+                server_args.residency_mode(comp)
+                if check_residency
+                else server_args.explicit_residency_mode(comp)
             )
-            component_quant_ok = all(
-                server_args.component_quantizations.get(comp) is None
-                for comp in dit_components
+            != LAYERWISE_OFFLOAD
+            for comp in dit_components
+        )
+        return (
+            self._supports_auto_online_adaln(server_args)
+            and (current_platform.is_cuda() or current_platform.is_rocm())
+            and server_args.performance_mode != "manual"
+            and server_args.minimax_h3_adaln_cache_path is None
+            and server_args.admin_api_key is None
+            and server_args.lora_path is None
+            and not server_args.lora_paths
+            and not server_args.allow_request_lora_paths
+            and not server_args.comfyui_mode
+            and not server_args.use_fsdp_inference
+            and (server_args.tp_size or 1) <= DEFAULT_ONLINE_ADALN_MAX_TP_SIZE
+            and residency_ok
+            and server_args.quantization is None
+            and not server_args.quantization_overrides
+            and component_quant_ok
+            and not is_gguf_override
+        )
+
+    def _default_online_adaln_plan_width(self) -> int:
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+            MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
+        )
+
+        return MINIMAX_H3_ADALN_MAX_PLAN_WIDTH
+
+    def auto_resident_weight_savings_gb(self, server_args) -> float:
+        enabled = server_args.minimax_h3_adaln_online is True or (
+            server_args.minimax_h3_adaln_online is None
+            and self._is_auto_online_adaln_eligible(server_args, check_residency=False)
+        )
+        if not enabled:
+            return 0.0
+        from sglang.multimodal_gen.runtime.loader.utils import BYTES_PER_GB
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+            online_adaln_slab_bytes,
+            online_adaln_weight_bytes,
+        )
+
+        tp_size = server_args.tp_size or 1
+        plan_width = (
+            server_args.minimax_h3_adaln_plan_width
+            if server_args.minimax_h3_adaln_plan_width is not None
+            else self._default_online_adaln_plan_width()
+        )
+        arch = self.dit_config.arch_config
+        weight_gb = online_adaln_weight_bytes(arch) / BYTES_PER_GB
+        slab_gb = (
+            online_adaln_slab_bytes(
+                arch,
+                max_plans=envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS,
+                max_plan_width=plan_width,
             )
-            residency_ok = all(
-                server_args.residency_mode(comp) != LAYERWISE_OFFLOAD
-                for comp in dit_components
+            / BYTES_PER_GB
+        )
+        return weight_gb / tp_size - slab_gb
+
+    def _configure_online_adaln(self, server_args) -> None:
+        if server_args.minimax_h3_adaln_online is None and (
+            self._is_auto_online_adaln_eligible(server_args, check_residency=True)
+        ):
+            server_args.minimax_h3_adaln_online = True
+            server_args.minimax_h3_adaln_online_auto = True
+            logger.info(
+                "Auto-enabled MiniMax H3 online AdaLN rebuild to avoid keeping "
+                "24.2 GiB of constant adaln_proj weights resident; pass "
+                "--minimax-h3-adaln-online false to keep them resident."
             )
-            if (
-                self._supports_auto_online_adaln(server_args)
-                and current_platform.is_cuda_alike()
-                and server_args.performance_mode != "manual"
-                and server_args.minimax_h3_adaln_cache_path is None
-                and server_args.admin_api_key is None
-                and server_args.lora_path is None
-                and not server_args.lora_paths
-                and not server_args.allow_request_lora_paths
-                and not server_args.comfyui_mode
-                and not server_args.use_fsdp_inference
-                and (server_args.tp_size or 1) <= DEFAULT_ONLINE_ADALN_MAX_TP_SIZE
-                and residency_ok
-                and server_args.quantization is None
-                and not server_args.quantization_overrides
-                and component_quant_ok
-                and not is_gguf_override
-            ):
-                server_args.minimax_h3_adaln_online = True
-                server_args.minimax_h3_adaln_online_auto = True
-                logger.info(
-                    "Auto-enabled MiniMax H3 online AdaLN rebuild to avoid keeping "
-                    "24.2 GiB of constant adaln_proj weights resident; pass "
-                    "--minimax-h3-adaln-online false to keep them resident."
-                )
         if server_args.minimax_h3_adaln_online is None:
             server_args.minimax_h3_adaln_online = False
         if (

@@ -72,18 +72,25 @@ enum class CPUActMethod : int {
   silu_and_mul = 0,
   swiglu = 1,
   gelu_and_mul = 2,
+  silu_and_mul_clamp = 3,
+  relu2 = 4,
 };
 
 // swiglu is selected by its (alpha, limit) parameters rather than by name and
-// takes precedence; the name is still validated, so it cannot pass silently.
-inline CPUActMethod act_method_from_string(const std::optional<std::string>& activation, bool has_swiglu_params) {
+// takes precedence; limit alone selects clamped silu_and_mul.
+inline CPUActMethod
+act_method_from_string(const std::optional<std::string>& activation, bool has_alpha, bool has_limit) {
   const bool unnamed_or_silu = !activation.has_value() || activation.value() == "silu";
-  if (has_swiglu_params) {
+  if (has_alpha && has_limit) {
     TORCH_CHECK(
         unnamed_or_silu || activation.value() == "swiglu",
         "Unsupported activation with clamped swiglu parameters: ",
         activation.value());
     return CPUActMethod::swiglu;
+  }
+  if (!has_alpha && has_limit) {
+    TORCH_CHECK(unnamed_or_silu, "Unsupported activation with clamp limit: ", activation.value());
+    return CPUActMethod::silu_and_mul_clamp;
   }
   if (unnamed_or_silu) {
     return CPUActMethod::silu_and_mul;
@@ -91,7 +98,10 @@ inline CPUActMethod act_method_from_string(const std::optional<std::string>& act
   if (activation.value() == "gelu") {
     return CPUActMethod::gelu_and_mul;
   }
-  TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu");
+  if (activation.value() == "relu2") {
+    return CPUActMethod::relu2;
+  }
+  TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu, relu2");
 }
 
 enum class CPUQuantMethod : int64_t {
@@ -263,12 +273,14 @@ struct BrgemmPostOp {
       int64_t M,
       int64_t N,
       int64_t ld_dst,
-      int64_t ld_src) {
+      int64_t ld_src,
+      float scale_bias = 1.0f) {
     using bVec = at::vec::Vectorized<out_t>;
     using fVec = at::vec::Vectorized<float>;
     constexpr int kVecSize = bVec::size();
-    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] : 1.0f;
+    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] * scale_bias : 1.0f;
     const fVec vscale(scalar_scale);
+    const fVec vscale_bias(scale_bias);
 
     for (int64_t m = 0; m < M; ++m) {
       out_t* out_row = dst + m * ld_dst;
@@ -279,8 +291,8 @@ struct BrgemmPostOp {
         auto [v0, v1] = load_float_vec2(in_row + d);
         if constexpr (scale_mode == PostOpScale::PerChannel) {
           auto [s0, s1] = load_float_vec2(scale + d);
-          v0 = v0 * s0;
-          v1 = v1 * s1;
+          v0 = v0 * (s0 * vscale_bias);
+          v1 = v1 * (s1 * vscale_bias);
         } else if constexpr (scale_mode == PostOpScale::PerTensor) {
           v0 = v0 * vscale;
           v1 = v1 * vscale;
@@ -295,7 +307,7 @@ struct BrgemmPostOp {
       for (; d < N; ++d) {
         float val = in_row[d];
         if constexpr (scale_mode == PostOpScale::PerChannel) {
-          val *= scale[d];
+          val *= scale[d] * scale_bias;
         } else if constexpr (scale_mode == PostOpScale::PerTensor) {
           val *= scalar_scale;
         }
@@ -318,14 +330,16 @@ struct BrgemmPostOp<float, scale_mode, has_bias> {
       int64_t M,
       int64_t N,
       int64_t ld_dst,
-      int64_t /*ld_src*/) {
+      int64_t /*ld_src*/,
+      float scale_bias = 1.0f) {
     if constexpr (scale_mode == PostOpScale::None && !has_bias) {
       return;
     }
     using fVec = at::vec::Vectorized<float>;
     constexpr int kVecSize = fVec::size();
-    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] : 1.0f;
+    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] * scale_bias : 1.0f;
     const fVec vscale(scalar_scale);
+    const fVec vscale_bias(scale_bias);
 
     for (int64_t m = 0; m < M; ++m) {
       float* row = dst + m * ld_dst;
@@ -334,7 +348,7 @@ struct BrgemmPostOp<float, scale_mode, has_bias> {
       for (; d <= N - kVecSize; d += kVecSize) {
         fVec v = fVec::loadu(row + d);
         if constexpr (scale_mode == PostOpScale::PerChannel) {
-          v = v * fVec::loadu(scale + d);
+          v = v * (fVec::loadu(scale + d) * vscale_bias);
         } else if constexpr (scale_mode == PostOpScale::PerTensor) {
           v = v * vscale;
         }
@@ -346,7 +360,7 @@ struct BrgemmPostOp<float, scale_mode, has_bias> {
       for (; d < N; ++d) {
         float val = row[d];
         if constexpr (scale_mode == PostOpScale::PerChannel) {
-          val *= scale[d];
+          val *= scale[d] * scale_bias;
         } else if constexpr (scale_mode == PostOpScale::PerTensor) {
           val *= scalar_scale;
         }
@@ -372,7 +386,8 @@ inline void brgemm_with_post_op(
     int64_t K,
     int64_t lda,
     int64_t ldb,
-    int64_t ldc) {
+    int64_t ldc,
+    float scale_bias = 1.0f) {
   constexpr int64_t BLOCK_N = block_size_n();
   float* acc = nullptr;
   int64_t ld_acc = BLOCK_N;
@@ -383,11 +398,107 @@ inline void brgemm_with_post_op(
     acc = Ctmp;
   }
   at::native::cpublas::brgemm(M, N, K, lda, ldb, ld_acc, /* add_C */ false, A, B, acc);
-  BrgemmPostOp<out_t, scale_mode, has_bias>::apply(C, acc, scale, bias, M, N, ldc, ld_acc);
+  BrgemmPostOp<out_t, scale_mode, has_bias>::apply(C, acc, scale, bias, M, N, ldc, ld_acc, scale_bias);
+}
+
+// Choose K-split factor for skinny/small-M linear kernels (weight_packed_linear and linear_bf16_fp32_cpu).
+template <typename weight_t>
+inline int64_t choose_splitk_splits(int64_t M, int64_t N, int64_t K) {
+  if constexpr (std::is_same_v<weight_t, at::Half>) {
+    return 1;
+  }
+  constexpr int64_t kBlockM = std::is_same_v<weight_t, float> ? 4 : block_size_m();
+  constexpr int64_t kBlockN = block_size_n();
+  constexpr int64_t kMinKPerSplit = 4 * TILE_K;  // 128 elements
+  constexpr int64_t kTinyWeightElems = std::is_same_v<weight_t, float> ? 16384 : 32768;
+  // Skip Split-K (and OpenMP via parallel_2d(1, 1)) for tiny weights where fork/join dominates.
+  if (M <= 4 && N * K <= kTinyWeightElems) {
+    return 1;
+  }
+  const int64_t num_threads = at::get_num_threads();
+  const int64_t mn_tasks = div_up(M, kBlockM) * div_up(N, kBlockN);
+  if (num_threads <= 1 || mn_tasks >= num_threads || K < 2 * kMinKPerSplit) {
+    return 1;
+  }
+  const int64_t target_splits = num_threads / mn_tasks;
+  const int64_t max_k_splits = K / kMinKPerSplit;
+  return std::min(target_splits, max_k_splits);
+}
+
+// Reduce k_splits FP32 partial tiles [k_splits, tile_m, BLOCK_N] into out [mb_size, nb_size] with optional bias.
+template <typename out_t, bool has_bias>
+inline void reduce_splitk_tile(
+    out_t* __restrict__ out,
+    const float* __restrict__ tile_partials,
+    const float* __restrict__ bias,
+    int64_t mb_size,
+    int64_t nb_size,
+    int64_t k_splits,
+    int64_t tile_m,
+    int64_t out_strideM) {
+  constexpr int64_t BLOCK_N = block_size_n();
+  const int64_t split_stride = tile_m * BLOCK_N;
+#if defined(CPU_CAPABILITY_AVX512)
+  for (int64_t m = 0; m < mb_size; ++m) {
+    out_t* out_row = out + m * out_strideM;
+    const float* base_row = tile_partials + m * BLOCK_N;
+    int64_t n = 0;
+    for (; n <= nb_size - 16; n += 16) {
+      __m512 acc = has_bias ? _mm512_loadu_ps(bias + n) : _mm512_setzero_ps();
+      for (int64_t ks = 0; ks < k_splits; ++ks) {
+        acc = _mm512_add_ps(acc, _mm512_loadu_ps(base_row + ks * split_stride + n));
+      }
+      if constexpr (std::is_same_v<out_t, float>) {
+        _mm512_storeu_ps(out_row + n, acc);
+      } else if constexpr (std::is_same_v<out_t, at::BFloat16>) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_row + n), (__m256i)(_mm512_cvtneps_pbh(acc)));
+      } else {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_row + n), _mm512_cvtps_ph(acc, _MM_FROUND_TO_NEAREST_INT));
+      }
+    }
+    if (n < nb_size) {
+      const __mmask16 mask = static_cast<__mmask16>((1U << (nb_size - n)) - 1);
+      __m512 acc = has_bias ? _mm512_maskz_loadu_ps(mask, bias + n) : _mm512_setzero_ps();
+      for (int64_t ks = 0; ks < k_splits; ++ks) {
+        acc = _mm512_add_ps(acc, _mm512_maskz_loadu_ps(mask, base_row + ks * split_stride + n));
+      }
+      if constexpr (std::is_same_v<out_t, float>) {
+        _mm512_mask_storeu_ps(out_row + n, mask, acc);
+      } else if constexpr (std::is_same_v<out_t, at::BFloat16>) {
+        _mm256_mask_storeu_epi16(reinterpret_cast<__m256i*>(out_row + n), mask, (__m256i)(_mm512_cvtneps_pbh(acc)));
+      } else {
+        _mm256_mask_storeu_epi16(
+            reinterpret_cast<__m256i*>(out_row + n), mask, _mm512_cvtps_ph(acc, _MM_FROUND_TO_NEAREST_INT));
+      }
+    }
+  }
+#else
+  for (int64_t m = 0; m < mb_size; ++m) {
+    out_t* out_row = out + m * out_strideM;
+    const float* base_row = tile_partials + m * BLOCK_N;
+    for (int64_t n = 0; n < nb_size; ++n) {
+      float acc = has_bias ? bias[n] : 0.f;
+      for (int64_t ks = 0; ks < k_splits; ++ks) {
+        acc += base_row[ks * split_stride + n];
+      }
+      out_row[n] = static_cast<out_t>(acc);
+    }
+  }
+#endif
 }
 
 // pack weight to vnni format
 at::Tensor convert_weight_packed(at::Tensor& weight);
+
+at::Tensor weight_packed_linear(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    const std::optional<at::Tensor>& bias,
+    bool is_vnni,
+    std::optional<at::ScalarType> out_dtype = std::nullopt);
+
+at::Tensor
+linear_bf16_fp32_cpu(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at::Tensor>& bias = std::nullopt);
 
 // pack mxfp4 e8m0 scales for w4a16
 at::Tensor convert_scale_packed(at::Tensor& scale);
@@ -591,7 +702,9 @@ void shared_expert_fp8_kernel_impl(
     float routed_scaling_factor,
     int64_t M,
     int64_t N,
-    int64_t K);
+    int64_t K,
+    bool has_limit,
+    float limit);
 
 // tinygemm interface
 template <typename scalar_t>

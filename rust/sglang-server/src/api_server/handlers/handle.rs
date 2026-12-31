@@ -29,7 +29,8 @@ use super::frontend_state::FrontendState;
 use super::generate::{Cancellation, Generation, Generations};
 use crate::api_server::core::fanout::{ControlTarget, RankId};
 use crate::api_server::core::{
-    AbortHook, CoreError, DrainEnd, DrainState, FrontendMetrics, GenerateValidator, RequestLog,
+    AbortHook, CoreError, DrainEnd, DrainState, FrontendMetrics, GenerateValidator,
+    RequestLogControl,
 };
 
 /// How long the listeners keep open connections after a drain's requests
@@ -50,8 +51,8 @@ pub(crate) struct CoreConfig {
     pub(crate) metadata: CoreMetadata,
     /// Request metrics, when `--enable-metrics` is on.
     pub(crate) metrics: Option<Arc<FrontendMetrics>>,
-    /// Request logging and crash-dump recording, when either is on.
-    pub(crate) request_log: Option<Arc<RequestLog>>,
+    /// Request logging, crash-dump recording and request dumps.
+    pub(crate) request_log: Option<Arc<RequestLogControl>>,
     /// The targets answering for the DP ranks this process does not host,
     /// which every multi-rank control operation fans out to alongside the
     /// local scheduler (see [`fanout`]). Empty means this process answers
@@ -193,7 +194,7 @@ pub(super) struct CoreInner {
     pub(super) instance_id: String,
     pub(super) generations: Generations,
     pub(super) metrics: Option<Arc<FrontendMetrics>>,
-    pub(super) request_log: Option<Arc<RequestLog>>,
+    pub(super) request_log: Option<Arc<RequestLogControl>>,
     /// The DP rank the local scheduler answers for, and the targets for the rest.
     pub(super) dp_rank: RankId,
     pub(super) peer_endpoints: Vec<Arc<dyn ControlTarget>>,
@@ -237,6 +238,7 @@ impl CoreHandle {
                 mm_processor: SetOnce::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
                 generations: Generations::default(),
+                frontend: FrontendState::new(&metadata, config.metrics.clone()),
                 metrics: config.metrics,
                 request_log: config.request_log,
                 dp_rank,
@@ -246,7 +248,6 @@ impl CoreHandle {
                 drain: Arc::default(),
                 graceful_close_timeout: OnceLock::new(),
                 peer_abort_permits: tokio::sync::Semaphore::new(PEER_ABORT_MAX_IN_FLIGHT),
-                frontend: FrontendState::new(&metadata),
                 metadata,
                 pushed: OnceLock::new(),
             }),
@@ -347,6 +348,21 @@ impl CoreHandle {
         self.inner.metrics.as_ref()
     }
 
+    /// The DP rank the local scheduler answers for.
+    pub(crate) fn dp_rank(&self) -> RankId {
+        self.inner.dp_rank
+    }
+
+    /// The control peers that answer only for ranks in `ranks`.
+    pub(crate) fn peers_among(&self, ranks: &[RankId]) -> Vec<Arc<dyn ControlTarget>> {
+        self.inner
+            .peer_endpoints
+            .iter()
+            .filter(|peer| peer.ranks().iter().all(|rank| ranks.contains(rank)))
+            .cloned()
+            .collect()
+    }
+
     /// Record successful completion of the startup warmup. The state is
     /// shared by every transport.
     pub(crate) fn mark_ready(&self) {
@@ -399,6 +415,11 @@ impl CoreHandle {
 
     pub(crate) fn is_draining(&self) -> bool {
         self.inner.drain.is_draining()
+    }
+
+    /// Resolve once a drain has begun (see [`CoreHandle::begin_drain`]).
+    pub(crate) async fn drain_began(&self) {
+        self.inner.drain.began().await;
     }
 
     /// Whether the drain was begun forced (see [`DrainState::is_forced`]).

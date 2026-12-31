@@ -137,6 +137,14 @@ pub(super) fn generate_stream(
                         acc.append_delta(&delta);
                         terminal = Some(delta);
                     }
+                    CoreEvent::PrefillStarted if !options.with_index => {
+                        yield Ok(api::GenerateStreamItem {
+                            item: Some(api::generate_stream_item::Item::PrefillStarted(
+                                api::PrefillStarted {},
+                            )),
+                        });
+                    }
+                    CoreEvent::PrefillStarted => {}
                     CoreEvent::Failed(error) => failed = Some(error),
                 }
             }
