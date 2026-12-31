@@ -39,6 +39,7 @@ from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
+    BaseReq,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BlockReqInput,
@@ -55,6 +56,7 @@ from sglang.srt.managers.io_struct import (
     sock_send,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
+from sglang.srt.managers.mm_utils import discard_shm_features
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
@@ -1007,11 +1009,15 @@ class DataParallelController:
 
     def _abort_undispatchable(self, recv_req, message: str) -> None:
         """Fail the request back to the tokenizer; dropped, its client waits forever."""
+        discard_shm_features(recv_req)
         rid = getattr(recv_req, "rid", None)
         if not rid or self.send_to_tokenizer is None:
             return
+        abort = AbortReq(rid=rid, abort_message=message)
+        if isinstance(recv_req, BaseReq):
+            abort.http_worker_ipc = recv_req.http_worker_ipc
         try:
-            sock_send(self.send_to_tokenizer, AbortReq(rid=rid, abort_message=message))
+            sock_send(self.send_to_tokenizer, abort)
         except Exception:
             logger.exception("[DPC] could not report rid=%s back to the tokenizer", rid)
 
@@ -1040,6 +1046,9 @@ class DataParallelController:
                     # Per-request, e.g. a retired-slot pin; other errors still raise.
                     logger.warning("[DPC] %s (%s)", exc, type(recv_req).__name__)
                     self._abort_undispatchable(recv_req, str(exc))
+                finally:
+                    # Drop decoded SHM mappings before the next poll.
+                    del recv_req
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):

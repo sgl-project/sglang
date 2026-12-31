@@ -56,11 +56,7 @@ from sglang.srt.multimodal.transport.paired_shm_cache import (
     get_mm_shm_receiver_cache,
     make_feature_cache_key,
 )
-from sglang.srt.runtime_context import (  # noqa: F401 - SHM tests patch get_serving.
-    get_disagg,
-    get_server_args,
-    get_serving,
-)
+from sglang.srt.runtime_context import get_disagg, get_server_args
 from sglang.srt.utils import (
     assert_int64_array,
     flatten_nested_list,
@@ -72,8 +68,6 @@ logger = logging.getLogger(__name__)
 
 _GPU_FEATURE_BUFFER: Optional[torch.Tensor] = None
 _BUFFER_OFFSET = 0
-
-_is_default_tensor_transport = None
 
 
 def init_feature_buffer(device):
@@ -1721,10 +1715,7 @@ class ShmPointerMMData:
 
 
 def _get_is_default_transport():
-    global _is_default_tensor_transport
-    if _is_default_tensor_transport is None:
-        _is_default_tensor_transport = determine_tensor_transport_mode() == "default"
-    return _is_default_tensor_transport
+    return determine_tensor_transport_mode() == "default"
 
 
 _ANY_SHM_HANDLE_TYPES = (ShmPointerMMData, CachedShmFeatureRef)

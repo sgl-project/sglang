@@ -2133,11 +2133,6 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
             with (
                 patch.object(io_struct, "_USE_PICKLE_IPC", pickle_ipc),
                 patch.object(mm_utils, "_get_is_default_transport", return_value=False),
-                patch.object(
-                    mm_utils,
-                    "get_serving",
-                    return_value=SimpleNamespace(skip_tokenizer_init=False),
-                ),
                 patch(
                     "sglang.srt.managers.tokenizer_manager._REQUEST_STATE_WAIT_TIMEOUT",
                     0.01,

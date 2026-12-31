@@ -615,10 +615,7 @@ class MultiTokenizerRouter:
                             )
                             for ipc_name in target_ipcs:
                                 self.socket_mapping.send_output(ipc_name, broadcast)
-            if self._shm_waiter_workers:
-                for req in tokenized_requests(recv_obj):
-                    self._shm_waiter_workers.pop(req.rid, None)
-            replay_rids = self._take_pending_aborts(recv_obj)
+            replay_rids = self._prepare_forward(recv_obj)
             forwarded = False
 
             def mark_forwarded():
@@ -633,19 +630,24 @@ class MultiTokenizerRouter:
                 finally:
                     if not forwarded:
                         discard_shm_features(recv_obj)
+            # Drop decoded SHM mappings before waiting for more work.
+            del recv_obj
             for rid in replay_rids:
                 # Same socket as the generate, so the scheduler sees it after.
                 logger.debug(f"Replaying an abort that preceded its generate. {rid=}")
                 await async_sock_send(self.send_to_scheduler, AbortReq(rid=rid))
 
-    def _take_pending_aborts(self, recv_obj) -> List[str]:
-        if not self.pending_aborts:
+    def _prepare_forward(self, recv_obj) -> List[str]:
+        """Retire SHM waiters and collect aborts to replay after forwarding."""
+        if not self._shm_waiter_workers and not self.pending_aborts:
             return []
-        return [
-            req.rid
-            for req in tokenized_requests(recv_obj)
-            if self.pending_aborts.consume(req.rid)
-        ]
+        replay_rids = []
+        for req in tokenized_requests(recv_obj):
+            if self._shm_waiter_workers:
+                self._shm_waiter_workers.pop(req.rid, None)
+            if self.pending_aborts.consume(req.rid):
+                replay_rids.append(req.rid)
+        return replay_rids
 
     async def handle_loop(self):
         """Backward path: detokenizer → route results to correct worker."""

@@ -29,16 +29,9 @@ class TestInlineMultimodalStorage(CustomTestCase):
         )
         return SimpleNamespace(mm_inputs=output_cls(mm_items=items))
 
-    def _prepare(self, req, use_shm=False, skip_tokenizer_init=False):
-        with (
-            patch.object(
-                mm_utils, "_get_is_default_transport", return_value=not use_shm
-            ),
-            patch.object(
-                mm_utils,
-                "get_serving",
-                return_value=SimpleNamespace(skip_tokenizer_init=skip_tokenizer_init),
-            ),
+    def _prepare(self, req, use_shm=False):
+        with patch.object(
+            mm_utils, "_get_is_default_transport", return_value=not use_shm
         ):
             return mm_utils.wrap_shm_features(req)
 
