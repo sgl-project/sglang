@@ -54,6 +54,7 @@ and attention coverage lives in ``test_page_sharded_dsa_attention.py``.
 import ctypes
 import gc
 import math
+import os
 import shutil
 import tempfile
 import threading
@@ -1910,6 +1911,7 @@ class TestShardedStorageAttach(CustomTestCase):
         cp_rank=0,
         cp_size=1,
         attn_tp_size=2,
+        file_storage_path=None,
     ):
         parallel = SimpleNamespace(
             tp_rank=cp_rank * attn_tp_size + rank,
@@ -1938,13 +1940,52 @@ class TestShardedStorageAttach(CustomTestCase):
                     hicache_storage_layer_partition=1,
                 ),
             ),
+            unittest.mock.patch.object(
+                cache_controller_module,
+                "get_serving",
+                return_value=SimpleNamespace(file_storage_path=file_storage_path),
+            ),
         ):
             controller.attach_storage_backend(
                 storage_backend=storage_backend,
                 prefetch_threshold=PS,
                 model_name="model",
-                storage_backend_extra_config=dict(extra_config or {}),
+                storage_backend_extra_config=extra_config,
             )
+
+    def test_reattach_uses_the_current_file_storage_path(self):
+        """The launch flag reaches a runtime attach without sticking to the caller's config."""
+        env = "SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR"
+        for backend in ("file", "fast_file"):
+            with (
+                self.subTest(backend=backend),
+                tempfile.TemporaryDirectory() as root,
+                unittest.mock.patch.dict(os.environ),
+            ):
+                os.environ.pop(env, None)
+                controller = self._controller(0, layout="page_first", sharded=False)
+                extra_config = {"tp_lcm_size": 4}
+
+                def attached_path(flag, extra_config):
+                    self._attach(
+                        controller,
+                        storage_backend=backend,
+                        key_scheme="rank-suffix",
+                        extra_config=extra_config,
+                        file_storage_path=f"{root}/{flag}",
+                    )
+                    path = controller.storage_backend.file_path
+                    controller.detach_storage_backend()
+                    return path
+
+                for flag in ("first", "second"):
+                    path = attached_path(flag, extra_config)
+                    self.assertTrue(path.startswith(f"{root}/{flag}"), path)
+                self.assertEqual(extra_config, {"tp_lcm_size": 4})
+
+                explicit = {"file_storage_path": f"{root}/explicit"}
+                path = attached_path("flag", explicit)
+                self.assertTrue(path.startswith(f"{root}/explicit"), path)
 
     def test_attach_rejects_unsupported_storage_before_creating_a_backend(self):
         for backend, mode, layout, key_scheme, error, message in (

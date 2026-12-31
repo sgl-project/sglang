@@ -1336,7 +1336,19 @@ class MqaAttentionBase(nn.Module):
             assert not getattr(meta, "q_pad_captured", False), (
                 "the padded query buffer grew after a CUDA graph captured it"
             )
-            buf = x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
+            pool = getattr(meta, "q_pad_pool", None)
+            if pool is None:
+                buf = x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
+            else:
+                # Keep prior buffers alive so captured CUDA graphs stay valid.
+                buffers = pool.setdefault(
+                    (kernel_num_heads, self.head_dim, x.dtype, x.device), []
+                )
+                if not buffers or buffers[-1].shape[0] < x.shape[0]:
+                    buffers.append(
+                        x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
+                    )
+                buf = buffers[-1][: x.shape[0]]
             if meta is not None:
                 try:
                     meta.q_pad_buffer = buf
@@ -5824,7 +5836,9 @@ class DeepseekV4ForCausalLM(
 
         # The only deployments whose fused-collective gates can fire; registration
         # must happen eagerly here, before graph capture.
-        if get_platform().is_blackwell and mhc.fused_mhc_tp_ok(get_parallel().tp_size):
+        if (
+            get_platform().is_blackwell or get_platform().is_sm90
+        ) and mhc.fused_mhc_tp_ok(get_parallel().tp_size):
             from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                 register_fused_all_reduce_comm,
             )
