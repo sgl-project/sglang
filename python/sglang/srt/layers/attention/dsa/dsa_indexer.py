@@ -3815,6 +3815,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             metadata=metadata,
             return_indices=return_indices,
         )
+        if (
+            topk_result is not None
+            and not forward_batch.forward_mode.is_extend_without_speculative()
+            and topk_result.shape[0] < x.shape[0]
+        ):
+            topk_result = torch.nn.functional.pad(
+                topk_result, (0, 0, 0, x.shape[0] - topk_result.shape[0]), value=-1
+            )
         return _broadcast_indexer_topk_from_rank0(topk_result)
 
     def _forward_mlu_indexer(
@@ -3835,7 +3843,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         """
         is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
         meta = metadata.attn_metadata
-        active_token_count = meta.query_len_sum if is_prefill else q_lora.shape[0]
+        active_token_count = meta.get_active_token_count(
+            q_lora.shape[0], is_prefill=is_prefill
+        )
         if meta.indexer_positions is None:
             meta.indexer_positions = (
                 positions[:active_token_count].to(torch.int32).contiguous()

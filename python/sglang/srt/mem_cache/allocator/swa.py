@@ -125,6 +125,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.free_group = None
         self.swa_free_group = []
         self.swa_page_ids_group = []
+        self.swa_rep_group = []
+        self._defer_swa_mapping = False
 
         self._kvcache = kvcache
 
@@ -318,6 +320,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor):
         assert self._kvcache.full_to_swa_index_mapping is not None
+        if getattr(self, "swa_rep_group", None):
+            self._flush_swa_rep_group()
         return self._kvcache.translate_loc_from_full_to_swa(kv_indices)
 
     def id_spaces(self) -> Dict[str, IdSpace]:
@@ -501,6 +505,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         req_to_token_write: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ):
         assert self.page_size > 1
+        if getattr(self, "swa_rep_group", None):
+            self._flush_swa_rep_group()
         if req_to_token_write is not None:
             return self.full_attn_allocator.alloc_decode(
                 seq_lens,
@@ -554,6 +560,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     ) -> None:
         if full_indices.numel() == 0:
             return
+        if getattr(self, "swa_rep_group", None):
+            self._flush_swa_rep_group()
         assert full_indices.numel() == swa_indices.numel()
         full_indices = full_indices.to(torch.int64)
         swa_indices = swa_indices.to(self.full_to_swa_index_mapping.dtype)
@@ -562,6 +570,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def clear_full_to_swa_mapping(self, full_indices: torch.Tensor) -> None:
         if full_indices.numel() == 0:
             return
+        if getattr(self, "swa_rep_group", None):
+            self._flush_swa_rep_group()
         full_indices = full_indices.to(torch.int64)
         if _is_npu:
             # NPU: aclnnIndexFill is unoptimized; direct assignment avoids the overhead.
@@ -582,6 +592,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self._free_swa_pages(free_index, start_pos=0)
             return
 
+        if getattr(self, "swa_rep_group", None):
+            self._flush_swa_rep_group()
         # The expansion gathers slots this caller never allocated, which read as
         # the padding slot; `_release_swa` filters them once per group.
         mapping_indices = self._expand_to_full_pages(free_index)
@@ -604,10 +616,44 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
         self._free_swa_pages(free_index, start_pos=start_pos)
 
+    def _flush_swa_rep_group(self) -> None:
+        reps = getattr(self, "swa_rep_group", None)
+        if not reps:
+            return
+        self.swa_rep_group = []
+        all_reps = reps[0] if len(reps) == 1 else torch.cat(reps)
+        # torch_npu's transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu.
+        if not _is_npu and all_reps.is_cuda:
+            swa_pages = self._free_swa_pages_cuda(all_reps)
+        else:
+            swa_pages = self._free_swa_pages_none_cuda(all_reps)
+
+        if self._swa_req_ring:
+            return
+
+        if self.free_group is not None:
+            self.swa_page_ids_group.append(swa_pages)
+            return
+
+        self.swa_attn_allocator.free_page_ids(swa_pages)
+        assert self.swa_attn_allocator.available_size() <= self.swa_attn_allocator.size
+
     def _free_swa_pages(self, free_index: torch.Tensor, start_pos: int):
         ps = self.page_size
         assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"
         full_page_representatives = free_index[::ps]
+        if (
+            self.free_group is not None
+            and getattr(self, "_defer_swa_mapping", False)
+            and not self._swa_req_ring
+        ):
+            # Opt-in batching for callers whose row views stay immutable until
+            # free_group_end() (e.g. maybe_evict_swa / decode request release):
+            # collapse K segment frees into one get_and_clear_swa_pages launch.
+            if not hasattr(self, "swa_rep_group"):
+                self.swa_rep_group = []
+            self.swa_rep_group.append(full_page_representatives)
+            return
         # torch_npu's transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu.
         if not _is_npu and free_index.is_cuda:
             swa_pages = self._free_swa_pages_cuda(full_page_representatives)
@@ -685,6 +731,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if free_index.numel() == 0:
             return
 
+        if getattr(self, "swa_rep_group", None):
+            self._flush_swa_rep_group()
         # Checked at enqueue: a cache action later in this group may pair the
         # slot again, and that new peer is not this call's to judge.
         expect(
@@ -708,6 +756,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def free_full_segment(self, free_index: torch.Tensor, *, start_pos: int):
         if free_index.numel() == 0:
             return
+        if getattr(self, "swa_rep_group", None):
+            self._flush_swa_rep_group()
         expect(
             _SWA_PEER_RELEASED,
             self.full_to_swa_index_mapping[free_index] == 0,
@@ -715,20 +765,30 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         )
         self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
 
-    def free_group_begin(self):
+    def free_group_begin(self, *, defer_swa_mapping: bool = False):
         super().free_group_begin()
         self.swa_free_group = []
         self.swa_page_ids_group = []
+        self.swa_rep_group = []
+        self._defer_swa_mapping = defer_swa_mapping
         # No full-side pile here: the full allocator's own group defers those.
         self.full_attn_allocator.free_group_begin()
 
     def free_group_end(self):
+        if getattr(self, "swa_rep_group", None):
+            self._flush_swa_rep_group()
+        self._defer_swa_mapping = False
         super().free_group_end()
         if self.swa_page_ids_group:
             swa_page_ids_group = self.swa_page_ids_group
             self.swa_page_ids_group = []
             if not self._swa_req_ring:
-                self.swa_attn_allocator.free_page_ids(torch.cat(swa_page_ids_group))
+                all_pages = (
+                    swa_page_ids_group[0]
+                    if len(swa_page_ids_group) == 1
+                    else torch.cat(swa_page_ids_group)
+                )
+                self.swa_attn_allocator.free_page_ids(all_pages)
         if self.swa_free_group:
             swa_free_group = self.swa_free_group
             self.swa_free_group = []
@@ -780,6 +840,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.free_group = None
         self.swa_free_group = []
         self.swa_page_ids_group = []
+        self.swa_rep_group = []
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         return self._kvcache.get_cpu_copy(
