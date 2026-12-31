@@ -28,10 +28,6 @@ class ProcessRole(str, enum.Enum):
     WEIGHT_DAEMON = "weight_daemon"
 
 
-# A nested marker can also contribute to its enclosing resource.
-RESOURCE_OWNERS = (Stage.WEIGHTS, Stage.POOLS, Stage.BACKENDS, Stage.GRAPHS)
-
-
 class Level(str, enum.Enum):
     """Update intensity, lightest first."""
 
