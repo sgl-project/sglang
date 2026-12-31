@@ -152,8 +152,7 @@ SGL_DEVICE float unpack_ue8m0(uint32_t word, uint32_t kb) {
 }
 
 SGL_DEVICE void st_async_f32x4(uint32_t addr, const float4& v, uint32_t bar) {
-  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [%0], {%1, %2, %3, %4}, [%5];"
-               ::"r"(addr),
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [%0], {%1, %2, %3, %4}, [%5];" ::"r"(addr),
                "f"(v.x),
                "f"(v.y),
                "f"(v.z),
@@ -166,8 +165,7 @@ SGL_DEVICE void mbar_wait_parity_acquire_cta(uint64_t* bar, uint32_t parity) {
   asm volatile(
       "{\n\t.reg .pred p;\n\t"
       "WAIT_%=: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
-      "@!p bra WAIT_%=;\n\t}\n"
-      ::"r"(device::ptx::to_shared(bar)),
+      "@!p bra WAIT_%=;\n\t}\n" ::"r"(device::ptx::to_shared(bar)),
       "r"(parity)
       : "memory");
 }
@@ -201,8 +199,7 @@ __global__ __launch_bounds__(kWarps * 32, kMinCtas) __cluster_dims__(kSplit, 1, 
   extern __shared__ __align__(16) char smem[];
   float (*partial)[kOutputs] = reinterpret_cast<float (*)[kOutputs]>(smem);
   // Placed after partial[kWarps + kSplit - 1] when kSplit > 1 so kSplit == 1 pays zero extra smem.
-  uint64_t* cluster_bar =
-      reinterpret_cast<uint64_t*>(smem + (kWarps + (kSplit - 1u)) * kOutputs * sizeof(float));
+  uint64_t* cluster_bar = reinterpret_cast<uint64_t*>(smem + (kWarps + (kSplit - 1u)) * kOutputs * sizeof(float));
 
   const uint32_t warp = threadIdx.x >> 5;
   const uint32_t lane = threadIdx.x & 31;
