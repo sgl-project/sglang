@@ -1343,7 +1343,7 @@ class TestPrepareServerArgs(CustomTestCase):
             ):
                 resolve("fp8", meta, device="cpu" if arch == "cpu" else "cuda")
 
-    def test_glm5_next_draft_moe(self):
+    def test_builtin_bf16_nextn_draft_moe(self):
         """BF16 NextN must accept one-sided dispatch without overriding the target."""
         from sglang.srt.arg_groups.overrides import (
             _speculative_moe_runner_default,
@@ -1360,14 +1360,26 @@ class TestPrepareServerArgs(CustomTestCase):
             moe_a2a_backend=a2a,
             speculative_algorithm="EAGLE",
         )
+        deepseek = "DeepseekV3ForCausalLM"
         for changes, expected in (
             ({}, trtllm),
+            (dict(architecture=deepseek), trtllm),
             (
-                dict(speculative_algorithm="NEXTN", speculative_moe_a2a_backend=a2a),
+                dict(
+                    architecture="DeepseekV32ForCausalLM",
+                    speculative_algorithm="NEXTN",
+                    speculative_moe_a2a_backend=a2a,
+                ),
                 trtllm,
             ),
+            (dict(architecture=deepseek, is_sm100=False), cutedsl),
+            (dict(architecture=deepseek, model_dtype=torch.float16), cutedsl),
+            (dict(architecture="GlmMoeDsaForCausalLM"), cutedsl),
             (dict(speculative_draft_model_quantization="unquant"), trtllm),
-            (dict(speculative_moe_runner_backend="auto"), "auto"),
+            (
+                dict(architecture=deepseek, speculative_moe_runner_backend="auto"),
+                "auto",
+            ),
             (dict(speculative_moe_a2a_backend="none"), cutedsl),
             (dict(moe_a2a_backend="none"), cutedsl),
             (dict(speculative_draft_model_path="external"), cutedsl),
@@ -1375,12 +1387,17 @@ class TestPrepareServerArgs(CustomTestCase):
             (dict(quantization="fp8"), cutedsl),
             (dict(speculative_draft_model_quantization="fp8"), cutedsl),
         ):
-            with self.subTest(**changes), override_platform(is_sm100=True):
-                args = ServerArgs(**(defaults | changes))
+            kwargs = defaults | changes
+            architecture = kwargs.pop(
+                "architecture", "Glm5NextForConditionalGeneration"
+            )
+            is_sm100 = kwargs.pop("is_sm100", True)
+            model_dtype = kwargs.pop("model_dtype", torch.bfloat16)
+            with self.subTest(**changes), override_platform(is_sm100=is_sm100):
+                args = ServerArgs(**kwargs)
                 args._model_config = SimpleNamespace(
-                    hf_config=SimpleNamespace(
-                        architectures=["Glm5NextForConditionalGeneration"]
-                    )
+                    dtype=model_dtype,
+                    hf_config=SimpleNamespace(architectures=[architecture]),
                 )
                 handle_missing_default_values(args)
                 run_post_process_pass(args, _speculative_moe_runner_default)

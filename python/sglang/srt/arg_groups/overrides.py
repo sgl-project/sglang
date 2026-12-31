@@ -2581,6 +2581,22 @@ def _pipeline_parallel_overlap_disable(view: Any) -> dict:
     return {}
 
 
+def _builtin_draft_has_bf16_experts(view: Any, algorithm: str) -> bool:
+    import torch
+
+    from sglang.srt.configs.draft_model_config import (
+        modelopt_fp4_draft_experts_are_unquantized,
+    )
+
+    model_config = model_config_of(view)
+    return (
+        model_config.dtype == torch.bfloat16
+        and modelopt_fp4_draft_experts_are_unquantized(
+            model_config.hf_config.architectures[0], algorithm
+        )
+    )
+
+
 @register_post_process
 def _speculative_moe_runner_default(view: Any) -> dict:
     """Default the speculative (draft) MoE runner backend to the resolved
@@ -2603,12 +2619,13 @@ def _speculative_moe_runner_default(view: Any) -> dict:
 
     if view.speculative_moe_runner_backend is None:
         default = view.moe_runner_backend
+        algorithm = (view.speculative_algorithm or "").upper()
         if default == "flashinfer_megamoe":
             default = "flashinfer_trtllm"
         elif (
             default == "flashinfer_cutedsl"
             and _effective_draft_a2a_backend(view) == "flashinfer_nvlink_one_sided"
-            and (view.speculative_algorithm or "").upper() in ("EAGLE", "NEXTN")
+            and algorithm in ("EAGLE", "NEXTN")
             and view.speculative_draft_model_path in (None, view.model_path)
             and view.quantization == "modelopt_fp4"
             and (
@@ -2616,8 +2633,7 @@ def _speculative_moe_runner_default(view: Any) -> dict:
                 or view.speculative_draft_model_quantization is None
             )
             and get_platform().is_sm100
-            and model_config_of(view).hf_config.architectures[0]
-            == "Glm5NextForConditionalGeneration"
+            and _builtin_draft_has_bf16_experts(view, algorithm)
         ):
             # The NVFP4 checkpoint's BF16 NextN experts need a runner that
             # accepts one-sided FlashInfer dispatch without quantized weights.
