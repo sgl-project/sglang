@@ -191,6 +191,56 @@ class TestSanaVideo2(unittest.TestCase):
         torch.testing.assert_close(fast, reference, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(restored, reference, rtol=0, atol=0)
 
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.version.cuda is not None,
+        "the fused RMSNorm path is enabled only on CUDA builds",
+    )
+    def test_fused_rmsnorm_is_bit_exact(self):
+        from unittest import mock
+
+        from sglang.kernels.ops.diffusion import BitExactFusionGate
+        from sglang.multimodal_gen.runtime.models.dits import sana_video2 as m
+
+        torch.manual_seed(21)
+        x = torch.randn(2, 32, 2560, device="cuda", dtype=torch.bfloat16)
+        gate = BitExactFusionGate("test SANA-Video 2.0 RMSNorm", per_signature=True)
+        for weight_dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(weight_dtype=weight_dtype):
+                norm = m._VideoRMSNorm(2560, eps=1e-5).to(device="cuda")
+                norm.weight.data = norm.weight.data.to(weight_dtype)
+                with (
+                    mock.patch.object(m, "_SANA_VIDEO2_RMSNORM", gate),
+                    torch.no_grad(),
+                ):
+                    x32 = x.float()
+                    rstd = x32.pow(2).mean(-1, keepdim=True).add(1e-5).rsqrt()
+                    expected = (x32 * rstd * norm.weight.float()).to(x.dtype)
+                    actual = norm(x)
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                self.assertTrue(gate.verified and not gate.disabled)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.version.cuda is not None,
+        "the fused SiLU-mul path is enabled only on CUDA builds",
+    )
+    def test_swiglu_fused_path_is_bit_exact(self):
+        from unittest import mock
+
+        from sglang.kernels.ops.diffusion import BitExactFusionGate
+        from sglang.multimodal_gen.runtime.models.dits import sana_video2 as m
+
+        torch.manual_seed(18)
+        mlp = m.SwiGLU(64, 256).to(device="cuda", dtype=torch.bfloat16).eval()
+        x = torch.randn(2, 5, 64, device="cuda", dtype=torch.bfloat16)
+        gate = BitExactFusionGate("test SANA-Video 2.0 SiLU-mul", per_signature=True)
+        with mock.patch.object(m, "_SWIGLU_FUSION", gate), torch.no_grad():
+            expected = mlp.down_proj(
+                torch.nn.functional.silu(mlp.gate_proj(x)) * mlp.up_proj(x)
+            )
+            actual = mlp(x)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        self.assertTrue(gate.verified and not gate.disabled)
+
     def test_official_checkpoint_names_and_output_sign(self):
         torch.manual_seed(17)
         model = self.small_model()

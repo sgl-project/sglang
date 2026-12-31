@@ -636,3 +636,82 @@ def rmsnorm_cast_before_weight_scale_bitexact(
             enable_fp_fusion=False,
         )
     return out
+
+
+@triton.jit
+def _ordered_norm_cast_after_weight_kernel(
+    X,
+    Weight,
+    Out,
+    M,
+    DIM: tl.constexpr,
+    ROWS: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    rstd = _ordered_rstd(X, M, DIM, ROWS, EPS=EPS)
+    in_bounds = rows < M
+    for chunk in tl.static_range(DIM // 128):
+        cols = chunk * 128 + tl.arange(0, 128)
+        offsets = rows[:, None] * DIM + cols[None, :]
+        x = tl.load(X + offsets, in_bounds[:, None], 0).to(tl.float32)
+        weight = tl.load(Weight + cols).to(tl.float32)
+        result = mul_rn_f32(mul_rn_f32(x, rstd[:, None]), weight[None, :])
+        tl.store(Out + offsets, result, in_bounds[:, None])
+
+
+def _valid_rmsnorm_cast_after_weight(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> bool:
+    return (
+        is_cuda()
+        and x.is_cuda
+        and weight.is_cuda
+        and x.device == weight.device
+        and x.dtype == torch.bfloat16
+        and weight.dtype in (torch.bfloat16, torch.float32)
+        and x.ndim == 3
+        and x.shape[-1] == 2560
+        and weight.shape == (2560,)
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.numel() >= 16 * 2560
+        and x.numel() < 2**29
+        and eps in (1e-6, 1e-5)
+    )
+
+
+@register_custom_op(
+    op_name="rmsnorm_cast_after_weight_bitexact",
+    mutates_args=[],
+    fake_impl=_fake_rmsnorm_cast_before_weight,
+)
+@replay_launches
+def rmsnorm_cast_after_weight_bitexact(
+    x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
+) -> torch.Tensor:
+    """Match ``(x.float() * rsqrt(mean(x.float()**2) + eps) * w.float()).bf16()``.
+
+    SANA-Video 2.0 rounds only after the weight multiply, so the ordered
+    mean-square reduction and both FP32 multiplies run in a single pass.
+    """
+    if not _valid_rmsnorm_cast_after_weight(x, weight, eps):
+        raise ValueError(
+            "RMSNorm requires contiguous CUDA BF16 activations of width 2560 "
+            "and a BF16 or FP32 weight, with eps=1e-6 or eps=1e-5."
+        )
+    with torch.cuda.device(x.device):
+        out = torch.empty_like(x)
+        rows = x.numel() // 2560
+        _ordered_norm_cast_after_weight_kernel[(triton.cdiv(rows, 4),)](
+            x,
+            weight,
+            out,
+            rows,
+            2560,
+            4,
+            eps,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return out
