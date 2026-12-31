@@ -4659,6 +4659,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.served_model_name = model_path
         self.model_path = model_path
         self.record_config_updates("tokenizer.update_weights", load_format=load_format)
+        if transport := self.live_update_transport:
+            transport.disk_source = (model_path, load_format)
 
     async def _wait_for_model_update_from_disk(
         self, obj: UpdateWeightFromDiskReqInput
@@ -6728,6 +6730,11 @@ class SignalHandler:
         self.tokenizer_manager.gracefully_exit = True
 
     def running_phase_sigquit_handler(self, signum=None, frame=None):
+        if self.tokenizer_manager._live_update_teardown_active:
+            logger.info(
+                "Ignoring SIGQUIT from retiring worker during live-update warm restart teardown"
+            )
+            return
         logger.error(
             f"SIGQUIT received. {signum=}, {frame=}. It usually means one child failed."
         )

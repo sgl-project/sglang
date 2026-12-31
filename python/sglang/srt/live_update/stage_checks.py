@@ -11,15 +11,16 @@ import ast
 from pathlib import Path
 from typing import Iterator, Mapping, Optional, Sequence
 
-from sglang.srt.live_update.plan import STAGE_LEVEL, Level
-from sglang.srt.live_update.recorder import (
+from sglang.srt.live_update.lifecycle import (
     FORWARD_MARKER,
     LOAD_MODEL_UTILS,
     LOADER,
     RUNNER,
     SCHED,
+    STAGE_LEVEL,
     STAGE_MARKERS,
     WORKER_MARKER,
+    Level,
     Stage,
 )
 
@@ -223,8 +224,8 @@ def check_stage_markers(
                 f"{key[0]}::{key[1]} must be marked {expected}, "
                 f"got {actual if actual is not None else 'no marker'}"
             )
-    if check_worker and STAGE_LEVEL.get(Stage.WEIGHTS) != Level.WEIGHT:
-        errors.append("Stage.WEIGHTS must require Level.WEIGHT")
+    if check_worker and STAGE_LEVEL.get(Stage.WEIGHTS) != Level.WARM_RESTART:
+        errors.append("Stage.WEIGHTS must require Level.WARM_RESTART")
 
     for rel_path, pattern in all_specs:
         fp = root / rel_path

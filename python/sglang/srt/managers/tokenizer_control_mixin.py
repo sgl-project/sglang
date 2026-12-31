@@ -112,6 +112,7 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
     is_control_broadcast_local,
+    live_update_enabled_of,
 )
 from sglang.srt.utils import (
     get_bool_env_var,
@@ -121,6 +122,7 @@ from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
 if TYPE_CHECKING:
+    from sglang.srt.live_update.manager import LiveUpdateReqInput, LiveUpdateReqOutput
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
@@ -226,6 +228,13 @@ class TokenizerControlMixin:
     profile, internal state, etc.) -- everything that talks to the scheduler via
     FanOutCommunicator, as opposed to data-plane inference requests multiplexed by rid.
     """
+
+    live_update_manager: Any | None = None
+    live_update_admission: Any | None = None
+    live_update_startup_error = ""
+    live_update_transport = None
+    _live_update_teardown_active = False
+    _live_update_post_warmup = None
 
     def init_communicators(self: TokenizerManager):
         dispatch_pairs = []
@@ -1140,6 +1149,36 @@ class TokenizerControlMixin:
             safe_to_restore=safe_to_restore,
         )
 
+    def get_live_update_status(self: TokenizerManager) -> dict[str, Any]:
+        from sglang.srt.live_update.manager import LiveUpdateStatus
+
+        if self.live_update_manager is not None:
+            return msgspec_to_builtins(self.live_update_manager.status())
+        return msgspec_to_builtins(
+            LiveUpdateStatus(
+                tree_digest="",
+                enabled=True,
+                ready=False,
+                last_error=self.live_update_startup_error,
+            )
+        )
+
+    async def live_update(
+        self: TokenizerManager,
+        obj: LiveUpdateReqInput,
+        request: fastapi.Request | None = None,
+    ) -> LiveUpdateReqOutput:
+        from sglang.srt.live_update.manager import LiveUpdateReqOutput
+
+        if not live_update_enabled_of(get_exec().features):
+            return LiveUpdateReqOutput(
+                error_code="disabled", message="--enable-live-update is required"
+            )
+        self.auto_create_handle_loop()
+        from sglang_live_update.host import execute_update
+
+        return await execute_update(self, obj)
+
     async def get_internal_state(self: TokenizerManager) -> List[Dict[Any, Any]]:
         self.auto_create_handle_loop()
         req = GetInternalStateReq()
@@ -1166,7 +1205,15 @@ class TokenizerControlMixin:
         responses: List[
             SetInternalStateReqOutput
         ] = await self.set_internal_state_communicator(obj)
-        return [res.updated for res in responses]
+        updated = [res.updated for res in responses]
+        if updated and all(updated) and (transport := self.live_update_transport):
+            # Only retain acknowledged configuration, never one-shot worker commands.
+            transport.scheduler_settings.update(
+                (k, v)
+                for k, v in obj.server_args.items()
+                if hasattr(self.server_args, k)
+            )
+        return updated
 
     async def dumper_control(
         self: TokenizerManager, obj: DumperControlReqInput

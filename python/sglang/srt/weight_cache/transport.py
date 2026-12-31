@@ -749,5 +749,13 @@ def get_client_transport_backend(name: Optional[str]) -> WeightCacheTransportBac
     if name in (None, "", TORCH_IPC_BACKEND):
         return TorchIpcTransportBackend()
     if name == VMM_FD_BACKEND:
+        from sglang.srt.runtime_context import get_context, live_update_enabled_of
+
+        if get_context().is_config_namespace_published(
+            "exec"
+        ) and live_update_enabled_of(get_exec().features):
+            return VmmFdTransportBackend(
+                storage=VmmWeightStorage(read_only_cuda_imports=True)
+            )
         return VmmFdTransportBackend()
     raise RuntimeError(f"Unknown weight cache transport backend {name!r}")

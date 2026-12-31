@@ -56,6 +56,7 @@ def cache_once(fn: F) -> F:
             result_map[key] = fn(*args, **kwargs)
         return result_map[key]
 
+    wrapper._sglang_cache_clear = result_map.clear
     return wrapper  # type: ignore
 
 

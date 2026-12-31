@@ -13,6 +13,8 @@
 # ==============================================================================
 """A controller that dispatches requests to multiple data parallel workers."""
 
+from __future__ import annotations
+
 import faulthandler
 import logging
 import multiprocessing as mp
@@ -23,6 +25,7 @@ import traceback
 from collections.abc import Callable
 from enum import Enum, auto
 from multiprocessing.connection import Connection, wait
+from typing import TYPE_CHECKING
 
 import psutil
 import setproctitle
@@ -55,8 +58,6 @@ from sglang.srt.managers.io_struct import (
     sock_send,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
-from sglang.srt.managers.req import Req
-from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.mem_cache.hicache_storage import merge_l3_layouts
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
@@ -92,6 +93,22 @@ from sglang.srt.utils.network import (
 from sglang.srt.utils.process import kill_itself_when_parent_died
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.watchdog import Watchdog
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.req import Req
+
+# Loading the scheduler in the HTTP process also makes it own worker-only
+# modules. Keep the original entry point outside a Live Update source copy.
+if envs.SGLANG_LIVE_UPDATE_PKG_ROOT.get():
+
+    def run_scheduler_process(*args, **kwargs):
+        from sglang.srt.managers.scheduler import run_scheduler_process as run
+
+        return run(*args, **kwargs)
+
+else:
+    from sglang.srt.managers.scheduler import run_scheduler_process
+
 
 logger = logging.getLogger(__name__)
 
@@ -1043,9 +1060,15 @@ class DataParallelController:
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):
-    # Unpickling the callable imports the scheduler before waiting for DP setup.
+    # The standard entry point imports the scheduler during unpickling.
     kill_itself_when_parent_died()
     try:
+        # Resolve the deferred entry point before waiting for the daemon.
+        if run_scheduler_process_func is run_scheduler_process:
+            from sglang.srt.managers.scheduler import (
+                run_scheduler_process as run_scheduler_process_func,
+            )
+
         scheduler_args, display_ranks = pipe.recv()
         run_scheduler_process_func(*scheduler_args, pipe, *display_ranks)
     finally:

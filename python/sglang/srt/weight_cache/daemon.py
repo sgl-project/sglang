@@ -53,6 +53,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_spec,
+    live_update_enabled_of,
     publish,
     spawn_world_rank,
 )
@@ -804,7 +805,15 @@ def run_weight_cache_daemon(
         dist_init_method=dist_init_method,
     )
 
+    live_enabled = live_update_enabled_of(resolving_view(server_args))
+    if live_enabled:
+        from sglang_live_update import recorder
+
+        recorder.bind_process(recorder.ProcessRole.WEIGHT_DAEMON, tp_rank)
+        recorder.record_weight_peer(os.getpid())
     daemon.load()
+    if live_enabled:
+        recorder.finish_warmup()
     if dist.get_world_size() > 1:
         # Every rank is past loading: free what only loading used, before an
         # engine on this GPU sizes its KV cache, and publish once all have.
@@ -1026,6 +1035,8 @@ def launch_weight_cache_daemons(
 
 
 if __name__ == "__main__":
+    import sys
+
     worker_parser = argparse.ArgumentParser(add_help=False)
     WeightCacheDaemonArgs.add_cli_args(worker_parser)
     worker_ns, server_argv = worker_parser.parse_known_args()
@@ -1033,6 +1044,10 @@ if __name__ == "__main__":
     from sglang.srt.server_args import prepare_server_args
 
     server_args = prepare_server_args(server_argv)
+    if live_update_enabled_of(resolving_view(server_args)):
+        from sglang.srt.live_update import launch_from_copy
+
+        launch_from_copy(sys.argv[1:], module="sglang.srt.weight_cache.daemon")
     daemon_args = WeightCacheDaemonArgs.from_cli_args(worker_ns)
     if daemon_args.gpu_id is not None or daemon_args.tp_rank is not None:
         gpu_id = (
