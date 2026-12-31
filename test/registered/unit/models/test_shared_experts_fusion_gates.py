@@ -9,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -83,6 +84,19 @@ class _FusionGateCase(CustomTestCase):
             unittest.mock.patch.object(model_module, "_is_cuda", True),
             unittest.mock.patch.object(
                 torch.cuda, "get_device_capability", return_value=(9, 0)
+            ),
+        ):
+            yield
+
+    @contextmanager
+    def _striped_ep_fusion(self, model_module):
+        # A server that opts in to GLM-5.x's fusion striped over the EP ranks.
+        with (
+            envs.SGLANG_HIP_GLM5_SHARED_EP_FUSION.override(True),
+            unittest.mock.patch.object(
+                model_module,
+                "get_moe_runner_backend",
+                return_value=SimpleNamespace(is_aiter=lambda: True),
             ),
         ):
             yield
@@ -355,6 +369,22 @@ class TestGlm5NextGate(_FusionGateCase):
                 else:
                     self.assertIn("swiglu_limit", reason or "")
 
+    def test_hip_striped_ep_fusion_keeps_its_own_gate(self):
+        """Fusion striped over the EP ranks (EP = TP) needs its opt-in, and runs
+        on an AITER that advertises no clamp, at TP2 too: the clamp check covers
+        TP2 without expert parallelism."""
+        import sglang.srt.models.glm5_next as glm5_next
+
+        for tp_size in (2, 4, 8):
+            with self.subTest(tp_size=tp_size):
+                topology = dict(tp_size=tp_size, ep_size=tp_size, aiter_clamps=False)
+                self.assertIn(
+                    "SGLANG_HIP_GLM5_SHARED_EP_FUSION",
+                    self._reason_on_gfx950(**topology) or "",
+                )
+                with self._striped_ep_fusion(glm5_next):
+                    self.assertIsNone(self._reason_on_gfx950(**topology))
+
     def _compressed_tensors(self, *, ignore_shared=True):
         """A compressed-tensors export shaped like RedHatAI/GLM-5.3-Flash-NVFP4:
         NVFP4 routed experts, optional BF16 shared experts in `ignore`, and
@@ -565,7 +595,9 @@ class TestGlm5NextNextNGate(_FusionGateCase):
     def _quant(self):
         return TestGlm5NextGate._fp8(self, can_fuse_shared_expert=lambda: True)
 
-    def _draft_reason(self, *, gfx950, tp_size=4, quant=None, aiter_clamps=True):
+    def _draft_reason(
+        self, *, gfx950, tp_size=4, quant=None, ep_size=1, aiter_clamps=True
+    ):
         import sglang.srt.models.glm5_next as glm5_next
         import sglang.srt.models.glm5_next_nextn as glm5_next_nextn
 
@@ -587,6 +619,7 @@ class TestGlm5NextNextNGate(_FusionGateCase):
                 glm5_next_nextn.Glm5NextForConditionalGenerationNextN,
                 config,
                 quant or self._quant(),
+                moe_ep_size=ep_size,
                 tp_size=tp_size,
             )
 
@@ -614,6 +647,16 @@ class TestGlm5NextNextNGate(_FusionGateCase):
                             self.assertIn("swiglu_limit", reason or "")
                         else:
                             self.assertIsNone(reason)
+
+    def test_draft_under_striped_ep_fusion_needs_no_advertised_clamp(self):
+        import sglang.srt.models.glm5_next as glm5_next
+
+        with self._striped_ep_fusion(glm5_next):
+            self.assertIsNone(
+                self._draft_reason(
+                    gfx950=True, tp_size=2, ep_size=2, aiter_clamps=False
+                )
+            )
 
     def test_draft_keeps_the_deepseek_gate_off_gfx950(self):
         self.assertIn(

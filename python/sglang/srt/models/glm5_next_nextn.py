@@ -65,11 +65,18 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         if reason is not None:
             return reason
         # The target's gate skips the clamp check for Quark MXFP4, but that
-        # checkpoint keeps the draft layer's experts in block FP8.
-        if get_parallel().tp_size == 2 and not aiter_moe_advertises_block_fp8_clamp():
+        # checkpoint keeps the draft layer's experts in block FP8. As there, fusion
+        # under expert parallelism does not run this check.
+        parallel = get_parallel()
+        if (
+            parallel.tp_size == 2
+            and parallel.moe_ep_size == 1
+            and not aiter_moe_advertises_block_fp8_clamp()
+        ):
             return (
-                "HIP shared experts fusion of the NextN draft at TP2 requires an "
-                "AITER build that advertises a block-FP8 clamp at swiglu_limit."
+                "HIP shared experts fusion of the NextN draft at TP2 without expert "
+                "parallelism requires an AITER build that advertises a block-FP8 "
+                "clamp at swiglu_limit."
             )
         return None
 

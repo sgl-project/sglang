@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
-    from sglang.srt.mem_cache.pool_host import HostKVCache
+    from sglang.srt.mem_cache.pool_host import HostKVCache, PoolEntry
 
 from sglang.srt.arg_groups.hicache_hook import UNIFIED_KEY_SCHEME_STORAGE_BACKENDS
 from sglang.srt.arg_groups.kv_shard_hook import (
@@ -250,6 +250,8 @@ class PrefetchAck:
 
 class StorageOperation:
     counter = 0
+    # Assigned only to backups with shared TP pages.
+    shared_backup = None
 
     def __init__(
         self,
@@ -375,8 +377,10 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
-    # Default for controllers built without __init__ (unit tests read backup_skip).
+    # Some unit tests construct controllers without running __init__.
     storage_backend = None
+    attn_tp_group = None
+    tp_group = None
 
     def __init__(
         self,
@@ -476,6 +480,8 @@ class HiCacheController:
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
+        if io_backend == "direct_kernel":
+            mem_pool_host.prepare_io_backend(io_backend)
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.
@@ -693,12 +699,66 @@ class HiCacheController:
     # returns fires on_host_pools_registered() itself, once.
     _registers_host_pools_after_super_attach = False
 
+    def _create_storage_backend(self) -> None:
+        from sglang.srt.mem_cache.storage import StorageBackendFactory
+
+        self.storage_backend = StorageBackendFactory.create_backend(
+            self.storage_backend_type, self.storage_config, self.storage_host_pool
+        )
+        self.storage_backend.register_mem_pool_host(self.storage_host_pool)
+
+    def _register_unified_hybrid_pools(
+        self, sidecars: dict[str, tuple[list[str], list[tuple[int, int]]]]
+    ) -> None:
+        error = None
+        try:
+            ensure_native_hash()
+            self._create_storage_backend()
+            for entry in self.mem_pool_host.entries:
+                if entry is not self.mem_pool_host.anchor_entry:
+                    self.storage_backend.register_unified_sidecar(
+                        entry.name, *sidecars[entry.name]
+                    )
+                self.storage_backend.register_mem_host_pool_v2(
+                    entry.host_pool, entry.name
+                )
+            self.storage_backend.on_host_pools_registered()
+        except Exception as exc:
+            error = exc
+
+        # Roll back every rank on failure so a retry can re-enter world-collective group setup.
+        if (
+            torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            failed = torch.tensor(
+                int(error is not None), dtype=torch.int32, device="cpu"
+            )
+            torch.distributed.all_reduce(
+                failed,
+                op=torch.distributed.ReduceOp.MAX,
+                group=get_parallel().world_group.cpu_group,
+            )
+            if failed.item() and error is None:
+                raise RuntimeError("Storage registration failed on another rank.")
+        if error is not None:
+            raise error
+
+    @staticmethod
+    def _uses_pieceput_attach(storage_backend: str) -> bool:
+        return (
+            storage_backend == "mooncake"
+            and get_memory().hicache_storage_key_scheme != "unified"
+        )
+
     def attach_storage_backend(
         self,
         storage_backend: str,
         prefetch_threshold: int = 256,
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
+        *,
+        _early_host_pools=(),
     ):
         """Attach (enable) storage backend at runtime.
 
@@ -707,6 +767,28 @@ class HiCacheController:
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
+        initialize = partial(
+            self._attach_storage_backend,
+            storage_backend,
+            prefetch_threshold,
+            model_name,
+            storage_backend_extra_config,
+        )
+        if self._uses_pieceput_attach(storage_backend):
+            from sglang.srt.mem_cache.storage.mooncake_store import pieceput
+
+            group = self.attn_tp_group or self.tp_group
+            return pieceput.attach(initialize, group, _early_host_pools)
+        initialize()
+
+    def _attach_storage_backend(
+        self,
+        storage_backend,
+        prefetch_threshold,
+        model_name,
+        storage_backend_extra_config,
+        finish_registration=None,
+    ):
         key_scheme = get_memory().hicache_storage_key_scheme
         if key_scheme != "unified" and self.storage_host_pool.layout == "page_unified":
             raise ValueError(
@@ -752,18 +834,6 @@ class HiCacheController:
                 raise NotImplementedError(
                     "HiCache L3 with DCP requires a generic MLA page layout."
                 )
-        # Storage page keys come from the native hash extension;
-        # load it before creating the backend, so attach raises if it cannot build.
-        ensure_native_hash()
-
-        # Defensive: a previous partial detach may have flipped `enable_storage` but
-        # left background threads alive. Attaching on top of them is unsafe.
-        try:
-            self._stop_storage_threads()
-        except Exception as e:
-            raise RuntimeError(
-                "Cannot attach storage backend: previous detach did not stop storage threads cleanly."
-            ) from e
 
         kv_sharded = isinstance(self.storage_host_pool, PageInterleaveHostPool)
         if kv_sharded:
@@ -787,29 +857,53 @@ class HiCacheController:
 
         # Rollback-safe init: if creation fails, keep controller state consistent
         # for future attach attempts.
-        self.storage_config = self._generate_storage_config(
+        config = self._generate_storage_config(
             model_name,
             storage_backend_extra_config,
             storage_backend=storage_backend,
             kv_sharded_store=kv_sharded_store,
         )
+        sidecars = {}
+        if key_scheme == "unified" and self._has_unified_sidecars(config):
+            if storage_backend == "file":
+                raise NotImplementedError(
+                    "Unified file storage does not support sidecar pools."
+                )
+            sidecars = {
+                entry.name: self._unified_sidecar_chunks(
+                    entry,
+                    model_name=config.model_name,
+                    attn_cp_size=config.attn_cp_size,
+                )
+                for entry in self.mem_pool_host.entries
+                if entry is not self.mem_pool_host.anchor_entry
+            }
+        else:
+            ensure_native_hash()
+
+        # Defensive: a previous partial detach may have flipped `enable_storage` but
+        # left background threads alive. Attaching on top of them is unsafe.
+        try:
+            self._stop_storage_threads()
+        except Exception as e:
+            raise RuntimeError(
+                "Cannot attach storage backend: previous detach did not stop storage threads cleanly."
+            ) from e
+
+        self.storage_config = config
         self.storage_backend_type = storage_backend
         from sglang.srt.mem_cache.utils import get_hash_str
 
         self.get_hash_str = get_hash_str
 
-        # Use storage backend factory for dynamic backend creation
-        from sglang.srt.mem_cache.storage import StorageBackendFactory
-
         try:
-            self.storage_backend = StorageBackendFactory.create_backend(
-                storage_backend, self.storage_config, self.storage_host_pool
-            )
-            self.storage_backend.register_mem_pool_host(self.storage_host_pool)
-            if not self._registers_host_pools_after_super_attach:
-                self.storage_backend.on_host_pools_registered()
+            if not sidecars:
+                self._create_storage_backend()
+                if finish_registration is not None:
+                    finish_registration(self.storage_backend)
+                elif not self._registers_host_pools_after_super_attach:
+                    self.storage_backend.on_host_pools_registered()
 
-            self.enable_storage = True
             # todo: threshold policy for prefetching
             self.prefetch_threshold = max(prefetch_threshold, self.page_size)
             if self.host_memory_mode == "buffer_only":
@@ -828,10 +922,13 @@ class HiCacheController:
             # tracking the number of tokens locked in prefetching, updated by the main scheduler thread
             self.prefetch_tokens_occupied = 0
 
-            # Use dedicated gloo groups so storage prefetch sync is isolated
-            # from other collectives and consistent across CPxTP participants.
+            # Group creation is world-collective. Finish both groups before
+            # SWA registration can fail on just one attention replica.
             self.prefetch_hits_sync_groups = self._create_sync_groups()
             self.prefetch_completion_sync_groups = self._create_sync_groups()
+            if sidecars:
+                self._register_unified_hybrid_pools(sidecars)
+            self.enable_storage = True
 
             # Select the get and set functions
             self.page_get_func = self._generic_page_get
@@ -1085,59 +1182,122 @@ class HiCacheController:
             logical_page_size=self.page_size if dcp_size > 1 else None,
             kv_sharded_store=kv_sharded_store,
             storage_writer_override=storage_writer_override,
+            kv_cache_dtype=anchor.dtype,
         )
 
     def _build_unified_plan(
         self, model_name: Optional[str], attn_cp_size: int
     ) -> Optional[UnifiedKVPlan]:
         """Pair topology-free chunk coordinates with local page ranges."""
-        memory = get_memory()
-        if memory.hicache_storage_key_scheme != "unified":
+        if get_memory().hicache_storage_key_scheme != "unified":
             return None
-        parallel = get_parallel()
-        host_pool = self.storage_host_pool
-        if (
-            len(getattr(self.mem_pool_host, "entries", [])) > 1
-            or getattr(host_pool, "page_unified_layout", None) is None
-        ):
-            raise NotImplementedError(
-                "The unified key scheme requires a single page_unified KV pool; "
-                "composite and sidecar pools are not supported."
-            )
-        if host_pool.layer_num != host_pool.end_layer - host_pool.start_layer:
-            raise NotImplementedError(
-                "The unified key scheme requires contiguous model layers "
-                "without packed draft layers."
-            )
         # Host pools retain physical buffer descriptors, not the device pool.
         # A hybrid controller can wrap a different pool than its storage anchor.
-        anchor_entry = getattr(self.mem_pool_host, "anchor_entry", None)
+        anchor_entry = (
+            self.mem_pool_host.anchor_entry
+            if self.mem_pool_host is not self.storage_host_pool
+            else None
+        )
         device_pool = (
             anchor_entry.device_pool
             if anchor_entry is not None
             else self.mem_pool_device
         )
-        if getattr(host_pool, "dcp_size", 1) > 1:
+        return self._plan_unified_pool(
+            self.storage_host_pool,
+            device_pool,
+            model_name,
+            attn_cp_size,
+            hybrid_entry=anchor_entry if self._is_hybrid_pool_group() else None,
+        )
+
+    def _has_unified_sidecars(self, config: HiCacheStorageConfig) -> bool:
+        # Native DSA and DeepSeek V4 pools use unified_pool_plans instead.
+        return config.unified_suffixes is not None and self._is_hybrid_pool_group()
+
+    def _is_hybrid_pool_group(self) -> bool:
+        return (
+            self.mem_pool_host is not self.storage_host_pool
+            and len(self.mem_pool_host.entries) > 1
+        )
+
+    def _unified_sidecar_chunks(
+        self, entry: PoolEntry, *, model_name: Optional[str], attn_cp_size: int
+    ) -> tuple[list[str], list[tuple[int, int]]]:
+        if entry.name != PoolName.SWA:
+            raise NotImplementedError(
+                "The unified key scheme supports page_unified SWA sidecar pools "
+                f"only; got {entry.name}."
+            )
+        plan = self._plan_unified_pool(
+            entry.host_pool,
+            entry.device_pool,
+            model_name,
+            attn_cp_size,
+            hybrid_entry=entry,
+        )
+        return plan.suffixes, plan.chunk_spans(entry.host_pool.page_unified_layout)
+
+    def _plan_unified_pool(
+        self,
+        host_pool,
+        device_pool,
+        model_name: Optional[str],
+        attn_cp_size: int,
+        hybrid_entry: Optional[PoolEntry] = None,
+    ) -> UnifiedKVPlan:
+        memory = get_memory()
+        parallel = get_parallel()
+        if host_pool.page_unified_layout is None:
+            raise NotImplementedError(
+                "The unified key scheme requires page_unified KV pools."
+            )
+        if hybrid_entry is not None:
+            if parallel.pp_size > 1:
+                raise NotImplementedError(
+                    "The unified key scheme does not support hybrid pools with "
+                    "pipeline parallelism."
+                )
+            if hybrid_entry.packed_draft_device_pools:
+                raise NotImplementedError(
+                    "The unified key scheme does not support packed draft layers."
+                )
+            attention_type = (
+                "full" if hybrid_entry is self.mem_pool_host.anchor_entry else "swa"
+            )
+            # Both compact layer lists start at zero, even for interleaved layers.
+            start_layer, end_layer = 0, host_pool.layer_num
+        else:
+            attention_type = None
+            start_layer, end_layer = host_pool.start_layer, host_pool.end_layer
+            if host_pool.layer_num != end_layer - start_layer:
+                raise NotImplementedError(
+                    "The unified key scheme requires contiguous model layers "
+                    "without packed draft layers."
+                )
+        if host_pool.dcp_size > 1:
             raise NotImplementedError(
                 "The unified key scheme does not support decode context "
                 "parallelism: storage objects must contain full pages."
             )
+        rank_replicated = isinstance(device_pool, MLAKVView)
         plan = plan_unified_kv(
             model_id=model_name or "",
             # Logical KV dtype, not the storage view: fp8 variants all store as
             # uint8 but must land in distinct keyspaces.
             dtype=normalize_dtype(device_pool.dtype),
             page_size=self.page_size,
-            rank_replicated=isinstance(device_pool, MLAKVView),
-            local_kv_heads=getattr(host_pool, "head_num", 0),
+            rank_replicated=rank_replicated,
+            local_kv_heads=0 if rank_replicated else host_pool.head_num,
             attn_tp_rank=parallel.attn_tp_rank,
             attn_tp_size=parallel.attn_tp_size,
             attn_cp_size=attn_cp_size,
-            start_layer=host_pool.start_layer,
-            end_layer=host_pool.end_layer,
+            start_layer=start_layer,
+            end_layer=end_layer,
             is_final_stage=parallel.pp_rank == parallel.pp_size - 1,
             head_group=memory.hicache_storage_head_partition,
             layer_partition=memory.hicache_storage_layer_partition,
+            attention_type=attention_type,
         )
         logger.info(
             "HiCache unified L3 keys: namespace=%s chunks=%s",
@@ -1256,7 +1416,7 @@ class HiCacheController:
         self, host_indices: torch.Tensor, device_indices: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # move indices to GPU if using kernels, to host if using direct indexing
-        if self.io_backend == "kernel":
+        if self.io_backend in ("kernel", "direct_kernel"):
             if not host_indices.is_cuda:
                 host_indices = async_h2d_tensor(host_indices, device=self.device)
             return host_indices, device_indices
@@ -1779,6 +1939,14 @@ class HiCacheController:
         operation = StorageOperation(
             host_indices, token_ids, hash_value=hash_value, prefix_keys=prefix_keys
         )
+        return self._enqueue_storage_backup(operation)
+
+    def _enqueue_storage_backup(self, operation: StorageOperation) -> int:
+        # TP ranks enqueue backups in lockstep. The generic operation ID also
+        # counts rank-local prefetches, so it cannot identify a shared write.
+        begin = getattr(self.storage_backend, "begin_shared_backup", None)
+        if begin is not None:
+            operation.shared_backup = begin()
         self.backup_queue.put(operation)
         return operation.id
 
@@ -1822,6 +1990,11 @@ class HiCacheController:
             batch_host_indices = operation.host_indices[
                 i * self.page_size : (i + len(batch_hashes)) * self.page_size
             ]
+            if operation.shared_backup is not None:
+                operation.completed_tokens += operation.shared_backup.submit(
+                    self.page_set_func, batch_hashes, batch_host_indices
+                )
+                continue
             # Set one batch token, and record if success.
             # todo: allow partial success
             extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
