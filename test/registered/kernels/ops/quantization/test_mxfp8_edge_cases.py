@@ -1,14 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MXFP8 producers must quantize scale-underflow groups to signed zeros."""
+"""MXFP8 producers on scale-underflow, non-finite, and rounding edge inputs."""
 
 import math
 import sys
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
-from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import silu_mul_mxfp8
+from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
+    silu_mul_mxfp8,
+    swiglu_oai_mxfp8,
+)
+from sglang.kernels.ops.diffusion.modulate.indexed_scale_shift_mxfp8_triton import (
+    indexed_scale_shift_mxfp8_,
+)
 from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+    _mx_e8m0_from_amax,
     mxfp8_quantize_swizzled,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -125,6 +134,106 @@ def test_silu_mul_mxfp8_underflow_is_signed_zero() -> None:
     assert (q_bytes[1] == 0x80).all()
     assert (q_bytes[2] == 0x80).all()
     assert (q_bytes[3] == 0x00).all()
+
+
+@triton.jit
+def _probe_e8m0_helper(amax_ptr, sbyte_ptr, inv_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n
+    amax = tl.load(amax_ptr + offs, mask=mask, other=0.0)
+    sbyte, inv = _mx_e8m0_from_amax(amax)
+    tl.store(sbyte_ptr + offs, sbyte, mask=mask)
+    tl.store(inv_ptr + offs, inv, mask=mask)
+
+
+@pytest.mark.parametrize(
+    "amax,sbyte,inv",
+    [
+        pytest.param(0.0, 0, 0.0, id="zero"),
+        pytest.param(2.0**-133, 0, 0.0, id="min-subnormal"),
+        pytest.param(448.0 * 2.0**-127, 0, 0.0, id="at-underflow-threshold"),
+        pytest.param(448.0 * 2.0**-127 * 1.01, 1, 2.0**126, id="above-underflow"),
+        pytest.param(1.0, 119, 2.0**8, id="unit"),
+        pytest.param(448.0, 127, 1.0, id="unit-scale"),
+        pytest.param(449.0, 128, 0.5, id="above-unit-scale"),
+        pytest.param(3.3e38, 247, 2.0**-120, id="large-finite"),
+        pytest.param(float("inf"), 254, 0.0, id="inf"),
+        pytest.param(float("nan"), 255, 0.0, id="nan"),
+    ],
+)
+def test_e8m0_helper_edges(amax: float, sbyte: int, inv: float) -> None:
+    values = torch.tensor([amax], dtype=torch.float32, device=DEVICE)
+    got_sbyte = torch.empty(1, dtype=torch.int32, device=DEVICE)
+    got_inv = torch.empty(1, dtype=torch.float32, device=DEVICE)
+    _probe_e8m0_helper[(1,)](values, got_sbyte, got_inv, 1, BLOCK=32, num_warps=1)
+    assert int(got_sbyte[0]) == sbyte
+    expected_inv = torch.tensor([inv], dtype=torch.float32).view(torch.int32).item()
+    assert int(got_inv.view(torch.int32)[0]) == expected_inv
+
+
+def test_silu_mul_mxfp8_nonfinite_inputs() -> None:
+    hidden = 128
+    gate = torch.ones((4, hidden), dtype=torch.bfloat16, device=DEVICE)
+    gate[0] = float("nan")
+    gate[1] = float("inf")
+    gate[2] = float("-inf")
+    up = torch.ones_like(gate)
+    q, scales = silu_mul_mxfp8(torch.cat((gate, up), dim=-1))
+    assert [int(scales[r * 16]) for r in range(4)] == [255, 254, 255, 118]
+    q_bytes = q.view(torch.uint8)
+    assert q_bytes[0, :4].tolist() == [0x7F] * 4
+    assert q_bytes[1, :4].tolist() == [0x7F] * 4
+    assert q_bytes[2, :4].tolist() == [0x7F] * 4
+    assert q_bytes[3, :4].tolist() == [0x7C] * 4
+
+    up = torch.ones_like(gate)
+    up[0] = float("nan")
+    up[1] = float("inf")
+    up[2] = float("-inf")
+    gate = torch.ones_like(gate)
+    q, scales = silu_mul_mxfp8(torch.cat((gate, up), dim=-1))
+    assert [int(scales[r * 16]) for r in range(4)] == [255, 254, 254, 118]
+    q_bytes = q.view(torch.uint8)
+    assert q_bytes[0, :4].tolist() == [0x7F] * 4
+    assert q_bytes[1, :4].tolist() == [0x7F] * 4
+    assert q_bytes[2, :4].tolist() == [0x7F] * 4
+
+
+def test_swiglu_oai_mxfp8_nonfinite_inputs() -> None:
+    hidden = 128
+    x = torch.ones((4, 2 * hidden), dtype=torch.bfloat16, device=DEVICE)
+    x[0, :hidden] = float("nan")
+    x[1, :hidden] = float("inf")  # clamped to limit -> finite
+    x[2, :hidden] = float("-inf")  # -inf * sigmoid(-inf) -> NaN
+    x[3, :hidden] = 1.0
+    x[3, hidden:] = float("inf")  # up clamped to limit -> finite
+    q, scales = swiglu_oai_mxfp8(x, 1.702, 7.0)
+    assert [int(scales[r * 16]) for r in range(4)] == [255, 122, 255, 121]
+    q_bytes = q.view(torch.uint8)
+    assert [int(q_bytes[r, 0]) for r in range(4)] == [0x7F, 0x7E, 0x7F, 0x7E]
+
+
+def test_indexed_scale_shift_mxfp8_nonfinite_inputs() -> None:
+    hidden = 128
+    x = torch.ones((2, hidden), dtype=torch.bfloat16, device=DEVICE)
+    x[0] = float("nan")
+    x[1] = float("inf")
+    shift = torch.zeros((1, hidden), dtype=torch.bfloat16, device=DEVICE)
+    scale = torch.zeros((1, hidden), dtype=torch.bfloat16, device=DEVICE)
+    indices = torch.zeros(2, dtype=torch.int32, device=DEVICE)
+    _, q, scales = indexed_scale_shift_mxfp8_(
+        x.clone(), shift, scale, indices, keep_bf16=False
+    )
+    assert scales[:4].tolist() == [255] * 4
+    assert scales[16:20].tolist() == [254] * 4
+    assert int(q.view(torch.uint8)[0, 0]) == 0x7F
+    assert int(q.view(torch.uint8)[1, 0]) == 0x7F
+
+    out_bf16, _, _ = indexed_scale_shift_mxfp8_(
+        x.clone(), shift, scale, indices, keep_bf16=True
+    )
+    assert torch.isnan(out_bf16[0]).all()
+    assert torch.isinf(out_bf16[1]).all()
 
 
 if __name__ == "__main__":
