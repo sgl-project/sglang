@@ -13,11 +13,13 @@ import torch
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
+    _UnifiedBackupIntent,
     validate_buffer_only_stack,
 )
 from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     StorageExistenceCache,
 )
+from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheFile,
     HiCacheStorageConfig,
@@ -30,6 +32,8 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PrefetchOperation,
 )
+from sglang.srt.mem_cache.pool_host import base
+from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
@@ -466,13 +470,13 @@ class TestBufferModeSidecar(unittest.TestCase):
             PoolName.SWA: SimpleNamespace(
                 host_pool=SimpleNamespace(
                     page_size=page_size,
-                    size=8,
+                    logical_size=8,
                     available_size=lambda: 8,
                     free=MagicMock(),
                 )
             )
         }
-        controller.mem_pool_host.size = 32
+        controller.mem_pool_host.logical_size = 32
         controller.mem_pool_host.anchor_entry.host_pool = SimpleNamespace()
         controller.prefetch_tokens_occupied = 0
         ack_ids = []
@@ -599,6 +603,99 @@ class TestBufferModeSidecar(unittest.TestCase):
         pipeline.finish_storage_write_ack(99)
         self.assertFalse(pipeline.backup_pending(7))
         self.assertEqual(pipeline.write_staged_tokens_, 0)
+
+    def test_a_limited_mamba_pool_does_not_block_the_queue(self):
+        """Static PP2 with 101 and 10 Mamba host slots: this stage uses 10 of its 101.
+        The share kept for loads is a tenth of those 10. A tenth of 101 is all of
+        them, and the Mamba write at the head would then wait forever."""
+        slots = 101
+        with base.host_memory_budget_scope(1 << 20):
+            mamba_host = MambaPoolHost(
+                MambaStateBufferInfo(
+                    conv=(torch.empty(1, slots, 3, 2),),
+                    temporal=torch.empty(1, slots, 2, 2),
+                ),
+                host_to_device_ratio=1,
+                host_size=0,
+                device_capacity=slots - 1,
+                layout="page_first",
+                pin_memory=False,
+            )
+        self.addCleanup(mamba_host.destroy)
+        mamba_host.limit_slots(10)
+        self.assertEqual((mamba_host.size, mamba_host.available_size()), (slots, 10))
+
+        controller = MagicMock()
+        controller.mem_pool_host.anchor_entry.host_pool = SimpleNamespace()
+        controller.mem_pool_host.logical_size = 32
+        controller.mem_pool_host.entry_map = {
+            PoolName.MAMBA: SimpleNamespace(host_pool=mamba_host)
+        }
+        controller.prefetch_tokens_occupied = 0
+
+        def write(device_value, node_id, extra_pools, flush):
+            for transfer in extra_pools or ():
+                transfer.host_indices = mamba_host.alloc(len(transfer.keys))
+            return torch.arange(len(device_value))
+
+        controller.write.side_effect = write
+        cache = MagicMock()
+        cache.cache_controller = controller
+        cache.page_size = 2
+        cache.builds_storage_kv_event_metadata = False
+        cache._build_backup_sidecar.return_value = []
+        cache.storage_existence_cache = StorageExistenceCache()
+        cache.tree_core.validate_buffer_backup.return_value = BufferBackupState(
+            0, True, None
+        )
+        cache.token_to_kv_pool_allocator.get_kvcache.return_value = SimpleNamespace(
+            size=64, layer_router=SimpleNamespace(sub_pool=lambda kind: None)
+        )
+        pipeline = BufferModePipeline(cache, None, write_backlog_cap=8)
+        pipeline._build_backup_transfers = lambda node_id, *, kv_only=False: (
+            torch.arange(2),
+            {}
+            if kv_only
+            else {
+                ComponentType.MAMBA: [
+                    PoolTransfer(
+                        name=PoolName.MAMBA,
+                        device_indices=torch.tensor([3]),
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    )
+                ]
+            },
+            None,
+        )
+        for node_id, pool in ((7, PoolName.MAMBA), (8, PoolName.KV)):
+            keys = [f"page-{node_id}"]
+            intent = _UnifiedBackupIntent(
+                snapshot=BufferBackupSnapshot(
+                    node_id=node_id,
+                    parent_node_id=0,
+                    parent_is_root=True,
+                    parent_last_hash=None,
+                    hash_values=keys,
+                    key=RadixKey(array("q", [node_id, node_id])),
+                    prefix_keys=None,
+                ),
+                pool=pool,
+                keys=keys,
+            )
+            pipeline.pending_write_queue.append(intent)
+            pipeline.inflight_backup_pools[node_id] = {pool}
+            pipeline._retain_queued_span(intent)
+
+        pipeline.flush_pending_writes()
+
+        self.assertFalse(pipeline.pending_write_queue)
+        staged = [e.intent.pool for e in pipeline.ongoing_write_through.values()]
+        self.assertEqual(staged, [PoolName.MAMBA, PoolName.KV])
+        self.assertEqual(mamba_host.available_size(), 9)
+        # More than the write share of the usable slots can never be staged.
+        for need, oversize in ((9, False), (10, True)):
+            transfer = PoolTransfer(name=PoolName.MAMBA, keys=["k"] * need)
+            self.assertEqual(pipeline._backup_oversize(0, [transfer]), oversize)
 
     def test_backup_event_metadata_is_captured_at_staging(self):
         """A publishing backend's page identities are read while the node is

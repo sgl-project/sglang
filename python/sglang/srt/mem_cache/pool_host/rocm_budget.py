@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import logging
 import resource
+from collections.abc import Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -87,6 +90,23 @@ def mamba_host_ratio(hicache_ratio: float) -> float:
     return hicache_ratio if ratio is None else ratio
 
 
+# Host mappings of the draft pools built after the Mamba pool in this budget scope.
+_draft_sidecar_lengths: ContextVar[tuple[int, ...]] = ContextVar(
+    "hicache_draft_sidecar_lengths", default=()
+)
+
+
+@contextmanager
+def reserve_draft_sidecars(mapping_lengths: Sequence[int]):
+    """Have clamp_mamba_pool leave room for these mappings. The draft pools have as
+    many slots as the target's KV, so unlike the Mamba pool they cannot shrink."""
+    token = _draft_sidecar_lengths.set(tuple(mapping_lengths))
+    try:
+        yield
+    finally:
+        _draft_sidecar_lengths.reset(token)
+
+
 def _sync_cache_group_min(value: int) -> int:
     """Minimum of ``value`` over the ranks of this PP stage that share its radix
     cache: the groups UnifiedRadixCache reduces over (attention-CP, then
@@ -128,25 +148,39 @@ def _resize(pool: MambaPoolHost, page_num: int) -> None:
     pool.size = page_num * pool.page_size
 
 
-def _fits(pool: MambaPoolHost, page_num: int) -> bool:
+def _fits(pool: MambaPoolHost, page_num: int, budget: tuple[int, int]) -> bool:
+    """Whether ``budget`` holds the pool at ``page_num`` pages and then the draft
+    pools. Books both, in the order they are built, in a scope of its own."""
     _resize(pool, page_num)
-    allocation_bytes, available_bytes = base.host_memory_preflight(
-        pool.get_mapping_lengths(), pool.allocator, pool._buffer_device, book=False
-    )
-    return allocation_bytes <= available_bytes
+    with base.host_memory_budget_scope(budget):
+        for mapping_lengths in (
+            pool.get_mapping_lengths(),
+            _draft_sidecar_lengths.get(),
+        ):
+            allocation_bytes, available_bytes = base.host_memory_preflight(
+                mapping_lengths, pool.allocator, pool._buffer_device
+            )
+            if allocation_bytes > available_bytes:
+                return False
+    return True
 
 
 def _largest_fitting_page_num(pool: MambaPoolHost) -> int:
-    """Most pages, up to the requested count, this rank's budget can hold; 0 if
-    not even one fits. Probes without booking, and binary-searches because
-    hugepage rounding makes the size non-linear."""
+    """Most pages, up to the requested count, this rank's budget can hold beside
+    the draft pools; 0 if not even one fits. Leaves the budget unbooked, and
+    binary-searches because hugepage rounding makes the size non-linear."""
+    budget = base._host_memory_budget.get()
+    if budget is None:
+        budget = base.host_memory_budget_plain_hugetlb(
+            pool.allocator, pool._buffer_device
+        )
     requested = pool.page_num
-    if _fits(pool, requested):
+    if _fits(pool, requested, budget):
         return requested
     low, high = 0, requested  # low fits (0 trivially); high does not.
     while high - low > 1:
         middle = (low + high) // 2
-        if _fits(pool, middle):
+        if _fits(pool, middle, budget):
             low = middle
         else:
             high = middle
@@ -156,26 +190,30 @@ def _largest_fitting_page_num(pool: MambaPoolHost) -> int:
 def clamp_mamba_pool(pool: MambaPoolHost, host_size: float) -> None:
     """On gfx950 a ratio-sized Mamba host pool that does not fit takes what the
     pinnable budget leaves rather than failing. Every rank sharing the radix
-    cache takes the smallest fitting size, since they must expose the same
-    capacity. Only resizes the pool; the caller books it once afterwards."""
-    if not (is_gfx95_supported() and host_size <= 0):
+    cache takes the smallest size, since they must expose the same capacity.
+    Only resizes the pool; the caller books it once afterwards."""
+    if not is_hip() or host_size > 0:
         return
     requested = pool.page_num
-    # The collective runs on every rank: whether a rank fits is rank-local.
-    page_num = _sync_cache_group_min(_largest_fitting_page_num(pool))
+    # The collective runs on every HIP rank: the architecture and whether the pool
+    # fits are rank-local. Other GPUs do not shrink by themselves: they offer what
+    # the ratio requested.
+    page_num = _sync_cache_group_min(
+        _largest_fitting_page_num(pool) if is_gfx95_supported() else requested
+    )
     if page_num == 0:
         # Raised on every rank of the group, not only on the one without room.
         raise ValueError(
-            "Not enough host memory available for one HiCache Mamba state slot on "
-            "a rank sharing this cache. Please reduce the size of the "
-            "hierarchical cache."
+            "Not enough host memory available for one HiCache Mamba state slot, and "
+            "the draft's host pools if any, on a rank sharing this cache. Please "
+            "reduce the size of the hierarchical cache."
         )
     _resize(pool, page_num)
     if page_num < requested:
         logger.warning(
             "HiCache Mamba host pool clamped to %d state slots (%.2f GB) from the "
-            "%d the host-to-device ratio requested: the smallest pinnable budget "
-            "among the ranks sharing this cache.",
+            "%d the host-to-device ratio requested: the smallest capacity among the "
+            "ranks sharing this cache.",
             pool.size,
             pool.size * pool.size_per_token / 1e9,
             requested * pool.page_size,

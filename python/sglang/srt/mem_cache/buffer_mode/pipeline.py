@@ -876,7 +876,8 @@ class BufferModePipeline:
         return anchor_need > self._backup_pool_capacity(cc.mem_pool_host)
 
     def _backup_pool_capacity(self, host_pool) -> int:
-        return host_pool.size
+        # Slots it hands out: a Mamba pool can use fewer than it has allocated.
+        return host_pool.logical_size
 
     def _aux_loads_margin(self, pool_name, host_pool) -> int:
         """Aux-pool tokens reserved for loads: at least one trailing window
