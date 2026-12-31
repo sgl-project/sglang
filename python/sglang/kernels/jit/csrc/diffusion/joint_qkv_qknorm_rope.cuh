@@ -276,63 +276,42 @@ struct JointQKVQKNormRopeKernel {
     auto LI = SymbolicSize{"img_tokens"};
     auto LT = SymbolicSize{"txt_tokens"};
     auto H = SymbolicSize{"num_heads"};
-    auto D = SymbolicSize{"head_dim"};
-    auto BIq = SymbolicSize{"img_q_b_stride"};
-    auto TIq = SymbolicSize{"img_q_t_stride"};
-    auto BIk = SymbolicSize{"img_k_b_stride"};
-    auto TIk = SymbolicSize{"img_k_t_stride"};
-    auto BIv = SymbolicSize{"img_v_b_stride"};
-    auto TIv = SymbolicSize{"img_v_t_stride"};
-    auto BTq = SymbolicSize{"txt_q_b_stride"};
-    auto TTq = SymbolicSize{"txt_q_t_stride"};
-    auto BTk = SymbolicSize{"txt_k_b_stride"};
-    auto TTk = SymbolicSize{"txt_k_t_stride"};
-    auto BTv = SymbolicSize{"txt_v_b_stride"};
-    auto TTv = SymbolicSize{"txt_v_t_stride"};
     auto device = SymbolicDevice{};
-    D.set_value(kHeadDim);
     device.set_options<kDLGPU>();
 
-    TensorMatcher({B, LI, H, D})
-        .with_strides({BIq, TIq, kHeadDim, 1})
+    const auto check_projection = [&](const tvm::ffi::TensorView& x, SymbolicSize& tokens) {
+      TensorMatcher({B, tokens, H, kHeadDim})
+          .with_strides({-1, -1, kHeadDim, 1})
+          .with_dtype<DType>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(x);
+    };
+    check_projection(img_q, LI);
+    check_projection(img_k, LI);
+    check_projection(img_v, LI);
+    check_projection(txt_q, LT);
+    check_projection(txt_k, LT);
+    check_projection(txt_v, LT);
+    TensorMatcher({kHeadDim})
         .with_dtype<DType>()
         .with_device(device)
-        .verify(img_q);
-    TensorMatcher({B, LI, H, D})
-        .with_strides({BIk, TIk, kHeadDim, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(img_k);
-    TensorMatcher({B, LI, H, D})
-        .with_strides({BIv, TIv, kHeadDim, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(img_v);
-    TensorMatcher({B, LT, H, D})
-        .with_strides({BTq, TTq, kHeadDim, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(txt_q);
-    TensorMatcher({B, LT, H, D})
-        .with_strides({BTk, TTk, kHeadDim, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(txt_k);
-    TensorMatcher({B, LT, H, D})
-        .with_strides({BTv, TTv, kHeadDim, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(txt_v);
-    TensorMatcher({D})
-        .with_dtype<DType>()
-        .with_device(device)
+        .ensure_alignment(16)
         .verify(img_q_weight)
         .verify(img_k_weight)
         .verify(txt_q_weight)
         .verify(txt_k_weight);
-    TensorMatcher({-1, D}).with_dtype<CacheDType>().with_device(device).verify(img_cache);
+    const auto check_cache = [&](const tvm::ffi::TensorView& cache, int64_t tokens) {
+      TensorMatcher({-1, kHeadDim})
+          .with_dtype<CacheDType>()
+          .with_device(device)
+          .ensure_alignment(4 * sizeof(CacheDType))
+          .verify(cache);
+      RuntimeCheck(cache.size(0) >= tokens, "RoPE cache too short");
+    };
+    check_cache(img_cache, LI.unwrap());
     if constexpr (kHasTxtRope) {
-      TensorMatcher({-1, D}).with_dtype<CacheDType>().with_device(device).verify(txt_cache);
+      check_cache(txt_cache, LT.unwrap());
     }
 
     const int64_t batch_val = B.unwrap();
@@ -340,12 +319,11 @@ struct JointQKVQKNormRopeKernel {
     const int64_t txt_tok_val = LT.unwrap();
     const int64_t heads_val = H.unwrap();
     const int64_t total_seq = img_tok_val + txt_tok_val;
-    TensorMatcher({3, batch_val, total_seq, heads_val, kHeadDim}).with_dtype<DType>().with_device(device).verify(out);
-    RuntimeCheck(out.is_contiguous(), "out must be contiguous");
-    RuntimeCheck(img_cache.size(0) >= img_tok_val, "img_cache too short");
-    if constexpr (kHasTxtRope) {
-      RuntimeCheck(txt_cache.size(0) >= txt_tok_val, "txt_cache too short");
-    }
+    TensorMatcher({3, batch_val, total_seq, heads_val, kHeadDim})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(out);
 
     const int64_t total_tokens = batch_val * total_seq;
     if (total_tokens == 0 || heads_val == 0) return;
@@ -367,18 +345,18 @@ struct JointQKVQKNormRopeKernel {
     params.out_q_ptr = out.data_ptr();
     params.out_k_ptr = pointer::offset(out.data_ptr(), comp_bytes);
     params.out_v_ptr = pointer::offset(out.data_ptr(), 2 * comp_bytes);
-    params.img_q_batch_stride_bytes = BIq.unwrap() * static_cast<int64_t>(sizeof(DType));
-    params.img_q_token_stride_bytes = TIq.unwrap() * static_cast<int64_t>(sizeof(DType));
-    params.img_k_batch_stride_bytes = BIk.unwrap() * static_cast<int64_t>(sizeof(DType));
-    params.img_k_token_stride_bytes = TIk.unwrap() * static_cast<int64_t>(sizeof(DType));
-    params.img_v_batch_stride_bytes = BIv.unwrap() * static_cast<int64_t>(sizeof(DType));
-    params.img_v_token_stride_bytes = TIv.unwrap() * static_cast<int64_t>(sizeof(DType));
-    params.txt_q_batch_stride_bytes = BTq.unwrap() * static_cast<int64_t>(sizeof(DType));
-    params.txt_q_token_stride_bytes = TTq.unwrap() * static_cast<int64_t>(sizeof(DType));
-    params.txt_k_batch_stride_bytes = BTk.unwrap() * static_cast<int64_t>(sizeof(DType));
-    params.txt_k_token_stride_bytes = TTk.unwrap() * static_cast<int64_t>(sizeof(DType));
-    params.txt_v_batch_stride_bytes = BTv.unwrap() * static_cast<int64_t>(sizeof(DType));
-    params.txt_v_token_stride_bytes = TTv.unwrap() * static_cast<int64_t>(sizeof(DType));
+    params.img_q_batch_stride_bytes = img_q.stride(0) * static_cast<int64_t>(sizeof(DType));
+    params.img_q_token_stride_bytes = img_q.stride(1) * static_cast<int64_t>(sizeof(DType));
+    params.img_k_batch_stride_bytes = img_k.stride(0) * static_cast<int64_t>(sizeof(DType));
+    params.img_k_token_stride_bytes = img_k.stride(1) * static_cast<int64_t>(sizeof(DType));
+    params.img_v_batch_stride_bytes = img_v.stride(0) * static_cast<int64_t>(sizeof(DType));
+    params.img_v_token_stride_bytes = img_v.stride(1) * static_cast<int64_t>(sizeof(DType));
+    params.txt_q_batch_stride_bytes = txt_q.stride(0) * static_cast<int64_t>(sizeof(DType));
+    params.txt_q_token_stride_bytes = txt_q.stride(1) * static_cast<int64_t>(sizeof(DType));
+    params.txt_k_batch_stride_bytes = txt_k.stride(0) * static_cast<int64_t>(sizeof(DType));
+    params.txt_k_token_stride_bytes = txt_k.stride(1) * static_cast<int64_t>(sizeof(DType));
+    params.txt_v_batch_stride_bytes = txt_v.stride(0) * static_cast<int64_t>(sizeof(DType));
+    params.txt_v_token_stride_bytes = txt_v.stride(1) * static_cast<int64_t>(sizeof(DType));
     params.batch_size = static_cast<uint32_t>(batch_val);
     params.img_tokens = static_cast<uint32_t>(img_tok_val);
     params.txt_tokens = static_cast<uint32_t>(txt_tok_val);

@@ -287,64 +287,39 @@ def _joy_joint_qkv_qknorm_rope(
 
     if (
         not img_q.is_cuda
-        or torch.version.hip
         or torch.compiler.is_compiling()
         or not envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
-        or img_q.ndim != 4
-        or img_q.shape[-1] != 128
-        or min(img_q.shape) == 0
-        or txt_q.ndim != 4
-        or txt_q.shape[1] == 0
-        or img_q.shape[0] != txt_q.shape[0]
-        or img_q.shape[2:] != txt_q.shape[2:]
+        or not diffusion_kernels.can_use_fused_joint_qkv_qknorm_rope(
+            img_q.shape[-1], img_q.dtype, vis_freqs_cis.dtype
+        )
+        or txt_q.dtype != img_q.dtype
+        or img_q.numel() == 0
+        or txt_q.numel() == 0
+        or img_q_norm.variance_epsilon != img_k_norm.variance_epsilon
+        or txt_q_norm.variance_epsilon != txt_k_norm.variance_epsilon
     ):
         return reference()
 
-    dtype, device = img_q.dtype, img_q.device
     grad = torch.is_grad_enabled()
-    for q, k, v, q_norm, k_norm, freqs in (
-        (img_q, img_k, img_v, img_q_norm, img_k_norm, vis_freqs_cis),
-        (txt_q, txt_k, txt_v, txt_q_norm, txt_k_norm, txt_freqs_cis),
-    ):
-        if q.shape != k.shape or q.shape != v.shape:
-            return reference()
-        for x in (q, k, v):
-            if (
-                x.dtype != dtype
-                or x.device != device
-                or x.stride(-1) != 1
-                or x.stride(-2) != 128
-                or (grad and x.requires_grad)
-            ):
-                return reference()
-        if freqs is not None and (
-            freqs.ndim != 2
-            or freqs.shape[1] != 128
-            or freqs.shape[0] < q.shape[1]
-            or freqs.dtype != vis_freqs_cis.dtype
-            or freqs.device != device
-            or not freqs.is_contiguous()
-            or (grad and freqs.requires_grad)
-        ):
-            return reference()
-        if q_norm.variance_epsilon != k_norm.variance_epsilon:
-            return reference()
-        for norm in (q_norm, k_norm):
-            if _module_has_hooks(norm):
-                return reference()
-            weight = norm.weight
-            if (
-                weight.shape != (128,)
-                or weight.dtype != dtype
-                or weight.device != device
-                or not weight.is_contiguous()
-                or (grad and weight.requires_grad)
-            ):
-                return reference()
-    if not diffusion_kernels.can_use_fused_joint_qkv_qknorm_rope(
-        128, dtype, vis_freqs_cis.dtype
+    if grad and any(
+        x.requires_grad for x in (img_q, img_k, img_v, txt_q, txt_k, txt_v)
     ):
         return reference()
+    for norm in (img_q_norm, img_k_norm, txt_q_norm, txt_k_norm):
+        if (
+            _module_has_hooks(norm)
+            or norm.weight.dtype != img_q.dtype
+            or (grad and norm.weight.requires_grad)
+        ):
+            return reference()
+    for cache in (vis_freqs_cis, txt_freqs_cis):
+        if cache is not None and (
+            cache.shape[-1] != 128
+            or cache.dtype != vis_freqs_cis.dtype
+            or not cache.is_contiguous()
+            or (grad and cache.requires_grad)
+        ):
+            return reference()
 
     def fused():
         return diffusion_kernels.fused_joint_qkv_qknorm_rope(
