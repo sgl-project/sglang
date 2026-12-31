@@ -2774,7 +2774,7 @@ class Envs:
     # gfx950 M3.1 main K/V and index-K cache layout: auto (the packed NVFP4 MSA-v1 pool
     # under DSPARK, fp8 otherwise) or fp8 (e4m3) everywhere
     SGLANG_MINIMAX_M3_AMD_KV_FORMAT = EnvStr("auto")
-    # M3.1 on gfx950 (TP4) and its Quark export on gfx942 (TP2, TP4) set
+    # M3.1 on gfx950 (TP4) and its Quark export on gfx942 (TP2, TP4) run their workers with
     # ROCM_QUICK_REDUCE_QUANTIZATION=INT4 when it is unset: measured faster, but lossy. A level
     # already set stays, and 0 leaves an unset level unset
     SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4 = EnvBool(True)

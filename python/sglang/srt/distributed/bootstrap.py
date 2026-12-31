@@ -275,6 +275,11 @@ def _resolve_dist_init_method(*, dist_port: int) -> str:
 
 
 def _set_all_reduce_flags() -> None:
+    quick_reduce_level = get_exec().comm.rocm_quick_reduce_quantization
+    if quick_reduce_level is not None:
+        # Read when the communicators are created. Set in this worker only, so that the
+        # launching process keeps its environment for the next engine.
+        os.environ.setdefault("ROCM_QUICK_REDUCE_QUANTIZATION", quick_reduce_level)
     set_custom_all_reduce(not get_exec().comm.disable_custom_all_reduce)
     set_mscclpp(get_exec().comm.enable_mscclpp)
     set_torch_symm_mem_all_reduce(get_exec().comm.enable_torch_symm_mem)

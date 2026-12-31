@@ -62,7 +62,7 @@ def nvfp4_overrides(cfg: Any, overrides: dict) -> dict:
     # the DSpark draft's plain Fp8Config converts its MXFP8 projections to block-FP8 like
     # the target's MiniMaxM3Nvfp4Config, instead of running Triton dot_scaled
     envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.set_if_unset(True)
-    _m31_gfx950_all_reduce(cfg)
+    _m31_gfx950_all_reduce(cfg, overrides)
     return overrides
 
 
@@ -97,8 +97,9 @@ def rocm_overrides(
             )
             <= kv_heads
         )
-        if keeps_custom_all_reduce:
-            _m31_gfx942_all_reduce(cfg)
+        # measured at TP2 and TP4 only
+        if keeps_custom_all_reduce and cfg.tp_size in (2, 4):
+            _m31_quick_reduce_int4(overrides)
     return keeps_custom_all_reduce
 
 
@@ -136,44 +137,42 @@ def _m31_quark_gfx950_overrides(cfg: Any, overrides: dict) -> None:
     draft_kv = cfg.speculative_draft_kv_cache_dtype
     if cfg.speculative_algorithm == "DSPARK" and draft_kv in (None, "auto"):
         overrides["speculative_draft_kv_cache_dtype"] = "bf16"
-    _m31_gfx950_all_reduce(cfg)
+    _m31_gfx950_all_reduce(cfg, overrides)
 
 
-def _m31_set_quick_reduce_int4() -> None:
-    """Default ROCM_QUICK_REDUCE_QUANTIZATION to INT4 when unset unless opted out."""
+def _m31_quick_reduce_int4(overrides: dict) -> Optional[str]:
+    """Default the quick all-reduce to INT4 unless a level is set or it is opted out.
+    Returns the level this launch runs with. The default reaches the workers in the server
+    args: in os.environ the next launch of this process would take it for the user's."""
     level = "ROCM_QUICK_REDUCE_QUANTIZATION"
+    if level in os.environ:
+        if (
+            os.environ[level] == "INT8"
+            and envs.SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4.get()
+        ):
+            logger.info(
+                "MiniMax-M3.1: keeping %s=INT8; INT4 measured faster on long prefills",
+                level,
+            )
+        return os.environ[level]
     if not envs.SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4.get():
-        return
-    if level not in os.environ:
-        os.environ[level] = "INT4"
-        logger.info(
-            "MiniMax-M3.1: quick all-reduce INT4; "
-            "SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4=0 leaves it off"
-        )
-    elif os.environ[level] == "INT8":
-        logger.info(
-            "MiniMax-M3.1: keeping %s=INT8; INT4 measured faster on long prefills",
-            level,
-        )
+        return None
+    overrides["rocm_quick_reduce_quantization"] = "INT4"
+    logger.info(
+        "MiniMax-M3.1: quick all-reduce INT4; "
+        "SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4=0 leaves it off"
+    )
+    return "INT4"
 
 
-def _m31_gfx942_all_reduce(cfg: Any) -> None:
-    """Quick all-reduce INT4 for the M3.1 Quark export on gfx942 at TP2 and TP4."""
-    if cfg.tp_size not in (2, 4):
-        return
-    _m31_set_quick_reduce_int4()
-
-
-def _m31_gfx950_all_reduce(cfg: Any) -> None:
+def _m31_gfx950_all_reduce(cfg: Any, overrides: dict) -> None:
     """The quick all-reduce both M3.1 checkpoints take at TP4, where it was measured."""
     if cfg.tp_size != 4:
         return
     # INT4 measured faster on the long-prefill all-reduce with GSM8K unchanged. A level
     # already set stays
-    level = "ROCM_QUICK_REDUCE_QUANTIZATION"
-    _m31_set_quick_reduce_int4()
     if (
-        os.environ.get(level) not in ("INT4", "INT8")
+        _m31_quick_reduce_int4(overrides) not in ("INT4", "INT8")
         # the JIT build reduces bf16 cast to fp16 only, as QuickAllReduce sets it up
         or cfg.dtype not in ("auto", "bfloat16")
         or os.environ.get("ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16", "1") == "0"
