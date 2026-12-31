@@ -76,20 +76,7 @@ pub fn error_body(status: u16, message: &str) -> Vec<u8> {
 /// Re-wrap any chat-path error body into the Anthropic envelope.
 pub fn wrap_error_body(body: &[u8], status: u16) -> Vec<u8> {
     let v: Option<Value> = serde_json::from_slice(body).ok();
-    let upstream_type = v
-        .as_ref()
-        .filter(|v| v.get("type").and_then(Value::as_str) == Some("error"))
-        .and_then(|v| v.pointer("/error/type"))
-        .and_then(Value::as_str)
-        .filter(|_| status < 500);
-    serde_json::to_vec(&json!({
-        "type": "error",
-        "error": {
-            "type": upstream_type.unwrap_or(error_type(status)),
-            "message": worker_message(body, v.as_ref(), status),
-        },
-    }))
-    .expect("serialize error")
+    error_body(status, &worker_message(body, v.as_ref(), status))
 }
 
 pub(crate) fn tool_input(arguments: &str) -> Value {
@@ -142,7 +129,7 @@ mod tests {
     #[test]
     fn error_wrapping() {
         let v: Value = serde_json::from_slice(&wrap_error_body(
-            br#"{"error":{"type":"invalid_request_error","code":"bad_request","message":"bad"}}"#,
+            br#"{"type":"error","error":{"type":"data:image/png;base64,marker","code":"bad_request","message":"bad"}}"#,
             400,
         ))
         .unwrap();

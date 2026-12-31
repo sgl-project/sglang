@@ -31,13 +31,14 @@ pub(crate) fn scrub_message(message: &str, status: u16) -> String {
     if status >= 500 {
         return "Internal server error".into();
     }
-    // Pydantic validation messages may embed the entire rejected input.
-    if ["'input':", "\"input\":", "input_value=", ";base64,"]
-        .iter()
-        .any(|marker| message.contains(marker))
-    {
-        return "Request validation failed".into();
-    }
+    // Pydantic puts the field and reason before the rejected input.
+    let message = ["'input':", "\"input\":", "input_value=", ";base64,"]
+        .into_iter()
+        .fold(message, |text, marker| {
+            text.split_once(marker).map_or(text, |(prefix, _)| {
+                prefix.trim_end().trim_end_matches([',', '{', '['])
+            })
+        });
     let kept: Vec<&str> = message
         .lines()
         .filter(|l| !l.starts_with("Traceback") && !l.contains("File \"/"))
@@ -97,8 +98,8 @@ mod tests {
         assert_eq!(long.chars().count(), 501);
         assert!(long.ends_with('\u{2026}'));
         assert_eq!(scrub_message("", 400), "Request failed");
-        let echo = "validation error: {'input': 'private'}";
-        assert_eq!(scrub_message(echo, 400), "Request validation failed");
+        let echo = "temperature: expected a number, 'input': 'private'";
+        assert_eq!(scrub_message(echo, 400), "temperature: expected a number");
         assert_eq!(scrub_message(echo, 500), "Internal server error");
     }
 

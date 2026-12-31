@@ -71,6 +71,7 @@ async fn adapt(resp: Response<Body>, echo: EchoContext, streaming: bool) -> Resp
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(error = %e, "responses: failed to read upstream reply");
+            parts.headers.remove(header::RETRY_AFTER);
             parts.status = StatusCode::BAD_GATEWAY;
             return rebuild(
                 parts,
