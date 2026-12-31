@@ -125,12 +125,13 @@ _SP_PAD_MASK_DISABLED = envs.SGLANG_DIFFUSION_DISABLE_SP_PAD_MASK
 # Backends the head-group pipeline runs against: each computes a head
 # independently, so a head group comes out as those heads do in the full call.
 # Supported backends: FlashAttention (Hopper), cuDNN SDPA (Blackwell),
-# and SubBlock sparse attention.
+# SubBlock sparse attention, and AITER (ROCm, with SGLANG_DIFFUSION_SDMA_A2A=1).
 PIPELINED_ATTENTION_BACKENDS = (
     AttentionBackendEnum.FA,
     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
     AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
     AttentionBackendEnum.FLASHINFER_CUTE_DSL,
+    AttentionBackendEnum.AITER,
 )
 
 
@@ -519,6 +520,9 @@ def apply_attention_backend_override(
     """Flip to a prepared impl (None = construction default); cannot fail."""
     if layer._required_attention_backend is not None:
         return
+    # Record the rank-uniform override target before resolving defaults or
+    # early-returning so ring agreement scopes stay identical across ranks.
+    layer._ring_backend_override = target
     target = target or layer._default_attn_backend
     if target is layer.backend:
         return
@@ -998,6 +1002,7 @@ class USPAttention(nn.Module):
     """
 
     _usp_a2a_stream = None
+    _ring_backend_override: AttentionBackendEnum | None = None
 
     def __init__(
         self,
@@ -1099,11 +1104,20 @@ class USPAttention(nn.Module):
         self.skip_sequence_parallel = skip_sequence_parallel
         self.enable_packed_qkv_input_a2a = bool(enable_packed_qkv_input_a2a)
         self._pipeline_declined: set = set()
+        self._ring_backend_override = None
+        self._ring_fused_cache: dict[tuple, bool] = {}
         self.sp_attention_mode, self.sp_attention_mode_is_auto = (
             _resolve_sp_attention_mode(
                 causal=causal, sparse_backend=self.backend.is_sparse
             )
         )
+
+    def _ring_agreement_cache(self) -> dict[tuple, bool]:
+        cache = self.__dict__.get("_ring_fused_cache")
+        if cache is None:
+            cache = {}
+            self._ring_fused_cache = cache
+        return cache
 
     def _get_usp_a2a_stream(self):
         if USPAttention._usp_a2a_stream is None:
@@ -1940,6 +1954,8 @@ class USPAttention(nn.Module):
                 attn_impl=self.attn_impl,
                 is_causal=self.causal,
                 dropout_p=self.dropout_p,
+                agreement_cache=self._ring_agreement_cache(),
+                agreement_key=self._ring_backend_override,
             )
         else:
             # -> [B, S, H_local, D]
@@ -2679,7 +2695,13 @@ class USPAttention(nn.Module):
         if get_ring_parallel_world_size() > 1:
             assert attn_mask is None, "masked replicated KV does not support ring"
             out_ring, lse_ring = ring_attn(
-                q, k_shard, v_shard, self.attn_impl, return_softmax_lse=True
+                q,
+                k_shard,
+                v_shard,
+                self.attn_impl,
+                return_softmax_lse=True,
+                agreement_cache=self._ring_agreement_cache(),
+                agreement_key=self._ring_backend_override,
             )
             out_rep, lse_rep, *_ = self.attn_impl.forward(
                 q, k_rep, v_rep, attn_metadata=None, return_softmax_lse=True

@@ -66,31 +66,41 @@ def pick_tail_chunks(num_blocks: int, num_ctas: int, block_tiles: int) -> int:
     return min((1, 2, 4, 8, 16, 32), key=launch_time)
 
 
-# The scratch buffers below are one per process: launches sharing them must not overlap (indexer calls on two
-# streams at once).
+# The scratch buffers below are cached per device: launches on the same device must not overlap
+# (indexer calls on two streams at once).
 # TODO(DarkSharpness): borrow them from a per-stream zero allocator;
 # a kernel that leaves its scratch zero can share it.
-_WORKSPACE: Optional[torch.Tensor] = None
-_SAMPLE_CODES: Optional[torch.Tensor] = None
+_WORKSPACE: dict[int, torch.Tensor] = {}
+_SAMPLE_CODES: dict[int, torch.Tensor] = {}
+
+
+def _device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return device.index
+    return torch.cuda.current_device() if device.type == "cuda" else -1
 
 
 def _workspace(device: torch.device, size: int) -> torch.Tensor:
     """int32 scratch of the scan pieces (zero between launches; every launch leaves it zero)."""
-    global _WORKSPACE
-    if _WORKSPACE is None or _WORKSPACE.numel() < size:
-        _WORKSPACE = torch.zeros(max(size, 4096), dtype=torch.int32, device=device)
-    return _WORKSPACE
+    dev_idx = _device_index(device)
+    buf = _WORKSPACE.get(dev_idx)
+    if buf is None or buf.numel() < size:
+        buf = torch.zeros(max(size, 4096), dtype=torch.int32, device=device)
+        _WORKSPACE[dev_idx] = buf
+    return buf
 
 
 def _sample_codes(device: torch.device) -> torch.Tensor:
     """Scratch of the sample codes between the two threshold passes: per CTA 32 sample tiles x 2 key halves x 256
     math threads x 4 rows x 16 bits (2 rows used at 64 heads; no zeroing needed)."""
-    global _SAMPLE_CODES
-    if _SAMPLE_CODES is None:
-        _SAMPLE_CODES = torch.empty(
+    dev_idx = _device_index(device)
+    buf = _SAMPLE_CODES.get(dev_idx)
+    if buf is None:
+        buf = torch.empty(
             _num_sms(device) * 32 * 2 * 256 * 2, dtype=torch.int32, device=device
         )
-    return _SAMPLE_CODES
+        _SAMPLE_CODES[dev_idx] = buf
+    return buf
 
 
 @cache_once
@@ -101,14 +111,16 @@ def is_fp8_indexer_supported() -> bool:
 
 
 @cache_once
-def _jit_fp8_indexer_module(num_heads: int, kv_stages: int, q_stages: int) -> Module:
+def _jit_fp8_indexer_module(
+    num_heads: int, kv_stages: int, q_stages: int, exact_relu: bool = False
+) -> Module:
     if not is_fp8_indexer_supported():
         raise RuntimeError("fp8_indexer_candidates requires CUDA SM100")
     if num_heads not in FP8_INDEXER_NUM_HEADS:
         raise RuntimeError(
             f"num_heads must be one of {FP8_INDEXER_NUM_HEADS}, got {num_heads}"
         )
-    args = make_cpp_args(num_heads, kv_stages, q_stages)
+    args = make_cpp_args(num_heads, kv_stages, q_stages, exact_relu)
     return load_jit(
         "dsa_prefill_fp8_indexer",
         *args,
@@ -132,6 +144,7 @@ def fp8_indexer_candidates(
     kv_stages: int = DEFAULT_KV_STAGES,
     q_stages: int = DEFAULT_Q_STAGES,
     tail_chunks: Optional[int] = None,
+    exact_relu: bool = False,
     out: Optional[Fp8IndexerCandidates] = None,
 ) -> Fp8IndexerCandidates:
     """``q_fp8`` is ``[rows, heads, 128]`` with 32 or 64 heads, ``weights``
@@ -139,7 +152,7 @@ def fp8_indexer_candidates(
     ``kv_scale[j] * sum_h weights[r, h] * relu(q_fp8[r, h] . kv_fp8[j])``
     (DeepGEMM ``fp8_mqa_logits`` arithmetic) and keeps every ``(score, j -
     ks[r])`` with ``score >= T[r]``, ``T[r]`` the j'-th largest of a sample
-    of single keys on an odd stride (65, 129 or 257 by span) of the row's
+    of single keys on a prime stride (67, 131 or 257 by span) of the row's
     scores (``j' = ceil((1 + 4 sqrt(2 / j)) j)``,
     ``j = topk * samples / keys``), so the candidates contain the row's exact
     top-``topk``. Rows with at most ``dense_bound`` keys (default ``topk``)
@@ -155,7 +168,7 @@ def fp8_indexer_candidates(
     on the dense path (DeepGEMM logits + top-k).
     """
     rows, num_heads = q_fp8.shape[:2]
-    module = _jit_fp8_indexer_module(num_heads, kv_stages, q_stages)
+    module = _jit_fp8_indexer_module(num_heads, kv_stages, q_stages, exact_relu)
     if dense_bound is None:
         dense_bound = topk
     num_blocks = -(-rows // FP8_INDEXER_BLOCK_ROWS[num_heads])
