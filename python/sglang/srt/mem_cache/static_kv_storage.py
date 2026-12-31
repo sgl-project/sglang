@@ -11,6 +11,7 @@ entries each static pool family registers. All of it goes when those pools do.
 
 from __future__ import annotations
 
+import enum
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -157,6 +158,7 @@ class StaticKVStorage:
         self._num_hidden_layers = num_hidden_layers
         self._owner_region: Optional[Region] = None
         self._state_entries: Optional[_StaticStateEntries] = None
+        self._label_entries: Tuple[LabelStateEntry, ...] = ()
         # A window pool's kept tail, by the window pool's name, bound once at
         # startup (`bind_window_retention`).
         self._window_retention: Optional[Dict[str, int]] = None
@@ -189,6 +191,23 @@ class StaticKVStorage:
             self._num_hidden_layers = num_hidden_layers
             self._state_entries = None
 
+    def bind_label_entries(self, entries: Tuple[LabelStateEntry, ...]) -> None:
+        """Label rows a PD peer registers after the pools' own state entries:
+        the KV canary's, one entry per band."""
+        if entries != self._label_entries:
+            self._label_entries = entries
+            self._state_entries = None
+
+    def label_entries(self) -> Tuple[LabelStateEntry, ...]:
+        return self._label_entries
+
+    def prompt_rows(self, req: Req) -> Tuple[torch.Tensor, Mapping[str, int]]:
+        """Return the prompt's full slots and each window's first retained position."""
+        slots = self.requests.req_to_token[
+            req.kv.req_pool_idx, : len(req.origin_input_ids)
+        ]
+        return slots, req.kv.evicted_seqlens()
+
     def adopt_bindings(self, other: StaticKVStorage) -> None:
         """Keep what ``other``, the same pools' storage over another request
         table, was told at startup."""
@@ -199,6 +218,7 @@ class StaticKVStorage:
         self.bind_transfer_draft(
             other._draft_token_to_kv_pool, other._num_hidden_layers
         )
+        self.bind_label_entries(other._label_entries)
 
     def resume_units(
         self,
@@ -435,6 +455,7 @@ class StaticKVStorage:
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
         reprefill_tail_tokens: int = 0,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         if tracking is not None:
             advance_tracking(self, req, tracking)
@@ -455,7 +476,14 @@ class StaticKVStorage:
             eviction_interval=eviction_interval,
             reprefill_tail_tokens=reprefill_tail_tokens,
             window_sub_pool=window_sub_pool or _WINDOW,
+            retain_ranges=retain_ranges,
         )
+
+    def free_window_rows(
+        self, sub_pool: str, ids: torch.Tensor, *, start_pos: int
+    ) -> None:
+        """See `KVStorage.free_window_rows`: a static pool has one window."""
+        self._allocator.free_swa_segment(ids, start_pos=start_pos)
 
     def record_forward(
         self,
@@ -851,8 +879,23 @@ class StaticKVStorage:
         return ()
 
     def entry_wire_key(self, entry: WireEntry) -> Optional[str]:
-        """See `KVStorage.entry_wire_key`: none for a static pool's entries."""
-        return None
+        """See `KVStorage.entry_wire_key`: none for a static pool's own
+        entries; a label entry's names the label format, so peers with
+        another format refuse to pair."""
+        label = self._states().labels.get(entry.sub_pool)
+        return label.wire_key if label is not None else None
+
+    def entry_page_scope(self, entry: WireEntry) -> Optional[LabelPageScope]:
+        """See `KVStorage.entry_page_scope`: local page-selection rule for a
+        registered label entry, or None to dispatch by state type."""
+        label = self._states().labels.get(entry.sub_pool)
+        return label.page_scope if label is not None else None
+
+    def entry_page_sub_pool(self, entry: WireEntry) -> Optional[str]:
+        """See `KVStorage.entry_page_sub_pool`: window sub-pool name for a
+        window-scoped label entry, or None."""
+        label = self._states().labels.get(entry.sub_pool)
+        return label.window_sub_pool if label is not None else None
 
     def sub_pool_names(self) -> Tuple[str, ...]:
         return (self.owner,)
@@ -938,8 +981,29 @@ class StaticKVStorage:
                 draft_token_to_kv_pool=self._draft_token_to_kv_pool,
                 total_kv_layers=self._num_hidden_layers,
                 state_pool=None if state is None else state.pool,
+                label_entries=self._label_entries,
             )
         return self._state_entries
+
+
+class LabelPageScope(str, enum.Enum):
+    """Which logical KV pages a label entry's rows follow on PD transfer."""
+
+    SUFFIX = "suffix"
+    WINDOW = "window"
+
+
+class LabelStateEntry(msgspec.Struct, frozen=True, kw_only=True):
+    """One band's label rows, registered as a PD state entry."""
+
+    state_type: Any  # disaggregation.base.conn.StateType
+    region: Region
+    # The label format and fingerprint recipe the rows are written in.
+    wire_key: str
+    # Which logical KV pages these label rows follow on PD transfer.
+    page_scope: LabelPageScope = LabelPageScope.SUFFIX
+    # Optional window sub-pool identity for window-scoped entries.
+    window_sub_pool: Optional[str] = None
 
 
 class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
@@ -948,6 +1012,7 @@ class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
     # A state entry's view, for the entries that have one, read when asked.
     views: Dict[str, Callable[[], Any]]
     wire_entries: Tuple[WireEntry, ...]
+    labels: Dict[str, LabelStateEntry]
 
 
 def _static_owner_region(token_to_kv_pool) -> Region:
@@ -1012,16 +1077,26 @@ def registers_plain_block_scales(token_to_kv_pool) -> bool:
     )
 
 
+def _dsa_index_layer_ids(pool, layer_ids, ptrs):
+    # FP4 registers all key pages followed by all scale pages in the same order.
+    groups = 2 if pool.index_k_fp4 else 1
+    if pool.layer_shard_enabled:
+        start = pool.layer_shard_start - pool.start_layer
+        layer_ids = layer_ids[start : start + len(ptrs) // groups]
+    return list(layer_ids) * groups
+
+
 def _static_state_entries(
     token_to_kv_pool,
     *,
     draft_token_to_kv_pool,
     total_kv_layers: Optional[int],
     state_pool,
+    label_entries: Tuple[LabelStateEntry, ...] = (),
 ) -> _StaticStateEntries:
     """A static pool's state entries in the order PD peers register them; a
     draft's state rides in the target's entries where the pool family shares
-    them."""
+    them. Label entries come last."""
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.disaggregation.utils import remap_draft_layer_ids
     from sglang.srt.hardware_backend.npu.memory_pool_npu import (
@@ -1233,6 +1308,9 @@ def _static_state_entries(
                     )
                 else:
                     dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                    ids = _dsa_index_layer_ids(
+                        dsa_pool, token_to_kv_pool.get_kv_layer_ids(), dsa_ptrs
+                    )
                     tail_ptrs, tail_lens, tail_item_lens = (
                         dsa_pool.get_compress_tail_buf_infos()
                     )
@@ -1256,7 +1334,15 @@ def _static_state_entries(
                         tail_item_lens = list(tail_item_lens) + list(
                             draft_tail_item_lens
                         )
-                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
+                        if total_kv_layers is None:
+                            ids = []
+                        else:
+                            end = total_kv_layers + draft_dsa.layer_num
+                            draft_ids = range(total_kv_layers, end)
+                            ids += _dsa_index_layer_ids(
+                                draft_dsa, draft_ids, draft_ptrs
+                            )
+                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens, layer_ids=ids)
                     if tail_ptrs:
                         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
@@ -1356,6 +1442,16 @@ def _static_state_entries(
                     req_row_lens,
                     req_row_item_lens,
                 )
+
+    if (
+        isinstance(owner_view, DSATokenToKVPool)
+        and owner_view.request_tail_cache is not None
+    ):
+        ptrs, lens, item_lens, layer_ids = (
+            owner_view.request_tail_cache.qsa_pending_state_entries()
+        )
+        if ptrs:
+            add(StateType.QSA_PENDING, ptrs, lens, item_lens, layer_ids=layer_ids)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         # Register unconditionally: under layer split a rank may own no
@@ -1478,6 +1574,10 @@ def _static_state_entries(
             layer_ids=owner_view.model_layer_ids,
         )
 
+    first_label = len(entries)
+    labels = {}
+    entries.extend((label.state_type, label.region, None) for label in label_entries)
+
     regions = {}
     views = {}
     wire_entries = []
@@ -1486,12 +1586,15 @@ def _static_state_entries(
         regions[key] = region
         if view is not None:
             views[key] = view
+        if i >= first_label:
+            labels[key] = label_entries[i - first_label]
         wire_entries.append(WireEntry(sub_pool=key, part="", state_type=state_type))
     return _StaticStateEntries(
         owner_view=owner_view,
         regions=regions,
         views=views,
         wire_entries=tuple(wire_entries),
+        labels=labels,
     )
 
 

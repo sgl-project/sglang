@@ -282,8 +282,17 @@ if [[ "$SGLANG_USE_CHECKOUT_RUNTIME" == "1" ]]; then
     mkdir -p "$CHECKOUT_STAGE"
     # See install_checkout_sglang.sh: tar exit 1 is a warning ("file changed as
     # we read it", raised spuriously by NFS attribute caching), 2+ is an error.
+    # .git is ~2 GB of the ~2.2 GB tree and $HOME has a per-user quota. When the
+    # workspace is under $HOME, containers already see it via /host_home, so they
+    # copy .git from there instead of from the stage (setuptools-scm needs tags).
+    CHECKOUT_GIT_EXCLUDE='./.git/config'
+    CHECKOUT_GIT=""
+    if [[ "$GITHUB_WORKSPACE" == "$HOME"/* && -d "$GITHUB_WORKSPACE/.git" ]]; then
+        CHECKOUT_GIT_EXCLUDE='./.git'
+        CHECKOUT_GIT="/host_home/${GITHUB_WORKSPACE#"$HOME"/}/.git"
+    fi
     set +e
-    tar --exclude='__pycache__' --exclude='*.pyc' --exclude='.git/config' \
+    tar --exclude='__pycache__' --exclude='*.pyc' --exclude="$CHECKOUT_GIT_EXCLUDE" \
         -C "$GITHUB_WORKSPACE" -cf - . | tar -C "$CHECKOUT_STAGE" -xf -
     STAGE_TAR_RC=("${PIPESTATUS[@]}")
     set -e
@@ -300,7 +309,7 @@ if [[ "$SGLANG_USE_CHECKOUT_RUNTIME" == "1" ]]; then
         echo "       tar rc were create=${STAGE_TAR_RC[0]} extract=${STAGE_TAR_RC[1]}" >&2
         exit 1
     fi
-    CHECKOUT_DOCKER_ARGS="$CHECKOUT_DOCKER_ARGS -e SGLANG_CHECKOUT_SHA=$CHECKOUT_SHA -v $CHECKOUT_STAGE:/sglang-checkout:ro"
+    CHECKOUT_DOCKER_ARGS="$CHECKOUT_DOCKER_ARGS -e SGLANG_CHECKOUT_SHA=$CHECKOUT_SHA -e SGLANG_CHECKOUT_GIT=$CHECKOUT_GIT -v $CHECKOUT_STAGE:/sglang-checkout:ro"
 else
     echo "SGLANG_USE_CHECKOUT_RUNTIME=0; using sglang package baked into image."
 fi
@@ -704,7 +713,27 @@ if (( _tar_rc[0] > 1 || _tar_rc[1] != 0 )); then
   exit 1
 fi
 
+# When the stage leaves out .git, copy the runner's own (minus config, which the
+# stage never carried) to local disk: git straight on NFS is too slow, version
+# resolution takes ~37 s against setuptools-scm's 40 s timeout.
+if [[ -n "${SGLANG_CHECKOUT_GIT:-}" ]]; then
+  if [[ ! -f "$SGLANG_CHECKOUT_GIT/HEAD" ]]; then
+    echo "[checkout-sglang] ERROR: no git metadata at $SGLANG_CHECKOUT_GIT" >&2
+    exit 1
+  fi
+  rm -rf "$RUNTIME_CHECKOUT/.git"
+  cp -r "$SGLANG_CHECKOUT_GIT" "$RUNTIME_CHECKOUT/.git"
+  rm -f "$RUNTIME_CHECKOUT/.git/config"
+fi
+
 git config --global --add safe.directory "$RUNTIME_CHECKOUT" || true
+if [[ -n "${SGLANG_CHECKOUT_SHA:-}" ]]; then
+  _git_sha="$(git -C "$RUNTIME_CHECKOUT" rev-parse HEAD)"
+  if [[ "$_git_sha" != "$SGLANG_CHECKOUT_SHA" ]]; then
+    echo "[checkout-sglang] ERROR: git HEAD $_git_sha != staged $SGLANG_CHECKOUT_SHA" >&2
+    exit 1
+  fi
+fi
 
 # The ROCm pyproject variant is the one used by AMD CI. Mutate only the private
 # /tmp copy so prefill/decode/bench never race on the read-only checkout mount.

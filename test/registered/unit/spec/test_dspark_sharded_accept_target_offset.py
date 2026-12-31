@@ -17,7 +17,7 @@ BS, SLOTS, GAMMA = 6, 4, 3
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestShardedAcceptTargetOffset(CustomTestCase):
     def _run(self, *, vocab, start, width, align, temps):
-        from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
+        from sglang.kernels.ops.communication.dspark_sharded_accept import (
             accept_sampling_sharded,
         )
 
@@ -54,7 +54,7 @@ class TestShardedAcceptTargetOffset(CustomTestCase):
         self._run(vocab=2016, start=0, width=504, align=8, temps=temps)
 
     def _accept(self, **kw):
-        from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
+        from sglang.kernels.ops.communication.dspark_sharded_accept import (
             accept_sampling_sharded,
         )
 
