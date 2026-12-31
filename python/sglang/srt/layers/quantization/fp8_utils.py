@@ -2972,38 +2972,31 @@ def requant_block_scale_ue8m0_for_deepgemm(
     ):
         return False
 
-    packed = getattr(weight_scale, "ue8m0_packed", None)
+    k_groups = weight_scale.shape[-1]
     weight_storage = weight.data
     requant_weight_ue8m0_inplace(weight, weight_scale, weight_block_size)
-    if packed is not None:
-        # Captured CUDA graphs read the storages of the first load.
-        for param, storage in ((weight, weight_storage), (weight_scale, packed)):
-            storage.copy_(param.data)
-            param.data = storage
+    if not grouped_moe:
+        # CUDA graphs still read the weight and scale buffers from the first load.
+        packed = getattr(weight_scale, "ue8m0_packed", None)
+        if packed is not None:
+            weight.data = weight_storage.copy_(weight.data)
+            weight_scale.data = packed.copy_(weight_scale.data)
         weight_scale.ue8m0_packed = None
+        weight_scale.ue8m0_k_groups = k_groups
     weight_scale.format_ue8m0 = True
-    weight_scale.ue8m0_requanted = True
     return True
 
 
-def restore_block_scale_ue8m0_for_deepgemm(
-    weight: torch.nn.Parameter,
-    weight_scale: torch.nn.Parameter,
-    weight_block_size: List[int],
-) -> None:
-    """Undo requant_block_scale_ue8m0_for_deepgemm so checkpoint scales load again.
-
-    The requantized weight stays; its UE8M0 scales come back as exact fp32 values.
-    """
-    if not getattr(weight_scale, "ue8m0_requanted", False):
+def restore_block_scale_ue8m0_for_deepgemm(weight_scale: torch.nn.Parameter) -> None:
+    # Only requantized block FP8 has a checkpoint width. Native MXFP8 stays packed.
+    k_groups = getattr(weight_scale, "ue8m0_k_groups", None)
+    if k_groups is None or not weight_scale.format_ue8m0:
         return
-    k = weight.shape[-1]
     packed = weight_scale.data
-    scale = _inverse_transform_scale_ue8m0_impl(packed, validate=False)
-    weight_scale.data = scale[..., : ceil_div(k, weight_block_size[1])].contiguous()
+    scales = _inverse_transform_scale_ue8m0_impl(packed)
+    weight_scale.data = scales[..., :k_groups].contiguous()
     weight_scale.ue8m0_packed = packed
     weight_scale.format_ue8m0 = False
-    weight_scale.ue8m0_requanted = False
 
 
 def requant_weight_ue8m0(
@@ -3231,47 +3224,11 @@ def inverse_transform_scale_ue8m0(sf_packed, mn):
     return sf_fp32
 
 
-# Inverse impl can refer to DeepGEMM's torch impl in get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl
-def _inverse_transform_scale_ue8m0_impl(sf_packed, validate: bool = True):
-    """
-    NOTE: We assume k is aligned
-    :param sf_packed: (scale_mn, scale_k/4) int32
-    :return: (scale_mn, scale_k), float32
-    """
-    if len(sf_packed.shape) == 3:
-        return torch.stack(
-            [
-                _inverse_transform_scale_ue8m0_impl(x, validate=validate)
-                for x in sf_packed
-            ],
-            dim=0,
-        )
-
-    block_size = 128
-    assert len(sf_packed.shape) == 2, f"{sf_packed.shape=}"
-    assert sf_packed.dtype == torch.int32
-
-    mn_repeat_128, k_div_4 = sf_packed.shape
-    mn = ceil_div(mn_repeat_128, block_size)
-    k = k_div_4 * 4
-
-    # packed u8 -> fp32
-    sf_u8 = sf_packed.contiguous().flatten().view(torch.uint8).view(mn_repeat_128, k)
-    sf_fp32 = (sf_u8.to(torch.int32) << 23).view(torch.float32)
-
-    # remove repeat; the last block may be partial
-    sf_unrepeated = sf_fp32[::block_size].contiguous()
-    if validate:
-        sf_reshaped = sf_unrepeated.repeat_interleave(block_size, dim=0)[:mn_repeat_128]
-        if not torch.all(sf_reshaped == sf_fp32):
-            from sglang.srt.debug_utils.dumper import get_tensor_info
-
-            raise AssertionError(
-                f"sf_unrepeated != sf_reshaped ({get_tensor_info(sf_unrepeated)=} {get_tensor_info(sf_reshaped)=})"
-            )
-
-    assert sf_unrepeated.shape == (mn, k)
-    return sf_unrepeated
+def _inverse_transform_scale_ue8m0_impl(sf_packed):
+    assert sf_packed.ndim in (2, 3) and sf_packed.dtype == torch.int32
+    # DeepGEMM repeats each scale row up to 128 times, including a partial last block.
+    rows = sf_packed[..., ::128, :].clone(memory_format=torch.contiguous_format)
+    return (rows.view(torch.uint8).to(torch.int32) << 23).view(torch.float32)
 
 
 # COPIED FROM DeepGEMM

@@ -1438,13 +1438,11 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.cpu_fp8_packed = True
 
     def restore_weights_before_loading(self, layer: Module) -> None:
-        if not _is_cpu or not layer.cpu_fp8_packed:
+        if not _is_cpu:
             if self.block_quant and not self.use_marlin:
-                restore_block_scale_ue8m0_for_deepgemm(
-                    weight=layer.weight,
-                    weight_scale=layer.weight_scale_inv,
-                    weight_block_size=self.weight_block_size,
-                )
+                restore_block_scale_ue8m0_for_deepgemm(layer.weight_scale_inv)
+            return
+        if not layer.cpu_fp8_packed:
             return
 
         # Filtered reloads also repack untouched layers, so invert both VNNI layouts.

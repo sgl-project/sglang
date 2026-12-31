@@ -146,11 +146,7 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         if self.strategy == QuantizationStrategy.BLOCK:
-            restore_block_scale_ue8m0_for_deepgemm(
-                weight=layer.weight,
-                weight_scale=layer.weight_scale,
-                weight_block_size=self.weight_block_size,
-            )
+            restore_block_scale_ue8m0_for_deepgemm(layer.weight_scale)
 
     def process_weights_after_loading(self, layer) -> None:
         if _is_cpu:
