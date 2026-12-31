@@ -301,7 +301,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                     return_value=SimpleNamespace(
                         page_size=128,
                         prefill_max_requests=cap,
-                        max_running_requests=None,
+                        max_running_requests=2,
                         max_total_tokens=None,
                     ),
                 ),
@@ -319,7 +319,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                         index_head_dim=128,
                         hf_config=SimpleNamespace(index_n_heads=64, index_topk=2048),
                     ),
-                    available_bytes=2 * (2048 * 1152 + 256 * (256 + 4)) + 2 * 256 * 4,
+                    available_bytes=1 << 30,
                     index_k_and_draft_bytes_per_token=256,
                     context_len=129,
                     num_layers=1,
@@ -425,7 +425,18 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
             spec_algorithm=SimpleNamespace(
                 is_eagle=lambda: True, is_dflash_family=lambda: False
             ),
-            spec_aux_config=SimpleNamespace(eagle_draft_num_layers=1),
+            draft_runners=(
+                SimpleNamespace(
+                    model_config=model,
+                    layer_info=SimpleNamespace(num_effective_layers=1),
+                    kv_cache_dtype=torch.float8_e4m3fn,
+                    kv_cache_dtype_str="fp8_e4m3",
+                    use_mla_backend=True,
+                    spec_algorithm=SimpleNamespace(
+                        is_eagle=lambda: True, is_dflash_family=lambda: False
+                    ),
+                ),
+            ),
             fused_entry_bytes=lambda _: None,
         )
 

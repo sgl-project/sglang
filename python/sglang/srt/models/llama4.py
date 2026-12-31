@@ -55,7 +55,7 @@ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.llama import LlamaForCausalLM, LlamaMLP
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, process_model_config
 from sglang.srt.utils import fast_topk, get_compiler_backend, is_cuda, is_npu
 from sglang.srt.utils.device import get_current_device_stream_fast
 
@@ -396,7 +396,11 @@ class Llama4DecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
         rope_theta = config.rope_parameters["rope_theta"]
         rope_scaling = config.rope_parameters
-        max_position_embeddings = config.max_position_embeddings
+        # The declared 10M positions cost 5 GiB of RoPE table per rank;
+        # ModelRunner grows the table past context_len for speculative decoding.
+        max_position_embeddings = min(
+            config.max_position_embeddings, process_model_config().context_len
+        )
 
         self.self_attn = Llama4Attention(
             config=config,

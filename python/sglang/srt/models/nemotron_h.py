@@ -94,6 +94,7 @@ from sglang.srt.model_loader.weight_utils import (
     replace_substrings,
 )
 from sglang.srt.models.nemotron_h_utils import make_stage_boundary, stage_facts
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -529,16 +530,13 @@ class NemotronHMoE(nn.Module):
             from sglang.srt.utils import use_intel_amx_backend
 
             if use_intel_amx_backend(self.gate):
-                # NOTE: weight_packed_linear accumulates in fp32 but writes the
-                # output in the input dtype (BF16), so the trailing .float()
-                # does NOT recover fp32 router precision. Logits whose fp32 gap
-                # is below one BF16 ulp may tie or swap order, which can change
-                # the selected top-k experts versus the fp32 GPU path. This is
-                # bounded by BF16 rounding of the logits and is covered by
-                # test/registered/cpu/test_router_logits_precision.py.
                 return torch.ops.sgl_kernel.weight_packed_linear(
-                    hidden_states.contiguous(), self.gate.weight, None, True
-                ).float()
+                    hidden_states,
+                    self.gate.weight,
+                    None,
+                    True,
+                    torch.float32,
+                )
             return torch.mm(hidden_states.float(), self.gate.weight.t().float())
         return torch.mm(hidden_states, self.gate.weight.t(), out_dtype=torch.float32)
 
@@ -1294,8 +1292,8 @@ class NemotronHForCausalLM(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     def set_dflash_layers_to_capture(self, layer_ids: list[int]):
         if not self.pp_group.is_last_rank:
