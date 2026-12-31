@@ -3,11 +3,20 @@ import importlib.util
 from typing import Optional
 
 import torch
+from packaging.version import Version
 
 from sglang.kernels.arch import current_arch
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.utils import cpu_has_amx_support, is_cpu
+
+_is_cpu_amx = is_cpu() and cpu_has_amx_support()
+if _is_cpu_amx:
+    import sgl_kernel  # noqa: F401
 
 _linear_bf16_fp32_algo = envs.SGLANG_OPT_BF16_FP32_GEMM_ALGO.get()
+# Call sites test this before uses_triton_bf16_fp32, so other backends skip the call.
+TRITON_SELECTED = _linear_bf16_fp32_algo == "triton"
 _HPC_GEMM_WEIGHT_CACHE_ATTR = "_sglang_bf16xfp32_weight_cache"
 # The HPC-Ops bf16xfp32 GEMM consumes the fp32 weight decomposed into two
 # bf16 halves: w_high = w.bf16 and w_low = ((w - w_high) / scale).bf16 with
@@ -103,8 +112,20 @@ def hpc_bf16xfp32_gemm_enabled() -> bool:
     return _linear_bf16_fp32_algo == "hpc" and _hpc_gemm_bf16xfp32_available()
 
 
+@functools.cache
+def _supports_bf16_fp32_output(torch_version: str, hip_version: Optional[str]) -> bool:
+    # The Torch 2.9 dev build in the ROCm 7.0 image accepts out_dtype but
+    # rejects BF16 -> FP32 GEMM. Keep the existing FP32-input fallback there.
+    return hip_version is None or Version(torch_version) >= Version("2.9.1")
+
+
 def _linear_bf16_fp32_cublas(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    if x.is_cuda and x.dtype == torch.bfloat16 and y.dtype == torch.bfloat16:
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and y.dtype == torch.bfloat16
+        and _supports_bf16_fp32_output(torch.__version__, torch.version.hip)
+    ):
         return torch.mm(x, y.t(), out_dtype=torch.float32)
     return torch.mm(x.float(), y.float().t())
 
@@ -132,12 +153,31 @@ def _linear_bf16_fp32_hpc(
     )
 
 
+def uses_triton_bf16_fp32(x: torch.Tensor, y: torch.Tensor) -> bool:
+    """Whether SGLANG_OPT_BF16_FP32_GEMM_ALGO=triton serves this BF16 GEMM.
+
+    Not in batch-invariant mode: the Triton tiles and K split change with the row
+    count, so torch.mm and its batch-invariant override must run instead."""
+    return (
+        TRITON_SELECTED
+        and x.is_cuda
+        and x.dtype == y.dtype == torch.bfloat16
+        and not is_batch_invariant_mode_enabled()
+    )
+
+
 def linear_bf16_fp32(
     x: torch.Tensor,
     y: torch.Tensor,
     *,
     hpc_kernel_min_m: Optional[int] = None,
 ) -> torch.Tensor:
+    if (
+        _is_cpu_amx
+        and y.dtype == torch.float32
+        and x.dtype in (torch.bfloat16, torch.float16)
+    ):
+        return torch.ops.sgl_kernel.linear_bf16_fp32_cpu(x, y, None)
     if hpc_kernel_min_m is not None:
         output = _linear_bf16_fp32_hpc(x, y, min_m=hpc_kernel_min_m)
         if output is not None:
@@ -148,6 +188,11 @@ def linear_bf16_fp32(
         if output is not None:
             return output
         return _linear_bf16_fp32_cublas(x, y)
+    elif TRITON_SELECTED and uses_triton_bf16_fp32(x, y):
+        # Bits independent of operand addresses; see bf16_fp32_triton.py.
+        from sglang.kernels.ops.gemm.bf16_fp32_triton import linear_bf16_fp32_triton
+
+        return linear_bf16_fp32_triton(x, y)
     elif _linear_bf16_fp32_algo == "deep_gemm" and y.dtype == torch.bfloat16:
         from sglang.srt.layers import deep_gemm_wrapper
 

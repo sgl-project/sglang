@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import torch
 
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+from sglang.multimodal_gen.runtime.cache.conditioning import use_gpu_conditioning_hash
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import use_vae_fast_path
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.condition_encoding import (
     ConditionEncodingStage,
@@ -20,7 +23,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (
     MINIMAX_H3_FL2VA_KEYFRAME_SIGNATURES,
 )
-from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args import (
+    ServerArgs,
+    get_global_server_args,
+)
 
 
 class MiniMaxH3VisualEncodingStage(ConditionEncodingStage):
@@ -228,7 +234,11 @@ class MiniMaxH3VisualEncodingStage(ConditionEncodingStage):
 
         # Parallel tiling gives each replicated rank complete tiles, then gathers
         # them before the seeded posterior sample.
-        prepared = minimax_h3_prepared_keyframes(batch, plan)
+        prepared = minimax_h3_prepared_keyframes(
+            batch,
+            plan,
+            keyframe_fit=get_global_server_args().pipeline_config.keyframe_fit,
+        )
         prepared_indices = tuple(prepared.get("semantic_frame_indices") or ())
         if prepared_indices not in MINIMAX_H3_FL2VA_KEYFRAME_SIGNATURES or len(
             prepared.get("images") or ()
@@ -276,6 +286,7 @@ class MiniMaxH3VisualEncodingStage(ConditionEncodingStage):
             "frame_count": prepared.get("frame_count"),
         }
 
+    @use_gpu_conditioning_hash()
     def _encode_reference_video(self, batch: Req, plan) -> None:
         """ref2va video/video_audio encode from shared transformed frames."""
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
@@ -324,6 +335,7 @@ class MiniMaxH3VisualEncodingStage(ConditionEncodingStage):
         payload["videos"] = entries
         batch.extra[MINIMAX_H3_REFERENCE_VIDEO_ROWS_EXTRA_KEY] = payload
 
+    @use_gpu_conditioning_hash()
     def _encode_reference_image(self, batch: Req, plan, server_args) -> None:
         """ref2va reference image encode: cap_resize (intrinsic
         geometry) + the verified keyframe recipe; rows use the image's OWN
@@ -379,25 +391,28 @@ class MiniMaxH3VisualEncodingStage(ConditionEncodingStage):
                 batch, plan, server_args, reference_grids=grids
             ).generator
         entries = []
-        for item, image, (latent_h, latent_w) in zip(
-            prepared["images"], vae_images, grids
+        with use_vae_fast_path(
+            self.video_vae, quality_allows(batch.quality, "lossless")
         ):
-            rows = minimax_h3_encode_keyframe_cond_rows(
-                self.video_vae,
-                image,
-                self.vae_arch_config,
-                crop_to_even=original_geometry,
-                generator=generator,
-            )
-            entries.append(
-                {
-                    "rows": rows,
-                    "latent_h": latent_h,
-                    "latent_w": latent_w,
-                    "condition_index": int(item["condition_index"]),
-                    "material_chain": "image.reference_preserve",
-                }
-            )
+            for item, image, (latent_h, latent_w) in zip(
+                prepared["images"], vae_images, grids
+            ):
+                rows = minimax_h3_encode_keyframe_cond_rows(
+                    self.video_vae,
+                    image,
+                    self.vae_arch_config,
+                    crop_to_even=original_geometry,
+                    generator=generator,
+                )
+                entries.append(
+                    {
+                        "rows": rows,
+                        "latent_h": latent_h,
+                        "latent_w": latent_w,
+                        "condition_index": int(item["condition_index"]),
+                        "material_chain": "image.reference_preserve",
+                    }
+                )
         payload = dict(entries[0])  # single-image consumers keep the keys
         payload["images"] = entries
         batch.extra[MINIMAX_H3_REFERENCE_IMAGE_ROWS_EXTRA_KEY] = payload

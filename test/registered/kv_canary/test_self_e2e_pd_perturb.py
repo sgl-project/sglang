@@ -7,8 +7,13 @@ from sglang.srt.kv_canary.perturb.config import TargetGroupKind
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.pd_fixture import CanaryPDFixture
 
-register_cuda_ci(est_time=248, stage="extra-a", runner_config="2-gpu-large")
-register_amd_ci(est_time=450, stage="extra-a", runner_config="2-gpu-large-amd")
+register_cuda_ci(est_time=165, stage="extra-a", runner_config="2-gpu-large")
+register_amd_ci(
+    est_time=300,
+    stage="extra-a",
+    runner_config="2-gpu-large-amd",
+    disabled="Static KV canary excludes ROCm in the first release (#57766)",
+)
 
 
 class _PDPerturbBase(CanaryPDFixture):
@@ -42,7 +47,7 @@ class _PDPerturbBase(CanaryPDFixture):
         # distinct_prompts is required for the violation to surface reliably:
         # with a shared prompt, P-side radix caching rewrites each request's
         # req_to_token row to the first-inserted (canonical) copy's slots in
-        # checkpoint BEFORE send_kv_chunk snapshots the indices, so a
+        # checkpoint BEFORE send_kv snapshots the indices, so a
         # flip on a deduped duplicate slot is freed untransferred and never
         # re-verified on either side.
         self.send_parallel_short_requests(n=4, distinct_prompts=True)
@@ -63,11 +68,6 @@ class _PDPerturbBase(CanaryPDFixture):
         self.assert_no_violation(side="prefill", wait_seconds=0.5)
 
 
-class TestPDPerturbMhaFull(_PDPerturbBase):
-    model_mode = "mha"
-    target_group = TargetGroupKind.FULL
-
-
 class TestPDPerturbSwaFull(_PDPerturbBase):
     model_mode = "swa"
     target_group = TargetGroupKind.FULL
@@ -76,6 +76,13 @@ class TestPDPerturbSwaFull(_PDPerturbBase):
 class TestPDPerturbSwaSwa(_PDPerturbBase):
     model_mode = "swa"
     target_group = TargetGroupKind.SWA
+
+
+class TestPDPerturbEagle(_PDPerturbBase):
+    """The prefill's target and draft each flip a byte in rows they sealed."""
+
+    model_mode = "eagle_mock"
+    target_group = TargetGroupKind.FULL
 
 
 if __name__ == "__main__":

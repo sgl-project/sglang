@@ -25,6 +25,8 @@
 //! `kv_events::discovery::fetch_event_config` directly (it returns
 //! `Result<Option<EventConfig>>`); the manager intentionally doesn't.
 
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use reqwest::header::{HeaderValue, AUTHORIZATION};
@@ -33,7 +35,7 @@ use sglang_processor::openai::OpenAiSettings;
 use tracing::warn;
 use url::Url;
 
-use crate::state::kv_events::EventConfig;
+use crate::state::kv_events::{format_tcp_endpoint, EventConfig, RankEndpoints};
 
 /// Default timeout for `/server_info`. Conservative for a small JSON
 /// payload served by SGLang's HTTP server.
@@ -76,7 +78,8 @@ pub struct ServerInfo {
     pub grpc_port: Option<u16>,
     /// Whether a prefill engine computes a request before its decode peer
     /// bootstraps: `--optimistic-prefill-attempts` above 0 or
-    /// `--disaggregation-decode-allocation-policy prefill_complete`.
+    /// `--disaggregation-decode-allocation-policy` set to `prefill_complete`,
+    /// `prefill_start` or `just_in_time`.
     /// `--decode-dispatch-limit` holds decode back until earlier KV has
     /// arrived, so a prefill without either never starts. `None` when
     /// `/server_info` predates the field or did not answer.
@@ -84,6 +87,14 @@ pub struct ServerInfo {
     /// Whether the engine's chat template renders a system message after the
     /// first; `false` when `/server_info` predates the field or did not answer.
     pub supports_inline_system: bool,
+    /// Whether a prefill engine answers a request for at most one token with
+    /// no decode; `false` when `/server_info` predates the field or did not answer.
+    pub prefill_answers_alone: bool,
+    pub media_url_policy: Option<crate::workers::worker::MediaUrlPolicy>,
+    /// `/model_info`'s `has_*_understanding` verdicts; all `None` when the
+    /// endpoint did not answer or the engine predates the fields.
+    pub modality_support: crate::workers::worker::ModalitySupport,
+    pub server_info_missing: bool,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -153,6 +164,7 @@ impl WorkerIntrospector {
         // A worker that answers one endpoint and not the other still gets
         // registered with whatever did answer.
         // Parsed apart, so an engine that reports them oddly loses only OpenAI lowering.
+        let server_info_missing = parsed.is_none();
         let openai = parsed
             .as_ref()
             .filter(|info| info.get("incremental_streaming_output").is_some())
@@ -171,6 +183,14 @@ impl WorkerIntrospector {
         // `/model_info` is the effective identity; `/server_info` is the launch
         // record, kept as the fallback for workers that predate the field
         // there. An empty string is the same as absent on either.
+        let modality_support = model_info
+            .as_ref()
+            .map(|body| crate::workers::worker::ModalitySupport {
+                image: body.has_image_understanding,
+                audio: body.has_audio_understanding,
+                video: body.has_video_understanding,
+            })
+            .unwrap_or_default();
         let non_empty = |name: String| Some(name).filter(|name| !name.is_empty());
         let served_model_name = model_info
             .and_then(|body| body.served_model_name)
@@ -212,10 +232,25 @@ impl WorkerIntrospector {
             grpc_port: parsed.grpc_port,
             prefill_before_bootstrap: parsed.optimistic_prefill_attempts.map(|attempts| {
                 attempts > 0
-                    || parsed.disaggregation_decode_allocation_policy.as_deref()
-                        == Some("prefill_complete")
+                    || matches!(
+                        parsed.disaggregation_decode_allocation_policy.as_deref(),
+                        Some("prefill_complete" | "prefill_start" | "just_in_time")
+                    )
             }),
             supports_inline_system: parsed.supports_inline_system,
+            prefill_answers_alone: parsed.prefill_answers_alone,
+            media_url_policy: parsed.allow_private_media_hosts.map(|allow_private| {
+                crate::workers::worker::MediaUrlPolicy {
+                    allowed_domains: parsed.allowed_media_domains.unwrap_or_default(),
+                    allow_private,
+                    max_file_bytes: parsed
+                        .media_url_max_file_size_mb
+                        .filter(|&mb| mb > 0)
+                        .map(|mb| mb.saturating_mul(1 << 20)),
+                }
+            }),
+            modality_support,
+            server_info_missing,
         }
     }
 
@@ -336,6 +371,13 @@ fn resolve_disaggregation_role(
     }
 }
 
+fn is_wildcard_host(host: &str) -> bool {
+    matches!(
+        host,
+        "*" | "0.0.0.0" | "::" | "[::]" | "::ffff:0.0.0.0" | "[::ffff:0.0.0.0]"
+    )
+}
+
 /// Substitute a wildcard bind host (`*`, `0.0.0.0`, `::`, `[::]`) with
 /// the host parsed from the worker URL — the router has to connect to
 /// a routable address.  An unparsable worker URL leaves the host
@@ -347,26 +389,67 @@ pub(crate) fn resolve_event_config(
     worker_url: &str,
     is_bigram: bool,
 ) -> EventConfig {
-    let host = if matches!(
-        block.endpoint_host.as_str(),
-        "*" | "0.0.0.0" | "::" | "[::]"
-    ) {
-        match Url::parse(worker_url)
-            .ok()
-            .and_then(|u| u.host_str().map(|s| s.to_owned()))
-        {
+    let worker_host = Url::parse(worker_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned));
+    let allow_loopback = worker_host.as_deref().is_some_and(is_loopback_host);
+    let trimmed_endpoint_host = block.endpoint_host.trim();
+    let endpoint_is_wildcard = is_wildcard_host(trimmed_endpoint_host);
+    let host = if endpoint_is_wildcard {
+        match worker_host {
             Some(h) => h,
             None => {
                 warn!(
                     worker_url = %worker_url,
                     "introspect: cannot parse worker_url for wildcard substitution; keeping advertised host"
                 );
-                block.endpoint_host
+                trimmed_endpoint_host.to_owned()
             }
         }
     } else {
-        block.endpoint_host
+        trimmed_endpoint_host.to_owned()
     };
+    let dp_rank_hosts = match block.dp_rank_hosts {
+        Some(raw_hosts) if endpoint_is_wildcard && !raw_hosts.is_empty() => {
+            if raw_hosts.len() != block.dp_size as usize {
+                warn!(
+                    worker_url = %worker_url,
+                    dp_size = block.dp_size,
+                    dp_rank_hosts_len = raw_hosts.len(),
+                    "introspect: dp_rank_hosts length disagrees with dp_size; missing ranks fall back to default host"
+                );
+            }
+            raw_hosts
+                .into_iter()
+                .enumerate()
+                .map(|(dp_rank, raw)| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || is_wildcard_host(trimmed) {
+                        return host.clone();
+                    }
+                    // Same trust boundary as `rank_endpoints`: a host that fails
+                    // concrete-endpoint validation (loopback on a remote worker,
+                    // malformed) falls back to the default host.
+                    if validate_concrete_tcp_endpoint(&format_tcp_endpoint(trimmed, 1), allow_loopback)
+                        .is_none()
+                    {
+                        warn!(
+                            worker_url = %worker_url,
+                            dp_rank,
+                            advertised_host = %trimmed,
+                            "introspect: dp_rank_hosts entry is not a dialable host; falling back to default host"
+                        );
+                        return host.clone();
+                    }
+                    trimmed.to_owned()
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let rank_endpoints = block
+        .rank_endpoints
+        .map(|rows| resolve_rank_endpoints(rows, block.dp_size, worker_url, allow_loopback));
     EventConfig {
         host,
         port_base: block.endpoint_port_base,
@@ -377,7 +460,124 @@ pub(crate) fn resolve_event_config(
         block_size: block.block_size,
         dp_size: block.dp_size,
         is_bigram,
+        rank_endpoints,
+        dp_rank_hosts,
     }
+}
+
+fn resolve_rank_endpoints(
+    rows: Vec<RawRankEndpoints>,
+    dp_size: u32,
+    worker_url: &str,
+    allow_loopback: bool,
+) -> BTreeMap<u32, RankEndpoints> {
+    let mut resolved = BTreeMap::new();
+    for row in rows {
+        if row.dp_rank >= dp_size || resolved.contains_key(&row.dp_rank) {
+            warn!(
+                worker_url,
+                dp_rank = row.dp_rank,
+                dp_size,
+                "introspect: ignoring out-of-range or duplicate rank_endpoints row"
+            );
+            continue;
+        }
+        let check = |field: &'static str, raw: Option<String>| -> Option<String> {
+            let raw = raw?;
+            let valid = validate_concrete_tcp_endpoint(&raw, allow_loopback);
+            if valid.is_none() {
+                warn!(worker_url, dp_rank = row.dp_rank, field, endpoint = %raw, "introspect: rejecting invalid concrete TCP endpoint");
+            }
+            valid
+        };
+        let entry = RankEndpoints {
+            endpoint: check("endpoint", row.endpoint),
+            replay_endpoint: check("replay_endpoint", row.replay_endpoint),
+            load_endpoint: check("load_endpoint", row.load_endpoint),
+        };
+        if entry.endpoint.is_some()
+            || entry.replay_endpoint.is_some()
+            || entry.load_endpoint.is_some()
+        {
+            resolved.insert(row.dp_rank, entry);
+        }
+    }
+    resolved
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        || h.parse::<Ipv6Addr>().is_ok_and(|ip| {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        })
+}
+
+/// Validate a concrete `tcp://<host>:<port>` endpoint advertised in `rank_endpoints`.
+/// Rejects wildcards, port 0, whitespace, malformed authorities, ambiguous numeric
+/// IPv4 shorthands, and loopback targets when the worker itself is non-loopback.
+fn validate_concrete_tcp_endpoint(raw: &str, allow_loopback: bool) -> Option<String> {
+    if raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let authority = raw.strip_prefix("tcp://")?;
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+        return None;
+    }
+    let (host, port_str, is_v6) = if let Some(rest) = authority.strip_prefix('[') {
+        let (h, p) = rest.split_once("]:")?;
+        (h, p, true)
+    } else {
+        let (h, p) = authority.rsplit_once(':')?;
+        if h.is_empty() || h.contains(':') || h == "*" {
+            return None;
+        }
+        (h, p, false)
+    };
+    if port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || port_str.parse::<u16>().ok().is_none_or(|p| p == 0)
+    {
+        return None;
+    }
+    if is_v6 {
+        let ip: Ipv6Addr = host.parse().ok()?;
+        let unspec =
+            ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified());
+        if unspec || (!allow_loopback && is_loopback_host(host)) {
+            return None;
+        }
+        return Some(raw.to_owned());
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        if ip.is_unspecified() || (!allow_loopback && ip.is_loopback()) {
+            return None;
+        }
+        return Some(raw.to_owned());
+    }
+    let stripped = host.strip_suffix('.').unwrap_or(host);
+    let numeric_shorthand = stripped.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && (lbl.bytes().all(|b| b.is_ascii_digit())
+                || lbl
+                    .strip_prefix("0x")
+                    .or_else(|| lbl.strip_prefix("0X"))
+                    .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())))
+    });
+    let valid_host = !stripped.is_empty()
+        && !numeric_shorthand
+        && stripped.split('.').all(|lbl| {
+            !lbl.is_empty()
+                && lbl.len() <= 63
+                && !lbl.starts_with('-')
+                && !lbl.ends_with('-')
+                && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    (valid_host && (allow_loopback || !is_loopback_host(stripped))).then(|| raw.to_owned())
 }
 
 /// Projection of `/model_info` used by the introspector: the identity the
@@ -387,6 +587,14 @@ pub(crate) fn resolve_event_config(
 struct ModelInfoBody {
     #[serde(default)]
     served_model_name: Option<String>,
+    /// Modality verdicts; absent is "no claim" (sglang#62720), kept as `None`
+    /// so the router never gates on a field the engine did not send.
+    #[serde(default)]
+    has_image_understanding: Option<bool>,
+    #[serde(default)]
+    has_audio_understanding: Option<bool>,
+    #[serde(default)]
+    has_video_understanding: Option<bool>,
 }
 
 /// Projection of `/server_info` used by the introspector. Every field is
@@ -444,6 +652,15 @@ struct ServerInfoBody {
     /// `/v1/messages` acts on; only its HTTP `/server_info` reports it.
     #[serde(default)]
     supports_inline_system: bool,
+    /// Set by engines that answer a hostless one-token PD prefill request.
+    #[serde(default)]
+    prefill_answers_alone: bool,
+    #[serde(default)]
+    allowed_media_domains: Option<Vec<String>>,
+    #[serde(default)]
+    allow_private_media_hosts: Option<bool>,
+    #[serde(default)]
+    media_url_max_file_size_mb: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -468,8 +685,27 @@ pub(crate) struct KvEventsBlock {
     pub load_topic: Option<String>,
     #[serde(default)]
     pub replay_endpoint_port_base: Option<u16>,
+    /// Per-DP-rank hosts when publishing ranks span multiple nodes (indexed
+    /// by `dp_rank`). Absent or null on single-node workers and older engines.
+    #[serde(default)]
+    pub dp_rank_hosts: Option<Vec<String>>,
     pub block_size: u32,
     pub dp_size: u32,
+    /// Authoritative per-rank concrete endpoints for multi-node engines.
+    /// Absent on single-node engines and engines that predate the field.
+    #[serde(default)]
+    pub rank_endpoints: Option<Vec<RawRankEndpoints>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RawRankEndpoints {
+    pub dp_rank: u32,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub replay_endpoint: Option<String>,
+    #[serde(default)]
+    pub load_endpoint: Option<String>,
 }
 
 #[cfg(test)]
@@ -672,6 +908,133 @@ mod tests {
         let got = fast_introspector().fetch(&url).await;
         let cfg = got.event_config.expect("kv_events present");
         assert_eq!(cfg.host, "127.0.0.1");
+        assert!(cfg.dp_rank_hosts.is_empty());
+        assert_eq!(cfg.host_for_rank(0), "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn fetch_resolves_per_dp_rank_hosts_and_fallbacks() {
+        let (url, _shutdown) = spawn_fake_worker(json!({
+            "served_model_name": "m",
+            "kv_events": {
+                "publisher": "zmq",
+                "endpoint_host": "*",
+                "endpoint_port_base": 34720,
+                "load_endpoint_port_base": 34728,
+                "load_topic": "load",
+                "replay_endpoint_port_base": 34721,
+                "dp_rank_hosts": ["192.0.2.9", "fd00::2", "[fd00::3]", "*", ""],
+                "topic": "",
+                "block_size": 64,
+                "dp_size": 6,
+            }
+        }))
+        .await;
+        let cfg = fast_introspector()
+            .fetch(&url)
+            .await
+            .event_config
+            .expect("kv_events present");
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.host_for_rank(0), "192.0.2.9");
+        assert_eq!(cfg.host_for_rank(1), "fd00::2");
+        assert_eq!(cfg.host_for_rank(2), "[fd00::3]");
+        assert_eq!(cfg.host_for_rank(3), "127.0.0.1");
+        assert_eq!(cfg.host_for_rank(4), "127.0.0.1");
+        assert_eq!(cfg.host_for_rank(5), "127.0.0.1");
+        assert_eq!(cfg.kv_endpoint(0).as_deref(), Some("tcp://192.0.2.9:34720"));
+        assert_eq!(cfg.kv_endpoint(1).as_deref(), Some("tcp://[fd00::2]:34721"));
+        assert_eq!(cfg.kv_endpoint(2).as_deref(), Some("tcp://[fd00::3]:34722"));
+        assert_eq!(
+            cfg.load_endpoint(1).as_deref(),
+            Some("tcp://[fd00::2]:34729")
+        );
+        assert_eq!(
+            cfg.replay_endpoint(2).as_deref(),
+            Some("tcp://[fd00::3]:34723")
+        );
+        assert_eq!(cfg.kv_endpoint(5).as_deref(), Some("tcp://127.0.0.1:34725"));
+
+        let (url_explicit, _s2) = spawn_fake_worker(json!({
+            "served_model_name": "m",
+            "kv_events": {
+                "publisher": "zmq",
+                "endpoint_host": "198.51.100.3",
+                "endpoint_port_base": 6000,
+                "dp_rank_hosts": ["192.0.2.9", "192.0.2.23"],
+                "topic": "",
+                "block_size": 64,
+                "dp_size": 2,
+            }
+        }))
+        .await;
+        let cfg_explicit = fast_introspector()
+            .fetch(&url_explicit)
+            .await
+            .event_config
+            .expect("kv_events present");
+        assert_eq!(cfg_explicit.host, "198.51.100.3");
+        assert!(cfg_explicit.dp_rank_hosts.is_empty());
+        assert_eq!(cfg_explicit.host_for_rank(1), "198.51.100.3");
+
+        let (url_null, _s3) = spawn_fake_worker(json!({
+            "served_model_name": "m",
+            "kv_events": {
+                "publisher": "zmq",
+                "endpoint_host": "*",
+                "endpoint_port_base": 5557,
+                "dp_rank_hosts": null,
+                "topic": "",
+                "block_size": 64,
+                "dp_size": 2,
+            }
+        }))
+        .await;
+        let cfg_null = fast_introspector()
+            .fetch(&url_null)
+            .await
+            .event_config
+            .expect("kv_events present");
+        assert!(cfg_null.dp_rank_hosts.is_empty());
+        assert_eq!(cfg_null.host_for_rank(1), "127.0.0.1");
+    }
+
+    /// `dp_rank_hosts` entries cross the same trust boundary as
+    /// `rank_endpoints`: loopback on a remote worker and malformed hosts
+    /// fall back to the default host instead of being dialed.
+    #[test]
+    fn dp_rank_hosts_reject_loopback_and_malformed_hosts_on_remote_workers() {
+        let block: KvEventsBlock = serde_json::from_value(json!({
+            "publisher": "zmq",
+            "endpoint_host": "*",
+            "endpoint_port_base": 5557,
+            "dp_rank_hosts": ["127.0.0.1", "localhost", "bad host", "a/b", "192.0.2.9", "fd00::9"],
+            "topic": "",
+            "block_size": 64,
+            "dp_size": 6,
+        }))
+        .unwrap();
+        let cfg = resolve_event_config(block, "http://10.0.0.5:30000", false);
+        assert_eq!(cfg.host, "10.0.0.5");
+        for rank in 0..4 {
+            assert_eq!(cfg.host_for_rank(rank), "10.0.0.5", "rank {rank}");
+        }
+        assert_eq!(cfg.host_for_rank(4), "192.0.2.9");
+        assert_eq!(cfg.host_for_rank(5), "fd00::9");
+
+        let loopback_block: KvEventsBlock = serde_json::from_value(json!({
+            "publisher": "zmq",
+            "endpoint_host": "*",
+            "endpoint_port_base": 5557,
+            "dp_rank_hosts": ["127.0.0.2", "::1"],
+            "topic": "",
+            "block_size": 64,
+            "dp_size": 2,
+        }))
+        .unwrap();
+        let cfg = resolve_event_config(loopback_block, "http://127.0.0.1:30000", false);
+        assert_eq!(cfg.host_for_rank(0), "127.0.0.2");
+        assert_eq!(cfg.host_for_rank(1), "::1");
     }
 
     #[tokio::test]
@@ -705,6 +1068,23 @@ mod tests {
             got.served_model_name.as_deref(),
             Some("after-weight-update")
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_modality_support_and_keeps_absent_fields_as_no_claim() {
+        let (url, _shutdown) = spawn_fake_worker_with_model_info(
+            json!({}),
+            Some(json!({
+                "served_model_name": "vlm",
+                "has_image_understanding": true,
+                "has_video_understanding": false,
+            })),
+        )
+        .await;
+        let got = fast_introspector().fetch(&url).await;
+        assert_eq!(got.modality_support.image, Some(true));
+        assert_eq!(got.modality_support.video, Some(false));
+        assert_eq!(got.modality_support.audio, None);
     }
 
     #[tokio::test]
@@ -895,6 +1275,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_reads_the_media_url_policy() {
+        use crate::workers::MediaUrlPolicy;
+        let policy = |domains: &[&str], allow_private| {
+            Some(MediaUrlPolicy {
+                allowed_domains: domains.iter().map(|d| d.to_string()).collect(),
+                allow_private,
+                max_file_bytes: None,
+            })
+        };
+        let capped = |mb: u64| {
+            Some(MediaUrlPolicy {
+                max_file_bytes: Some(mb << 20),
+                ..policy(&[], false).unwrap()
+            })
+        };
+        for (body, want) in [
+            (
+                json!({"allowed_media_domains": [], "allow_private_media_hosts": false, "media_url_max_file_size_mb": 5}),
+                capped(5),
+            ),
+            (
+                json!({"allowed_media_domains": [], "allow_private_media_hosts": false, "media_url_max_file_size_mb": 0}),
+                policy(&[], false),
+            ),
+            (
+                json!({"allowed_media_domains": ["a.example"], "allow_private_media_hosts": false}),
+                policy(&["a.example"], false),
+            ),
+            (
+                json!({"allowed_media_domains": [], "allow_private_media_hosts": true}),
+                policy(&[], true),
+            ),
+            (
+                json!({"allowed_media_domains": null, "allow_private_media_hosts": false}),
+                policy(&[], false),
+            ),
+            (json!({"allowed_media_domains": ["a.example"]}), None),
+            (json!({}), None),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body.clone()).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.media_url_policy, want, "{body}");
+            assert!(!info.server_info_missing);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_server_info_is_marked_missing() {
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let info = fast_introspector().fetch(&url).await;
+        assert!(info.server_info_missing);
+        assert_eq!(info.media_url_policy, None);
+    }
+
+    /// An engine that predates the field keeps every request on prefill and decode.
+    #[tokio::test]
+    async fn fetch_reads_prefill_answers_alone() {
+        for (body, want) in [
+            (json!({"prefill_answers_alone": true}), true),
+            (json!({"prefill_answers_alone": false}), false),
+            (json!({}), false),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.prefill_answers_alone, want);
+        }
+    }
+
+    #[tokio::test]
     async fn fetch_counts_dp_ranks() {
         for (body, want) in [
             (json!({"dp_size": 1, "attn_dp_size": 8}), 8),
@@ -913,6 +1364,20 @@ mod tests {
                 json!({
                     "optimistic_prefill_attempts": 0,
                     "disaggregation_decode_allocation_policy": "prefill_complete",
+                }),
+                Some(true),
+            ),
+            (
+                json!({
+                    "optimistic_prefill_attempts": 0,
+                    "disaggregation_decode_allocation_policy": "prefill_start",
+                }),
+                Some(true),
+            ),
+            (
+                json!({
+                    "optimistic_prefill_attempts": 0,
+                    "disaggregation_decode_allocation_policy": "just_in_time",
                 }),
                 Some(true),
             ),
@@ -978,5 +1443,58 @@ mod tests {
         .await;
         let got = fast_introspector().fetch(&url).await;
         assert!(got.disaggregation_role.is_none());
+    }
+
+    /// `rank_endpoints` is validated field-by-field and, when present, is
+    /// authoritative: a rejected or omitted rank never falls back to the
+    /// scalar `host` + `port_base + dp_rank` derivation, because that
+    /// derivation is exactly the multi-node blind spot the table exists to
+    /// fix.
+    #[test]
+    fn rank_endpoints_are_validated_and_authoritative() {
+        let block: KvEventsBlock = serde_json::from_value(json!({
+            "publisher": "zmq", "endpoint_host": "*", "endpoint_port_base": 5557,
+            "topic": "kv", "load_endpoint_port_base": 5559, "load_topic": "load",
+            "replay_endpoint_port_base": 5558, "block_size": 64, "dp_size": 3,
+            "rank_endpoints": [
+                {"dp_rank": 0, "endpoint": "tcp://10.0.1.10:5557", "replay_endpoint": "tcp://10.0.1.10:5558", "load_endpoint": "tcp://10.0.1.10:5559"},
+                {"dp_rank": 1, "endpoint": "tcp://[fd00::2]:80", "replay_endpoint": "tcp://0.0.0.0:5558", "load_endpoint": "tcp://10.0.2.20:5560"},
+                {"dp_rank": 2, "endpoint": "tcp://127.0.0.1:5559", "replay_endpoint": "tcp://127.1:5560", "load_endpoint": "tcp://[::ffff:0.0.0.0]:5561"}
+            ]
+        }))
+        .unwrap();
+        let cfg = resolve_event_config(block, "http://10.0.1.10:30000", false);
+        assert_eq!(cfg.kv_endpoint(0).as_deref(), Some("tcp://10.0.1.10:5557"));
+        assert_eq!(cfg.kv_endpoint(1).as_deref(), Some("tcp://[fd00::2]:80"));
+        assert_eq!(cfg.replay_endpoint(1), None); // invalid sibling dropped independently
+        assert_eq!(
+            cfg.load_endpoint(1).as_deref(),
+            Some("tcp://10.0.2.20:5560")
+        );
+        assert_eq!(cfg.kv_endpoint(2), None); // remote loopback + shorthands rejected, no scalar fallback
+        assert_eq!(cfg.load_endpoint(2), None);
+
+        // Authoritative empty rank_endpoints never reconstructs from scalars.
+        let empty: KvEventsBlock = serde_json::from_value(json!({
+            "endpoint_host": "*", "endpoint_port_base": 5557, "topic": "kv",
+            "load_endpoint_port_base": 5559, "load_topic": "load",
+            "block_size": 64, "dp_size": 2, "rank_endpoints": []
+        }))
+        .unwrap();
+        let empty_cfg = resolve_event_config(empty, "http://10.0.1.10:30000", false);
+        assert_eq!(empty_cfg.rank_endpoints, Some(BTreeMap::new()));
+        assert_eq!(empty_cfg.kv_endpoint(0), None);
+        assert!(!empty_cfg.has_load_stream());
+
+        // Loopback is allowed when the worker HTTP URL itself is loopback.
+        assert!(validate_concrete_tcp_endpoint("tcp://127.0.0.1:5557", true).is_some());
+        for bad in [
+            "tcp://*:5557",
+            "tcp://10.0.0.1:0",
+            "tcp://0x7f000001:5557",
+            "tcp:// 10.0.0.1:5557",
+        ] {
+            assert!(validate_concrete_tcp_endpoint(bad, true).is_none(), "{bad}");
+        }
     }
 }

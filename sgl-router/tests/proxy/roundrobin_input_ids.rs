@@ -44,13 +44,14 @@ fn config() -> Config {
         model: ModelConfig {
             aliases: Vec::new(),
             id: MODEL.into(),
-            tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
+            tokenizer_path: Some("tests/fixtures/deepseek_v41_mini/tokenizer.json".into()),
             disable_input_ids_forwarding: false,
             tokenizer: Default::default(),
             policy: PolicyKind::RoundRobin,
             decode_policy: Default::default(),
             dp_aware: false,
             dp_rank_policy: Default::default(),
+            decode_dp_rank_policy: None,
             bucket_config: None,
             reorg_buckets: None,
             reorg_admission: Default::default(),
@@ -76,7 +77,7 @@ fn build_ctx(url: String) -> Arc<AppContext> {
 }
 
 fn build_ctx_with_config(url: String, cfg: Config) -> Arc<AppContext> {
-    build_ctx_with_profile(url, cfg, WireProtocol::default().into())
+    build_ctx_with_profile(url, cfg, crate::common::chat_worker_profile())
 }
 
 /// [`build_ctx_with_config`] whose worker introspected as `profile`.
@@ -229,13 +230,17 @@ async fn forwarding_opt_out_keeps_ingress_tokens_for_routing() {
     let cfg = without_forwarding(config(), PolicyKind::RoundRobin);
     let ctx = build_ctx_with_config(mock.url.clone(), cfg);
     let request = json!({"model": MODEL, "messages": [{"role": "user", "content": "hello"}]});
-    let expected = ctx.tokenizers.encode_chat(MODEL, &request).unwrap();
+    let expected = ctx
+        .preprocessor
+        .tokenizers()
+        .encode_chat(MODEL, &request)
+        .unwrap();
     ctx.policies
         .insert(ModelId(MODEL.into()), Arc::new(ExpectTokens(expected)));
     assert_forwarded_unchanged(&ctx, &mock, &request).await;
 }
 
-/// Array-only deployments must opt out until Dynamo exposes its conversion flag.
+/// Array-only templates decline on string-content requests so the engine renders them.
 #[tokio::test]
 async fn array_only_template_opt_out_preserves_engine_processing() {
     let (_dir, cfg) = template_config(json!({
@@ -247,11 +252,11 @@ async fn array_only_template_opt_out_preserves_engine_processing() {
         without_forwarding(cfg, PolicyKind::CacheAware),
     );
     let request = json!({"model": MODEL, "messages": [{"role": "user", "content": "hello"}]});
-    assert!(!ctx
-        .tokenizers
+    assert!(ctx
+        .preprocessor
+        .tokenizers()
         .encode_chat(MODEL, &request)
-        .unwrap()
-        .is_empty());
+        .is_none());
     assert_forwarded_unchanged(&ctx, &mock, &request).await;
 }
 
@@ -264,7 +269,11 @@ async fn template_with_date_helper_forwards_input_ids() {
     let mock = MockWorker::start(vec![]).await;
     let ctx = build_ctx_with_config(mock.url.clone(), cfg);
     let request = json!({"model": MODEL, "messages": [{"role": "user", "content": "hello"}]});
-    let expected = ctx.tokenizers.encode_chat(MODEL, &request).unwrap();
+    let expected = ctx
+        .preprocessor
+        .tokenizers()
+        .encode_chat(MODEL, &request)
+        .unwrap();
     assert_eq!(send(ctx, request.clone()).await, StatusCode::OK);
     let body = captured(&mock);
     assert_eq!(body["input_ids"], json!(expected));
@@ -281,7 +290,11 @@ async fn disabled_forwarding_does_not_count_routing_render_failures_as_offload_e
         without_forwarding(cfg, PolicyKind::CacheAware),
     );
     let request = json!({"model": MODEL, "messages": [{"role": "user", "content": "hello"}]});
-    assert!(ctx.tokenizers.encode_chat(MODEL, &request).is_none());
+    assert!(ctx
+        .preprocessor
+        .tokenizers()
+        .encode_chat(MODEL, &request)
+        .is_none());
     assert_forwarded_unchanged(&ctx, &mock, &request).await;
 }
 
@@ -377,7 +390,8 @@ async fn reasoning_history_preserves_messages_without_forwarding_ids() {
         {"role":"user", "content":"next"}
     ]});
     assert!(!ctx
-        .tokenizers
+        .preprocessor
+        .tokenizers()
         .encode_chat(MODEL, &request)
         .unwrap()
         .is_empty());
@@ -391,7 +405,7 @@ async fn reasoning_history_preserves_messages_without_forwarding_ids() {
     assert!(captured(&mock).get("input_ids").is_some());
 }
 
-/// Strict-template rewrites are used for routing only; the engine gets the original turns.
+/// A strict template rejection preserves the original turns and contributes no prefix IDs.
 #[tokio::test]
 async fn role_rewrites_preserve_messages_without_forwarding_ids() {
     let template = concat!(
@@ -422,11 +436,11 @@ async fn role_rewrites_preserve_messages_without_forwarding_ids() {
             .map(|role| json!({"role": role, "content": "text"}))
             .collect();
         let request = json!({"model": MODEL, "messages": messages});
-        assert!(!ctx
-            .tokenizers
+        assert!(ctx
+            .preprocessor
+            .tokenizers()
             .encode_chat(MODEL, &request)
-            .unwrap()
-            .is_empty());
+            .is_none());
         assert_forwarded_unchanged(&ctx, &mock, &request).await;
     }
     let request = json!({"model": MODEL, "messages": [
@@ -458,13 +472,17 @@ async fn generate_kimi_ids_preserve_engine_chunk_boundaries_on(backend: Tokenize
     cfg.model.tokenizer.backend = backend;
     let ctx = build_ctx_with_config(mock.url.clone(), cfg);
     assert!(
-        ctx.tokenizers.stats().backend().is_tiktoken(),
+        ctx.preprocessor
+            .tokenizers()
+            .stats()
+            .backend()
+            .is_tiktoken(),
         "{backend:?}"
     );
     // Kimi's engine tokenizer splits a non-whitespace run after 25,000 chars,
     // cutting through a BPE merge here. Encoding the whole prompt changes its IDs.
     let text = "message".repeat(4_000);
-    let tokenizer = ctx.tokenizers.get(MODEL).unwrap();
+    let tokenizer = ctx.preprocessor.tokenizers().get(MODEL).unwrap();
     let encode = |text| sgl_router::tokenizer::adapter::encode(&tokenizer, text).unwrap();
     let expected = [encode(&text[..25_000]), encode(&text[25_000..])].concat();
     assert_ne!(encode(&text), expected);
@@ -488,17 +506,17 @@ async fn kimi_ids_forward_with_engine_rendering_fallback() {
     let path = fixture.path().join("tiktoken.model");
     cfg.model.tokenizer_path = Some(path.display().to_string());
     let ctx = build_ctx_with_config(mock.url.clone(), cfg);
-    for (content, kwargs) in [
-        ("literal <|open|> text", None),
-        ("hi", Some(json!({"thinking_effort": null}))),
+    for (content, kwargs, forward) in [
+        ("literal <|open|> text", None, true),
+        ("hi", Some(json!({"thinking_effort": null})), true),
+        ("hi", Some(json!({"padding": true})), false),
     ] {
         let mut request =
             json!({"model": MODEL, "messages": [{"role": "user", "content": content}]});
-        let forward = kwargs.is_none();
         if let Some(kwargs) = kwargs {
             request["chat_template_kwargs"] = kwargs;
         }
-        let ids = ctx.tokenizers.encode_chat(MODEL, &request);
+        let ids = ctx.preprocessor.tokenizers().encode_chat(MODEL, &request);
         assert_eq!(send(ctx.clone(), request.clone()).await, StatusCode::OK);
         if forward {
             request["input_ids"] = json!(ids.unwrap());
@@ -537,7 +555,11 @@ async fn kimi_chat_lowers_to_generate() {
         "stop": "END",
         "max_tokens": 8,
     });
-    let ids = ctx.tokenizers.encode_chat(MODEL, &request).unwrap();
+    let ids = ctx
+        .preprocessor
+        .tokenizers()
+        .encode_chat(MODEL, &request)
+        .unwrap();
     send(ctx.clone(), request).await;
     let body = captured(&mock);
     assert_eq!(body["input_ids"], json!(ids));
@@ -586,7 +608,11 @@ async fn qwen38_chat_lowers_to_generate() {
             "chat_template_kwargs": kwargs,
             "max_tokens": 8,
         });
-        let ids = ctx.tokenizers.encode_chat(MODEL, &request).unwrap();
+        let ids = ctx
+            .preprocessor
+            .tokenizers()
+            .encode_chat(MODEL, &request)
+            .unwrap();
         send(ctx.clone(), request).await;
         let body = captured(&mock);
         assert!(

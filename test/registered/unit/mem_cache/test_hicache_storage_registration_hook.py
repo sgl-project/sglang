@@ -22,6 +22,7 @@ sidecars) arrive through v2 alone and do not re-fire the hook.
     python3 -m pytest test/registered/unit/mem_cache/test_hicache_storage_registration_hook.py -v
 """
 
+import contextlib
 import threading
 import unittest
 from types import SimpleNamespace
@@ -29,16 +30,18 @@ from typing import Any, List, Optional
 from unittest import mock
 
 from sglang.srt.managers.cache_controller import HiCacheController
+from sglang.srt.mem_cache.cpp_utils.native_hash import _load_native_hash_module
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
+from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.storage import StorageBackendFactory
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 PAGE = 16
 
@@ -46,10 +49,16 @@ PAGE = 16
 class RecordingBackend:
     """A backend that records the registration calls it receives."""
 
-    def __init__(self, order: List[str], fail_on_complete: bool = False):
+    def __init__(
+        self,
+        order: List[str],
+        fail_on_complete: bool = False,
+        consumes_kv_hints: bool = False,
+    ):
         self.order = order
         self.fail_on_complete = fail_on_complete
         self.closed = False
+        self._consumes_kv_hints = consumes_kv_hints
 
     def register_mem_pool_host(self, mem_pool_host: Any) -> None:
         self.order.append("v1")
@@ -64,6 +73,9 @@ class RecordingBackend:
 
     def close(self) -> None:
         self.closed = True
+
+    def consumes_kv_hints(self) -> bool:
+        return self._consumes_kv_hints
 
 
 def _fake_pool(name: str) -> SimpleNamespace:
@@ -101,6 +113,7 @@ def _group() -> HostPoolGroup:
 def _controller(cls: type, storage_host_pool: Any, mem_pool_host: Any) -> Any:
     """Only the attributes ``attach_storage_backend`` reads."""
     controller = object.__new__(cls)
+    controller.io_backend = "kernel"
     controller.enable_storage = False
     controller.storage_stop_event = threading.Event()
     controller.prefetch_thread = controller.prefetch_io_aux_thread = None
@@ -123,15 +136,35 @@ def _controller(cls: type, storage_host_pool: Any, mem_pool_host: Any) -> Any:
     return controller
 
 
+@contextlib.contextmanager
+def _native_hash(build_error: Optional[Exception]):
+    if build_error is None:
+        # Skip the JIT C++ build; TestNativeHashPrecondition drives the real load path.
+        with mock.patch("sglang.srt.managers.cache_controller.ensure_native_hash"):
+            yield
+        return
+    _load_native_hash_module.cache_clear()
+    try:
+        with mock.patch(
+            "sglang.srt.utils.cpp_extension_loader.load_extension_with_recovery",
+            side_effect=build_error,
+        ):
+            yield
+    finally:
+        _load_native_hash_module.cache_clear()
+
+
 def _attach(
     controller: Any,
     backend: RecordingBackend,
     order: List[str],
     host_pools: Optional[List[PoolEntry]] = None,
+    extra_config: Optional[dict] = None,
+    native_hash_build_error: Optional[Exception] = None,
 ) -> None:
     """Run ``attach_storage_backend`` with the heavy pieces stubbed out."""
     storage_config = SimpleNamespace(
-        is_mla_model=False, extra_config={}, unified_suffixes=None
+        is_mla_model=False, extra_config=extra_config or {}, unified_suffixes=None
     )
     # Only the hybrid attach accepts host_pools; the base attach's burst is
     # the anchor pool alone.
@@ -156,6 +189,7 @@ def _attach(
             "_start_storage_threads",
             side_effect=lambda: order.append("threads"),
         ),
+        _native_hash(native_hash_build_error),
     ):
         controller.attach_storage_backend(storage_backend="dynamic", **kwargs)
 
@@ -234,6 +268,76 @@ class TestRegistrationBurstOrder(CustomTestCase):
             order,
             ["v1", "threads", "v2:kv", "v2:mamba", "complete", "v2:swa"],
         )
+
+
+class TestNativeHashPrecondition(CustomTestCase):
+    def test_attach_fails_before_the_backend_when_native_hash_cannot_build(self):
+        """Without the native hash extension, every storage lookup fails while backups
+        keep writing pages, so attach must fail before a backend exists."""
+        order: List[str] = []
+        pool = _fake_pool("kv")
+        controller = _controller(HiCacheController, pool, pool)
+
+        with self.assertRaisesRegex(RuntimeError, "libssl-dev"):
+            _attach(
+                controller,
+                RecordingBackend(order),
+                order,
+                native_hash_build_error=OSError("openssl/sha.h: No such file"),
+            )
+
+        self.assertEqual(order, [])
+        self.assertFalse(controller.enable_storage)
+
+
+class TestDirectKernelPoolPreparation(CustomTestCase):
+    """Under direct_kernel every host pool is validated before it can transfer,
+    including sidecars registered after the controller is built."""
+
+    def _direct_kernel_controller(self) -> Any:
+        group = _group()
+        controller = _controller(
+            HybridCacheController, group.anchor_entry.host_pool, group
+        )
+        controller.io_backend = "direct_kernel"
+        return controller
+
+    def test_late_sidecar_is_prepared_before_it_joins_the_group(self):
+        controller = self._direct_kernel_controller()
+        seen = []
+        pool = _fake_pool("swa")
+        pool.prepare_io_backend = lambda backend: seen.append(
+            (backend, PoolName.SWA in controller.mem_pool_host.entry_map)
+        )
+
+        controller.register_host_pool_entry(_entry(PoolName.SWA, pool))
+
+        self.assertEqual(seen, [("direct_kernel", False)])
+        self.assertIn(PoolName.SWA, controller.mem_pool_host.entry_map)
+
+    def test_rejected_late_sidecar_stays_out_of_the_group(self):
+        controller = self._direct_kernel_controller()
+        pool = _fake_pool("swa")
+
+        def reject(backend):
+            raise ValueError(f"no {backend}")
+
+        pool.prepare_io_backend = reject
+
+        with self.assertRaisesRegex(ValueError, "no direct_kernel"):
+            controller.register_host_pool_entry(_entry(PoolName.SWA, pool))
+        self.assertNotIn(PoolName.SWA, controller.mem_pool_host.entry_map)
+        self.assertNotIn(PoolName.SWA, controller.extra_host_mem_release_queues)
+
+    def test_logical_anchor_rejects_direct_kernel(self):
+        """A logical anchor (DeepSeek-V4) fails with the backend's message, not an
+        AttributeError from the group fan-out."""
+        group = HostPoolGroup(
+            [_entry(PoolName.KV, LogicalHostPool(PAGE * 4, PAGE), is_anchor=True)]
+        )
+        group.prepare_io_backend("kernel")
+        with self.assertRaisesRegex(ValueError, "does not support.*direct_kernel"):
+            group.prepare_io_backend("direct_kernel")
 
 
 if __name__ == "__main__":

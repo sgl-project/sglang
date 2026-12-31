@@ -43,7 +43,7 @@ from sglang.multimodal_gen.runtime.distributed import (
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_parallel_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     gather_seq,
     shard_seq_prefix,
@@ -64,7 +64,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 )
 from sglang.multimodal_gen.runtime.layers.quantization import QuantizationConfig
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -267,6 +267,7 @@ class ErnieImageSelfAttention(nn.Module):
 
         self.attn = USPAttention(
             num_heads=self.num_local_heads,
+            global_num_heads=num_heads,
             head_size=head_dim,
             prefix=f"{prefix}.attn",
             skip_sequence_parallel=get_ring_parallel_world_size() > 1,
@@ -615,7 +616,6 @@ def _ernie_geglu(gate_up: torch.Tensor) -> torch.Tensor:
 class ErnieImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
     """ErnieImage DiT: Single-stream transformer with Shared AdaLN."""
 
-    _supports_gradient_checkpointing = True
     _no_split_modules = ["ErnieImageSharedAdaLNBlock"]
     _skip_layerwise_casting_patterns = ["pos_embed", "norm"]
 

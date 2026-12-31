@@ -4,6 +4,11 @@ use std::sync::OnceLock;
 
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
+
+/// Replaces the installed subscriber's filter; unset when the host process
+/// installed its own subscriber.
+static SET_FILTER: OnceLock<Box<dyn Fn(EnvFilter) + Send + Sync>> = OnceLock::new();
 
 /// Keeps the non-blocking log writer's background thread alive for the process
 /// lifetime (dropping the guard would stop log delivery).
@@ -14,12 +19,55 @@ static LOG_GUARD: OnceLock<WorkerGuard> = OnceLock::new();
 pub fn init_tracing() {
     let (writer, guard) = tracing_appender::non_blocking(std::io::stdout());
     let _ = LOG_GUARD.set(guard);
-    let _ = tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_writer(writer)
-        .try_init();
+        .with_filter_reloading();
+    let filter = subscriber.reload_handle();
+    if subscriber.try_init().is_ok() {
+        let _ = SET_FILTER.set(Box::new(move |new| {
+            if let Err(error) = filter.reload(new) {
+                tracing::warn!(%error, "log level not changed");
+            }
+        }));
+    }
+}
+
+/// The level of one of Python's `logging` level names, in any case.
+pub fn python_level(name: &str) -> Option<LevelFilter> {
+    Some(match name.to_uppercase().as_str() {
+        "CRITICAL" | "FATAL" | "ERROR" => LevelFilter::ERROR,
+        "WARN" | "WARNING" => LevelFilter::WARN,
+        "INFO" => LevelFilter::INFO,
+        "DEBUG" | "NOTSET" => LevelFilter::DEBUG,
+        _ => return None,
+    })
+}
+
+/// Log at `level` from now on, in place of `RUST_LOG` or the launch default.
+/// The network libraries stay at info: at debug each logs its every read.
+pub fn set_level(level: LevelFilter) {
+    let Some(set_filter) = SET_FILTER.get() else {
+        return;
+    };
+    let mut filter = EnvFilter::new(level.to_string());
+    if level == LevelFilter::DEBUG {
+        for library in [
+            "h2",
+            "hyper",
+            "hyper_util",
+            "reqwest",
+            "rustls",
+            "tonic",
+            "tower",
+        ] {
+            let directive = format!("{library}=info").parse().expect("a directive");
+            filter = filter.add_directive(directive);
+        }
+    }
+    set_filter(filter);
 }
 
 /// The log lines this thread emits while the returned value is alive, formatted
@@ -29,7 +77,7 @@ pub fn init_tracing() {
 /// capture, if any. A per-test scoped subscriber would race: a log site first
 /// reached on another thread while no scoped subscriber exists can cache
 /// "never log" after this thread's subscriber registered, dropping its lines.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn capture_logs() -> CapturedLogs {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
@@ -45,18 +93,18 @@ pub fn capture_logs() -> CapturedLogs {
     CapturedLogs { lines }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 thread_local! {
     static CAPTURE: std::cell::RefCell<Option<CapturedLines>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub struct CapturedLogs {
     lines: CapturedLines,
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 impl CapturedLogs {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.lines.0.lock().unwrap()).into_owned()
@@ -72,7 +120,7 @@ impl CapturedLogs {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 impl Drop for CapturedLogs {
     fn drop(&mut self) {
         CAPTURE.with(|capture| {
@@ -87,15 +135,15 @@ impl Drop for CapturedLogs {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 #[derive(Clone, Default)]
 struct CapturedLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
 /// Writes to the current thread's capture; drops the line if there is none.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 struct ThreadCapture;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 impl std::io::Write for ThreadCapture {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         CAPTURE.with(|capture| {

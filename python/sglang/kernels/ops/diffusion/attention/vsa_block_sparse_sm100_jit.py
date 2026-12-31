@@ -29,7 +29,6 @@ def _module() -> Module:
         "vsa_block_sparse_sm100",
         cuda_files=["diffusion/vsa_block_sparse_sm100.cuh"],
         cuda_wrappers=[("vsa_block_sparse_sm100", "VsaBlockSparseSm100Kernel::run")],
-        extra_ldflags=["-lcuda"],
     )
 
 
@@ -39,7 +38,10 @@ def can_use_vsa_block_sparse_sm100(
 ) -> bool:
     if dtype != torch.bfloat16 or head_dim != _HEAD_DIM:
         return False
-    if torch.cuda.get_device_capability(device_index) not in _SUPPORTED_CAPABILITIES:
+    if (
+        torch.version.cuda is None
+        or torch.cuda.get_device_capability(device_index) not in _SUPPORTED_CAPABILITIES
+    ):
         return False
     try:
         _module()
