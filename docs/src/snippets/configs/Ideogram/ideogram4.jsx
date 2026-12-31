@@ -30,10 +30,8 @@ export const config = (() => {
     }
     return { tp_size: 1, ulysses_degree: 1, ring_degree: 1, kv_gather_degree: 1 };
   };
-  const plan = (s, topoOverride = null) => {
-    const multiCapable = isDev46MultiGpu(s);
-    const gpus = multiCapable ? Number(s.gpus_per_node) || 1 : 1;
-    const t = topoOverride || autoTopoFor(s);
+  const plan = (s, t) => {
+    const gpus = isDev46MultiGpu(s) ? Number(s.gpus_per_node) || 1 : 1;
     const flags = ["--model-path " + modelOf(s)];
     if (s.hw === "xeon") {
       flags.push("--port {{PORT}}");
@@ -85,7 +83,7 @@ export const config = (() => {
       warnings.push(
         "On PCIe-only RTX 5090 systems without NVLink, sequence-parallel collectives add transfer overhead; prefer TP=2 on 2 GPUs and benchmark 4/8-GPU T2×K2/K4 on your interconnect.",
       );
-    return { flags, gpus, topology: t, env, warnings, errors };
+    return { flags, env, warnings, errors };
   };
   const defaults = {
     hw: "cuda",

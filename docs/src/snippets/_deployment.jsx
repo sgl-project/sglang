@@ -755,6 +755,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     && ("kv_gather_degree" in (commandBuilder.defaultSelection || {})
       || commandBuilder.resource?.supportsKvGather),
   );
+  const builderTopologyKeys = supportsKvGather
+    ? ["tp_size", "ulysses_degree", "ring_degree", "kv_gather_degree"]
+    : ["tp_size", "ulysses_degree", "ring_degree"];
   const isDynamic = typeof config.resolveCommand === "function";
   // DIMENSIONS is ordered by priority — higher-index dims adapt to lower-index
   // picks, never the reverse. Drives the grey-out/snap logic below.
@@ -1346,6 +1349,32 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       cmd = `${header}\n${cmd}`;
     }
     return cmd;
+  };
+
+  const applyBuilderTopologyEdit = (prev, key, value) => {
+    if (!commandBuilder) return prev;
+    const parsed = Math.max(1, Number.parseInt(value, 10) || 1);
+    const baseTopology =
+      prev.topology_mode === "manual"
+        ? prev
+        : (commandBuilder.resolveDeployment(prev)?.builder?.topology
+          || commandBuilder.resource?.autoTopology?.(prev)
+          || prev);
+    const next = {
+      ...prev,
+      ...Object.fromEntries(
+        builderTopologyKeys.map((k) => [k, Number(baseTopology[k]) || 1]),
+      ),
+      topology_mode: "manual",
+      [key]: parsed,
+    };
+    // Ring and K/V-gather share the outer sequence-sharding slot and cannot
+    // both exceed 1 (ServerArgs rejects ring_degree > 1 with kv_gather_degree > 1).
+    if (supportsKvGather && parsed > 1) {
+      if (key === "kv_gather_degree") next.ring_degree = 1;
+      else if (key === "ring_degree") next.kv_gather_degree = 1;
+    }
+    return next;
   };
   // ==== end COMMAND ENGINE ====
 
@@ -2806,10 +2835,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           values[0])
         : bounded;
     }
-    const topologyKeys = supportsKvGather
-      ? ["tp_size", "ulysses_degree", "ring_degree", "kv_gather_degree"]
-      : ["tp_size", "ulysses_degree", "ring_degree"];
-    for (const key of topologyKeys) {
+    for (const key of builderTopologyKeys) {
       const value = Number.parseInt(out[key], 10);
       out[key] = Number.isFinite(value) && value > 0 ? value : 1;
     }
@@ -4339,21 +4365,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
   const editBuilderTopology = (key, value) => {
     if (!commandBuilder) return;
-    const parsed = Number.parseInt(value, 10) || 1;
-    setSel((prev) => {
-      const next = {
-        ...prev,
-        topology_mode: "manual",
-        [key]: parsed,
-      };
-      // Ring and K/V-gather share the outer sequence-sharding slot and cannot
-      // both exceed 1 (ServerArgs rejects ring_degree > 1 with kv_gather_degree > 1).
-      if (supportsKvGather && parsed > 1) {
-        if (key === "kv_gather_degree") next.ring_degree = 1;
-        else if (key === "ring_degree") next.kv_gather_degree = 1;
-      }
-      return normalizeBuilderSelection(next);
-    });
+    setSel((prev) => normalizeBuilderSelection(applyBuilderTopologyEdit(prev, key, value)));
   };
 
   const writeClipboard = async (text) => {
