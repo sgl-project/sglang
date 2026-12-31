@@ -22,25 +22,58 @@ inline constexpr uint32_t kTwoShotPushUnroll = 8;
 template <uint32_t kWorldSize>
 inline constexpr uint32_t kTwoShotPushReduceUnroll = kWorldSize <= 4 ? 8 : 4;
 /// Below these sizes the per-vector kernel wins: one vector per thread spreads a
-/// chunk over more warps than whole hunks do (TP2/TP4 unrolled are 10-14% slower
-/// at 128 KB - 1 MB), and with one rank arriving late TP2/TP4 stay 3-10% slower
-/// up to 4 MB.
+/// chunk over more warps than whole hunks do. TP2 unrolled is 17-26% slower at
+/// 1-2 MB, ties at 4 MB and wins from 8 MB; TP4 is 14-17% slower at 512 KB - 1 MB
+/// and wins from 2 MB, also with a late rank. At TP16 (two hosts) unrolled wins at
+/// every size: 19-29% back to back and 26-30% with a late rank at 256 KB - 2 MB.
 template <uint32_t kWorldSize>
 inline constexpr int64_t kTwoShotPushUnrolledMinBytes =
     int64_t{
-        kWorldSize <= 4  ? 8
-        : kWorldSize < 8 ? 2
-                         : 1}
+        kWorldSize <= 3   ? 8
+        : kWorldSize < 8  ? 2
+        : kWorldSize == 8 ? 1
+                          : 0}
     << 20;
+
+/// 2shot_push_pairs (gfx1250 partition mode, ranks 2g, 2g + 1 on accelerator g:
+/// TP4 / TP6 / TP8 over 2-4 accelerators of one node, TP12 / TP16 over 6-8 across
+/// two): the per-vector kernel takes 256-thread blocks, 11-31% faster than the
+/// block-size rule from 512 KB, and 512 at TP12, 16-25% faster than 256 at
+/// 512 KB - 1 MB. The unrolled kernel runs above 3 MB at TP4, above 2 MB at TP6 /
+/// TP8 and above 1 MB at TP12, where it overtakes the per-vector kernel, and at
+/// every size at TP16. It gathers through the partition pairs above 8 MB at TP4,
+/// above 2 MB at TP6, above 2.5 MB at TP8 and above 6 MB at TP12 / TP16, where that
+/// beats the flat all-gather with a late rank.
+template <uint32_t kWorldSize>
+inline constexpr int64_t kTwoShotPushPairsUnrolledMinBytes =
+    int64_t{
+        kWorldSize == 4    ? 3073
+        : kWorldSize <= 8  ? 2049
+        : kWorldSize == 12 ? 1025
+                           : 0}
+    << 10;
+template <uint32_t kWorldSize>
+inline constexpr int64_t kTwoShotPushPairsGatherMinBytes =
+    int64_t{
+        kWorldSize == 4   ? 8193
+        : kWorldSize == 6 ? 2049
+        : kWorldSize == 8 ? 2561
+                          : 6145}
+    << 10;
 
 /// `all_reduce_2shot_push_kernel` with the ring_simple memory pipeline: same
 /// slots, markers and epochs, but warps take contiguous hunks of
 /// `kWarpThreads * unroll` vectors and issue every load of a hunk before using
 /// any, and slot payload moves as device-scope loads and batched system-scope
 /// stores while the input and output take plain accesses. The
-/// tail past the last whole hunk takes the per-vector path. Single node only
-/// (at most 8 ranks).
-template <typename T, uint32_t kWorldSize, bool kUsePDL, typename Params>
+/// tail past the last whole hunk takes the per-vector path. Each peer needs a
+/// warp of its own, so the grid must hold at least `kWorldSize - 1` warps.
+/// `kPairAllGather` (rank 2g + p = partition p of accelerator g): the owner sends
+/// its chunk to its sibling and to partition p of the other accelerators, which
+/// forward it to their siblings, halving the all-gather's cross-accelerator bytes.
+/// The sibling takes it in the slot the owner would have filled, so every slot keeps
+/// one writer per call.
+template <typename T, uint32_t kWorldSize, bool kUsePDL, typename Params, bool kPairAllGather>
 __global__ __launch_bounds__(kTwoShotPushThreads, 1) __attribute__((
     amdgpu_waves_per_eu(1, 2))) void all_reduce_2shot_push_unrolled_kernel(const __grid_constant__ Params params) {
   using namespace device;
@@ -75,6 +108,8 @@ __global__ __launch_bounds__(kTwoShotPushThreads, 1) __attribute__((
   const auto group_stride = group_warps * kWarpThreads;
   const auto peer_len = get_chunk_len(peer);
   const auto peer_full = peer_len / kHunk * kHunk;
+  const auto sends_to = [&](uint32_t i) { return i != r && (!kPairAllGather || ((i ^ r) & 1u) == 0 || i == (r ^ 1u)); };
+  const bool forward = kPairAllGather && ((peer ^ r) & 1u) == 0;  // peer is partition p of another accelerator
 
   PDLWaitPrimary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
@@ -168,7 +203,7 @@ __global__ __launch_bounds__(kTwoShotPushThreads, 1) __attribute__((
       }
 #pragma unroll
       for (uint32_t i = 0; i < kWorldSize; ++i) {
-        if (i != r) {
+        if (sends_to(i)) {
           const auto send_ptr = static_cast<vec_t*>(epoch.slot_ptr(/*dst=*/i, /*src=*/r));
           ptx::st_relaxed_run_16B<kWarpThreads, kReduceUnroll>(outs, send_ptr + chunk_vecs + j);
         }
@@ -210,7 +245,7 @@ __global__ __launch_bounds__(kTwoShotPushThreads, 1) __attribute__((
       Lamport::clear_pos_zero(out_vec.data());
 #pragma unroll
       for (uint32_t i = 0; i < kWorldSize; ++i) {
-        if (i != r) ptx::st_relaxed_16B(out_vec, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);
+        if (sends_to(i)) ptx::st_relaxed_16B(out_vec, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);
       }
       out_vec.store(my_out, j);
 #pragma unroll
@@ -223,6 +258,8 @@ __global__ __launch_bounds__(kTwoShotPushThreads, 1) __attribute__((
   // all-gather: drain the peer's reduced chunk
   {
     const auto poll_ptr = poll_ptrs[peer] + chunk_vecs;
+    const auto fwd_ptr =
+        forward ? static_cast<vec_t*>(epoch.slot_ptr(/*dst=*/r ^ 1u, /*src=*/peer)) + chunk_vecs : nullptr;
     const auto dst = output + peer * chunk_vecs;
     for (uint32_t base = group_warp * kHunk; base < peer_full; base += group_warps * kHunk) {
       const auto j = base + lane_id;
@@ -241,6 +278,7 @@ __global__ __launch_bounds__(kTwoShotPushThreads, 1) __attribute__((
         if (!has_zero) break;
         __builtin_amdgcn_s_sleep(1);
       }
+      if (forward) ptx::st_relaxed_run_16B<kWarpThreads, kUnroll>(vecs, fwd_ptr + j);
 #pragma unroll
       for (uint32_t u = 0; u < kUnroll; ++u) {
         dst[j + u * kWarpThreads] = vecs[u];
@@ -255,6 +293,7 @@ __global__ __launch_bounds__(kTwoShotPushThreads, 1) __attribute__((
       do {
         ptx::ld_relaxed_16B(vec, poll_ptr, j);
       } while (Lamport::has_pos_zero(vec.data()));
+      if (forward) ptx::st_relaxed_16B(vec, fwd_ptr, j);
       dst[j] = vec;
       ptx::st_global_16B(pos_zero_vec, poll_ptr, j);
     }

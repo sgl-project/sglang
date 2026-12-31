@@ -1,24 +1,25 @@
+import os
 import unittest
 from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4LinearMethod,
 )
 from sglang.multimodal_gen.runtime.platforms.cuda import CudaPlatform
 
-ENV_PATH = (
-    "sglang.multimodal_gen.runtime.platforms.cuda.envs."
-    "SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND"
-)
+ENV_VAR = "SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND"
 
 
 def _backend(env_value, *, sm120):
     CudaPlatform.get_modelopt_flashinfer_fp4_backend.cache_clear()
+    env = {k: v for k, v in os.environ.items() if k != ENV_VAR}
+    if env_value is not None:
+        env[ENV_VAR] = env_value
     try:
         with (
-            patch(ENV_PATH, env_value),
+            patch.dict(os.environ, env, clear=True),
             patch.object(CudaPlatform, "is_sm120", classmethod(lambda cls: sm120)),
         ):
             return CudaPlatform.get_modelopt_flashinfer_fp4_backend()
@@ -61,6 +62,7 @@ class TestModeloptFp4BackendDefault(unittest.TestCase):
 class TestModeloptFp4ScaleProcessing(unittest.TestCase):
     """ModelOptFp4LinearMethod._process_backend_weights / apply scale handling."""
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_process_weights_after_loading_matches_tma_layout_independently(self):
         # Independent reference: pad + swizzle to the 128x4 TMA layout by hand,
         # not by calling the helper the production code now calls.
@@ -85,7 +87,7 @@ class TestModeloptFp4ScaleProcessing(unittest.TestCase):
         layer.weight_scale = torch.nn.Parameter(scales, requires_grad=False)
         layer.weights_padding_cols = 0
         with patch(
-            "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant."
+            "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config."
             "_get_fp4_gemm_op",
             return_value=(None, "cutlass"),
         ):
@@ -116,17 +118,17 @@ class TestModeloptFp4ScaleProcessing(unittest.TestCase):
         x = torch.randn(2, 8)
         with (
             patch(
-                "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant."
+                "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config."
                 "_get_fp4_quantize_op",
                 return_value=lambda x, s: (x, s),
             ),
             patch(
-                "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant."
+                "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config."
                 "_dynamic_nvfp4_input_scale",
                 return_value=torch.tensor(3.0),
             ),
             patch(
-                "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant."
+                "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config."
                 "apply_nvfp4_gemm_prequantized"
             ) as mock_gemm,
         ):

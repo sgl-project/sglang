@@ -38,7 +38,7 @@ Connect to a standalone SGLang Diffusion server.
    - `SGLDiffusion Generate Video`: For text-to-video, image-to-video, and video-to-video (connect a `VIDEO`).
    - Both nodes have an `enhance_prompt` toggle (the server needs `--prompt-enhancer-config`); the rewritten prompt comes out as `revised_prompt`.
    - `SGLDiffusion Generate MiniMax-H3`: For joint video-and-audio on a standalone server.
-4. **LoRA Support**: Use `SGLDiffusion Server Set LoRA` and `SGLDiffusion Server Unset LoRA`.
+4. **LoRA Support**: Use `SGLDiffusion Server Set LoRA` and `SGLDiffusion Server Unset LoRA`. LoRA changes are admin endpoints: launch the server with `--admin-api-key`, and set `SGLANG_ADMIN_API_KEY` to the same key in ComfyUI's environment, or the server answers HTTP 403.
 
 ### Mode 2: Integrated Mode (Tight Integration)
 ComfyUI keeps CLIP, VAE, and the sampler loop. SGLang loads only the DiT and
@@ -262,7 +262,7 @@ flowchart LR
 Per sampler step:
 
 1. The adapter turns ComfyUI `apply_model` tensors into an SGLang `Req`.
-2. Local ZMQ pickle replaces CUDA tensors with IPC handles so latents stay on GPU.
+2. Local ZMQ messages carry CUDA IPC handles in MessagePack so latents stay on GPU.
 3. Rank 0 materializes the handles. Multi-rank `comfyui_mode` then detaches CUDA tensors and broadcasts them over NCCL; the general SP / CFG / TP path is still the original whole-list `broadcast_pyobj`.
 4. The worker pipeline is the native model class with modules trimmed to `transformer` + pass-through scheduler. A single-file checkpoint goes through `comfyui_checkpoints`. After the first step, conditioning stays in a worker session; later steps send latents and the timestep.
 

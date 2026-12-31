@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import re
-from typing import Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -20,6 +20,9 @@ from torch import nn
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
 
@@ -257,10 +260,31 @@ def resolve_draft_embed_and_head(
     load_config: LoadConfig,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Embed/head to bind into a draft; a stage without the target embedding
-    loads the draft's own from the checkpoint."""
+    uses the draft's own, loading it from the checkpoint unless the draft did."""
     embed, head = resolve_target_embed_and_head(target_model, draft_model=draft_model)
-    if embed is None:
+    if embed is None and getattr(draft_model, "loaded_input_embedding", False):
+        found = find_draft_embedding_param(draft_model)
+        if found is None:
+            raise ValueError(
+                f"Draft model {draft_model.__class__.__name__} loaded an input "
+                "embedding but has no single VocabParallelEmbedding to share."
+            )
+        embed = found[1]
+    elif embed is None:
         embed = load_draft_embedding_from_checkpoint(
             draft_model, model_path, revision=revision, load_config=load_config
         )
     return embed, head
+
+
+def resolve_draft_embed_and_head_for_runners(
+    target_runner: ModelRunner,
+    draft_runner: ModelRunner,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    return resolve_draft_embed_and_head(
+        target_model=target_runner.model,
+        draft_model=draft_runner.model,
+        model_path=target_runner.model_config.model_path,
+        revision=target_runner.model_config.revision,
+        load_config=target_runner.load_config,
+    )

@@ -38,6 +38,13 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention, USPAttention
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _ring_p2p_attention,
+    _usp_input_all_to_all,
+    _usp_input_all_to_all_varlen,
+    _usp_output_all_to_all,
+    _usp_output_all_to_all_varlen,
+)
 from sglang.multimodal_gen.runtime.layers.elementwise import MulAdd
 from sglang.multimodal_gen.runtime.layers.kvcache.causal_attention_cache import (
     CausalSelfAttentionKVCache,
@@ -65,12 +72,6 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
     get_rotary_pos_embed,
 )
-from sglang.multimodal_gen.runtime.layers.usp import (
-    _usp_input_all_to_all,
-    _usp_input_all_to_all_varlen,
-    _usp_output_all_to_all,
-    _usp_output_all_to_all_varlen,
-)
 from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     PatchEmbed,
     WanCamControlPatchEmbedding,
@@ -79,7 +80,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -269,13 +270,21 @@ def lingbot_sp_strategy() -> str:
     return value
 
 
-def _lingbot_merge_lse(o1, l1, o2, l2):
-    """Online-softmax merge of two partial attention results."""
-    merged = torch.logaddexp(l1, l2)
-    out = o1 * (l1 - merged).exp().unsqueeze(-1) + o2 * (l2 - merged).exp().unsqueeze(
-        -1
-    )
-    return out, merged
+def _validate_lingbot_causal_sp(strategy: str, sp_size: int) -> None:
+    if get_ring_parallel_world_size() > 1:
+        raise NotImplementedError(
+            "LingBot causal sequence sharding currently supports ulysses_degree > 1 with ring_degree = 1 only."
+        )
+    ulysses_size = get_ulysses_parallel_world_size()
+    if ulysses_size <= 1:
+        raise NotImplementedError(
+            "LingBot causal sequence sharding currently requires ulysses_degree > 1."
+        )
+    if strategy == "ulysses" and ulysses_size != sp_size:
+        raise NotImplementedError(
+            "LingBot causal 'ulysses' strategy requires ulysses_degree "
+            f"({ulysses_size}) == sp_degree ({sp_size})."
+        )
 
 
 class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
@@ -459,63 +468,38 @@ class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
         return x
 
     def _ring_attend(self, q, k, v):
-        """P2P-rotate a token-sharded window, merging each hop's partial result.
+        scale = self.head_dim**-0.5
 
-        The transfer for the next hop is issued before this hop's attention so
-        the two overlap; unlike a blocking all-gather, no step waits on the
-        whole window before it can start computing.
-        """
-        sp_group = get_sp_group()
-        pg = sp_group.device_group
-        ws = get_sp_world_size()
-        rank = get_sp_parallel_rank()
-        nxt = torch.distributed.get_global_rank(pg, (rank + 1) % ws)
-        prv = torch.distributed.get_global_rank(pg, (rank - 1) % ws)
-
-        bufs = [torch.stack((k, v)), None]
-        bufs[1] = torch.empty_like(bufs[0])
-        cur = 0
-        out_acc = lse_acc = None
-        for step in range(ws):
-            nxt_buf = 1 - cur
-            pending = None
-            if step < ws - 1:
-                pending = torch.distributed.batch_isend_irecv(
-                    [
-                        torch.distributed.P2POp(
-                            torch.distributed.isend, bufs[cur], nxt, group=pg
-                        ),
-                        torch.distributed.P2POp(
-                            torch.distributed.irecv, bufs[nxt_buf], prv, group=pg
-                        ),
-                    ]
-                )
-            result = _lingbot_fa_varlen(
-                q=q,
-                k=bufs[cur][0],
-                v=bufs[cur][1],
+        def attend_chunk(query, key, value):
+            out, lse, *_ = _lingbot_fa_varlen(
+                q=query,
+                k=key,
+                v=value,
                 cu_seqlens_q=None,
                 cu_seqlens_k=None,
-                max_seqlen_q=q.shape[1],
-                max_seqlen_k=bufs[cur][0].shape[1],
-                softmax_scale=self.head_dim**-0.5,
+                max_seqlen_q=query.shape[1],
+                max_seqlen_k=key.shape[1],
+                softmax_scale=scale,
                 causal=False,
                 return_softmax_lse=True,
                 ver=3,
             )
-            out, lse = result[0], result[1]
-            if lse.shape[-1] == q.shape[1]:
+            # Normalize to [B, H, S] if an implementation returns [B, S, H].
+            if (
+                lse.shape[1] == query.shape[1]
+                and lse.shape[2] == query.shape[2]
+                and query.shape[1] != query.shape[2]
+            ):
                 lse = lse.transpose(1, 2)
-            out_acc, lse_acc = (
-                (out, lse)
-                if out_acc is None
-                else _lingbot_merge_lse(out_acc, lse_acc, out, lse)
-            )
-            if pending is not None:
-                for op in pending:
-                    op.wait()
-            cur = nxt_buf
-        return out_acc.to(q.dtype)
+            return out, lse
+
+        return _ring_p2p_attention(
+            q,
+            k,
+            v,
+            attend_chunk=attend_chunk,
+            group=get_sp_group().device_group,
+        )
 
 
 class LingBotWorldTransformerBlock(nn.Module):
@@ -530,8 +514,6 @@ class LingBotWorldTransformerBlock(nn.Module):
         added_kv_proj_dim: int | None = None,
         supported_attention_backends=None,
         prefix: str = "",
-        attention_type: str = "original",
-        sla_topk: float = 0.1,
         quant_config: QuantizationConfig | None = None,
     ):
         super().__init__()
@@ -584,6 +566,7 @@ class LingBotWorldTransformerBlock(nn.Module):
 
         self.attn1 = USPAttention(
             num_heads=self.local_num_heads,
+            global_num_heads=num_heads,
             head_size=self.dim_head,
             causal=False,
             supported_attention_backends=supported_attention_backends,
@@ -1806,14 +1789,7 @@ class CausalLingBotWorldTransformer3DModel(CausalWanTransformer3DModel):
             and self.sp_size > 1
         )
         if sequence_shard_enabled:
-            if get_ring_parallel_world_size() > 1:
-                raise NotImplementedError(
-                    "LingBot causal sequence sharding currently supports ulysses_degree > 1 with ring_degree = 1 only."
-                )
-            if get_ulysses_parallel_world_size() <= 1:
-                raise NotImplementedError(
-                    "LingBot causal sequence sharding currently requires ulysses_degree > 1."
-                )
+            _validate_lingbot_causal_sp(lingbot_sp_strategy(), self.sp_size)
         orig_dtype = hidden_states.dtype
         if not isinstance(encoder_hidden_states, torch.Tensor):
             encoder_hidden_states = encoder_hidden_states[0]

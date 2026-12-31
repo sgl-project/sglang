@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -25,12 +26,14 @@ from sglang.kernels.jit.utils import cache_once
 from sglang.srt.utils import cuda_vmm_utils
 from sglang.srt.utils.cuda_vmm_utils import (
     VmmGraphInputManager,
+    adjacent_runs,
     check_drv,
     exchange_posix_fds,
     export_shareable_handles,
     get_allocation_granularity,
     get_device_allocation_handle_type,
     import_and_map_alloc,
+    make_access_desc,
     make_device_allocation_prop,
     make_rw_access_desc,
     map_chunk_into_span,
@@ -197,6 +200,15 @@ def test_allocation_prop_assigns_handle_type_enum(
     prop = make_device_allocation_prop(0, handle_types=handle_types)
 
     assert prop.requestedHandleTypes is expected
+
+
+def test_access_descriptor_permissions() -> None:
+    flags = drv.CUmemAccess_flags
+    assert make_access_desc(0).flags == flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    assert make_rw_access_desc(0).flags == flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    assert (
+        make_access_desc(0, read_only=True).flags == flags.CU_MEM_ACCESS_FLAGS_PROT_READ
+    )
 
 
 def test_granularity_defaults_to_recommended(monkeypatch) -> None:
@@ -396,6 +408,142 @@ def test_register_graph_inputs_follows_widest_input() -> None:
         check_drv(
             drv.cuMemAddressFree(span_va, size * len(handles)), "cuMemAddressFree"
         )
+
+
+def test_adjacent_runs_split_at_gaps() -> None:
+    """Allocations group into address-ordered runs that break wherever two are
+    not back to back."""
+    bases = [(300, 100), (100, 100), (500, 50), (200, 100), (550, 10)]
+    assert adjacent_runs(bases) == [[1, 3, 0], [2, 4]]
+    assert adjacent_runs([]) == []
+
+
+def test_register_graph_inputs_maps_each_allocation_once() -> None:
+    """Graph inputs that overlap on the same allocator chunks share one peer
+    mapping of each chunk, and every input still resolves to the peer bytes it
+    covers."""
+    group = _gloo_group()
+    rank = dist.get_rank(group)
+    world = dist.get_world_size(group)
+    spans = [_create_span(_POSIX_FD, n_chunks, _ALLOC_BYTES) for n_chunks in (5, 1)]
+    bases_info = []
+    for handles, span_va, size in spans:
+        for chunk in range(len(handles)):
+            va = span_va + chunk * size
+            check_drv(
+                drv.cuMemsetD8(va, _byte(rank, len(bases_info)), size), "cuMemsetD8"
+            )
+            bases_info.append((va, size))
+    torch.cuda.synchronize()
+    size = bases_info[0][1]
+    # (allocations covered, byte offset from the first one)
+    inputs = [
+        ([0, 1, 2], 0),
+        ([1, 2, 3], size // 2),
+        ([2, 3, 4], 4096),
+        ([0, 1, 2], 0),
+        ([4], 0),
+        ([5], size // 2),
+    ]
+
+    holder = _GraphInputHolder(
+        bases_info=bases_info,
+        chunk_indices=[chunks for chunks, _ in inputs],
+        offsets=[offset for _, offset in inputs],
+    )
+    manager = VmmGraphInputManager(obj=holder, group=group, rank=rank, world_size=world)
+    try:
+        manager.register_graph_inputs()
+        mapped = sum(len(chunks) for _, _, chunks in manager._peer_mappings)
+        assert mapped == (world - 1) * len(bases_info)
+        for (chunks, offset), row in zip(inputs, holder.peer_ptrs):
+            assert row[rank] == bases_info[chunks[0]][0] + offset
+            for peer in range(world):
+                if peer == rank:
+                    continue
+                _assert_region(row[peer], _byte(peer, chunks[0]), peer, chunks[0])
+                for position, chunk in enumerate(chunks):
+                    _assert_region(
+                        row[peer] - offset + position * size,
+                        _byte(peer, chunk),
+                        peer,
+                        chunk,
+                    )
+    finally:
+        manager.close()
+        for handles, span_va, size in spans:
+            for chunk, handle in enumerate(handles):
+                check_drv(drv.cuMemUnmap(span_va + chunk * size, size), "cuMemUnmap")
+                check_drv(drv.cuMemRelease(handle), "cuMemRelease")
+            check_drv(
+                drv.cuMemAddressFree(span_va, size * len(handles)), "cuMemAddressFree"
+            )
+
+
+def test_dwdp_release_with_pending_gpu_work() -> None:
+    """Peer copies and their consumers must finish before DWDP unmaps the weights."""
+    from sglang.srt.layers.moe.dwdp.layout import (
+        DwdpExpertLayout,
+        build_layer_weight_specs,
+    )
+    from sglang.srt.layers.moe.dwdp.transport import DWDPTransport
+    from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
+    from sglang.srt.layers.moe.dwdp.weight_manager import DWDPWeightManager
+
+    group = _gloo_group()
+    rank, world = dist.get_rank(group), dist.get_world_size(group)
+    device_id = torch.cuda.current_device()
+    layout = DwdpExpertLayout(num_routed_experts=world, dwdp_size=world, dwdp_rank=rank)
+    # One page per expert keeps the peer slice entirely in the prefetch buffer.
+    page = cuda_vmm_utils.get_device_granularity(device_id)
+    shard = torch.full((1, page), rank + 1, dtype=torch.uint8, device="cuda")
+    params = {(0, "w"): shard}
+    specs = build_layer_weight_specs(params, num_routed_experts=world)
+    transport = DWDPTransport.create(
+        layer_weight_specs=specs,
+        local_params=params,
+        group=SimpleNamespace(cpu_group=group, device_group=group),
+        layout=layout,
+        device_id=device_id,
+    )
+    buffer = WeightBuffer.create(
+        layer_weight_specs=specs,
+        handles=transport.handle_set,
+        local_start=layout.local_expert_start,
+        local_end=layout.local_expert_end,
+        dwdp_size=world,
+        device_id=device_id,
+    )
+    manager = DWDPWeightManager(
+        weight_buffer=buffer,
+        peer_views=transport.peer_views,
+        peer_ranges=layout.peer_ranges,
+        moe_layer_indices=[0],
+        weight_names=["w"],
+        dwdp_rank=rank,
+        dwdp_size=world,
+        transport=transport,
+    )
+    weights = buffer.get_full_tensor(0, "w")
+    compute = torch.cuda.Stream()
+    with torch.cuda.stream(compute):
+        result = torch.empty_like(weights)
+    try:
+        with torch.cuda.stream(manager._copy_stream):
+            torch.cuda._sleep(20_000_000)
+        manager.prefetch_layer(0)
+        with torch.cuda.stream(compute):
+            manager.wait_prefetch(0)
+            torch.cuda._sleep(20_000_000)
+            result.copy_(weights)
+    finally:
+        manager.release()
+        handle = transport.handle_set.get_handle(0, "w")
+        check_drv(drv.cuMemRelease(handle), "cuMemRelease")
+
+    assert compute.query()
+    for peer in range(world):
+        assert (result[peer] == peer + 1).all()
 
 
 if __name__ == "__main__":

@@ -5,7 +5,8 @@
 One Triton program per query token: the heads are padded into a 16-row MMA tile
 rather than into the grid, the online softmax stays in registers, and ``V`` is
 read as ``kv[:, :d_v]``, so there are no partials and no merge pass.
-``dsa/triton_sparse_mla.py`` is the gfx950-only FP8 sibling of this bf16 module.
+``dsa/triton_sparse_mla.py`` is the ROCm sibling of this bf16 module; it takes FP8 and
+BF16 KV on gfx942 and gfx950.
 
 Interface matches ``sglang.kernels.ops.attention.flash_mla_interface.flash_mla_sparse_fwd``::
 
@@ -42,7 +43,8 @@ logger = logging.getLogger(__name__)
 
 # Swept on the hardware named; anything else gets _UNTUNED_DEFAULT and a warning.
 _PINNED = {
-    (9, 0): (64, 8, 2),  # SM90, swept at T=8192
+    # SM90: 8 warps take 136 registers on Triton 3.9; above 128 only one block fits per SM.
+    (9, 0): (64, 4, 3),
     (12, 0): (64, 4, 2),  # SM120, swept at T=8192
     (12, 1): (64, 4, 2),  # SM121: SM120's tile, not swept separately
 }

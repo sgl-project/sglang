@@ -132,27 +132,37 @@ class BitsAndBytesLinearMethod(LinearMethodBase):
         if x.ndim > 2:
             x = x.reshape(-1, x.size(-1))
 
-        x_bf16 = x.to(torch.bfloat16)
-        quant_states = layer.weight.bnb_quant_state
+        x_bf16 = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
+        weight = layer.weight
+        quant_states = weight.bnb_quant_state
         if len(quant_states) == 1:
-            # Single (unfused) shard: write the matmul straight to the output
-            # instead of allocating and copying into an intermediate buffer.
             from bitsandbytes import matmul_4bit
 
-            out = matmul_4bit(x_bf16, layer.weight.t(), quant_states[0])
+            offsets = weight.bnb_shard_offsets
+            start = int(offsets[0])
+            stop = int(offsets[1])
+            w_shard = (
+                weight if start == 0 and stop >= weight.shape[0] else weight[start:stop]
+            )
+            out = matmul_4bit(x_bf16, w_shard.t(), quant_states[0])
         else:
             out_dim = sum(quant_state.shape[0] for quant_state in quant_states.values())
             out = torch.empty(
                 x.shape[0], out_dim, dtype=torch.bfloat16, device=x.device
             )
-            apply_bnb_4bit(x_bf16, layer.weight, out)
-        out = out.to(original_type)
+            apply_bnb_4bit(x_bf16, weight, out)
+
+        if original_type != torch.bfloat16:
+            out = out.to(original_type)
 
         if len(original_shape) > 2:
             out = out.view(*original_shape[:-1], out.size(-1))
 
         if bias is not None:
-            out = out + bias
+            if torch.result_type(out, bias) == out.dtype:
+                out.add_(bias)
+            else:
+                out = out + bias
         return out
 
 
@@ -168,9 +178,14 @@ def apply_bnb_4bit(
     current_index = 0
     for i in range(len(quant_states)):
         output_size = quant_states[i].shape[0]
+        start = int(offsets[i])
+        stop = int(offsets[i + 1])
+        w_shard = (
+            weight if start == 0 and stop >= weight.shape[0] else weight[start:stop]
+        )
         out[:, current_index : current_index + output_size] = matmul_4bit(
             x,
-            weight[offsets[i] : offsets[i + 1]].t(),
+            w_shard.t(),
             quant_states[i],
         )
         current_index += output_size

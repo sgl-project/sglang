@@ -116,7 +116,9 @@ def _chunk_cumsum_fwd_kernel(
         mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size),
     )
     A = tl.load(A_ptrs, mask=offs_h < nheads, other=0.0).to(tl.float32)
-    dA = dt * A[:, None]
+    # exp(-110) is 0 in FP32: the bound changes no decay factor, and keeps large
+    # steps from swamping the small ones in the prefix sum.
+    dA = tl.maximum(dt * A[:, None], -110.0)
     dA_cs = tl.cumsum(dA, axis=1)
     tl.store(
         dA_cs_ptrs,
@@ -505,7 +507,7 @@ def _chunk_state_varlen_kernel(
     pid_m = tl.program_id(axis=0) // num_pid_n
     pid_n = tl.program_id(axis=0) % num_pid_n
     end_idx = tl.load(cu_seqlens_ptr + pid_b + 1)
-    pid_c = (end_idx - 1) // chunk_size
+    pid_c = ((end_idx - 1) // chunk_size).to(tl.int64)
     b_ptr += (
         pid_c * chunk_size * stride_b_seqlen
         + (pid_h // nheads_ngroups_ratio) * stride_b_head

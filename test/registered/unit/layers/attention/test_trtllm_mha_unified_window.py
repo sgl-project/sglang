@@ -15,7 +15,6 @@ from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLayers, kv_layer_decls
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.utils import is_flashinfer_available, is_sm100_supported
@@ -29,13 +28,16 @@ from sglang.test.kits.attention_unittest.attention_methods.dense_attention impor
     TinyModelConfig,
 )
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import setup_allocator_context
+from sglang.test.unified_allocator_fixtures import (
+    build_window_forward_batch,
+    setup_allocator_context,
+)
 
 # The kit enters a process-wide single-rank parallel override when imported;
 # keep it to this module's tests so later tests in the process see none.
 _kit._parallel_override.__exit__(None, None, None)
 
-register_cuda_ci(est_time=20, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=16, stage="base-b", runner_config="4-gpu-b200")
 
 _HEADS, _KV_HEADS, _HEAD_DIM = 4, 2, 64
 _DTYPE = torch.bfloat16
@@ -66,6 +68,7 @@ def _storage():
             state_slots=0,
             max_running_requests=4,
             context_len=_CONTEXT,
+            req_to_token_row_width=_CONTEXT,
             alignment=_PAGE,
         ),
     )
@@ -76,7 +79,6 @@ def _storage():
         enable_memory_saver=False,
         need_sort=False,
         max_num_reqs=4,
-        model_context_len=_CONTEXT,
         lazy_compaction=True,
     )
     return build_kv_storage(plan, sized, ctx)
@@ -155,34 +157,9 @@ class _Model:
         ]
 
     def batch(self, mode, rows, prefix_lens, input_lens):
-        seq_lens = [p + n for p, n in zip(prefix_lens, input_lens)]
-        positions = [p + i for p, n in zip(prefix_lens, input_lens) for i in range(n)]
-        out = torch.cat(
-            [self.ids[r][p : p + n] for r, p, n in zip(rows, prefix_lens, input_lens)]
+        return build_window_forward_batch(
+            self.runner, self.ids, mode, rows, prefix_lens, input_lens
         )
-        batch = ForwardBatch(
-            forward_mode=mode,
-            batch_size=len(rows),
-            input_ids=torch.zeros(len(positions), dtype=torch.int64, device="cuda"),
-            req_pool_indices=torch.tensor(rows, dtype=torch.int32, device="cuda"),
-            seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
-            seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32),
-            out_cache_loc=out,
-            seq_lens_sum=sum(seq_lens),
-            positions=torch.tensor(positions, dtype=torch.int64, device="cuda"),
-        )
-        self.runner.runner_ids.bind_own_plan(batch)
-        if mode.is_extend():
-            batch.extend_prefix_lens = torch.tensor(
-                prefix_lens, dtype=torch.int32, device="cuda"
-            )
-            batch.extend_prefix_lens_cpu = list(prefix_lens)
-            batch.extend_seq_lens = torch.tensor(
-                input_lens, dtype=torch.int32, device="cuda"
-            )
-            batch.extend_seq_lens_cpu = list(input_lens)
-            batch.extend_num_tokens = sum(input_lens)
-        return batch
 
     def inputs(self, rows, prefix_lens, input_lens, generator):
         n = sum(input_lens)

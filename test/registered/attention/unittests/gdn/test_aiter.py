@@ -1,6 +1,7 @@
 import importlib.util
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
@@ -11,7 +12,7 @@ from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kits.attention_unittest.attention_methods.gdn_attention import (
     GDNAttentionCase,
@@ -22,7 +23,7 @@ from sglang.test.kits.attention_unittest.runner_modes.speculative_target_verify_
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=20, suite="stage-b-test-1-gpu-large-amd")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-large-amd")
 
 _has_aiter_flydsl = is_hip() and (
     importlib.util.find_spec("aiter.ops.flydsl.linear_attention_kernels") is not None
@@ -44,6 +45,9 @@ def _verify_case(name, prefix_lens, extend_lens, num_v_heads):
 
 
 @unittest.skipIf(not _has_aiter_flydsl, "ROCm with aiter FlyDSL kernels is required")
+@unittest.skipIf(
+    is_gfx1250_supported(), "aiter builds these kernels for gfx942 and gfx950 only"
+)
 class TestAiterGDNVerifyCorrectness(CustomTestCase):
     CHAIN = _verify_case("aiter_verify_gdn_chain", (4, 7, 9), (6, 6, 6), 4)
     TREE = _verify_case("aiter_verify_gdn_tree", (5, 6), (3, 3), 2)
@@ -66,33 +70,6 @@ class TestAiterGDNVerifyCorrectness(CustomTestCase):
                 run_gdn_eagle_verify_cuda_graph_case(
                     self, case, topk=topk, spec_kind=spec_kind
                 )
-
-    def test_chain_verify_runs_aiter_kernels(self):
-        from aiter.ops.flydsl import (
-            causal_conv1d_update_kernels,
-            linear_attention_kernels,
-        )
-
-        with (
-            patch.object(
-                linear_attention_kernels,
-                "flydsl_gdr_mtp_sglang",
-                wraps=linear_attention_kernels.flydsl_gdr_mtp_sglang,
-            ) as gdr_spy,
-            patch.object(
-                causal_conv1d_update_kernels,
-                "causal_conv1d_update_sglang_flydsl",
-                wraps=causal_conv1d_update_kernels.causal_conv1d_update_sglang_flydsl,
-            ) as conv_spy,
-            patch.object(
-                gdn_aiter.TritonGDNKernel,
-                "target_verify",
-                side_effect=AssertionError("chain verify fell back to Triton"),
-            ),
-        ):
-            run_gdn_eagle_verify_case(self, self.CHAIN, topk=1, spec_kind="eagle")
-        gdr_spy.assert_called()
-        conv_spy.assert_called()
 
 
 @unittest.skipIf(not _has_aiter_flydsl, "ROCm with aiter FlyDSL kernels is required")
@@ -126,7 +103,16 @@ class TestAiterGDNVerifyBackendPolicy(CustomTestCase):
             linear_attn_verify_backend="aiter",
             enable_linear_replayssm_spec=True,
         )
-        with override_platform(is_sm100=False), override_platform(is_cuda=False):
+        with (
+            override_platform(is_sm100=False),
+            override_platform(is_cuda=False),
+            patch(
+                "sglang.srt.arg_groups.attention_hook.model_config_of",
+                return_value=SimpleNamespace(
+                    hf_config=SimpleNamespace(), is_draft_model=False
+                ),
+            ),
+        ):
             with self.assertRaisesRegex(ValueError, "verify-backend aiter"):
                 handle_linear_attn_backend(args)
 

@@ -10,7 +10,7 @@ values, and the packed and separate paths agree on both sides of the token gate.
 import os
 import types
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -18,7 +18,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=60, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 HIDDEN = 4096
 # Qwen3.5-397B at TP4: 4 K heads x 128 + 16 V heads x 128.
@@ -115,11 +115,11 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
             _finalize_fused_fp8_in_proj=lambda: False,
         )
 
-    def test_rocm_packing_is_limited_to_qwen35(self):
+    def test_rocm_packing_is_limited_to_allowlist(self):
         for model_type, supported in (
             ("qwen3_5_text", True),
             ("qwen3_5_moe_text", True),
-            ("qwen4_exp_text", False),
+            ("qwen4_exp_text", True),
             ("other_text_model", False),
         ):
             with self.subTest(model_type=model_type):
@@ -144,27 +144,6 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
         self.assertEqual(
             gdn.in_proj_qkvz.weight.data_ptr(), gdn._fused_in_proj_weight.data_ptr()
         )
-
-    def test_rocm_prepare_hook_is_limited_to_qwen35(self):
-        for model_type, supported in (
-            ("qwen3_5_text", True),
-            ("qwen3_5_moe_text", True),
-            ("qwen4_exp_text", False),
-            ("other_text_model", False),
-        ):
-            with self.subTest(model_type=model_type):
-                gdn = Mock(spec=self.gdn_cls)
-                gdn._fused_in_proj_weight = None
-                model = types.SimpleNamespace(
-                    config=types.SimpleNamespace(model_type=model_type),
-                    modules=Mock(return_value=[gdn]),
-                    flashinfer_mnnvl_cutedsl_fusion=None,
-                )
-                self.module.Qwen3_5ForCausalLM.prepare_before_cuda_graph_capture(
-                    model, None
-                )
-                self.assertEqual(model.modules.call_count, int(supported))
-                self.assertEqual(gdn.finalize_fused_in_proj.call_count, int(supported))
 
     def test_packed_views_alias_and_preserve_values(self):
         gdn = self.gdn

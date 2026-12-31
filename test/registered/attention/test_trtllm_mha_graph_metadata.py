@@ -31,7 +31,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 
 # trtllm_mha kernels are sm100-only; run this kernel-unit test on Blackwell.
-register_cuda_ci(est_time=14, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=24, stage="base-b", runner_config="4-gpu-b200")
 
 DEVICE = "cuda"
 PAGE_SIZE = 128
@@ -46,18 +46,26 @@ def _routed(pool):
 
 @pytest.fixture
 def make_xqa_backend(monkeypatch):
-    def parent_init(self, *args, **kwargs):
+    def parent_init(self, model_runner, *args, **kwargs):
+        self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = model_runner.req_to_token_pool.row_width
         self.kv_cache_quant_method = SimpleNamespace(
             resolve_attention_access=lambda *args: SimpleNamespace(
                 kind=trtllm_mha_backend.KVCacheAttentionAccessKind.PLAIN
             )
         )
+        self.runner_ids = SimpleNamespace(is_fused_draft=False)
 
     monkeypatch.setattr(
         trtllm_mha_backend.FlashInferAttnBackend, "__init__", parent_init
     )
     monkeypatch.setattr(
         trtllm_mha_backend, "resolve_window_kv_pool", lambda *args: None
+    )
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "get_parallel",
+        lambda: SimpleNamespace(attn_tp_size=1, attn_dcp_size=1, attn_dcp_rank=0),
     )
     monkeypatch.setattr(trtllm_mha_backend, "DEFAULT_WORKSPACE_SIZE_MB", 1)
     monkeypatch.setattr(
@@ -86,17 +94,17 @@ def make_xqa_backend(monkeypatch):
             prefill_attention_backend_str="trtllm_mha",
             decode_attention_backend_str="trtllm_mha",
             model_config=SimpleNamespace(
-                context_len=128, hidden_size=8, num_attention_heads=2
+                context_len=128, hidden_size=8, num_attention_heads=2, head_dim=4
             ),
             kv_cache_dtype=torch.bfloat16,
             dtype=torch.bfloat16,
             page_size=32,
-            req_to_token_pool=SimpleNamespace(size=4, req_to_token=None),
+            req_to_token_pool=SimpleNamespace(size=4, row_width=128, req_to_token=None),
             device="cpu",
             max_running_requests=4,
             model=SimpleNamespace(modules=lambda: []),
             is_draft_worker=False,
-            server_args=SimpleNamespace(enable_nvidia_megakernel=False),
+            server_args=SimpleNamespace(enable_megakernel=False),
         )
         return TRTLLMHAAttnBackend(runner)
 
@@ -513,7 +521,7 @@ def _make_backend_for_hook_test(speculative_num_draft_tokens=None):
 
     backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
     backend.device = torch.device("cpu")
-    backend.max_context_len = 1024
+    backend.max_kv_len = 1024
     backend.page_size = PAGE_SIZE
     backend.max_num_pages = 8
     backend.req_to_token = torch.zeros(4, 1024, dtype=torch.int32)
@@ -521,6 +529,8 @@ def _make_backend_for_hook_test(speculative_num_draft_tokens=None):
     backend.use_fmha_v2 = False
     backend._swa_kv_pool = None
     backend._swa_full_to_swa_mapping = None
+    backend.dcp_size = 1
+    backend.dcp_rank = 0
     backend.speculative_step_id = 0
     backend.speculative_num_draft_tokens = speculative_num_draft_tokens
     backend.expand_encoder_only_verify = False
@@ -639,6 +649,185 @@ def test_draft_extend_in_graph_uses_captured_static_q_stride(monkeypatch):
     assert calls[0]["q_stride"] == 4
 
 
+def test_dcp_decode_returns_lse_and_merges_base2(make_xqa_backend, monkeypatch):
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "get_parallel",
+        lambda: SimpleNamespace(
+            attn_tp_size=1,
+            attn_dcp_size=4,
+            attn_dcp_rank=1,
+            dcp_group=SimpleNamespace(world_size=4),
+        ),
+    )
+    backend = make_xqa_backend(None, is_xqa=False)
+    backend.decode_seq_len_splits = 8
+    kernel_calls = []
+    merge_calls = []
+    events = []
+
+    def fake_decode(**kwargs):
+        kernel_calls.append(kwargs)
+        query = kwargs["query"]
+        return (
+            torch.zeros_like(query),
+            torch.zeros(query.shape[:2], dtype=torch.float32),
+        )
+
+    def fake_fixup(out, lse, kv_lens, cum_seq_lens, max_q_len):
+        events.append(("fixup", out, lse, kv_lens, cum_seq_lens, max_q_len))
+
+    def fake_merge(out, lse, group, **kwargs):
+        events.append(("merge", out, lse))
+        merge_calls.append((lse, group, kwargs))
+        return out[:, : out.shape[1] // group.world_size]
+
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "flashinfer",
+        SimpleNamespace(
+            decode=SimpleNamespace(trtllm_batch_decode_with_kv_cache=fake_decode)
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(trtllm_mha_backend, "cp_lse_ag_out_rs_mha", fake_merge)
+    monkeypatch.setattr(trtllm_mha_backend, "fixup_zero_kv_rows", fake_fixup)
+
+    batch_size, num_heads, head_dim = 2, 16, 256
+    # Rank 1 owns no key of a one-token request: its rows must be neutralised
+    # before the cross-rank merge.
+    local_lens = torch.tensor([0, 513], dtype=torch.int32)
+    backend.forward_metadata = SimpleNamespace(
+        cu_seqlens_q=torch.arange(batch_size + 1, dtype=torch.int32)
+    )
+    query = torch.zeros(batch_size, num_heads, head_dim, dtype=torch.bfloat16)
+    output = backend._run_fixed_q_len_decode(
+        query,
+        (torch.empty(0), torch.empty(0)),
+        torch.zeros(batch_size, 1, dtype=torch.int32),
+        local_lens,
+        bmm1_scale=0.125,
+        bmm2_scale=1.0,
+        window_left=-1,
+        sinks=None,
+    )
+
+    assert output.shape == (batch_size, num_heads // 4, head_dim)
+    assert len(kernel_calls) == 1
+    call = kernel_calls[0]
+    assert "cp_world" not in call and "causal_seqlens_kv_global" not in call
+    assert call["max_seq_len"] == backend.dcp_max_context_len
+    assert call["return_lse"] is True
+    assert len(merge_calls) == 1
+    assert merge_calls[0][2] == {"is_lse_base_on_e": False}
+    (fixup, merge) = events
+    assert fixup[0] == "fixup" and merge[0] == "merge"
+    assert fixup[1] is merge[1] and fixup[2] is merge[2]
+    assert fixup[3] is local_lens and fixup[5] == 1
+    assert fixup[4] is backend.forward_metadata.cu_seqlens_q
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_dcp_hands_no_fused_kv_write_target(dcp_size):
+    backend = _make_backend_for_hook_test()
+    backend.dcp_size = dcp_size
+    backend.data_type = torch.float8_e4m3fn
+    backend.is_xqa_impl = False
+    backend._default_kv_scale = torch.ones(1)
+    cache = torch.zeros(64, 2, 4, dtype=torch.float8_e4m3fn)
+    backend.token_to_kv_pool = _routed(
+        SimpleNamespace(get_kv_buffer=lambda _: (cache, cache))
+    )
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_k_head_num=2,
+        tp_v_head_num=2,
+        head_dim=4,
+        v_head_dim=4,
+        k_scale=None,
+        v_scale=None,
+    )
+    fb = SimpleNamespace(forward_mode=ForwardMode.DECODE, out_cache_loc=torch.arange(4))
+    target = backend.fused_kv_write_target(layer, fb)
+    assert (target is None) == (dcp_size > 1)
+
+
+@pytest.mark.parametrize("num_rows, capturing", [(4, False), (6, False), (6, True)])
+def test_dcp_decode_uses_graph_out_buffers_only_when_rows_fit(
+    make_xqa_backend, monkeypatch, num_rows, capturing
+):
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "get_parallel",
+        lambda: SimpleNamespace(
+            attn_tp_size=1,
+            attn_dcp_size=4,
+            attn_dcp_rank=1,
+            dcp_group=SimpleNamespace(world_size=4),
+        ),
+    )
+    monkeypatch.setattr(
+        trtllm_mha_backend, "is_device_stream_capturing", lambda _device: capturing
+    )
+    backend = make_xqa_backend(None, is_xqa=False)
+    num_heads, head_dim, graph_rows = 16, 256, 4
+    backend.dcp_cuda_graph_out_buffer = torch.empty(
+        graph_rows, num_heads, head_dim, dtype=torch.bfloat16
+    )
+    backend.dcp_cuda_graph_lse_buffer = torch.empty(graph_rows, num_heads)
+    kernel_calls = []
+
+    def fake_decode(**kwargs):
+        kernel_calls.append(kwargs)
+        query, out = kwargs["query"], kwargs["out"]
+        assert out is None or out.shape == query.shape
+        return (
+            torch.zeros_like(query) if out is None else out,
+            torch.zeros(query.shape[:2], dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "flashinfer",
+        SimpleNamespace(
+            decode=SimpleNamespace(trtllm_batch_decode_with_kv_cache=fake_decode)
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "cp_lse_ag_out_rs_mha",
+        lambda out, lse, group, **kwargs: out[:, : out.shape[1] // group.world_size],
+    )
+    monkeypatch.setattr(trtllm_mha_backend, "fixup_zero_kv_rows", lambda *args: None)
+    backend.forward_metadata = SimpleNamespace(cu_seqlens_q=None)
+
+    def decode():
+        return backend._run_fixed_q_len_decode(
+            torch.zeros(num_rows, num_heads, head_dim, dtype=torch.bfloat16),
+            (torch.empty(0), torch.empty(0)),
+            torch.zeros(num_rows, 1, dtype=torch.int32),
+            torch.full((num_rows,), 257, dtype=torch.int32),
+            bmm1_scale=0.125,
+            bmm2_scale=1.0,
+            window_left=-1,
+            sinks=None,
+        )
+
+    if capturing:
+        with pytest.raises(RuntimeError, match="CUDA Graph buffer"):
+            decode()
+        return
+    assert decode().shape == (num_rows, num_heads // 4, head_dim)
+    (call,) = kernel_calls
+    if num_rows <= graph_rows:
+        assert call["out"].data_ptr() == backend.dcp_cuda_graph_out_buffer.data_ptr()
+        assert call["lse"].data_ptr() == backend.dcp_cuda_graph_lse_buffer.data_ptr()
+    else:
+        assert call["out"] is None and "lse" not in call
+        assert call["out_dtype"] == torch.bfloat16
+
+
 def _translate_through_a_moving_page_map(backend):
     """Give the backend a translating pool whose virtual->physical page map the
     test rewrites before every replay, so a page-table column the refill missed
@@ -675,13 +864,15 @@ def _move_every_page(v2p, replay):
     v2p[1:] = torch.arange(1, v2p.numel()) + 1000 * replay
 
 
-def _assert_reads_only_current_pages(backend, v2p, bs=2):
+def _assert_reads_only_current_pages(backend, v2p, bs=2, page_table=None):
     metadata = backend.forward_metadata
+    if page_table is None:
+        page_table = metadata.page_table
     for row, length in enumerate(metadata.cache_seqlens_int32[:bs].tolist()):
         pages = -(-length // PAGE_SIZE)
         first_tokens = backend.req_to_token[row, : pages * PAGE_SIZE : PAGE_SIZE]
         expected = v2p[first_tokens.long() // PAGE_SIZE].to(torch.int32)
-        stale = (metadata.page_table[row, :pages] != expected).nonzero().flatten()
+        stale = (page_table[row, :pages] != expected).nonzero().flatten()
         assert stale.numel() == 0, (
             f"row {row} reads {length} tokens ({pages} pages), but page-table "
             f"columns {stale.tolist()} hold another replay's pages"
@@ -755,6 +946,95 @@ def test_unified_decode_replay_reads_only_this_replays_pages(monkeypatch):
     )
 
 
+def _ring_backend(monkeypatch):
+    from sglang.srt.speculative.dflash_draft_ring import (
+        DFlashDraftKVRing,
+        draft_kv_ring_paged_rows_per_req,
+    )
+
+    def recorded_kernel(**kwargs):
+        assert kwargs["page_table"] is None and kwargs["skip_page_table"]
+        bs = kwargs["bs"]
+        kwargs["cache_seqlens"][:bs].copy_(
+            kwargs["seq_lens"][:bs] + kwargs["seqlen_offset"]
+        )
+
+    monkeypatch.setattr(
+        trtllm_mha_backend, "update_trtllm_mha_graph_metadata", recorded_kernel
+    )
+    backend = _make_backend_for_hook_test(speculative_num_draft_tokens=8)
+    backend.expand_encoder_only_verify = True
+    backend.init_cuda_graph_state(max_bs=4, max_num_tokens=32)
+    ring = DFlashDraftKVRing(
+        rows_per_req=draft_kv_ring_paged_rows_per_req(
+            window_left=255, block_size=8, page_size=PAGE_SIZE
+        ),
+        dcp_size=1,
+        req_to_token_rows=4,
+        device="cpu",
+        window_left=255,
+        dcp_rank=0,
+        pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
+        page_size=PAGE_SIZE,
+    )
+    ring.min_pos.copy_(torch.tensor([0, 300, 5, 0], dtype=torch.int32))
+    backend.set_draft_kv_ring(ring)
+    return backend, ring
+
+
+def _assert_reads_the_ring(backend, ring, req_pool_indices, seq_lens, block):
+    metadata = backend.forward_metadata
+    bs = len(seq_lens)
+    floors = ring.min_pos[req_pool_indices].tolist()
+    expected_lens = [n - f + block for n, f in zip(seq_lens, floors)]
+    assert metadata.cache_seqlens_int32[:bs].tolist() == expected_lens
+    cols = torch.arange(backend.max_num_pages) % ring.pages_per_req
+    for row, req in enumerate(req_pool_indices.tolist()):
+        expected = (1 + req * ring.pages_per_req + cols).to(torch.int32)
+        assert torch.equal(metadata.page_table[row], expected)
+    rows = bs * block
+    assert torch.equal(
+        metadata.encoder_page_table[:rows],
+        metadata.page_table[:bs].repeat_interleave(block, dim=0),
+    )
+    assert metadata.encoder_cache_seqlens[:rows].tolist() == [
+        n for n in expected_lens for _ in range(block)
+    ]
+
+
+def test_draft_kv_ring_graph_verify_reads_the_ring(monkeypatch):
+    backend, ring = _ring_backend(monkeypatch)
+    capture = _graph_batch([1, 1], ForwardMode.TARGET_VERIFY, None, 8)
+    backend.init_forward_metadata_out_graph(capture, in_capture=True)
+    backend.init_forward_metadata_in_graph(capture)
+    for seq_lens, reqs in (([700, 310], [3, 1]), ([9, 900], [2, 0])):
+        replay = _graph_batch(seq_lens, ForwardMode.TARGET_VERIFY, None, 8)
+        replay.req_pool_indices = torch.tensor(reqs, dtype=torch.int64)
+        backend.init_forward_metadata_out_graph(replay)
+        backend.init_forward_metadata_in_graph(replay)
+        _assert_reads_the_ring(backend, ring, replay.req_pool_indices, seq_lens, 8)
+
+
+def test_draft_kv_ring_eager_verify_reads_the_ring(monkeypatch):
+    backend, ring = _ring_backend(monkeypatch)
+    seq_lens = [310, 700]
+    forward_batch = _eager_batch(seq_lens, ForwardMode.TARGET_VERIFY, tokens_per_req=8)
+    forward_batch.req_pool_indices = torch.tensor([1, 3], dtype=torch.int64)
+    backend.runner_ids.bind_own_plan(forward_batch)
+    backend.init_forward_metadata(forward_batch)
+    _assert_reads_the_ring(backend, ring, forward_batch.req_pool_indices, seq_lens, 8)
+
+
+def test_draft_kv_ring_other_modes_stay_inside_the_ring(monkeypatch):
+    backend, ring = _ring_backend(monkeypatch)
+    forward_batch = _eager_batch([1000, 20], ForwardMode.DECODE)
+    backend.runner_ids.bind_own_plan(forward_batch)
+    backend.init_forward_metadata(forward_batch)
+    table = backend.forward_metadata.page_table
+    assert backend.forward_metadata.cache_seqlens_int32.tolist() == [1000, 20]
+    assert int(table.max()) < 1 + 4 * ring.pages_per_req and int(table.min()) >= 1
+
+
 def _eager_batch(seq_lens, forward_mode, spec_info=None, tokens_per_req=1):
     seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
     bs = seq_lens.numel()
@@ -774,28 +1054,37 @@ def _eager_batch(seq_lens, forward_mode, spec_info=None, tokens_per_req=1):
     )
 
 
-def test_unified_eager_table_must_be_packed():
+@pytest.mark.parametrize("kind", [IdSpaceKind.FULL, IdSpaceKind.SLIDING_WINDOW])
+def test_unified_eager_packs_a_table_a_graph_reader_built(kind):
     """XQA and fmha_v2 index a page table as packed rows (row length = width,
-    strides ignored). A plan whose table an earlier captured reader had built in
-    its own wider buffer hands a graphs-off reader a strided view, which they
-    would misread for every row after the first."""
+    strides ignored). A captured reader that built the plan's table first built
+    it in place, as a view into its own wider buffer; a graphs-off reader of the
+    same plan gets that table packed, or it would misread every row after the
+    first."""
     backend = _make_backend_for_hook_test()
     v2p = _translate_through_a_moving_page_map(backend)
     _move_every_page(v2p, 1)
+    window_v2p = v2p + 5000
     runner_ids = backend.runner_ids
-
-    forward_batch = _eager_batch([127, 300], ForwardMode.DECODE)
-    runner_ids.bind_own_plan(forward_batch)
-    backend.init_forward_metadata(forward_batch)
-    assert backend.forward_metadata.page_table.is_contiguous()
-    _assert_reads_only_current_pages(backend, v2p)
+    runner_ids._spaces[IdSpaceKind.SLIDING_WINDOW] = IdSpace(
+        key=(IdSpaceKind.SLIDING_WINDOW, "test"), read_v2p=window_v2p
+    )
 
     forward_batch = _eager_batch([127, 300], ForwardMode.DECODE)
     runner_ids.bind_own_plan(forward_batch)
     captured = torch.zeros((8, backend.max_num_pages), dtype=torch.int32)
-    runner_ids.copy_page_table(forward_batch.iteration_ids, out=captured[:2])
-    with pytest.raises(AssertionError, match="packed rows"):
-        backend.init_forward_metadata(forward_batch)
+    runner_ids.copy_page_table(forward_batch.iteration_ids, out=captured[:2], kind=kind)
+    backend.init_forward_metadata(forward_batch)
+
+    metadata = backend.forward_metadata
+    for table, table_v2p in (
+        (metadata.page_table, v2p),
+        (metadata.swa_page_table, window_v2p),
+    ):
+        assert table.is_contiguous()
+        _assert_reads_only_current_pages(backend, table_v2p, page_table=table)
+    built = metadata.page_table if kind == IdSpaceKind.FULL else metadata.swa_page_table
+    assert torch.equal(built, captured[:2, : built.shape[1]])
 
 
 def _bind_iteration_plan(runner_ids, forward_batch, window=4):
@@ -927,10 +1216,9 @@ def test_hybrid_wrappers_forward_in_graph_hook():
             SimpleNamespace(
                 kv_cache_dtype=torch.bfloat16,
                 token_to_kv_pool=None,
-                req_to_token_pool=None,
+                req_to_token_pool=SimpleNamespace(row_width=2048),
                 runner_ids=None,
                 server_args=SimpleNamespace(speculative_attention_mode="decode"),
-                model_config=SimpleNamespace(context_len=2048),
             ),
             prefill_backend=make_fake("prefill", calls),
             decode_backend=make_fake("decode", calls),
@@ -992,6 +1280,82 @@ def test_metadata_update_records_inside_cuda_graph():
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("window", [False, True])
+def test_decode_graph_rereads_virtual_pages_and_sinks_padding(window):
+    backend = _make_backend_for_hook_test()
+    backend.device = torch.device(DEVICE)
+    backend.page_size = 2
+    backend.max_num_pages = 2
+    backend.req_to_token = torch.tensor(
+        [[0, 0, 0, 0], [2, 3, 4, 5], [6, 7, 8, 9]], dtype=torch.int32, device=DEVICE
+    )
+    full = torch.tensor([0, 9, 7, 5, 3], device=DEVICE)
+    swa = torch.tensor([0, -1, 4, 6, 8], device=DEVICE)
+    ids = backend.runner_ids
+    ids.is_translating = True
+    ids._spaces = {IdSpaceKind.FULL: IdSpace(key="full", read_v2p=full)}
+    if window:
+        backend._swa_kv_pool = object()
+        ids._spaces[IdSpaceKind.SLIDING_WINDOW] = IdSpace(key="swa", read_v2p=swa)
+    backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
+    fb = _graph_batch([1, 4], ForwardMode.DECODE, None, 1)
+    fb.req_pool_indices = torch.tensor([1, 2], device=DEVICE)
+    fb.seq_lens = fb.seq_lens.cuda()
+    backend.init_forward_metadata_out_graph(fb, in_capture=True)
+    backend.init_forward_metadata_in_graph(fb)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        backend.init_forward_metadata_in_graph(fb)
+
+    fb.iteration_ids = SimpleNamespace(req_pool_indices=fb.req_pool_indices[:1])
+    fb.seq_lens.copy_(torch.tensor([4, 1], device=DEVICE))
+    backend.init_forward_metadata_out_graph(fb)
+    # Rebind the live pages after replay prep, without changing the map pointers.
+    full[1:3].copy_(torch.tensor([11, 13], device=DEVICE))
+    swa[2] = 17
+    graph.replay()
+    md = backend.forward_metadata
+    assert md.page_table[0].tolist() == [11, 13]
+    assert md.page_table[1, 0].item() == 0
+    assert md.cu_seqlens_k.tolist() == [0, 4, 5]
+    if window:
+        assert md.swa_page_table[0].tolist() == [0, 17]
+        assert md.swa_page_table[1, 0].item() == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_translated_decode_long_rows_preserve_inactive_columns():
+    # Rows span different numbers of tiles, including a final partial tile.
+    width = 1537
+    table = torch.arange(1, 3 * width + 1, device=DEVICE, dtype=torch.int32).view(
+        3, width
+    )
+    mapping = torch.arange(table.numel() + 1, device=DEVICE) * 3
+    rows = torch.tensor([2, 0, 1], device=DEVICE)
+    lengths = torch.tensor([513, 1, width], device=DEVICE, dtype=torch.int32)
+    pages = torch.full_like(table, -1)
+    cache = torch.empty_like(lengths)
+    cu = torch.zeros(4, device=DEVICE, dtype=torch.int32)
+    update_trtllm_mha_graph_metadata(
+        req_pool_indices=rows,
+        seq_lens=lengths,
+        req_to_token=table,
+        cache_seqlens=cache,
+        cu_seqlens_k=cu,
+        page_table=pages,
+        bs=3,
+        seqlen_offset=0,
+        max_seq_pages=width,
+        page_size=1,
+        full_v2p=mapping,
+    )
+    live = torch.arange(width, device=DEVICE) < lengths[:, None]
+    torch.testing.assert_close(pages, torch.where(live, table[rows] * 3, -1))
+    torch.testing.assert_close(cache, lengths)
+    assert cu.tolist() == [0, 513, 514, 514 + width]
 
 
 def test_graph_read_done_event_fences_slot_mutation():
@@ -1404,6 +1768,64 @@ def test_bs_zero_noop():
         max_seq_pages=0,
         page_size=PAGE_SIZE,
     )
+
+
+def test_dcp_metadata_uses_local_lens_and_page_table():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    bs = 3
+    dcp_size = 4
+    dcp_rank = 2
+    global_lens = torch.tensor([1, 257, 1027], dtype=torch.int32, device=DEVICE)
+    max_local_len = (int(global_lens.max().item()) + dcp_size - 1) // dcp_size
+    max_seq_pages = (max_local_len + PAGE_SIZE - 1) // PAGE_SIZE
+    req_to_token = torch.arange(bs * 2048, dtype=torch.int32, device=DEVICE).reshape(
+        bs, 2048
+    )
+    req_pool_indices = torch.arange(bs, dtype=torch.int64, device=DEVICE)
+    cache_seqlens = torch.zeros(bs, dtype=torch.int32, device=DEVICE)
+    cu_seqlens_k = torch.zeros(bs + 1, dtype=torch.int32, device=DEVICE)
+    page_table = torch.full((bs, max_seq_pages), -1, dtype=torch.int32, device=DEVICE)
+
+    update_trtllm_mha_graph_metadata(
+        req_pool_indices=req_pool_indices,
+        seq_lens=global_lens,
+        req_to_token=req_to_token,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_k=cu_seqlens_k,
+        page_table=page_table,
+        bs=bs,
+        seqlen_offset=0,
+        max_seq_pages=max_seq_pages,
+        page_size=PAGE_SIZE,
+        dcp_size=dcp_size,
+        dcp_rank=dcp_rank,
+    )
+    torch.cuda.synchronize()
+
+    local_lens = (global_lens // dcp_size + (dcp_rank < global_lens % dcp_size)).to(
+        torch.int32
+    )
+    torch.testing.assert_close(cache_seqlens, local_lens, rtol=0, atol=0)
+    torch.testing.assert_close(
+        cu_seqlens_k[1:],
+        torch.cumsum(local_lens, dim=0, dtype=torch.int32),
+        rtol=0,
+        atol=0,
+    )
+    for req_idx in range(bs):
+        num_pages = (int(local_lens[req_idx].item()) + PAGE_SIZE - 1) // PAGE_SIZE
+        global_positions = (
+            torch.arange(num_pages, device=DEVICE, dtype=torch.int64)
+            * PAGE_SIZE
+            * dcp_size
+            + dcp_rank
+        )
+        expected = (req_to_token[req_idx, global_positions] // dcp_size) // PAGE_SIZE
+        torch.testing.assert_close(
+            page_table[req_idx, :num_pages], expected, rtol=0, atol=0
+        )
 
 
 @pytest.mark.parametrize("bs", [1, 3, 16, 128])

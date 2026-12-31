@@ -9,14 +9,16 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.layers.dp_attention import initialize_dp_attention_flags
-from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
-from sglang.srt.runtime_context import (
-    SpawnRanks,
-    reset_context,
-)
+from sglang.srt.layers.linear import RowParallelLinear
+from sglang.srt.runtime_context import SpawnRanks, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.parallel_groups import parallel_scope, publish, rank_size
+from sglang.test.parallel_groups import (
+    load_projection,
+    parallel_scope,
+    publish,
+    rank_size,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=15, stage="weekly", runner_config="cpu")
@@ -37,6 +39,7 @@ VISION_MODELS = (
     "minimax_encoder",
     "moonvit",
     "step3",
+    "hyv4",
 )
 
 
@@ -103,6 +106,18 @@ def build_vision(model, use_data_parallel=False, width=32, quant_config=None):
             **options,
         )
         layers = (module.fc0, module.fc1)
+    elif model == "hyv4":
+        from sglang.srt.models.hunyuan_v4_vl import HYV4VisionBlock
+
+        module = HYV4VisionBlock(
+            SimpleNamespace(**vars(config), rms_norm_eps=1e-6), quant_config
+        )
+        layers = (
+            module.self_attn.qkv_proj,
+            module.self_attn.proj,
+            module.mlp.dense_h_to_4h,
+            module.mlp.dense_4h_to_h,
+        )
     elif model == "step3":
         from sglang.srt.models.step3_vl import Step3VisionMLP
 
@@ -136,76 +151,6 @@ def build_vision(model, use_data_parallel=False, width=32, quant_config=None):
     return module, layers
 
 
-def load_projection(layer):
-    """Load known full weights under rank zero, returning the expected owned shard."""
-    rank, size = rank_size(layer)[0], rank_size(layer)[1]
-    row = isinstance(layer, RowParallelLinear)
-    dtype, device = layer.weight.dtype, layer.weight.device
-
-    def values(rows, columns, offset):
-        return (
-            (
-                torch.arange(rows * columns, device=device).reshape(rows, columns)
-                + offset
-            )
-            % 23
-            / 128
-        ).to(dtype)
-
-    with parallel_scope(tp_rank=0, attn_dp_rank=0, attn_tp_rank=0):
-        if isinstance(layer, QKVParallelLinear):
-            weights, biases = [], []
-            for offset, shard_id in enumerate(("q", "k", "v")):
-                heads = (
-                    layer.total_num_heads
-                    if shard_id == "q"
-                    else layer.total_num_kv_heads
-                )
-                weight = values(heads * layer.head_size, layer.input_size, offset)
-                partitions = size if shard_id == "q" else min(heads, size)
-                index = rank if shard_id == "q" else rank // max(size // heads, 1)
-                layer.weight.weight_loader(layer.weight, weight, shard_id)
-                weights.append(weight.chunk(partitions)[index])
-                if layer.bias is not None:
-                    bias = values(heads * layer.head_size, 1, offset).flatten()
-                    layer.bias.weight_loader(layer.bias, bias, shard_id)
-                    biases.append(bias.chunk(partitions)[index])
-            shard = torch.cat(weights)
-            bias_shard = torch.cat(biases) if biases else None
-        else:
-            weight = values(layer.output_size, layer.input_size, 3)
-            layer.weight.weight_loader(layer.weight, weight)
-            shard = (
-                weight.chunk(size, dim=1)[rank]
-                if row
-                else torch.cat(
-                    [
-                        p.chunk(size)[rank]
-                        for p in weight.split(
-                            getattr(layer, "output_sizes", [layer.output_size])
-                        )
-                    ]
-                )
-            )
-            bias_shard = None
-            if layer.bias is not None:
-                bias = values(layer.output_size, 1, 4).flatten()
-                layer.bias.weight_loader(layer.bias, bias)
-                bias_shard = (
-                    bias
-                    if row
-                    else torch.cat(
-                        [
-                            p.chunk(size)[rank]
-                            for p in bias.split(
-                                getattr(layer, "output_sizes", [layer.output_size])
-                            )
-                        ]
-                    )
-                )
-    return shard, bias_shard
-
-
 class TestVisionParallelGroups(CustomTestCase):
     def setUp(self):
         reset_context()
@@ -219,7 +164,6 @@ class TestVisionParallelGroups(CustomTestCase):
                     device="cpu",
                     tp_size=4,
                     attn_dp_size=dp_size,
-                    enable_dp_attention=dp_size > 1,
                     mm_attention_backend="sdpa",
                 ),
                 role="test",
@@ -235,7 +179,7 @@ class TestVisionParallelGroups(CustomTestCase):
             attn.all_reduce.side_effect = lambda x: x * (4 // dp_size)
             for model in VISION_MODELS:
                 for replicated in (
-                    (False,) if model in ("moonvit", "step3") else (False, True)
+                    (False,) if model in ("moonvit", "step3", "hyv4") else (False, True)
                 ):
                     with self.subTest(dp=dp_size, model=model, replicated=replicated):
                         if dp_size == 2 and model in ("moonvit", "step3"):
@@ -251,8 +195,6 @@ class TestVisionParallelGroups(CustomTestCase):
                             in (
                                 "siglip",
                                 "qwen_merger",
-                                "glm4v_mlp",
-                                "glm4v_merger",
                                 "internvl_mlp",
                             )
                             else "attn_tp"
@@ -304,6 +246,8 @@ class TestVisionParallelGroups(CustomTestCase):
                                 torch.testing.assert_close(layer(inputs)[0], expected)
                             if row:
                                 self.assertTrue(layer.reduce_results)
+                                if 1 < size < 4 and model != "vision_legacy":
+                                    self.assertTrue(layer.use_dp_attention_reduce)
                                 reduction = (
                                     attn if layer.use_dp_attention_reduce else tp
                                 )
