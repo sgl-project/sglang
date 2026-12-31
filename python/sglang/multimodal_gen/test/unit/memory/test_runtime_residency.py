@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -22,13 +23,13 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy imp
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.runtime import (
-    MIN_OOM_CORRECTION_BYTES,
     RESTORE_POLL_S,
     ForwardOOM,
     RuntimeResidencyGovernor,
     RuntimeRound,
     WorkloadShape,
     failed_allocation_bytes,
+    matching_stage_phases,
     plan_peak_vram_savings_bytes,
     prepare_runtime_report,
 )
@@ -42,7 +43,13 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
     ResidencyTarget,
     WarmupMemoryRecord,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
+    estimate_default_workload_peak_bytes,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.denoising import (
+    ProgressiveDenoisingStage,
+)
 from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_module
 from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     auto_residency_args_skip_reason,
@@ -63,7 +70,8 @@ def _gib(value: float) -> int:
 
 
 class _Req(SimpleNamespace):
-    pass
+    def log(self, **_kwargs) -> None:
+        pass
 
 
 def _record(
@@ -72,15 +80,22 @@ def _record(
     *,
     height: int | None = None,
     num_frames: int = 1,
+    baseline_gib: float = 8.0,
     succeeded: bool = True,
+    phase_peaks: dict[str, int] | None = None,
+    phase_active: dict[str, tuple[str, ...]] | None = None,
+    phase_used: dict[str, tuple[str, ...]] | None = None,
 ) -> WarmupMemoryRecord:
     return WarmupMemoryRecord(
         width=side,
         height=side if height is None else height,
         num_frames=num_frames,
-        baseline_allocated_bytes=_gib(8),
+        baseline_allocated_bytes=_gib(baseline_gib),
         peak_allocated_bytes=_gib(peak_gib),
         succeeded=succeeded,
+        phase_peak_allocated_bytes=phase_peaks or {},
+        phase_active_components=phase_active or {},
+        phase_used_components=phase_used or {},
     )
 
 
@@ -90,12 +105,15 @@ def _governor(
     budget_gib: float = 22.0,
     warmup_side: int = 1024,
     records: list[WarmupMemoryRecord] | None = None,
+    component_weights: dict[str, int] | None = None,
+    residents: frozenset[str] = frozenset(),
 ) -> RuntimeResidencyGovernor:
     gov = RuntimeResidencyGovernor()
     gov.calibrate(
         records if records is not None else [_record(warmup_side, peak_gib)],
-        constant_weight_bytes=_gib(8),
         budget_bytes=_gib(budget_gib),
+        component_weights=component_weights,
+        residents=residents,
     )
     return gov
 
@@ -111,6 +129,14 @@ def _req(**overrides) -> _Req:
                 height=1024,
                 num_frames=1,
                 num_inference_steps=8,
+                metrics=None,
+                trace_ctx=None,
+                suppress_logs=True,
+                return_raw_frames=False,
+                return_file_paths_only=False,
+                save_output=False,
+                return_image_bytes=False,
+                perf_dump_path=None,
             )
             | overrides
         )
@@ -133,16 +159,21 @@ def _args(**overrides) -> SimpleNamespace:
                 batching_max_size=1,
                 num_gpus=1,
                 dp_size=1,
+                node_rank=0,
+                node_local_gpu_worker_count=1,
                 ltx2_two_stage_device_mode=None,
                 pipeline_class_name=None,
                 is_arg_explicitly_set=lambda _name: False,
+                host_pin_budget=lambda: SimpleNamespace(planning_capacity_bytes=0),
                 pipeline_config=SimpleNamespace(
                     task_type=ModelTaskType.T2V,
                     supports_auto_residency=True,
                     adjust_num_frames=lambda value: value,
                     vae_stride=None,
-                    vae_scale_factor=None,
-                    vae_config=SimpleNamespace(arch_config=None),
+                    vae_scale_factor=8,
+                    vae_config=SimpleNamespace(
+                        arch_config=SimpleNamespace(vae_scale_factor=8)
+                    ),
                 ),
             )
             | overrides
@@ -162,28 +193,45 @@ def _set_cuda_env(monkeypatch, *, is_cuda: bool = True, **env: str) -> None:
 
 
 def _fake_device(
-    *, max_allocated_gib: float = 14.0, live_allocated_gib: float = 10.0
+    *,
+    max_allocated_gib: float = 14.0,
+    live_allocated_gib: float = 10.0,
+    free_gib: float = 20.0,
+    reserved_gib: float = 2.0,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         empty_cache=mock.Mock(),
         synchronize=mock.Mock(),
+        reset_peak_memory_stats=mock.Mock(),
         max_memory_allocated=lambda: _gib(max_allocated_gib),
         memory_allocated=lambda: _gib(live_allocated_gib),
+        memory_reserved=lambda: _gib(reserved_gib),
+        mem_get_info=lambda: (_gib(free_gib), _gib(24.0)),
     )
 
 
 def _worker(*, governor: RuntimeResidencyGovernor | None = None) -> GPUWorker:
     worker = GPUWorker.__new__(GPUWorker)
     worker.__dict__.update(
-        pipeline=SimpleNamespace(modules={}),
+        pipeline=SimpleNamespace(
+            modules={}, stages=[], component_residency_strategies={}
+        ),
         rank=0,
         is_output_rank=True,
         server_args=_args(),
         _auto_residency_warmup_records=[_record(1024, 20.0)],
         _auto_residency_warmup_budget_bytes=_gib(22),
+        _auto_residency_reference_peak_bytes=None,
+        _auto_residency_reference_phase_peaks={},
+        _auto_residency_reference_request_duration_ns=None,
+        _auto_residency_reference_stage_duration_ns={},
+        _auto_residency_reference_component_stages={},
+        _auto_residency_repeated_components=set(),
         _runtime_residency=governor or _governor(20.0, budget_gib=22.0),
         _runtime_residency_initialized=True,
         _last_forward_oom=None,
+        _deferred_finalize=None,
+        _realtime_sessions=SimpleNamespace(attach=lambda _req: None),
         defer_cache_release=False,
         _cache_release_due=None,
         memory_occupation=None,
@@ -286,7 +334,7 @@ def _two_round_demotion_reports() -> tuple[RankResidencyReport, RankResidencyRep
     )
     common = dict(
         estimated_peak_bytes=_gib(20),
-        estimated_peak_bytes_by_phase={"text": _gib(18), "denoise": _gib(20)},
+        estimated_peak_bytes_by_phase={"text": _gib(14), "denoise": _gib(20)},
         planning_headroom_correction_bytes=0,
     )
     round1_report = _shrunken_report(
@@ -380,7 +428,12 @@ class TestRuntimeResidencyGovernor:
         assert _shortfall(gov, SHAPE, 18.5, margin) == 0
         assert _shortfall(gov, SHAPE, 16.0) == _gib(2)
         # Unseen larger shapes extrapolate past budget yet never demote before OOM.
-        assert gov.calibrated_peak_bytes(LARGE_SHAPE) > _gib(22)
+        extrapolated = estimate_default_workload_peak_bytes(
+            records=gov.records,
+            target_units=LARGE_SHAPE[0] * LARGE_SHAPE[1],
+            constant_weight_bytes=_gib(8),
+        )
+        assert extrapolated is not None and extrapolated > _gib(22)
         for budget in (22.0, 12.0):
             assert _shortfall(gov, LARGE_SHAPE, budget, margin) == 0
 
@@ -415,41 +468,26 @@ class TestRuntimeResidencyGovernor:
         static_gov.record_request_peak(shape=SHAPE, peak_allocated_bytes=_gib(18))
         assert _fits(static_gov, SHAPE, 24.0)
 
-    def test_requests_on_lowered_placement_replace_estimate(self):
-        gov = _governor(20.0)
-        gov.record_round(
-            AutoResidencyPlan(), [AppliedResidencyChange("transformer", RESIDENT)]
-        )
-        assert gov.expected_peak_bytes(SHAPE) is None
-
-        gov.record_request_peak(shape=SHAPE, peak_allocated_bytes=_gib(12))
-        assert gov.expected_peak_bytes(SHAPE) == _gib(12)
-        assert gov.expected_peak_bytes(SMALL_SHAPE) == _gib(12)
-
     def test_oom_uses_live_allocation_instead_of_adding_non_overlapping_peak(self):
         gov = _governor(20.0, budget_gib=22.0)
         # Denoise peaked at 18 GiB; later VAE fails allocating 10 GiB with 11 GiB live.
-        correction = gov.record_oom(
+        needed = gov.record_oom(
             shape=SHAPE,
             observed_peak_bytes=_gib(18),
             live_allocated_bytes=_gib(11),
             failed_bytes=_gib(10),
         )
-        assert gov.measured_need_bytes(SHAPE) == _gib(21)
-        assert correction == _gib(1)
+        assert needed == _gib(21) and gov.measured_need_bytes(SHAPE) == _gib(21)
 
         # Earlier phase peak remains the lower bound when live + failed is smaller.
         gov2 = _governor(20.0, budget_gib=22.0)
-        assert (
-            gov2.record_oom(
-                shape=SHAPE,
-                observed_peak_bytes=_gib(18),
-                live_allocated_bytes=_gib(5),
-                failed_bytes=_gib(2),
-            )
-            == MIN_OOM_CORRECTION_BYTES
+        needed2 = gov2.record_oom(
+            shape=SHAPE,
+            observed_peak_bytes=_gib(18),
+            live_allocated_bytes=_gib(5),
+            failed_bytes=_gib(2),
         )
-        assert gov2.measured_need_bytes(SHAPE) == _gib(18)
+        assert needed2 == _gib(18) and gov2.measured_need_bytes(SHAPE) == _gib(18)
 
     def test_restore_checks_live_peak_before_warmup_budget_and_recovers_after_oom(self):
         # Live request exceeded warmup budget: must not restore into the 22 GiB budget.
@@ -487,7 +525,7 @@ class TestRuntimeResidencyGovernor:
             live_allocated_bytes=_gib(21),
             failed_bytes=_gib(1),
             budget_bytes=_gib(22),
-        ) == _gib(2)
+        ) == _gib(22)
         assert _shortfall(tight_gov, SHAPE, 21.5) == _gib(0.5)
         assert not _fits(tight_gov, SHAPE, 22.5)
         assert _fits(tight_gov, SHAPE, 24.0)
@@ -539,7 +577,6 @@ class TestShrunkenBudgetPlanning:
         prepared = prepare_runtime_report(
             _shrunken_report(),
             calibrated_residents=frozenset({"transformer"}),
-            correction_bytes=0,
         )
         assert (
             prepared.enforce_measured_budget and not prepared.require_feasible_placement
@@ -568,6 +605,7 @@ class TestShrunkenBudgetPlanning:
         prepared = prepare_runtime_report(
             report,
             calibrated_residents=frozenset({"transformer"}),
+            measured_need_bytes=_gib(20),
             required_savings_bytes=_gib(2.25),
         )
         plan = plan_auto_residency(reports=[prepared])
@@ -605,6 +643,121 @@ class TestShrunkenBudgetPlanning:
             "transformer:stage:layers=0:pins="
         ]
         assert plan_peak_vram_savings_bytes(rebased, plan) == _gib(4)
+
+    def test_round_replay_shares_planner_full_weight_transition_accounting(self):
+        # Component offload -> layerwise offload must materialize full weights
+        # during an unmeasured full-weight transition phase (e.g. LoRA merge).
+        change = _transformer_layerwise_candidate(
+            layers=0,
+            residency_mode=COMPONENT_OFFLOAD,
+            target_weight_gib=2,
+            active_delta_gib=-8,
+            inactive_delta_gib=0,
+        )
+        report = _shrunken_report(
+            budget_bytes=_gib(24),
+            estimated_peak_bytes=_gib(10),
+            estimated_peak_bytes_by_phase={"lora_merge": _gib(4), "denoise": _gib(10)},
+            active_components_by_phase={"lora_merge": (), "denoise": ()},
+            used_components_by_phase={
+                "lora_merge": (),
+                "denoise": ("transformer",),
+            },
+            full_weight_transition_components_by_phase={"lora_merge": ("transformer",)},
+            current_active_weight_bytes_by_component={"transformer": _gib(10)},
+            planning_headroom_correction_bytes=0,
+        )
+        rebased = prepare_runtime_report(
+            report,
+            calibrated_residents=frozenset(),
+            applied_rounds=[
+                RuntimeRound(
+                    plan=AutoResidencyPlan(changes=[change]),
+                    applied=[AppliedResidencyChange("transformer", COMPONENT_OFFLOAD)],
+                )
+            ],
+        )
+        assert rebased.estimated_peak_bytes_by_phase["lora_merge"] == _gib(14)
+
+    def test_stage_scoped_oom_offloads_dit_without_requiring_denoise_to_shrink(self):
+        # Denoise is the warmup peak (18 GiB), while a long prompt OOMs at 21 GiB
+        # in text encoding on a 20 GiB budget; offloading the DiT between uses
+        # fixes text encoding without changing denoise.
+        text_phase = "1:text_encoding_stage:use:text_encoder"
+        denoise_phase = "2:denoising_stage:use:transformer"
+        report = _shrunken_report(
+            budget_bytes=_gib(20),
+            estimated_peak_bytes=_gib(18),
+            estimated_peak_bytes_by_phase={
+                text_phase: _gib(10),
+                denoise_phase: _gib(18),
+            },
+            active_components_by_phase={
+                text_phase: ("text_encoder",),
+                denoise_phase: (),
+            },
+            used_components_by_phase={
+                text_phase: ("text_encoder",),
+                denoise_phase: ("transformer",),
+            },
+            planning_headroom_correction_bytes=0,
+            candidates=[
+                ResidencyTarget(
+                    "transformer",
+                    RESIDENT,
+                    _gib(10),
+                    0,
+                    current_placement=True,
+                    permanent_residency=True,
+                    target_residency_mode=RESIDENT,
+                    target_device_weight_bytes=_gib(10),
+                ),
+                ResidencyTarget(
+                    "transformer",
+                    RESIDENT,
+                    0,
+                    -_gib(10),
+                    active_device_delta_bytes=0,
+                    present_device_delta_bytes=-_gib(10),
+                    inactive_device_delta_bytes=-_gib(10),
+                    target_residency_mode=COMPONENT_OFFLOAD,
+                    target_device_weight_bytes=0,
+                ),
+                ResidencyTarget(
+                    "text_encoder",
+                    COMPONENT_OFFLOAD,
+                    0,
+                    0,
+                    current_placement=True,
+                    target_residency_mode=COMPONENT_OFFLOAD,
+                ),
+            ],
+        )
+        constrained = matching_stage_phases(
+            report.estimated_peak_bytes_by_phase,
+            stage_index=1,
+            stage_name="text_encoding_stage",
+        )
+        assert constrained == frozenset({text_phase})
+        prepared = prepare_runtime_report(
+            report,
+            calibrated_residents=frozenset({"transformer"}),
+            measured_need_bytes=_gib(21),
+            required_savings_bytes=_gib(1.25),
+            constrained_phases=constrained,
+        )
+        assert prepared.estimated_peak_bytes_by_phase == {
+            text_phase: _gib(21),
+            denoise_phase: _gib(18),
+        }
+        plan = plan_auto_residency(reports=[prepared])
+        assert plan.skip_reason is None
+        assert [c.option_key() for c in plan.changes] == [
+            "transformer:component-offload"
+        ]
+        assert plan_peak_vram_savings_bytes(
+            prepared, plan, constrained_phases=constrained
+        ) == _gib(10)
 
 
 class TestRuntimeResidencyEligibility:
@@ -676,10 +829,14 @@ class TestRuntimeResidencyWorker:
         *,
         max_allocated_gib: float = 14.0,
         live_allocated_gib: float = 10.0,
+        free_gib: float = 20.0,
+        reserved_gib: float = 2.0,
     ):
         device = _fake_device(
             max_allocated_gib=max_allocated_gib,
             live_allocated_gib=live_allocated_gib,
+            free_gib=free_gib,
+            reserved_gib=reserved_gib,
         )
         monkeypatch.setattr(torch, "get_device_module", lambda: device)
         monkeypatch.setattr(gw.request_gc, "collect_after_warmup", lambda: None)
@@ -690,6 +847,7 @@ class TestRuntimeResidencyWorker:
     ):
         _set_cuda_env(monkeypatch)
         monkeypatch.setattr(gw, "peek_global_component_residency_manager", lambda: None)
+        monkeypatch.setattr(gw, "trace_slice", lambda *_a, **_kw: nullcontext())
         # Calibration must not resolve the default workload unused on this path.
         resolve_mock = mock.Mock(side_effect=AssertionError("unexpected resolve"))
         monkeypatch.setattr(gw, "resolve_default_workload", resolve_mock)
@@ -708,6 +866,9 @@ class TestRuntimeResidencyWorker:
                 assert w._runtime_residency.calibrated_residents == frozenset(
                     {"transformer"}
                 )
+                assert (
+                    w._runtime_residency.calibrated_component_weights["transformer"] > 0
+                )
         resolve_mock.assert_not_called()
 
     @pytest.mark.parametrize("demote_ok", [True, False])
@@ -723,7 +884,9 @@ class TestRuntimeResidencyWorker:
             req.extra["mutated_by_stage"] = True
             req.latents = object()
             if len(seen) == 1:
-                w._last_forward_oom = ForwardOOM(_gib(1), _gib(21), _gib(21), "tb")
+                w._last_forward_oom = ForwardOOM(
+                    _gib(1), _gib(21), _gib(21), "tb", budget_bytes=_gib(20)
+                )
                 return OutputBatch(error="CUDA out of memory")
             w._last_forward_oom = None
             return OutputBatch(output="frames")
@@ -746,46 +909,124 @@ class TestRuntimeResidencyWorker:
             and extra_at_retry == {"seed": 3}
             and retried.request_id == "r0"
         )
-        assert w._runtime_residency.expected_peak_bytes(SHAPE) == _gib(14)
+        assert w._runtime_residency.measured_need_bytes(SHAPE) == _gib(14)
 
-    @pytest.mark.parametrize(
-        "pre_dims, oom_dims, expected_shape",
-        [
-            # Progressive denoising shrinks req.width/height before OOM.
-            ((1024, 1024), (512, 512), (1024, 1024, 1)),
-            # Image-edit req without pre-forward dims falls back to resolved dims.
-            ((None, None), (1024, 768), (1024, 768, 1)),
-        ],
-    )
-    def test_oom_retry_uses_pre_forward_dimensions_over_progressive_mutation(
-        self, monkeypatch, pre_dims, oom_dims, expected_shape
+    def test_wan_i2v_resolved_dimensions_are_preserved_for_peaks_and_oom_retry(
+        self, monkeypatch
     ):
-        self._patch_device(monkeypatch, max_allocated_gib=14.0)
+        self._patch_device(monkeypatch, max_allocated_gib=15.0)
         w = _worker()
         w._adapt_runtime_residency = mock.Mock()
         demote_calls = []
 
-        def forward(req, **kwargs):
+        # Wan I2V can turn the same 832x480 request into distinct output shapes
+        # based on the conditioning image; peaks and retries key by resolved dims.
+        def forward_portrait(req, **kwargs):
+            req.width, req.height = 480, 832
             if not demote_calls:
-                req.width, req.height = oom_dims
                 w._last_forward_oom = ForwardOOM(_gib(1), _gib(18), _gib(18), "tb")
                 return OutputBatch(error="CUDA out of memory")
             w._last_forward_oom = None
             return OutputBatch(output="frames")
 
-        w._execute_single_forward = mock.Mock(side_effect=forward)
+        w._execute_single_forward = mock.Mock(side_effect=forward_portrait)
         w._demote_after_oom = mock.Mock(
             side_effect=lambda **kw: demote_calls.append(kw) or True
         )
-        result = w.execute_forward(
-            [_req(width=pre_dims[0], height=pre_dims[1], num_frames=1)]
-        )
-        assert result.output == "frames"
-        assert demote_calls[0]["shape"] == expected_shape
+        res = w.execute_forward([_req(width=832, height=480, num_frames=81)])
+        assert res.output == "frames"
+        assert demote_calls[0]["shape"] == (480, 832, 81)
         assert (
             demote_calls[0]["workload"].width,
             demote_calls[0]["workload"].height,
-        ) == expected_shape[:2]
+        ) == (480, 832)
+        assert w._runtime_residency.measured_need_bytes((480, 832, 81)) == _gib(15)
+        assert w._runtime_residency.measured_need_bytes((832, 480, 81)) is None
+
+    def test_progressive_denoising_restores_validated_dimensions_on_oom(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "sglang.multimodal_gen.runtime.pipelines_core.stages."
+            "progressive_resolution.denoising.get_sp_world_size",
+            lambda: 1,
+        )
+        stage = ProgressiveDenoisingStage(transformer=None, scheduler=None)
+        batch = _req(
+            width=1024,
+            height=1024,
+            num_inference_steps=4,
+            progressive_mode="dct",
+            progressive_levels=1,
+            progressive_delta=0.1,
+            seeds=[0],
+            latents=torch.zeros(1, 4, 128, 128),
+        )
+        stage._generate_initial_noise = lambda *a, **kw: torch.zeros(1, 4, 64, 64)
+        stage._prepare_denoising_loop = lambda *a, **kw: SimpleNamespace(
+            scheduler=SimpleNamespace(sigmas=torch.linspace(1.0, 0.0, 5)),
+            timesteps=torch.arange(4),
+            target_dtype=torch.float32,
+            autocast_enabled=False,
+            is_warmup=False,
+            latents=torch.zeros(1, 4, 64, 64),
+        )
+        stage._before_denoising_loop = lambda *a, **kw: None
+        stage._run_stage_steps = mock.Mock(
+            side_effect=torch.OutOfMemoryError("CUDA out of memory")
+        )
+
+        with pytest.raises(torch.OutOfMemoryError):
+            stage.forward(batch, _args(disable_autocast=False))
+        assert (batch.width, batch.height) == (1024, 1024)
+
+    def test_oom_records_failure_budget_separately_from_recovered_planning_budget(
+        self, monkeypatch
+    ):
+        # Co-tenant drops budget to 16 GiB at OOM time, then exits before reset finishes
+        # (fresh budget returns to 22 GiB); startup restore gate must record 16 GiB.
+        gov = _governor(20.0, budget_gib=22.0, residents=frozenset({"transformer"}))
+        w = _worker(governor=gov)
+        self._patch_device(monkeypatch, max_allocated_gib=15.0, live_allocated_gib=15.0)
+        monkeypatch.setattr(
+            gw, "get_replica_group", lambda: SimpleNamespace(world_size=1)
+        )
+        monkeypatch.setattr(gw, "peek_global_component_residency_manager", lambda: None)
+        monkeypatch.setattr(gw, "trace_slice", lambda *_a, **_kw: nullcontext())
+        monkeypatch.setattr(
+            gw,
+            "current_platform",
+            SimpleNamespace(
+                is_cpu=lambda: False, is_mps=lambda: False, is_cuda=lambda: True
+            ),
+        )
+        w._release_warmup_pool = lambda _req: None
+        w._record_output_peak_memory = lambda *a, **kw: None
+        budgets = iter((_gib(16), _gib(22)))
+        w._auto_residency_budget_bytes = lambda: next(budgets)
+        w.forward_request = mock.Mock(
+            side_effect=torch.OutOfMemoryError(
+                "CUDA out of memory. Tried to allocate 1.00 GiB."
+            )
+        )
+
+        req = _req()
+        out = w._execute_single_forward(
+            req, return_req=False, defer_finalize=False, retry_on_oom=True
+        )
+        assert out.error is not None
+        assert w._last_forward_oom is not None
+        assert w._last_forward_oom.budget_bytes == _gib(16)
+
+        w._demote_runtime_residency = mock.Mock(return_value=True)
+        assert w._demote_after_oom(
+            workload=DefaultWorkload(1024, 1024, 1, 8), shape=SHAPE
+        )
+        gov.record_round(
+            AutoResidencyPlan(), [AppliedResidencyChange("transformer", RESIDENT)]
+        )
+        assert not _fits(gov, SHAPE, 16.0)
+        assert _fits(gov, SHAPE, 22.0)
 
     def test_adapt_skips_roomy_and_unseen_shapes_and_backs_off_failed_demotion(
         self, monkeypatch
@@ -812,7 +1053,7 @@ class TestRuntimeResidencyWorker:
         for _ in range(4):
             w._adapt_runtime_residency(_req())
         assert len(demotions) == 2
-        assert all(c["correction_bytes"] == 0 for c in demotions)
+        assert all(c["measured_need_bytes"] == _gib(20) for c in demotions)
         assert [c["required_savings_bytes"] for c in demotions] == [
             _gib(4.25),
             _gib(2.25),
@@ -930,7 +1171,7 @@ class TestRuntimeResidencyWorker:
         )
         assert not w._demote_runtime_residency(
             workload=wl,
-            correction_bytes=0,
+            measured_need_bytes=_gib(15),
             required_savings_bytes=_gib(2.25),
             reason="t",
         )
@@ -945,29 +1186,38 @@ class TestRuntimeResidencyWorker:
         )
         assert w._demote_runtime_residency(
             workload=wl,
-            correction_bytes=_gib(2),
+            measured_need_bytes=_gib(15),
             required_savings_bytes=_gib(2.25),
             reason="t",
         )
         assert seen[0].enforce_measured_budget
         assert seen[0].peak_allocation_limit_bytes is None
-        assert seen[0].planning_headroom_correction_bytes == _gib(3)
+        assert seen[0].estimated_peak_bytes_by_phase["denoise"] == _gib(15)
         assert invalidated == [["transformer"]]
         assert w._runtime_residency.rounds[0].applied == applied
         assert w._cache_release_due == 200.0 + RESTORE_POLL_S
         assert device.synchronize.call_count == 2 and device.empty_cache.call_count == 1
 
+        # Rollback error goes through the same positive savings verification path.
         monkeypatch.setattr(
             gw,
             "apply_residency_changes",
             mock.Mock(side_effect=AutoResidencyRollbackError("mixed placement")),
         )
         with pytest.raises(gw._FatalDeviceError):
-            w._demote_runtime_residency(workload=wl, correction_bytes=0, reason="t")
+            w._demote_runtime_residency(
+                workload=wl,
+                measured_need_bytes=_gib(15),
+                required_savings_bytes=_gib(2.25),
+                reason="t",
+            )
 
-    def test_worker_second_demotion_rebases_against_recorded_round(self, monkeypatch):
-        gov = _governor(20.0, budget_gib=22.0)
-        gov.calibrated_residents = frozenset({"transformer"})
+    def test_worker_second_demotion_via_demote_after_oom_does_not_double_count_deficit(
+        self, monkeypatch
+    ):
+        # Round 1 lowers startup 20 GiB -> 14 GiB; retry OOMs at 14 GiB on a
+        # 12 GiB budget, and the 4 GiB demotion (14->10 GiB) must fit with reserve.
+        gov = _governor(20.0, budget_gib=22.0, residents=frozenset({"transformer"}))
         w = _worker(governor=gov)
         w._auto_residency_modules = lambda: {}
         w._invalidate_component_strategies = mock.Mock()
@@ -985,13 +1235,115 @@ class TestRuntimeResidencyWorker:
         )
 
         wl = DefaultWorkload(1024, 1024, 1, 8)
-        assert w._demote_runtime_residency(
-            workload=wl, correction_bytes=0, required_savings_bytes=_gib(4), reason="r1"
+        w._auto_residency_budget_bytes = lambda: _gib(16)
+        w._last_forward_oom = ForwardOOM(
+            _gib(1), _gib(19), _gib(19), "tb", budget_bytes=_gib(16)
         )
-        assert w._demote_runtime_residency(
-            workload=wl, correction_bytes=0, required_savings_bytes=_gib(2), reason="r2"
+        assert w._demote_after_oom(workload=wl, shape=SHAPE)
+
+        w._auto_residency_budget_bytes = lambda: _gib(12)
+        w._last_forward_oom = ForwardOOM(
+            _gib(1), _gib(13), _gib(13), "tb", budget_bytes=_gib(12)
         )
+        assert w._demote_after_oom(workload=wl, shape=SHAPE)
         assert [[c.option_key() for c in r.plan.changes] for r in gov.rounds] == [
             ["transformer:stage:layers=4:pins="],
             ["transformer:stage:layers=0:pins="],
         ]
+
+    def test_capped_warmup_extrapolation_after_demotion_uses_startup_weight_floors(
+        self, monkeypatch
+    ):
+        # Warmup ran capped at 512x512 (baseline 0, peak 12 GiB, startup 8 GiB
+        # layerwise floor). After Round 1 lowers weights to 4 GiB, extrapolating
+        # a larger 1024x1024 request must still use the 8 GiB startup floor.
+        warmup_record = _record(
+            512,
+            12.0,
+            baseline_gib=0.0,
+            phase_peaks={"denoise": _gib(12)},
+            phase_active={"denoise": ("transformer",)},
+            phase_used={"denoise": ("transformer",)},
+        )
+        gov = _governor(
+            records=[warmup_record],
+            budget_gib=32.0,
+            component_weights={"transformer": _gib(8)},
+        )
+        round1_change = _transformer_layerwise_candidate(
+            layers=4,
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_weight_gib=4,
+            active_delta_gib=-4,
+            inactive_delta_gib=0,
+        )
+        gov.record_round(
+            AutoResidencyPlan(changes=[round1_change]),
+            [AppliedResidencyChange("transformer", LAYERWISE_OFFLOAD)],
+        )
+
+        w = _worker(governor=gov)
+        self._patch_device(monkeypatch, free_gib=26.0, reserved_gib=0.0)
+        w._auto_residency_modules = lambda: {"transformer": torch.nn.Linear(2, 2)}
+        # Live module footprint already dropped to 4 GiB after Round 1.
+        monkeypatch.setattr(
+            gw, "component_runtime_weight_bytes", lambda _m: {"transformer": _gib(4)}
+        )
+        monkeypatch.setattr(
+            gw,
+            "component_current_device_weight_bytes",
+            lambda _m: {"transformer": _gib(4)},
+        )
+        monkeypatch.setattr(gw, "layerwise_pinned_host_bytes", lambda *a, **kw: 0)
+        monkeypatch.setattr(gw, "layerwise_host_pin_capacity_bytes", lambda *a, **kw: 0)
+        w._host_transition_headroom_bytes = lambda: 0
+        w._collect_auto_residency_targets = lambda *a, **kw: [
+            _transformer_layerwise_candidate(
+                layers=4,
+                residency_mode=LAYERWISE_OFFLOAD,
+                target_weight_gib=4,
+                active_delta_gib=0,
+                inactive_delta_gib=0,
+                current_placement=True,
+                h2d_gib=0,
+            ),
+            _transformer_layerwise_candidate(
+                layers=0,
+                residency_mode=LAYERWISE_OFFLOAD,
+                target_weight_gib=0,
+                active_delta_gib=-4,
+                inactive_delta_gib=0,
+                h2d_gib=-32,
+            ),
+        ]
+        seen_reports = []
+        monkeypatch.setattr(
+            gw,
+            "plan_auto_residency",
+            lambda *, reports: (
+                seen_reports.extend(reports),
+                plan_auto_residency(reports=reports),
+            )[1],
+        )
+        monkeypatch.setattr(
+            gw,
+            "apply_residency_changes",
+            lambda *, plan, **_: [
+                AppliedResidencyChange(c.component_name, c.residency_mode)
+                for c in plan.changes
+            ],
+        )
+        w._invalidate_component_strategies = mock.Mock()
+
+        # 8 + (12 - 8) * 4 * 1.2 = 27.2 GiB startup -> 23.2 GiB after -4 GiB round 1.
+        # Under the buggy 4 GiB live floor this blew up to 4 + 8 * 4 * 1.2 - 4 = 38.4 GiB.
+        assert w._demote_runtime_residency(
+            workload=DefaultWorkload(1024, 1024, 1, 8),
+            measured_need_bytes=0,
+            required_savings_bytes=_gib(1),
+            reason="larger-shape",
+        )
+        expected_rebased = _gib(8) + int(_gib(4) * 4 * 1.2) - _gib(4)
+        assert (
+            seen_reports[0].estimated_peak_bytes_by_phase["denoise"] == expected_rebased
+        )

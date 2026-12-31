@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from typing import Iterable
+from collections.abc import Collection, Iterable
 
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.placement import (
     NoFeasiblePlacementError,
@@ -479,6 +479,56 @@ def _layerwise_policy_preference_cost(candidate: ResidencyTarget) -> int:
     return int(any(policy != RESIDENCY_POLICY_STRIDED for policy in policies))
 
 
+def candidate_phase_device_delta_bytes(
+    candidate: ResidencyTarget,
+    *,
+    present_components: Collection[str],
+    measured_components: Collection[str],
+    used_components: Collection[str],
+    prefetched_components: Collection[str],
+    full_weight_transition_components: Collection[str],
+    current_mode: str | None = None,
+    full_device_weight_bytes: int = 0,
+) -> int:
+    """Device-memory delta of ``candidate`` in one measured execution phase."""
+    name = candidate.component_name
+    # ``present_components`` also includes request-end placement carried into
+    # this phase. Only the measured set proves that the phase peak already
+    # captured a complete materialization.
+    transition_measured_full_weights = name in full_weight_transition_components and (
+        name in measured_components or current_mode in (LAYERWISE_OFFLOAD, RESIDENT)
+    )
+    if transition_measured_full_weights:
+        return 0
+    if (
+        name in full_weight_transition_components
+        and candidate.target_mode() == LAYERWISE_OFFLOAD
+    ):
+        # Coarse offload can update CPU weights without putting the component
+        # on the device. Layerwise offload must materialize every layer for the
+        # same update, including non-resident ones.
+        return full_device_weight_bytes
+    if name in used_components:
+        return candidate.active_device_delta_bytes
+    if name in prefetched_components:
+        return (
+            candidate.concurrent_prefetch_delta()
+            if used_components
+            else candidate.active_device_delta_bytes
+        )
+    if name in present_components:
+        return candidate.present_device_delta_bytes
+    if candidate.permanent_residency:
+        # This phase observed none of the component. A permanent target
+        # introduces its complete footprint, including unmanaged weights.
+        return max(
+            candidate.target_device_weight_bytes,
+            candidate.target_resident_weight_bytes,
+            0,
+        )
+    return candidate.inactive_device_delta_bytes
+
+
 def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyPlan:
     """Turn gathered rank reports into one deterministic placement plan."""
     if not reports:
@@ -690,53 +740,22 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
                 prefetched_components,
                 full_weight_transition_components,
             ) in phase_constraints[report.rank]:
-                # ``present_components`` also includes request-end placement
-                # carried into this phase. Only the measured set proves that
-                # the phase peak already captured a complete materialization.
-                transition_measured_full_weights = (
-                    candidate.component_name in full_weight_transition_components
-                    and (
-                        candidate.component_name in measured_components
-                        or (
-                            current_rank_candidate is not None
-                            and current_rank_candidate.target_mode()
-                            in (LAYERWISE_OFFLOAD, RESIDENT)
-                        )
-                    )
+                resource_deltas[resource_name] = candidate_phase_device_delta_bytes(
+                    rank_candidate,
+                    present_components=present_components,
+                    measured_components=measured_components,
+                    used_components=used_components,
+                    prefetched_components=prefetched_components,
+                    full_weight_transition_components=full_weight_transition_components,
+                    current_mode=(
+                        current_rank_candidate.target_mode()
+                        if current_rank_candidate is not None
+                        else None
+                    ),
+                    full_device_weight_bytes=rank_full_device_weight_bytes[
+                        candidate.component_name
+                    ],
                 )
-                if transition_measured_full_weights:
-                    # The measured phase already contains the complete weights.
-                    phase_cost = 0
-                elif (
-                    candidate.component_name in full_weight_transition_components
-                    and rank_candidate.target_mode() == LAYERWISE_OFFLOAD
-                ):
-                    # Coarse offload can update CPU weights without putting the
-                    # component on the device. Layerwise offload must materialize
-                    # every layer for the same update, including non-resident ones.
-                    phase_cost = rank_full_device_weight_bytes[candidate.component_name]
-                elif candidate.component_name in used_components:
-                    phase_cost = rank_candidate.active_device_delta_bytes
-                elif candidate.component_name in prefetched_components:
-                    phase_cost = (
-                        rank_candidate.concurrent_prefetch_delta()
-                        if used_components
-                        else rank_candidate.active_device_delta_bytes
-                    )
-                elif candidate.component_name in present_components:
-                    phase_cost = rank_candidate.present_device_delta_bytes
-                elif rank_candidate.permanent_residency:
-                    # This phase observed none of the component. A permanent
-                    # target introduces its complete footprint, including the
-                    # unmanaged weights of a formerly layerwise component.
-                    phase_cost = max(
-                        rank_candidate.target_device_weight_bytes,
-                        rank_candidate.target_resident_weight_bytes,
-                        0,
-                    )
-                else:
-                    phase_cost = rank_candidate.inactive_device_delta_bytes
-                resource_deltas[resource_name] = phase_cost
             if has_device_transition_options:
                 resource_deltas[f"gpu:rank{report.rank}:placement-transition"] = (
                     rank_candidate.device_transition_delta_bytes

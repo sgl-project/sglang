@@ -4,15 +4,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 
 import msgspec
 
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
+    candidate_phase_device_delta_bytes,
     vram_reserve_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
-    LAYERWISE_OFFLOAD,
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
@@ -21,9 +21,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
     RankResidencyReport,
     ResidencyTarget,
     WarmupMemoryRecord,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
-    estimate_default_workload_peak_bytes,
 )
 
 # Wait for two consecutive roomy request boundaries and 5% budget headroom
@@ -47,10 +44,6 @@ _TRIED_TO_ALLOCATE = re.compile(
     r"tried to allocate\s+([0-9.]+)\s*(b|kib|mib|gib|tib)", re.IGNORECASE
 )
 _UNIT_BYTES = {"b": 1, "kib": 1024, "mib": 1024**2, "gib": 1024**3, "tib": 1024**4}
-
-
-def workload_shape_units(shape: WorkloadShape) -> int:
-    return max(1, shape[0]) * max(1, shape[1]) * max(1, shape[2])
 
 
 def format_workload_shape(shape: WorkloadShape) -> str:
@@ -90,6 +83,9 @@ class ForwardOOM(msgspec.Struct, frozen=True):
     observed_peak_bytes: int
     live_allocated_bytes: int
     traceback: str
+    budget_bytes: int = 0
+    stage_name: str | None = None
+    stage_index: int | None = None
 
 
 class RuntimeRound(msgspec.Struct, frozen=True):
@@ -99,39 +95,30 @@ class RuntimeRound(msgspec.Struct, frozen=True):
     applied: list[AppliedResidencyChange]
 
 
-def _candidate_phase_delta(
-    change: ResidencyTarget,
+def matching_stage_phases(
+    phase_names: Iterable[str],
     *,
-    active: set[str],
-    used: set[str],
-    prefetched: set[str],
-    full_weight_transitions: set[str],
-    current_residents: set[str],
-) -> int:
-    name = change.component_name
-    if name in full_weight_transitions and (
-        name in active or change.residency_mode in (LAYERWISE_OFFLOAD, RESIDENT)
-    ):
-        return 0
-    if name in used:
-        return change.active_device_delta_bytes
-    if name in prefetched:
-        return (
-            change.concurrent_prefetch_delta()
-            if used
-            else change.active_device_delta_bytes
-        )
-    if name in active:
-        if name in current_residents and not change.permanent_residency:
-            return change.inactive_device_delta_bytes
-        return change.present_device_delta_bytes
-    if change.permanent_residency:
-        return max(
-            change.target_device_weight_bytes,
-            change.target_resident_weight_bytes,
-            0,
-        )
-    return change.inactive_device_delta_bytes
+    stage_index: int | None = None,
+    stage_name: str | None = None,
+) -> frozenset[str]:
+    """Return warmup phase keys belonging to the stage that ran out of memory."""
+    if stage_name is None:
+        return frozenset()
+    names = list(phase_names)
+    if stage_index is not None:
+        prefix = f"{stage_index}:{stage_name}:"
+        indexed = frozenset(name for name in names if name.startswith(prefix))
+        if indexed:
+            return indexed
+    matched = []
+    for name in names:
+        if name == stage_name or name.startswith(f"{stage_name}:"):
+            matched.append(name)
+            continue
+        parts = name.split(":", 2)
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1] == stage_name:
+            matched.append(name)
+    return frozenset(matched)
 
 
 def _unphased_change_delta(change: ResidencyTarget) -> int:
@@ -153,6 +140,18 @@ def _phase_components(
     )
 
 
+def _full_device_weight_bytes_by_component(
+    report: RankResidencyReport,
+) -> dict[str, int]:
+    full_weights = dict(report.current_active_weight_bytes_by_component)
+    for candidate in report.candidates:
+        name = candidate.component_name
+        full_weights[name] = max(
+            full_weights.get(name, 0), candidate.target_device_weight_bytes
+        )
+    return full_weights
+
+
 def _rebase_runtime_report(
     report: RankResidencyReport,
     *,
@@ -161,10 +160,10 @@ def _rebase_runtime_report(
 ) -> tuple[int | None, dict[str, int], dict[str, tuple[str, ...]]]:
     """Shift startup phase peaks and resident sets through applied rounds."""
     phase_peaks = dict(report.estimated_peak_bytes_by_phase)
-    current_residents = set(calibrated_residents)
     phase_sets = {phase: _phase_components(report, phase) for phase in phase_peaks}
     for active, _, _, _ in phase_sets.values():
-        active.update(current_residents)
+        active.update(calibrated_residents)
+    full_weights = _full_device_weight_bytes_by_component(report)
     estimated_peak = report.estimated_peak_bytes
     untracked_gap = (
         max(0, estimated_peak - max(phase_peaks.values()))
@@ -177,13 +176,15 @@ def _rebase_runtime_report(
             name = change.component_name
             if phase_peaks:
                 for phase, (active, used, prefetched, fwt) in phase_sets.items():
-                    delta = _candidate_phase_delta(
+                    delta = candidate_phase_device_delta_bytes(
                         change,
-                        active=active,
-                        used=used,
-                        prefetched=prefetched,
-                        full_weight_transitions=fwt,
-                        current_residents=current_residents,
+                        present_components=active,
+                        measured_components=active,
+                        used_components=used,
+                        prefetched_components=prefetched,
+                        full_weight_transition_components=fwt,
+                        current_mode=change.residency_mode,
+                        full_device_weight_bytes=full_weights.get(name, 0),
                     )
                     phase_peaks[phase] = max(0, phase_peaks[phase] + delta)
                     if change.permanent_residency:
@@ -192,10 +193,6 @@ def _rebase_runtime_report(
                         active.discard(name)
             elif estimated_peak is not None:
                 estimated_peak = max(0, estimated_peak + _unphased_change_delta(change))
-            if change.permanent_residency:
-                current_residents.add(name)
-            else:
-                current_residents.discard(name)
 
     if phase_peaks and estimated_peak is not None:
         estimated_peak = max(phase_peaks.values()) + untracked_gap
@@ -209,29 +206,49 @@ def _rebase_runtime_report(
     )
 
 
+def _target_phases(
+    phase_peaks: Mapping[str, int], constrained_phases: Collection[str] | None
+) -> list[str]:
+    if not constrained_phases:
+        return list(phase_peaks)
+    matched = [phase for phase in phase_peaks if phase in constrained_phases]
+    return matched or list(phase_peaks)
+
+
 def prepare_runtime_report(
     report: RankResidencyReport,
     *,
     calibrated_residents: frozenset[str],
     applied_rounds: Sequence[RuntimeRound] = (),
-    correction_bytes: int = 0,
+    measured_need_bytes: int = 0,
     required_savings_bytes: int = 0,
+    constrained_phases: Collection[str] | None = None,
 ) -> RankResidencyReport:
     """Adapt a warmup-derived report for runtime demotion planning.
 
     Rebases startup phase peaks through prior runtime rounds, drops startup
-    peak caps, enforces the live physical budget, and ensures the binding phase
-    requires freeing at least ``required_savings_bytes`` when requested.
+    peak caps, enforces the live physical budget, and raises the constrained
+    phase(s) once to cover ``measured_need_bytes`` and ``required_savings_bytes``.
     """
     estimated_peak, phase_peaks, active_by_phase = _rebase_runtime_report(
         report,
         calibrated_residents=calibrated_residents,
         applied_rounds=applied_rounds,
     )
-    total_correction = report.planning_headroom_correction_bytes + correction_bytes
-    if required_savings_bytes > 0:
-        max_phase_peak = max(phase_peaks.values()) if phase_peaks else estimated_peak
-        if max_phase_peak is not None:
+    untracked_gap = (
+        max(0, estimated_peak - max(phase_peaks.values()))
+        if phase_peaks and estimated_peak is not None
+        else 0
+    )
+    target_phases = _target_phases(phase_peaks, constrained_phases)
+    max_target_peak = (
+        max(phase_peaks[phase] for phase in target_phases)
+        if target_phases
+        else estimated_peak
+    )
+    if max_target_peak is not None:
+        shift = max(0, measured_need_bytes - max_target_peak)
+        if required_savings_bytes > 0:
             reserve = vram_reserve_bytes(
                 report.budget_bytes,
                 target_workload_measured=(
@@ -239,9 +256,20 @@ def prepare_runtime_report(
                 ),
             )
             tightest_available = (
-                report.budget_bytes - max_phase_peak - reserve - total_correction
+                report.budget_bytes
+                - (max_target_peak + shift)
+                - reserve
+                - report.planning_headroom_correction_bytes
             )
-            total_correction += max(0, tightest_available + required_savings_bytes)
+            shift += max(0, tightest_available + required_savings_bytes)
+        if shift > 0:
+            if target_phases:
+                for phase in target_phases:
+                    phase_peaks[phase] += shift
+                if estimated_peak is not None:
+                    estimated_peak = max(phase_peaks.values()) + untracked_gap
+            elif estimated_peak is not None:
+                estimated_peak += shift
     return msgspec.structs.replace(
         report,
         estimated_peak_bytes=estimated_peak,
@@ -250,14 +278,16 @@ def prepare_runtime_report(
         enforce_measured_budget=True,
         peak_allocation_limit_bytes=None,
         phase_allocation_limit_bytes={},
-        planning_headroom_correction_bytes=total_correction,
     )
 
 
 def plan_peak_vram_savings_bytes(
-    report: RankResidencyReport, plan: AutoResidencyPlan
+    report: RankResidencyReport,
+    plan: AutoResidencyPlan,
+    *,
+    constrained_phases: Collection[str] | None = None,
 ) -> int:
-    """Net peak VRAM reduction across ``report``'s measured phases under ``plan``."""
+    """Net peak VRAM reduction across ``report``'s constrained phases under ``plan``."""
     phase_peaks = report.estimated_peak_bytes_by_phase
     if not phase_peaks:
         if report.estimated_peak_bytes is None:
@@ -269,27 +299,34 @@ def plan_peak_vram_savings_bytes(
         )
         return report.estimated_peak_bytes - max(0, report.estimated_peak_bytes + delta)
 
-    current_residents = {
-        candidate.component_name
+    target_phases = _target_phases(phase_peaks, constrained_phases)
+    full_weights = _full_device_weight_bytes_by_component(report)
+    current_modes = {
+        candidate.component_name: candidate.target_mode()
         for candidate in report.candidates
-        if candidate.current_placement and candidate.permanent_residency
+        if candidate.current_placement
     }
-    peak_before = max(phase_peaks.values())
+    peak_before = max(phase_peaks[phase] for phase in target_phases)
     peak_after = 0
-    for phase, phase_peak in phase_peaks.items():
+    for phase in target_phases:
+        phase_peak = phase_peaks[phase]
         resource_name = f"gpu:rank{report.rank}:{phase}"
         if resource_name in plan.resource_delta_bytes:
             delta = plan.resource_delta_bytes[resource_name]
         else:
             active, used, prefetched, fwt = _phase_components(report, phase)
             delta = sum(
-                _candidate_phase_delta(
+                candidate_phase_device_delta_bytes(
                     change,
-                    active=active,
-                    used=used,
-                    prefetched=prefetched,
-                    full_weight_transitions=fwt,
-                    current_residents=current_residents,
+                    present_components=active,
+                    measured_components=active,
+                    used_components=used,
+                    prefetched_components=prefetched,
+                    full_weight_transition_components=fwt,
+                    current_mode=current_modes.get(
+                        change.component_name, change.residency_mode
+                    ),
+                    full_device_weight_bytes=full_weights.get(change.component_name, 0),
                 )
                 for change in plan.changes
             )
@@ -307,9 +344,9 @@ class RuntimeResidencyGovernor:
 
     def __init__(self) -> None:
         self.records: list[WarmupMemoryRecord] = []
-        self.constant_weight_bytes = 0
         self.calibrated_budget_bytes = 0
         self.calibrated_residents: frozenset[str] = frozenset()
+        self.calibrated_component_weights: dict[str, int] = {}
         self.rounds: list[RuntimeRound] = []
         self.last_shape: WorkloadShape | None = None
         self._warmed_shapes: tuple[WorkloadShape, ...] = ()
@@ -336,13 +373,13 @@ class RuntimeResidencyGovernor:
         self,
         records: list[WarmupMemoryRecord],
         *,
-        constant_weight_bytes: int,
         budget_bytes: int,
+        component_weights: Mapping[str, int] | None = None,
         residents: frozenset[str] = frozenset(),
     ) -> None:
         self.records = list(records)
-        self.constant_weight_bytes = constant_weight_bytes
         self.calibrated_budget_bytes = budget_bytes
+        self.calibrated_component_weights = dict(component_weights or {})
         self._warmed_shapes = tuple(
             dict.fromkeys(
                 record_workload_shape(record) for record in records if record.succeeded
@@ -359,13 +396,6 @@ class RuntimeResidencyGovernor:
         self._restore_streak = 0
         self._failed_demotion = None
 
-    def calibrated_peak_bytes(self, shape: WorkloadShape) -> int | None:
-        return estimate_default_workload_peak_bytes(
-            records=self.records,
-            target_units=workload_shape_units(shape),
-            constant_weight_bytes=self.constant_weight_bytes,
-        )
-
     @staticmethod
     def _max_covering(
         values: dict[WorkloadShape, int], shape: WorkloadShape
@@ -381,45 +411,6 @@ class RuntimeResidencyGovernor:
 
     def _warmed_covers(self, shape: WorkloadShape) -> bool:
         return any(_shape_covers(warmed, shape) for warmed in self._warmed_shapes)
-
-    def _shifted(
-        self, peaks: dict[WorkloadShape, int], shape: WorkloadShape
-    ) -> int | None:
-        if not peaks:
-            return None
-        if shape in peaks:
-            return peaks[shape]
-        target_units = workload_shape_units(shape)
-        reference_shape = min(
-            peaks,
-            key=lambda measured: abs(workload_shape_units(measured) - target_units),
-        )
-        calibrated = self.calibrated_peak_bytes(shape)
-        reference_calibrated = self.calibrated_peak_bytes(reference_shape)
-        if calibrated is None or reference_calibrated is None:
-            return None
-        return max(0, peaks[reference_shape] + calibrated - reference_calibrated)
-
-    def expected_peak_bytes(self, shape: WorkloadShape) -> int | None:
-        """Estimated allocated peak under the current placement.
-
-        Used only to size the planner correction after an OOM; never triggers a
-        pre-request downgrade.
-        """
-        if self._measured_peaks:
-            return self._shifted(self._measured_peaks, shape)
-        if self.rounds:
-            return self._max_covering(self._current_oom_needs, shape)
-        estimates = [
-            estimate
-            for estimate in (
-                self.calibrated_peak_bytes(shape),
-                self._shifted(self._calibrated_peaks, shape),
-                self._max_covering(self._startup_oom_needs, shape),
-            )
-            if estimate is not None
-        ]
-        return max(estimates) if estimates else None
 
     def measured_need_bytes(self, shape: WorkloadShape) -> int | None:
         """Measured need on the current placement for exactly ``shape``."""
@@ -451,11 +442,10 @@ class RuntimeResidencyGovernor:
         failed_bytes: int,
         budget_bytes: int = 0,
     ) -> int:
-        """Record an OOM at ``shape`` and return the planner correction bytes."""
+        """Record an OOM at ``shape`` and return its measured memory lower bound."""
         self.last_shape = shape
         # Earlier phase peaks and the failing allocation may not overlap.
         needed = max(observed_peak_bytes, live_allocated_bytes + failed_bytes)
-        expected = self.expected_peak_bytes(shape)
         self._current_oom_needs[shape] = max(
             needed, self._current_oom_needs.get(shape, 0)
         )
@@ -467,13 +457,7 @@ class RuntimeResidencyGovernor:
                 self._startup_oom_budgets[shape] = max(
                     budget_bytes, self._startup_oom_budgets.get(shape, 0)
                 )
-        if expected is not None:
-            error = needed - expected
-        elif budget_bytes > 0:
-            error = needed - budget_bytes
-        else:
-            error = failed_bytes
-        return max(error, MIN_OOM_CORRECTION_BYTES)
+        return needed
 
     def calibrated_placement_fits(
         self, *, shape: WorkloadShape, budget_bytes: int, margin_bytes: int

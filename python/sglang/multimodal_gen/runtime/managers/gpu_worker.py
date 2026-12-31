@@ -111,6 +111,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.runtime im
     failed_allocation_bytes,
     format_runtime_change,
     format_workload_shape,
+    matching_stage_phases,
     plan_peak_vram_savings_bytes,
     prepare_runtime_report,
 )
@@ -763,9 +764,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if req.is_warmup and req.extra.get("auto_residency_full_shape_probe"):
             self._fit_auto_residency_probe(req)
         retry_snapshot = None
-        pre_forward_shape = None
         if not warming_up and self._runtime_residency_active():
-            pre_forward_shape = _workload_shape(req)
             self._adapt_runtime_residency(req)
             if not return_req:
                 retry_snapshot = self._runtime_residency_snapshot(req)
@@ -780,7 +779,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 req=req,
                 result=result,
                 retry_snapshot=retry_snapshot,
-                pre_forward_shape=pre_forward_shape,
                 return_req=return_req,
                 defer_finalize=defer_finalize,
             )
@@ -818,7 +816,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         req: Req,
         result: OutputBatch | Req,
         retry_snapshot: bytes,
-        pre_forward_shape: WorkloadShape | None,
         return_req: bool,
         defer_finalize: bool,
     ) -> OutputBatch | Req:
@@ -826,17 +823,17 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         for _ in range(MAX_OOM_RETRIES):
             if self._last_forward_oom is None:
                 break
-            fresh = pickle.loads(retry_snapshot)
-            # Prefer pre-forward dimensions when known: progressive denoising
-            # can leave req.width/height at an intermediate resolution on OOM.
-            shape_source = fresh if _workload_shape(fresh) is not None else req
-            workload = self._runtime_residency_workload(shape_source)
-            shape = _workload_shape(shape_source) or _workload_shape(workload)
+            # InputValidationStage resolves effective output dimensions (e.g.
+            # Wan I2V aspect ratios), and ProgressiveDenoisingStage restores
+            # its temporary overrides in finally, so req holds the true shape.
+            workload = self._runtime_residency_workload(req)
+            shape = _workload_shape(req) or _workload_shape(workload)
             # The scheduler still holds this Req; resetting it in place drops
             # the failed attempt's tensors before the live budget is read.
+            fresh = pickle.loads(retry_snapshot)
             req.__dict__.clear()
             req.__dict__.update(fresh.__dict__)
-            del fresh, shape_source
+            del fresh
             gc.collect()
             torch.get_device_module().empty_cache()
             if shape is None or not self._demote_after_oom(
@@ -853,7 +850,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             logger.error("%s\n%s", result.error, self._last_forward_oom.traceback)
             logger.warning(OOM_MSG)
         elif isinstance(result, OutputBatch) and result.error is None:
-            shape = pre_forward_shape or _workload_shape(req)
+            shape = _workload_shape(req)
             if shape is not None:
                 self._runtime_residency.record_request_peak(
                     shape=shape,
@@ -1026,6 +1023,12 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         output_batch = None
         forward_failed = False
         self._last_forward_oom = None
+        prior_residency_manager = peek_global_component_residency_manager()
+        prior_residency_state = (
+            prior_residency_manager.state
+            if prior_residency_manager is not None
+            else None
+        )
         # A closure left behind by an aborted dispatch must not pair with this
         # request's output.
         self._deferred_finalize = None
@@ -1216,10 +1219,26 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 raise
             if retry_on_oom and forward_failed and is_out_of_memory_error(e):
                 device = torch.get_device_module()
+                residency_manager = peek_global_component_residency_manager()
+                state = (
+                    residency_manager.state
+                    if residency_manager is not None
+                    and residency_manager.state is not prior_residency_state
+                    else None
+                )
+                stage_index = (
+                    state.stage_index
+                    if state is not None and state.stage_index >= 0
+                    else None
+                )
+                stage_name = state.stage_name if state is not None else None
                 self._last_forward_oom = ForwardOOM(
                     failed_bytes=failed_allocation_bytes(e),
                     observed_peak_bytes=int(device.max_memory_allocated()),
                     live_allocated_bytes=int(device.memory_allocated()),
+                    budget_bytes=self._auto_residency_budget_bytes(),
+                    stage_name=stage_name,
+                    stage_index=stage_index,
                     traceback=traceback.format_exc(),
                 )
                 logger.warning("%s ran out of device memory: %s", error_context, e)
@@ -2559,6 +2578,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         records: List[WarmupMemoryRecord],
         include_candidates: bool = True,
         h2d_bandwidth: H2DBandwidth | None = None,
+        peak_weight_bytes_by_component: Mapping[str, int] | None = None,
     ) -> RankResidencyReport:
         skip_reason = None
         if self.pipeline is None:
@@ -2588,6 +2608,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             for record in records
         )
         runtime_weights_by_component = component_runtime_weight_bytes(modules)
+        peak_weights_by_component = (
+            dict(peak_weight_bytes_by_component)
+            if peak_weight_bytes_by_component is not None
+            else runtime_weights_by_component
+        )
         allocator_headroom_bytes = estimate_allocator_headroom_bytes(
             records=records, target_units=target_units
         )
@@ -2601,7 +2626,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         ) = self._estimate_residency_peaks(
             records=records,
             target_units=target_units,
-            runtime_weights_by_component=runtime_weights_by_component,
+            runtime_weights_by_component=peak_weights_by_component,
             warmup_oom=warmup_oom,
         )
         self._record_reference_peak_limits(
@@ -2811,14 +2836,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     def _calibrate_runtime_residency(self, records: list[WarmupMemoryRecord]) -> None:
         assert self._runtime_residency is not None
         modules = self._auto_residency_modules()
-        weights = component_runtime_weight_bytes(modules)
         self._runtime_residency.calibrate(
             records,
-            constant_weight_bytes=max(weights.values(), default=0),
             budget_bytes=(
                 self._auto_residency_warmup_budget_bytes
                 or self._auto_residency_budget_bytes()
             ),
+            component_weights=component_runtime_weight_bytes(modules),
             residents=frozenset(
                 name
                 for name, module in modules.items()
@@ -2875,9 +2899,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             shape=shape, budget_bytes=budget_bytes
         ):
             return
+        measured_need_bytes = governor.measured_need_bytes(shape) or 0
         if not self._demote_runtime_residency(
             workload=self._runtime_residency_workload(req),
-            correction_bytes=0,
+            measured_need_bytes=measured_need_bytes,
             required_savings_bytes=shortfall_bytes,
             reason=(
                 f"{budget_bytes / GIB_BYTES:.1f} GiB of VRAM is available, "
@@ -2912,26 +2937,30 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         assert self._last_forward_oom is not None
         oom = self._last_forward_oom
         shape_label = format_workload_shape(shape)
-        budget_bytes = self._auto_residency_budget_bytes()
-        correction_bytes = self._runtime_residency.record_oom(
+        # Record the failure-time budget on startup evidence so a co-tenant
+        # exiting during request reset cannot pin the restore gate too high;
+        # read a fresh budget only for sizing the demotion.
+        needed_bytes = self._runtime_residency.record_oom(
             shape=shape,
             observed_peak_bytes=oom.observed_peak_bytes,
             live_allocated_bytes=oom.live_allocated_bytes,
             failed_bytes=oom.failed_bytes,
-            budget_bytes=budget_bytes,
+            budget_bytes=oom.budget_bytes,
         )
+        planning_budget_bytes = self._auto_residency_budget_bytes()
         required_savings_bytes = max(
             self._runtime_residency.shortfall_bytes(
                 shape=shape,
-                budget_bytes=budget_bytes,
+                budget_bytes=planning_budget_bytes,
                 margin_bytes=MIN_ALLOCATOR_MARGIN_BYTES,
             ),
             MIN_OOM_CORRECTION_BYTES,
         )
         demoted = self._demote_runtime_residency(
             workload=workload,
-            correction_bytes=correction_bytes,
+            measured_need_bytes=needed_bytes,
             required_savings_bytes=required_savings_bytes,
+            constrained_stage=(oom.stage_index, oom.stage_name),
             reason=(
                 f"a {shape_label} request ran out of memory at "
                 f"{oom.observed_peak_bytes / GIB_BYTES:.1f} GiB peak "
@@ -2946,23 +2975,38 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self,
         *,
         workload: DefaultWorkload,
-        correction_bytes: int,
+        measured_need_bytes: int,
+        required_savings_bytes: int,
         reason: str,
-        required_savings_bytes: int = 0,
+        constrained_stage: tuple[int | None, str | None] = (None, None),
     ) -> bool:
         assert self._runtime_residency is not None
         governor = self._runtime_residency
         # A component prefetch may still be copying on a side stream.
         torch.get_device_module().synchronize()
         try:
-            report = prepare_runtime_report(
-                self._build_auto_residency_report(
-                    workload=workload, records=governor.records
+            raw_report = self._build_auto_residency_report(
+                workload=workload,
+                records=governor.records,
+                peak_weight_bytes_by_component=(
+                    governor.calibrated_component_weights or None
                 ),
+            )
+            constrained_phases = (
+                matching_stage_phases(
+                    raw_report.estimated_peak_bytes_by_phase,
+                    stage_index=constrained_stage[0],
+                    stage_name=constrained_stage[1],
+                )
+                or None
+            )
+            report = prepare_runtime_report(
+                raw_report,
                 calibrated_residents=governor.calibrated_residents,
                 applied_rounds=governor.rounds,
-                correction_bytes=correction_bytes,
+                measured_need_bytes=measured_need_bytes,
                 required_savings_bytes=required_savings_bytes,
+                constrained_phases=constrained_phases,
             )
             plan = plan_auto_residency(reports=[report])
         except Exception as e:
@@ -2980,17 +3024,18 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 plan.skip_reason or "the current placement is already the lowest",
             )
             return False
-        if required_savings_bytes > 0:
-            freed_bytes = plan_peak_vram_savings_bytes(report, plan)
-            if freed_bytes < required_savings_bytes:
-                logger.warning(
-                    "Runtime residency: %s, and the best placement only frees "
-                    "%.2f GiB (need %.2f GiB)",
-                    reason,
-                    freed_bytes / GIB_BYTES,
-                    required_savings_bytes / GIB_BYTES,
-                )
-                return False
+        freed_bytes = plan_peak_vram_savings_bytes(
+            report, plan, constrained_phases=constrained_phases
+        )
+        if freed_bytes < required_savings_bytes:
+            logger.warning(
+                "Runtime residency: %s, and the best placement only frees "
+                "%.2f GiB (need %.2f GiB)",
+                reason,
+                freed_bytes / GIB_BYTES,
+                required_savings_bytes / GIB_BYTES,
+            )
+            return False
         try:
             applied = apply_residency_changes(
                 plan=plan,
