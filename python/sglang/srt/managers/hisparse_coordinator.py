@@ -1212,18 +1212,22 @@ class HiSparseCoordinator:
         return ready_reqs
 
     def prepare_spec_verify(self, batch: ScheduleBatch) -> None:
-        self.spec_swap.prepare_verify(batch)
+        if self.spec_swap.enabled:
+            self.spec_swap.prepare_verify(batch)
 
     def commit_spec_accept_tokens(
         self, batch: ScheduleBatch, accept_indices: torch.Tensor
     ) -> None:
-        self.spec_swap.commit_accept_tokens(batch, accept_indices)
+        if self.spec_swap.enabled:
+            self.spec_swap.commit_accept_tokens(batch, accept_indices)
 
     def commit_spec_accept_lens(
         self, batch: ScheduleBatch, commit_lens: torch.Tensor
     ) -> None:
         """Commit a chain verify that accepted the first ``commit_lens`` slots of
         each request's uniform verify window."""
+        if not self.spec_swap.enabled:
+            return
         num_slots = self.spec_swap.num_draft_tokens
         steps = torch.arange(num_slots, device=commit_lens.device)
         window_starts = (

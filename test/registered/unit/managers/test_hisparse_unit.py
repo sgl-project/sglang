@@ -969,6 +969,41 @@ class TestHiSparseUnit(unittest.TestCase):
 
         self._assert_sizes_restored(initial, "batch_multiple")
 
+    def test_spec_hooks_noop_when_spec_swap_disabled(self):
+        """Speculative verify/commit hooks must leave KV mappings untouched when spec_swap is disabled."""
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        initial = self._get_initial_sizes()
+        self.assertFalse(self.coordinator.spec_swap.enabled)
+
+        req = _make_req("spec-disabled", list(range(self.page_size)))
+        self._alloc_req_slot(req)
+        kv_loc = self._alloc_kv(req, self.page_size)
+        self.coordinator.alloc_device_buffer(req)
+
+        mapping = self.allocator.full_to_hisparse_device_index_mapping
+        expected_mapping = mapping[kv_loc].clone()
+        self.assertTrue(torch.all(expected_mapping > 0))
+
+        batch = SimpleNamespace(
+            reqs=[req],
+            req_pool_indices=torch.tensor([req.kv.req_pool_idx], device=DEVICE),
+            out_cache_loc=kv_loc[:4],
+            seq_lens=torch.tensor([self.page_size - 4], device=DEVICE),
+            forward_mode=ForwardMode.TARGET_VERIFY,
+        )
+        self.coordinator.prepare_spec_verify(batch)
+        self.coordinator.commit_spec_accept_tokens(
+            batch, torch.tensor([[0, 1, -1, -1]], device=DEVICE)
+        )
+        self.coordinator.commit_spec_accept_lens(
+            batch, torch.tensor([2], device=DEVICE)
+        )
+        self.assertTrue(torch.equal(mapping[kv_loc], expected_mapping))
+
+        self._cleanup_req(req, kv_loc)
+        self._assert_sizes_restored(initial, "spec_hooks_disabled")
+
 
 class TestDSV4HiSparseEagerBackup(unittest.TestCase):
     @unittest.skipUnless(is_cuda(), "DSV4 HiSparse runs on CUDA.")
