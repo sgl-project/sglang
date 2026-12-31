@@ -125,6 +125,11 @@ def get_kv_shard_group(use_mla_backend: bool) -> GroupCoordinator:
       the returned trivial CP group has world_size 1, which disables
       sharding in get_kv_shard_group_info.
     """
+    from sglang.srt.disaggregation.role_switch import extension
+
+    group = extension.active().kv_shard_group(use_mla_backend)
+    if group is not None:
+        return group
     cp_group = get_parallel().attn_cp_group
     if cp_group.world_size > 1:
         return cp_group

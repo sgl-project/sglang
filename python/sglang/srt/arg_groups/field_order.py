@@ -647,5 +647,8 @@ POSITIONAL_FIELD_ORDER = (
     "hicache_mamba_dtype",
     "elastic_ep_live_scale",
     "model_forward_backend",
+    "pd_role_switch_local",
+    "pd_role_switch_controller_config",
+    "pd_role_switch_config",
 )
 # fmt: on

@@ -3318,6 +3318,15 @@ def hook_custom_types(*new_types: Type):
     )
 
 
+def has_custom_type(cls: Type) -> bool:
+    """Whether ``cls`` is on the msgpack IPC decoder union.
+
+    Public predicate so a plugin can verify its schemas were registered
+    without reading the private ``_all_types`` tuple.
+    """
+    return cls in _all_types
+
+
 def _validate_message(obj: Any) -> Any:
     if not isinstance(obj, _ipc_top_level_types):
         raise TypeError(

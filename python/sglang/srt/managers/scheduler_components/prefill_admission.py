@@ -1110,6 +1110,34 @@ class PrefillAdder:
         assert (block is None) == (self.rem_block_tokens is None), (
             "A block constraint and its compute quota must be supplied together"
         )
+        extension = getattr(self, "_role_switch_ext", None)
+        if extension is None:
+            return self._add_one_req_native(
+                req,
+                has_chunked_req,
+                truncation_align_size,
+                block=block,
+                match=match,
+            )
+        return extension.admit_one_req(
+            self,
+            req,
+            self._add_one_req_native,
+            has_chunked_req,
+            truncation_align_size,
+            block=block,
+            match=match,
+        )
+
+    def _add_one_req_native(
+        self,
+        req: Req,
+        has_chunked_req: bool,
+        truncation_align_size: Optional[int],
+        *,
+        block: Optional[BlockConstraint] = None,
+        match: MatchScope | None = None,
+    ) -> PrefillOutcome:
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
             req.time_stats.record_admission_wait(
                 "prefill_max_requests",

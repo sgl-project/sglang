@@ -18,9 +18,14 @@ from sglang.srt.disaggregation.prefill import (  # noqa: E402
 )
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_manager import LoRAManager  # noqa: E402
+from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
 from sglang.srt.managers.req import Req, ReqKvInfo  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
+from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
+from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
+    PauseState,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -36,13 +41,15 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import (
     FakeReq,
     decode_queue,
+    empty_request_lists,
+    idle_sampling_params_pool,
     leaving_retirer,
     release_only_retirer,
 )
 from sglang.test.separate_buffer_allocator_double import (
     bind_separate_buffer_capacity,
 )
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -228,6 +235,84 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             req.cache_request_handle, CacheRequestOutcome.ABORT
         )
         self.assertFalse(req.pending_bootstrap)
+
+    @staticmethod
+    def _abortable_req(rid, **kwargs):
+        """A queued request mock that the retirer can abort and release."""
+        req = MagicMock(rid=rid, owner_list=None, **kwargs)
+        req.exit_via = req.send_via = None
+        req.finished_reason = None
+        req.finish_outside_step.side_effect = lambda reason: setattr(
+            req, "finished_reason", reason
+        )
+        return req
+
+    def _prefill_abort_scheduler(self, *, waiting_queue, room_waiters):
+        scheduler = Scheduler.__new__(Scheduler)
+        empty_request_lists(scheduler)
+        scheduler.mm_receiver = None
+        move(waiting_queue, scheduler.waiting_queue)
+        scheduler.beam_coordinator = MagicMock()
+        scheduler.enable_hicache_storage = False
+        scheduler.ipc_channels = MagicMock()
+        scheduler.rust_server = None
+        scheduler.output_streamer = MagicMock()
+        enter_scope(self, published_topology(disaggregation_mode="prefill"))
+        scheduler.disagg_prefill_pending_chunk_rids = {"req"}
+        scheduler.req_to_metadata_buffer_idx_allocator = MagicMock()
+        queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        queue.scheduler = scheduler
+        queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP, abort=queue._abort)
+        queue.room_waiters = IndexedReqList(
+            ListKind.PD_ROOM_WAITERS,
+            abort=queue._abort_room_waiters,
+            req_of=lambda waiter: waiter[0],
+        )
+        move(room_waiters, queue.room_waiters)
+        scheduler.disagg_prefill_bootstrap_queue = queue
+        scheduler.send_abort_output = MagicMock()
+        scheduler.collect_inflight_reqs = MagicMock(return_value=set())
+        scheduler.tree_cache = MagicMock()
+        scheduler.hisparse_coordinator = None
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
+        scheduler.init_request_retirer()
+        queue.request_retirer = scheduler.request_retirer
+        return scheduler
+
+    def _abort(self, scheduler, rid):
+        with (
+            patch("sglang.srt.managers.utils.get_serving") as get_serving,
+            patch(
+                "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache"
+            ) as release,
+        ):
+            get_serving.return_value.weight_version = None
+            scheduler.abort_request(AbortReq(rid=rid))
+        return release
+
+    def test_idle_exclusion_only_allows_parked_core_queues(self):
+        """A plugin may exclude unstarted queues, not running or retracting ones,
+        and excluding WAITING must still honor a transferred-KV row."""
+        req = self._abortable_req("req-wait")
+        req.kv.holds_kv = True
+        scheduler = self._prefill_abort_scheduler(waiting_queue=[req], room_waiters=[])
+        scheduler.running_batch = ScheduleBatch(reqs=[])
+        scheduler.last_batch = None
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
+        scheduler._pp_microbatches_drained = MagicMock(return_value=True)
+        scheduler.pause_state = PauseState()
+        scheduler.enable_hierarchical_cache = False
+        scheduler.enable_lmcache = False
+        scheduler.enable_unified_cache_external_linker = False
+
+        self.assertFalse(scheduler.is_fully_idle(exclude_busy_kinds={ListKind.WAITING}))
+        req.kv.holds_kv = False
+        self.assertTrue(scheduler.is_fully_idle(exclude_busy_kinds={ListKind.WAITING}))
+        for kind in (ListKind.CHUNKED, ListKind.PD_RETRACTED):
+            with self.assertRaises(ValueError):
+                scheduler.is_fully_idle(exclude_busy_kinds={kind})
 
 
 class TestDecodePreallocQueuePriority(CustomTestCase):

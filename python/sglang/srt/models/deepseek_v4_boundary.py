@@ -547,7 +547,13 @@ class MoeTransport(MoeRowTransport):
             call.input_ids,
             call.input_ids_global,
             boundary_reduction=layer.boundary_reduction,
-            cp_return_contiguous=layer.config.model_type == "deepseek_v41",
+            cp_return_contiguous=(
+                layer.config.model_type == "deepseek_v41"
+                or (
+                    layer.config.model_type == "deepseek_v4"
+                    and get_parallel().requires_rank_local_token_rows()
+                )
+            ),
             use_cp=cp,
             leader_lane=_use_moe_leader_lane(layer, cp),
             moe_gather=not cp
