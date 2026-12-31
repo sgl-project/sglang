@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import replace
+from functools import lru_cache
 from queue import Empty, Queue
 
 import numpy as np
@@ -49,6 +50,30 @@ device_module = get_device_module()
 DEFAULT_LOAD_LAYER_GROUP = 8
 DEFAULT_LOAD_THREADS = 4
 MAX_RANGES_PER_READ = 4096
+
+
+def _parse_layer_group(value: int | str | list[int]) -> int | tuple[int, ...]:
+    if not isinstance(value, list):
+        return max(1, int(value))
+    if not value or any(type(size) is not int or size <= 0 for size in value):
+        raise ValueError("linker_load_layer_group requires positive integer widths")
+    return tuple(value)
+
+
+@lru_cache
+def _layer_groups(
+    *, num_layers: int, layer_group: int | tuple[int, ...]
+) -> tuple[range, ...]:
+    widths = (layer_group,) if isinstance(layer_group, int) else layer_group
+    groups = []
+    start = 0
+    while start < num_layers:
+        # PP stages may have different layer counts; repeat the last width locally.
+        width = widths[min(len(groups), len(widths) - 1)]
+        end = min(start + width, num_layers)
+        groups.append(range(start, end))
+        start = end
+    return tuple(groups)
 
 
 def _resolve_cp_sharing(
@@ -210,9 +235,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             dcp_sharded=dcp_sharded,
         )
         extra_config = deepcopy(extra_config or {})
-        self.load_layer_group = max(
-            1,
-            int(extra_config.get("linker_load_layer_group", DEFAULT_LOAD_LAYER_GROUP)),
+        self.load_layer_group = _parse_layer_group(
+            extra_config.get("linker_load_layer_group", DEFAULT_LOAD_LAYER_GROUP)
         )
         self.load_threads = max(
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
@@ -870,10 +894,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             }
             # Range building needs only the locations. Its Python contends with
             # the I/O threads for the GIL, so finish it before any read starts.
-            groups = [
-                range(start, min(start + self.load_layer_group, self.num_layers))
-                for start in range(0, self.num_layers, self.load_layer_group)
-            ]
+            groups = _layer_groups(
+                num_layers=self.num_layers, layer_group=self.load_layer_group
+            )
             reads = [[] for _ in groups]
             if self.staging is None and self.page_staging is None:
                 reads = [
@@ -964,7 +987,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     def _complete_groups(
         self,
         counter_index: int,
-        groups: list[range],
+        groups: Sequence[range],
         futures: list[list[Future]],
         completed: int,
         *,
