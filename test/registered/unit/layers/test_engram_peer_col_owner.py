@@ -91,7 +91,9 @@ class TestEngramPeerColOwner(CustomTestCase):
         sample = torch.rand(
             64, columns, generator=g, device="cuda", dtype=torch.float64
         )
-        ids = torch.cat([lo[None], (hi - 1)[None], lo + (sample * (hi - lo)).long()])
+        random_ids = lo + (sample * (hi - lo)).long()
+        padding = torch.zeros_like(lo)
+        ids = torch.vstack([lo, hi - 1, random_ids, padding])
 
         for mxfp4 in (True, False):
             with self.subTest(mxfp4=mxfp4):

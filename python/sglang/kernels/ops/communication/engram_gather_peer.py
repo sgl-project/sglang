@@ -39,10 +39,9 @@ def _engram_gather_peer(
     col_ok = cols < n_cols
     idx = tl.load(ids_ptr + tok * ids_stride + cols, mask=col_ok, other=0).to(tl.int64)
     if COLS_PER_RANK > 0:
-        # Hash columns divide evenly across ranks and each rank owns whole
-        # per-head subtables in column order, so the column index directly
-        # identifies the owning shard without searching row boundaries.
-        owner = tl.where(col_ok, cols // COLS_PER_RANK, 0).to(tl.int32)
+        # Each rank owns consecutive hash columns. CP padding and idle DP
+        # batches use row zero in every column, which belongs to rank zero.
+        owner = tl.where(idx == 0, 0, cols // COLS_PER_RANK)
     else:
         # Owner = the last shard whose first row is <= idx; starts is padded to a
         # power of two with int64 max, so the search never runs past a real shard.
