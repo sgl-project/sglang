@@ -442,7 +442,8 @@ void weight_packed_linear_kernel_impl(
     int64_t N,
     int64_t K,
     int64_t mat1_strideM,
-    int64_t out_strideM) {
+    int64_t out_strideM,
+    int64_t post_mul_strideM = 0) {
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
   const int64_t MB = div_up(M, BLOCK_M);
@@ -484,7 +485,7 @@ void weight_packed_linear_kernel_impl(
                 out + mb_start * out_strideM + nb_start + m * out_strideM,
                 Ctmp + m * BLOCK_N,
                 bias + nb_start,
-                post_mul_mat + mb_start * out_strideM + m * out_strideM,
+                post_mul_mat + (mb_start + m) * post_mul_strideM,
                 out_strideM);
           }
         } else {
@@ -741,10 +742,15 @@ at::Tensor fused_linear_sigmoid_mul(
   CHECK_INPUT(mat2);
   CHECK_DIM(2, mat1);
   CHECK_DIM(2, mat2);
+  CHECK_DIM(2, post_mul_mat);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(post_mul_mat);
+  CHECK_EQ(post_mul_mat.size(0), M);
 
   int64_t out_strideM = post_mul_mat.size(1);
+  int64_t post_mul_strideM = post_mul_mat.stride(0);
   int64_t mat1_strideM = mat1.stride(0);
   auto dispatch_type = mat1.scalar_type();
+  CHECK_EQ(post_mul_mat.scalar_type(), dispatch_type);
   auto out = at::empty({M, out_strideM}, mat1.options());
 
   TORCH_CHECK(
@@ -769,7 +775,8 @@ at::Tensor fused_linear_sigmoid_mul(
         N,
         K,
         mat1_strideM,
-        out_strideM);
+        out_strideM,
+        post_mul_strideM);
   });
 
   return out;
