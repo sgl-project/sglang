@@ -20,7 +20,6 @@ import json
 import logging
 import os
 import time
-from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
@@ -112,7 +111,7 @@ def validate_dflash_quarot_draft_loader(
 def _resolve_local_model_dir(
     model_config, *, download_dir: Optional[str] = None
 ) -> Optional[Path]:
-    model_path_str = getattr(model_config, "model_path", None)
+    model_path_str = model_config.model_path
     if not isinstance(model_path_str, str) or not model_path_str:
         return None
     raw_path = Path(model_path_str)
@@ -123,7 +122,7 @@ def _resolve_local_model_dir(
     except Exception:
         return None
 
-    revision = getattr(model_config, "revision", None)
+    revision = model_config.revision
     cache_candidates = (download_dir, None) if download_dir else (None,)
     for cache_dir in cache_candidates:
         kwargs = {"revision": revision, "local_files_only": True}
@@ -306,12 +305,12 @@ def _extract_inline_modelslim_description(
         resolve_checkpoint_quant_spec,
     )
 
-    draft_quant_method = getattr(draft_model_config, "quantization", None)
-    candidates = []
-    for attr in ("hf_config", "hf_text_config"):
-        cfg = getattr(draft_model_config, attr, None)
-        if cfg is not None:
-            candidates.append(cfg)
+    draft_quant_method = draft_model_config.quantization
+    candidates = [
+        cfg
+        for cfg in (draft_model_config.hf_config, draft_model_config.hf_text_config)
+        if cfg is not None
+    ]
     if not candidates and draft_path is not None:
         config_json = draft_path / "config.json"
         if config_json.is_file():
@@ -320,21 +319,11 @@ def _extract_inline_modelslim_description(
                 candidates.append(loaded)
 
     for candidate in candidates:
-        declared_method = None
-        inline_cfg = None
-        try:
-            spec = resolve_checkpoint_quant_spec(candidate)
-            if spec is not None:
-                declared_method = spec.declared_method
-                inline_cfg = spec.config
-        except TypeError:
-            raw_quant = getattr(candidate, "quantization_config", None)
-            if isinstance(raw_quant, Mapping):
-                inline_cfg = dict(raw_quant)
-                method = inline_cfg.get("quant_method")
-                declared_method = method if isinstance(method, str) else None
-        if not isinstance(inline_cfg, dict):
+        spec = resolve_checkpoint_quant_spec(candidate)
+        if spec is None:
             continue
+        declared_method = spec.declared_method
+        inline_cfg = spec.config
         is_modelslim = (
             declared_method == "modelslim"
             or draft_quant_method == "modelslim"
@@ -361,12 +350,12 @@ def _inspect_draft_quarot_state(
     """
     if draft_model_config is None:
         return "unrotated"
-    model_path_str = getattr(draft_model_config, "model_path", None)
+    model_path_str = draft_model_config.model_path
     has_model_path = isinstance(model_path_str, str) and bool(model_path_str)
 
     raw_path = Path(model_path_str) if has_model_path else None
     is_local_dir = raw_path is not None and raw_path.is_dir()
-    revision = getattr(draft_model_config, "revision", None)
+    revision = draft_model_config.revision
     draft_path = (
         raw_path.resolve(strict=True)
         if is_local_dir
@@ -495,9 +484,8 @@ def build_dflash_quarot_config(
         return None
 
     quant_config = getattr(target_model, "quant_config", None)
-    get_name = getattr(quant_config, "get_name", None)
-    is_modelslim = callable(get_name) and get_name() == "modelslim"
-    description = getattr(quant_config, "quant_description", None)
+    is_modelslim = quant_config is not None and quant_config.get_name() == "modelslim"
+    description = quant_config.quant_description if is_modelslim else None
     is_rot_target = (
         is_modelslim
         and isinstance(description, dict)
@@ -511,20 +499,18 @@ def build_dflash_quarot_config(
             )
         return None
 
-    hf_config = getattr(target_model_config, "hf_text_config", None) or getattr(
-        target_model_config, "hf_config", None
-    )
-    width = getattr(hf_config, "hidden_size", None)
+    hf_config = target_model_config.hf_text_config or target_model_config.hf_config
+    width = hf_config.hidden_size
     if type(width) is not int or width <= 0:
         raise ValueError("DFlash QuaRot target hidden_size must be a positive integer")
 
-    target_model_path_str = getattr(target_model_config, "model_path", None)
+    target_model_path_str = target_model_config.model_path
     target_is_local_dir = (
         isinstance(target_model_path_str, str)
         and bool(target_model_path_str)
         and Path(target_model_path_str).is_dir()
     )
-    target_revision = getattr(target_model_config, "revision", None)
+    target_revision = target_model_config.revision
     target_path = _resolve_local_model_dir(
         target_model_config, download_dir=download_dir
     )
@@ -623,7 +609,7 @@ def build_dflash_quarot_config(
             "incomplete rotation metadata); skipping DFlash QuaRot "
             "auto-adaptation. Set SGLANG_NPU_DFLASH_QUAROT=on/off to override "
             "explicitly.",
-            getattr(draft_model_config, "model_path", None),
+            draft_model_config.model_path if draft_model_config is not None else None,
         )
         return None
 

@@ -49,6 +49,23 @@ def _random_orthogonal(dim: int, seed: int = 0) -> torch.Tensor:
     return q.contiguous()
 
 
+def _make_model_config(
+    model_path: str | Path,
+    *,
+    revision: str | None = None,
+    quantization: str | None = None,
+    hf_config=None,
+    hf_text_config=None,
+):
+    return SimpleNamespace(
+        model_path=str(model_path),
+        revision=revision,
+        quantization=quantization,
+        hf_config=hf_config,
+        hf_text_config=hf_text_config,
+    )
+
+
 def _make_target_mocks(
     model_dir: Path,
     *,
@@ -56,8 +73,8 @@ def _make_target_mocks(
     is_modelslim: bool = True,
     description: dict | None = None,
 ):
-    target_model_config = SimpleNamespace(
-        model_path=str(model_dir),
+    target_model_config = _make_model_config(
+        model_dir,
         hf_text_config=SimpleNamespace(hidden_size=hidden_size),
     )
     if is_modelslim:
@@ -213,7 +230,7 @@ class TestNpuDFlashQuaRot(CustomTestCase):
             (draft_dir / "quant_model_description.json").write_text(
                 json.dumps({"is_rot_used": True}), encoding="utf-8"
             )
-            draft_cfg = SimpleNamespace(model_path=str(draft_dir))
+            draft_cfg = _make_model_config(draft_dir)
             self.assertIsNone(
                 build_dflash_quarot_config(
                     device="npu:0",
@@ -240,7 +257,7 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     mode="auto",
                     target_model_config=cfg2,
                     target_model=model2,
-                    draft_model_config=SimpleNamespace(model_path=str(draft_aligned_dir)),
+                    draft_model_config=_make_model_config(draft_aligned_dir),
                 )
             )
 
@@ -262,7 +279,7 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     mode="auto",
                     target_model_config=cfg2,
                     target_model=model2,
-                    draft_model_config=SimpleNamespace(model_path=str(draft_mismatch_dir)),
+                    draft_model_config=_make_model_config(draft_mismatch_dir),
                 )
 
             # Case 4d: resolve HF Hub draft model ID via snapshot_download(local_files_only=True)
@@ -276,8 +293,8 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                         mode="auto",
                         target_model_config=cfg2,
                         target_model=model2,
-                        draft_model_config=SimpleNamespace(
-                            model_path="org/rotated-draft-hub-id",
+                        draft_model_config=_make_model_config(
+                            "org/rotated-draft-hub-id",
                             revision="main",
                         ),
                     )
@@ -312,9 +329,7 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     mode="auto",
                     target_model_config=cfg2,
                     target_model=model2,
-                    draft_model_config=SimpleNamespace(
-                        model_path=str(draft_missing_rot_dir)
-                    ),
+                    draft_model_config=_make_model_config(draft_missing_rot_dir),
                 )
             )
 
@@ -378,8 +393,8 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     mode="auto",
                     target_model_config=target_cfg,
                     target_model=target_model,
-                    draft_model_config=SimpleNamespace(
-                        model_path=str(draft_inline_aligned),
+                    draft_model_config=_make_model_config(
+                        draft_inline_aligned,
                         quantization="modelslim",
                         hf_config=aligned_hf,
                     ),
@@ -399,8 +414,8 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     mode="auto",
                     target_model_config=target_cfg,
                     target_model=target_model,
-                    draft_model_config=SimpleNamespace(
-                        model_path=str(draft_inline_mismatch),
+                    draft_model_config=_make_model_config(
+                        draft_inline_mismatch,
                         quantization="modelslim",
                         hf_config=aligned_hf,
                     ),
@@ -416,8 +431,8 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     mode="auto",
                     target_model_config=target_cfg,
                     target_model=target_model,
-                    draft_model_config=SimpleNamespace(
-                        model_path=str(draft_inline_missing),
+                    draft_model_config=_make_model_config(
+                        draft_inline_missing,
                         quantization="modelslim",
                         hf_config=aligned_hf,
                     ),
@@ -444,8 +459,8 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     mode="auto",
                     target_model_config=target_cfg,
                     target_model=target_model,
-                    draft_model_config=SimpleNamespace(
-                        model_path=str(draft_stub_with_sidecar),
+                    draft_model_config=_make_model_config(
+                        draft_stub_with_sidecar,
                         quantization="modelslim",
                         hf_config=stub_hf,
                     ),
@@ -551,8 +566,8 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     }
                 },
             }
-            target_cfg = SimpleNamespace(
-                model_path="org/quarot-target-hub-id",
+            target_cfg = _make_model_config(
+                "org/quarot-target-hub-id",
                 revision="rev1",
                 hf_text_config=SimpleNamespace(hidden_size=16),
             )
@@ -738,8 +753,8 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                 str(remote_mismatch / "optional" / "quarot.safetensors"),
             )
 
-            hub_draft_cfg = SimpleNamespace(
-                model_path="org/cold-cache-draft", revision="rev-cold"
+            hub_draft_cfg = _make_model_config(
+                "org/cold-cache-draft", revision="rev-cold"
             )
 
             # 1. Cold-cache rotated & aligned Hub draft: first fetches
@@ -931,8 +946,8 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     }
                 },
             }
-            target_cfg = SimpleNamespace(
-                model_path="org/quarot-target-hub",
+            target_cfg = _make_model_config(
+                "org/quarot-target-hub",
                 revision="rev-t",
                 hf_text_config=SimpleNamespace(hidden_size=16),
             )
