@@ -1648,10 +1648,32 @@ def _get_chunked_prefill_embedding(
                 req_info,
                 owner_rid=req_info.owner,
             )
-            if frame_group_request is None:
-                full_path_requests.append(req_info)
-            else:
+            if frame_group_request is not None:
                 frame_group_requests.append(frame_group_request)
+                continue
+            last_item = embedding_items_per_req[-1]
+            prefix_covered = len(embedding_items_per_req) > 1 and all(
+                item.offsets[-1][1] < extend_prefix_len
+                for item in embedding_items_per_req[:-1]
+            )
+            # Prefix-covered items need no encoding, and the last item must
+            # not straddle the chunk start: the by-item path holds no rows
+            # before it. Otherwise the combined-key full path re-encodes the
+            # covered items whenever a new item is appended to the chat.
+            if prefix_covered and all(
+                start >= extend_prefix_len for start, _ in last_item.offsets
+            ):
+                chunk_slices = _get_chunked_embedding_by_item(
+                    data_embedding_func,
+                    [last_item],
+                    extend_prefix_len,
+                    extend_seq_len,
+                    device,
+                    owner=req_info.owner,
+                )
+                all_chunks.extend((i, chunk) for chunk in chunk_slices)
+            else:
+                full_path_requests.append(req_info)
 
     # Phase 1: batch encode all per-image cache misses in ONE ViT call
     hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor] = {}
