@@ -233,14 +233,24 @@ class DecodeKVCacheOffloadManager:
         if req.kv.req_pool_idx == -1 or len(req.output_ids) == 0:
             return False
 
+        # Prefill side offloads page-aligned origin_input_ids, decode side offloads the incremental part
+        origin_len = len(req.origin_input_ids)
+        total_len = origin_len + len(req.output_ids) - 1
+        prefill_offloaded_len = self._prefill_offloaded_len(req)
+        state = self.offloaded_state.get(req)
+        inc_len = state.inc_len if state is not None else 0
+        incremental_new = total_len - prefill_offloaded_len - inc_len
+        incremental_aligned_len = (
+            incremental_new // self.offload_stride * self.offload_stride
+        )
+
+        if incremental_aligned_len <= 0:
+            return False
+
         token_indices = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
         if token_indices.dim() == 0 or token_indices.numel() == 0:
             return False
 
-        # Prefill side offloads page-aligned origin_input_ids, decode side offloads the incremental part
-        all_tokens = req.origin_input_ids + req.output_ids[:-1]
-        prefill_offloaded_len = self._prefill_offloaded_len(req)
-        state = self.offloaded_state.get(req)
         if state is None:
             prefill_hashes = self._compute_prefix_hash(
                 req, req.origin_input_ids[:prefill_offloaded_len]
@@ -250,19 +260,17 @@ class DecodeKVCacheOffloadManager:
             )
             state = OffloadedState(last_hash=last_prefill_hash)
             self.offloaded_state[req] = state
-        incremental_total = len(all_tokens) - prefill_offloaded_len
-        incremental_new = incremental_total - state.inc_len
-        incremental_aligned_len = (
-            incremental_new // self.offload_stride * self.offload_stride
-        )
-
-        if incremental_aligned_len == 0:
-            return False
 
         # Extract incremental tokens and indices for the newly available chunk
-        start = prefill_offloaded_len + state.inc_len
+        start = prefill_offloaded_len + inc_len
         end = start + incremental_aligned_len
-        incremental_tokens = all_tokens[start:end]
+        if start >= origin_len:
+            incremental_tokens = req.output_ids[start - origin_len : end - origin_len]
+        else:
+            incremental_tokens = (
+                req.origin_input_ids[start:origin_len]
+                + req.output_ids[: end - origin_len]
+            )
         incremental_indices = token_indices[start:end].to(torch.int64)
         device_indices, pool_transfers = self._resolve_offload_transfers(
             incremental_indices
