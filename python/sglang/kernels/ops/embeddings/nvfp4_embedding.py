@@ -4,6 +4,11 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_from_byte,
+    fp8_loads_from_bytes,
+)
+
 
 @triton.jit
 def _decode_fp4_e2m1(code):
@@ -35,6 +40,7 @@ def _nvfp4_embedding_lookup_kernel(
     BLOCK_HALF: tl.constexpr,
     CHECK_BOUNDS: tl.constexpr,
     RAW_PTRS: tl.constexpr,
+    FP8_FROM_BYTES: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     col_block = tl.program_id(1)
@@ -52,7 +58,10 @@ def _nvfp4_embedding_lookup_kernel(
 
     if RAW_PTRS:
         w_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
-        s_ptr = scale_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
+        if FP8_FROM_BYTES:
+            s_ptr = scale_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+        else:
+            s_ptr = scale_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
     else:
         w_ptr = weight_ptr
         s_ptr = scale_ptr
@@ -64,11 +73,20 @@ def _nvfp4_embedding_lookup_kernel(
     ).to(tl.uint8)
 
     scale_offsets = half_offsets // HALF_GROUP_SIZE
-    block_scale = tl.load(
-        s_ptr + local_idx * scale_stride0 + scale_offsets,
-        mask=load_mask,
-        other=0.0,
-    ).to(tl.float32)
+    if FP8_FROM_BYTES:
+        block_scale = e4m3_from_byte(
+            tl.load(
+                s_ptr + local_idx * scale_stride0 + scale_offsets,
+                mask=load_mask,
+                other=0,
+            )
+        )
+    else:
+        block_scale = tl.load(
+            s_ptr + local_idx * scale_stride0 + scale_offsets,
+            mask=load_mask,
+            other=0.0,
+        ).to(tl.float32)
 
     global_scale = tl.load(scale_2_ptr).to(tl.float32)
     eff_scale = block_scale * global_scale
@@ -111,49 +129,27 @@ def nvfp4_embedding_lookup(
     output_dtype: torch.dtype = torch.bfloat16,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Gather packed NVFP4 embedding rows and dequantize on the fly.
+    """Fused NVFP4 embedding gather + dequantization.
 
-    Args:
-        weight: Packed E2M1 table of shape ``[vocab, hidden // 2]``, dtype ``uint8``.
-        weight_scale: Per-block FP8 E4M3 scales of shape ``[vocab, hidden // group_size]``.
-        weight_scale_2: Per-tensor FP32 global scale of shape ``[1]`` (or scalar).
-        input_ids: Row indices of arbitrary shape on CUDA.
-        group_size: Number of logical elements per FP8 block scale (must be even).
-        output_dtype: Output floating dtype (e.g. ``torch.bfloat16``).
-        out: Optional preallocated output tensor of shape ``(*input_ids.shape, hidden)``.
+    Parameters
+    ----------
+    weight : [vocab, hidden // 2] uint8 (even col in low nibble, odd col in high nibble)
+    weight_scale : [vocab, hidden // group_size] float8_e4m3fn
+    weight_scale_2 : scalar/[1] float32 global scale
+    input_ids : arbitrary-shape int32/int64 token ids on CUDA
+    group_size : even group size dividing hidden (typically 16)
+    output_dtype : output floating dtype (e.g. bfloat16, float16, float32)
+    out : optional preallocated contiguous output tensor of shape (*input_ids.shape, hidden).
     """
-    if group_size <= 0 or group_size % 2 != 0:
-        raise ValueError(
-            f"group_size must be a positive even integer, got {group_size}"
-        )
-    if weight.dtype != torch.uint8 or weight.ndim != 2:
-        raise ValueError(
-            f"Expected 2-D uint8 packed weight, got shape={tuple(weight.shape)} dtype={weight.dtype}"
-        )
-    if weight_scale.dtype != torch.float8_e4m3fn or weight_scale.ndim != 2:
-        raise ValueError(
-            f"Expected 2-D float8_e4m3fn weight_scale, got shape={tuple(weight_scale.shape)} dtype={weight_scale.dtype}"
-        )
     half_dim = weight.shape[1]
     hidden_dim = half_dim * 2
-    if hidden_dim % group_size != 0:
-        raise ValueError(
-            f"hidden_dim ({hidden_dim}) must be divisible by group_size ({group_size})"
-        )
-    if weight_scale.shape != (weight.shape[0], hidden_dim // group_size):
-        raise ValueError(
-            f"weight_scale shape {tuple(weight_scale.shape)} does not match "
-            f"expected {(weight.shape[0], hidden_dim // group_size)}"
-        )
-
     expected_shape = (*input_ids.shape, hidden_dim)
     if out is None:
         out = torch.empty(expected_shape, dtype=output_dtype, device=input_ids.device)
-    else:
-        if tuple(out.shape) != expected_shape:
-            raise ValueError(
-                f"out shape {tuple(out.shape)} does not match expected {expected_shape}"
-            )
+    elif tuple(out.shape) != expected_shape:
+        raise ValueError(
+            f"out shape {tuple(out.shape)} does not match expected {expected_shape}"
+        )
 
     flat_ids = input_ids.reshape(-1)
     n_rows = flat_ids.numel()
@@ -162,19 +158,23 @@ def nvfp4_embedding_lookup(
 
     if not flat_ids.is_contiguous():
         flat_ids = flat_ids.contiguous()
-    flat_out = out.reshape(n_rows, hidden_dim)
+    flat_out = out.view(n_rows, hidden_dim)
+    if flat_out.stride(1) != 1:
+        raise ValueError("out must be contiguous along the last dimension")
 
+    from_bytes = fp8_loads_from_bytes()
+    scale_arg = weight_scale.view(torch.uint8) if from_bytes else weight_scale
     block_half, num_warps = _select_block_half_and_warps(half_dim)
     grid = (n_rows, triton.cdiv(half_dim, block_half))
     _nvfp4_embedding_lookup_kernel[grid](
         weight,
-        weight_scale,
+        scale_arg,
         weight_scale_2,
         flat_ids,
         flat_out,
         half_dim=half_dim,
         weight_stride0=weight.stride(0),
-        scale_stride0=weight_scale.stride(0),
+        scale_stride0=scale_arg.stride(0),
         out_stride0=flat_out.stride(0),
         tp_vocab_start=0,
         tp_vocab_end=0,
@@ -182,6 +182,7 @@ def nvfp4_embedding_lookup(
         BLOCK_HALF=block_half,
         CHECK_BOUNDS=False,
         RAW_PTRS=False,
+        FP8_FROM_BYTES=from_bytes,
         num_warps=num_warps,
     )
     return out
@@ -199,16 +200,7 @@ def nvfp4_embedding_gather_pinned(
     tp_vocab_end: int,
     group_size: int = 16,
 ) -> torch.Tensor:
-    """Gather packed NVFP4 rows from a host/UVA table into ``out``, zeroing out-of-shard ids."""
-    if group_size <= 0 or group_size % 2 != 0:
-        raise ValueError(
-            f"group_size must be a positive even integer, got {group_size}"
-        )
-    if embedding_dim % group_size != 0:
-        raise ValueError(
-            f"embedding_dim ({embedding_dim}) must be divisible by group_size ({group_size})"
-        )
-
+    """Gather packed NVFP4 rows from a host/UVA table into out, zeroing out-of-shard ids."""
     flat_ids = ids.reshape(-1)
     n_rows = flat_ids.numel()
     if n_rows == 0:
@@ -218,7 +210,10 @@ def nvfp4_embedding_gather_pinned(
 
     half_dim = embedding_dim // 2
     scale_dim = embedding_dim // group_size
-    flat_out = out.reshape(n_rows, embedding_dim)
+    flat_out = out.view(n_rows, embedding_dim)
+    if flat_out.stride(1) != 1:
+        raise ValueError("out must be contiguous along the last dimension")
+
     block_half, num_warps = _select_block_half_and_warps(half_dim)
     grid = (n_rows, triton.cdiv(half_dim, block_half))
     _nvfp4_embedding_lookup_kernel[grid](
@@ -237,6 +232,7 @@ def nvfp4_embedding_gather_pinned(
         BLOCK_HALF=block_half,
         CHECK_BOUNDS=True,
         RAW_PTRS=True,
+        FP8_FROM_BYTES=fp8_loads_from_bytes(),
         num_warps=num_warps,
     )
     return out

@@ -13,6 +13,7 @@ import regex as re
 import torch
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.ops.embeddings.nvfp4_embedding import nvfp4_embedding_lookup
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import (
@@ -121,6 +122,7 @@ except ImportError:
 
 # Initialize logger for the module
 logger = logging.getLogger(__name__)
+_is_cuda = is_cuda()
 
 
 def _sglang_fp4_gemm_fake(
@@ -785,6 +787,10 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
     ):
         self.params_dtype = params_dtype
         group_size = self.quant_config.group_size
+        if group_size <= 0 or group_size % 2 != 0:
+            raise ValueError(
+                f"NVFP4 embedding needs a positive even group_size, got {group_size}."
+            )
         if input_size_per_partition % group_size != 0:
             raise ValueError(
                 f"NVFP4 embedding needs embedding_dim divisible by {group_size}, "
@@ -843,20 +849,7 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         group_size = self.quant_config.group_size
-        if (
-            is_cuda()
-            and input_.is_cuda
-            and layer.weight.is_cuda
-            and layer.weight_scale.is_cuda
-            and layer.weight_scale_2.is_cuda
-            and group_size % 2 == 0
-            and layer.weight.stride(1) == 1
-            and layer.weight_scale.stride(1) == 1
-        ):
-            from sglang.kernels.ops.embeddings.nvfp4_embedding import (
-                nvfp4_embedding_lookup,
-            )
-
+        if _is_cuda and input_.is_cuda:
             return nvfp4_embedding_lookup(
                 layer.weight,
                 layer.weight_scale,

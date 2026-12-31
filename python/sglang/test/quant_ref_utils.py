@@ -254,3 +254,27 @@ def quantize_nvfp4_per_token_ref(x: torch.Tensor, recipe=None):
         values.double() * decoded.double()[..., None] * s.double()[..., None, None]
     ).reshape(*lead, k)
     return data, sf_bytes, s, dequant, detail
+
+
+_REFERENCE_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def reference_dequant_nvfp4_embedding(
+    packed: torch.Tensor,
+    block_scale: torch.Tensor,
+    global_scale: float,
+    group_size: int = 16,
+) -> torch.Tensor:
+    """Per-element oracle for ModelOpt NVFP4 embeddings (linear block scale * global_scale)."""
+    rows, half = packed.shape
+    hidden = half * 2
+    out = torch.zeros(rows, hidden, dtype=torch.float32)
+    for r in range(rows):
+        for c in range(hidden):
+            byte = int(packed[r, c // 2])
+            code = (byte & 0x0F) if c % 2 == 0 else (byte >> 4)
+            magnitude = _REFERENCE_E2M1[code & 0x7]
+            value = -magnitude if code & 0x8 else magnitude
+            scale = float(block_scale[r, c // group_size]) * global_scale
+            out[r, c] = value * scale
+    return out
