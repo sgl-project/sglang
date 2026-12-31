@@ -1468,9 +1468,9 @@ class DeepseekSparseAttnBackend(
         ):
             raise ValueError(
                 "Triton with index_kpool > 1 is only validated for GLM-5.3 "
-                "on gfx950 with BF16 Q/KV, 8 or 16 query heads, zero-width "
-                "RoPE, 512-wide Q/KV/output, index_topk=2048, "
-                "and index_kpool=4; got "
+                "on gfx950 with BF16 queries, a BF16 or FP8 E4M3 KV cache, "
+                "8 or 16 query heads, zero-width RoPE, 512-wide "
+                "Q/KV/output, index_topk=2048, and index_kpool=4; got "
                 f"model_dtype={model_dtype}, "
                 f"kv_cache_dtype={self.kv_cache_dtype}, "
                 f"num_q_heads={self.num_q_heads}, "
