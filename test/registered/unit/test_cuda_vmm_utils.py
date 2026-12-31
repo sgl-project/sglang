@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -477,6 +478,72 @@ def test_register_graph_inputs_maps_each_allocation_once() -> None:
             check_drv(
                 drv.cuMemAddressFree(span_va, size * len(handles)), "cuMemAddressFree"
             )
+
+
+def test_dwdp_release_with_pending_gpu_work() -> None:
+    """Peer copies and their consumers must finish before DWDP unmaps the weights."""
+    from sglang.srt.layers.moe.dwdp.layout import (
+        DwdpExpertLayout,
+        build_layer_weight_specs,
+    )
+    from sglang.srt.layers.moe.dwdp.transport import DWDPTransport
+    from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
+    from sglang.srt.layers.moe.dwdp.weight_manager import DWDPWeightManager
+
+    group = _gloo_group()
+    rank, world = dist.get_rank(group), dist.get_world_size(group)
+    device_id = torch.cuda.current_device()
+    layout = DwdpExpertLayout(num_routed_experts=world, dwdp_size=world, dwdp_rank=rank)
+    # One page per expert keeps the peer slice entirely in the prefetch buffer.
+    page = cuda_vmm_utils.get_device_granularity(device_id)
+    shard = torch.full((1, page), rank + 1, dtype=torch.uint8, device="cuda")
+    params = {(0, "w"): shard}
+    specs = build_layer_weight_specs(params, num_routed_experts=world)
+    transport = DWDPTransport.create(
+        layer_weight_specs=specs,
+        local_params=params,
+        group=SimpleNamespace(cpu_group=group, device_group=group),
+        layout=layout,
+        device_id=device_id,
+    )
+    buffer = WeightBuffer.create(
+        layer_weight_specs=specs,
+        handles=transport.handle_set,
+        local_start=layout.local_expert_start,
+        local_end=layout.local_expert_end,
+        dwdp_size=world,
+        device_id=device_id,
+    )
+    manager = DWDPWeightManager(
+        weight_buffer=buffer,
+        peer_views=transport.peer_views,
+        peer_ranges=layout.peer_ranges,
+        moe_layer_indices=[0],
+        weight_names=["w"],
+        dwdp_rank=rank,
+        dwdp_size=world,
+        transport=transport,
+    )
+    weights = buffer.get_full_tensor(0, "w")
+    compute = torch.cuda.Stream()
+    with torch.cuda.stream(compute):
+        result = torch.empty_like(weights)
+    try:
+        with torch.cuda.stream(manager._copy_stream):
+            torch.cuda._sleep(20_000_000)
+        manager.prefetch_layer(0)
+        with torch.cuda.stream(compute):
+            manager.wait_prefetch(0)
+            torch.cuda._sleep(20_000_000)
+            result.copy_(weights)
+    finally:
+        manager.release()
+        handle = transport.handle_set.get_handle(0, "w")
+        check_drv(drv.cuMemRelease(handle), "cuMemRelease")
+
+    assert compute.query()
+    for peer in range(world):
+        assert (result[peer] == peer + 1).all()
 
 
 if __name__ == "__main__":

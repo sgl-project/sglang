@@ -10,12 +10,14 @@ from __future__ import annotations
 import hashlib
 import itertools
 import math
+import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.distributed.tensor import DTensor
 
@@ -27,6 +29,7 @@ from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
     can_use_silu_mul_mxfp8,
     silu_mul_mxfp8,
 )
+from sglang.kernels.ops.activation.swiglu_nvfp4 import try_silu_mul_nvfp4
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_SWIGLU,
     MINIMAX_H3_NORM_MODULATE,
@@ -335,6 +338,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "text_pos_info",
         "img_pos_for_infer_output_info",
         "local_embedding_layout",
+        "local_logits_layout",
         "packed_seq_params",
         "refiner_packed_seq_params",
         # pi-H3 DWD: also return the generated video rows' pixel-head features
@@ -520,6 +524,24 @@ def _modulate_rmsnorm_scale_shift(
                 x, norm.weight, shift, scale, indices, norm.eps
             )
     return _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype, runs=runs)
+
+
+def _accepts_nvfp4_swiglu(linear: nn.Module) -> bool:
+    if not isinstance(linear, RowParallelLinear) or isinstance(
+        linear.quant_method, UnquantizedLinearMethod
+    ):
+        return False
+    from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
+        NVFP4PerTokenLinearMethod,
+    )
+
+    # The fused producer implements FlashInfer's standard fast-math recipe.
+    return (
+        isinstance(linear.quant_method, NVFP4PerTokenLinearMethod)
+        and linear.nvfp4_online_quantized
+        and os.environ.get("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH") != "1"
+        and os.environ.get("FLASHINFER_NVFP4_4OVER6") != "1"
+    )
 
 
 def _accepts_mxfp8_input(linear: nn.Module) -> bool:
@@ -1808,6 +1830,7 @@ class MiniMaxH3Attention(nn.Module):
             extra_impl_args["quantize_before_a2a"] = config.get(
                 "quantize_before_a2a", False
             )
+            extra_impl_args["prepared_backend"] = config.get("prepared_backend", "nccl")
         self._attention_impl = impl_cls(
             num_heads=self.num_heads,
             head_size=self.head_dim,
@@ -1913,7 +1936,6 @@ class MiniMaxH3Attention(nn.Module):
         rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
         cu_seqlens: torch.Tensor,
         cu_seqlens_host: tuple[int, ...] | None,
-        max_seqlen: int,
     ) -> torch.Tensor:
         """Run MPS attention without materializing the full QKV activation.
 
@@ -2155,7 +2177,6 @@ class MiniMaxH3Attention(nn.Module):
                 rope_cache=rope_cache,
                 cu_seqlens=cu_seqlens,
                 cu_seqlens_host=cu_seqlens_host,
-                max_seqlen=max_seqlen,
             )
 
         total = x.shape[0]
@@ -2392,7 +2413,7 @@ class MiniMaxH3Attention(nn.Module):
             branch = live_packed_prompt.get()
             if cu_seqlens_host == () and branch is not None and branch.capture_varlen:
                 # The normal two capture-stream warmups initialize the same backend and workspace.
-                out = self._attention_impl.forward_varlen(
+                out = self._attention_impl.forward_padded_single_sequence(
                     q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
                 )
             else:
@@ -2480,6 +2501,13 @@ class MiniMaxH3MLP(nn.Module):
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
             return out
+        if _accepts_nvfp4_swiglu(self.fc2):
+            quantized = try_silu_mul_nvfp4(
+                hidden, self.fc2.input_global_scale_inv, self.fc2.weight_scale_2
+            )
+            if quantized is not None:
+                out, _ = self.fc2(quantized)
+                return out
         out, _ = self.fc2(self._activate(hidden))
         return out
 
@@ -3199,6 +3227,94 @@ def _reject_adaln_lora(names: list[str]) -> None:
         f"adaln_proj ({len(adaln_names)} name(s), e.g. {adaln_names[0]!r}); "
         "serve this adapter with resident AdaLN weights"
     )
+
+
+def _sp_gather_modality_logits(
+    local_logits: torch.Tensor,
+    pos: torch.Tensor,
+    plan: dict | None,
+    *,
+    sp_group,
+    sp_ws: int,
+    sp_rank: int,
+    seq_len: int,
+) -> torch.Tensor:
+    """Gather only the valid rows of one modality across SP ranks, restoring
+    exact ``pos`` order with bitwise parity to full-sequence all_gather +
+    index_select."""
+    width = local_logits.shape[-1]
+    device = local_logits.device
+    if plan is None:
+        # Fallback for direct callers that did not precompute a host layout.
+        gathered = sp_group.all_gather(local_logits, dim=0)
+        return gathered.index_select(0, pos.to(device))
+
+    total = plan["total"]
+    if total == 0:
+        return local_logits.new_empty((0, width))
+
+    single_owner = plan["single_owner"]
+    if single_owner is not None:
+        if sp_rank == single_owner:
+            sl = plan["my_local_slice"]
+            if sl is not None:
+                out = local_logits[sl[0] : sl[1]].contiguous()
+            else:
+                out = local_logits.index_select(0, plan["my_local_idx"]).contiguous()
+        else:
+            out = torch.empty((total, width), dtype=local_logits.dtype, device=device)
+        dist.broadcast(
+            out, src=sp_group.ranks[single_owner], group=sp_group.device_group
+        )
+        if not plan["is_identity_order"]:
+            restored = torch.empty_like(out)
+            restored.index_copy_(0, plan["out_order"], out)
+            return restored
+        return out
+
+    if not plan.get("pack_before_gather", True):
+        gathered = sp_group.all_gather(local_logits, dim=0)
+        g_slice = plan["global_slice"]
+        if g_slice is not None:
+            return gathered[g_slice[0] : g_slice[1]]
+        return gathered.index_select(0, pos.to(device))
+
+    # Pack only valid rows on this rank into a uniform padded send buffer,
+    # all-gather across SP ranks, then strip padding and restore exact order.
+    max_rows = plan["max_rows"]
+    my_count = plan["my_count"]
+    sl = plan["my_local_slice"]
+    if my_count == max_rows and sl is not None:
+        send_buf = local_logits[sl[0] : sl[1]].contiguous()
+    elif my_count == max_rows:
+        send_buf = local_logits.index_select(0, plan["my_local_idx"])
+    else:
+        send_buf = torch.empty(
+            (max_rows, width), dtype=local_logits.dtype, device=device
+        )
+        if my_count:
+            if sl is not None:
+                send_buf[:my_count].copy_(local_logits[sl[0] : sl[1]])
+            else:
+                send_buf[:my_count].copy_(
+                    local_logits.index_select(0, plan["my_local_idx"])
+                )
+    recv_buf = torch.empty(
+        (sp_ws * max_rows, width), dtype=local_logits.dtype, device=device
+    )
+    dist.all_gather_into_tensor(recv_buf, send_buf, group=sp_group.device_group)
+    counts = plan["per_rank_counts"]
+    parts = [
+        recv_buf[r * max_rows : r * max_rows + cnt]
+        for r, cnt in enumerate(counts)
+        if cnt
+    ]
+    packed_out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+    if not plan["is_identity_order"]:
+        restored = torch.empty_like(packed_out)
+        restored.index_copy_(0, plan["out_order"], packed_out)
+        return restored
+    return packed_out
 
 
 class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin):
@@ -4635,29 +4751,75 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 # condition rows have no frames to predict
                 live = update_mask.view(-1).to(device).bool()
                 dwd_features = dwd_features[live]
+        # Preserve the full-row output GEMM (and therefore its numerical
+        # contract), but transmit only live modality rows across SP ranks and
+        # defer TP column gathers until after dead text/padding rows are gone.
         if sp_ws > 1:
             from sglang.multimodal_gen.runtime.distributed.parallel_state import (
                 get_sp_group,
             )
 
-            video_width = video_logits.shape[-1]
-            logits = get_sp_group().all_gather(
-                torch.cat((video_logits, audio_logits), dim=-1), dim=0
-            )
-            video_logits, audio_logits = logits.split(
-                (video_width, logits.shape[-1] - video_width), dim=-1
-            )
+            sp_group = get_sp_group()
+            sp_rank = ring_rank * ulysses_ws + ulysses_rank
+            logits_layout = kwargs.get("local_logits_layout")
+            if (
+                logits_layout is not None
+                and logits_layout.get("seq_len") == seq_len
+                and logits_layout.get("world_size") == sp_ws
+                and logits_layout.get("rank") == sp_rank
+            ):
+                video_plan = logits_layout["video"]
+                audio_plan = logits_layout["audio"]
+            else:
+                from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
+                    _build_local_logits_layout,
+                )
 
-        # Preserve the full-row output GEMM (and therefore its numerical
-        # contract), but defer TP column gathers until after dead text/padding
-        # rows have been removed. For hybrid TP+Ulysses, the preceding SP row
-        # gather also carries only the TP-local output width.
-        video_logits = video_logits.index_select(0, infer_out_pos.to(device))
-        if self.arch.audio_enabled:
-            audio_logits = audio_logits.index_select(0, audio_pos.to(device))
+                if (
+                    not torch.compiler.is_compiling()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    built = _build_local_logits_layout(
+                        seq_len=seq_len,
+                        infer_out_pos=infer_out_pos.detach().cpu(),
+                        audio_pos=audio_pos.detach().cpu(),
+                        world_size=sp_ws,
+                        rank=sp_rank,
+                        device=device,
+                    )
+                    video_plan = built["video"] if built is not None else None
+                    audio_plan = built["audio"] if built is not None else None
+                else:
+                    video_plan = audio_plan = None
+
+            video_logits = _sp_gather_modality_logits(
+                video_logits,
+                infer_out_pos,
+                video_plan,
+                sp_group=sp_group,
+                sp_ws=sp_ws,
+                sp_rank=sp_rank,
+                seq_len=seq_len,
+            )
+            if self.arch.audio_enabled:
+                audio_logits = _sp_gather_modality_logits(
+                    audio_logits,
+                    audio_pos,
+                    audio_plan,
+                    sp_group=sp_group,
+                    sp_ws=sp_ws,
+                    sp_rank=sp_rank,
+                    seq_len=seq_len,
+                )
+            else:
+                audio_logits = video_logits.new_empty((0, self.arch.audio_latents_dim))
         else:
-            # No audio rows (checked above) and no audio head.
-            audio_logits = video_logits.new_empty((0, self.arch.audio_latents_dim))
+            video_logits = video_logits.index_select(0, infer_out_pos.to(device))
+            if self.arch.audio_enabled:
+                audio_logits = audio_logits.index_select(0, audio_pos.to(device))
+            else:
+                # No audio rows (checked above) and no audio head.
+                audio_logits = video_logits.new_empty((0, self.arch.audio_latents_dim))
         if get_tp_world_size() > 1:
             video_logits = tensor_model_parallel_all_gather(video_logits)
             if self.arch.audio_enabled:

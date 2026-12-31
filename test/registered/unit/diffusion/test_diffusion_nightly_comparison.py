@@ -96,13 +96,17 @@ class _FakeResponse:
         return self._payload
 
 
-def test_sglang_video_latency_includes_polling_and_download(monkeypatch):
+@pytest.mark.parametrize("task", ["text-to-video", "image-to-video"])
+def test_sglang_video_latency_includes_polling_and_download(monkeypatch, task):
+    """Video jobs reject image response formats and serve bytes via /content."""
     statuses = iter(["queued", "in_progress", "completed"])
     fetched = []
 
     class FakeRequests:
         @staticmethod
-        def post(url, json=None, timeout=None):
+        def post(url, *, json=None, data=None, files=None, timeout=None):
+            assert url == "http://host/v1/videos"
+            assert "response_format" not in (json if json is not None else data)
             return _FakeResponse({"id": "job-1"})
 
         @staticmethod
@@ -115,9 +119,17 @@ def test_sglang_video_latency_includes_polling_and_download(monkeypatch):
     sleeps = []
     monkeypatch.setattr(runner, "requests", FakeRequests)
     monkeypatch.setattr(runner.time, "sleep", sleeps.append)
-    case = {"model": "example/model", "prompt": "p", "width": 64, "height": 64}
+    monkeypatch.setattr(runner, "_cached_ref_image", b"ref")
+    case = {
+        "model": "example/model",
+        "prompt": "p",
+        "width": 64,
+        "height": 64,
+        "task": task,
+        "reference_image": task == "image-to-video",
+    }
 
-    latency = runner.send_video_request_sglang("http://host", case)
+    latency = runner.send_request("http://host", case)
 
     assert latency >= 0
     assert fetched[-1] == "http://host/v1/videos/job-1/content"

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import functools
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
@@ -22,9 +22,12 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
+    resolve_window_id_space,
+    resolve_window_kv_pool,
 )
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -46,7 +49,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
-from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv_cache_dtype import (
     FA4_SM90_FP8_KV_HEAD_DIMS,
     current_device_index,
@@ -76,8 +79,8 @@ from sglang.srt.utils import get_compiler_backend
 from sglang.srt.utils.device import get_device_capability
 
 if TYPE_CHECKING:
-    from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
@@ -125,6 +128,9 @@ def _mask_empty_dcp_decode_rows(
     o = torch.where(empty[:, None, None], 0.0, o)
     lse = torch.where(empty[:, None], -torch.inf, softmax_lse.T.contiguous())
     return o, lse
+
+
+logger = logging.getLogger(__name__)
 
 
 def _forward_splitkv_policy(
@@ -240,9 +246,60 @@ class FlashAttentionBackend(AttentionBackend):
     _draft_kv_ring: Optional[DFlashDraftKVRing] = None
     _ring_page_cols: Optional[torch.Tensor] = None
 
+    # The target's window pool/id space for a frozen-KV MTP draft that has none
+    # of its own; same __new__ stub reason as above.
+    _swa_kv_pool = None
+    _swa_space: Optional[IdSpace] = None
+
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
     supports_full_cuda_graph_chunked_prefix = True
+
+    def canary_physical_rows_refusal(
+        self, forward_mode: ForwardMode, *, sub_pool: str = IdSpaceKind.FULL
+    ) -> Optional[str]:
+        if (
+            self.use_mla
+            and self.page_size > 1
+            and forward_mode.is_extend_without_speculative()
+        ):
+            if self.fa_impl_ver == 4 and not get_platform().is_sm100_or_sm110:
+                return "paged FA4 MLA prefill requires SM100/SM110"
+            if (
+                not get_schedule().disable_chunked_prefix_cache
+                and self.mla_page_log is None
+            ):
+                return "paged MLA prefill requires a checked token gather"
+        return None
+
+    def gather_mla_pages(self, requests, starts, lengths, indptr, out):
+        """Check the actual MHA gather against the same table borrowed by the canary."""
+        from sglang.kernels.ops.kv_canary.page_gather import gather_mla_pages
+
+        gather_mla_pages(
+            self.req_to_token,
+            requests,
+            starts,
+            lengths,
+            indptr,
+            out,
+            self.forward_metadata.page_table,
+            self.page_size,
+            self.token_to_kv_pool.size + self.page_size,
+            self.mla_page_log,
+        )
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        meta = getattr(self, "forward_metadata", None)
+        if meta is None:
+            return None
+        if sub_pool == IdSpaceKind.SLIDING_WINDOW:
+            return PhysicalRows.table(
+                meta.swa_page_table, self.page_size, meta.swa_out_cache_loc
+            )
+        if sub_pool != IdSpaceKind.FULL:
+            return None
+        return PhysicalRows.table(meta.page_table, self.page_size)
 
     def __init__(
         self,
@@ -294,6 +351,12 @@ class FlashAttentionBackend(AttentionBackend):
         # seq_lens_cpu / seq_lens_sum D2H sync is ever needed.
         self.needs_cpu_seq_lens = False
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
+        canary = getattr(model_runner, "canary_manager", None)
+        self.mla_page_log = (
+            canary.violation_log
+            if self.use_mla and self.page_size > 1 and canary is not None
+            else None
+        )
         self.runner_ids = model_runner.runner_ids
         self.skip_prefill = skip_prefill
         self.attn_cp_size = get_parallel().attn_cp_size
@@ -302,9 +365,39 @@ class FlashAttentionBackend(AttentionBackend):
         # only; draft-side instances must not allocate it.
         self.is_draft_runner = model_runner.is_draft_worker
 
-        self.use_sliding_window_kv_pool = self.kv_layers.routes_to(
-            IdSpaceKind.SLIDING_WINDOW
+        # A frozen-KV MTP draft owns a flat pool but its window layers read the
+        # target's SWA sub-pool at forward time (target_kv_pool_view), so its
+        # window pool comes from the shared resolver, not from its own pool.
+        # Every other runner keeps routing from its own pool.
+        self._swa_kv_pool = None
+        self._swa_space: Optional[IdSpace] = None
+        own_window = self.kv_layers.routes_to(IdSpaceKind.SLIDING_WINDOW)
+        if (
+            not own_window
+            and model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_frozen_kv_mtp()
+        ):
+            self._swa_kv_pool = resolve_window_kv_pool(model_runner)
+            self._swa_space = resolve_window_id_space(model_runner, self._swa_kv_pool)
+        self.use_sliding_window_kv_pool = own_window or self._swa_kv_pool is not None
+        # Where full_to_swa_index_mapping lives, bound once: the resolved target
+        # pool for a frozen-KV MTP draft, else the runner's own pool.
+        self._swa_mapping_pool = (
+            self._swa_kv_pool
+            if self._swa_kv_pool is not None
+            else self.token_to_kv_pool
         )
+        if (
+            model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_frozen_kv_mtp()
+        ):
+            logger.info(
+                "FA frozen-KV MTP draft: use_sliding_window_kv_pool=%s "
+                "own_window=%s resolved_swa_pool=%s",
+                self.use_sliding_window_kv_pool,
+                own_window,
+                type(self._swa_kv_pool).__name__,
+            )
 
         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
         # begin_shard_extend builds the owner-major gather plan from host-side
@@ -542,6 +635,27 @@ class FlashAttentionBackend(AttentionBackend):
             return 4
         return self.fa_impl_ver
 
+    def fp8_query_dtype(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[torch.dtype]:
+        # Mirrors prepare_paged_mha_query's quantize_q for an FA3 layer. Decode
+        # only: a prefill CUDA graph captured on text is also replayed for image
+        # batches, which send every layer to FA4, and FA4 takes an unquantized
+        # 16-bit q there.
+        if (
+            not forward_batch.forward_mode.is_decode()
+            or self.kv_cache_dtype_str == "auto"
+            or self.kv_cache_is_mxfp8
+            # the RoPE q_out path writes e4m3 only; e5m2 keeps the cast here
+            or self.kv_cache_dtype != torch.float8_e4m3fn
+            or self._ver_for(layer) != 3
+            or layer.head_dim > 256
+            or layer.is_cross_attention
+            or get_spec().speculative_algorithm is not None
+        ):
+            return None
+        return self.kv_cache_dtype
+
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
     ) -> Optional[LocalAttentionMetadataBuilder]:
@@ -561,11 +675,7 @@ class FlashAttentionBackend(AttentionBackend):
             page_size=self.page_size,
             req_to_token_row_width=self.max_kv_len,
             device=self.device,
-            swa_translate=(
-                functools.partial(self.runner_ids.ids_in, IdSpaceKind.SLIDING_WINDOW)
-                if self.use_sliding_window_kv_pool
-                else None
-            ),
+            swa_translate=(self._swa_ids if self.use_sliding_window_kv_pool else None),
         )
 
     def _compute_scheduler_metadata(
@@ -797,7 +907,18 @@ class FlashAttentionBackend(AttentionBackend):
         # tables on the eager rebuild path.
         if not self.use_sliding_window_kv_pool or self.runner_ids.is_translating:
             return None
-        return self.token_to_kv_pool.full_to_swa_index_mapping
+        return self._swa_full_to_swa_index_mapping()
+
+    def _swa_ids(self, ids: torch.Tensor) -> torch.Tensor:
+        """``ids`` as the window sub-pool indexes them. A runner whose own
+        pool has no window sub-pool (a frozen-KV MTP draft) maps through the
+        resolved target pool's space."""
+        if self._swa_space is not None:
+            return self._swa_space.ids(ids)
+        return self.runner_ids.ids_in(IdSpaceKind.SLIDING_WINDOW, ids)
+
+    def _swa_full_to_swa_index_mapping(self) -> Optional[torch.Tensor]:
+        return getattr(self._swa_mapping_pool, "full_to_swa_index_mapping", None)
 
     def draft_extend_metadata_captured_in_graph(self) -> bool:
         # A translating backend rebuilds out of graph: the captured gather
@@ -806,7 +927,7 @@ class FlashAttentionBackend(AttentionBackend):
             return False
         return (
             not self.use_sliding_window_kv_pool
-            or self.token_to_kv_pool.full_to_swa_index_mapping is not None
+            or self._swa_full_to_swa_index_mapping() is not None
         )
 
     def init_forward_metadata_out_graph(
@@ -835,6 +956,9 @@ class FlashAttentionBackend(AttentionBackend):
     def _get_swa_write_locations(self, forward_batch: ForwardBatch):
         """This step's sliding-window write ids: the plan's, sliced per
         draft step the way `out_cache_loc` is."""
+        if self._swa_kv_pool is not None:
+            # No window write space (a frozen-KV MTP draft reads, never writes).
+            return None
         locations = self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
         if (
             locations is not None
@@ -857,6 +981,9 @@ class FlashAttentionBackend(AttentionBackend):
         """Refill the SWA write-target buffer (bound as a metadata view in
         _bind_metadata_buffers) from the live out_cache_loc before replay."""
         swa_out_cache_loc = self._get_swa_write_locations(forward_batch)
+        if swa_out_cache_loc is None:
+            # A frozen-KV MTP draft reads the target's window pool, never writes it.
+            return
         n = swa_out_cache_loc.shape[0]
         assert_buffer_fits(
             n,
@@ -1098,11 +1225,13 @@ class FlashAttentionBackend(AttentionBackend):
             if self.use_sliding_window_kv_pool:
                 # SWA block table: translate the page-start full slots to their
                 # SWA cache locations, then reduce to SWA page indices.
-                swa_starts = self.runner_ids.ids_in(
-                    IdSpaceKind.SLIDING_WINDOW, page_indices
-                )
+                swa_starts = self._swa_ids(page_indices)
                 m.swa_page_table[:, :max_seq_pages].copy_(swa_starts // self.page_size)
-        if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
+        if (
+            self.use_sliding_window_kv_pool
+            and forward_batch.out_cache_loc is not None
+            and self._swa_kv_pool is None
+        ):
             # SWA write targets for the new tokens (KVWriteLoc.window_locs), refilled
             # into the pointer-stable buffer and bound as a [:num_tokens] view.
             num_out = forward_batch.out_cache_loc.shape[0]
@@ -1770,9 +1899,7 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.swa_out_cache_loc = swa_out_cache_loc
         elif self.use_sliding_window_kv_pool:
             # FA3 requires an int32 page_table.
-            metadata.swa_page_table = self.runner_ids.ids_in(
-                IdSpaceKind.SLIDING_WINDOW, metadata.page_table
-            ).to(torch.int32)
+            metadata.swa_page_table = self._swa_ids(metadata.page_table).to(torch.int32)
             metadata.swa_out_cache_loc = swa_out_cache_loc
 
         # Logical-page KV sharding: capture the batch's gather plan and swap the
@@ -2234,10 +2361,7 @@ class FlashAttentionBackend(AttentionBackend):
                 else:
                     # page_table holds page ids; translate their first token slots.
                     page_table = (
-                        self.runner_ids.ids_in(
-                            IdSpaceKind.SLIDING_WINDOW,
-                            metadata.page_table * self.page_size,
-                        )
+                        self._swa_ids(metadata.page_table * self.page_size)
                         // self.page_size
                     ).to(torch.int32)
             cu_seqlens_q = metadata.cu_seqlens_q
@@ -2992,10 +3116,7 @@ class FlashAttentionBackend(AttentionBackend):
                         page_table = metadata.swa_page_table
                     else:
                         page_table = (
-                            self.runner_ids.ids_in(
-                                IdSpaceKind.SLIDING_WINDOW,
-                                metadata.page_table * self.page_size,
-                            )
+                            self._swa_ids(metadata.page_table * self.page_size)
                             // self.page_size
                         ).to(torch.int32)
                 cache_seqlens = metadata.cache_seqlens_int32
@@ -3763,7 +3884,7 @@ class FlashAttentionBackend(AttentionBackend):
             self.page_size,
             metadata.swa_page_table,
             full_to_swa_index_mapping=(
-                self.token_to_kv_pool.full_to_swa_index_mapping
+                self._swa_full_to_swa_index_mapping()
                 if self.use_sliding_window_kv_pool
                 and not self.runner_ids.is_translating
                 else None
@@ -4096,9 +4217,7 @@ class FlashAttentionBackend(AttentionBackend):
                     self.use_sliding_window_kv_pool
                     and metadata.swa_page_table is not None
                 ):
-                    swa_page_indices = self.runner_ids.ids_in(
-                        IdSpaceKind.SLIDING_WINDOW, page_indices
-                    )
+                    swa_page_indices = self._swa_ids(page_indices)
                     metadata.swa_page_table[:, :max_seq_pages].copy_(
                         swa_page_indices // self.page_size
                     )
@@ -4194,12 +4313,8 @@ class FlashAttentionBackend(AttentionBackend):
         page_table_a = metadata.page_table
         page_table_b = metadata_expand.page_table
         if self.use_sliding_window_kv_pool:
-            page_table_a = self.runner_ids.ids_in(
-                IdSpaceKind.SLIDING_WINDOW, page_table_a
-            ).to(torch.int32)
-            page_table_b = self.runner_ids.ids_in(
-                IdSpaceKind.SLIDING_WINDOW, page_table_b
-            ).to(torch.int32)
+            page_table_a = self._swa_ids(page_table_a).to(torch.int32)
+            page_table_b = self._swa_ids(page_table_b).to(torch.int32)
 
         prepare_swa_spec_page_table_triton(
             page_table,

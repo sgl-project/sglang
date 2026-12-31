@@ -81,6 +81,7 @@ const CORE: &[(&str, Zero)] = &[
     ("recent_cache_hit_rate", Zero::Float),
     ("utilization", Zero::Float),
     ("total_prefill_uncached_tokens", Zero::Int),
+    ("total_prefill_attention_pairs", Zero::Int),
     ("total_prefill_busy_us", Zero::Int),
     ("total_received_reqs", Zero::Int),
     ("total_received_tokens", Zero::Int),
@@ -95,6 +96,7 @@ const CORE: &[(&str, Zero)] = &[
     ("total_prefetch_busy_us", Zero::Int),
     ("total_prefetch_reqs", Zero::Int),
     ("decode_moments", Zero::Null),
+    ("decode_moments_gang", Zero::Null),
 ];
 
 /// One optional sub-struct of `LoadSnapshot`, encoded as a positional array.

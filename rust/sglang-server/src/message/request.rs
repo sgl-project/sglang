@@ -22,7 +22,7 @@ use crate::tokenizer_manager::channel::Unpushed;
 use crate::utils::fsm::RequestState;
 use crate::utils::{environ::env_i64, error::Error};
 use sglang_api_types::api::v1 as api_v1;
-use sglang_processor::dynamo_renderer::RenderedPrompt;
+pub use sglang_processor::PreparedChat as RenderedChat;
 
 /// Hard cap on how many scheduler requests one `/generate` HTTP call may expand
 /// into. Every column below is allocated per item before anything is dispatched,
@@ -598,6 +598,7 @@ pub fn into_requests(
                 rid,
                 text,
                 chat_prompt: None,
+                chat_prompt_ids: None,
                 input_ids,
                 sampling_params,
                 // The decoded request no longer shows which keys the client sent;
@@ -809,40 +810,6 @@ pub enum TokenizeInput {
     Chat(Box<RenderedChat>),
 }
 
-/// A rendered chat prompt and the `continue_final_message` text after it.
-#[derive(Debug, Clone)]
-pub struct RenderedChat {
-    pub prompt: RenderedPrompt,
-    pub continuation: String,
-    /// The ids a formatter that encodes its own prompts returned: DeepSeek-V4
-    /// and V4.1 through deepseek-recipe (`ChatFormatter::encode_request`).
-    pub ids: Option<Vec<u32>>,
-}
-
-impl RenderedChat {
-    /// Python's chat encode, through the processor's tokenizer.
-    pub fn encode(
-        &self,
-        tokenizer: &dyn sglang_processor::TextTokenizer,
-    ) -> Result<Vec<i32>, sglang_processor::ProcessorError> {
-        if let Some(ids) = &self.ids {
-            return Ok(ids.iter().map(|&id| id as i32).collect());
-        }
-        let segments = self.prompt.encode_segments().unwrap_or_else(|| {
-            vec![sglang_processor::dynamo_tokenizers::EncodeSegment::new(
-                self.prompt.as_str(),
-                true,
-            )]
-        });
-        tokenizer.encode_chat(&segments, &self.continuation)
-    }
-
-    #[cfg(test)]
-    pub fn into_text(self) -> String {
-        self.prompt.into_text() + &self.continuation
-    }
-}
-
 /// A single in-flight generation request (one item after adapter fan-out),
 /// serialized to the scheduler wire once tokenized (see `to_header_msgpack`). Not a
 /// wire type — built by the API adapters, never (de)serialized; `input_ids` is
@@ -868,6 +835,9 @@ pub struct GenerateRequest {
     pub text: Option<String>,
     /// A rendered chat prompt the Tokenizer stage encodes in place of `text`.
     pub chat_prompt: Option<Box<RenderedChat>>,
+    /// Set when a dump keeps the request: where the Tokenizer stage leaves the
+    /// ids it encoded `chat_prompt` to.
+    pub chat_prompt_ids: Option<PromptTokenIdsSlot>,
     /// Client-supplied token ids, or filled by the Tokenizer stage.
     pub input_ids: Option<TokenIds>,
     /// Sampling params (defaults when the client sent none, as in Python);
@@ -1465,9 +1435,11 @@ fn flatten_column<T>(column: Vec<Option<Option<T>>>) -> Vec<Option<T>> {
 
 /// Reject `n` copies of one prompt (chat's `n` choices) before they are
 /// cloned: the batch cap, and the clone budget a broadcast is held to for its
-/// `ids` plus the list `fields` copied with them.
+/// `ids` (sized by `id_elem_size` bytes per element) plus the list `fields`
+/// copied with them.
 pub(crate) fn check_prompt_copies(
     ids: usize,
+    id_elem_size: usize,
     fields: &[&serde_json::Value],
     n: usize,
 ) -> Result<(), Error> {
@@ -1484,7 +1456,7 @@ pub(crate) fn check_prompt_copies(
         .map(|field| serde_json::to_vec(field).map_or(0, |json| json.len()))
         .sum();
     let per_clone = ids
-        .saturating_mul(size_of::<serde_json::Value>())
+        .saturating_mul(id_elem_size)
         .saturating_add(fields.saturating_mul(JSON_TO_HEAP_FACTOR));
     check_broadcast_budget(per_clone, n, "prompt")
 }

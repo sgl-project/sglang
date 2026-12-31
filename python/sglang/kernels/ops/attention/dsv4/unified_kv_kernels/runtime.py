@@ -229,13 +229,12 @@ def _dev_key(device) -> int:
 
 def prepare_fp8_hca_persist(device, num_heads: int) -> bool:
     """Allocate this device's persistent-decode workspace (~64 MiB) when the
-    switch is on and the kernel can serve this rank. Call outside capture,
+    kernel can serve this rank. Call outside capture,
     before warmup; idempotent. One workspace per device is enough because
     every decode layer runs on the forward's compute stream in order."""
-    from sglang.srt.environ import envs
     from sglang.srt.utils import is_gfx95_supported
 
-    if not envs.SGLANG_DSV4_FP8_HCA_PERSIST.get() or num_heads != HCA_PS_HEADS:
+    if num_heads != HCA_PS_HEADS:
         return False
     if not is_gfx95_supported():
         return False
@@ -269,7 +268,6 @@ def fp8_hca_persist_wanted(
         and v_head_dim == 512
         and max_seqlen_q == 1
         and per_token
-        and envs.SGLANG_DSV4_FP8_HCA_PERSIST.get()
         and envs.SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS.get() <= T <= HCA_PS_MAX_ROWS
     ):
         return False
@@ -318,14 +316,12 @@ _FLYDSL_V4_DECODE_SOURCES = ("auto", "aiter", "intree")
 def _flydsl_v4_decode():
     """The FlyDSL v4 nm decode API (ROCm/aiter#5882) or None (asm kernel).
 
-    SGLANG_DSV4_FLYDSL_DECODE=0 forces None. SGLANG_DSV4_FLYDSL_DECODE_SOURCE:
+    SGLANG_DSV4_FLYDSL_DECODE_SOURCE:
     auto (default) takes aiter.ops.flydsl when the installed aiter ships it, else
     sglang's in-tree copy (flydsl_v4nm); aiter / intree take only that one.
     """
     from sglang.srt.environ import envs
 
-    if not envs.SGLANG_DSV4_FLYDSL_DECODE.get():
-        return None
     source = envs.SGLANG_DSV4_FLYDSL_DECODE_SOURCE.get()
     if source not in _FLYDSL_V4_DECODE_SOURCES:
         raise ValueError(
@@ -337,7 +333,7 @@ def _flydsl_v4_decode():
         try:
             from aiter.ops import flydsl as fly
 
-            fly.flydsl_mla_v4_decode_supported  # resolves the lazy import
+            _ = fly.flydsl_mla_v4_decode_supported  # resolves the lazy import
             origin = "aiter.ops.flydsl"
         except (ImportError, AttributeError):
             fly = None
@@ -419,11 +415,9 @@ def decode_fp8_2buff(
     """Decode over the two-pool fp8 unified_kv, through aiter's FlyDSL v4 nm
     decode (split merge in the same launch) where available, else the asm kernel.
 
-    On the asm kernel, with ``SGLANG_DSV4_FP8_HCA_PERSIST`` the HCA stream
-    (H128, one q row per sequence) takes the persistent kernel, and with
-    ``SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL`` plus ``kv_len_hint`` (the longest
-    KV a row of this stream can see, fixed per server) the split count comes
-    from aiter's latency model with a constant ``split_indptr``.
+    On gfx950 the HCA stream can use persistent asm for 128 heads and one
+    query per sequence. Otherwise, when available, the server's KV length
+    hint selects a constant split plan from AITER's latency model.
 
     Q arrives in the same packed form as the pool rows (nope fp8 + duplicated
     e8m0 tile scales) with its rope half beside it in bf16, which is why this
@@ -506,12 +500,9 @@ def decode_fp8_2buff(
             )
         split_indptr = None
         if num_kv_splits is None and kv_len_hint is not None:
-            from sglang.srt.environ import envs
-
-            if envs.SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL.get():
-                plan = fp8_decode_split_plan(n_seq, H, kv_len_hint, q.device)
-                if plan is not None:
-                    num_kv_splits, split_indptr = plan
+            plan = fp8_decode_split_plan(n_seq, H, kv_len_hint, q.device)
+            if plan is not None:
+                num_kv_splits, split_indptr = plan
         # Left None, the wrapper's occupancy heuristic picks it, folds the
         # cross-split merge back into `out`, and leaves the final bf16 there
         # whether or not it split. Pinning it to 1 costs 6.9x at bs=1 kv=2048.
@@ -695,11 +686,14 @@ def _prefill_lengths_kernel(
     positions_ptr,  # [T] int
     chunk_start_ptr,  # [T] int
     page_idx_ptr,  # [T, Wc] int (front-packed, -1 padded)
+    topk_len_ptr,  # [T] int, compressed slot count when the tail is filled later
     prefix_len_ptr,  # [T] int32 out
     extend_len_ptr,  # [T] int32 out
+    prefix_swa_len_ptr,  # [T] int32 out, written with HAS_TOPK_LEN
     win: tl.constexpr,
     Wc: tl.constexpr,
     HAS_COMPRESS: tl.constexpr,
+    HAS_TOPK_LEN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Per token: write extend/prefix segment lengths"""
@@ -711,7 +705,11 @@ def _prefill_lengths_kernel(
     extend_count = tl.minimum(tpic + 1, win)
     prefix_swa_count = tl.minimum(tl.maximum(cstart - swa_low, 0), win)
     tl.store(extend_len_ptr + t, extend_count)
-    if HAS_COMPRESS:
+    if HAS_TOPK_LEN:
+        nc = tl.load(topk_len_ptr + t).to(tl.int32)
+        tl.store(prefix_swa_len_ptr + t, prefix_swa_count)
+        tl.store(prefix_len_ptr + t, prefix_swa_count + nc)
+    elif HAS_COMPRESS:
         nc = 0
         for off in tl.range(0, Wc, BLOCK):
             j = off + tl.arange(0, BLOCK)
@@ -796,42 +794,64 @@ def build_prefill_indices(
     ring_stride: int,  # SWA ring per-slot stride / modulo (win_with_spec)
     swa_pages: int,
     c128_page_indices: Optional[torch.Tensor],
-    c4_sparse_page_indices: Optional[torch.Tensor],
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build ragged prefill indices: prefix (SWA ring + swa_pages + compressed) into unified_kv + extend into current-chunk kv; returns (prefix_indices, prefix_indptr, extend_indices, extend_indptr)."""
+    c4_sparse_page_indices: Optional[torch.Tensor] = None,
+    c4_topk_lengths: Optional[torch.Tensor] = None,  # [T] int32 top-k slots per token
+    c4_topk_width: int = 0,
+) -> Tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]
+]:
+    """Build ragged prefill indices: prefix (SWA ring + swa_pages + compressed) into unified_kv + extend into current-chunk kv; returns (prefix_indices, prefix_indptr, extend_indices, extend_indptr, prefix_swa_len).
+
+    Ratio 4 with c4_topk_lengths sizes each prefix segment by it and leaves its
+    compressed tail unwritten: the top-k slots differ per layer and go in at
+    prefix_swa_len with fill_compress_tail. Otherwise prefix_swa_len is None."""
     device = state_slot.device
     T = state_slot.shape[0]
     assert positions.is_contiguous() and chunk_start.is_contiguous()
     assert cu_q.is_contiguous() and state_slot.is_contiguous()
 
+    page_idx = None
+    topk_len = None
     if compress_ratio == 0:
-        page_idx = None
+        Wc = 0
     elif compress_ratio == 128:
         assert c128_page_indices is not None
         page_idx = c128_page_indices[:T]
+        assert page_idx.is_contiguous()
+        Wc = page_idx.shape[1]
+    elif compress_ratio == 4 and c4_topk_lengths is not None:
+        assert c4_topk_width > 0
+        topk_len = c4_topk_lengths[:T]
+        assert topk_len.is_contiguous()
+        Wc = c4_topk_width
     elif compress_ratio == 4:
         assert c4_sparse_page_indices is not None
         page_idx = c4_sparse_page_indices[:T]
+        assert page_idx.is_contiguous()
+        Wc = page_idx.shape[1]
     else:
         raise ValueError(f"bad compress_ratio {compress_ratio}")
 
     has_compress = page_idx is not None
-    if has_compress:
-        assert page_idx.is_contiguous()
-    Wc = page_idx.shape[1] if has_compress else 0
-
+    has_topk_len = topk_len is not None
     block = min(1024, triton.next_power_of_2(max(win, Wc, 1)))
     prefix_len = torch.empty(T, dtype=torch.int32, device=device)
     extend_len = torch.empty(T, dtype=torch.int32, device=device)
+    prefix_swa_len = (
+        torch.empty(T, dtype=torch.int32, device=device) if has_topk_len else None
+    )
     _prefill_lengths_kernel[(T,)](
         positions,
         chunk_start,
-        page_idx if has_compress else positions,  # dummy ptr when no compress
+        page_idx if has_compress else positions,  # dummy ptrs when unused
+        topk_len if has_topk_len else positions,
         prefix_len,
         extend_len,
+        prefix_swa_len if has_topk_len else prefix_len,
         win=win,
         Wc=Wc if has_compress else 1,
         HAS_COMPRESS=has_compress,
+        HAS_TOPK_LEN=has_topk_len,
         BLOCK=block,
         num_warps=4,
     )
@@ -859,7 +879,13 @@ def build_prefill_indices(
         BLOCK=block,
         num_warps=4,
     )
-    return kv_indices_prefix, kv_indptr_prefix, kv_indices_extend, kv_indptr_extend
+    return (
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        kv_indices_extend,
+        kv_indptr_extend,
+        prefix_swa_len,
+    )
 
 
 def prefill_fp8_2buff(

@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.overrides import (
     _page_size_default,
     _pipeline_parallel_overlap_disable,
     _sampling_backend_default,
+    _shortest_prefill_age_cap_default,
     declare_resolution,
     run_post_process_pass,
 )
@@ -130,6 +131,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_prefill_cp_platform, server_args)
     run_hook(handle_hardware_runtime_validation, server_args)
+    # Model-independent: reads only the schedule, pipeline and dLLM flags.
+    run_post_process_pass(server_args, _shortest_prefill_age_cap_default)
     if cfg.model_path.lower() in ["none", "dummy"]:
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 
@@ -365,6 +368,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         validate_deepep_v2_dispatch_token_budget,
         validate_deepep_v2_speculative_draft,
         validate_flashinfer_a2a_token_budget,
+        validate_mlu_cnclep_prefill,
     )
 
     run_hook(handle_moe_kernel_config, server_args)
@@ -375,7 +379,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_shared_experts_dwdp, server_args)
     run_hook(handle_eplb_and_dispatch, server_args)
     run_hook(handle_expert_distribution_metrics, server_args)
-    run_hook(handle_elastic_ep, server_args)
     run_hook(validate_experimental_sgl_marlin, server_args)
 
     run_post_process_pass(server_args, _pipeline_parallel_overlap_disable)
@@ -456,6 +459,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
     run_hook(validate_oot_megakernel, server_args)
+    run_hook(validate_mlu_cnclep_prefill, server_args)
+
+    # Elastic live serving depends on the final graph and overlap settings.
+    run_hook(handle_elastic_ep, server_args)
 
     # Reads the final speculative, overlap, offload and parallel settings.
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop

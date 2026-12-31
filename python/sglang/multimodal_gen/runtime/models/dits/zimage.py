@@ -5,6 +5,9 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
+from sglang.kernels.ops.diffusion.layout.head_group_copy_triton import (
+    contiguous_strided_rows,
+)
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
 from sglang.multimodal_gen.runtime.distributed import (
@@ -62,6 +65,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.utils import is_device_stream_capturing
 
 try:
     from nunchaku.models.attention import NunchakuFeedForward  # type: ignore[import]
@@ -303,34 +307,6 @@ class FeedForward(nn.Module):
         return out
 
 
-class ZImageHeadPaddingWorkspace:
-    """Zero-padded Q/K/V buffers shared by attention layers that run in sequence.
-
-    A padded buffer is only read by the Ulysses all-to-all of the layer that
-    filled it, so the next layer can overwrite it.
-    """
-
-    def __init__(self) -> None:
-        self._buffers: list[torch.Tensor | None] = [None, None, None]
-
-    def pad(self, tensor: torch.Tensor, *, slot: int, pad_heads: int) -> torch.Tensor:
-        shape = (*tensor.shape[:2], tensor.shape[2] + pad_heads, tensor.shape[3])
-        buffer = self._buffers[slot]
-        if (
-            buffer is None
-            or buffer.shape != shape
-            or buffer.dtype != tensor.dtype
-            or buffer.device != tensor.device
-        ):
-            buffer = tensor.new_zeros(shape)
-            self._buffers[slot] = buffer
-        buffer[:, :, : tensor.shape[2]].copy_(tensor)
-        return buffer
-
-    def release(self) -> None:
-        self._buffers = [None, None, None]
-
-
 class ZImageAttention(nn.Module):
     def __init__(
         self,
@@ -349,7 +325,6 @@ class ZImageAttention(nn.Module):
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.qk_norm = qk_norm
-        self._head_padding_workspace = ZImageHeadPaddingWorkspace()
         self.enable_zimage_qk_fusion = (
             quant_config is None and norm_cls is ZImageRMSNorm
         )
@@ -430,6 +405,14 @@ class ZImageAttention(nn.Module):
             dropout_rate=0,
             softmax_scale=None,
             causal=False,
+            capture_dense_attention=(
+                "cudnn"
+                if _is_cuda
+                and quant_config is None
+                and current_platform.get_device_capability() == (10, 3)
+                and get_world_size() == 1
+                else False
+            ),
         )
 
         self.rotary_emb = RotaryEmbedding(
@@ -438,19 +421,6 @@ class ZImageAttention(nn.Module):
             is_neox_style=False,
             use_precomputed_cache=False,
         )
-
-    def _pad_heads(
-        self, tensor: torch.Tensor, *, slot: int, pad_heads: int, reuse: bool
-    ) -> torch.Tensor:
-        if not reuse:
-            return torch.cat(
-                [
-                    tensor,
-                    tensor.new_zeros((*tensor.shape[:2], pad_heads, tensor.shape[3])),
-                ],
-                dim=2,
-            )
-        return self._head_padding_workspace.pad(tensor, slot=slot, pad_heads=pad_heads)
 
     def forward(
         self,
@@ -500,10 +470,10 @@ class ZImageAttention(nn.Module):
                 dim=-1,
             )
             if not try_native_qk_norm:
-                q = q.contiguous()
-                k = k.contiguous()
+                q = contiguous_strided_rows(q)
+                k = contiguous_strided_rows(k)
             if not keep_strided_v:
-                v = v.contiguous()
+                v = contiguous_strided_rows(v)
         else:
             q, _ = self.to_q(hidden_states)
             k, _ = self.to_k(hidden_states)
@@ -590,32 +560,6 @@ class ZImageAttention(nn.Module):
                     positions=rope_positions,
                 )
 
-        pad_heads = 0
-        # Only the Ulysses exchange splits the heads over the ranks. Layers that
-        # bypass it, and the K/V gather exchange, keep every head local and
-        # accept a head count that does not divide the degree.
-        if self.attn.sp_attention_mode == "ulysses" and not (
-            skip_sequence_parallel_override or self.attn.skip_sequence_parallel
-        ):
-            pad_heads = -q.shape[2] % get_ulysses_parallel_world_size()
-        if pad_heads:
-            if q.shape[2] != k.shape[2]:
-                raise ValueError(
-                    "Ulysses head padding requires matching Q and KV heads"
-                )
-            reuse_padding = (
-                not torch.is_grad_enabled()
-                and not torch.compiler.is_compiling()
-                and not is_in_breakable_cuda_graph()
-                and not torch.cuda.is_current_stream_capturing()
-            )
-            q, k, v = (
-                self._pad_heads(
-                    tensor, slot=slot, pad_heads=pad_heads, reuse=reuse_padding
-                )
-                for slot, tensor in enumerate((q, k, v))
-            )
-
         hidden_states = self.attn(
             q,
             k,
@@ -626,8 +570,6 @@ class ZImageAttention(nn.Module):
             num_replicated_suffix=num_replicated_suffix,
             skip_sequence_parallel_override=skip_sequence_parallel_override,
         )
-        if pad_heads:
-            hidden_states = hidden_states[:, :, :-pad_heads, :]
         hidden_states = hidden_states.flatten(2)
         if not project_out:
             return hidden_states
@@ -1100,25 +1042,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         # (image cos/sin, caption cos/sin) -> their [image, caption] concatenation
         self._unified_freqs_cis: tuple | None = None
         self._sharded_unified_freqs: tuple | None = None
-        self._share_head_padding_workspaces()
         self.layer_names = ["layers"]
-
-    def _share_head_padding_workspaces(self) -> None:
-        # One workspace per stack, because the two stacks attend over different
-        # sequence lengths and would otherwise reallocate on every step.
-        self._head_padding_workspaces = (
-            ZImageHeadPaddingWorkspace(),
-            ZImageHeadPaddingWorkspace(),
-        )
-        for workspace, blocks in zip(
-            self._head_padding_workspaces, (self.noise_refiner, self.layers)
-        ):
-            for block in blocks:
-                block.attention._head_padding_workspace = workspace
-
-    def release_workspaces(self) -> None:
-        for workspace in self._head_padding_workspaces:
-            workspace.release()
 
     def unpatchify(
         self, x: List[torch.Tensor], size: List[Tuple], patch_size, f_patch_size
@@ -1874,7 +1798,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
             or is_in_breakable_cuda_graph()
-            or torch.cuda.is_current_stream_capturing()
+            or is_device_stream_capturing(x[0].device)
             or kwargs.get("_use_caption_valid_mask", False)
         ):
             raise ValueError("Unpadded SP requires dense eager Ulysses inference")
@@ -2009,7 +1933,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and not is_in_breakable_cuda_graph()
-            and not torch.cuda.is_current_stream_capturing()
+            and not is_device_stream_capturing(x.device)
         )
         image_local_len = x.shape[1]
         if not shard_unified:

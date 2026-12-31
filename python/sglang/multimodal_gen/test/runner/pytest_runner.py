@@ -87,15 +87,15 @@ def parse_junit_xml_for_case_results(xml_path: str) -> dict[str, str]:
     root = tree.getroot()
 
     for testcase in root.iter("testcase"):
-        if testcase.find("skipped") is not None:
-            continue
-
         name = testcase.get("name", "")
         if "[" not in name or "]" not in name:
             continue
 
         case_id = name[name.index("[") + 1 : name.index("]")]
-        if testcase.find("failure") is not None:
+        # Coverage counts a skipped case as accounted for, not as missing.
+        if testcase.find("skipped") is not None:
+            case_results[case_id] = "skip"
+        elif testcase.find("failure") is not None:
             case_results[case_id] = "fail"
         elif testcase.find("error") is not None:
             case_results[case_id] = "error"
@@ -328,6 +328,7 @@ def run_pytest(
     exitfirst: bool = False,
     failure_summary: list[str] | None = None,
     env: dict[str, str] | None = None,
+    faulthandler_timeout: int | None = None,
 ) -> tuple[int, list[str], dict[str, str]]:
     if not files:
         print("No files to run.")
@@ -347,6 +348,9 @@ def run_pytest(
     ]
     if exitfirst:
         base_cmd.append("-x")
+    if faulthandler_timeout:
+        # print every thread's stack if one test runs longer; the test keeps running
+        base_cmd.extend(["-o", f"faulthandler_timeout={faulthandler_timeout}"])
     if junit_xml_path:
         base_cmd.extend(["--junit-xml", junit_xml_path])
     if filter_expr:
