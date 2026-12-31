@@ -1,4 +1,3 @@
-from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -237,87 +236,18 @@ def _finalize_topk_npu(
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)
 
 
-# DeepGEMM-Ascend layout::kNumMaxTokens is independent of workspace capacity.
-_MEGA_GATE_MAX_TOKENS = 1 << 20
-
-
-@lru_cache(maxsize=1)
-def supports_mega_gate() -> bool:
-    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-    if not is_npu_arch35():
-        return False
-    try:
-        from deep_gemm import bf16_mega_gate
-    except ImportError:
-        return False
-    return callable(bf16_mega_gate)
-
-
-def finalize_mega_gate_routes(
-    moe, hidden_states, ids, weights, bound, valid, dispatch_info
-):
-    """Capture logical routes, record physical routes and pad only for dispatch."""
-    ids = ids.to(torch.int32)
-    if not moe.is_hash:
-        capture_routed_experts_if_allowed(moe.topk.topk_config, moe.layer_id, ids)
-
-    if dispatch_info is not None:
-        # MegaGate marks padding with -1, which must not index the placement map.
-        if valid is not None:
-            ids = torch.where(valid[:, None], ids, 0)
-        ids = topk_ids_logical_to_physical(ids, dispatch_info)
-    recorder_ids = ids
-    if (
-        dispatch_info is not None
-        and valid is not None
-        and get_exec().moe.expert_distribution_recorder_mode is not None
-    ):
-        recorder_ids = torch.where(valid[:, None], ids, -1)
-    get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
-
-    # Dispatch counts zero-weight routes. Choose padding in physical space so
-    # expert rebalancing cannot move every rank's padding to the same peer.
-    if valid is not None:
-        from sglang.srt.hardware_backend.npu.moe.mega_moe import get_padding_expert_ids
-
-        dispatcher = moe.experts.dispatcher
-        padding_ids = get_padding_expert_ids(
-            ids.shape[1],
-            ids.device,
-            expert_start=dispatcher.ep_rank * dispatcher.num_local_experts,
-            num_experts=dispatcher.num_experts,
-        )
-        ids = torch.where(valid[:, None], ids, padding_ids)
-    return ids, weights
-
-
 def try_mega_gate(
     moe, hidden_states, input_ids, forward_batch
 ) -> StandardTopKOutput | None:
-    """Fuse the gate projection and routing for AscendOps, or use the regular router."""
-    from sglang.srt.layers.moe import mega_gate
+    from sglang.srt.hardware_backend.npu.moe.mega_gate import run_mega_gate
 
-    if not mega_gate.should_use_mega_gate(moe, hidden_states, forward_batch):
+    routes = run_mega_gate(moe, hidden_states, input_ids, forward_batch)
+    if routes is None:
         return None
-    if hidden_states.shape[0] > _MEGA_GATE_MAX_TOKENS:
-        return None
-    # Keep both sides of the token limit on the same router for visual prefill.
-    if (
-        not moe.is_hash
-        and moe.gate.e_score_correction_bias_vl is not None
-        and forward_batch.forward_mode.is_extend_without_speculative()
-    ):
-        return None
-    routing = mega_gate.run_mega_gate(moe, hidden_states, input_ids)
-    if routing is None:
-        return None
-
+    weights, ids = routes
     # AscendOps consumes only the selected weights and IDs. Hash routes
     # come from the checkpoint and need not contain distinct expert IDs.
     get_forward().set("npu_moe_valid_topk_ids", not moe.is_hash)
     return StandardTopKOutput(
-        routing.topk_weights,
-        routing.topk_ids,
-        hidden_states.new_empty((0, moe.gate.weight.shape[0])),
+        weights, ids, hidden_states.new_empty((0, moe.gate.weight.shape[0]))
     )

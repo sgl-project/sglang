@@ -184,6 +184,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
+        self.fused_experts = None
         self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         self._mc2_mask = None
         if (

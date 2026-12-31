@@ -601,13 +601,6 @@ def _mask_cache_for_current_forward() -> Optional[dict]:
     return _MASK_CACHE
 
 
-def mega_gate_row_masks(moe, rows, bound, image_input_ids, device, forward_batch):
-    valid = None
-    if bound is not None:
-        valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
-    return valid, None
-
-
 def _get_active_mask(
     rows: int,
     num_token_non_padded: torch.Tensor,

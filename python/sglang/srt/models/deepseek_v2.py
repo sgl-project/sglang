@@ -2254,7 +2254,12 @@ class DeepseekV2MoE(nn.Module):
 
     @cached_property
     def mega_gate_supported(self) -> bool:
-        from sglang.srt.layers.moe.mega_gate import mega_gate_supported
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.moe.mega_gate import (
+                mega_gate_supported,
+            )
+        else:
+            from sglang.srt.layers.moe.mega_gate import mega_gate_supported
 
         return mega_gate_supported(self)
 
