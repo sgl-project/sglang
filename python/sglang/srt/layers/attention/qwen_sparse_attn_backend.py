@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from copy import copy
 from functools import lru_cache
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
@@ -37,9 +38,16 @@ from sglang.srt.layers.attention.qsa.metadata import (
     compressed_decode_view,
 )
 from sglang.srt.layers.attention.qsa.mqa import precompile_qsa_mqa_prefill_relative
+from sglang.srt.layers.attention.qsa.prefill_tables import (
+    QSAPrefillTables,
+    build_qsa_prefill_tables,
+)
 from sglang.srt.layers.attention.qsa.sparse_attn import (
+    QSA_BLOCK_RATIO,
     pack_qsa_prefill_kv,
     precompile_sparse_gqa_paged_prefill,
+    prewarm_sparse_prefill,
+    qsa_token_rows,
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_fa3_page_table_triton,
     qwen_sparse_fp4_kv_gather_paged_triton,
@@ -70,6 +78,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
+    is_gfx1250_supported,
     is_hip,
     is_npu,
     is_sm90_supported,
@@ -152,6 +161,17 @@ def _extend_token_to_batch_idx(
         extend_seq_lens.to(torch.long),
         output_size=output_size,
     )
+
+
+def _last_row_of_each_request(row_to_req: torch.Tensor, requests: int) -> torch.Tensor:
+    """The last row of each request, -1 for a request without rows. ``row_to_req`` is
+    non-decreasing (_extend_token_to_batch_idx). A scatter-max gives the same, but there
+    all rows of a request contend for its slot."""
+    ids = torch.arange(requests, device=row_to_req.device, dtype=row_to_req.dtype)
+    if row_to_req.shape[0] == 0:
+        return torch.full_like(ids, -1, dtype=torch.long)
+    last = torch.searchsorted(row_to_req, ids, right=True) - 1
+    return torch.where(row_to_req[last.clamp(min=0)] == ids, last, -1)
 
 
 @lru_cache(maxsize=1)
@@ -376,6 +396,8 @@ class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     # KV-sharded extend.
     kv_shard_slot_table: Optional[torch.Tensor] = None
     npu_attention: Optional[NPUQSAAttentionMetadata] = None
+    # The indexer's host-built tables of this extend, None if it derives them.
+    prefill_tables: Optional[QSAPrefillTables] = None
 
 
 class QSAMTPSharedSparseIndices:
@@ -874,6 +896,20 @@ class QwenSparseAttnBackend(AttentionBackend):
             prefix_lens=prefix_lens,
         )
 
+    @staticmethod
+    def _has_host_prefill_lengths(forward_batch, batch_size: int) -> bool:
+        """Whether build_qsa_prefill_tables can describe this extend. gfx1250 only: the
+        other platforms keep the device-built metadata their kernels were tuned with."""
+        return (
+            is_hip()
+            and is_gfx1250_supported()
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and forward_batch.attn_cp_metadata is None
+            and forward_batch.seq_lens_cpu is not None
+            and forward_batch.extend_seq_lens_cpu is not None
+            and len(forward_batch.extend_seq_lens_cpu) == batch_size
+        )
+
     def _metadata_from_forward_batch(self, forward_batch) -> QwenSparseAttnMetadata:
         self._require_chain_speculation(
             forward_batch.forward_mode,
@@ -896,6 +932,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         speculative_paged = self._is_speculative_paged_mode(forward_batch.forward_mode)
         prefill_sequence_lengths_cpu = None
+        tables = None
         if speculative_paged:
             logical_positions = forward_batch.positions
             if logical_positions.ndim == 2:
@@ -949,12 +986,25 @@ class QwenSparseAttnBackend(AttentionBackend):
                 extend_seq_lens = forward_batch.extend_seq_lens
                 if extend_seq_lens is None:
                     raise ValueError("QSA extend metadata requires extend_seq_lens")
-                token_to_batch_idx = _extend_token_to_batch_idx(
-                    extend_seq_lens=extend_seq_lens,
-                    extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
-                    batch_size=batch_size,
-                    device=sequence_lengths.device,
-                )
+                if self._has_host_prefill_lengths(forward_batch, batch_size):
+                    tables = build_qsa_prefill_tables(
+                        sequence_lengths=forward_batch.seq_lens_cpu[
+                            :batch_size
+                        ].tolist(),
+                        extend_lengths=forward_batch.extend_seq_lens_cpu,
+                        req_pool_indices=row_req_pool_indices,
+                        token_slot_table=token_slot_table,
+                        compress_ratio=self.compress_ratio,
+                        ring_size=self.token_to_kv_pool.qsa_ring_size,
+                    )
+                    token_to_batch_idx = tables.token_to_batch_idx
+                else:
+                    token_to_batch_idx = _extend_token_to_batch_idx(
+                        extend_seq_lens=extend_seq_lens,
+                        extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                        batch_size=batch_size,
+                        device=sequence_lengths.device,
+                    )
                 # More mapped rows than physical would index past them;
                 # fewer is fine (DP MAX_LEN padding is trimmed downstream).
                 if token_to_batch_idx.numel() > num_position_tokens:
@@ -973,14 +1023,22 @@ class QwenSparseAttnBackend(AttentionBackend):
         pending_ring_slots = None
         compress_group_ring_locs = None
         extend_rope_matrix = None
-        write_locs, group_positions, group_sequence_ids, group_member_rows = (
-            self._qsa_build_write_plan(
-                forward_batch=forward_batch,
-                speculative_paged=speculative_paged,
-                token_slot_table=token_slot_table,
-                sequence_lengths=sequence_lengths,
+        if tables is not None:
+            write_locs, group_positions, group_sequence_ids, group_member_rows = (
+                tables.write_locs,
+                tables.group_end_positions,
+                tables.group_sequence_ids,
+                tables.member_rows,
             )
-        )
+        else:
+            write_locs, group_positions, group_sequence_ids, group_member_rows = (
+                self._qsa_build_write_plan(
+                    forward_batch=forward_batch,
+                    speculative_paged=speculative_paged,
+                    token_slot_table=token_slot_table,
+                    sequence_lengths=sequence_lengths,
+                )
+            )
         decode_like = speculative_paged or forward_batch.forward_mode.is_decode()
         if decode_like:
             decode_logical_positions = (
@@ -1005,15 +1063,18 @@ class QwenSparseAttnBackend(AttentionBackend):
                     sequence_lengths=sequence_lengths,
                     token_slot_table=token_slot_table,
                 )
-            pending_ring_slots = build_pending_ring_slots(
-                token_to_batch_idx=token_to_batch_idx,
-                req_pool_indices=row_req_pool_indices,
-                sequence_lengths=sequence_lengths,
-                logical_positions=ring_logical_positions,
-                compress_ratio=self.compress_ratio,
-                ring_size=self.token_to_kv_pool.qsa_ring_size,
-                is_extend=group_member_rows is not None,
-            )
+            if tables is not None:
+                pending_ring_slots = tables.pending_ring_slots
+            else:
+                pending_ring_slots = build_pending_ring_slots(
+                    token_to_batch_idx=token_to_batch_idx,
+                    req_pool_indices=row_req_pool_indices,
+                    sequence_lengths=sequence_lengths,
+                    logical_positions=ring_logical_positions,
+                    compress_ratio=self.compress_ratio,
+                    ring_size=self.token_to_kv_pool.qsa_ring_size,
+                    is_extend=group_member_rows is not None,
+                )
             if write_locs.numel():
                 if group_member_rows is not None:
                     rope_source = (
@@ -1079,6 +1140,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             ),
             prefill_sequence_lengths_cpu=prefill_sequence_lengths_cpu,
             prefill_tp_layout=prefill_tp_layout,
+            prefill_tables=tables,
         )
         npu_attention = None
         if _is_npu:
@@ -1094,6 +1156,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             token_slot_table=token_slot_table,
             indexer_metadata=indexer_metadata,
             row_req_pool_indices=row_req_pool_indices,
+            prefill_tables=tables,
             npu_attention=npu_attention,
         )
 
@@ -1171,6 +1234,45 @@ class QwenSparseAttnBackend(AttentionBackend):
     @property
     def verify_mask(self) -> Optional[VerifyMask]:
         return self._verify_mask
+
+    def prewarm_prefill_kernels(self, model: torch.nn.Module) -> None:
+        """Build the prefill attention kernels serving can reach, for the model's
+        attention geometry, before the first batch needs them."""
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        pool = self.token_to_kv_pool
+        if (
+            pool is None
+            or self.qsa_profile is None
+            or self.compress_ratio != QSA_BLOCK_RATIO
+            or self._kv_shard_pool is not None
+        ):
+            return
+        # One layer of each geometry: the pool lays out all of its layers alike.
+        layers = {
+            (layer.tp_q_head_num, layer.scaling): layer.layer_id
+            for layer in model.modules()
+            if isinstance(layer, RadixAttention)
+        }
+        tic = time.perf_counter()
+        launches = 0
+        for (num_q_heads, scale), layer_id in layers.items():
+            if self._fp4_kv(layer_id) is not None:
+                continue
+            kv = pool.layer_router.read(layer_id)
+            launches += prewarm_sparse_prefill(
+                kv.key(),
+                kv.value(),
+                num_q_heads=num_q_heads,
+                scale=scale,
+                page_size=pool.page_size,
+            )
+        if launches:
+            logger.info(
+                "Prewarmed QSA sparse prefill with %d launches in %.1f s",
+                launches,
+                time.perf_counter() - tic,
+            )
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
         if self.device is None:
@@ -1651,12 +1753,17 @@ class QwenSparseAttnBackend(AttentionBackend):
             return
         state = self._mtp_shared_sparse_indices
         num_rows = topk_indices.shape[0]
-        row_to_req = metadata.get_token_to_batch_idx()[:num_rows].long()
-        # Each request's last row by scatter-max: nonzero() would read its size back
-        # (a stream sync); requests with no rows write the trash row.
-        last_row = torch.full_like(metadata.req_pool_indices, -1, dtype=torch.long)
-        rows = torch.arange(row_to_req.numel(), device=row_to_req.device)
-        last_row.scatter_reduce_(0, row_to_req, rows, "amax")
+        # nonzero() would read its size back (a stream sync); requests with no rows
+        # write the trash row.
+        row_to_req = metadata.get_token_to_batch_idx()[:num_rows]
+        if is_gfx1250_supported():
+            last_row = _last_row_of_each_request(
+                row_to_req, metadata.req_pool_indices.numel()
+            )
+        else:
+            last_row = torch.full_like(metadata.req_pool_indices, -1, dtype=torch.long)
+            rows = torch.arange(row_to_req.numel(), device=row_to_req.device)
+            last_row.scatter_reduce_(0, row_to_req.long(), rows, "amax")
         anchor_rows = last_row.clamp(min=0)
         req_rows = torch.where(
             last_row >= 0, metadata.req_pool_indices.long(), state.trash_row
@@ -1817,6 +1924,14 @@ class QwenSparseAttnBackend(AttentionBackend):
             and indices.shape[1] == self.qsa_profile.block_topk
         )
 
+    def _token_rows(self, indices, forward_batch):
+        # Block rows (qsa_block_rows, [rows, 1, block_topk]) are read as they are only by
+        # sparse_gqa_decode_splitk_triton; every other path gets the token rows.
+        if indices.dim() != 3:
+            return indices
+        metadata = self._resolve_metadata(forward_batch)
+        return qsa_token_rows(indices, metadata.sequence_lengths)
+
     def _expand_block_indices(self, indices, metadata):
         if not self._uses_block_indices(indices):
             return indices
@@ -1842,6 +1957,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is None:
             return None
+        indices = self._token_rows(indices, forward_batch)
         pool = self.token_to_kv_pool
         loc = forward_batch.out_cache_loc
         rows = indices.shape[0]
@@ -1963,7 +2079,13 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch, "attn_cp_metadata", None
         ) is not None and is_cp_active(forward_batch):
             return self._forward_extend_cp(
-                q, k, v, layer, forward_batch, topk_indices, save_kv_cache
+                q,
+                k,
+                v,
+                layer,
+                forward_batch,
+                self._token_rows(topk_indices, forward_batch),
+                save_kv_cache,
             )
         if save_kv_cache:
             fused_output = self._try_fused_kv_attention(
@@ -2004,6 +2126,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 q, layer, forward_batch, topk_indices
             )
             return self._pad_extend_output(output, num_output_rows)
+        topk_indices = self._token_rows(topk_indices, forward_batch)
         if _is_npu or not q.is_cuda:
             metadata = self._resolve_metadata(forward_batch)
             if _is_npu and self._uses_block_indices(topk_indices):
@@ -2073,10 +2196,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         prefix_lens = [
             sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
         ]
-        cu_seqlens_q = F.pad(
-            forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
-            (1, 0),
-        ).contiguous()
+        tables = metadata.prefill_tables if metadata is not None else None
+        if tables is not None:
+            cu_seqlens_q = tables.cu_seqlens
+        else:
+            cu_seqlens_q = F.pad(
+                forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
+                (1, 0),
+            ).contiguous()
         fp4_kv = self._fp4_kv(layer.layer_id)
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
@@ -2137,8 +2264,13 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         # Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
-        sequence_lens_tensor = torch.tensor(
-            sequence_lens, dtype=torch.int32, device=q.device
+        # The batch's device copy of seq_lens_cpu: uploading the host list would
+        # block on the stream in every layer. The two can differ in the verify
+        # modes, which return above.
+        sequence_lens_tensor = (
+            metadata.sequence_lengths
+            if tables is not None
+            else forward_batch.seq_lens.to(q.device, dtype=torch.int32)
         )
         if save_kv_cache and fp4_kv is None:
             # Every selected token, prefix or new, is in the pool now, so read
@@ -2164,6 +2296,24 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ]
             if slot_table.stride(-1) != 1:
                 slot_table = slot_table.contiguous()
+            # Write the caller's buffer when it has q's layout: a prefill graph
+            # copies any other result into it.
+            out = getattr(forward_batch, "_attn_output", None)
+            if (
+                out is not None
+                and out.dtype == q.dtype
+                and out.is_contiguous()
+                and out.numel() == q.numel()
+            ):
+                out = out.view(q.shape)
+            else:
+                out = None
+            # The indexer expands whole blocks; a KV shard's scratch has no pages.
+            whole_blocks = (
+                self.qsa_profile is not None
+                and self.compress_ratio == QSA_BLOCK_RATIO
+                and self._kv_shard_pool is None
+            )
             output = sparse_gqa_paged_prefill_triton(
                 q.contiguous(),
                 kv_layer.key(),
@@ -2174,6 +2324,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lens_tensor,
                 layer.scaling,
                 max_q=max(extend_lens, default=1),
+                out=out,
+                page_size=pool.page_size if whole_blocks else None,
             )
             return self._pad_extend_output(output, num_output_rows)
 
@@ -2243,6 +2395,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 cu_seqlens_k,
                 sequence_lens_tensor,
                 layer.scaling,
+                max_q=max(extend_lens, default=1),
             )
         return self._pad_extend_output(output, num_output_rows)
 
@@ -2792,6 +2945,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             ).flatten(1)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
+            topk_indices = self._token_rows(topk_indices, forward_batch)
             slots = self._logical_to_physical(topk_indices, metadata)
             if _is_npu:
                 attention = _npu_sparse_attention
@@ -2819,6 +2973,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
+            topk_indices = self._token_rows(topk_indices, forward_batch)
             row_requests = metadata.row_req_pool_indices
             if row_requests is None:
                 row_requests = forward_batch.req_pool_indices
@@ -2839,6 +2994,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             logger.info_once("QSA sparse decode runs on trtllm-gen paged decode")
+            topk_indices = self._token_rows(topk_indices, forward_batch)
             return self._forward_trtllm_sparse(
                 q,
                 k_buffer,
@@ -2858,6 +3014,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and flydsl_decode.can_use_flydsl_qsa_sparse_decode(q, k_buffer, v_buffer)
         ):
             logger.info_once("QSA sparse decode runs on FlyDSL fused decode")
+            topk_indices = self._token_rows(topk_indices, forward_batch)
             return self._forward_flydsl_fused_sparse(
                 flydsl_decode,
                 q,
@@ -2884,9 +3041,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 metadata.sequence_lengths,
                 layer.scaling,
+                page_size=pool.page_size,
             )
             return output.reshape(q.shape[0], -1)
 
+        topk_indices = self._token_rows(topk_indices, forward_batch)
         fa3_decode = _resolve_fa3_sparse_decode()
         if (
             fa3_decode is not None
@@ -3262,6 +3421,23 @@ class QwenSparseMultiStepDraftBackend:
 
     def init_forward_metadata_in_graph(self, forward_batch) -> None:
         pass
+
+
+def prewarm_qsa_prefill_kernels(
+    *, attn_backend: AttentionBackend, model: torch.nn.Module
+) -> None:
+    """Prewarm the sparse prefill attention behind a runner's attention backend."""
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+
+    if isinstance(attn_backend, TboAttnBackend):
+        attn_backend = attn_backend.primary
+    if isinstance(attn_backend, HybridLinearAttnBackend):
+        attn_backend = attn_backend.full_attn_backend
+    if isinstance(attn_backend, QwenSparseAttnBackend):
+        attn_backend.prewarm_prefill_kernels(model)
 
 
 __all__ = [

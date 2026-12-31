@@ -8,11 +8,14 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
+    qsa_decode_topk,
     qsa_fast_topk,
+    qsa_relative_topk,
+    qsa_relative_topk_supported,
+    triton_expand_qsa_block_indices,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     build_group_ring_slots,
@@ -20,12 +23,16 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
 )
 from sglang.srt.layers.attention.qsa.mqa import (
-    HAS_TILELANG,
     _qsa_decode_padded_heads,
+    has_fast_qsa_mqa,
     qsa_logits_width,
     qsa_mqa_decode,
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
+)
+from sglang.srt.layers.attention.qsa.sparse_attn import (
+    qsa_block_rows,
+    qsa_block_rows_enabled,
 )
 from sglang.srt.layers.attention.qsa.tp_shard import qsa_all_to_all
 from sglang.srt.layers.cp.utils import (
@@ -41,13 +48,37 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils.device import is_gfx1250_supported, is_hip
 
 _is_npu = is_npu()
 _is_cuda = is_cuda()
+# The fused graph q prep + key compression, the draft extend's shared compressed-key
+# reads and the prefill selection paths below were validated on gfx1250.
+_is_gfx1250 = is_hip() and is_gfx1250_supported()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
-# top-k is per row, so tiling rows does not change the selection.
-_QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
+# top-k is per row, so tiling rows does not change the selection. gfx1250 takes
+# fewer, larger row chunks, whose element and byte offsets still fit the top-k's
+# int32 row offsets and 32-bit buffer offsets.
+_QSA_PREFILL_LOGITS_BUDGET_BYTES = (512 if _is_gfx1250 else 128) * 1024 * 1024
+
+
+def _prep_compress_enabled() -> bool:
+    return _is_gfx1250
+
+
+def _decode_rows_per_request(
+    forward_batch, is_target_verify: bool, is_draft_extend: bool, indexer_metadata
+) -> int:
+    """Consecutive rows of one request that may share compressed-key reads."""
+    if not indexer_metadata.is_cuda_graph:
+        return 1
+    if is_target_verify:
+        return int(forward_batch.spec_info.draft_token_num)
+    # Draft extend fills num_tokens_per_req rows per request, as VERIFY does.
+    if is_draft_extend and _prep_compress_enabled():
+        return int(getattr(forward_batch.spec_info, "num_tokens_per_req", 1) or 1)
+    return 1
 
 
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
@@ -181,6 +212,7 @@ class QSAIndexer(MultiPlatformOp):
         cache_loc: torch.Tensor | None = None,
         q_heads_padded: int | None = None,
         query_slice: slice | None = None,
+        qk: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, bool]:
         q_width = self.index_n_heads * self.index_head_dim
         if query_slice is not None and isinstance(
@@ -197,7 +229,8 @@ class QSAIndexer(MultiPlatformOp):
             positions = positions[..., query_slice]
             query_slice = None  # Q is already local.
         else:
-            qk, _ = self.index_qk_proj(hidden_states)
+            if qk is None:
+                qk, _ = self.index_qk_proj(hidden_states)
             token_k = qk[:, q_width:].reshape(
                 -1, self.index_kv_heads, self.index_head_dim
             )
@@ -227,6 +260,11 @@ class QSAIndexer(MultiPlatformOp):
                     self.rotary_emb.is_neox_style,
                     q_heads_padded=q_heads_padded,
                     out_dtype=pool.qsa_compressed_dtype,
+                    # Rows [0, ring_size) only take dump stores (extend tokens
+                    # before the pending tail, graph padding rows): no request
+                    # owns them, so gfx1250 skips writing them.
+                    store_from=pool.qsa_ring_size if _is_gfx1250 else 0,
+                    warp_per_token=_is_gfx1250,
                 )
                 return q, token_k, True
             q_raw = qk[:, :q_width]
@@ -418,12 +456,15 @@ class QSAIndexer(MultiPlatformOp):
         if is_extend:
             # Extend chunks are group-aligned; each planned group lies in this forward,
             # so read its members from the packed chunk tensors.
-            member_rows = metadata.compress_member_rows.long()
-            group_locs = member_rows[:, None] + torch.arange(
-                self.compress_ratio, device=member_rows.device, dtype=torch.long
-            )
             source_keys = token_k
-            group_locs = group_locs.clamp_max(source_keys.shape[0] - 1)
+            if metadata.prefill_tables is not None:
+                group_locs = metadata.prefill_tables.group_locs
+            else:
+                member_rows = metadata.compress_member_rows.long()
+                group_locs = member_rows[:, None] + torch.arange(
+                    self.compress_ratio, device=member_rows.device, dtype=torch.long
+                )
+                group_locs = group_locs.clamp_max(source_keys.shape[0] - 1)
             source_rope = metadata.extend_rope_matrix
             if source_rope is None:
                 source_rope = build_rope_position_matrix(
@@ -494,6 +535,70 @@ class QSAIndexer(MultiPlatformOp):
             self.layer_id, metadata.graph_write_locs, compressed.contiguous()
         )
 
+    def _project_qk_compress_graph(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        metadata,
+        state_slots: torch.Tensor,
+        q_heads_padded: int,
+        rows_per_cta: int,
+    ):
+        """``project_qk`` + ``update_key_state_and_compress`` of a CUDA-graph
+        decode step as one kernel after the projection (row t owns group t).
+        Returns (q, None), or (None, qk) where the fused kernel does not apply
+        (qk: the projection, for the separate kernels; None if not run)."""
+        pool = metadata.token_to_kv_pool
+        if (
+            not metadata.is_cuda_graph
+            or metadata.graph_write_locs is None
+            or metadata.graph_ring_group_locs is None
+            or getattr(pool, "qsa_rope_position_buffer", None) is None
+        ):
+            return None, None
+        qk, _ = self.index_qk_proj(hidden_states)
+        rows = qk.shape[0]
+        key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
+        if (
+            rows == 0
+            # The kernel's CTA holds at most 4 rows (16 warps).
+            or rows_per_cta > 4
+            or rows % rows_per_cta
+            or metadata.graph_ring_group_locs.shape[0] != rows
+            or not self._use_fused_prep(qk)
+            or not self._use_fused_prep(key_state_buffer)
+            or pool.index_state_dtype != qk.dtype
+            or not key_state_buffer.is_contiguous()
+        ):
+            return None, qk
+        from sglang.kernels.ops.attention.qsa_indexer import qsa_index_q_prep_compress
+
+        compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
+        q = qsa_index_q_prep_compress(
+            qk,
+            positions.long(),
+            self.rotary_emb.cos_sin_cache,
+            self._rope_axis_map(qk.device),
+            self.q_layernorm.weight.data,
+            state_slots[:rows].long(),
+            key_state_buffer.view(key_state_buffer.shape[0], -1),
+            pool.qsa_rope_position_buffer,
+            self.index_n_heads,
+            self.rotary_emb.rotary_dim,
+            self.q_layernorm.variance_epsilon,
+            self.rotary_emb.is_neox_style,
+            q_heads_padded,
+            pool.qsa_compressed_dtype,
+            metadata.graph_ring_group_locs.to(torch.int32),
+            self.k_layernorm.weight.data,
+            metadata.graph_write_locs.to(torch.int32),
+            compressed_buffer.view(compressed_buffer.shape[0], -1),
+            self.compress_ratio,
+            self.k_layernorm.variance_epsilon,
+            rows_per_cta,
+        )
+        return q, None
+
     def _rope_from_matrix(self, positions: torch.Tensor) -> torch.Tensor:
         """[n, 3] slot coordinates -> the layout apply_rope expects."""
         positions = positions.transpose(0, 1)
@@ -544,6 +649,8 @@ class QSAIndexer(MultiPlatformOp):
         max_row_keys: Optional[int] = None,
         *,
         defer_expansion: bool = False,
+        out: Optional[torch.Tensor] = None,
+        row_lengths: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Top-k token selection for packed prefill rows.
 
@@ -553,18 +660,30 @@ class QSAIndexer(MultiPlatformOp):
         a few dozen rows once a batch holds many long prefixes, so the scoring
         kernel ran as thousands of one-CTA launches. Selection is unchanged: the
         top-k reads only each row's own section and returns indices relative to
-        the row's start either way."""
+        the row's start either way.
+
+        ``out``: an int32 buffer of at least ``rows`` contiguous rows of the
+        output's width; the result is then ``out[:rows]``, written in place.
+        ``row_lengths``: ``row_ends - row_starts`` as int32 where the caller has it."""
         rows = q.shape[0]
-        output = torch.empty(
-            (
-                rows,
-                self.block_topk
-                if defer_expansion
-                else self.token_topk + self.compress_ratio - 1,
-            ),
-            dtype=torch.int32,
-            device=q.device,
+        width = (
+            self.block_topk
+            if defer_expansion
+            else self.token_topk + self.compress_ratio - 1
         )
+        if (
+            out is not None
+            and out.dtype == torch.int32
+            and out.device == q.device
+            and out.dim() == 2
+            and out.shape[0] >= rows
+            and out.shape[1] == width
+            and out.stride(1) == 1
+            and out.stride(0) == width
+        ):
+            output = out[:rows]
+        else:
+            output = torch.empty((rows, width), dtype=torch.int32, device=q.device)
         if rows == 0:
             return output
 
@@ -572,14 +691,24 @@ class QSAIndexer(MultiPlatformOp):
             not _is_npu
             and max_row_keys is not None
             and max_row_keys > 0
-            and q.is_cuda
-            and HAS_TILELANG
+            and has_fast_qsa_mqa(q)
         )
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows,
             max_row_keys if relative else compressed_keys.shape[0],
             q.shape[1],
         )
+        # gfx1250, relative logits: the row lengths and the top-k's row offsets
+        # are computed once for every row chunk, the top-k writes a reused buffer
+        # and the expansion writes ``output`` in place: the same kernels on the
+        # same values, without the per-chunk zeros / lengths / offsets kernels
+        # and the copy.
+        glue = _is_gfx1250 and relative and q.is_cuda and compressed_keys.shape[0] > 0
+        if glue:
+            if row_lengths is None:
+                row_lengths = (row_ends - row_starts).to(torch.int32)
+            row_offsets = block_buffer = None
+            row_offsets_stride = 0
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
             chunk_slice = slice(row_start, row_end)
@@ -593,7 +722,10 @@ class QSAIndexer(MultiPlatformOp):
                 logits = None
             elif relative:
                 chunk_starts = row_starts[chunk_slice]
-                chunk_lengths = row_ends[chunk_slice] - chunk_starts
+                if glue:
+                    chunk_lengths = row_lengths[chunk_slice]
+                else:
+                    chunk_lengths = row_ends[chunk_slice] - chunk_starts
                 logits = qsa_mqa_prefill_relative(
                     q[chunk_slice],
                     compressed_keys,
@@ -601,6 +733,46 @@ class QSAIndexer(MultiPlatformOp):
                     row_ends[chunk_slice],
                     max_row_keys,
                 )
+                if glue and qsa_relative_topk_supported(logits, self.block_topk):
+                    chunk_rows = row_end - row_start
+                    if row_offsets is None or row_offsets_stride != logits.stride(0):
+                        row_offsets_stride = logits.stride(0)
+                        row_offsets = (
+                            torch.arange(
+                                row_chunk_size, dtype=torch.int32, device=q.device
+                            )
+                            * row_offsets_stride
+                        )
+                    if defer_expansion:
+                        block_out = output[chunk_slice]
+                    else:
+                        if block_buffer is None:
+                            block_buffer = torch.empty(
+                                (row_chunk_size, self.block_topk),
+                                dtype=torch.int32,
+                                device=q.device,
+                            )
+                        block_out = block_buffer[:chunk_rows]
+                    qsa_relative_topk(
+                        logits,
+                        chunk_lengths,
+                        row_offsets[:chunk_rows],
+                        self.block_topk,
+                        block_out,
+                    )
+                    del logits
+                    if not defer_expansion:
+                        triton_expand_qsa_block_indices(
+                            block_out,
+                            query_positions[chunk_slice].to(q.device).contiguous(),
+                            sequence_lengths_for_rows[chunk_slice]
+                            .to(q.device)
+                            .contiguous(),
+                            self.compress_ratio,
+                            self.token_topk,
+                            out=output[chunk_slice],
+                        )
+                    continue
                 block_indices = qsa_fast_topk(
                     logits,
                     torch.zeros_like(chunk_starts),
@@ -681,6 +853,7 @@ class QSAIndexer(MultiPlatformOp):
         sequence_lengths: torch.Tensor,
         defer_expansion: bool = False,
         rows_per_request: int = 1,
+        graph_rows: bool = False,
     ) -> torch.Tensor:
         # Ragged v2 selects every key on short rows without reading their scores.
         use_topk_v2 = (
@@ -700,13 +873,24 @@ class QSAIndexer(MultiPlatformOp):
             num_query_heads=self.index_n_heads,
         )
         if use_topk_v2:
-            # Decode rows start at zero, so compressed lengths double as row lengths.
-            block_indices = topk_unfused_v2(logits, compressed_lengths, self.block_topk)
+            # Decode rows start at zero, so compressed lengths double as row lengths;
+            # skip the generic zero-fill + subtract.
+            block_indices = qsa_decode_topk(logits, compressed_lengths, self.block_topk)
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
             block_indices = qsa_fast_topk(
                 logits, row_starts, compressed_lengths, topk=self.block_topk
             )
+        # Ahead of a deferred expansion: where block rows apply (the split-K decode),
+        # the backend only expands deferred blocks.
+        if (
+            graph_rows
+            and use_topk_v2
+            and self.compress_ratio == 4
+            and self.token_topk == 4 * self.block_topk
+            and qsa_block_rows_enabled()
+        ):
+            return qsa_block_rows(block_indices)
         if defer_expansion:
             return block_indices
         return expand_qsa_block_indices(
@@ -813,9 +997,12 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Portable orchestration shared by different platforms.
         Fast paths are gated per platforms inside kernel calls.
+        ``out``: a buffer the packed prefill selection may be written into (see
+        ``select_prefill_tokens``); other paths ignore it.
         """
         forward_mode = forward_batch.forward_mode
         is_target_verify = getattr(forward_mode, "is_target_verify", lambda: False)()
@@ -881,26 +1068,38 @@ class QSAIndexer(MultiPlatformOp):
             )
         q_heads_padded = _qsa_decode_padded_heads(self.index_n_heads)
         layout = indexer_metadata.prefill_tp_layout
-        q, token_k, state_stored = self.project_qk(
-            hidden_states,
-            positions,
-            pool=indexer_metadata.token_to_kv_pool,
-            cache_loc=state_slots if layout is None else None,
-            q_heads_padded=(
-                q_heads_padded
-                if (forward_mode.is_decode() or is_target_verify or is_draft_extend)
-                else None
-            ),
-            query_slice=layout.indexer_slice if layout is not None else None,
+        is_decode_like = forward_mode.is_decode() or is_target_verify or is_draft_extend
+        rows_per_cta = (
+            _decode_rows_per_request(
+                forward_batch, is_target_verify, is_draft_extend, indexer_metadata
+            )
+            if is_decode_like and layout is None
+            else 0
         )
-        self.update_key_state_and_compress(
-            token_k,
-            logical_positions,
-            positions,
-            indexer_metadata,
-            state_slots=state_slots,
-            state_stored=state_stored,
-        )
+        q, qk = None, None
+        if rows_per_cta and _prep_compress_enabled():
+            q, qk = self._project_qk_compress_graph(
+                hidden_states, positions, indexer_metadata, state_slots,
+                q_heads_padded, rows_per_cta,
+            )  # fmt: skip
+        if q is None:
+            q, token_k, state_stored = self.project_qk(
+                hidden_states,
+                positions,
+                qk=qk,
+                pool=indexer_metadata.token_to_kv_pool,
+                cache_loc=state_slots if layout is None else None,
+                q_heads_padded=q_heads_padded if is_decode_like else None,
+                query_slice=layout.indexer_slice if layout is not None else None,
+            )
+            self.update_key_state_and_compress(
+                token_k,
+                logical_positions,
+                positions,
+                indexer_metadata,
+                state_slots=state_slots,
+                state_stored=state_stored,
+            )
         if _is_npu and indexer_metadata.npu_qsa is not None:
             from sglang.srt.hardware_backend.npu.attention.qsa import select_blocks
 
@@ -925,11 +1124,10 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
-                rows_per_request=(
-                    int(forward_batch.spec_info.draft_token_num)
-                    if is_target_verify and indexer_metadata.is_cuda_graph
-                    else 1
+                rows_per_request=_decode_rows_per_request(
+                    forward_batch, is_target_verify, is_draft_extend, indexer_metadata
                 ),
+                graph_rows=q.is_cuda and indexer_metadata.is_cuda_graph,
             )
 
         request_ids = indexer_metadata.get_token_to_batch_idx()
@@ -943,8 +1141,11 @@ class QSAIndexer(MultiPlatformOp):
                 self.layer_id, query_positions, query_sequence_ids=query_sequence_ids
             )
         )
-        row_sequence_lengths = sequence_lengths.index_select(
-            0, query_sequence_ids.long()
+        tables = indexer_metadata.prefill_tables if layout is None else None
+        row_sequence_lengths = (
+            tables.row_sequence_lengths
+            if tables is not None
+            else sequence_lengths.index_select(0, query_sequence_ids.long())
         )
         selected = self.select_prefill_tokens(
             q,
@@ -961,6 +1162,8 @@ class QSAIndexer(MultiPlatformOp):
                 else None
             ),
             defer_expansion=layout is not None,
+            out=out if layout is None else None,
+            row_lengths=None if tables is None else tables.row_lengths,
         )
         if layout is not None:
             selected = self._exchange_prefill_blocks(
@@ -975,6 +1178,7 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self._forward_impl(
             hidden_states,
@@ -982,6 +1186,7 @@ class QSAIndexer(MultiPlatformOp):
             forward_batch,
             indexer_metadata,
             cp_global_rope_positions,
+            out=out,
         )
 
     def forward_xpu(
