@@ -3,15 +3,15 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Optional
 
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup
 from sglang.srt.kv_canary.perturb import (
     real_kv_post_forward,
     real_kv_unused_cache,
     real_kv_used,
     req_to_token,
 )
-from sglang.srt.kv_canary.perturb.config import PerturbConfig
+from sglang.srt.kv_canary.perturb.config import PerturbConfig, TargetGroupKind
 from sglang.srt.kv_canary.perturb.utils import WarmupGate
+from sglang.srt.kv_canary.storage.api import CanaryBand
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
@@ -25,14 +25,14 @@ class PerturbManager:
         *,
         config: PerturbConfig,
         req_to_token_pool: ReqToTokenPool,
-        buffer_groups: tuple[CanaryBufferGroup, ...],
+        bands: tuple[CanaryBand, ...],
         outer_step_counter_getter: Callable[[], int],
         swa_window_size: int = 0,
         sweep_interval: int = 0,
     ) -> None:
         self._config = config
         self._req_to_token_pool = req_to_token_pool
-        self._buffer_groups = buffer_groups
+        self._bands = bands
         self._outer_step_counter_getter = outer_step_counter_getter
         self._swa_window_size = swa_window_size
         self._sweep_interval = sweep_interval
@@ -43,6 +43,14 @@ class PerturbManager:
 
     def attach_radix_cache(self, radix_cache: BasePrefixCache) -> None:
         self._radix_cache = radix_cache
+
+    @property
+    def reads_window_table_after_forward(self) -> bool:
+        # The post-forward flip translates a window slot through the table.
+        return (
+            self._config.real_kv_post_forward_prob > 0.0
+            and self._config.target_group_kind is TargetGroupKind.SWA
+        )
 
     def perturb(
         self,
@@ -77,7 +85,7 @@ class PerturbManager:
             maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
             config=self._config,
             req_to_token_pool=self._req_to_token_pool,
-            buffer_groups=self._buffer_groups,
+            bands=self._bands,
             swa_window_size=self._swa_window_size,
             warmup_gate=self._warmup_gate,
         )
@@ -88,7 +96,7 @@ class PerturbManager:
         real_kv_unused_cache.run(
             maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
             config=self._config,
-            buffer_groups=self._buffer_groups,
+            bands=self._bands,
             radix_cache=self._radix_cache,
             swa_window_size=self._swa_window_size,
             sweep_interval=self._sweep_interval,
@@ -102,6 +110,6 @@ class PerturbManager:
         real_kv_post_forward.run(
             maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
             config=self._config,
-            buffer_groups=self._buffer_groups,
+            bands=self._bands,
             warmup_gate=self._warmup_gate,
         )

@@ -26,7 +26,6 @@ from sglang.srt.layers.attention.hybrid_attn_backend import (  # noqa: E402
 from sglang.srt.layers.attention.trtllm_mla_backend import (  # noqa: E402
     TRTLLMMLABackend,
 )
-from sglang.srt.layers.deep_gemm_wrapper import compile_utils  # noqa: E402
 from sglang.srt.model_executor.cuda_graph_config import (  # noqa: E402
     Backend,
     Phase,
@@ -141,7 +140,9 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
             kernel=SimpleNamespace(disable_flashinfer_autotune=False),
             deterministic=SimpleNamespace(enable_deterministic_inference=False),
             moe=SimpleNamespace(
-                moe_runner_backend=moe_runner_backend, moe_a2a_backend="none"
+                moe_runner_backend=moe_runner_backend,
+                moe_a2a_backend="none",
+                is_ep_offset_joiner=False,
             ),
             overlap=SimpleNamespace(enable_two_batch_overlap=False),
         )
@@ -283,7 +284,7 @@ def _pp_deep_gemm_warmup(disagg, *, enabled):
         patch.object(
             base_runner, "get_parallel", return_value=SimpleNamespace(pp_size=2)
         ),
-        patch.object(compile_utils, "get_disagg", return_value=disagg),
+        patch.object(base_runner, "get_disagg", return_value=disagg),
     ):
         yield
 

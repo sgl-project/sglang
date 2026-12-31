@@ -251,6 +251,23 @@ def handle_kv4_compatibility(server_args: Any) -> None:
 
     cfg = resolving_view(server_args)
 
+    if cfg.kv_cache_dtype == "mxfp4":
+        if not get_platform().is_npu:
+            raise ValueError("--kv-cache-dtype mxfp4 requires an Ascend NPU.")
+
+        from sglang.srt.configs.model_config import is_deepseek_dsa
+
+        model_config = model_config_of(server_args)
+        if (
+            not is_deepseek_dsa(model_config.hf_config)
+            or mambaish_config(model_config) is not None
+        ):
+            raise ValueError("--kv-cache-dtype mxfp4 requires a non-hybrid DSA model.")
+        if cfg.dcp_size > 1:
+            raise ValueError(
+                "--kv-cache-dtype mxfp4 is not supported with --dcp-size > 1."
+            )
+
     if "fp4_e4m3_block16" in (
         cfg.kv_cache_dtype,
         cfg.speculative_draft_kv_cache_dtype,
