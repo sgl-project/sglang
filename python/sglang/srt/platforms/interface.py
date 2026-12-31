@@ -334,7 +334,14 @@ class SRTPlatform(DeviceMixin):
         Model and configuration checks still apply. Platforms whose answer
         depends on the launch can override this method.
         """
-        return algorithm.upper() in self.capabilities.supported_speculative_algorithms
+        algorithm = algorithm.upper()
+        if algorithm == "DFLASH":
+            return self.supports_dflash()
+        return algorithm in self.capabilities.supported_speculative_algorithms
+
+    def supports_dflash(self) -> bool:
+        """Allow a DFlash-specific override of the declared platform capability."""
+        return "DFLASH" in self.capabilities.supported_speculative_algorithms
 
     def supports_speculative_draft_attention_backend(
         self, algorithm: str, backend: str

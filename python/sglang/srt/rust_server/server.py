@@ -81,6 +81,7 @@ from sglang.srt.rust_server.warmups import (
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.flatten import (
+    PACKED_PROMPT_COLUMN_PREFIX,
     FlatPairColumns,
     NestedRowColumns,
     OptionalArrayColumn,
@@ -133,7 +134,12 @@ def _pack_input_logprob_columns(columns, batch_size: int, buffers: list) -> list
         rows = None
         if request and len(request) > 32:
             raise ValueError("at most 32 prompt columns per request")
-        for name, values in (request or {}).items():
+        for key, values in (request or {}).items():
+            name = (
+                key.removeprefix(PACKED_PROMPT_COLUMN_PREFIX)
+                if isinstance(key, str)
+                else key
+            )
             if not isinstance(name, str) or not 1 <= len(name.encode("utf-8")) <= 128:
                 raise ValueError("prompt column names must be 1 to 128 UTF-8 bytes")
             if not is_prompt_column_name(name):
@@ -156,7 +162,10 @@ def _pack_input_logprob_columns(columns, batch_size: int, buffers: list) -> list
                 )
             rows = len(array)
             tag, dtype = wire_type
-            fields.append((name, tag, rows, 0 if array.ndim == 1 else array.shape[1]))
+            if any(field[0] == name for field in fields):
+                raise ValueError(f"duplicate prompt column {name}")
+            layout = (name, tag, rows, 0 if array.ndim == 1 else array.shape[1])
+            fields.append(layout if name == key else (*layout, True))
             buffers.append(array.astype(dtype, copy=False).tobytes())
         layouts.append(fields)
     return layouts if any(layouts) else []
