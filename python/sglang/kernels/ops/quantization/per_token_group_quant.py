@@ -48,11 +48,9 @@ def _jit_module(
         and in_dtype in (torch.bfloat16, torch.float16)
         and out_dtype == torch.float8_e4m3fn
         and group_size == 128
-        and not sorted_layout
     ):
         raise ValueError(
-            "dense mode requires flat or masked BF16/FP16 SiLU+mul, FP8 output and "
-            "group_size=128"
+            "dense mode requires BF16/FP16 SiLU+mul, FP8 output and group_size=128"
         )
     # Only the dense variants add a flag; legacy launcher arguments stay intact.
     trait_args = make_cpp_args(
