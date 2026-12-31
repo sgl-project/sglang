@@ -47,7 +47,7 @@
           <span id="teamTime" hidden></span>
         </div>
         <section id="performance" aria-label="Performance">
-          <div class="metrics" role="group" aria-label="Chart metric"><button id="tps"></button><button id="p95_ms"></button></div>
+          <div class="metrics" role="group" aria-label="Chart metric"><button id="tps"></button><button id="avg_ms"></button></div>
           <div id="chart"></div>
           <div class="caption"><span id="comparison"></span><span id="load"></span></div>
         </section>
@@ -81,7 +81,7 @@
         <label><select id="stageFilter" aria-label="Filter log by stage"><option value="">All stages</option></select></label>
       </div>
       <div class="scroll"><table aria-label="Iteration log, newest first">
-        <thead><tr><th>Event / Local time</th><th>Stage</th><th>Change</th><th>Role</th><th>Outcome</th><th>Load</th><th>Rate · tok/s</th><th>p95 · ms</th></tr></thead>
+        <thead><tr><th>Event / Local time</th><th>Stage</th><th>Change</th><th>Role</th><th>Outcome</th><th>Load</th><th>Rate · tok/s</th><th>Avg · ms</th></tr></thead>
         <tbody id="rows"></tbody>
       </table></div>
       <p id="empty" hidden>No iterations to show</p>

@@ -42,7 +42,7 @@ If a capacity limit avoids a hang, report the tested range and keep the underlyi
 ## G4 Serving end-to-end
 
 - Before traffic check startup logs, `/health` or `/health_generate`, `/server_info`, model identity, parallelism and cache settings. Verify [one real answer](#one-real-answer-s2s3) through the actual tokenizer. This establishes serving readiness.
-- For performance trials, separate startup, compilation and warmup from formal timing. Take `/metrics` snapshots before and after. Record actual batch and queue counts, preemptions, KV use, throughput and applicable p50/p95 and available tail latency. Explain any preemption before claiming stability. Use [formal timing](#tuning-checks-s3s5) for eligibility. Smoke and diagnostic requests need no benchmark score.
+- For performance trials, separate startup, compilation and warmup from formal timing. Take `/metrics` snapshots before and after. Record actual batch and queue counts, preemptions, KV use, throughput and average latency. Explain any preemption before claiming stability. Use [formal timing](#tuning-checks-s3s5) for eligibility. Smoke and diagnostic requests need no benchmark score.
 
 ### One real answer (S2–S3)
 
@@ -61,17 +61,17 @@ Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, request a
 
 ## Tuning checks (S3–S5)
 
-Start each phase with the official AISBench examples using GSM8K, concurrency 32 (C32), 64 requests (N64) and request rate 0 by default. Tune concurrency above or below 32. Freeze the JSONL and ordered prompt hashes within each comparison group. Require all requested cases to succeed. Use the formal `total` only. The first D prefix report is warmup. Keep the official `gsm8k.json`, `gsm8k_details.jsonl`, timing data, server counter deltas and window audit. Exclude profiled, compiling, incomplete, timed-out, mismatched or unverified windows from control selection and gains. A clean D result cannot validate P or vice versa. An optional native stable summary reuses the same outputs. A valid latency miss is still a useful control.
+Start each phase with the official AISBench examples using GSM8K, concurrency 32 (C32), 64 requests (N64) and request rate 0 by default. Tune concurrency above or below 32. Freeze the JSONL and ordered prompt hashes within each comparison group. Require all requested cases to succeed. Use the formal `total` only. The first D prefix report is warmup. Keep the official `gsm8k.json`, `gsm8k.csv`, `gsm8k_details.jsonl`, timing data, server counter deltas and window audit. Exclude profiled, compiling, incomplete, timed-out, mismatched or unverified windows from control selection and gains. A clean D result cannot validate P or vice versa. An optional native stable summary reuses the same outputs. A valid latency miss is still a useful control.
 
 | Phase | Default workload | Eligibility | Maximize |
 | --- | --- | --- | --- |
-| P | ~16K input, 1 output, low prefix reuse | TTFT p95 < 6,000 ms | Input tokens/s |
-| D | ~16K input, 1,024 outputs, high reuse after native prefix warmup | TPOT p95 < 20 ms | Output tokens/s |
+| P | ~16K input, 1 output, low prefix reuse | average TTFT < 6,000 ms | Input tokens/s |
+| D | ~16K input, 1,024 outputs, high reuse after native prefix warmup | average TPOT < 20 ms | Output tokens/s |
 
 - Target 16K input and preserve the same ordered requests within a comparison group. Small template or tokenizer differences need no trimming or reruns.
 - Judge the workload as a whole. Small shared prefixes in P and short page-aligned tails in D are valid. Report actual lengths, cached tokens and hit rates from request details or server counters. Investigate material deviations such as cold D. Never patch, restart or rerun just to reach 0% or 100% reuse.
 - If timing is flagged invalid, check the resolved model-level stream setting and raw event times. Keep suspect latency diagnostic; never silence the warning or promote an invalid run.
-- Compute TTFT as `first_token_time - start_time` and TPOT as `(last_token_time - first_token_time) / (output_tokens - 1)` for outputs longer than one token. Convert to ms and take the linearly interpolated p95 over all successful formal requests before rounding. Equality misses the strict target. Use physical packages for per-card throughput.
+- Use the AISBench `Average` column of the formal `total` row in `gsm8k.csv` (milliseconds). TTFT is the time to the first token. TPOT averages `(last_token_time - first_token_time) / (output_tokens - 1)` across requests with more than one output token. Equality misses the strict target. Use physical packages for per-card throughput.
 - Within a phase, measure feature gains at matching precision, device set, input digest, request count, concurrency, rate and sampling. Change only the factor under test and its required dependencies. After changing topology, establish a control at the new split. Compare different loads only to choose operating points.
 - Rank P and D independently. Each can use different launch and benchmark settings. For each phase, select the highest observed throughput among valid points below its own latency limit. If none qualify, report that phase's miss and closest valid measurement. Preserve the other phase's result. Never add the rates or imply that independently measured peaks are simultaneous.
 - Verify G1, G3 and G4 for each retained deployment. Defer G2 to S6. Before claiming tuning is complete, report tested concurrency levels, the eligible point or miss, and why the search stopped for each phase.

@@ -221,7 +221,7 @@ function table() {
     if (f) row.className = "measured";
     const title = element("button", e.title);
     for (const value of [`${id(e)}  ${time(e.at)}`, [e.stage, e.phase].filter(Boolean).join(" · "),
-      title, e.agent ? e.agent + " · " + roles[e.role] : roles[e.role], label(e.result), f ? load(f) : "—", f ? number(f.tps) : "—", f ? number(f.p95_ms) : "—"]) {
+      title, e.agent ? e.agent + " · " + roles[e.role] : roles[e.role], label(e.result), f ? load(f) : "—", f ? number(f.tps) : "—", f?.avg_ms != null ? number(f.avg_ms) : "—"]) {
       const cell = row.insertCell();
       cell.append(value);
     }
@@ -258,7 +258,8 @@ function detail() {
   if (e.note) box.append(element("p", e.note));
   else if (e.formal) {
     const f = e.formal, latency = e.phase === "P" ? "TTFT" : "TPOT";
-    box.append(element("p", `${number(f.tps)} tok/s · ${latency} p95 ${number(f.p95_ms)} ms at ${f.c} concurrent requests.`));
+    const delay = f.avg_ms == null ? "" : ` · Avg ${latency} ${number(f.avg_ms)} ms`;
+    box.append(element("p", `${number(f.tps)} tok/s${delay} at ${f.c} concurrent requests.`));
   }
   if (e.completed != null) {
     const progress = element("progress");
@@ -277,15 +278,15 @@ function matchedBaseline(points, current) {
 }
 
 function metricSummary(current, baseline) {
-  const latency = phase === "P" ? "TTFT" : "TPOT";
+  const latency = phase === "P" ? "Avg TTFT" : "Avg TPOT";
   const throughput = phase === "P" ? "Input throughput" : "Output throughput";
-  for (const [key, title, unit] of [["tps", throughput, "tok/s"], ["p95_ms", latency + " p95", "ms"]]) {
+  for (const [key, title, unit] of [["tps", throughput, "tok/s"], ["avg_ms", latency, "ms"]]) {
     const button = $(key);
     button.setAttribute("aria-pressed", key === metric);
     const value = element("span", null, "value");
-    value.append(element("b", current ? number(current.formal[key]) : "—"), element("small", unit));
+    value.append(element("b", current?.formal[key] != null ? number(current.formal[key]) : "—"), element("small", unit));
     button.replaceChildren(element("span", title, "metric-label"), value);
-    if (baseline) {
+    if (baseline?.formal[key] != null && current.formal[key] != null) {
       const delta = (current.formal[key] / baseline.formal[key] - 1) * 100;
       const improvement = key === "tps" ? delta > 0 : delta < 0;
       const change = Math.abs(delta) < .05 ? "Flat" : (delta > 0 ? "↑ " : "↓ ") + Math.abs(delta).toFixed(1) + "%";
@@ -302,22 +303,27 @@ function metricSummary(current, baseline) {
       const column = element("div");
       column.append(element("dt", name + " " + id(e)),
         element("dd", number(e.formal.tps) + " tok/s"),
-        element("dd", latency + " p95 · " + number(e.formal.p95_ms) + " ms"));
+        element("dd", latency + " · " + (e.formal.avg_ms == null ? "—" : number(e.formal.avg_ms) + " ms")));
       matched.append(column);
     }
   }
   $("comparison").textContent = baseline ? `Change vs. baseline ${id(baseline)}` : "Verified measurements only";
   $("load").textContent = current ? `${id(current)} · ${current.formal.c} concurrent · ${current.formal.n} requests` : "";
-  return metric === "tps" ? throughput + " · tok/s" : latency + " p95 · ms";
+  return metric === "tps" ? throughput + " · tok/s" : latency + " · ms";
 }
 
 function plot() {
-  const points = events.filter(e => e.phase === phase && e.formal && e.index <= replayEnd);
-  const current = points.findLast(e => e.index <= selected);
+  const measured = events.filter(e => e.phase === phase && e.formal && e.index <= replayEnd);
+  const current = measured.findLast(e => e.index <= selected);
+  const points = measured.filter(e => e.formal[metric] != null);
   const box = $("chart");
   box.replaceChildren();
   for (const btn of $("phase").children) btn.setAttribute("aria-pressed", btn.dataset.value === phase);
-  const chartLabel = metricSummary(current, matchedBaseline(points, current));
+  const chartLabel = metricSummary(current, matchedBaseline(measured, current));
+  if (current && current.formal[metric] == null) {
+    box.append(element("span", "Average latency unavailable for this measurement"));
+    return;
+  }
   if (!current) {
     box.append(element("span", `No ${phase} measurements yet`));
     return;
@@ -445,7 +451,7 @@ $("phase").onclick = ev => {
     else plot();
   }
 };
-for (const key of ["tps", "p95_ms"]) $(key).onclick = () => { metric = key; plot(); };
+for (const key of ["tps", "avg_ms"]) $(key).onclick = () => { metric = key; plot(); };
 $("stageFilter").onchange = () => { table(); detail(); };
 for (const key of ["team", "performance"]) $(key + "Tab").onclick = () => {
   viewChoice = key;

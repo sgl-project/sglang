@@ -94,8 +94,8 @@ PM starts this at S3.5. Keep a short whole-model summary above the evidence entr
 
 ```markdown
 # Whole-model status
-- P: <retained launch and benchmark trial IDs and hashes, tested C/N, best eligible input rate with its TTFT p95, or closest measured point and gap>
-- D: <retained launch and benchmark trial IDs and hashes, tested C/N, best eligible output rate with its TPOT p95, or closest measured point and gap>
+- P: <retained launch and benchmark trial IDs and hashes, tested C/N, best eligible input rate with its average TTFT, or closest measured point and gap>
+- D: <retained launch and benchmark trial IDs and hashes, tested C/N, best eligible output rate with its average TPOT, or closest measured point and gap>
 - Per deployment: <topology and features, correctness and stability evidence, memory headroom, reasons to continue, change direction or stop>
 - Residual costs: <phase, call, shape, exposed cost, evidence, conditions for reassessment and disposition on the selected deployment>
 ```
@@ -106,7 +106,7 @@ For each implementation or launch change keep the original prediction and one en
 # <item> / <P or D> / <owner>
 - Priority: <recoverable time at served shapes, frequency, risk and reason for choosing this change>
 - Prediction before change: <control A, exposed cost per unit, proposed change B, expected trace and metric deltas, guardrails>
-- Comparison: <A/B trial IDs, workload hash, actual shapes and work, formal windows, throughput and p95, drift or uncertainty>
+- Comparison: <A/B trial IDs, workload hash, actual shapes and work, formal windows, throughput and average latency, drift or uncertainty>
 - Capture: <per arm, mode, sanitized command, exit, coverage, stop and parse per recipient, evidence index or gap>
 - Traces: <official tool and references to A/B ranks, streams and intervals, actual calls and fallback, any tooling approval>
 - Critical path: <first divergent producer → waiting consumer, deployed file:line, time saved, added, hidden and unexplained per unit>

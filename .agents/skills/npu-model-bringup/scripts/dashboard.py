@@ -69,7 +69,7 @@ def valid_context(usage: dict) -> bool:
     )
 
 
-def public_event(event: dict) -> dict:
+def public_event(event: dict, *, read_legacy: bool = False) -> dict:
     if not isinstance(event, dict) or event.keys() - {
         "at",
         "stage",
@@ -111,12 +111,15 @@ def public_event(event: dict) -> dict:
             raise ValueError("Missing public title")
     if "formal" in event:
         data = event["formal"]
+        # Keep throughput from old feeds, but never use a percentile as a mean.
+        legacy = read_legacy and isinstance(data, dict) and "p95_ms" in data
+        latency = "p95_ms" if legacy else "avg_ms"
         if (
             event["stage"] not in ("S3", "S3.5", "S4", "S5", "S6")
             or not event.get("phase")
             or event["result"] not in ("verified", "retained", "reverted")
             or not isinstance(data, dict)
-            or data.keys() - {"group"} != {"c", "n", "tps", "p95_ms"}
+            or data.keys() - {"group"} != {"c", "n", "tps", latency}
             or (
                 "group" in data
                 and (type(data["group"]) is not int or not 1 <= data["group"] <= 10**9)
@@ -126,12 +129,14 @@ def public_event(event: dict) -> dict:
             )
             or any(
                 type(data[k]) not in (float, int) or not 0 < data[k] < 10**12
-                for k in ("tps", "p95_ms")
+                for k in ("tps", latency)
             )
         ):
             raise ValueError(
-                "Expected a verified P or D measurement with C, N, throughput and p95"
+                "Expected a verified P or D measurement with C, N, throughput and average latency"
             )
+        if legacy:
+            event = {**event, "formal": {k: v for k, v in data.items() if k != latency}}
     if "completed" in event and (
         event["stage"] != "S6"
         or not event.get("phase")
@@ -247,7 +252,7 @@ def snapshot(run: Path | None) -> dict:
     skipped = 0
     for line in lines[:-1]:
         try:
-            events.append(public_event(json.loads(line)))
+            events.append(public_event(json.loads(line), read_legacy=True))
         except (ValueError, RecursionError, OverflowError):
             skipped += 1
     return {

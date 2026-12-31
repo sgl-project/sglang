@@ -64,14 +64,14 @@ Write public titles and notes in English regardless of the request language. Des
 | `title`, optional `note` | One public action (up to 90 characters) and evidence or next step (up to 240). |
 | `result` | Worker lifecycle values above, or PM verdicts `verified`, `retained`, `reverted` and `invalid`. A lifecycle update cannot set a gate. |
 | `phase` | `P` or `D` for phase-specific events. Required with `formal` or `completed`. |
-| `formal` | Only after PM checks a valid formal window. Supply `c` (concurrency), `n` (request count), `tps` (P input or D output tokens/s) and `p95_ms` (P TTFT or D TPOT in milliseconds). Record invalid windows and diagnostic work without numbers. |
+| `formal` | Only after PM checks a valid formal window. Supply `c` (concurrency), `n` (request count), `tps` (P input or D output tokens/s) and `avg_ms` (mean TTFT for P or mean TPOT for D, in milliseconds). Record invalid windows and diagnostic work without numbers. |
 | `formal.group` | Optional positive integer for a matched comparison. Use the same number on the verified S3 baseline and subsequent points only after checking the device set, precision, ordered inputs, request rate, lengths, reuse policy and sampling. Omit it when uncertain. |
 | `completed` | S6 only, count of unique completed predictions for the current path and attempt, 0–198. Never infer accuracy or G2 from this count. |
 
 Examples of payloads for `--record` with **illustrative values only**. Use actual evidence for a real run.
 
 ```json
-{"stage":"S5","phase":"P","role":"service","result":"reverted","title":"Tested a larger chunk","note":"Latency increased at the same load. Restored the control.","formal":{"c":16,"n":64,"tps":12340,"p95_ms":6812}}
+{"stage":"S5","phase":"P","role":"service","result":"reverted","title":"Tested a larger chunk","note":"Latency increased at the same load. Restored the control.","formal":{"c":16,"n":64,"tps":12340,"avg_ms":6120}}
 ```
 
 ```json

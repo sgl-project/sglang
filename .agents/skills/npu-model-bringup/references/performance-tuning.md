@@ -23,7 +23,7 @@ Use the same evidence standard at different depths. In S3.5 test a demonstrated 
 
 Within each affected phase, keep a verified control **A**. Name one change **B** and its rollback. A client-only concurrency sweep uses a fixed launch and needs no feature diagnosis per load. In `BOTTLENECKS.md`, link the control trace, the work to remove and the first consumer that should start earlier. For each affected phase predict a measurable change and what must hold steady. Use exposed time to estimate a range when possible. Keep the original prediction even if a later explanation is better.
 
-For example, a 10 ms operation may overlap 8 ms of independent work. Removing it can save at most 2 ms at that join if the other work stays fixed. Check whether a later dependency absorbs even that saving. Do not convert a kernel percentage directly into a p95 prediction.
+For example, a 10 ms operation may overlap 8 ms of independent work. Removing it can save at most 2 ms at that join if the other work stays fixed. Check whether a later dependency absorbs even that saving. Do not convert a kernel percentage directly into a prediction of average latency.
 
 ### Before leaving a candidate
 
@@ -34,7 +34,7 @@ For a shortfall, tie, regression, missing local saving or unexplained jump, **se
 ### Locate the lost time
 
 1. Align comparable requests and complete steps in official exports. Check rank mapping, layer, batch, sequence lengths, precision, cache reuse, useful and padded rows. Account for the factor deliberately changed. Compare a similar amount of **new input** for P or **committed output** for D. A longer chunk or more speculative rows changes the denominator.
-2. Start at the delayed response or step end. Trace the last dependency backward across the slow rank, host launch, device streams, waits and peers until the first divergence from A. Record the producer, waiting consumer and source line. For a p95 miss inspect tail requests and queueing alongside steady work. A `Free` interval, summed kernel durations or a host stack at synchronization cannot identify the cause alone.
+2. Start at the delayed response or step end. Trace the last dependency backward across the slow rank, host launch, device streams, waits and peers until the first divergence from A. Record the producer, waiting consumer and source line. If average latency misses the target, check queueing as well as steady work. A `Free` interval, summed kernel durations or a host stack at synchronization cannot identify the cause alone.
 3. Account for time removed, new preparation or waits, and overlap before the join. Compare the resulting **exposed** delta with unprofiled step cost and the service trend. Keep unexplained time visible. Check profiling distortion and alternate clean runs when noise could explain the difference.
 
 Choose **one** test that distinguishes a defect in this change from an independent cost. Predict its trace signal first.
@@ -99,7 +99,7 @@ When adapting a copy of `$SKILL/assets/serve/serve.sh`, check effective sizes af
 
 1. Hold that phase's server settings fixed for one client sweep. Use that phase's workload and latency limit from `ENDSTATE.md`. Retain the initial result. Unless the user fixes concurrency, test lower loads after a miss and higher loads after a pass, including above 32. Refine near the boundary and check for throughput plateaus or reversals. Do not assume the largest concurrency wins.
 2. Check requested vs achieved concurrency and admission, queueing and cache reuse. Use enough requests to reach the tested concurrency. If the input set grows, freeze the new group and rerun its matched control. If launch settings change, revalidate affected operating points. Repeat the boundary search when the change affects capacity, batch shapes or queueing.
-3. For each phase record tested points, the best valid result below its limit or a miss, and why the search stopped. A single C32 result leaves the search open unless explicitly fixed or constrained by evidence. Verify each finalist against its own control at matched load in alternating AB/BA order. Keep feature deltas separate from the effect of changing concurrency.
+3. For each phase record tested points, the best valid result below its limit or a miss, and why the search stopped. A single C32 result leaves the search open unless explicitly fixed or constrained by evidence. Use matched loads to isolate feature gains. Repeat a comparison only if uncertainty could change the choice.
 
 ### Optimize a measured operator
 
