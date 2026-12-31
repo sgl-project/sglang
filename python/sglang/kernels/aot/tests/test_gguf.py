@@ -91,6 +91,50 @@ def test_dequantize(
         torch.testing.assert_close(output, ref_output, atol=1e-2, rtol=4e-2)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 32),
+        (1, 64),
+        (1, 224),
+        (1, 256),
+        (1, 288),
+        (4, 224),
+        (7, 128),
+        (4, 1440),
+    ],
+)
+@torch.inference_mode()
+def test_dequantize_iq4_nl_non_superblock_aligned(
+    dtype: torch.dtype, shape: tuple[int, int]
+):
+    """IQ4_NL uses 32-element blocks (18 B/block), so valid shapes with
+    m * n % 32 == 0 and m * n % 256 != 0 must dequantize without OOB access."""
+    m, n = shape
+    block_size, type_size = 32, 18
+    row_bytes = (n // block_size) * type_size
+    rng = np.random.default_rng(seed=m * 1009 + n)
+    raw = np.empty((m, row_bytes), dtype=np.uint8)
+    blocks = raw.reshape(m * (n // block_size), type_size)
+    scales = rng.uniform(-2.0, 2.0, size=blocks.shape[0]).astype(np.float16)
+    blocks[:, :2] = scales.view(np.uint8).reshape(-1, 2)
+    blocks[:, 2:] = rng.integers(
+        0, 256, size=(blocks.shape[0], type_size - 2), dtype=np.uint8
+    )
+
+    qweight = torch.from_numpy(raw).to(device="cuda")
+    output = ggml_dequantize(qweight, GGMLQuantizationType.IQ4_NL, m, n, dtype)
+    torch.cuda.synchronize()
+    assert output.shape == (m, n)
+    assert output.dtype == dtype
+
+    ref_output = torch.from_numpy(
+        dequantize(raw, GGMLQuantizationType.IQ4_NL).copy()
+    ).to(device="cuda", dtype=dtype)
+    torch.testing.assert_close(output, ref_output, atol=1e-2, rtol=4e-2)
+
+
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("quant_type", QUANT_TYPES)

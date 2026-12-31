@@ -18,6 +18,9 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     SWIGLU7_ALPHA,
     SWIGLU7_LIMIT,
 )
+from sglang.multimodal_gen.runtime.models.dits.magi2_triton_ops import (
+    fused_swiglu7_interleaved,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 # Coordinate columns are (t, h, w, T, H, W, ref_T, ref_H, ref_W).
@@ -186,6 +189,10 @@ def swiglu7_interleaved(x: torch.Tensor) -> torch.Tensor:
         from sgl_kernel_npu.operators.activation import swiglu_oai
 
         return swiglu_oai(x, x.shape[-1], SWIGLU7_ALPHA, SWIGLU7_LIMIT)
+    if request_allows("lossless"):
+        fused = fused_swiglu7_interleaved(x, alpha=SWIGLU7_ALPHA, limit=SWIGLU7_LIMIT)
+        if fused is not None:
+            return fused
     # fp32 in, input dtype out: bf16 spacing is coarse at the +/-7.0 clamp.
     dtype = x.dtype
     x = x.float()
