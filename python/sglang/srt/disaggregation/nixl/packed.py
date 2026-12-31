@@ -4,17 +4,30 @@ import numpy as np
 import torch
 import triton
 
+from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingBuffer,
     _fused_gather_to_staging_kernel,
 )
-from sglang.srt.disaggregation.nixl.transport import NixlHandle, StridedRun
+from sglang.srt.disaggregation.nixl.transport import NixlTransferError, StridedRun
+from sglang.srt.runtime_context import get_device
+from sglang.srt.utils import device_stream_context
 
 
-def _raise_failure(handle: NixlHandle, error_msg: str):
-    if handle.error is not None:
-        raise handle.error
-    raise RuntimeError(error_msg)
+def _gather_is_aligned_16(
+    *, src_ptrs, staging_ptr, src_token_bytes, dst_token_bytes, head_offset_bytes
+):
+    """Whether every row the byte gather reads or writes starts on 16 bytes."""
+    return all(
+        value % 16 == 0
+        for value in (
+            staging_ptr,
+            src_token_bytes,
+            dst_token_bytes,
+            head_offset_bytes,
+            *src_ptrs,
+        )
+    )
 
 
 def packed_page_indices(*, num_tensors, dst_pages, dst_num_slots):
@@ -30,24 +43,22 @@ def packed_page_indices(*, num_tensors, dst_pages, dst_num_slots):
 
 
 class PackedKVSender:
-    def __init__(
-        self, *, transport, layout, gpu_id, size_bytes, register_memory, await_handles
-    ):
+    def __init__(self, *, transport, layout, gpu_id, size_bytes, register_memory):
         self.transport = transport
         self.gpu_id = gpu_id
-        self.await_handles = await_handles
         # Transfers are built from cached dlists by index, as the unpacked path does:
         # initialize_xfer over raw descriptors costs tens of ms of CPU per batch.
         # The transport keeps them under names prefixed with `layout`, one per worker.
         self.layout = layout
         self.buffer = StagingBuffer(
-            size_bytes=size_bytes, device=f"cuda:{gpu_id}", gpu_id=gpu_id
+            size_bytes=size_bytes,
+            device=f"{get_device().device}:{gpu_id}",
+            gpu_id=gpu_id,
         )
         # register_memory(ptr, size) -> the key the buffer is registered under.
         self._buffer_key = register_memory(
             self.buffer.get_ptr(), self.buffer.get_size()
         )
-        self.inflight = None
         self._src_pointers: dict[tuple[int, ...], torch.Tensor] = {}
 
     def _gather(
@@ -62,18 +73,24 @@ class PackedKVSender:
     ):
         num_tokens = len(pages) * page_size
         tensor_bytes = num_tokens * dst_token_bytes
-        torch.cuda.set_device(self.gpu_id)
+        self.buffer.device_module.set_device(self.gpu_id)
         stream = self.buffer.get_gather_stream()
         # The transfer worker already waited for the producer; keep uploads off
         # the default stream, which prefill CUDA graph capture may be using.
-        with torch.cuda.stream(stream):
+        with device_stream_context(stream):
             indices = torch.tensor(pages, dtype=torch.int64, device=self.buffer.device)
             pointers = self._src_pointers.get(tuple(src_ptrs))
             if pointers is None:
-                pointers = torch.tensor(
-                    src_ptrs, dtype=torch.int64, device=self.buffer.device
-                )
+                # XPU addresses set bit 63, which a plain int64 tensor rejects.
+                pointers = make_ptr_table(src_ptrs, device=self.buffer.device)
                 self._src_pointers[tuple(src_ptrs)] = pointers
+            aligned_16 = _gather_is_aligned_16(
+                src_ptrs=src_ptrs,
+                staging_ptr=self.buffer.get_ptr(),
+                src_token_bytes=src_token_bytes,
+                dst_token_bytes=dst_token_bytes,
+                head_offset_bytes=head_offset_bytes,
+            )
             _fused_gather_to_staging_kernel[
                 (len(src_ptrs), triton.cdiv(tensor_bytes, 1024))
             ](
@@ -87,6 +104,9 @@ class PackedKVSender:
                 dst_token_bytes,
                 page_size,
                 1024,
+                # Byte elements: 16 per 16B.
+                ELEMS_PER_16B=16,
+                ALIGNED_16=aligned_16,
             )
         stream.synchronize()
 
@@ -120,17 +140,6 @@ class PackedKVSender:
             self.transport.prepare(remote=remote, layout=layout, runs=runs)
         return layout
 
-    def _wait(self, *, raise_on_failure=True):
-        if self.inflight is None:
-            return
-        settled, failed = self.await_handles([self.inflight], failure_seen=False)
-        if not settled:
-            # Keep the handle: subsequent requests must not overwrite NIC input.
-            raise RuntimeError("NIXL packed transfer has not settled")
-        self.inflight = None
-        if failed and raise_on_failure:
-            raise RuntimeError("NIXL packed transfer failed")
-
     def send(
         self,
         *,
@@ -145,13 +154,14 @@ class PackedKVSender:
         page_size,
         head_offset_bytes,
         dst_num_slots,
-        handles,
     ):
         # The gather fills src-shaped bytes; the descriptors address dst-shaped ones.
         if len(src_pages) != len(dst_pages) or len(src_ptrs) != len(dst_keys):
             raise ValueError("NIXL packed transfer requires paired pages and tensors")
         if not len(src_pages):
             return
+        if self.buffer.nixl_poisoned:
+            raise RuntimeError("NIXL packed buffer is unsafe to reuse")
         pages_per_batch = self.buffer.get_size() // (len(src_ptrs) * dst_page_bytes)
         if pages_per_batch == 0:
             raise ValueError(
@@ -163,11 +173,7 @@ class PackedKVSender:
         dst_layout = self._dst_layout(
             remote, target, dst_keys, dst_page_bytes, dst_num_slots
         )
-        # A handle left by an earlier send that failed belongs to that room: wait
-        # until it no longer reads the buffer, but do not fail this room for it.
-        self._wait(raise_on_failure=False)
         for start in range(0, len(src_pages), pages_per_batch):
-            self._wait()
             end = min(start + pages_per_batch, len(src_pages))
             self._gather(
                 src_ptrs=src_ptrs,
@@ -182,19 +188,14 @@ class PackedKVSender:
                 dst_pages=dst_pages[start:end],
                 dst_num_slots=dst_num_slots,
             )
-            # No notification: the transfer worker announces the chunk once its handles settle.
-            (handle,) = self.transport.write_prepared(
-                src_layout=src_layout,
-                src_indices=src_indices,
-                remote=remote,
-                dst_layout=dst_layout,
-                dst_indices=dst_indices,
-            )
-            if handle.xfer is None:
-                _raise_failure(handle, "Failed to create NIXL packed transfer")
-            self.inflight = handle
-            # Let the caller settle posted writes if a later batch fails.
-            handles.append(handle)
-            if handle.result is not None:
-                _raise_failure(handle, "Failed to post NIXL packed transfer")
-        self._wait()
+            try:
+                self.transport.write_prepared(
+                    src_layout=src_layout,
+                    src_indices=src_indices,
+                    remote=remote,
+                    dst_layout=dst_layout,
+                    dst_indices=dst_indices,
+                )
+            except NixlTransferError:
+                self.buffer.nixl_poisoned = True
+                raise

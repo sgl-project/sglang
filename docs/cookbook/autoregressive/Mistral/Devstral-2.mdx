@@ -68,9 +68,10 @@ The TP size is set to the minimum required for the selected model size.
 </Note>
 
 
-import { Devstral2Deployment } from "/src/snippets/autoregressive/devstral-2-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/mistralai/devstral-2.jsx";
 
-<Devstral2Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration tips
 
@@ -165,7 +166,7 @@ print(resp.choices[0].message.content)
 Devstral 2 supports tool calling capabilities. Enable the tool call parser:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model mistralai/Devstral-2-123B-Instruct-2512 \
   --tp 2 \
   --tool-call-parser mistral
@@ -285,7 +286,7 @@ For basic API usage and request examples, please refer to:
 
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path mistralai/Devstral-2-123B-Instruct-2512 \
   --tp 8 \
   --trust-remote-code \
@@ -301,7 +302,7 @@ python3 -m sglang.launch_server \
 - **Model Deployment**
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path mistralai/Devstral-2-123B-Instruct-2512 \
   --tp 8 \
   --trust-remote-code \

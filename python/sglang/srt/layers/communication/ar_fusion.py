@@ -15,6 +15,7 @@ import torch
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication import fused_all_reduce
 from sglang.kernels.ops.communication.comm_registry import CommRegistry
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -37,6 +38,24 @@ def register_comm(provider: Callable[[], Communicator], *, world_size: int) -> N
 
 def is_registered(world_size: int) -> bool:
     return world_size in _COMMS
+
+
+def fused_push_plane_allowed() -> bool:
+    """Whether this run may stage TP reductions through the fused push plane.
+
+    Reads the resolved run mode, not the raw CLI: ``--enable-deterministic-inference``
+    resolves ``disable_custom_all_reduce`` to True on CUDA with tp > 1 and enables
+    batch-invariant mode at runner init. The plane may neither request a multicast
+    workspace nor fire when the run asked for the ordinary collective.
+    """
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    execution = get_exec()
+    return not (
+        execution.comm.disable_custom_all_reduce
+        or execution.deterministic.enable_deterministic_inference
+        or is_batch_invariant_mode_enabled()
+    )
 
 
 def fits_push_slot(max_push_size: int, num_tokens: int, hidden_size: int) -> bool:

@@ -12,9 +12,10 @@ from sglang.kernels.jit.benchmark.utils import (
     get_benchmark_range,
     run_benchmark,
 )
-from sglang.kernels.ops.kv_canary.plan import launch_canary_plan_kernels
-from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.kernels.ops.kv_canary.write import WritePlan
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
+from sglang.srt.kv_canary.plan_input import PlanInput
+from sglang.srt.kv_canary.runner.kernel_launcher import invoke_plan
+from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.kv_canary.bench_cases import (
     POOL_AXIS,
@@ -159,11 +160,6 @@ def _build_plan_inputs(
         raise ValueError(f"kv-canary bench: bs_padded={bs_padded} must be >= bs={bs}")
     write_req_capacity = max(1, effective_bs)
 
-    verify_plan = VerifyPlan.allocate(verify_capacity=verify_capacity, device=device)
-    write_plan = WritePlan.allocate(
-        write_req_capacity=write_req_capacity, device=device
-    )
-
     req_pool_indices = torch.zeros(effective_bs, dtype=torch.int64, device=device)
     req_pool_indices[:bs] = torch.arange(1, bs + 1, dtype=torch.int64, device=device)
     prefix_lens = torch.zeros(effective_bs, dtype=torch.int64, device=device)
@@ -184,45 +180,60 @@ def _build_plan_inputs(
         col_idx = torch.arange(max_seq_len, dtype=torch.int32, device=device).unsqueeze(
             0
         )
-        req_to_token[1 : bs + 1] = (row_idx - 1) * max_seq_len + col_idx
+        req_to_token[1 : bs + 1] = (row_idx - 1) * max_seq_len + col_idx + 1
 
-    if swa_window_size > 0:
-        full_pool_size = effective_bs * max_seq_len + 1
-        full_to_swa: Optional[torch.Tensor] = torch.arange(
-            full_pool_size + 1, dtype=torch.int64, device=device
+    # Each request's new rows follow its prefix in its request-table row.
+    if bs > 0 and extend_len > 0:
+        out_cache_loc = (
+            req_to_token[1 : bs + 1, prefix_len : prefix_len + extend_len]
+            .reshape(-1)
+            .to(torch.int64)
+            .contiguous()
         )
-        full_to_swa[-1] = -1
     else:
-        full_to_swa = None
-
-    return dict(
-        verify_plan_out=verify_plan,
-        write_plan_out=write_plan,
+        out_cache_loc = torch.empty(0, dtype=torch.int64, device=device)
+    num_new = int(out_cache_loc.numel())
+    workspace = ForwardWorkspace.allocate(
+        num_bands=1,
+        verify_capacity=verify_capacity,
+        write_req_capacity=write_req_capacity,
+        write_entry_capacity=max(1, num_new),
+        device=device,
+    )
+    rows = PhysicalRows.table(
+        req_to_token[1:].clone(), 1, out_cache_loc if swa_window_size else None
+    )
+    verify_plan = workspace.checks(0, rows, 1)
+    plan_input = PlanInput(
         req_pool_indices=req_pool_indices,
         prefix_lens=prefix_lens,
         extend_seq_lens=extend_seq_lens,
+        input_ids=torch.zeros(num_new, dtype=torch.int64, device=device),
+        positions=torch.zeros(num_new, dtype=torch.int64, device=device),
+        out_cache_loc=out_cache_loc,
+    )
+    return dict(
+        workspace=workspace,
+        plan_input=plan_input,
+        verify_plan_out=verify_plan,
+        write_plan_out=workspace.write_plans[0],
+        write_rows_out=workspace.write_rows[0][:num_new],
         req_to_token=req_to_token,
         swa_window_size=swa_window_size,
-        full_to_swa_index_mapping=full_to_swa,
-        verify_capacity=int(verify_plan.verify_slot_indices.shape[0]),
+        num_label_rows=int(req_to_token.max().item()) + 2,
     )
 
 
 def _make_plan_callable(inputs: dict):
     def fn() -> None:
-        launch_canary_plan_kernels(
-            verify_plan_out=inputs["verify_plan_out"],
-            write_plan_out=inputs["write_plan_out"],
-            req_pool_indices=inputs["req_pool_indices"],
-            prefix_lens=inputs["prefix_lens"],
-            extend_seq_lens=inputs["extend_seq_lens"],
-            req_to_token=inputs["req_to_token"],
+        invoke_plan(
+            plan_input=inputs["plan_input"],
+            verify_plan=inputs["verify_plan_out"],
+            write_plan=inputs["write_plan_out"],
+            write_rows=inputs["write_rows_out"],
+            num_label_rows=inputs["num_label_rows"],
+            table_shape=inputs["req_to_token"].shape,
             swa_window_size=inputs["swa_window_size"],
-            full_to_swa_index_mapping=inputs["full_to_swa_index_mapping"],
-            verify_capacity=inputs["verify_capacity"],
-            req_to_verify_expected_tokens=None,
-            req_to_verify_expected_tokens_valid_lens=None,
-            kv_token_id_vs_position_offset=0,
         )
 
     return fn

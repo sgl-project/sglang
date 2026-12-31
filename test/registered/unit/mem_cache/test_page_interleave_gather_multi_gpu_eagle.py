@@ -108,6 +108,7 @@ def _mtp_make_draft_pool(target, allocator, kind, start_layer):
     kvc = KVCacheConfigurator.__new__(KVCacheConfigurator)
     kvc.device = target.device
     kvc.is_draft_worker = True
+    kvc.token_to_kv_pool = None
     kvc.page_size = _GATHER_PAGE_SIZE
     kvc.use_mla_backend = kind == "mla"
     kvc.kv_cache_dtype = _GATHER_DTYPE
@@ -298,6 +299,9 @@ def _run_mtp(rank, port, kind):
         _mtp_make_draft_pool(target, allocator, kind, start_layer=start)
         for start in (0, 61)
     ]
+    if kind == "mha":
+        # Exercise the fallback writer against the same byte-exact checks.
+        drafts[-1]._use_store_cache = False
     pools = [target, *drafts]
     for other in drafts:
         assert other._page_pos.data_ptr() != target._page_pos.data_ptr()

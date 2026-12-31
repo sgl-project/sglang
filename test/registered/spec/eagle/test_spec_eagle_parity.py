@@ -49,7 +49,12 @@ class TestEagle3ParityXPU(SpecParityKit, _Eagle3ParityBase):
     # Decode full-graph was active by default when this test was added
     # (via XPUCudaGraphBackend). Opt in explicitly now that it is disabled
     # by default so the coverage is preserved.
-    extra_args = ("--cuda-graph-config", '{"decode":{"backend":"full"}}')
+    # Parity prompts run one at a time; bs=64 verify + draft captures took ~10 GB
+    # and left nothing for draft-extend, so cap all three graphs at 16.
+    extra_args = (
+        "--cuda-graph-config",
+        '{"decode":{"backend":"full","max_bs":16}}',
+    )
     # EAGLE3 + full CUDA-graph decode capture on XPU takes >600s from cold on
     # Arc-class GPUs; the 600s default trips a spurious launch timeout here.
     server_launch_timeout = 1800

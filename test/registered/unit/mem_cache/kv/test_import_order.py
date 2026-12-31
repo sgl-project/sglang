@@ -31,6 +31,7 @@ LAYERS = {
     "requests": 5,
     "advance": 5,
     "state_storage": 5,
+    "track_slots": 5,
     "router": 6,
     "routed_cache": 6,
     "storage": 7,

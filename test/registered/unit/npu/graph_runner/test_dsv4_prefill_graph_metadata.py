@@ -122,6 +122,8 @@ class TestDsv4PrefillGraphMetadata(CustomTestCase):
         state = Dsv4PrefillGraphMetadata.allocate(
             backend=backend, seed=seed, num_tokens=128, max_context_len=1024
         )
+        assert state.c4_page_table is not None
+        assert state.c128_page_table is not None
         self.assertEqual(tuple(state.swa_page_table.shape), (1, 8))
         self.assertEqual(tuple(state.c4_page_table.shape), (1, 8))
         self.assertEqual(tuple(state.c128_page_table.shape), (1, 2))
@@ -133,6 +135,8 @@ class TestDsv4PrefillGraphMetadata(CustomTestCase):
         state = Dsv4PrefillGraphMetadata.allocate(
             backend=backend, seed=_seed(128), num_tokens=128, max_context_len=1024
         )
+        assert state.c4_page_table is not None
+        assert state.c128_page_table is not None
         tables = [state.swa_page_table, state.c4_page_table, state.c128_page_table]
         pointers = [table.data_ptr() for table in tables]
         shapes = [table.shape for table in tables]
@@ -166,6 +170,10 @@ class TestDsv4PrefillGraphMetadata(CustomTestCase):
 
         self.assertIs(state.metadata, seed)
         self.assertIs(seed.dsv4_prefill_graph_state, state)
+        # The V4 protocol object must not carry V4.1-only state.
+        self.assertFalse(hasattr(state, "live_mask"))
+        self.assertFalse(hasattr(state, "win_sparse_indices"))
+        self.assertFalse(hasattr(state, "index_page_tables"))
 
         # Capture must not write through to a real request slot.
         self.assertEqual(seed.c4_loc.shape, (compress_capacity(128, 4, 1),))
