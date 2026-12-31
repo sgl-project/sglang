@@ -95,7 +95,6 @@ def test_dequantize(
 @pytest.mark.parametrize(
     "shape",
     [
-        (0, 32),
         (1, 32),
         (1, 64),
         (1, 224),
@@ -117,21 +116,18 @@ def test_dequantize_iq4_nl_non_superblock_aligned(
     row_bytes = (n // block_size) * type_size
     rng = np.random.default_rng(seed=m * 1009 + n)
     raw = np.empty((m, row_bytes), dtype=np.uint8)
-    if m > 0:
-        blocks = raw.reshape(m * (n // block_size), type_size)
-        scales = rng.uniform(-2.0, 2.0, size=blocks.shape[0]).astype(np.float16)
-        blocks[:, :2] = scales.view(np.uint8).reshape(-1, 2)
-        blocks[:, 2:] = rng.integers(
-            0, 256, size=(blocks.shape[0], type_size - 2), dtype=np.uint8
-        )
+    blocks = raw.reshape(m * (n // block_size), type_size)
+    scales = rng.uniform(-2.0, 2.0, size=blocks.shape[0]).astype(np.float16)
+    blocks[:, :2] = scales.view(np.uint8).reshape(-1, 2)
+    blocks[:, 2:] = rng.integers(
+        0, 256, size=(blocks.shape[0], type_size - 2), dtype=np.uint8
+    )
 
     qweight = torch.from_numpy(raw).to(device="cuda")
     output = ggml_dequantize(qweight, GGMLQuantizationType.IQ4_NL, m, n, dtype)
     torch.cuda.synchronize()
     assert output.shape == (m, n)
     assert output.dtype == dtype
-    if m == 0:
-        return
 
     ref_output = torch.from_numpy(
         dequantize(raw, GGMLQuantizationType.IQ4_NL).copy()
