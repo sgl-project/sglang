@@ -568,7 +568,7 @@ class SchedulerBatchResultProcessor:
 
             hidden_state_offset = 0
             prefill_hidden_capture_mode = self._get_prefill_hidden_capture_mode(
-                batch,
+                batch, result
             )
 
             # Without prefix sharing, decode reads only the SWA window, so a
@@ -1056,13 +1056,15 @@ class SchedulerBatchResultProcessor:
             )
 
     @staticmethod
-    def _get_prefill_hidden_capture_mode(batch: ScheduleBatch) -> CaptureHiddenMode:
+    def _get_prefill_hidden_capture_mode(
+        batch: ScheduleBatch, result: GenerationBatchResult
+    ) -> CaptureHiddenMode:
         return get_required_capture_hidden_mode(
             max(
                 batch.return_hidden_states_mode,
                 get_server_return_hidden_states_mode(),
             ),
-            batch.spec_info,
+            result.next_draft_input,
         )
 
     def _apply_prefill_grammar(

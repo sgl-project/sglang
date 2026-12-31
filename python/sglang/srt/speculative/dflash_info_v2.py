@@ -111,9 +111,6 @@ class DFlashDraftInputV2(SpecInput):
     _prepare_cur_kv_lens_gpu_buf: Optional[torch.Tensor] = None
     _prepare_nxt_kv_lens_gpu_buf: Optional[torch.Tensor] = None
 
-    # Filled by scheduler after dispatch.
-    future_indices: Optional[torch.Tensor] = None
-
     verify_token_budget: Optional[int] = None
 
     def __post_init__(self):
@@ -267,55 +264,3 @@ class DFlashDraftInputV2(SpecInput):
         batch.seq_lens_sum = committed_seq_lens_sum
         self.nxt_kv_lens_cpu = nxt_kv_lens_cpu_t
         self.nxt_kv_lens_sum = nxt_kv_lens_sum
-
-    def filter_batch(
-        self,
-        new_indices: torch.Tensor,
-        new_indices_cpu: Optional[List[int]] = None,
-    ):
-        if self.nxt_kv_lens_cpu is not None:
-            if new_indices_cpu is not None:
-                self.nxt_kv_lens_cpu = self.nxt_kv_lens_cpu[new_indices_cpu]
-            else:
-                self.nxt_kv_lens_cpu = self.nxt_kv_lens_cpu[new_indices.cpu()]
-            self.nxt_kv_lens_sum = int(self.nxt_kv_lens_cpu.sum().item())
-
-        if self.future_indices is not None:
-            self.future_indices = self.future_indices[new_indices]
-            return
-
-        self.topk_p = self.topk_p[new_indices]
-        self.topk_index = self.topk_index[new_indices]
-        self.bonus_tokens = self.bonus_tokens[new_indices]
-        self.new_seq_lens = self.new_seq_lens[new_indices]
-        self.hidden_states = self.hidden_states[new_indices]
-
-    def merge_batch(self, spec_info: "DFlashDraftInputV2"):
-        if self.nxt_kv_lens_cpu is not None:
-            assert spec_info.nxt_kv_lens_cpu is not None
-            self.nxt_kv_lens_cpu = torch.cat(
-                [self.nxt_kv_lens_cpu, spec_info.nxt_kv_lens_cpu]
-            )
-            self.nxt_kv_lens_sum = int(self.nxt_kv_lens_cpu.sum().item())
-        elif spec_info.nxt_kv_lens_cpu is not None:
-            self.nxt_kv_lens_cpu = spec_info.nxt_kv_lens_cpu
-            self.nxt_kv_lens_sum = spec_info.nxt_kv_lens_sum
-
-        if self.future_indices is not None:
-            assert spec_info.future_indices is not None
-            self.future_indices = torch.cat(
-                [self.future_indices, spec_info.future_indices]
-            )
-            return
-
-        self.topk_p = torch.cat([self.topk_p, spec_info.topk_p], dim=0)
-        self.topk_index = torch.cat([self.topk_index, spec_info.topk_index], dim=0)
-        self.bonus_tokens = torch.cat(
-            [self.bonus_tokens, spec_info.bonus_tokens], dim=0
-        )
-        self.new_seq_lens = torch.cat(
-            [self.new_seq_lens, spec_info.new_seq_lens], dim=0
-        )
-        self.hidden_states = torch.cat(
-            [self.hidden_states, spec_info.hidden_states], dim=0
-        )
