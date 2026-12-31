@@ -313,6 +313,10 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether storage can hold Full KV past its last SWA window, a gap the cache
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
+    # copied from PR #61353
+    # Whether a finished request gives up its out-of-window SWA rows when
+    # checkpointing into the tree. LMCache still has to store them.
+    _trims_finished_prefill: bool = True
     # Set by defer_device_frees: device frees collect here instead.
     _deferred_free_sink: Optional[list] = None
     # Joins the per-shard residency of a backend that publishes KV events;
@@ -1940,8 +1944,15 @@ class UnifiedRadixCache(BasePrefixCache):
             is_bigram=self.tree_core.is_eagle,
         )
 
+        # Under overlap scheduling, decode_batch_idx == 0 skips maybe_evict_swa,
+        # and later decodes can finish up to SGLANG_SWA_EVICTION_INTERVAL tokens
+        # ahead of their last periodic trim; retire out-of-window SWA rows before
+        # inserting any non-empty span unless the storage subclass opts out.
+        trims_window = not is_finished or (
+            self._trims_finished_prefill and effective_cache_len > 0
+        )
         if (
-            not is_finished
+            trims_window
             and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
         ):
             # The frontier lands a page below page_floor(pre_len + 1), which has to
