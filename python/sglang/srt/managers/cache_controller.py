@@ -767,6 +767,10 @@ class HiCacheController:
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
+        from sglang.srt.mem_cache.pool_host.mha_mxfp8 import MHATokenToKVPoolMXFP8Host
+
+        if isinstance(self.storage_host_pool, MHATokenToKVPoolMXFP8Host):
+            self.storage_host_pool.check_storage_support()
         initialize = partial(
             self._attach_storage_backend,
             storage_backend,

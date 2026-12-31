@@ -64,14 +64,17 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
             raise NotImplementedError(
                 "MXFP8 KV host pool does not pack MTP draft KV layers."
             )
-        interleaved = (
-            buffer_info.scales is not None
-            and buffer_info.scales.layout == KVScaleLayout.MXFP8_INTERLEAVED
+        # Both layouts keep one page of scales per row on axis 0.
+        page_rows = buffer_info.scales is not None and buffer_info.scales.layout in (
+            KVScaleLayout.MXFP8_INTERLEAVED,
+            KVScaleLayout.NVFP4_NATIVE,
         )
-        if not interleaved:
+        if not page_rows:
             raise NotImplementedError(
-                "MXFP8 KV host pool requires the interleaved (page_size=128) scale layout."
+                "MXFP8 KV host pool requires the interleaved (page_size=128) or "
+                "native NVFP4 scale layout."
             )
+        self.scale_layout = buffer_info.scales.layout
         k_scales = buffer_info.scales.k
         v_scales = buffer_info.scales.v
         # HostKVCache calls get_size_per_token during base initialization.
@@ -261,6 +264,12 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
         self.k_scale_host = None
         self.v_scale_host = None
         super().destroy()
+
+    def check_storage_support(self) -> None:
+        if self.scale_layout == KVScaleLayout.NVFP4_NATIVE:
+            raise NotImplementedError(
+                "The native NVFP4 host pool does not support a storage backend."
+            )
 
     def _storage_pages_unsupported(self) -> NotImplementedError:
         return NotImplementedError(
