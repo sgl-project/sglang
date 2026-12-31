@@ -8,7 +8,10 @@ import torch
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.platform_hook import handle_cpu_backends
-from sglang.srt.arg_groups.validation_hook import validate_ib_devices
+from sglang.srt.arg_groups.validation_hook import (
+    validate_device_dtype,
+    validate_ib_devices,
+)
 from sglang.srt.configs.model_config import _get_and_verify_dtype
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -70,12 +73,17 @@ class TestCPUFloat16(CustomTestCase):
                     config = {"dtype": checkpoint_dtype, "model_type": "llama"}
                     self.assertEqual(_get_and_verify_dtype(config, "auto"), expected)
 
-    @patch("sglang.srt.arg_groups.platform_hook.is_host_cpu_arm64", return_value=False)
-    def test_explicit_float16_is_refused(self, _mock_is_arm64):
-        self._patch_cpu("sglang.srt.arg_groups.platform_hook", has_amx_fp16=False)
-        server_args = ServerArgs(model_path="dummy", device="cpu", dtype="float16")
-        with self.assertRaisesRegex(ValueError, "AMX-FP16"):
-            handle_cpu_backends(server_args)
+    def test_explicit_float16(self):
+        module = "sglang.srt.arg_groups.validation_hook"
+        self._patch_cpu(module, has_amx_fp16=False)
+        for dtype in ("float16", "half"):
+            with self.assertRaisesRegex(ValueError, "AMX-FP16"):
+                validate_device_dtype(dtype, "cpu")
+            validate_device_dtype(dtype, "cuda")
+        for dtype in ("auto", "bfloat16"):
+            validate_device_dtype(dtype, "cpu")
+        self._patch_cpu(module, has_amx_fp16=True)
+        validate_device_dtype("float16", "cpu")
 
 
 class TestServerArgsIBDeviceValidation(CustomTestCase):

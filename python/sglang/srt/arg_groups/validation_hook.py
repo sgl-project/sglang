@@ -47,6 +47,7 @@ from sglang.srt.runtime_context import (
     num_dp_ranks_of,
 )
 from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS
+from sglang.srt.utils.device import cpu_has_amx_fp16_support, cpu_has_amx_support
 from sglang.srt.utils.runai_utils import is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
@@ -682,6 +683,7 @@ def check_server_args(server_args: Any):
 
     validate_device_sampling_backend(cfg.sampling_backend, cfg.device)
     validate_device_lora_backend(cfg.lora_backend, cfg.device)
+    validate_device_dtype(cfg.dtype, cfg.device)
 
     # grpc_port is None for HTTP-only launches, so the == comparison is
     # already False there; no explicit None check needed.
@@ -959,6 +961,20 @@ def validate_device_lora_backend(lora_backend: str, device: str) -> None:
     if lora_backend == "intel_xpu" and device != "xpu":
         raise ValueError(
             f"--lora-backend intel_xpu requires --device xpu, got --device {device}"
+        )
+
+
+def validate_device_dtype(dtype: str, device: str) -> None:
+    # The CPU engine packs weights for the AMX kernels with every attention
+    # backend, and float16 needs AMX-FP16 there.
+    if (
+        dtype in ("half", "float16")
+        and device == "cpu"
+        and cpu_has_amx_support()
+        and not cpu_has_amx_fp16_support()
+    ):
+        raise ValueError(
+            f"--dtype {dtype} needs a CPU with AMX-FP16. Please use --dtype bfloat16."
         )
 
 

@@ -25,11 +25,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.device import (
-    cpu_has_amx_fp16_support,
-    cpu_has_amx_support,
-    is_host_cpu_arm64,
-)
+from sglang.srt.utils.device import is_host_cpu_arm64
 
 logger = logging.getLogger(__name__)
 
@@ -651,16 +647,6 @@ def handle_cpu_backends(server_args: Any):
             "_handle_cpu_backends",
             sampling_backend="pytorch",
         )
-        if (
-            cfg.dtype in ("half", "float16")
-            and cfg.attention_backend == "intel_amx"
-            and cpu_has_amx_support()
-            and not cpu_has_amx_fp16_support()
-        ):
-            raise ValueError(
-                f"--dtype {cfg.dtype} with the intel_amx attention backend needs a "
-                "CPU with AMX-FP16. Please use --dtype bfloat16."
-            )
 
 
 def handle_hpu_backends(server_args: Any):
