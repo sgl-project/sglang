@@ -323,11 +323,14 @@ class BaseRunner(ABC):
         if hybrid_gdn_config(mr.model_config) is not None:
             from sglang.srt.layers.attention.linear.gdn_backend import (
                 prewarm_gdn_prefill_kernels,
-                prewarm_gdn_verify_commit,
             )
 
             prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
             if is_hip() and is_gfx1250_supported():
+                from sglang.srt.layers.attention.linear.gdn_backend import (
+                    prewarm_gdn_verify_commit,
+                )
+
                 prewarm_gdn_verify_commit(
                     attn_backend=mr.attn_backend,
                     max_rows=get_schedule().max_running_requests,
