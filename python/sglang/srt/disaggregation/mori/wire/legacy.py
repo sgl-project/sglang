@@ -18,10 +18,16 @@ import numpy.typing as npt
 from mori.io import EngineDesc
 
 from sglang.srt.disaggregation.common import legacy
-from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG, ABORT_TAG
+from sglang.srt.disaggregation.common.legacy import (
+    ABORT_ACK_TAG,
+    ABORT_TAG,
+    AUX_DATA_TAG,
+)
+from sglang.srt.disaggregation.common.legacy import encode_aux_data as encode_aux_data
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AuxData,
     KvStatus,
     WireError,
 )
@@ -33,18 +39,8 @@ from sglang.srt.disaggregation.mori.peer_info import (
 
 # Frame 0 of every REGISTER, TRANSFER and KV_STATUS.
 GUARD = b"MoriMsgGuard"
-AUX_DATA_TAG = b"AUX_DATA"
 # Where a TRANSFER carries its room, after GUARD.
 _REGISTER_ROOM = b"None"
-
-
-class AuxData(msgspec.Struct, frozen=True):
-    """One metadata buffer row a prefill rank sends a decode rank over TCP."""
-
-    room: int
-    buffer_index: int
-    aux_index: int
-    data: bytes
 
 
 def _ascii(value) -> bytes:
@@ -251,17 +247,6 @@ def parse_transfer(msg: List[bytes]) -> TransferInfo:
 
 
 # ======== AUX_DATA ========
-
-
-def encode_aux_data(aux: AuxData) -> List[bytes]:
-    return [
-        AUX_DATA_TAG,
-        _ascii(aux.room),
-        _ascii(aux.buffer_index),
-        _ascii(aux.aux_index),
-        struct.pack(">I", len(aux.data)),
-        aux.data,
-    ]
 
 
 def parse_aux_data(msg: List[bytes]) -> AuxData:
