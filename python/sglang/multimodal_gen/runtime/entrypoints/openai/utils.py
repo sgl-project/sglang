@@ -8,7 +8,7 @@ import tempfile
 import time
 import types
 import typing
-from collections.abc import Collection, Mapping, MutableSequence, Sequence
+from collections.abc import Collection, Iterable, Mapping, MutableSequence, Sequence
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Generator, Literal, Optional
@@ -223,6 +223,30 @@ def _parse_request_extra_container(value: Any) -> dict[str, Any]:
     return flatten_extra_params(dict(value))
 
 
+def _request_extra_sources(request: Any) -> list[dict[str, Any]]:
+    """Parse the request's extra containers once, in precedence order."""
+    extra = dict(getattr(request, "model_extra", None) or {})
+    direct = {
+        key: value
+        for key, value in extra.items()
+        if key not in _REQUEST_EXTRA_CONTAINERS
+    }
+    sources = [flatten_extra_params(direct)]
+    for container_name in _REQUEST_EXTRA_CONTAINERS:
+        nested = _parse_request_extra_container(extra.get(container_name))
+        if nested:
+            sources.append(nested)
+    return sources
+
+
+def _extra_value_from_sources(sources: list[dict[str, Any]], field_name: str) -> Any:
+    for source in sources:
+        value = source.get(field_name)
+        if value is not None:
+            return value
+    return None
+
+
 def request_extra_value(request: Any, field_name: str) -> Any:
     """Read an extension field while preserving top-level precedence.
 
@@ -230,22 +254,18 @@ def request_extra_value(request: Any, field_name: str) -> Any:
     the active SamplingParams subclass to decide which model-owned fields are
     valid; transport helpers must not introduce per-model allowlists.
     """
+    return _extra_value_from_sources(_request_extra_sources(request), field_name)
 
-    extra = dict(getattr(request, "model_extra", None) or {})
-    direct = {
-        key: value
-        for key, value in extra.items()
-        if key not in _REQUEST_EXTRA_CONTAINERS
-    }
-    direct = flatten_extra_params(direct)
-    if field_name in direct and direct[field_name] is not None:
-        return direct[field_name]
 
-    for container_name in _REQUEST_EXTRA_CONTAINERS:
-        nested = _parse_request_extra_container(extra.get(container_name))
-        if field_name in nested and nested[field_name] is not None:
-            return nested[field_name]
-    return None
+def request_extra_values(request: Any, field_names: Iterable[str]) -> dict[str, Any]:
+    """Resolve multiple extension fields with a single parse of the request."""
+    sources = _request_extra_sources(request)
+    resolved = {}
+    for field_name in field_names:
+        value = _extra_value_from_sources(sources, field_name)
+        if value is not None:
+            resolved[field_name] = value
+    return resolved
 
 
 def request_field_value(request: BaseModel, field_name: str) -> Any:
@@ -293,12 +313,9 @@ def request_model_kwargs(
     api: Literal["image", "video"],
 ) -> dict[str, Any]:
     """Extract only constructor fields declared by the active model contract."""
-    kwargs = {}
-    for field_name in get_sampling_request_extra_fields(sampling_params_cls, api):
-        value = request_extra_value(request, field_name)
-        if value is not None:
-            kwargs[field_name] = value
-    return kwargs
+    return request_extra_values(
+        request, get_sampling_request_extra_fields(sampling_params_cls, api)
+    )
 
 
 def _raise_if_unknown_fields(unknown: set[str], allowed: set[str]) -> None:
