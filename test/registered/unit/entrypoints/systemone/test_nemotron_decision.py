@@ -129,6 +129,113 @@ class TestNemotronDecisionEncoding(CustomTestCase):
                 len(states),
             )
 
+    def test_cached_prefix_checks_only_tail_and_preserves_validation(self):
+        state = {"city": "Paris " * 100}
+        questions = {
+            "q1": SimpleNamespace(type="noul", instructions="First?", criteria=None),
+            "q2": SimpleNamespace(type="noul", instructions="Second?", criteria=None),
+            "q3": SimpleNamespace(type="noul", instructions="Third?", criteria=None),
+        }
+        encoder = self._separator_encoder()
+        expected = [encoder.encode(state, q, {}) for q in questions.values()]
+        checked = []
+        orig_check = encoder._check_prompt
+
+        def record_check(ids, *, cached_prefix=False):
+            checked.append((len(ids), cached_prefix))
+            return orig_check(ids, cached_prefix=cached_prefix)
+
+        with patch.object(encoder, "_check_prompt", side_effect=record_check):
+            actual = list(encoder.encode_questions(state, questions, {}))
+
+        self.assertEqual(actual, expected)
+        prefix_len = len(encoder.packing_prefix(expected[0][0]))
+        self.assertEqual(
+            checked,
+            [
+                (len(expected[0][0]), False),
+                (len(expected[1][0]) - prefix_len, True),
+                (len(expected[2][0]) - prefix_len, True),
+            ],
+        )
+
+        # Cached prefix hits must reject every invalid tail or prefix mutation
+        # with the same ValueError as full-prompt validation.
+        cases = (
+            (
+                "missing trailing mask",
+                "{% if 'Bad?' in decision_content %}{{ decision_content }}"
+                "{% else %}{{ decision_content }}<SPECIAL_100>{% endif %}",
+                "trailing mask",
+            ),
+            (
+                "duplicate mask in tail",
+                "{% if 'Bad?' in decision_content %}{{ decision_content }}<SPECIAL_100><SPECIAL_100>"
+                "{% else %}{{ decision_content }}<SPECIAL_100>{% endif %}",
+                "trailing mask",
+            ),
+            (
+                "tokens after mask",
+                "{% if 'Bad?' in decision_content %}{{ decision_content }}<SPECIAL_100>extra"
+                "{% else %}{{ decision_content }}<SPECIAL_100>{% endif %}",
+                "trailing mask",
+            ),
+            (
+                "mask added to prefix",
+                "{% if 'Bad?' in decision_content %}<SPECIAL_100>{{ decision_content }}<SPECIAL_100>"
+                "{% else %}{{ decision_content }}<SPECIAL_100>{% endif %}",
+                "trailing mask",
+            ),
+            (
+                "duplicate state-end in tail",
+                "{% if 'Bad?' in decision_content %}{{ decision_content }}<SPECIAL_101><SPECIAL_100>"
+                "{% else %}{{ decision_content }}<SPECIAL_100>{% endif %}",
+                "state-end",
+            ),
+        )
+        bad_questions = {
+            "ok": SimpleNamespace(type="noul", instructions="First?", criteria=None),
+            "bad": SimpleNamespace(type="noul", instructions="Bad?", criteria=None),
+        }
+        for name, template, message in cases:
+            with self.subTest(case=name):
+                self.metadata["chat_template"] = template
+                bad_encoder = self._separator_encoder()
+                encoded = bad_encoder.encode_questions(state, bad_questions, {})
+                self.assertEqual(
+                    next(encoded), bad_encoder.encode(state, bad_questions["ok"], {})
+                )
+                with self.assertRaisesRegex(ValueError, message):
+                    next(encoded)
+
+        # An unchecked _encode_content call must not cache a prefix that
+        # already contains mask_token_id.
+        self.metadata["chat_template"] = "{{ decision_content }}<SPECIAL_100>"
+        poison_encoder = self._separator_encoder()
+        poison_encoder.metadata["chat_template"] = (
+            "<SPECIAL_100>{{ decision_content }}<SPECIAL_100>"
+        )
+        cache = _RequestCache()
+        poison_encoder._encode_content(
+            dict(state=state, question="First?", options=[]), prefix_cache=cache
+        )
+        self.assertEqual(cache.prefix_ids, {})
+        with self.assertRaisesRegex(ValueError, "trailing mask"):
+            poison_encoder.encode(state, bad_questions["ok"], {}, prefix_cache=cache)
+
+        # Even if tokenization emits an extra state_end_token_id in tail[1:],
+        # cached_prefix validation still rejects it.
+        self.metadata["chat_template"] = "{{ decision_content }}<SPECIAL_100>"
+        tail_sep_encoder = self._separator_encoder()
+        with self.assertRaisesRegex(ValueError, "state-end"):
+            tail_sep_encoder._check_prompt(
+                [
+                    tail_sep_encoder.state_end_token_id,
+                    tail_sep_encoder.mask_token_id,
+                ],
+                cached_prefix=True,
+            )
+
     def test_reuse_preserves_template_prefixes_and_added_token_whitespace(self):
         self.tokenizer.add_special_tokens(
             {
