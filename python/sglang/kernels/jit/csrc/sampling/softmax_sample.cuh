@@ -403,9 +403,12 @@ struct SoftmaxSampleKernel {
     CHECK_HOST(vocab_size / kSampleVecSize > kClusterSize * (kVecsPerThread - 1) * kThreads)
         << "softmax_sample: vocab_size " << vocab_size << " leaves a thread's vector other than the last empty";
 
+    const auto device = device_.unwrap();
+    const auto state_dev = state_device.unwrap();
+    const bool captured = state_dev.device_type == kDLCUDA;
+    CHECK_HOST(!captured || state_dev == device) << state_dev.device_id << ' ' << device.device_id;
     const auto seed_data = static_cast<const int64_t*>(seed.data_ptr());
     const auto offset_data = static_cast<const int64_t*>(offset.data_ptr());
-    const bool captured = state_device.unwrap().device_type == kDLCUDA;
     const auto intragraph_value = static_cast<uint64_t>(*static_cast<const int64_t*>(intragraph.data_ptr()));
     const auto params = SoftmaxSampleParams{
         .input = static_cast<const float*>(input.data_ptr()),
@@ -422,7 +425,6 @@ struct SoftmaxSampleKernel {
         .offset = intragraph_value + (captured ? 0 : static_cast<uint64_t>(*offset_data)),
         .num_vecs = vocab_size / kSampleVecSize,
     };
-    const auto device = device_.unwrap();
     init_attributes(device.device_id);
     auto launcher = LaunchKernel({kClusterSize, num_rows}, kThreads, device);
     if constexpr (kClusterSize > 1) {

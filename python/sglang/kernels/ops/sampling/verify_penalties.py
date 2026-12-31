@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
 if TYPE_CHECKING:
@@ -14,6 +15,8 @@ _SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 @cache_once
 def _jit_verify_penalties_module(dtype: torch.dtype) -> Module:
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("verify_penalties requires CUDA SM80+")
     assert dtype in _SUPPORTED_DTYPES, f"{dtype} not in {_SUPPORTED_DTYPES}"
     args = make_cpp_args(dtype)
     return load_jit(
