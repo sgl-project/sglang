@@ -701,7 +701,7 @@ class _StubIndexer(torch.nn.Module):
         self.tp_split_min_rows = None
 
 
-# IndexerKPool has no row split, so no tp_split_min_rows either
+# IndexerKPool splits by a limit of its own, so no tp_split_min_rows either
 class _StubIndexerKPool(torch.nn.Module):
     def __init__(self, **kwargs):
         super().__init__()

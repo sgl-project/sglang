@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 import math
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple
@@ -12,6 +13,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     DUAL_STREAM_TOKEN_THRESHOLD,
+    _IndexerTpSplit,
     rotate_activation,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
@@ -22,6 +24,7 @@ from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
 from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
     dsa_use_prefill_cp,
+    kv_balanced_row_bounds,
 )
 from sglang.srt.layers.attention.mqa_logits_utils import (
     MQA_LOGITS_MAX_BYTES_ROCM,
@@ -41,6 +44,7 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     is_hip,
     is_npu,
+    print_info_once,
 )
 
 if is_cuda():
@@ -77,6 +81,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa.dsa_indexer_hip import FlyDSLLogitsInputs
+    from sglang.srt.layers.attention.dsa.kpool_plan import KPoolExtendPlan
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
 
@@ -103,6 +108,12 @@ def _slice_rows(
 # Below this many requests a rank's share of the logits is too small to pay for
 # the top-k all-gather.
 _KPOOL_TP_SPLIT_MIN_REQS = 4
+# The same for a prefill, in scores (query rows x pooled keys). Not tuned: a round
+# number, the break-even was not measured.
+_KPOOL_TP_SPLIT_MIN_SCORES = 20_000_000
+# What a prefill row costs besides its keys, in tokens of context, when the shares are
+# balanced: 40K (projections, top-k) to 80K (and all-gather) by kernel times on MI355X.
+_KPOOL_TP_SPLIT_ROW_TOKENS = 65536
 
 
 class _KpoolTpSplit(NamedTuple):
@@ -143,6 +154,27 @@ def _kpool_indexer_tp_split(
         reqs_per_rank=per,
         next_n=next_n,
     )
+
+
+@functools.cache
+def _aiter_mqa_logits_fn(num_heads: int, head_dim: int):
+    """AITER's HIP kernel where it serves this device and shape, else its Triton one.
+    The plain indexer keeps FlyDSL's, whose scores its filter top-k reproduces."""
+    try:
+        from aiter.ops.fp8_mqa_logits import fp8_mqa_logits, is_supported
+    except ImportError as e:
+        # The rocm720 images pin an AITER from before this kernel. It serves gfx950 only,
+        # so its absence changes nothing on other GPUs.
+        if is_gfx95_supported():
+            logger.warning(
+                "HIP fp8_mqa_logits unavailable (%s); DSA k-pool prefills use Triton", e
+            )
+    else:
+        if is_supported(num_heads, head_dim):
+            return fp8_mqa_logits
+    from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
+
+    return fp8_mqa_logits
 
 
 def _mqa_logits_row_chunks(
@@ -303,6 +335,13 @@ class IndexerKPool(MultiPlatformOp):
         self.block_size = block_size
         self.scale_fmt = scale_fmt
         self.softmax_scale = self.head_dim**-0.5
+        # The other top-k paths only select and expand in one call, and RoPE rotates the
+        # queries and the keys of the same rows.
+        self.can_split_prefill_rows = (
+            self.skip_rope
+            and envs.SGLANG_OPT_USE_TOPK_V2.get()
+            and not get_exec().deterministic.enable_deterministic_inference
+        )
         if is_gfx942_supported():
             from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
@@ -1089,12 +1128,10 @@ class IndexerKPool(MultiPlatformOp):
         clean_logits: bool,
         flydsl_inputs: Optional[FlyDSLLogitsInputs] = None,
     ) -> torch.Tensor:
-        """Ragged MQA logits: DeepGEMM on CUDA; on ROCm AITER's Triton kernel,
+        """Ragged MQA logits: DeepGEMM on CUDA; on ROCm AITER's HIP or Triton kernel,
         or its FlyDSL one for inputs as ``flydsl_inputs`` (gfx942)."""
         if is_hip():
-            from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
-
-            logits_fn = fp8_mqa_logits
+            logits_fn = _aiter_mqa_logits_fn(*q_fp8.shape[1:])
             if flydsl_inputs is not None:
                 from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
@@ -1107,10 +1144,10 @@ class IndexerKPool(MultiPlatformOp):
                         ks=starts,
                         ke=ends,
                     )
-                    or fp8_mqa_logits
+                    or logits_fn
                 )
             # above 2 GiB of fp32 logits the Triton kernel abort()s (ROCm/aiter#5114);
-            # rows are independent, so block the queries, FlyDSL's along with them
+            # rows are independent, so block the queries, the other kernels' along with them
             num_q, num_k = q_fp8.shape[0], k_fp8.shape[0]
             rows_per_call = mqa_logits_rows_per_chunk(
                 num_rows=num_q,
@@ -1478,6 +1515,126 @@ class IndexerKPool(MultiPlatformOp):
         assert topk_result is not None
         return topk_result
 
+    def _prefill_tp_split(
+        self, forward_batch: ForwardBatch, metadata: BaseIndexerMetadata
+    ) -> Optional[_IndexerTpSplit]:
+        """Shares of a gfx950 prefill's query rows for the attention-TP ranks, of about
+        equal cost, or None where every rank scores all rows."""
+        # Every input is identical across the group, so all ranks take the same
+        # branch and the all-gather cannot diverge.
+        plan = metadata.attn_metadata.kpool_extend_plan
+        if plan is None or not is_gfx95_supported():
+            return None
+        group = get_parallel().attn_tp_group
+        tp = group.world_size
+        if tp <= 1:
+            return None
+        if (
+            not self.can_split_prefill_rows
+            # an adapter finds a row's request by its place in the whole batch
+            or getattr(self.wq_b, "set_lora", False)
+            or getattr(self.weights_proj, "set_lora", False)
+        ):
+            print_info_once(
+                "DSA k-pool indexer: every attn-TP rank scores all prefill rows"
+            )
+            return None
+        print_info_once(
+            f"DSA k-pool indexer: prefill rows split across attn-TP (tp={tp}) from "
+            f"{_KPOOL_TP_SPLIT_MIN_SCORES:,} scores (query rows x pooled keys)"
+        )
+        scores = sum(
+            extend * (seq // self.index_kpool)
+            for seq, extend in zip(
+                forward_batch.seq_lens_cpu.tolist(), forward_batch.extend_seq_lens_cpu
+            )
+        )
+        if scores < _KPOOL_TP_SPLIT_MIN_SCORES:
+            return None
+        rank = group.rank_in_group
+        bounds = kv_balanced_row_bounds(
+            forward_batch.seq_lens_cpu + _KPOOL_TP_SPLIT_ROW_TOKENS,
+            forward_batch.extend_seq_lens_cpu,
+            plan.seq_lens_expanded.shape[0],
+            tp,
+        )
+        sizes = [hi - lo for lo, hi in zip(bounds, bounds[1:])]
+        return _IndexerTpSplit(group, bounds[rank], bounds[rank + 1], sizes)
+
+    def _kpool_topk_by_tp_split(
+        self,
+        tp_split: _IndexerTpSplit,
+        plan: KPoolExtendPlan,
+        *,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        kv_fp8: Tuple[torch.Tensor, torch.Tensor],
+        page_table: Optional[torch.Tensor],
+        page_table_row_index: Optional[torch.Tensor],
+        topk_offsets: Optional[torch.Tensor],
+        out_rows: int,
+    ) -> torch.Tensor:
+        """The top-k of a prefill from this rank's rows of ``q_fp8`` and ``weights``. The
+        ranks exchange the pools they select, ``index_kpool`` times fewer than their
+        tokens, and every rank expands all rows."""
+        from sglang.kernels.ops.attention.dsv4.topk import (
+            topk_expand_kpool_v2,
+            topk_transform_ragged_v2,
+        )
+        from sglang.srt.layers.attention.dsa.dsa_indexer_hip import (
+            tp_split_gather_topk,
+            tp_split_topk_rows,
+        )
+
+        k_fp8, k_scale = kv_fp8
+        pool_lens = plan.pooled_seq_lens_expanded
+        n_real = pool_lens.shape[0]
+        mine = slice(tp_split.row_lo, tp_split.row_hi)
+        lens = pool_lens[mine]
+        starts, ends = plan.ragged_q_ks[mine], plan.ragged_q_ke[mine]
+        no_offset = torch.zeros_like(lens)
+        num_rows = lens.shape[0]
+        buf, selected = tp_split_topk_rows(
+            tp_split, num_rows, self.index_topk // self.index_kpool, lens.device
+        )
+        for rows in _mqa_logits_row_chunks(
+            num_rows=num_rows, num_cols=k_fp8.shape[0], device=q_fp8.device
+        ):
+            logits = self._fp8_mqa_logits(
+                q_fp8[rows],
+                k_fp8,
+                k_scale,
+                weights[rows],
+                starts[rows],
+                ends[rows],
+                clean_logits=False,
+            )
+            topk_transform_ragged_v2(
+                logits,
+                lens[rows],
+                out_offsets=no_offset[rows],
+                out_indices=selected[rows],
+                row_starts=starts[rows],
+            )
+            # Free this chunk's logits before the next one allocates.
+            del logits
+        pools = buf.new_empty((n_real, buf.shape[1]))
+        tp_split_gather_topk(tp_split, buf, pools)
+
+        out = pools.new_empty((out_rows, self.topk_output_width))
+        out[n_real:] = -1
+        topk_expand_kpool_v2(
+            pools,
+            pool_lens,
+            out[:n_real],
+            self.index_kpool,
+            token_seq_lens=plan.seq_lens_expanded.to(torch.int32),
+            page_table=page_table,
+            page_table_row_index=page_table_row_index,
+            out_offsets=_slice_rows(tensor=topk_offsets, rows=slice(n_real)),
+        )
+        return out
+
     def _get_topk_ragged_kpool_plan(
         self,
         forward_batch: ForwardBatch,
@@ -1485,6 +1642,8 @@ class IndexerKPool(MultiPlatformOp):
         q_fp8: torch.Tensor,
         weights: torch.Tensor,
         metadata: BaseIndexerMetadata,
+        tp_split: Optional[_IndexerTpSplit] = None,
+        out_rows: Optional[int] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
             gather_index_k_scale_prefix_into,
@@ -1496,7 +1655,8 @@ class IndexerKPool(MultiPlatformOp):
         weights = weights.squeeze(-1)
 
         device = q_fp8.device
-        total_q = q_fp8.shape[0]
+        # under a tp_split q_fp8 and weights hold this rank's rows only
+        total_q = q_fp8.shape[0] if out_rows is None else out_rows
         seq_lens_expanded = plan.seq_lens_expanded
         pool_lens = plan.pooled_seq_lens_expanded
         ks_per_q = plan.ragged_q_ks
@@ -1538,6 +1698,19 @@ class IndexerKPool(MultiPlatformOp):
                 topk_offsets_all = attn_metadata.topk_indices_offset
         # The plan's table is req_to_token, indexed by request-pool ID.
         assert page_table_all is None or page_table_row_index_all is not None
+
+        if tp_split is not None:
+            return self._kpool_topk_by_tp_split(
+                tp_split,
+                plan,
+                q_fp8=q_fp8,
+                weights=weights,
+                kv_fp8=kv_fp8,
+                page_table=page_table_all,
+                page_table_row_index=page_table_row_index_all,
+                topk_offsets=topk_offsets_all,
+                out_rows=total_q,
+            )
 
         return self._kpool_topk_by_row_chunks(
             q_fp8=q_fp8,
@@ -2124,6 +2297,13 @@ class IndexerKPool(MultiPlatformOp):
             and forward_batch.forward_mode.is_decode_or_idle()
             and self.compress_gate_stream is not None
         )
+        x_q = x
+        tp_split = self._prefill_tp_split(forward_batch, metadata)
+        if tp_split is not None:
+            # Queries and head gates for this rank's rows only, keys for all of them:
+            # every rank stores the whole index.
+            mine = slice(tp_split.row_lo, tp_split.row_hi)
+            x_q, q_lora = x[mine], q_lora[mine]
         query, key, gate_score, head_weights = self._get_q_k_bf16(
             q_lora,
             x,
@@ -2165,14 +2345,14 @@ class IndexerKPool(MultiPlatformOp):
                 kpool_extend_cache = compress_write()
             if return_indices:
                 q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                weights = self._resolve_head_gate_weights(x_q, q_scale, head_weights)
             current_stream.wait_stream(self.alt_stream)
         else:
             if return_indices:
                 q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
             kpool_extend_cache = compress_write()
             if return_indices:
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                weights = self._resolve_head_gate_weights(x_q, q_scale, head_weights)
 
         if not return_indices:
             return None
@@ -2194,6 +2374,8 @@ class IndexerKPool(MultiPlatformOp):
                         q_fp8,
                         weights,
                         metadata,
+                        tp_split,
+                        out_rows=x.shape[0],
                     )
                 else:
                     topk_result = self._get_topk_ragged(

@@ -456,6 +456,18 @@ TOPK_KERNEL void topk_ragged_kpool_kernel(const __grid_constant__ TopKRaggedKpoo
       &smem);
 }
 
+/// The expansion of `topk_ragged_kpool_kernel` alone: `scores` holds each row's selected pools (int32).
+TOPK_KERNEL void kpool_expand_kernel(const __grid_constant__ TopKRaggedKpoolParams params) {
+  const auto bx = blockIdx.x;
+  const auto pool_ids = reinterpret_cast<const int32_t*>(params.scores) + bx * params.score_stride;
+  kpool_expand(
+      static_cast<uint32_t>(params.pool_lens[bx]),
+      params.topk,
+      params.out + bx * params.out_stride,
+      params.get_transform(bx),
+      [pool_ids](uint32_t r) { return pool_ids[r]; });
+}
+
 /// Candidates for a distributed top-k merge (DSA decode context parallel): the
 /// row's top-k as (fp32 score bits, global position) int32 pairs, where local
 /// position l on rank `dcp_rank` is global position `l * dcp_size + dcp_rank`.
@@ -1955,6 +1967,71 @@ struct TopKKernel {
     LaunchKernel(static_cast<uint32_t>(B.unwrap()), kBlockSize, device_.unwrap())
         .config({.use_pdl = kUsePDL})
         .launch(topk_ragged_kpool_kernel<kUsePDL>, params);
+  }
+
+  /**
+   * \brief The expansion of `transform_kpool_ragged` alone, for pools that are selected already.
+   *
+   * \param pools [rows, topk] int32: each row's pools as `transform_ragged` writes them with
+   * zero offsets.
+   * \param page_table One entry per token; row `b` reads its row `page_table_row_index[b]`.
+   */
+  static void expand_kpool(
+      const tvm::ffi::TensorView pools,
+      const tvm::ffi::TensorView pool_lens,
+      const tvm::ffi::TensorView token_seq_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_row_index,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> out_offsets,
+      const tvm::ffi::TensorView out,
+      const uint32_t pool_size) {
+    using namespace host;
+    auto B = SymbolicSize{"batch_size"};
+    auto K = SymbolicSize{"topk"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+
+    TensorMatcher({B, K}).with_dtype<int32_t>().with_device(device_).verify(pools);
+    TensorMatcher({B, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(out);
+    const auto per_row = [&](const tvm::ffi::Optional<tvm::ffi::TensorView>& t) -> const int32_t* {
+      if (!t.has_value()) return nullptr;
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(t.value());
+      return static_cast<const int32_t*>(t.value().data_ptr());
+    };
+    const int32_t* page_table_ptr = nullptr;
+    int64_t page_table_stride = 0;
+    if (page_table.has_value()) {
+      TensorMatcher({-1, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(
+          page_table.value());
+      page_table_ptr = static_cast<const int32_t*>(page_table.value().data_ptr());
+      page_table_stride = page_table.value().stride(0);
+    }
+    CHECK_HOST(page_table.has_value() == page_table_row_index.has_value()) << "page_table needs page_table_row_index";
+    CHECK_HOST(!(page_table.has_value() && out_offsets.has_value())) << "page_table and out_offsets are exclusive";
+    CHECK_HOST(pool_size > 1 && std::has_single_bit(pool_size)) << "pool_size must be a power of 2 > 1";
+    const auto topk = static_cast<uint32_t>(K.unwrap());
+    const auto out_cols = (topk + 1) * pool_size - 1;  // the pools' tokens and the open pool's
+    CHECK_HOST(out.size(1) == out_cols) << "expected " << out_cols << " columns for " << topk << " pools, got "
+                                        << out.size(1);
+
+    const auto params = TopKRaggedKpoolParams{
+        .scores = static_cast<score_t*>(pools.data_ptr()),
+        .pool_lens = per_row(pool_lens),
+        .row_starts = nullptr,
+        .token_seq_lens = per_row(token_seq_lens),
+        .page_table = page_table_ptr,
+        .page_table_row_index = per_row(page_table_row_index),
+        .out_offsets = per_row(out_offsets),
+        .out = static_cast<int32_t*>(out.data_ptr()),
+        .score_stride = topk,
+        .page_table_stride = page_table_stride,
+        .out_stride = out.stride(0),
+        .topk = topk,
+        .page_bits = 0,
+        .pool_bits = static_cast<uint32_t>(std::countr_zero(pool_size)),
+        .out_cols = out_cols,
+    };
+    LaunchKernel(static_cast<uint32_t>(B.unwrap()), kBlockSize, device_.unwrap()).launch(kpool_expand_kernel, params);
   }
 
 #if SUPPORT_CLUSTER
