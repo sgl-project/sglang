@@ -4,7 +4,18 @@ import logging
 import math
 import os
 import random
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
+import zlib
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+)
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
@@ -67,6 +78,32 @@ WAITING_PREFIX_REFRESH_INTERVAL = 32
 
 # A chunked request forced to skip this many passes in a row runs in the next.
 FORCED_SKIP_MAX_IN_A_ROW = 4
+
+# What a ranking match writes on a request (match_kv_cache), kept for reuse.
+_RANK_MATCH_FIELDS = (
+    "prefix_len",
+    "last_node",
+    "last_host_node",
+    "best_match_node",
+    "host_hit_length",
+    "mamba_host_hit_length",
+    "matched_window_host_hit_lengths",
+    "num_matched_prefix_tokens",
+    "swa_branching_seqlen",
+    "mamba_branching_seqlen",
+)
+_BEST_MATCH_NODE = _RANK_MATCH_FIELDS.index("best_match_node")
+
+
+class _RankStamp(NamedTuple):
+    """A waiting request's last ranking match, reused while it holds."""
+
+    prompt: Any  # the origin_input_ids object that was matched
+    prompt_len: int
+    output: Any
+    cache_salt: Any
+    offset: int  # staggers the periodic re-match across requests
+    fields: tuple  # _RANK_MATCH_FIELDS right after the match
 
 
 class ForcedChunkSkip:
@@ -226,6 +263,16 @@ class SchedulePlanner:
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
+        # Opt-in: shortest-prefill-first reuses a waiting request's last ranking
+        # match instead of walking the tree for every request on every pass.
+        self._rank_reuse = envs.SGLANG_OPT_SPF_RANK_REUSE.get() and isinstance(
+            self.ranker, ShortestPrefillFirstRanker
+        )
+        self._rank_reuse_window = max(0, envs.SGLANG_OPT_SPF_RANK_REUSE_W.get())
+        self._rank_reuse_period = max(1, envs.SGLANG_OPT_SPF_RANK_REUSE_K.get())
+        self._rank_pass = 0
+        self._rank_head: Set[str] = set()
+        self._rank_stamps: Dict[str, _RankStamp] = {}
 
     def calc_priority(
         self,
@@ -292,7 +339,7 @@ class SchedulePlanner:
             )
         elif isinstance(plan, QueueMatch):
             temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, plan.leader_key
+                waiting_queue, plan.leader_key, allow_reuse=True
             )
             ranker.sort(
                 waiting_queue,
@@ -300,6 +347,11 @@ class SchedulePlanner:
                 processed_tokens=processed_tokens,
                 running_reqs=running_reqs,
             )
+            if self._rank_reuse:
+                # The likely admissions of the next pass are matched afresh.
+                self._rank_head = {
+                    r.rid for r in waiting_queue[: self._rank_reuse_window]
+                }
         else:
             self._match_head_window(
                 waiting_queue, ranker, processed_tokens, running_reqs
@@ -377,6 +429,11 @@ class SchedulePlanner:
         return self._bounded is not None and self._bounded.active
 
     def retire_waiting_members(self, reqs: Iterable[Req]) -> None:
+        if self._rank_reuse:
+            for req in reqs:
+                self._rank_stamps.pop(req.rid, None)
+                self._rank_head.discard(req.rid)
+            return
         if self._bounded is not None:
             self._bounded.retire(reqs)
 
@@ -451,20 +508,40 @@ class SchedulePlanner:
         self,
         waiting_queue: List[Req],
         leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
+        *,
+        allow_reuse: bool = False,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
+        reuse = (
+            allow_reuse
+            and self._rank_reuse
+            and not self.tree_cache.probes_external_store()
+            and not envs.SGLANG_RADIX_FORCE_MISS.get()
+        )
+        if reuse:
+            self._rank_pass += 1
+            live = {r.rid for r in waiting_queue}
+            for rid in [rid for rid in self._rank_stamps if rid not in live]:
+                del self._rank_stamps[rid]
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
-            self._match_for_ranking(r, prefix_ids)
+            if reuse and self._reuse_rank_match(r):
+                prefix_ids = None
+            else:
+                prefix_ids = self._ranking_prefix_ids(r)
+                result = self._match_for_ranking(r, prefix_ids)
+                if reuse:
+                    self._stamp_rank_match(r, result)
             if r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
                     # Require an entire cache page before counting a media match.
                     threshold = ceil_align(threshold, self.tree_cache.page_size)
+                if prefix_ids is None:
+                    prefix_ids = self._ranking_prefix_ids(r)
                 candidates.append((r, prefix_ids[:threshold], threshold))
 
         if leader_key is not None:
@@ -484,19 +561,74 @@ class SchedulePlanner:
                     seen_in_batch_prefixes.add(in_batch_key)
         return temporary_deprioritized
 
-    def _match_for_ranking(self, r: Req, token_ids=None) -> None:
+    @staticmethod
+    def _ranking_prefix_ids(r: Req):
+        # A request that has not decoded matches on its prompt as is: adding the
+        # empty output copied the whole prompt on every ranking pass.
+        return r.origin_input_ids + r.output_ids if r.output_ids else r.origin_input_ids
+
+    def _reuse_rank_match(self, r: Req) -> bool:
+        """Keep r's last ranking match for this pass and replay its LRU refresh.
+
+        A request is matched again when it has no stamp, its prompt or output
+        changed, it was in the head of the last order, its periodic refresh is due,
+        or its match node has left the tree. Admission matches afresh either way,
+        so a kept match can only change the order.
+        """
+        stamp = self._rank_stamps.get(r.rid)
+        if (
+            stamp is None
+            or stamp.prompt is not r.origin_input_ids
+            or stamp.prompt_len != len(r.origin_input_ids)
+            or stamp.output != r.output_ids
+            or stamp.cache_salt != r.cache_salt
+            or r.bidir_prefix_len >= 0
+            or r.session_cut is not None
+            or r.rid in self._rank_head
+            or (self._rank_pass + stamp.offset) % self._rank_reuse_period == 0
+            or not self.tree_cache.replay_rank_touch(stamp.fields[_BEST_MATCH_NODE])
+        ):
+            return False
+        for name, value in zip(_RANK_MATCH_FIELDS, stamp.fields):
+            setattr(r, name, dict(value) if isinstance(value, dict) else value)
+        return True
+
+    def _stamp_rank_match(self, r: Req, result) -> None:
+        if (
+            result is None
+            or result.cache_protected_len is not None
+            or r.bidir_prefix_len >= 0
+        ):
+            # A session's match protects KV; it is matched on every pass.
+            self._rank_stamps.pop(r.rid, None)
+            return
+        fields = tuple(
+            dict(v) if isinstance(v := getattr(r, name), dict) else v
+            for name in _RANK_MATCH_FIELDS
+        )
+        self._rank_stamps[r.rid] = _RankStamp(
+            r.origin_input_ids,
+            len(r.origin_input_ids),
+            r.output_ids[:],
+            r.cache_salt,
+            zlib.crc32(str(r.rid).encode()),
+            fields,
+        )
+
+    def _match_for_ranking(self, r: Req, token_ids=None):
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
         probe = r.external_hit_end is None
-        match_kv_cache(r, self.tree_cache, token_ids, probe_external=probe)
+        result = match_kv_cache(r, self.tree_cache, token_ids, probe_external=probe)
         if not self.tree_cache.probes_external_store():
-            return
+            return result
         if probe:
             r.external_hit_end = r.num_matched_prefix_tokens
         else:
             r.num_matched_prefix_tokens = max(
                 r.num_matched_prefix_tokens, r.external_hit_end
             )
+        return result
 
     def _match_head_window(
         self,

@@ -632,6 +632,13 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Bump LRU recency along ``key``'s cached path. Unlike ``match_prefix``,
         never allocates, loads, or queries external tiers."""
 
+    def replay_rank_touch(self, node: Any) -> bool:
+        """Redo the LRU refresh that matching a waiting request's prefix again
+        would do, from the ``best_match_node`` of its earlier match, without the
+        walk. False, and nothing done, when unsupported or the node has left the
+        tree: then match."""
+        return False
+
     def dfs_weight_order(self, node_handles: Sequence[Any]) -> list[int]:
         """Return request indices in depth-first, subtree-weight order."""
         return _dfs_weight_order(self.root_node, node_handles, self.resolve_node_handle)

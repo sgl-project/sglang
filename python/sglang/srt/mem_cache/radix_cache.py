@@ -524,6 +524,26 @@ class RadixCache(BasePrefixCache):
             return
         self._match_prefix_helper(self.root_node, key)
 
+    def replay_rank_touch(self, node: Any) -> bool:
+        # The stamps _match_prefix_helper puts on the root and the matched path.
+        if self.disable or self.is_eagle or not isinstance(node, TreeNode):
+            return False
+        path = []
+        while node is not self.root_node:
+            parent = node.parent
+            if (
+                parent is None
+                or parent.children.get(node.key.child_key(self.page_size)) is not node
+            ):
+                return False
+            path.append(node)
+            node = parent
+        access_time = time.monotonic()
+        self.root_node.last_access_time = access_time
+        for node in path:
+            node.last_access_time = access_time
+        return True
+
     def insert(self, params: InsertParams) -> InsertResult:
         if self.disable:
             return InsertResult(prefix_len=0)

@@ -875,6 +875,11 @@ class Envs:
     # Radix and sparse KV caches
     # ===================================================================
     SGLANG_RADIX_FORCE_MISS = EnvBool(False)
+    # Shortest-prefill-first ranking reuses a waiting request's last match; the head
+    # of the last order (W) and every request once per K passes are matched afresh.
+    SGLANG_OPT_SPF_RANK_REUSE = EnvBool(False)
+    SGLANG_OPT_SPF_RANK_REUSE_W = EnvInt(32)
+    SGLANG_OPT_SPF_RANK_REUSE_K = EnvInt(8)
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)

@@ -888,5 +888,450 @@ class TestInBatchPrefixCaching(_ServerArgsTestCase):
             self.assertEqual([r.rid for r in ordered], ["leader", "unique", "dup"])
 
 
+def _concatenating_compute_prefix_matches(planner, waiting_queue, leader_key=None):
+    """SchedulePlanner._compute_prefix_matches as it was before ranking matched a
+    request that has not decoded on its prompt as is: every pass matched a fresh
+    origin_input_ids + output_ids copy."""
+    temporary_deprioritized = set()
+    candidates = []
+    for r in waiting_queue:
+        prefix_ids = r.origin_input_ids + r.output_ids
+        planner._match_for_ranking(r, prefix_ids)
+        if (
+            r.num_matched_prefix_tokens
+            <= planner_mod.IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+        ):
+            threshold = planner_mod.IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+            if planner_mod.is_mm_page_proof_namespace(r.cache_salt):
+                threshold = planner_mod.ceil_align(
+                    threshold, planner.tree_cache.page_size
+                )
+            candidates.append((r, prefix_ids[:threshold], threshold))
+    if leader_key is not None:
+        candidates.sort(key=lambda c: leader_key(c[0]))
+    force_miss = envs.SGLANG_RADIX_FORCE_MISS.get()
+    seen_in_batch_prefixes = set()
+    for r, key_ids, threshold in candidates:
+        if threshold <= 0:
+            temporary_deprioritized.add(r.rid)
+        elif not force_miss and len(key_ids) >= threshold:
+            in_batch_key = planner_mod.RadixKey.prefix_hash_key_from_req(r, key_ids)
+            if in_batch_key in seen_in_batch_prefixes:
+                temporary_deprioritized.add(r.rid)
+            else:
+                seen_in_batch_prefixes.add(in_batch_key)
+    return temporary_deprioritized
+
+
+class TestRankingMatchesThePromptAsIs(_ServerArgsTestCase):
+    """Ranking matches a request that has not decoded on its prompt array itself.
+    Matches, deprioritized set and shortest-prefill-first order equal those of the
+    concatenating version, and the prompt is neither copied into the key nor changed."""
+
+    MATCH_FIELDS = (
+        "prefix_len",
+        "host_hit_length",
+        "mamba_host_hit_length",
+        "num_matched_prefix_tokens",
+        "swa_branching_seqlen",
+    )
+
+    @staticmethod
+    def build(seed):
+        """A planner on a tree with cached prefixes and a waiting queue over them:
+        shared long prefixes, short in-batch duplicates, retracted requests with
+        output, and one ~86k-token prompt. Same seed, same independent state."""
+        rng = random.Random(seed)
+        page = rng.choice([1, 64])
+        t_deprio = planner_mod.IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+        tree = RadixCache.create_simulated(page_size=page)
+        pool = [
+            [rng.randrange(50_000) for _ in range(rng.choice([t_deprio + 9, 4_000]))]
+            for _ in range(4)
+        ]
+        long_prompt = [rng.randrange(50_000) for _ in range(86_016)]
+        for prefix in pool[:3] + [long_prompt[: 81_920 + rng.randrange(2) * 64]]:
+            cached = prefix[: len(prefix) // page * page]
+            tree.insert(
+                InsertParams(
+                    key=RadixKey(array("q", cached)),
+                    value=torch.empty(len(cached), dtype=torch.bool),
+                )
+            )
+        queue = []
+        for i in range(rng.randint(6, 30)):
+            base = rng.choice(pool)
+            share = rng.choice([0, t_deprio - 1, t_deprio, len(base)])
+            tokens = base[:share] + [
+                rng.randrange(50_000) for _ in range(rng.choice([1, 40, 1_500]))
+            ]
+            split = len(tokens) if rng.random() < 0.7 else rng.randint(1, len(tokens))
+            req = _make_req(f"s{seed}_r{i}", "", tokens[:split])
+            req.output_ids = array("q", tokens[split:])
+            req.time_stats.wait_queue_entry_time = float(rng.randrange(8))
+            queue.append(req)
+        big = _make_req(f"s{seed}_long", "", long_prompt)
+        big.time_stats.wait_queue_entry_time = 3.0
+        queue.insert(rng.randrange(len(queue) + 1), big)
+        return _make_planner("shortest-prefill-first", tree_cache=tree), queue
+
+    def test_matches_set_and_order_equal_the_concatenating_version(self):
+        for seed in range(40):
+            with self.subTest(seed=seed):
+                planner_old, queue_old = self.build(seed)
+                planner_new, queue_new = self.build(seed)
+                prompts = [
+                    (r.origin_input_ids, r.origin_input_ids[:]) for r in queue_new
+                ]
+
+                ranker = planner_new._active_ranker(queue_new)
+                leader_key = ranker.match_plan.leader_key
+                expected = _concatenating_compute_prefix_matches(
+                    planner_old, queue_old, leader_key
+                )
+                actual = planner_new._compute_prefix_matches(queue_new, leader_key)
+                self.assertEqual(actual, expected)
+                for old, new in zip(queue_old, queue_new):
+                    for field in self.MATCH_FIELDS:
+                        self.assertEqual(
+                            getattr(new, field), getattr(old, field), (new.rid, field)
+                        )
+                for r, (obj, copy) in zip(queue_new, prompts):
+                    self.assertIs(r.origin_input_ids, obj)
+                    self.assertEqual(r.origin_input_ids, copy)
+
+                def concatenating(q, k=None, **_):
+                    return _concatenating_compute_prefix_matches(planner_old, q, k)
+
+                with patch.object(
+                    planner_old, "_compute_prefix_matches", side_effect=concatenating
+                ):
+                    order_old = [r.rid for r in planner_old.calc_priority(queue_old)]
+                order_new = [r.rid for r in planner_new.calc_priority(queue_new)]
+                self.assertEqual(order_new, order_old)
+                self.assertTrue(any(r.prefix_len > 0 for r in queue_new))
+
+    def test_the_prompt_array_itself_is_matched(self):
+        planner, queue = self.build(0)
+        seen = []
+        original = planner._match_for_ranking
+
+        def spy(r, token_ids=None):
+            seen.append((r, token_ids))
+            return original(r, token_ids)
+
+        with patch.object(planner, "_match_for_ranking", side_effect=spy):
+            planner._compute_prefix_matches(queue)
+        for r, token_ids in seen:
+            if r.output_ids:
+                self.assertEqual(token_ids, r.origin_input_ids + r.output_ids)
+            else:
+                self.assertIs(token_ids, r.origin_input_ids)
+
+
+def _reference_compute_prefix_matches(planner, waiting_queue, leader_key=None):
+    """Reference copy of SchedulePlanner._compute_prefix_matches without ranking-match
+    reuse: every waiting request is matched on every pass."""
+    temporary_deprioritized = set()
+    candidates = []
+    for r in waiting_queue:
+        prefix_ids = (
+            r.origin_input_ids + r.output_ids if r.output_ids else r.origin_input_ids
+        )
+        planner._match_for_ranking(r, prefix_ids)
+        if (
+            r.num_matched_prefix_tokens
+            <= planner_mod.IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+        ):
+            threshold = planner_mod.IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+            if planner_mod.is_mm_page_proof_namespace(r.cache_salt):
+                threshold = planner_mod.ceil_align(
+                    threshold, planner.tree_cache.page_size
+                )
+            candidates.append((r, prefix_ids[:threshold], threshold))
+    if leader_key is not None:
+        candidates.sort(key=lambda c: leader_key(c[0]))
+    force_miss = envs.SGLANG_RADIX_FORCE_MISS.get()
+    seen_in_batch_prefixes = set()
+    for r, key_ids, threshold in candidates:
+        if threshold <= 0:
+            temporary_deprioritized.add(r.rid)
+        elif not force_miss and len(key_ids) >= threshold:
+            in_batch_key = planner_mod.RadixKey.prefix_hash_key_from_req(r, key_ids)
+            if in_batch_key in seen_in_batch_prefixes:
+                temporary_deprioritized.add(r.rid)
+            else:
+                seen_in_batch_prefixes.add(in_batch_key)
+    return temporary_deprioritized
+
+
+class TestSpfRankMatchReuse(_ServerArgsTestCase):
+    """SGLANG_OPT_SPF_RANK_REUSE: off is the reference pass; on, a waiting request
+    keeps its last ranking match, which on an unchanged tree gives the reference order,
+    and admission (a fresh match) admits the same batches whenever the order is
+    the same."""
+
+    NODE_FIELDS = ("last_node", "last_host_node", "best_match_node")
+
+    @staticmethod
+    def planner(tree, *, reuse, window=2, period=4):
+        with envs.SGLANG_OPT_SPF_RANK_REUSE.override(reuse):
+            with envs.SGLANG_OPT_SPF_RANK_REUSE_W.override(window):
+                with envs.SGLANG_OPT_SPF_RANK_REUSE_K.override(period):
+                    return _make_planner("shortest-prefill-first", tree_cache=tree)
+
+    @staticmethod
+    def world(seed):
+        """A tree with cached session prefixes, a waiting queue over them, and the
+        prefixes a later pass caches. Same seed, same independent state."""
+        rng = random.Random(seed)
+        page = rng.choice([1, 64])
+        tree = RadixCache.create_simulated(page_size=page)
+        sessions = [
+            [rng.randrange(50_000) for _ in range(rng.choice([128, 1_024, 4_096]))]
+            for _ in range(6)
+        ]
+
+        def cache(tokens):
+            cached = tokens[: len(tokens) // page * page]
+            tree.insert(
+                InsertParams(
+                    key=RadixKey(array("q", cached)),
+                    value=torch.empty(len(cached), dtype=torch.bool),
+                )
+            )
+
+        for s in sessions[:4]:
+            cache(s)
+        queue = []
+        for i in range(rng.randint(8, 24)):
+            base = rng.choice(sessions)
+            tokens = base[: rng.randrange(len(base) + 1)] + [
+                rng.randrange(50_000) for _ in range(rng.choice([1, 64, 700]))
+            ]
+            split = len(tokens) if rng.random() < 0.85 else rng.randint(1, len(tokens))
+            req = _make_req(f"w{seed}_{i}", "", tokens[:split])
+            req.output_ids = array("q", tokens[split:])
+            req.time_stats.wait_queue_entry_time = float(rng.randrange(6))
+            queue.append(req)
+        return tree, queue, (lambda: [cache(s) for s in sessions[4:]])
+
+    def fields(self, queue):
+        """Every match field the reuse stores; a node as its token path from the
+        root, so requests on two separate trees compare."""
+
+        def path(node):
+            if node is None:
+                return None
+            tokens = []
+            while node.parent is not None:
+                tokens[:0] = list(node.key.token_ids)
+                node = node.parent
+            return tuple(tokens)
+
+        return {
+            r.rid: tuple(
+                path(getattr(r, f)) if f in self.NODE_FIELDS else getattr(r, f)
+                for f in planner_mod._RANK_MATCH_FIELDS
+            )
+            for r in queue
+        }
+
+    @staticmethod
+    def admit(tree, queue, rids):
+        """Admission matches afresh: what it would put in the batch."""
+        out = []
+        for rid in rids:
+            r = next(x for x in queue if x.rid == rid)
+            r.init_next_round_input(tree)
+            out.append((rid, r.prefix_len, r.num_matched_prefix_tokens))
+            queue.remove(r)
+        return out
+
+    def test_flag_off_is_the_reference_pass(self):
+        for seed in range(20):
+            with self.subTest(seed=seed):
+                tree_a, queue_a, _ = self.world(seed)
+                tree_r, queue_r, _ = self.world(seed)
+                planner = self.planner(tree_a, reuse=False)
+                reference = _make_planner("shortest-prefill-first", tree_cache=tree_r)
+                rng = random.Random(seed)
+
+                def reference_pass(q, k=None, **_):
+                    return _reference_compute_prefix_matches(reference, q, k)
+
+                with patch.object(
+                    tree_a,
+                    "replay_rank_touch",
+                    side_effect=AssertionError("replayed with the flag off"),
+                ):
+                    while queue_a:
+                        with patch.object(
+                            reference,
+                            "_compute_prefix_matches",
+                            side_effect=reference_pass,
+                        ):
+                            order_r = [r.rid for r in reference.calc_priority(queue_r)]
+                        order = [r.rid for r in planner.calc_priority(queue_a)]
+                        self.assertEqual(order, order_r)
+                        self.assertEqual(self.fields(queue_a), self.fields(queue_r))
+                        n = rng.randint(1, 3)
+                        self.assertEqual(
+                            self.admit(tree_a, queue_a, order[:n]),
+                            self.admit(tree_r, queue_r, order_r[:n]),
+                        )
+                self.assertEqual(planner._rank_stamps, {})
+                self.assertEqual(planner._rank_pass, 0)
+
+    def run_arms(self, seed, *, change_tree):
+        tree_a, queue_a, later_a = self.world(seed)
+        tree_b, queue_b, later_b = self.world(seed)
+        reference_planner = self.planner(tree_a, reuse=False)
+        reuse = self.planner(tree_b, reuse=True)
+        rng = random.Random(seed + 7)
+        same = differ = 0
+        replays = []
+        replay = tree_b.replay_rank_touch
+
+        def spy(node):
+            ok = replay(node)
+            replays.append(ok)
+            return ok
+
+        with patch.object(tree_b, "replay_rank_touch", side_effect=spy):
+            for p in range(12):
+                if not queue_a:
+                    break
+                if change_tree and p == 4:
+                    later_a()
+                    later_b()
+                order_a = [r.rid for r in reference_planner.calc_priority(queue_a)]
+                order_b = [r.rid for r in reuse.calc_priority(queue_b)]
+                if not change_tree:
+                    self.assertEqual(self.fields(queue_b), self.fields(queue_a))
+                n = min(len(order_a), rng.randint(1, 2))
+                if order_a == order_b:
+                    same += 1
+                    self.assertEqual(
+                        self.admit(tree_b, queue_b, order_b[:n]),
+                        self.admit(tree_a, queue_a, order_a[:n]),
+                    )
+                else:
+                    differ += 1
+                    # Keep the queues equal: admit the same requests in both.
+                    self.admit(tree_a, queue_a, order_a[:n])
+                    self.admit(tree_b, queue_b, order_a[:n])
+        return same, differ, replays
+
+    def test_unchanged_tree_same_order_and_admissions(self):
+        kept = 0
+        for seed in range(20):
+            with self.subTest(seed=seed):
+                same, differ, replays = self.run_arms(seed, change_tree=False)
+                self.assertEqual(differ, 0)
+                self.assertTrue(all(replays))
+                kept += len(replays)
+        self.assertGreater(kept, 100)  # matches were actually reused
+
+    def test_changed_tree_same_admissions_whenever_the_order_is_same(self):
+        passes = 0
+        for seed in range(20):
+            with self.subTest(seed=seed):
+                same, differ, _ = self.run_arms(seed, change_tree=True)
+                passes += same
+        self.assertGreater(passes, 50)
+
+    def test_the_head_and_a_due_slice_are_matched_again(self):
+        """Each pass matches the head of the last order again, and every other
+        request once per period, so a kept match is at most a period old."""
+        window, period = 3, 5
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                tree, queue, _ = self.world(seed)
+                planner = self.planner(tree, reuse=True, window=window, period=period)
+                order = [r.rid for r in planner.calc_priority(queue)]
+                matched = []
+                match = planner._match_for_ranking
+
+                def spy(r, token_ids=None):
+                    matched.append(r.rid)
+                    return match(r, token_ids)
+
+                outside_head = {rid: 0 for rid in order}
+                seen = set()
+                with patch.object(planner, "_match_for_ranking", side_effect=spy):
+                    for _ in range(period):
+                        head = set(order[:window])
+                        del matched[:]
+                        order = [r.rid for r in planner.calc_priority(queue)]
+                        self.assertEqual(len(matched), len(set(matched)))
+                        self.assertLessEqual(head, set(matched))
+                        self.assertLess(len(matched), len(queue))  # some kept
+                        for rid in set(matched) - head:
+                            outside_head[rid] += 1
+                        seen |= set(matched)
+                self.assertEqual(seen, set(outside_head))
+                self.assertLessEqual(max(outside_head.values()), 1)
+
+    def test_a_node_that_left_the_tree_is_matched_again(self):
+        tree, queue, _ = self.world(3)
+        planner = self.planner(tree, reuse=True, window=0, period=2**40)
+        planner.calc_priority(queue)  # every request matched and stamped
+        matched = []
+        match = planner._match_for_ranking
+
+        def spy(r, token_ids=None):
+            matched.append(r.rid)
+            return match(r, token_ids)
+
+        with patch.object(planner, "_match_for_ranking", side_effect=spy):
+            planner.calc_priority(queue)
+            self.assertEqual(matched, [])  # all kept
+            tree.reset()  # every node leaves the tree
+            planner.calc_priority(queue)
+            self.assertEqual(sorted(matched), sorted(r.rid for r in queue))
+            del matched[:]
+            planner.calc_priority(queue)  # stamped again on the new tree
+            self.assertEqual(matched, [])
+
+    def test_a_match_that_protects_kv_is_matched_on_every_pass(self):
+        tree, queue, _ = self.world(7)
+        planner = self.planner(tree, reuse=True, window=0, period=2**40)
+        session = queue[0].rid
+        matched = []
+        match = planner._match_for_ranking
+
+        def spy(r, token_ids=None):
+            matched.append(r.rid)
+            result = match(r, token_ids)
+            if r.rid == session:  # a session cache's match
+                result = result._replace(cache_protected_len=r.prefix_len)
+            return result
+
+        with patch.object(planner, "_match_for_ranking", side_effect=spy):
+            for _ in range(3):
+                planner.calc_priority(queue)
+            self.assertNotIn(session, planner._rank_stamps)
+            del matched[:]
+            planner.calc_priority(queue)
+        self.assertEqual(matched, [session])
+
+    def test_retraction_and_a_new_prompt_are_matched_again(self):
+        tree, queue, _ = self.world(5)
+        planner = self.planner(tree, reuse=True, window=0, period=2**40)
+        planner.calc_priority(queue)
+        matched = []
+        match = planner._match_for_ranking
+        with patch.object(
+            planner,
+            "_match_for_ranking",
+            side_effect=lambda r, t=None: (matched.append(r.rid), match(r, t))[1],
+        ):
+            queue[0].output_ids.extend([1, 2, 3])
+            queue[1].origin_input_ids = queue[1].origin_input_ids[:]
+            planner.calc_priority(queue)
+        self.assertEqual(sorted(matched), sorted([queue[0].rid, queue[1].rid]))
+
+
 if __name__ == "__main__":
     unittest.main()

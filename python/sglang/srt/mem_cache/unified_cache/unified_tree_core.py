@@ -1207,17 +1207,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         action: Optional[CacheAction | ComponentAction],
         last_visited_node_id: Optional[NodeId],
     ) -> MatchResult:
-        node_update = best_match_node
-        for comp in self.components:
-            if comp.component_type == BASE_COMPONENT_TYPE:
-                continue  # Full uses last_access_time, not LRU
-            comp.refresh_lru(LRURefreshPhase.MATCH_END, node_update, self.root_node)
-
-        cur_time = get_and_increase_time_counter()
-        while node_update:
-            node_update.last_access_time = cur_time
-            cur_time -= 0.00001
-            node_update = node_update.parent
+        self._refresh_match_lru(best_match_node)
 
         # last_host_node will be used as the starting node for the subsequent
         # `prefetch_from_storage` flow. We directly use best_match_node here,
@@ -1260,6 +1250,30 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             best_match_node=result.best_match_node.id,
             cache_actions=[action] if action is not None else [],
         )
+
+    def _refresh_match_lru(self, node_update: UnifiedTreeNode) -> None:
+        """A match's LRU refresh: the components' MATCH_END hooks on the best match
+        node, then access stamps from it up to the root."""
+        for comp in self.components:
+            if comp.component_type == BASE_COMPONENT_TYPE:
+                continue  # Full uses last_access_time, not LRU
+            comp.refresh_lru(LRURefreshPhase.MATCH_END, node_update, self.root_node)
+
+        cur_time = get_and_increase_time_counter()
+        while node_update:
+            node_update.last_access_time = cur_time
+            cur_time -= 0.00001
+            node_update = node_update.parent
+
+    def replay_match_lru(self, node_id: NodeId) -> bool:
+        """Redo ``_refresh_match_lru`` for the best match node of an earlier match,
+        if it is still in the tree. NodeIds are never reused, so a deleted node is
+        missing from the arena."""
+        node = self._node_arena.get(node_id) if isinstance(node_id, int) else None
+        if node is None:
+            return False
+        self._refresh_match_lru(node)
+        return True
 
     @property
     def empty_match_result(self) -> MatchResult:

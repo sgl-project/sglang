@@ -931,6 +931,14 @@ class UnifiedRadixCache(BasePrefixCache):
             and get_disagg().disaggregation_mode != "decode"
         )
 
+    def replay_rank_touch(self, node: Any) -> bool:
+        # A session's matches go through its own shortcut; those are matched again.
+        if self.disable or self.enable_session_radix_cache:
+            return False
+        if self._tree_core_backend != "python":
+            return False
+        return self.tree_core.replay_match_lru(node)
+
     def touch_prefix(self, key: RadixKey) -> None:
         # Tree walk only; skips match_prefix's session shortcut, finalizers and linker.
         if self.disable:
