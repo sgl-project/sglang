@@ -40,6 +40,7 @@ from typing import (
     Union,
 )
 
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -658,6 +659,7 @@ class Scheduler(
     # Class-level default so stub schedulers built via __new__ keep the merge order.
     sort_running_longest_kv_first: bool = False
 
+    @mark_stage(Stage.SCHED_INIT)
     def __init__(
         self,
         server_args: ServerArgs,
@@ -1261,6 +1263,7 @@ class Scheduler(
         # This must be called after initialize_moe_config
         self.require_mlp_sync = require_mlp_sync()
 
+    @mark_stage(Stage.LOAD_OTHER)
     def init_tp_model_worker(self):
         worker_kwargs = dict(
             server_args=self.server_args,
@@ -1338,6 +1341,7 @@ class Scheduler(
         else:
             self.external_corpus_manager = None
 
+    @mark_stage(Stage.POOLS)
     def init_memory_pools(self) -> None:
         """Allocate KV cache pools for target and draft workers."""
         tic = time.perf_counter()
@@ -1421,6 +1425,7 @@ class Scheduler(
         )
         agree_on_stage_request_capacity(tp_worker=self.tp_worker)
 
+    @mark_stage(Stage.BACKENDS)
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
         self.tp_worker.init_attention_backends()
@@ -1430,6 +1435,7 @@ class Scheduler(
     # Not DynamicGradMode: tensors created under inference mode here could not
     # be written in place by the no_grad disagg event loops.
     @torch.no_grad()
+    @mark_stage(Stage.GRAPHS)
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
         # Raw NPUGraphs sharing a pool must capture in replay order.
@@ -1484,6 +1490,7 @@ class Scheduler(
         self._served_model_scope = ExitStack()
         self._served_model_scope.enter_context(model_role_scope(ModelRole.TARGET))
 
+    @mark_stage(Stage.POST_CAPTURE)
     def init_model_worker(self):
         # Load model weights.
         self.init_tp_model_worker()
@@ -2525,6 +2532,7 @@ class Scheduler(
 
         rank_consensus_checker.shutdown()
 
+    @mark_stage(Stage.SCHED_INIT)
     def run_event_loop(self) -> None:
         """Run the scheduler's event loop.
 
@@ -8850,6 +8858,7 @@ def dispatch_event_loop(scheduler: Scheduler):
     return _dispatch_event_loop_once(scheduler)
 
 
+@mark_stage(Stage.SERVE)
 def _dispatch_event_loop_once(scheduler: Scheduler):
     # A PD role switch can select a different loop on the same scheduler.
     scheduler.enable_continuous_input_polling = False

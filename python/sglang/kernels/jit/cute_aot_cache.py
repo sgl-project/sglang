@@ -21,6 +21,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Hashable, TypeAlias
 
+from sglang._stage_markers import Stage, mark_stage
 from sglang.kernels.arch import current_arch
 
 logger = logging.getLogger(__name__)
@@ -393,6 +394,7 @@ class JITPersistentCache(JITCache):
             child.unlink()
 
 
+@mark_stage(Stage.WORKER_STATE)
 def get_jit_cache(
     name: str | None = None,
     *,

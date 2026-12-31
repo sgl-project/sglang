@@ -54,6 +54,8 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
     get_classifier_free_guidance_world_size,
+    get_kv_gather_parallel_rank,
+    get_kv_gather_parallel_world_size,
     get_pp_group,
     get_ring_parallel_rank,
     get_ring_parallel_world_size,
@@ -94,6 +96,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.apply impo
     apply_residency_changes,
     rollback_residency_changes,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.orchestrator import (
+    AutoResidencyController,
+    probe_total_duration_ns,
+    probe_weight_floor_bytes,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
     plan_auto_residency,
 )
@@ -128,6 +135,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets im
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     DEFAULT_H2D_BANDWIDTH,
     GIB_BYTES,
+    PLACEMENT_STATUS_SKIPPED,
+    PLACEMENT_STATUS_VALIDATED,
     AutoResidencyRollbackError,
     DefaultWorkload,
     H2DBandwidth,
@@ -143,9 +152,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload i
     estimate_default_workload_timing,
     estimate_layerwise_layer_uses,
     estimate_workload_phase_peaks,
+    measure_h2d_bandwidth,
     measured_failed_workload_phase_peaks,
     resolve_default_workload,
     resolve_measured_default_workload,
+    two_point_growing_components,
 )
 from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
@@ -209,6 +220,7 @@ from sglang.multimodal_gen.runtime.utils.device_errors import (
     FatalDistributedForward as _FatalDistributedForward,
 )
 from sglang.multimodal_gen.runtime.utils.device_errors import (
+    UnsynchronizedDistributedForwardError,
     is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
@@ -223,6 +235,15 @@ logger = init_logger(__name__)
 # How long the scheduler must stay idle before the allocator cache goes back
 # to the driver; back-to-back and concurrent requests never wait this long.
 _IDLE_CACHE_RELEASE_S = 1.0
+_NPU_IDLE_CACHE_RELEASE_S = 600.0
+
+
+def _idle_cache_release_delay_s() -> float:
+    return (
+        _NPU_IDLE_CACHE_RELEASE_S
+        if current_platform.is_npu()
+        else _IDLE_CACHE_RELEASE_S
+    )
 
 
 def _device_has_allocator_cache() -> bool:
@@ -308,6 +329,7 @@ def fit_auto_residency_probe(
     free_bytes: int,
     total_bytes: int,
     server_args: ServerArgs,
+    constant_weight_bytes: int = 0,
 ) -> tuple[Req, int | None, int]:
     """Shrink a full-shape probe until its extrapolated peak fits the memory left.
 
@@ -316,7 +338,10 @@ def fit_auto_residency_probe(
     memory. The bounded warmup that runs before it gives one measurement to
     extrapolate from; while that extrapolation exceeds free memory minus the
     reserve, frames go first and then area, the ladder the OOM retry walks.
-    Returns the fitted request, its estimate and the number of shrink steps.
+    ``constant_weight_bytes`` is the weight floor kept out of workload scaling
+    so a streamed component-offloaded DiT is not multiplied by the pixel/frame
+    ratio. Returns the fitted request, its estimate and the number of shrink
+    steps.
     """
     # Only the probe has to fit, so the margin is allocator slack, not the
     # planner's placement reserve (which held back 4 GiB of a 32 GiB card and
@@ -329,7 +354,9 @@ def fit_auto_residency_probe(
     while True:
         units = _probe_workload_units(fitted)
         estimate = estimate_default_workload_peak_bytes(
-            records=records, target_units=units
+            records=records,
+            target_units=units,
+            constant_weight_bytes=constant_weight_bytes,
         )
         if estimate is None or estimate <= budget or units <= floor_units:
             return fitted, estimate, steps
@@ -369,6 +396,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     """
 
     metrics: DiffusionMetrics | None = None
+    _auto_residency_reference_probe_duration_ns: int | None = None
     _auto_residency_warmup_budget_bytes: int = 0
     _runtime_residency: RuntimeResidencyGovernor | None = None
     _runtime_residency_initialized: bool = False
@@ -452,12 +480,23 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # measured candidate layout may be accepted or rolled back, but does
         # not rewrite utility and start another search.
         self._auto_residency_reference_request_duration_ns: int | None = None
+        self._auto_residency_reference_probe_duration_ns: int | None = None
         self._auto_residency_reference_peak_bytes: int | None = None
         self._auto_residency_reference_phase_peaks: dict[str, int] = {}
         self._auto_residency_reference_stage_duration_ns: dict[str, int] = {}
         self._auto_residency_reference_component_stages: dict[str, tuple[str, ...]] = {}
         self._auto_residency_repeated_components: set[str] = set()
         self._auto_residency_h2d_bandwidth: H2DBandwidth | None = None
+        self._auto_residency = AutoResidencyController(
+            rank=self.rank,
+            is_output_rank=self.is_output_rank,
+            server_args=self.server_args,
+            get_modules=self._auto_residency_modules,
+            build_report=self._build_auto_residency_report,
+            all_gather=self._auto_residency_all_gather,
+            invalidate_strategies=self._invalidate_component_strategies,
+            ensure_h2d_bandwidth=self._ensure_auto_residency_h2d_bandwidth,
+        )
         self._auto_residency_warmup_budget_bytes = 0
         self._runtime_residency = RuntimeResidencyGovernor()
         self._runtime_residency_initialized = False
@@ -608,6 +647,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             cfg_degree=self.server_args.cfg_parallel_degree or 1,
             ulysses_degree=self.server_args.ulysses_degree,
             ring_degree=self.server_args.ring_degree,
+            kv_gather_degree=self.server_args.kv_gather_degree,
             sp_size=self.server_args.sp_degree,
             dp_size=self.server_args.dp_size,
             distributed_init_method=(
@@ -640,6 +680,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if get_ring_parallel_world_size() != 1:
                 r_rank = get_ring_parallel_rank()
                 suffix += f"_R{r_rank}"
+            if get_kv_gather_parallel_world_size() != 1:
+                kv_rank = get_kv_gather_parallel_rank()
+                suffix += f"_KV{kv_rank}"
             if get_classifier_free_guidance_world_size() != 1:
                 c_rank = get_classifier_free_guidance_rank()
                 suffix += f"_C{c_rank}"
@@ -1203,16 +1246,22 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 raise _FatalDistributedForward(SDMA_FAILURE_EXIT_CODE) from e
             if (
                 forward_failed
-                and is_out_of_memory_error(e)
+                and (
+                    is_out_of_memory_error(e)
+                    or UnsynchronizedDistributedForwardError.caused(e)
+                )
                 and get_replica_group().world_size > 1
             ):
                 # Other ranks may still be inside this forward's collectives.
                 # Returning a request error would enter the next dispatch on
                 # only this rank, permanently desynchronizing the replica.
                 measure_server_warmup = False
-                raise _FatalDistributedForward(
-                    "Multi-rank forward ran out of memory; restart the server."
-                ) from e
+                reason = (
+                    "Multi-rank forward failed mid-collective; restart the server."
+                    if UnsynchronizedDistributedForwardError.caused(e)
+                    else "Multi-rank forward ran out of memory; restart the server."
+                )
+                raise _FatalDistributedForward(reason) from e
             if is_unrecoverable_device_error(e):
                 # The device can no longer be trusted and even empty_cache() may
                 # fail; exit so the HTTP backend monitor fails pending requests.
@@ -1336,7 +1385,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if self.defer_cache_release:
                 # Between back-to-back requests a release only makes the next
                 # one grow the pool back, so wait until the scheduler idles.
-                self._cache_release_due = time.monotonic() + _IDLE_CACHE_RELEASE_S
+                self._cache_release_due = (
+                    time.monotonic() + _idle_cache_release_delay_s()
+                )
             elif not deferred:
                 # Deferred finalize keeps the allocator cache: releasing it while
                 # the next request is mid-forward causes cudaFree/cudaMalloc churn.
@@ -1695,12 +1746,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             current_platform.get_available_gpu_memory(empty_cache=True) * (1 << 30)
         )
         total_bytes = int(torch.cuda.get_device_properties(device).total_memory)
+        weight_floor_bytes = self._probe_weight_floor_bytes()
         _, _, steps = fit_auto_residency_probe(
             req,
             records=records,
             free_bytes=free_bytes,
             total_bytes=total_bytes,
             server_args=self.server_args,
+            constant_weight_bytes=weight_floor_bytes,
         )
         requested_units = (
             max(1, int(req.width or 1))
@@ -1708,7 +1761,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             * max(1, int(req.num_frames or 1))
         )
         estimate = estimate_default_workload_peak_bytes(
-            records=records, target_units=requested_units
+            records=records,
+            target_units=requested_units,
+            constant_weight_bytes=weight_floor_bytes,
         )
         # Ranks see different free memory and hold different records; the
         # forward must run one shape everywhere, so the most cautious rank wins.
@@ -1735,6 +1790,12 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 _shape_label(fitted),
             )
         req.sampling_params = fitted.sampling_params
+
+    def _probe_weight_floor_bytes(self) -> int:
+        return probe_weight_floor_bytes(
+            self._auto_residency_modules(),
+            residency_mode_of=self.server_args.residency_mode,
+        )
 
     def _release_warmup_pool(self, req: Req) -> None:
         """Drop what the full-shape probe left behind before the next request.
@@ -2239,6 +2300,65 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         measured = getattr(self, "_auto_residency_h2d_bandwidth", None)
         return measured if measured is not None else DEFAULT_H2D_BANDWIDTH
 
+    def _ensure_auto_residency_h2d_bandwidth(self) -> H2DBandwidth:
+        if self._auto_residency_h2d_bandwidth is not None:
+            return self._auto_residency_h2d_bandwidth
+        if not current_platform.is_cuda():
+            return DEFAULT_H2D_BANDWIDTH
+        try:
+            torch.get_device_module().empty_cache()
+            bandwidth = measure_h2d_bandwidth(
+                device=current_platform.get_local_torch_device()
+            )
+        except Exception as error:
+            logger.warning(
+                "Auto residency: H2D bandwidth probe failed on rank %d (%s); "
+                "using default transfer rates",
+                self.rank,
+                describe_error(error),
+            )
+            return DEFAULT_H2D_BANDWIDTH
+        self._auto_residency_h2d_bandwidth = bandwidth
+        if self.is_output_rank:
+            logger.info(
+                "Auto residency: measured H2D bandwidth pinned=%.1f GiB/s, "
+                "pageable=%.1f GiB/s (multiplier=%.2fx)",
+                bandwidth.pinned_bytes_per_second / GIB_BYTES,
+                bandwidth.pageable_bytes_per_second / GIB_BYTES,
+                bandwidth.pageable_cost_multiplier(),
+            )
+        return bandwidth
+
+    def apply_auto_residency(self, *, validate_only: bool = False) -> OutputBatch:
+        """Apply or validate one warmup-calibrated residency adjustment round."""
+        records = list(self._auto_residency_warmup_records)
+        # Each round describes one placement; clearing prevents intersecting
+        # phase ownership across old and newly adjusted layouts.
+        self._auto_residency_warmup_records.clear()
+        result = self._auto_residency.apply_round(records, validate_only=validate_only)
+        status = (
+            result.output.get("status") if isinstance(result.output, dict) else None
+        )
+        if status in (PLACEMENT_STATUS_SKIPPED, PLACEMENT_STATUS_VALIDATED):
+            # Preserve the final active placement's warmup measurements so the
+            # runtime residency governor can calibrate from them when serving.
+            self._auto_residency_warmup_records.extend(records)
+        return result
+
+    def rollback_auto_residency(self) -> OutputBatch:
+        """Undo pending adjustments after calibration or apply failed."""
+        return self._auto_residency.rollback_round()
+
+    def _auto_residency_all_gather(self, obj: Any) -> list[Any]:
+        replica_group = get_replica_group()
+        if replica_group.world_size == 1:
+            return [obj]
+        gathered: list[Any] = [None] * replica_group.world_size
+        torch.distributed.all_gather_object(
+            gathered, obj, group=replica_group.cpu_group
+        )
+        return gathered
+
     def _collect_auto_residency_targets(
         self,
         workload: DefaultWorkload,
@@ -2408,7 +2528,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     def _repeated_residency_components(
         *,
         records: List[WarmupMemoryRecord],
-        target_units: int,
         layerwise_layer_uses: Mapping[str, Mapping[str, tuple[int, ...]]],
         measured_component_stages: Mapping[str, tuple[str, ...]],
     ) -> set[str]:
@@ -2435,33 +2554,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 for stage_name in stage_names
             )
         )
-        # Under two-point black-box probes, any component whose measured layer
-        # calls grow with num_inference_steps at the largest shape is repeated,
-        # regardless of its component or registered stage name.
-        covering = [
-            record for record in successful if record.workload_units() >= target_units
-        ]
-        series = covering or successful
-        if series:
-            largest = max(series, key=WarmupMemoryRecord.workload_units)
-            largest_shape = (largest.width, largest.height, largest.num_frames)
-            calls_by_component_steps: dict[str, dict[int, int]] = {}
-            for record in series:
-                if (record.width, record.height, record.num_frames) != largest_shape:
-                    continue
-                for component_name, groups in record.layerwise_layer_uses.items():
-                    total_calls = sum(
-                        count for counts in groups.values() for count in counts
-                    )
-                    by_steps = calls_by_component_steps.setdefault(component_name, {})
-                    steps = record.num_inference_steps
-                    by_steps[steps] = max(total_calls, by_steps.get(steps, 0))
-            for component_name, by_steps in calls_by_component_steps.items():
-                if (
-                    len(by_steps) >= 2
-                    and by_steps[max(by_steps)] > by_steps[min(by_steps)]
-                ):
-                    repeated_components.add(component_name)
+        repeated_components.update(two_point_growing_components(successful))
         return repeated_components
 
     def _estimate_residency_timing(
@@ -2493,7 +2586,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         )
         repeated_components = self._repeated_residency_components(
             records=records,
-            target_units=target_units,
             layerwise_layer_uses=layerwise_layer_uses,
             measured_component_stages=measured_component_stages,
         )
@@ -2686,6 +2778,15 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             include_candidates=include_candidates,
             warmup_oom=warmup_oom,
         )
+        probe_duration_ns = probe_total_duration_ns(records, target_units)
+        reference_probe_duration_ns = self._auto_residency_reference_probe_duration_ns
+        if (
+            not warmup_oom
+            and reference_probe_duration_ns is None
+            and probe_duration_ns > 0
+        ):
+            reference_probe_duration_ns = probe_duration_ns
+            self._auto_residency_reference_probe_duration_ns = probe_duration_ns
         bandwidth = self._resolve_h2d_bandwidth(h2d_bandwidth)
         budget_bytes = self._auto_residency_budget_bytes()
         pin_budget = self.server_args.host_pin_budget()
@@ -2787,6 +2888,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             ),
             estimated_request_duration_ns=estimated_request_duration_ns,
             measured_request_duration_ns=measured_request_duration_ns,
+            probe_duration_ns=probe_duration_ns,
+            reference_probe_duration_ns=reference_probe_duration_ns or 0,
             candidate_latency_savings_ns=candidate_latency_savings_ns,
             candidates=candidates,
             warmup_oom=warmup_oom,

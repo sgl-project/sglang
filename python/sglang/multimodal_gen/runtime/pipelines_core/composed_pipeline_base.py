@@ -44,6 +44,7 @@ from sglang.multimodal_gen.runtime.loader.weights.overlay import is_model_overla
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_loading_order import (
     ComponentLoadSpec,
     order_component_load_specs,
+    sync_component_load_order,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentResidencyManager,
@@ -724,9 +725,10 @@ class ComposedPipelineBase(ABC):
                 )
             )
 
-        # reorder loading order to avoid OOM
-        component_load_specs: ComponentLoadSpec = order_component_load_specs(
-            component_load_specs
+        # Reorder to load larger components first, then align every rank to rank 0
+        # so multi-node ranks enter per-component collectives in the same order.
+        component_load_specs = sync_component_load_order(
+            order_component_load_specs(component_load_specs)
         )
         logger.info(
             "Memory-aware component load order: %s",
