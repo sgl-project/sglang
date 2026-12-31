@@ -846,5 +846,95 @@ class TestNgramCorpusNamespaceIsolation(CustomTestCase):
         self.assertNotIn(10, drafts[1].tolist())
 
 
+    def test_partial_match_keeps_padding_with_vocabulary(self):
+        corpus = _make_corpus(vocab_size=151936)
+        mask = ngram_namespace_mask(None, "tenant-a")
+        corpus.batch_put([[100, 0]], namespace_masks=[mask])
+        corpus.batch_put([[200, 300]], namespace_masks=[mask])
+        corpus.synchronize()
+        drafts, _ = corpus.batch_get(
+            ["partial", "partial-zero", "unmatched"],
+            [[200], [100], [999]],
+            [1, 1, 1],
+            namespace_masks=[mask, mask, mask],
+        )
+        self.assertEqual(
+            drafts.reshape(3, 8).tolist(),
+            [
+                [200, 300, 0, 0, 0, 0, 0, 0],
+                [100, 0, 0, 0, 0, 0, 0, 0],
+                [999, 0, 0, 0, 0, 0, 0, 0],
+            ],
+        )
+
+    def test_partial_match_keeps_padding_with_xor(self):
+        corpus = _make_corpus()
+        mask = ngram_namespace_mask(None, "tenant-a")
+        corpus.batch_put([[100, 200]], namespace_masks=[mask])
+        corpus.synchronize()
+        drafts, _ = corpus.batch_get(
+            ["partial"], [[100]], [1], namespace_masks=[mask]
+        )
+        self.assertEqual(drafts.tolist(), [100, 200, 0, 0, 0, 0, 0, 0])
+
+    def test_vocab_ranges_keep_namespaces_disjoint(self):
+        corpus = _make_corpus(vocab_size=151936)
+        mask_a = 0x10
+        mask_b = 0x20
+        mask_small = 0x08
+        corpus.batch_put(
+            [
+                [131071, 7101, 7102],
+                [42, 7200],
+            ],
+            namespace_masks=[mask_a, 0],
+        )
+        corpus.synchronize()
+        drafts, _ = corpus.batch_get(
+            ["a", "b", "plain", "small"],
+            [
+                [131071],
+                [131071 ^ mask_a ^ mask_b],
+                [131071 ^ mask_a ^ mask_small],
+                [42 ^ mask_small],
+            ],
+            [1, 1, 1, 1],
+            namespace_masks=[mask_a, mask_b, 0, mask_small],
+        )
+        drafts = drafts.reshape(4, corpus.draft_token_num)
+        self.assertEqual(drafts[0].tolist()[:3], [131071, 7101, 7102])
+        for i, query in enumerate(
+            [131071 ^ mask_a ^ mask_b, 131071 ^ mask_a ^ mask_small, 42 ^ mask_small],
+            start=1,
+        ):
+            self.assertEqual(drafts[i].tolist(), [query] + [0] * 7)
+        self.assertTrue(np.all((drafts >= 0) & (drafts < 151936)))
+
+    def test_namespace_ranges_exhaustion_disables_drafting(self):
+        # A large vocabulary leaves room for one positive and one negative range.
+        corpus = _make_corpus(vocab_size=2**30 - 1)
+        masks = [ngram_namespace_mask(None, f"tenant-{i}") for i in range(3)]
+        corpus.batch_put([[1, 2], [1, 3], [1, 4]], namespace_masks=masks)
+        corpus.synchronize()
+        drafts, tree = corpus.batch_get(
+            ["a", "b", "c"],
+            [[1], [1], [1]],
+            [1, 1, 1],
+            namespace_masks=masks,
+        )
+        drafts = drafts.reshape(3, corpus.draft_token_num)
+        self.assertEqual(drafts[0].tolist()[:2], [1, 2])
+        self.assertEqual(drafts[1].tolist()[:2], [1, 3])
+        self.assertEqual(drafts[2].tolist(), [1] + [0] * 7)
+        self.assertEqual(tree.reshape(3, -1)[2].sum(), 1)
+        corpus.reset()
+        corpus.batch_put([[1, 5]], namespace_masks=[masks[2]])
+        corpus.synchronize()
+        drafts, _ = corpus.batch_get(
+            ["after-reset"], [[1]], [1], namespace_masks=[masks[2]]
+        )
+        self.assertEqual(drafts.tolist()[:2], [1, 5])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=3)

@@ -69,9 +69,12 @@ def _xor_draft_tokens(
             continue
         sl = slice(i * draft_token_num, (i + 1) * draft_token_num)
         bits = np.array(decoded[sl], dtype=np.int32, copy=True)
-        decoded[sl] = (
+        values = (
             (bits.view(np.uint32) ^ np.uint32(mask)).view(np.int32).astype(np.int64)
         )
+        # fillResult pads unused slots with zero.
+        values[1:][bits[1:] == 0] = 0
+        decoded[sl] = values
     return decoded
 
 
@@ -86,6 +89,7 @@ class NgramCorpus:
         capacity=1000000,
         external_sam_budget=0,
         external_corpus_max_tokens=10000000,
+        vocab_size: int | None = None,
     ) -> None:
         cls = get_ngram_corpus_cls()
         self._obj = cls(
@@ -99,6 +103,10 @@ class NgramCorpus:
             external_corpus_max_tokens=external_corpus_max_tokens,
         )
         self.draft_token_num = draft_token_num
+        if vocab_size is not None and vocab_size <= 0:
+            raise ValueError("vocab_size must be positive")
+        self.vocab_size = vocab_size
+        self._namespace_offsets: Dict[int, int] = {}
         self.external_corpus_max_tokens = external_corpus_max_tokens
         self._req_id_to_state_id: Dict[str, int] = {}
         self._next_state_id: int = 0
@@ -113,11 +121,97 @@ class NgramCorpus:
             self._req_id_to_state_id[req_id] = sid
         return sid
 
+    def _disjoint_offset(self, namespace: int) -> int | None:
+        """Return the start of a namespace's private range, or None if none remain."""
+        if namespace == 0:
+            return 0
+        if namespace in self._namespace_offsets:
+            return self._namespace_offsets[namespace]
+        # Each range has one additional slot for non-vocabulary input tokens.
+        block = self.vocab_size + 1
+        index = len(self._namespace_offsets) + 1
+        positive = 2**31 // block - 1
+        negative = (2**31 - 1) // block
+        if index <= positive:
+            offset = index * block
+        elif index <= positive + negative:
+            offset = -(index - positive) * block
+        else:
+            return None
+        self._namespace_offsets[namespace] = offset
+        return offset
+
+    def _encode_disjoint(
+        self, batch_tokens: List[List[int]], namespaces: Sequence[int]
+    ) -> Tuple[List[List[int]], List[int | None]]:
+        if len(namespaces) != len(batch_tokens):
+            raise ValueError(
+                f"namespace mask count ({len(namespaces)}) must match batch size "
+                f"{len(batch_tokens)}"
+            )
+        vocab = self.vocab_size
+        if not any(namespaces):
+            return batch_tokens, [0] * len(batch_tokens)
+        encoded: List[List[int]] = []
+        offsets: List[int | None] = []
+        for tokens, namespace in zip(batch_tokens, namespaces):
+            offset = self._disjoint_offset(namespace)
+            offsets.append(offset)
+            if offset is None:
+                encoded.append([0])
+                continue
+            row = []
+            for token in tokens:
+                token = int(token)
+                row.append(offset + (token if 0 <= token < vocab else vocab))
+            encoded.append(row)
+        return encoded, offsets
+
+    def _decode_disjoint(
+        self,
+        drafts: np.ndarray,
+        tree_mask: np.ndarray,
+        batch_tokens: List[List[int]],
+        offsets: List[int | None],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        n = self.draft_token_num
+        vocab = self.vocab_size
+        decoded = drafts.copy()
+        if any(offset is None for offset in offsets):
+            tree_mask = tree_mask.copy()
+        source = drafts.reshape(len(offsets), n)
+        rows = decoded.reshape(len(offsets), n)
+        for i, offset in enumerate(offsets):
+            row = rows[i]
+            if offset is None:
+                row[:] = 0
+                if tree_mask is not None:
+                    mask_rows = tree_mask.reshape(len(offsets), n, n)
+                    mask_rows[i] = 0
+                    mask_rows[i][0][0] = 1
+            else:
+                values = source[i] - offset
+                row[:] = np.where((values >= 0) & (values < vocab), values, 0)
+                if offset != 0:
+                    row[source[i] == 0] = 0
+            if batch_tokens[i]:
+                last = int(batch_tokens[i][-1])
+                row[0] = last if 0 <= last < vocab else 0
+        return decoded, tree_mask
+
     def batch_put(
         self,
         batch_tokens: List[List[int]],
         namespace_masks: Sequence[int] | None = None,
     ):
+        if self.vocab_size is not None and namespace_masks:
+            encoded, offsets = self._encode_disjoint(batch_tokens, namespace_masks)
+            if any(offset is None for offset in offsets):
+                encoded = [
+                    row for row, offset in zip(encoded, offsets) if offset is not None
+                ]
+            self._obj.insert(encoded)
+            return
         self._obj.insert(_xor_token_batch(batch_tokens, namespace_masks))
 
     def synchronize(self):
@@ -162,6 +256,7 @@ class NgramCorpus:
 
     def reset(self):
         self._obj.reset()  # type: ignore
+        self._namespace_offsets.clear()
         self._req_id_to_state_id.clear()
         self._next_state_id = 0
 
@@ -173,6 +268,13 @@ class NgramCorpus:
         namespace_masks: Sequence[int] | None = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         state_ids = [self._get_state_id(rid) for rid in req_ids]
+        if self.vocab_size is not None:
+            namespaces = (
+                namespace_masks if namespace_masks else [0] * len(batch_tokens)
+            )
+            encoded, offsets = self._encode_disjoint(batch_tokens, namespaces)
+            drafts, mask = self._obj.match_stateful(state_ids, encoded, total_lens)
+            return self._decode_disjoint(drafts, mask, batch_tokens, offsets)
         drafts, mask = self._obj.match_stateful(
             state_ids,
             _xor_token_batch(batch_tokens, namespace_masks),
