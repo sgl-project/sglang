@@ -1,7 +1,6 @@
 export const config = {
   modelName: "HunyuanImage-3.0-Instruct",
   supportedHardware: ["h200"],
-  groupHardware: false,
   runModes: ["python"],
   showPlaygroundLink: false,
   matchDims: [],

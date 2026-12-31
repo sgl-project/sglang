@@ -29,9 +29,6 @@ MAX_CONTEXT = 512
 OUT_LOC_BASE = NUM_REQ_SLOTS * MAX_CONTEXT + 1
 NUM_FULL_SLOTS = OUT_LOC_BASE + 4096
 _HIP_RADIX = "sglang.srt.layers.attention.deepseek_v4_backend_hip_radix"
-# Module flag picking how the DSpark draft bucket is prepared out of graph: raw
-# inputs materialized in init_forward_metadata_in_graph, or eager DSV4Metadata.
-_RAW_DSPARK_FLAG = f"{_HIP_RADIX}._DSPARK_DRAFT_RAW_METADATA"
 
 
 def _make_backend(*, block_size, device, is_dspark_draft=True, low_ratios=()):
@@ -203,57 +200,6 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         self.assertEqual(core.unified.pf_cu_q.tolist(), [0, 1, 1, 0])
         self.assertEqual(core.unified.pf_final_pos.tolist(), [0, 2, 2, 128])
 
-    def test_eager_prefill_marks_host_proven_token_count_exact(self):
-        backend = object.__new__(DeepseekV4HipRadixBackend)
-        backend.low_ratios = ()
-        backend.has_c4 = True
-        backend.has_c128 = True
-        backend.req_to_token = torch.zeros((2, 8), dtype=torch.int32)
-        backend.token_to_kv_pool = object()
-        core = self._make_core_metadata(0)
-        extend_start_loc = torch.tensor([0, 1], dtype=torch.int32)
-        backend.make_core_attn_metadata = mock.Mock(return_value=core)
-        backend._attach_unified_kv_prefill_meta = mock.Mock()
-        backend.init_forward_metadata_indexer = mock.Mock(return_value=None)
-
-        with (
-            mock.patch(
-                "sglang.kernels.ops.attention.dsv4.attn_metadata_kernels."
-                "ExpandPrefillCausally.execute",
-                return_value=SimpleNamespace(
-                    seq_lens_casual=core.seq_lens_casual,
-                    req_pool_indices_repeated=torch.tensor(
-                        [7, 9, 9], dtype=torch.int32
-                    ),
-                ),
-            ) as expand_prefill,
-            mock.patch(
-                "sglang.srt.layers.attention.deepseek_v4_backend_hip_radix."
-                "create_paged_compressor_data",
-                return_value=None,
-            ),
-        ):
-            backend.init_forward_metadata_prefill(
-                max_seq_len=4096,
-                req_pool_indices=torch.tensor([7, 9], dtype=torch.int32),
-                seq_lens=torch.tensor([1, 3], dtype=torch.int32),
-                seq_lens_cpu=[1, 3],
-                out_cache_loc=torch.zeros(3, dtype=torch.int64),
-                num_tokens=3,
-                extend_seq_lens=torch.tensor([1, 2], dtype=torch.int32),
-                extend_seq_lens_cpu=[1, 2],
-                extend_start_loc=extend_start_loc,
-                use_prefill_cuda_graph=False,
-                exact_num_tokens=False,
-            )
-
-        self.assertIs(
-            expand_prefill.call_args.kwargs["extend_start_loc"], extend_start_loc
-        )
-        self.assertTrue(
-            backend._attach_unified_kv_prefill_meta.call_args.kwargs["exact_num_tokens"]
-        )
-
     def test_cp_prefill_attaches_before_reindex(self):
         for need_compress in (False, True):
             with self.subTest(need_compress=need_compress):
@@ -363,9 +309,12 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         core = SimpleNamespace(
             unified=SimpleNamespace(
                 pf_state_slot=torch.tensor([7, 7, 7, 7], dtype=torch.int32),
-                pf_chunk_start=torch.tensor([5, 5, 5, 0], dtype=torch.int64),
-                pf_cu_q=torch.tensor([0, 0, 0, 0], dtype=torch.int64),
+                # apply_cp_reindex already took this rank's query rows.
+                pf_chunk_start=torch.tensor([5, 0], dtype=torch.int64),
+                pf_cu_q=torch.tensor([0, 0], dtype=torch.int64),
                 pf_final_pos=torch.tensor([7, 7, 7, 128], dtype=torch.int64),
+                pf_cp_state_slot=torch.tensor([7, 7], dtype=torch.int32),
+                pf_indices={},
             ),
             c128_page_indices=None,
             c4_sparse_page_indices=None,
@@ -384,6 +333,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
 
         with (
             mock.patch(f"{_HIP_RADIX}.is_cp_active", return_value=True),
+            mock.patch(f"{_HIP_RADIX}._CACHE_PREFILL_INDICES", True),
             mock.patch(
                 f"{_HIP_RADIX}.get_parallel",
                 return_value=SimpleNamespace(attn_cp_size=2, attn_cp_rank=1),
@@ -396,6 +346,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
                     torch.tensor([0, 0, 0], dtype=torch.int32),
                     torch.empty(0, dtype=torch.int32),
                     torch.tensor([0, 0, 0], dtype=torch.int32),
+                    None,
                 ),
             ) as build_indices,
             mock.patch.object(runtime, "prefill", return_value=output),
@@ -486,6 +437,58 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
                 self.assertEqual(ragged_ids[:3].cpu().tolist(), [0, 1, 2])
                 self.assertEqual(int(ragged_ids[3].item()), 0xFFFFFFFF)
 
+    def test_prefill_graph_rebuilds_indices_after_warmup(self):
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+            enable_breakable_cuda_graph,
+        )
+
+        def ints(values):
+            return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+        meta = UnifiedKvMetadata(
+            pf_state_slot=ints([1, 1]),
+            pf_chunk_start=ints([1, 1]),
+            pf_cu_q=ints([0, 0]),
+        )
+        core = SimpleNamespace(unified=meta)
+        positions = ints([1, 2])
+
+        def build():
+            return DeepseekV4HipRadixBackend._cached_prefill_indices(
+                core,
+                positions=positions,
+                cp_active=False,
+                compress_ratio=0,
+                T=2,
+                win=4,
+                ring_stride=8,
+                swa_pages=64,
+                c128_pi=None,
+                c4_pi=None,
+            )
+
+        # Capture one segment with the same metadata used by both warmups.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream), enable_breakable_cuda_graph():
+            build()
+            build()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                prefix, prefix_ptr, extend, extend_ptr = build()
+
+        torch.cuda.current_stream().wait_stream(stream)
+        # Replay two one-token requests in different ring slots.
+        meta.pf_state_slot.copy_(ints([2, 3]))
+        meta.pf_chunk_start.copy_(ints([2, 1]))
+        meta.pf_cu_q.copy_(ints([0, 1]))
+        positions.copy_(ints([2, 1]))
+        graph.replay()
+        self.assertEqual(prefix_ptr.tolist(), [0, 2, 3])
+        self.assertEqual(prefix[:3].tolist(), [16, 17, 24])
+        self.assertEqual(extend_ptr.tolist(), [0, 1, 2])
+        self.assertEqual(extend[:2].tolist(), [0, 1])
+
     def test_capture_builds_graph_compatible_metadata_and_workspace(self):
         capture_metadata = DSV4Metadata(object(), indexer_metadata=None)
         backend = object.__new__(DeepseekV4HipRadixBackend)
@@ -535,6 +538,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         )
         capture_core = capture_metadata.core_attn_metadata
         replay_core = replay_metadata.core_attn_metadata
+        capture_core.unified.pf_indices[(128, 1)] = (torch.tensor([17]),)
         captured_core_tensors = {
             field.name: getattr(capture_core, field.name)
             for field in dataclasses.fields(capture_core)
@@ -568,6 +572,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
 
         capture_metadata.refresh_for_breakable_cuda_graph_replay_(replay_metadata)
 
+        self.assertEqual(capture_core.unified.pf_indices, {})
         for field_name, captured_tensor in captured_core_tensors.items():
             current = getattr(capture_core, field_name)
             self.assertIs(current, captured_tensor, field_name)
@@ -703,7 +708,7 @@ class TestDsparkDraftBlockWindowHip(CustomTestCase):
             for cpu_mirror in (True, False):
                 with (
                     self.subTest(raw=raw, cpu_mirror=cpu_mirror),
-                    mock.patch(_RAW_DSPARK_FLAG, raw),
+                    mock.patch(f"{_HIP_RADIX}._IS_HIP_BUILD", raw),
                 ):
                     self._check_block_window_replay(cpu_mirror=cpu_mirror, raw=raw)
 
@@ -791,7 +796,7 @@ class TestAiterSparseLengthFoldPerStep(CustomTestCase):
     def setUp(self):
         # Only an eager-built bucket keeps its core across steps; the raw path
         # materializes a fresh one inside the graph every forward.
-        patcher = mock.patch(_RAW_DSPARK_FLAG, False)
+        patcher = mock.patch(f"{_HIP_RADIX}._IS_HIP_BUILD", False)
         patcher.start()
         self.addCleanup(patcher.stop)
 

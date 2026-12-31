@@ -224,18 +224,6 @@ class TestV41KVPoolLayouts(CustomTestCase):
             compressed_kv_layout=compressed,
         )
 
-    def assert_kernel_requirements(self, pool, layout):
-        """Pages start on the kernel's alignment, and its
-        (num_pages, page_size, 1, bytes_per_token) view walks one token per row."""
-        for buf in pool.kv_buffer:
-            self.assertEqual(buf.stride(0) % layout.page_align, 0)
-            bpt = layout.bytes_per_token
-            view = buf[:, : pool.page_size * bpt].view(
-                buf.shape[0], pool.page_size, 1, bpt
-            )
-            self.assertEqual(view.stride(1), bpt)
-            self.assertEqual(view.stride(0), pool.bytes_per_page_padded)
-
     def test_root_inventory_keeps_pp_owners_and_excludes_empty_groups(self):
         pool = self.make_pool(
             [128, 4, 0, 4, 128],
@@ -490,30 +478,6 @@ class TestV41KVPoolLayouts(CustomTestCase):
             swa.host_pool.device_buffers, pool.swa_kv_pool.kv_buffer, strict=True
         ):
             self.assertIs(actual, expected)
-
-    def test_sidecar_draft_swa_is_in_initial_reservation(self):
-        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
-        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
-
-        pool = self.make_pool([0] * 5, [], KVLayout.V41, start_layer=1, end_layer=4)
-        draft = self.make_pool([0, 0], [], KVLayout.V4)
-        params, memory = self._swa_host_inputs(mtp_drafts=(), sidecar_drafts=(draft,))
-        draft_page_bytes = draft.swa_kv_pool.paged_buffer_info().page_bytes
-        draft_layers = len(draft.swa_kv_pool.kv_buffer)
-        with (
-            self._mock_swa_host(assembler, DeepSeekV4PagedHostPool, memory),
-            patch.object(assembler, "reserve_dsv4_paged_host_memory") as reserve,
-        ):
-            assembler.build_deepseek_v4_hicache_stack(
-                params=params,
-                kvcache=pool,
-                load_cache_event=None,
-                storage_backend=None,
-            )
-        self.assertEqual(
-            reserve.call_args.kwargs["sidecar_draft_swa_layer_bytes"],
-            [2 * draft_page_bytes] * draft_layers,
-        )
 
     def test_draft_swa_sidecar_moves_whole_v41_pages(self):
         """A separate V4.1 draft SWA sidecar must not take the token-granular copy,

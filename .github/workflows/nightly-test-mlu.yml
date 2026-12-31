@@ -26,6 +26,7 @@ jobs:
       matrix:
         suite:
           - nightly-test-1-mlu
+          - nightly-test-2-mlu
     runs-on:
       group: mlu-ci-runners
       labels: mlu-nightly-test

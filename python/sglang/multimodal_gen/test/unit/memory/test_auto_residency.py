@@ -12,8 +12,47 @@ from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers import auto_residency
-from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    HostPinBudget,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
+    RESIDENCY_LIFETIME_STAGE,
+    RESIDENCY_POLICY_LEADING,
+    RESIDENCY_POLICY_STRIDED,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    LayerwiseOffloadableModuleMixin,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
+    workload as workload_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.apply import (
+    apply_residency_changes,
+    commit_residency_changes,
+    rollback_residency_changes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
+    current_placement_reserve_shortfall_bytes,
+    plan_auto_residency,
+    rank_candidates_by_h2d_savings,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+    LAYERWISE_OFFLOAD,
+    RESIDENT,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.report import (
+    format_applied_changes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets import (
+    _layerwise_pin_targets,
+    _layerwise_policy_targets,
+    _layerwise_resident_targets,
+    collect_residency_targets,
+    component_resident_size_bytes,
+    component_runtime_weight_bytes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     ACTIVATION_EXTRAPOLATION_MARGIN,
     DEFAULT_H2D_BANDWIDTH,
     GIB_BYTES,
@@ -31,44 +70,17 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     RankResidencyReport,
     ResidencyTarget,
     WarmupMemoryRecord,
-    _layerwise_pin_targets,
-    _layerwise_policy_targets,
-    _layerwise_resident_targets,
-    apply_residency_changes,
-    collect_residency_targets,
-    commit_residency_changes,
-    component_resident_size_bytes,
-    component_runtime_weight_bytes,
-    current_placement_reserve_shortfall_bytes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
     estimate_allocator_headroom_bytes,
     estimate_candidate_latency_savings_ns,
     estimate_default_workload_peak_bytes,
     estimate_default_workload_timing,
     estimate_layerwise_layer_uses,
     estimate_workload_phase_peaks,
-    format_applied_changes,
     measure_h2d_bandwidth,
     measured_failed_workload_phase_peaks,
-    plan_auto_residency,
-    rank_candidates_by_h2d_savings,
     resolve_measured_default_workload,
-    rollback_residency_changes,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
-    COMPONENT_OFFLOAD,
-    LAYERWISE_OFFLOAD,
-    RESIDENT,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
-    HostPinBudget,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    LayerwiseOffloadableModuleMixin,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
-    RESIDENCY_LIFETIME_STAGE,
-    RESIDENCY_POLICY_LEADING,
-    RESIDENCY_POLICY_STRIDED,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -131,7 +143,7 @@ def _record(
 def _debug_messages(monkeypatch) -> list[str]:
     messages: list[str] = []
     monkeypatch.setattr(
-        auto_residency.logger,
+        workload_module.logger,
         "debug",
         lambda message, *args: messages.append(message % args),
     )
@@ -468,7 +480,7 @@ def test_measure_h2d_bandwidth_divides_the_bytes_by_the_time_it_measured(monkeyp
     """
     num_bytes = 4 * 1024**2
     monkeypatch.setattr(
-        auto_residency,
+        workload_module,
         "time",
         _FixedClock([0.0, 0.001, 0.0, 0.001, 0.0, 0.004, 0.0, 0.004]),
     )
@@ -1254,6 +1266,36 @@ def _target(
     )
 
 
+def _transition_targets(mode: str = COMPONENT_OFFLOAD) -> list[ResidencyTarget]:
+    current_layers = (0,) if mode == LAYERWISE_OFFLOAD else None
+    return [
+        _target(
+            mode=mode,
+            target=mode,
+            layers=current_layers,
+            current_placement=True,
+        ),
+        _target(
+            mode=mode,
+            target=LAYERWISE_OFFLOAD,
+            resident_gib=1,
+            h2d_gib=100,
+            device_gib=1,
+            layers=(1,),
+            active_device_delta_gib=1,
+            inactive_device_delta_gib=1,
+        ),
+        _target(
+            mode=mode,
+            target=RESIDENT,
+            resident_gib=40,
+            device_gib=40,
+            permanent_residency=True,
+            inactive_device_delta_gib=40,
+        ),
+    ]
+
+
 def _targets_of(candidates, mode: str, layers=None) -> list[ResidencyTarget]:
     return [
         candidate
@@ -1439,13 +1481,13 @@ class TestPlanAutoResidency:
         assert not plan.changes
 
     def test_allocated_peak_budget_also_limits_materialization(self):
-        candidate = ResidencyTarget(
-            component_name="encoder",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=RESIDENT,
-            target_resident_weight_bytes=5 * GIB_BYTES,
-            h2d_bytes_per_request=5 * GIB_BYTES,
-            device_transition_delta_bytes=5 * GIB_BYTES,
+        candidate = _target(
+            "encoder",
+            mode=COMPONENT_OFFLOAD,
+            target=RESIDENT,
+            resident_gib=5,
+            h2d_gib=5,
+            device_transition_delta_gib=5,
         )
         plan = plan_auto_residency(
             reports=[
@@ -1613,23 +1655,19 @@ class TestPlanAutoResidency:
         ]
 
     def test_async_prefetch_presence_is_not_charged_twice(self):
-        offload = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=COMPONENT_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=0,
+        offload = _target(
+            mode=COMPONENT_OFFLOAD,
+            target=COMPONENT_OFFLOAD,
             current_placement=True,
         )
-        resident = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=RESIDENT,
-            target_resident_weight_bytes=42 * GIB_BYTES,
-            h2d_bytes_per_request=42 * GIB_BYTES,
-            inactive_device_delta_bytes=42 * GIB_BYTES,
-            present_device_delta_bytes=0,
-            target_device_weight_bytes=42 * GIB_BYTES,
+        resident = _target(
+            mode=COMPONENT_OFFLOAD,
+            target=RESIDENT,
+            resident_gib=42,
+            h2d_gib=42,
+            device_gib=42,
+            inactive_device_delta_gib=42,
+            present_device_delta_gib=0,
         )
         plan = _plan(
             budget_gib=95,
@@ -1653,27 +1691,21 @@ class TestPlanAutoResidency:
         ]
 
     def test_request_end_residency_is_carried_into_the_next_request(self):
-        text_offload = ResidencyTarget(
-            component_name="text_encoder",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=0,
-            target_layerwise_resident_layers=(0,),
-            target_layerwise_pinned_layers=((),),
+        text_offload = _target(
+            "text_encoder",
+            target=LAYERWISE_OFFLOAD,
+            layers=(0,),
             current_placement=True,
         )
-        text_resident = ResidencyTarget(
-            component_name="text_encoder",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=RESIDENT,
-            target_resident_weight_bytes=20 * GIB_BYTES,
-            h2d_bytes_per_request=20 * GIB_BYTES,
-            target_layerwise_resident_layers=(48,),
-            target_layerwise_pinned_layers=((),),
-            active_device_delta_bytes=20 * GIB_BYTES,
-            inactive_device_delta_bytes=20 * GIB_BYTES,
-            target_device_weight_bytes=20 * GIB_BYTES,
+        text_resident = _target(
+            "text_encoder",
+            target=RESIDENT,
+            resident_gib=20,
+            h2d_gib=20,
+            device_gib=20,
+            layers=(48,),
+            active_device_delta_gib=20,
+            inactive_device_delta_gib=20,
         )
 
         plan = _plan(
@@ -1707,27 +1739,21 @@ class TestPlanAutoResidency:
         assert not plan.changes
 
     def test_inactive_phase_charges_full_permanent_target(self):
-        layerwise = ResidencyTarget(
-            component_name="text_encoder",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=0,
-            target_layerwise_resident_layers=(0,),
-            target_layerwise_pinned_layers=((),),
+        layerwise = _target(
+            "text_encoder",
+            target=LAYERWISE_OFFLOAD,
+            layers=(0,),
             current_placement=True,
         )
-        resident = ResidencyTarget(
-            component_name="text_encoder",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=RESIDENT,
-            target_resident_weight_bytes=20 * GIB_BYTES,
-            h2d_bytes_per_request=20 * GIB_BYTES,
-            target_layerwise_resident_layers=(48,),
-            target_layerwise_pinned_layers=((),),
+        resident = _target(
+            "text_encoder",
+            target=RESIDENT,
+            resident_gib=20,
+            h2d_gib=20,
+            device_gib=25,
+            layers=(48,),
             permanent_residency=True,
-            inactive_device_delta_bytes=20 * GIB_BYTES,
-            target_device_weight_bytes=25 * GIB_BYTES,
+            inactive_device_delta_gib=20,
         )
 
         plan = _plan(
@@ -1743,37 +1769,6 @@ class TestPlanAutoResidency:
         assert plan.changes == []
 
     def test_unmaterialized_weight_update_charges_full_layerwise_target(self):
-        component_offload = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=COMPONENT_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=0,
-            current_placement=True,
-        )
-        layerwise = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=GIB_BYTES,
-            h2d_bytes_per_request=100 * GIB_BYTES,
-            target_layerwise_resident_layers=(1,),
-            target_layerwise_pinned_layers=((),),
-            active_device_delta_bytes=GIB_BYTES,
-            inactive_device_delta_bytes=GIB_BYTES,
-            target_device_weight_bytes=GIB_BYTES,
-        )
-        resident = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=RESIDENT,
-            target_resident_weight_bytes=40 * GIB_BYTES,
-            h2d_bytes_per_request=0,
-            permanent_residency=True,
-            inactive_device_delta_bytes=40 * GIB_BYTES,
-            target_device_weight_bytes=40 * GIB_BYTES,
-        )
-
         plan = _plan(
             budget_gib=90,
             estimated_gib=50,
@@ -1781,43 +1776,12 @@ class TestPlanAutoResidency:
             phase_peaks_gib={"lora_switch": 50},
             phase_present_components={"lora_switch": (), "idle": ("transformer",)},
             phase_full_weight_transition_components={"lora_switch": ("transformer",)},
-            candidates=[component_offload, layerwise, resident],
+            candidates=_transition_targets(COMPONENT_OFFLOAD),
         )
 
         assert plan.changes == []
 
     def test_measured_component_transition_does_not_double_count_weights(self):
-        component_offload = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=COMPONENT_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=0,
-            current_placement=True,
-        )
-        layerwise = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=GIB_BYTES,
-            h2d_bytes_per_request=100 * GIB_BYTES,
-            target_layerwise_resident_layers=(1,),
-            target_layerwise_pinned_layers=((),),
-            active_device_delta_bytes=GIB_BYTES,
-            inactive_device_delta_bytes=GIB_BYTES,
-            target_device_weight_bytes=GIB_BYTES,
-        )
-        resident = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=RESIDENT,
-            target_resident_weight_bytes=40 * GIB_BYTES,
-            h2d_bytes_per_request=0,
-            permanent_residency=True,
-            inactive_device_delta_bytes=40 * GIB_BYTES,
-            target_device_weight_bytes=40 * GIB_BYTES,
-        )
-
         plan = _plan(
             budget_gib=90,
             estimated_gib=50,
@@ -1825,7 +1789,7 @@ class TestPlanAutoResidency:
             phase_peaks_gib={"lora_switch": 50},
             phase_present_components={"lora_switch": ("transformer",)},
             phase_full_weight_transition_components={"lora_switch": ("transformer",)},
-            candidates=[component_offload, layerwise, resident],
+            candidates=_transition_targets(COMPONENT_OFFLOAD),
         )
 
         assert [candidate.target_mode() for candidate in plan.changes] == [
@@ -1833,46 +1797,13 @@ class TestPlanAutoResidency:
         ]
 
     def test_materialized_layerwise_transition_does_not_double_count_weights(self):
-        current_layerwise = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=0,
-            target_layerwise_resident_layers=(0,),
-            target_layerwise_pinned_layers=((),),
-            current_placement=True,
-        )
-        layerwise = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=GIB_BYTES,
-            h2d_bytes_per_request=100 * GIB_BYTES,
-            target_layerwise_resident_layers=(1,),
-            target_layerwise_pinned_layers=((),),
-            active_device_delta_bytes=GIB_BYTES,
-            inactive_device_delta_bytes=GIB_BYTES,
-            target_device_weight_bytes=GIB_BYTES,
-        )
-        resident = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=RESIDENT,
-            target_resident_weight_bytes=40 * GIB_BYTES,
-            h2d_bytes_per_request=0,
-            permanent_residency=True,
-            inactive_device_delta_bytes=40 * GIB_BYTES,
-            target_device_weight_bytes=40 * GIB_BYTES,
-        )
-
         plan = _plan(
             budget_gib=90,
             estimated_gib=50,
             target_workload_measured=True,
             phase_peaks_gib={"lora_switch": 50},
             phase_full_weight_transition_components={"lora_switch": ("transformer",)},
-            candidates=[current_layerwise, layerwise, resident],
+            candidates=_transition_targets(LAYERWISE_OFFLOAD),
         )
 
         assert [candidate.target_mode() for candidate in plan.changes] == [
@@ -1911,15 +1842,13 @@ class TestPlanAutoResidency:
 
     def test_unobserved_later_component_gets_a_conservative_phase(self):
         first_transformer = _candidate("first_transformer", weight_gib=26, h2d_gib=100)
-        second_transformer = ResidencyTarget(
-            component_name="second_transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=26 * GIB_BYTES,
-            h2d_bytes_per_request=90 * GIB_BYTES,
-            target_layerwise_resident_layers=(40,),
-            target_layerwise_pinned_layers=((),),
-            active_device_delta_bytes=26 * GIB_BYTES,
-            inactive_device_delta_bytes=0,
+        second_transformer = _target(
+            "second_transformer",
+            resident_gib=26,
+            h2d_gib=90,
+            layers=(40,),
+            active_device_delta_gib=26,
+            inactive_device_delta_gib=0,
         )
         plan = _plan(
             budget_gib=80,
@@ -1993,25 +1922,19 @@ class TestPlanAutoResidency:
         assert plan.reserve_bytes == 14 * GIB_BYTES
 
     def test_partial_layer_residency_is_selected_when_full_dit_does_not_fit(self):
-        full = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=30 * GIB_BYTES,
-            h2d_bytes_per_request=300 * GIB_BYTES,
-            target_layerwise_resident_layers=(30,),
-            target_layerwise_pinned_layers=((),),
+        full = _target(
+            resident_gib=30,
+            h2d_gib=300,
+            layers=(30,),
             permanent_residency=True,
-            active_device_delta_bytes=30 * GIB_BYTES,
-            inactive_device_delta_bytes=30 * GIB_BYTES,
+            active_device_delta_gib=30,
+            inactive_device_delta_gib=30,
         )
-        partial = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=10 * GIB_BYTES,
-            h2d_bytes_per_request=90 * GIB_BYTES,
-            target_layerwise_resident_layers=(12,),
-            target_layerwise_pinned_layers=((),),
-            active_device_delta_bytes=10 * GIB_BYTES,
+        partial = _target(
+            resident_gib=10,
+            h2d_gib=90,
+            layers=(12,),
+            active_device_delta_gib=10,
         )
         plan = _plan(
             budget_gib=100,
@@ -2025,23 +1948,21 @@ class TestPlanAutoResidency:
         assert plan.changes[0].target_layerwise_resident_layers == (12,)
 
     def test_layerwise_release_can_unlock_a_more_valuable_component(self):
-        release_cold_layers = ResidencyTarget(
-            component_name="transformer_2",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=-20 * GIB_BYTES,
-            h2d_bytes_per_request=-20 * GIB_BYTES,
-            target_layerwise_resident_layers=(0,),
-            target_layerwise_pinned_layers=((),),
-            active_device_delta_bytes=-20 * GIB_BYTES,
+        release_cold_layers = _target(
+            "transformer_2",
+            resident_gib=-20,
+            h2d_gib=-20,
+            layers=(0,),
+            active_device_delta_gib=-20,
         )
-        keep_hot_encoder = ResidencyTarget(
-            component_name="text_encoder",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_resident_weight_bytes=30 * GIB_BYTES,
-            h2d_bytes_per_request=100 * GIB_BYTES,
+        keep_hot_encoder = _target(
+            "text_encoder",
+            mode=COMPONENT_OFFLOAD,
+            resident_gib=30,
+            h2d_gib=100,
             permanent_residency=True,
-            active_device_delta_bytes=0,
-            inactive_device_delta_bytes=30 * GIB_BYTES,
+            active_device_delta_gib=0,
+            inactive_device_delta_gib=30,
         )
 
         plan = _plan(
@@ -2061,23 +1982,18 @@ class TestPlanAutoResidency:
         }
 
     def test_node_hostpin_is_optimized_with_the_same_selection_vector(self):
-        cold_pageable = ResidencyTarget(
-            component_name="cold_encoder",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=-GIB_BYTES,
-            target_layerwise_resident_layers=(0,),
-            target_layerwise_pinned_layers=((),),
-            pinned_host_delta_bytes=-10 * GIB_BYTES,
+        cold_pageable = _target(
+            "cold_encoder",
+            h2d_gib=-1,
+            layers=(0,),
+            pinned_host_delta_gib=-10,
         )
-        hot_pinned = ResidencyTarget(
-            component_name="hot_dit",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=100 * GIB_BYTES,
-            target_layerwise_resident_layers=(0,),
-            target_layerwise_pinned_layers=((0,),),
-            pinned_host_delta_bytes=10 * GIB_BYTES,
+        hot_pinned = _target(
+            "hot_dit",
+            h2d_gib=100,
+            layers=(0,),
+            pinned=((0,),),
+            pinned_host_delta_gib=10,
         )
         plan = _plan(
             pinned_host_gib=10,
@@ -2100,15 +2016,12 @@ class TestPlanAutoResidency:
         assert plan.resource_budget_bytes["hostpin:node0"] == 0
 
     def test_hostpin_repack_must_fit_transition_headroom(self):
-        pin_more = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=100 * GIB_BYTES,
-            target_layerwise_resident_layers=(0,),
-            target_layerwise_pinned_layers=((0,),),
-            pinned_host_delta_bytes=4 * GIB_BYTES,
-            host_pin_scratch_bytes=6 * GIB_BYTES,
+        pin_more = _target(
+            h2d_gib=100,
+            layers=(0,),
+            pinned=((0,),),
+            pinned_host_delta_gib=4,
+            host_pin_scratch_gib=6,
         )
         plan = _plan(
             host_pin_capacity_gib=10,
@@ -2120,14 +2033,13 @@ class TestPlanAutoResidency:
         assert plan.resource_budget_bytes["hostram:node0:pin"] == 5 * GIB_BYTES
 
     def test_component_demotion_must_fit_host_materialization_headroom(self):
-        demote = ResidencyTarget(
-            component_name="text_encoder",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=COMPONENT_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=100 * GIB_BYTES,
-            host_materialize_scratch_bytes=6 * GIB_BYTES,
-            device_transition_delta_bytes=-6 * GIB_BYTES,
+        demote = _target(
+            "text_encoder",
+            mode=COMPONENT_OFFLOAD,
+            target=COMPONENT_OFFLOAD,
+            h2d_gib=100,
+            host_materialize_scratch_gib=6,
+            device_transition_delta_gib=-6,
         )
         plan = _plan(host_transition_headroom_gib=5, candidates=[demote])
 
@@ -2135,15 +2047,12 @@ class TestPlanAutoResidency:
         assert plan.resource_budget_bytes["hostram:node0:materialize"] == 5 * GIB_BYTES
 
     def test_layerwise_materialization_must_fit_transition_vram(self):
-        resident = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=RESIDENT,
-            target_resident_weight_bytes=10 * GIB_BYTES,
-            h2d_bytes_per_request=100 * GIB_BYTES,
-            target_layerwise_resident_layers=(10,),
-            target_layerwise_pinned_layers=((),),
-            device_transition_delta_bytes=10 * GIB_BYTES,
+        resident = _target(
+            target=RESIDENT,
+            resident_gib=10,
+            h2d_gib=100,
+            layers=(10,),
+            device_transition_delta_gib=10,
         )
         plan = _plan(
             budget_gib=100,
@@ -2160,25 +2069,20 @@ class TestPlanAutoResidency:
         )
 
     def test_device_release_can_fund_later_layerwise_materialization(self):
-        release = ResidencyTarget(
-            component_name="cold_transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=-10 * GIB_BYTES,
-            target_layerwise_resident_layers=(0,),
-            target_layerwise_pinned_layers=((),),
-            device_transition_delta_bytes=-10 * GIB_BYTES,
+        release = _target(
+            "cold_transformer",
+            target=LAYERWISE_OFFLOAD,
+            h2d_gib=-10,
+            layers=(0,),
+            device_transition_delta_gib=-10,
         )
-        materialize = ResidencyTarget(
-            component_name="hot_transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=RESIDENT,
-            target_resident_weight_bytes=10 * GIB_BYTES,
-            h2d_bytes_per_request=100 * GIB_BYTES,
-            target_layerwise_resident_layers=(10,),
-            target_layerwise_pinned_layers=((),),
-            device_transition_delta_bytes=10 * GIB_BYTES,
+        materialize = _target(
+            "hot_transformer",
+            target=RESIDENT,
+            resident_gib=10,
+            h2d_gib=100,
+            layers=(10,),
+            device_transition_delta_gib=10,
         )
         plan = _plan(
             budget_gib=100,
@@ -2194,44 +2098,35 @@ class TestPlanAutoResidency:
         }
 
     def test_complete_state_frontier_can_replace_an_earlier_resident(self):
-        transformer_offload = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=10 * GIB_BYTES,
-            h2d_bytes_per_request=0,
-            target_layerwise_resident_layers=(0,),
-            target_layerwise_pinned_layers=((),),
-            active_device_delta_bytes=-20 * GIB_BYTES,
-            target_device_weight_bytes=10 * GIB_BYTES,
+        transformer_offload = _target(
+            target=LAYERWISE_OFFLOAD,
+            resident_gib=10,
+            device_gib=10,
+            layers=(0,),
+            active_device_delta_gib=-20,
         )
-        transformer_resident = ResidencyTarget(
-            component_name="transformer",
-            residency_mode=LAYERWISE_OFFLOAD,
-            target_residency_mode=LAYERWISE_OFFLOAD,
-            target_resident_weight_bytes=30 * GIB_BYTES,
-            h2d_bytes_per_request=40 * GIB_BYTES,
-            target_layerwise_resident_layers=(20,),
-            target_layerwise_pinned_layers=((),),
-            current_placement=True,
-            target_device_weight_bytes=30 * GIB_BYTES,
-        )
-        encoder_offload = ResidencyTarget(
-            component_name="text_encoder",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=COMPONENT_OFFLOAD,
-            target_resident_weight_bytes=0,
-            h2d_bytes_per_request=0,
+        transformer_resident = _target(
+            target=LAYERWISE_OFFLOAD,
+            resident_gib=30,
+            h2d_gib=40,
+            device_gib=30,
+            layers=(20,),
             current_placement=True,
         )
-        encoder_resident = ResidencyTarget(
-            component_name="text_encoder",
-            residency_mode=COMPONENT_OFFLOAD,
-            target_residency_mode=RESIDENT,
-            target_resident_weight_bytes=30 * GIB_BYTES,
-            h2d_bytes_per_request=80 * GIB_BYTES,
-            inactive_device_delta_bytes=30 * GIB_BYTES,
-            target_device_weight_bytes=30 * GIB_BYTES,
+        encoder_offload = _target(
+            "text_encoder",
+            mode=COMPONENT_OFFLOAD,
+            target=COMPONENT_OFFLOAD,
+            current_placement=True,
+        )
+        encoder_resident = _target(
+            "text_encoder",
+            mode=COMPONENT_OFFLOAD,
+            target=RESIDENT,
+            resident_gib=30,
+            h2d_gib=80,
+            device_gib=30,
+            inactive_device_delta_gib=30,
         )
         candidates = [
             transformer_offload,
@@ -3851,7 +3746,7 @@ def _handoff_managers(monkeypatch):
     events: list[str] = []
     monkeypatch.setattr(
         "sglang.multimodal_gen.runtime.managers.memory_managers."
-        "auto_residency.release_unused_pinned_memory",
+        "residency.apply.release_unused_pinned_memory",
         lambda: events.append("flush"),
     )
     # One worker, one pinned-host ledger: the two components share it.

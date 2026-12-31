@@ -61,7 +61,7 @@ For basic API usage and request examples, please refer to:
 GLM-4.6 supports Thinking mode by default. Enable the reasoning parser during deployment to separate the thinking and the content sections:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model zai-org/GLM-4.6 \
   --reasoning-parser glm45 \
   --tp 8 \
@@ -142,7 +142,7 @@ The answer is 36. To find 15% of 240, we multiply 240 by 0.15, which equals 36.
 GLM-4.6 supports tool calling capabilities. Enable the tool call parser:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model zai-org/GLM-4.6 \
   --reasoning-parser glm45 \
   --tool-call-parser glm \
@@ -394,7 +394,7 @@ For each concurrency level, configure `num_prompts` to simulate realistic user l
 
 - **Model Deployment**
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model zai-org/GLM-4.6 \
   --tp 8
 ```
