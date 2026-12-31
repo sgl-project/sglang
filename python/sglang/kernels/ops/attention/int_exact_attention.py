@@ -356,8 +356,8 @@ def int_exact_paged_attention(
         return o
     # Prefill pass 1 (exp, roundings, a second product) is fastest with 64-row tiles and
     # 64-key blocks; the passes meet only through per-row maxima, so each takes its tile.
-    # Any tile must give the same bits, but some compiled ones do not on gfx950 (e.g. 64 x 64
-    # with one product per plane): check a new tile with test_long_prefill_equals_decode.
+    # One product per weight plane gives wrong sums on gfx950 with 32- and 64-key blocks
+    # (cause unknown); test_long_prefill_equals_decode catches it.
     BT1, BS1 = (BT, BS) if decode else (max(1, 64 // GP), 64)
     _int_exact_attn_kernel[(triton.cdiv(max_qlen, BT1), B * KV, NS)](
         *args, *rest, BT=BT1, BS=BS1, PASS=1, **kw
