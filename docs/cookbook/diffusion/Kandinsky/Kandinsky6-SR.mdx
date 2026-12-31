@@ -234,8 +234,8 @@ Do not extrapolate NVLink scaling to a PCIe system, especially across CPU socket
 
 Eight-GPU FA configurations are selectable in the picker as **Ulysses4 x Ring2**,
 not Ulysses8: 28 heads are not divisible by 8. On a single 8-GPU node, SGLang also
-supports 2D **Ulysses4 x K/V-Gather2** (`--num-gpus 8 --ulysses-degree 4 --kv-gather-degree 2`,
-also auto-factored from `--sp-degree 8` because `gcd(28, 8) = 4`), which uses one K/V
+supports 2D **Ulysses4 x K/V-Gather2** with explicit flags
+(`--num-gpus 8 --ulysses-degree 4 --kv-gather-degree 2`), which uses one K/V
 all-gather instead of LSE ring rotation and therefore works with PyTorch SDPA and
 other non-FA backends as well (see [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism)).
 Both 8-GPU layouts are unmeasured topologies, not speedup recommendations. The
