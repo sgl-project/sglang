@@ -35,13 +35,13 @@ NONE = 0xFFFFFFFF  # cluster_threshold when no row goes to the pool
 def _has_b200_policy() -> bool:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
         return False
-    from sglang.kernels.jit.utils.arch import _jit_cuda_version
+    from sglang.kernels.jit.utils.arch import jit_cuda_version
     from sglang.kernels.jit.utils.occupancy import (
         NoSchedulableClustersError,
         get_max_active_clusters,
     )
 
-    if _jit_cuda_version() < (12, 9):
+    if jit_cuda_version() < (12, 9):
         return False
     try:
         return get_max_active_clusters(cluster_size=8, occupancy=2) > 0

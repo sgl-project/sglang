@@ -1735,6 +1735,32 @@ class DeepseekSparseAttnBackend(
 
         metadata.topk_v2_plan.copy_(plan_topk_v2(metadata.dsa_seqlens_expanded))
 
+    def _refresh_decode_paged_mqa_metadata(
+        self,
+        metadata: DSAMetadata,
+        bs: int,
+        forward_mode: ForwardMode = ForwardMode.DECODE,
+    ) -> None:
+        if forward_mode.is_decode_or_idle():
+            seqlens_32_2d = self._dcp_local_ctx_lens(
+                _to_2d_context_lens(metadata.cache_seqlens_int32)
+            )
+        else:
+            seqlens_32_2d = self._build_paged_mqa_schedule_2d_ctx_lens(
+                forward_mode,
+                metadata.cache_seqlens_int32,
+                metadata.dsa_seqlens_expanded,
+                bs,
+            )
+        self._refresh_paged_mqa_schedule_metadata(
+            metadata, seqlens_32_2d, forward_mode=forward_mode
+        )
+        self._refresh_topk_v2_plan(metadata)
+        if metadata.paged_mqa_ctx_lens_2d is None:
+            object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
+        else:
+            metadata.paged_mqa_ctx_lens_2d.copy_(seqlens_32_2d)
+
     def _get_fused_topk_page_table(self, topk_indices: torch.Tensor) -> torch.Tensor:
         if (
             self.dsa_topk_backend.is_sgl_kernel()
@@ -1891,6 +1917,32 @@ class DeepseekSparseAttnBackend(
             getattr(self.init_kernel_metadata, "__func__", None)
             is not DeepseekSparseAttnBackend.init_kernel_metadata
         )
+
+    def can_run_metadata_preparation_under_graph(self) -> tuple[bool, str]:
+        # The target verify replay prep (_apply_cuda_graph_metadata on a captured bs)
+        # reads only the runner's slots, the per-bs metadata buffers and the pools, with
+        # every branch fixed by the configuration; the cases below are unaudited.
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        if self.dsa_index_kpool > 1:
+            return False, "an index kpool"
+        if self.dsa_decode_impl == "flashmla_kv":
+            return False, "the flashmla_kv decode metadata"
+        if self.dsa_shards_index_k:
+            return False, "a sharded indexer"
+        if get_parallel().attn_cp_size != 1:
+            return False, "context parallelism"
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            return False, "ragged verify"
+        if self.runner_ids is not None and self.runner_ids.reads_are_translated:
+            return False, "a translated (unified) pool"
+        return True, ""
+
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        return True
 
     def init_kernel_metadata(self, forward_batch: ForwardBatch) -> None:
         """Refresh custom kernel state after eager or out-of-graph metadata setup."""
@@ -3111,25 +3163,7 @@ class DeepseekSparseAttnBackend(
         # Refresh the schedule because stale shape decomposition can deadlock
         # DeepGEMM paged MQA.
         if is_cuda() and self._uses_paged_mqa_indexer:
-            if forward_mode.is_decode_or_idle():
-                seqlens_32_2d = self._dcp_local_ctx_lens(
-                    _to_2d_context_lens(metadata.cache_seqlens_int32)
-                )
-            else:
-                seqlens_32_2d = self._build_paged_mqa_schedule_2d_ctx_lens(
-                    forward_mode,
-                    metadata.cache_seqlens_int32,
-                    metadata.dsa_seqlens_expanded,
-                    bs,
-                )
-            self._refresh_paged_mqa_schedule_metadata(
-                metadata, seqlens_32_2d, forward_mode=forward_mode
-            )
-            self._refresh_topk_v2_plan(metadata)
-            if metadata.paged_mqa_ctx_lens_2d is None:
-                object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
-            else:
-                metadata.paged_mqa_ctx_lens_2d.copy_(seqlens_32_2d)
+            self._refresh_decode_paged_mqa_metadata(metadata, bs, forward_mode)
         elif _IS_GFX95:
             lens = dsa_backend_hip.sharded_index_k_ctx_lens(
                 self,
@@ -6270,7 +6304,6 @@ class DeepseekSparseAttnMultiStepBackend:
                         metadata, precomputed, ForwardMode.DECODE
                     )
                     backend.forward_metadata = metadata
-
                 # Copy remaining backends one by one (if > 3 backends)
                 for i in range(3, self.speculative_num_steps - 1):
                     self.attn_backends[

@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 
 from sglang.srt.utils.cuda_vmm_utils import align_down, align_up
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
 # one (start, end_capped) expert range per peer DWDP rank
 PeerRanges = List[Tuple[int, int]]
@@ -265,6 +268,18 @@ def lookup_owner(expert_id: int, peer_ranges: PeerRanges) -> int:
     raise ValueError(
         f"expert_id={expert_id} not owned by any peer in peer_ranges={peer_ranges}"
     )
+
+
+def collect_moe_layers(model: torch.nn.Module) -> List[Tuple[int, FusedMoE]]:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+    decoder = model.model if hasattr(model, "model") else model
+    moe_layers = []
+    for layer_idx, layer in enumerate(decoder.layers):
+        experts = next((m for m in layer.modules() if isinstance(m, FusedMoE)), None)
+        if experts is not None:
+            moe_layers.append((layer_idx, experts))
+    return moe_layers
 
 
 def build_layer_weight_specs(
