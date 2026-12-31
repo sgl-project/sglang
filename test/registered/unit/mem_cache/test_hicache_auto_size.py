@@ -1,4 +1,3 @@
-import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -103,10 +102,23 @@ def _clamped_pages(budget, **groups):
 
 
 def _mamba_host_pool(size):
-    pool = MambaPoolHost.__new__(MambaPoolHost)
-    pool.size, pool.page_size, pool.lock = size, 1, threading.RLock()
-    pool.clear()
-    return pool
+    info = MambaStateBufferInfo(
+        conv=(torch.empty(1, size, 3, 2),),
+        temporal=torch.empty(1, size, 2, 2),
+    )
+    # The host pool adds one page to the ratio-sized capacity.
+    with (
+        base.host_memory_budget_scope(1 << 20),
+        patch.object(rocm_budget, "is_gfx95_supported", return_value=False),
+    ):
+        return MambaPoolHost(
+            info,
+            host_to_device_ratio=1,
+            host_size=0,
+            device_capacity=size - 1,
+            layout="page_first",
+            pin_memory=False,
+        )
 
 
 def _capacity_worker(rank, port):
@@ -145,7 +157,7 @@ def _capacity_worker(rank, port):
         )
         assert pages == (45 if rank == 1 or not attn_dp else 100), (rank, pages)
 
-    # PP over the columns. The second stage has a smaller pool, then none at all.
+    # PP over the columns: the second stage first has no pool, then a smaller one.
     first_stage = rank < 2
     with (
         patch.object(rocm_budget, "is_hip", return_value=True),
@@ -155,15 +167,16 @@ def _capacity_worker(rank, port):
         ),
     ):
         pool = _mamba_host_pool(100 if first_stage else 60)
-        rocm_budget.sync_mamba_slots_across_pp(pool)
-        assert pool.logical_size == pool.available_size() == 60, rank
-        assert pool.size == (100 if first_stage else 60), rank
-        pool.clear()  # a cache flush keeps the limit
-        assert pool.alloc(61) is None and len(pool.alloc(60)) == 60, rank
-
-        pool = _mamba_host_pool(100) if first_stage else None
-        rocm_budget.sync_mamba_slots_across_pp(pool)
-        assert pool is None or pool.available_size() == 100, rank
+        try:
+            rocm_budget.sync_mamba_slots_across_pp(pool if first_stage else None)
+            assert pool.available_size() == (100 if first_stage else 60), rank
+            rocm_budget.sync_mamba_slots_across_pp(pool)
+            assert pool.logical_size == pool.available_size() == 60, rank
+            assert pool.size == (100 if first_stage else 60), rank
+            pool.clear()  # a cache flush keeps the limit
+            assert pool.alloc(61) is None and len(pool.alloc(60)) == 60, rank
+        finally:
+            pool.destroy()
     torch.distributed.destroy_process_group()
 
 
@@ -538,7 +551,8 @@ class TestRocmMambaClamp(CustomTestCase):
 
     def test_every_pp_stage_joins_the_slot_agreement(self):
         """A stage without a Mamba host pool joins too, or the others would hang."""
-        host_pool = object()
+        host_pool = _mamba_host_pool(100)
+        self.addCleanup(host_pool.destroy)
         memory = SimpleNamespace(
             radix_cache_backend="fake",
             enable_hierarchical_cache=True,
@@ -550,9 +564,14 @@ class TestRocmMambaClamp(CustomTestCase):
         context = SimpleNamespace(
             enable_hierarchical_cache=True, is_hybrid_ssm=True, is_hybrid_swa=False
         )
-        for entries, expected in (
-            ({PoolName.MAMBA: SimpleNamespace(host_pool=host_pool)}, host_pool),
-            ({}, None),
+
+        def reduce_with_peer(slots, *, op, group):
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            slots.clamp_max_(60)
+
+        for entries, expected_slots in (
+            ({}, 100),
+            ({PoolName.MAMBA: SimpleNamespace(host_pool=host_pool)}, 60),
         ):
             cache = Mock(host_pool_group=SimpleNamespace(entry_map=entries))
             with (
@@ -562,10 +581,19 @@ class TestRocmMambaClamp(CustomTestCase):
                 patch.object(
                     registry, "get_radix_cache_factory", return_value=lambda ctx: cache
                 ),
-                patch.object(rocm_budget, "sync_mamba_slots_across_pp") as sync,
+                patch.object(rocm_budget, "is_hip", return_value=True),
+                patch(
+                    "sglang.srt.runtime_context.get_parallel",
+                    return_value=SimpleNamespace(pp_group=_group(2)),
+                ),
+                patch.object(torch.distributed, "is_initialized", return_value=True),
+                patch.object(
+                    torch.distributed, "all_reduce", side_effect=reduce_with_peer
+                ) as reduce,
             ):
                 registry.create_tree_cache(context)
-            sync.assert_called_once_with(expected)
+            reduce.assert_called_once()
+            self.assertEqual(host_pool.available_size(), expected_slots)
 
     def test_pool_without_room_for_one_slot_fails(self):
         with (
