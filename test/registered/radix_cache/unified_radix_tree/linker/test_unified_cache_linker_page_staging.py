@@ -53,7 +53,7 @@ def _server(mooncake, load_mode, tp_size=1):
         "prefetch_policy": "wait_complete",
         "linker_staging_mb": 12,
         "linker_load_threads": 2,
-        "linker_load_layer_group": 8,
+        "linker_load_layer_group": [4, 8],
     }
     base_url = f"http://127.0.0.1:{find_available_port(30000)}"
     process = popen_launch_server(
