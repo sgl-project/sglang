@@ -17,7 +17,7 @@ use serde::ser::{SerializeMap, SerializeSeq}; // codespell:ignore ser
 use serde::{Serialize, Serializer};
 
 use super::frame::CoreOutput;
-use crate::message::prompt_columns::PromptColumn;
+use crate::message::prompt_columns::{PromptColumn, PromptDtype};
 use crate::message::request::FlatTopLogprobs;
 use crate::message::response::{LeF32s, LeI32s};
 
@@ -372,12 +372,44 @@ impl FlatRows {
     }
 }
 
+/// A packed extension column omits the leading unscored position from its bytes.
+#[derive(Serialize)]
+struct PackedColumn<'a> {
+    data_b64: Base64<'a>,
+    dtype: &'static str,
+    shape: &'a [usize],
+    null_prefix: usize,
+}
+
 impl Serialize for FrameKeys {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         if let Some(columns) = &self.columns {
             for column in columns.iter() {
-                map.serialize_entry(&column.layout.name, column)?;
+                let layout = &column.layout;
+                if layout.packed {
+                    let shape = [layout.rows as usize, usize::from(layout.width)];
+                    let packed = PackedColumn {
+                        data_b64: Base64(&column.data),
+                        dtype: match layout.dtype {
+                            PromptDtype::F32 => "float32",
+                            PromptDtype::F64 => "float64",
+                            PromptDtype::I32 => "int32",
+                            PromptDtype::I64 => "int64",
+                            PromptDtype::U64 => "uint64",
+                            PromptDtype::Bool => "bool",
+                        },
+                        shape: if layout.width == 0 {
+                            &shape[..1]
+                        } else {
+                            &shape
+                        },
+                        null_prefix: 1,
+                    };
+                    map.serialize_entry(&layout.name, &packed)?;
+                } else {
+                    map.serialize_entry(&layout.name, column)?;
+                }
             }
         }
         if let Some(input) = &self.input {
@@ -451,6 +483,7 @@ mod prompt_column_tests {
             dtype: PromptDtype::F32,
             rows,
             width,
+            packed: false,
         }
     }
 

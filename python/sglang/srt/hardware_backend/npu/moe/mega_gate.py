@@ -64,7 +64,7 @@ def _route_slots(moe, provider, rows, dispatch_info):
     return provider.route_slots(moe.experts.is_draft, rows)
 
 
-def _finalize_ids(moe, ids, valid, dispatch_info):
+def _finalize_ids(moe, ids, valid, dispatch_info, provider):
     """Capture logical routes, record physical routes and pad only for dispatch."""
     ids = ids.to(torch.int32)
     if not moe.is_hash:
@@ -75,30 +75,29 @@ def _finalize_ids(moe, ids, valid, dispatch_info):
         if valid is not None:
             ids = torch.where(valid[:, None], ids, 0)
         ids = topk_ids_logical_to_physical(ids, dispatch_info)
-        if (
-            valid is not None
-            and get_exec().moe.expert_distribution_recorder_mode is not None
+        # DeepGEMM and the recorder both skip -1. Restore it after mapping.
+        if valid is not None and (
+            provider is not None
+            or get_exec().moe.expert_distribution_recorder_mode is not None
         ):
             ids = torch.where(valid[:, None], ids, -1)
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=ids)
 
-    # Dispatch counts zero-weight routes. Choose padding in physical space so
-    # expert rebalancing cannot move every rank's padding to the same peer.
-    if valid is not None:
-        dispatcher = moe.experts.dispatcher
-        # Only defer to dispatchers that assign physical IDs in CANN input prep.
-        if dispatcher.fused_experts is None and getattr(
-            dispatcher, "pads_expert_ids", False
-        ):
-            return ids
-        padding_ids = get_padding_expert_ids(
-            ids.shape[1],
-            ids.device,
-            expert_start=dispatcher.ep_rank * dispatcher.num_local_experts,
-            num_experts=dispatcher.num_experts,
-        )
-        ids = torch.where(valid[:, None], ids, padding_ids)
-    return ids
+    if valid is None or provider is not None:
+        return ids
+
+    dispatcher = moe.experts.dispatcher
+    if getattr(dispatcher, "pads_expert_ids", False):
+        # CANN MegaMoE assigns physical IDs while masking the activations.
+        return ids
+    # Other dispatchers count zero-weight routes. Spread them across EP ranks.
+    padding_ids = get_padding_expert_ids(
+        ids.shape[1],
+        ids.device,
+        expert_start=dispatcher.ep_rank * dispatcher.num_local_experts,
+        num_experts=dispatcher.num_experts,
+    )
+    return torch.where(valid[:, None], ids, padding_ids)
 
 
 def try_mega_gate(
@@ -110,7 +109,7 @@ def try_mega_gate(
     ):
         return None
     rows = hidden_states.shape[0]
-    provider = moe.experts.dispatcher.fused_experts
+    provider = getattr(moe.experts.dispatcher, "fused_experts", None)
     limit = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
     # Only the scheduler-sized provider can exceed the default workspace limit.
     if rows > limit.get() and (
@@ -151,7 +150,7 @@ def try_mega_gate(
         out=out,
     )
     if out is None:
-        ids = _finalize_ids(moe, ids, valid, dispatch_info)
+        ids = _finalize_ids(moe, ids, valid, dispatch_info, provider)
     # Checkpoint hash routes may repeat expert IDs.
     get_forward().set("npu_moe_valid_topk_ids", not moe.is_hash)
     # AscendOps consumes only weights and IDs, so leave the logits empty.

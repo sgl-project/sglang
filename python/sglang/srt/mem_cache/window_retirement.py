@@ -52,7 +52,15 @@ def retire_batch_windows(batch: ScheduleBatch) -> None:
     if not tree_cache.supports_swa():
         return
     allocator = batch.token_to_kv_pool_allocator
-    allocator.free_group_begin()
+    from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+
+    if (
+        getattr(type(allocator), "free_group_begin", None)
+        is SWATokenToKVPoolAllocator.free_group_begin
+    ):
+        allocator.free_group_begin(defer_swa_mapping=True)
+    else:
+        allocator.free_group_begin()
     try:
         if batch.forward_mode.is_decode():
             _retire_decode_windows(batch)
