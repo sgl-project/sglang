@@ -25,6 +25,12 @@ inline __attribute__((always_inline)) void cvt_fp8_to_bf16_unpack(__m512i b8, __
   lo_cols = (__m512bh)_mm512_unpacklo_epi8(lo, hi);
   hi_cols = (__m512bh)_mm512_unpackhi_epi8(lo, hi);
 }
+
+// Same conversion for 32 packed columns, with columns 0-15 in first and 16-31 in second.
+inline __attribute__((always_inline)) void cvt_fp8_to_bf16_ordered(__m512i b8, __m512bh& first, __m512bh& second) {
+  const __m512i order = _mm512_set_epi64(7, 3, 6, 2, 5, 1, 4, 0);
+  cvt_fp8_to_bf16_unpack(_mm512_permutexvar_epi64(order, b8), first, second);
+}
 #endif
 
 inline void unpack_B(
@@ -56,11 +62,8 @@ inline void unpack_B(
       _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2, _MM_HINT_T0);
     }
 
-    __m256i b8_0 = _mm512_extracti32x8_epi32(b8, 0);
-    __m256i b8_1 = _mm512_extracti32x8_epi32(b8, 1);
-
-    __m512bh bf16_0 = CVT_FP8_TO_BF16(b8_0);
-    __m512bh bf16_1 = CVT_FP8_TO_BF16(b8_1);
+    __m512bh bf16_0, bf16_1;
+    cvt_fp8_to_bf16_ordered(b8, bf16_0, bf16_1);
 
     // Apply scale
     __m512 f0_lo = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16_0, 0));
@@ -106,11 +109,8 @@ inline void unpack_B(
       _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2, _MM_HINT_T0);
     }
 
-    __m256i b8_0 = _mm512_extracti32x8_epi32(b8, 0);
-    __m256i b8_1 = _mm512_extracti32x8_epi32(b8, 1);
-
-    __m512bh bf16_0 = CVT_FP8_TO_BF16(b8_0);
-    __m512bh bf16_1 = CVT_FP8_TO_BF16(b8_1);
+    __m512bh bf16_0, bf16_1;
+    cvt_fp8_to_bf16_ordered(b8, bf16_0, bf16_1);
     _mm512_storeu_si512(Btmp + k * ldb_tmp * 2 + 0, (__m512i)bf16_0);
     _mm512_storeu_si512(Btmp + k * ldb_tmp * 2 + 32, (__m512i)bf16_1);
   }
