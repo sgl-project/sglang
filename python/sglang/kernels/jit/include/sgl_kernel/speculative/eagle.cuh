@@ -82,15 +82,20 @@ __global__ void build_tree_efficient(
   const int64_t* req_selected = selected_index + static_cast<int64_t>(bid) * sel_stride;
   const int64_t* req_parent = parent_list + static_cast<int64_t>(bid) * parent_stride;
 
+  const int64_t idx = req_token_offset + tid;
+  retrive_index[idx] = idx;
+  retrive_next_token[idx] = -1;
+  retrive_next_sibling[idx] = -1;
+  // Thread 0 reads and updates link slots initialized by other threads.
+  __syncthreads();
+
   int position = 0;
   if (tid == 0) {
     positions[req_token_offset] = seq_len;
 
-    int64_t* req_retrive_index = retrive_index + req_token_offset;
     int64_t* req_retrive_next_token = retrive_next_token + req_token_offset;
     int64_t* req_retrive_next_sibling = retrive_next_sibling + req_token_offset;
     for (int i = draft_token_num - 1; i > 0; --i) {
-      req_retrive_index[i] = req_token_offset + i;
       int64_t sel_val = req_selected[i - 1];
       // A negative selected_index must not truncate toward zero and alias the
       // root (parent_tb_idx == 0); clamp out-of-range values to -1 instead.
@@ -114,15 +119,9 @@ __global__ void build_tree_efficient(
         continue;
       }
 
-      if (req_retrive_next_token[parent_position] == -1) {
-        req_retrive_next_token[parent_position] = i;
-      } else {
-        int64_t origin_next_token = req_retrive_next_token[parent_position];
-        req_retrive_next_token[parent_position] = i;
-        req_retrive_next_sibling[i] = origin_next_token;
-      }
+      req_retrive_next_sibling[i] = req_retrive_next_token[parent_position];
+      req_retrive_next_token[parent_position] = i;
     }
-    req_retrive_index[0] = req_token_offset;
   } else {
     // cur_position stays in [0, sel_stride): it starts at tid - 1 and is only
     // ever replaced by a match inside the same range.
@@ -196,15 +195,20 @@ __global__ void build_tree_efficient_partial_packed(
   const int64_t* req_selected = selected_index + static_cast<int64_t>(bid) * sel_stride;
   const int64_t* req_parent = parent_list + static_cast<int64_t>(bid) * parent_stride;
 
+  const int64_t idx = req_token_offset + tid;
+  retrive_index[idx] = idx;
+  retrive_next_token[idx] = -1;
+  retrive_next_sibling[idx] = -1;
+  // Thread 0 reads and updates link slots initialized by other threads.
+  __syncthreads();
+
   int position = 0;
   if (tid == 0) {
     positions[req_token_offset] = seq_len;
 
-    int64_t* req_retrive_index = retrive_index + req_token_offset;
     int64_t* req_retrive_next_token = retrive_next_token + req_token_offset;
     int64_t* req_retrive_next_sibling = retrive_next_sibling + req_token_offset;
     for (int i = draft_token_num - 1; i > 0; --i) {
-      req_retrive_index[i] = req_token_offset + i;
       int64_t sel_val = req_selected[i - 1];
       int parent_tb_idx = (sel_val >= 0 && sel_val < max_valid_sel) ? (static_cast<int>(sel_val) / topk) : -1;
       bool found = (parent_tb_idx == 0);
@@ -226,15 +230,9 @@ __global__ void build_tree_efficient_partial_packed(
         continue;
       }
 
-      if (req_retrive_next_token[parent_position] == -1) {
-        req_retrive_next_token[parent_position] = i;
-      } else {
-        int64_t origin_next_token = req_retrive_next_token[parent_position];
-        req_retrive_next_token[parent_position] = i;
-        req_retrive_next_sibling[i] = origin_next_token;
-      }
+      req_retrive_next_sibling[i] = req_retrive_next_token[parent_position];
+      req_retrive_next_token[parent_position] = i;
     }
-    req_retrive_index[0] = req_token_offset;
   } else {
     int cur_position = tid - 1;
     while (position < depth) {
