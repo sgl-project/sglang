@@ -519,7 +519,7 @@ def test_custom_all_reduce_tuned_ring() -> None:
 @cache_once
 def _init_lamport_once() -> LamportTwoShotAllReduce:
     """A lamport_two_shot plane whatever the tuned table picks."""
-    cpu_group = _init_cpu_group_once()
+    cpu_group = init_world_group_once().cpu_group
     world_size = dist.get_world_size(cpu_group)
     if torch.version.hip or world_size not in LAMPORT_WORLD_SIZES:
         pytest.skip(f"lamport_two_shot runs on CUDA with {LAMPORT_WORLD_SIZES} ranks")
@@ -562,7 +562,7 @@ def test_lamport_two_shot_back_to_back_and_graph() -> None:
     """lamport_two_shot rounds the fp32 rank-order sum once, so every rank matches it
     bit for bit; mixed sizes back to back, then replayed twice from one CUDA graph."""
     lamport = _init_lamport_once()
-    world_size = dist.get_world_size(_init_cpu_group_once())
+    world_size = dist.get_world_size(init_world_group_once().cpu_group)
     calls = list(itertools.product(LAMPORT_TEST_BYTES, range(2)))
     # [tokens, hidden] activations; every test size is whole 128-element rows
     inputs = [
@@ -612,7 +612,7 @@ def _init_lamport_comm_once() -> CustomAllReduceV2:
     """A communicator whose table takes lamport_two_shot over LAMPORT_SERVED."""
     from sglang.srt.distributed.device_communicators import custom_all_reduce_v2 as v2
 
-    cpu_group = _init_cpu_group_once()
+    cpu_group = init_world_group_once().cpu_group
     world_size = dist.get_world_size(cpu_group)
     if torch.version.hip or world_size not in LAMPORT_WORLD_SIZES:
         pytest.skip(f"lamport_two_shot runs on CUDA with {LAMPORT_WORLD_SIZES} ranks")
@@ -652,7 +652,7 @@ def test_lamport_two_shot_communicator() -> None:
         for x in xs
     )
     assert lamport_calls == 5
-    nccl_group = _init_nccl_group_once()
+    nccl_group = init_nccl_group_once()
 
     def check(seed: int, run) -> None:
         gen = torch.Generator(device=comm.device).manual_seed(100 * seed + comm.rank)
