@@ -106,81 +106,42 @@ def test_dfly_captures_kpool_indices_even_with_no_return_value(mode):
     assert capture.tolist() == expected
 
 
-def test_glm_dfly_commits_the_final_rows_after_processor_cut(monkeypatch):
-    from sglang.srt.speculative import dfly_glm53
+def test_glm_dfly_commit_survives_reorder_and_slot_reuse(monkeypatch):
+    from sglang.srt.managers import overlap_utils
+    from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
+    from sglang.srt.speculative import dfly_glm53, spec_utils
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
+    # Exercise both the anchor relay and the separate GLM hidden/index state.
     device = torch.device("cpu")
-    width = 6
-    draft_input = DFlashDraftInputV2.create_idle_input(device=device)
-    draft_input.bonus_tokens = torch.tensor([1, 2])
-    batch = SimpleNamespace(
-        spec_info=draft_input,
-        seq_lens=torch.tensor([11, 21]),
-        req_pool_indices=torch.tensor([2, 0]),
-        input_ids=None,
-        out_cache_loc=None,
+    pool = SimpleNamespace(req_to_token=torch.empty((4, 32)))
+    spec = SimpleNamespace(
+        speculative_num_draft_tokens=6,
+        speculative_eagle_topk=1,
+        speculative_algorithm="DFLY",
+        enable_multi_layer_eagle=False,
     )
-    tokens = torch.tensor([[1, 3, 4, 5, 6, 7], [2, 8, 9, 10, 11, 12]])
-    positions = (batch.seq_lens[:, None] + torch.arange(width)).view(-1)
-    hidden = torch.arange(12, dtype=torch.float32).view(-1, 1)
-    logits_output = SimpleNamespace(
-        next_token_logits=torch.zeros(12, 32),
-        hidden_states=hidden,
-        gather_vocab_shard=Mock(),
-    )
-    patched_logits = torch.ones_like(logits_output.next_token_logits)
-    patched_info = object()
-    barrier = Mock()
-    expected_tree = object()
+    for mod in (overlap_utils, spec_utils, dfly_worker_v2):
+        monkeypatch.setattr(mod, "get_spec", lambda: spec)
+    fm = FutureMap(device, SpeculativeAlgorithm.DFLY, pool)
+    indexer = SimpleNamespace()
+    kda = torch.full((4,), -1, dtype=torch.long)
 
-    def forward(**_):
-        candidate_buffer.copy_(tokens.flatten())
-        return SimpleNamespace(
-            logits_output=logits_output,
-            can_run_cuda_graph=True,
-            routed_experts_output=None,
-            indexer_topk_output=None,
-            kv_weight_version_record=None,
-        )
-
-    def build_tree(candidates):
-        torch.testing.assert_close(candidates, tokens)
-        return expected_tree
-
-    def adjust(output, *, host_tree, barrier):
-        assert output is logits_output
-        assert host_tree is expected_tree
-        assert output.gather_vocab_shard.call_count == 1
-        barrier()
-        return patched_logits, patched_info
-
-    def accept(*, candidates, next_token_logits, sampling_info, draft_input):
-        assert draft_input is batch.spec_info
-        assert sampling_info is patched_info and next_token_logits is patched_logits
-        torch.testing.assert_close(candidates, tokens)
-        return torch.tensor([3, 2]), torch.tensor([13, 14]), None
-
-    def bind_verify(bound_batch, rows):
-        assert bound_batch is batch
-        assert rows.draft_tokens.data_ptr() == candidate_buffer.data_ptr()
-        torch.testing.assert_close(rows.positions, positions.view_as(tokens))
-        return SimpleNamespace(
-            needs_host_tree=True,
-            adjust=adjust,
-            commit=lambda accept, **_: accept.first_row_only(torch.tensor([0])),
-        )
-
-    config = SimpleNamespace(
-        block_size=width, num_layers=1, target_index_topk=2, target_index_layers=(0,)
-    )
+    def update_state(*, req_pool_indices, last_correct_step_indices, **_):
+        kda[req_pool_indices] = last_correct_step_indices.long()
 
     class Draft:
-        dfly_config = config
+        dfly_config = SimpleNamespace(
+            block_size=6,
+            mask_token_id=154821,
+            num_layers=1,
+            target_index_topk=2,
+            target_index_layers=(0,),
+        )
 
         def bind_buffers(self, *, state, candidates_out):
             self.candidates_out = candidates_out
 
-    indexer = SimpleNamespace()
     runner = SimpleNamespace(
         device=device,
         dtype=torch.float32,
@@ -195,56 +156,102 @@ def test_glm_dfly_commits_the_final_rows_after_processor_cut(monkeypatch):
                 architectures=["Glm5NextForConditionalGeneration"]
             ),
         ),
-        sampling_pipeline=SimpleNamespace(bind_verify=bind_verify),
+        token_to_kv_pool=SimpleNamespace(
+            layer_router=SimpleNamespace(part_view=lambda _: None)
+        ),
+        attn_backend=SimpleNamespace(update_mamba_state_after_mtp_verify=update_state),
     )
-    target = SimpleNamespace(
-        model_runner=runner, forward_batch_generation=forward, sampling_barrier=barrier
-    )
+    monkeypatch.setattr(spec_utils, "mambaish_config", lambda _: True)
     monkeypatch.setattr(dfly_glm53, "load_glm53_dfly_draft", lambda *_: Draft())
-    monkeypatch.setattr(
-        dfly_worker_v2,
-        "get_spec",
-        lambda: SimpleNamespace(speculative_num_draft_tokens=width),
-    )
     monkeypatch.setattr(
         dfly_worker_v2, "get_dp_tp_group", lambda: SimpleNamespace(world_size=1)
     )
     monkeypatch.setattr(dfly_worker_v2, "SIMULATE_ACC_LEN", -1)
     monkeypatch.setattr(dfly_worker_v2.DFlyWorkerV2, "_max_verify_rows", lambda _: 12)
+    target = SimpleNamespace(model_runner=runner, sampling_barrier=None)
     worker = dfly_worker_v2.DFlyWorkerV2(None, 0, 0, target)
-    worker.alloc_memory_pool(
-        req_to_token_pool=SimpleNamespace(req_to_token=torch.empty((3, 16)))
-    )
-    candidate_buffer = worker.dfly.candidates_out
-    topk = torch.arange(24, dtype=torch.int32).view(1, 12, 2)
-    indexer.dfly_topk_capture.copy_(topk[0])
-    worker._prepare_verify = Mock(return_value=SimpleNamespace(positions=positions))
-    worker._accept = accept
+    worker.alloc_memory_pool(req_to_token_pool=pool)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
-    monkeypatch.setattr(dfly_worker_v2.HostVerifyTree, "from_block", build_tree)
-    monkeypatch.setattr(dfly_worker_v2, "make_draft_input_v2", SimpleNamespace)
-    commit_kda = Mock()
-    monkeypatch.setattr(dfly_worker_v2, "commit_mamba_states_after_verify", commit_kda)
-    publish = Mock(side_effect=lambda _: commit_kda.assert_called_once())
-
-    decoded = worker._forward_decode(batch, publish)
-
-    barrier.assert_called_once()
-    assert decoded.accept_lens.tolist() == [1, 3]
-    assert decoded.new_seq_lens.tolist() == [12, 24]
-    assert decoded.next_draft_input.bonus_tokens.tolist() == [3, 14]
-    assert publish.call_args.args[0] is decoded.new_seq_lens
-    source_rows = torch.tensor([0, 8])
-    torch.testing.assert_close(
-        worker.state.hidden[batch.req_pool_indices], hidden[source_rows]
+    worker._allocate_verify_slots = lambda batch: torch.arange(12)
+    worker._prepare_verify_batch = lambda batch, draft_input, **kw: SimpleNamespace(
+        positions=kw["positions"], ids=kw["verify_ids"]
     )
-    torch.testing.assert_close(
-        worker.state.topk[:, batch.req_pool_indices], topk[:, source_rows]
+    worker._accept = lambda **_: (torch.tensor([3, 2]), torch.tensor([13, 14]), None)
+
+    def decode(slots, anchors, base):
+        indices = torch.tensor(slots)
+        batch = SimpleNamespace(
+            req_pool_indices=indices,
+            req_pool_indices_cpu=indices,
+            seq_lens=torch.tensor([11, 21]),
+            spec_info=DFlashDraftInputV2.create_idle_input(device=device),
+            forward_mode=ForwardMode.DECODE,
+            mamba_track_indices=None,
+            input_ids=None,
+            out_cache_loc=None,
+        )
+        fm._resolve_spec_extras(batch)
+        assert batch.spec_info.bonus_tokens.tolist() == anchors
+        hidden = torch.arange(12, dtype=torch.float32).view(-1, 1) + base
+        topk = torch.arange(24, dtype=torch.int32).view(12, 2) + base
+
+        def forward(*, forward_batch, **_):
+            assert forward_batch.ids[:, 0].tolist() == anchors
+            tokens = worker.dfly.candidates_out.view(2, 6)
+            tokens.copy_(forward_batch.ids)
+            tokens[:, 1] = torch.tensor([3, 8]) + base
+            indexer.dfly_topk_capture.copy_(topk)
+            return SimpleNamespace(
+                logits_output=SimpleNamespace(
+                    hidden_states=hidden, gather_vocab_shard=lambda: None
+                ),
+                can_run_cuda_graph=True,
+                routed_experts_output=None,
+                indexer_topk_output=None,
+                kv_weight_version_record=None,
+            )
+
+        target.forward_batch_generation = forward
+
+        def bind_verify(_, rows):
+            assert rows.positions[:, 0].tolist() == [11, 21]
+            return SimpleNamespace(
+                needs_host_tree=False,
+                adjust=lambda *a, **kw: (None, None),
+                commit=lambda accept, **kw: accept.first_row_only(torch.tensor([0])),
+            )
+
+        runner.sampling_pipeline = SimpleNamespace(bind_verify=bind_verify)
+
+        def publish(lens):
+            assert lens.tolist() == [12, 24]
+            assert kda[indices].tolist() == [0, 2]
+
+        decoded = worker._forward_decode(batch, publish)
+        assert decoded.accept_lens.tolist() == [1, 3]
+        assert decoded.next_draft_input.bonus_tokens.tolist() == [3 + base, 14]
+        torch.testing.assert_close(worker.state.hidden[indices], hidden[[0, 8]])
+        torch.testing.assert_close(worker.state.topk[0, indices], topk[[0, 8]])
+        fm.defer_relay(
+            indices,
+            RelayPayload.from_draft_input(decoded.next_draft_input),
+            decoded.next_draft_input,
+        )
+
+    fm.stash(torch.tensor([2, 1]), RelayPayload(bonus_tokens=torch.tensor([1, 2])))
+    decode([2, 1], [1, 2], 0)
+    decode([1, 2], [14, 3], 100)
+    # Request 1 finishes. A fresh prefill replaces all of its state, leaving 2 live.
+    reused = torch.tensor([1])
+    indexer.dfly_topk_capture[0] = torch.tensor([701, 702])
+    worker._save_prefill(
+        SimpleNamespace(req_pool_indices=reused, batch_size=lambda: 1),
+        torch.tensor([[700.0]]),
     )
-    _, _, lengths, rows, commit_width = commit_kda.call_args.args
-    assert lengths is decoded.accept_lens and commit_width == width
-    assert rows.tolist() == [list(range(6)), list(range(6, 12))]
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
+    fm.stash(reused, RelayPayload(bonus_tokens=torch.tensor([777])))
+    kda[1] = -1
+    assert worker.state.hidden[[2, 1], 0].tolist() == [108, 700]
+    assert worker.state.topk[0, [2, 1]].tolist() == [[116, 117], [701, 702]]
+    assert kda[[2, 1]].tolist() == [2, -1]
+    decode([2, 1], [14, 777], 200)
+    assert kda.tolist() == [-1, 2, 0, -1]
