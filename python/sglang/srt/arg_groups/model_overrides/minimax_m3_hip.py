@@ -7,10 +7,14 @@ import logging
 import os
 from typing import Any, Optional
 
-from sglang.srt.arg_groups.model_override_base import is_attention_backend_not_set
+import torch
+
+from sglang.srt.arg_groups.model_override_base import (
+    is_attention_backend_not_set,
+    local_worker_gpu_ids,
+)
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
-from sglang.srt.utils.device import get_device_memory_capacity
 
 logger = logging.getLogger(__name__)
 
@@ -91,11 +95,8 @@ def rocm_overrides(
         and quantization == "quark"
         and is_m31_quark_export(hf_config)
     ):
-        if cfg.tp_size == 2:
-            # the weights leave a 192 GB GPU room for few BF16 KV tokens
-            gpu_mem_mib = get_device_memory_capacity(cfg.device)
-            if gpu_mem_mib and gpu_mem_mib < 200 * 1024:
-                _m31_quark_fp8_kv(cfg, overrides)
+        if _m31_quark_tp2_needs_fp8_kv(cfg):
+            _m31_quark_fp8_kv(cfg, overrides)
         kv_heads = getattr(hf_config, "text_config", hf_config).num_key_value_heads
         keeps_custom_all_reduce = (
             derive_attn_tp_size(
@@ -139,6 +140,21 @@ def _m31_quark_gfx950_overrides(cfg: Any, overrides: dict) -> None:
     envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.set_if_unset(True)
     _m31_quark_fp8_kv(cfg, overrides)
     _m31_gfx950_all_reduce(cfg)
+
+
+def _m31_quark_tp2_needs_fp8_kv(cfg: Any) -> bool:
+    """gfx942: at TP2 the weights leave a 192 GB GPU room for few BF16 KV tokens. Only the
+    GPUs of this server's workers count, and only where no other server or node has to
+    resolve the same dtype from its own GPUs: a PD peer rejects a different KV dtype."""
+    if cfg.tp_size != 2 or cfg.nnodes != 1 or cfg.disaggregation_mode != "null":
+        return False
+    gpu_ids = local_worker_gpu_ids(cfg)
+    if not gpu_ids or gpu_ids[-1] >= torch.cuda.device_count():
+        return False
+    return (
+        min(torch.cuda.get_device_properties(i).total_memory for i in gpu_ids)
+        < 200 << 30
+    )
 
 
 def _m31_quark_fp8_kv(cfg: Any, overrides: dict) -> None:
