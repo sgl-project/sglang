@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
 if TYPE_CHECKING:
@@ -134,6 +135,8 @@ def _config(
 def _jit_hopper_fp8_block_gemv_module(
     max_m: int, row_tiles: int, k_split: int, unroll: int
 ) -> Module:
+    if not current_arch().is_sm_at_least(8, 9):
+        raise RuntimeError("hopper_fp8_block_gemv requires CUDA SM89+")
     args = make_cpp_args(max_m, row_tiles, k_split, unroll)
     return load_jit(
         "hopper_fp8_block_gemv",
@@ -143,7 +146,6 @@ def _jit_hopper_fp8_block_gemv_module(
             ("run", f"sglang::HopperFp8BlockGemvKernel<{args}>::run"),
             ("run_side", f"sglang::HopperFp8BlockGemvKernel<{args}>::run_side"),
         ],
-        extra_cuda_cflags=["-O3"],
     )
 
 
