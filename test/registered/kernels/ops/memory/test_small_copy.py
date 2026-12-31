@@ -1,6 +1,5 @@
 import itertools
 import unittest
-from unittest import mock
 
 import torch
 
@@ -289,8 +288,25 @@ class TestSmallFieldCopy(CustomTestCase):
         self.assertTrue(bool((y == -1).all()))
         self.assertFalse(
             SmallFieldCopyPlan()(
-                [torch.empty(2, dtype=torch.complex64, device="cuda")] * 2,
-                [torch.empty(2, dtype=torch.complex64, device="cuda")] * 2,
+                [
+                    torch.empty(2, dtype=torch.complex64, device="cuda"),
+                    torch.empty(2, dtype=torch.complex64, device="cuda"),
+                ],
+                [
+                    torch.empty(2, dtype=torch.complex64, device="cuda"),
+                    torch.empty(2, dtype=torch.complex64, device="cuda"),
+                ],
+            )
+        )
+        # 1-D broadcast dst (zero stride) and lazily negated integer cast sources must be refused.
+        bcast_dst = torch.zeros(1, device="cuda", dtype=torch.int64).expand(8)
+        self.assertFalse(
+            SmallFieldCopyPlan()([bcast_dst], [torch.arange(8, device="cuda")])
+        )
+        neg_i32 = torch.arange(4, device="cuda", dtype=torch.int32)._neg_view()
+        self.assertFalse(
+            SmallFieldCopyPlan()(
+                [torch.empty(4, device="cuda", dtype=torch.int64)], [neg_i32]
             )
         )
         a = torch.empty(2)
@@ -364,10 +380,16 @@ class TestSmallFieldCopy(CustomTestCase):
         d1.fill_(-1)
         self.assertFalse(SmallFieldCopyPlan()([d0, d1], [src, host]))
         pageable = torch.ones(1, dtype=torch.int64)
+        # Reuse the already-warmed plan: the fast path must still reject an unpinned host tensor.
+        self.assertFalse(plan([d0, d1], [src, pageable]))
         self.assertFalse(
             SmallFieldCopyPlan(allow_pinned_src=True)([d0, d1], [src, pageable])
         )
         self.assertEqual(int(d1.item()), -1)
+        host[0] = 9
+        self.assertTrue(plan([d0, d1], [src, host]))
+        torch.cuda.synchronize()
+        self.assertEqual(int(d1.item()), 9)
 
     def test_vec_launch_matches_default_bytes(self):
         """The vectorized launch writes the same bytes as the default one, including
@@ -449,39 +471,37 @@ class TestSmallFieldCopy(CustomTestCase):
                         dsts.append(views(b, dst_dtype, offset, rows, cols, dst_pad))
                         srcs.append(src if rows > 1 else src.reshape(cols))
                         backings.append(b)
-                    with mock.patch.object(small_field_copy_module, "_VEC", vec):
-                        plan = SmallFieldCopyPlan()
-                        self.assertTrue(plan(dsts, srcs))
-                        self.assertTrue(plan(dsts, srcs))
+                    plan = SmallFieldCopyPlan(vectorized=vec)
+                    self.assertTrue(plan(dsts, srcs))
+                    self.assertTrue(plan(dsts, srcs))
                     outs.append(backings)
                 for ref, got in zip(*outs):
                     self.assertTrue(torch.equal(ref, got))
 
     def test_vec_launch_refusals_and_graph_replay(self):
-        with mock.patch.object(small_field_copy_module, "_VEC", True):
-            x = torch.arange(17, device="cuda")
-            y = torch.full_like(x, -1)
-            self.assertFalse(SmallFieldCopyPlan()([x[1:], y[:16]], [x[:-1], x[:16]]))
-            self.assertFalse(SmallFieldCopyPlan()([x, y], [y, x]))
-            self.assertTrue(torch.equal(x, torch.arange(17, device="cuda")))
-            self.assertTrue(bool((y == -1).all()))
-            src = torch.randn(56, 4096, device="cuda").bfloat16()
-            idx = torch.arange(8, device="cuda", dtype=torch.int32)
-            dst = torch.empty_like(src)
-            dst_idx = torch.empty(8, device="cuda", dtype=torch.int64)
-            plan = SmallFieldCopyPlan()
+        x = torch.arange(17, device="cuda")
+        y = torch.full_like(x, -1)
+        self.assertFalse(
+            SmallFieldCopyPlan(vectorized=True)([x[1:], y[:16]], [x[:-1], x[:16]])
+        )
+        self.assertFalse(SmallFieldCopyPlan(vectorized=True)([x, y], [y, x]))
+        self.assertTrue(torch.equal(x, torch.arange(17, device="cuda")))
+        self.assertTrue(bool((y == -1).all()))
+        src = torch.randn(56, 4096, device="cuda").bfloat16()
+        idx = torch.arange(8, device="cuda", dtype=torch.int32)
+        dst = torch.empty_like(src)
+        dst_idx = torch.empty(8, device="cuda", dtype=torch.int64)
+        plan = SmallFieldCopyPlan(vectorized=True)
+        self.assertTrue(plan([dst, dst_idx], [src, idx]))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
             self.assertTrue(plan([dst, dst_idx], [src, idx]))
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                self.assertTrue(plan([dst, dst_idx], [src, idx]))
-            for _ in range(3):
-                src.add_(1)
-                idx.add_(3)
-                graph.replay()
-                self.assertTrue(
-                    torch.equal(dst.view(torch.int16), src.view(torch.int16))
-                )
-                self.assertTrue(torch.equal(dst_idx, idx.long()))
+        for _ in range(3):
+            src.add_(1)
+            idx.add_(3)
+            graph.replay()
+            self.assertTrue(torch.equal(dst.view(torch.int16), src.view(torch.int16)))
+            self.assertTrue(torch.equal(dst_idx, idx.long()))
 
 
 if __name__ == "__main__":

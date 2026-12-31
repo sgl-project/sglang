@@ -1,4 +1,6 @@
-#include <sgl_kernel/tensor.h>  // For SymbolicDevice
+#pragma once
+
+#include <sgl_kernel/tensor.h>  // For SymbolicDevice, TensorMatcher
 #include <sgl_kernel/utils.h>   // For CHECK_HOST, div_ceil
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel
@@ -154,7 +156,7 @@ constexpr int64_t kSmallFieldCopyVecMaxBlocks = 128;
 
 struct SmallFieldCopy {
   /// \brief Copies every field described in `desc` with one launch on the current stream.
-  /// \param anchor Any CUDA tensor on the target device; selects the device and its stream.
+  /// \param anchor Any GPU tensor on the target device; selects the device and its stream.
   /// \param desc Contiguous host int64 tensor, per field: src_ptr, dst_ptr, rows, cols,
   ///             src_row_stride, dst_row_stride, kind (strides in elements; unit column stride on
   ///             both sides).
@@ -173,10 +175,7 @@ struct SmallFieldCopy {
   static const int64_t* host_desc(tvm::ffi::TensorView desc) {
     using namespace host;
 
-    CHECK_HOST(
-        desc.device().device_type == kDLCPU && is_type<int64_t>(desc.dtype()) && desc.ndim() == 1 &&
-        (desc.size(0) <= 1 || desc.stride(0) == 1))
-        << "descriptor must be a contiguous host int64 vector";
+    TensorMatcher({-1}).with_dtype<int64_t>().with_device<kDLCPU, kDLGPUHost>().verify(desc);
     return static_cast<const int64_t*>(desc.data_ptr());
   }
 
@@ -206,12 +205,12 @@ struct SmallFieldCopy {
     using namespace host;
 
     SymbolicDevice device_;
-    device_.set_options<kDLGPU, kDLROCM>();
+    device_.set_options<kDLGPU>();
     device_.verify(anchor.device());
 
-    CHECK_HOST(num_entries % kSmallFieldCopyEntries == 0) << "bad descriptor length " << num_entries;
+    CHECK_HOST(num_entries % kSmallFieldCopyEntries == 0) << num_entries;
     const int64_t num_described = num_entries / kSmallFieldCopyEntries;
-    CHECK_HOST(num_described <= kSmallFieldCopyMaxFields) << "too many fields " << num_described;
+    CHECK_HOST(num_described <= kSmallFieldCopyMaxFields) << num_described;
 
     SmallFieldCopyParams params{};
     uintptr_t src_begin[kSmallFieldCopyMaxFields], src_end[kSmallFieldCopyMaxFields];
@@ -227,11 +226,11 @@ struct SmallFieldCopy {
       const int64_t src_stride = desc[base + 4];
       const int64_t dst_stride = desc[base + 5];
       const auto kind = static_cast<int32_t>(desc[base + 6]);
-      CHECK_HOST(kind >= kCopy8 && kind <= kInt64ToInt32) << "bad kind " << kind;
-      CHECK_HOST(rows >= 0 && cols >= 0) << "bad shape " << rows << "x" << cols;
+      CHECK_HOST(kind >= kCopy8 && kind <= kInt64ToInt32) << kind;
+      CHECK_HOST(rows >= 0 && cols >= 0) << rows << ' ' << cols;
       if (rows == 0 || cols == 0) continue;
       const bool raw = kind <= kCopy64;
-      if (raw && src == dst && src_stride == dst_stride) continue;  // copy onto itself
+      if (raw && src == dst && (rows == 1 || src_stride == dst_stride)) continue;  // copy onto itself
       const int64_t src_size = kind == kInt64ToInt32 ? 8 : kind == kInt32ToInt64 ? 4 : (int64_t{1} << kind);
       const int64_t dst_size = kind == kInt32ToInt64 ? 8 : kind == kInt64ToInt32 ? 4 : (int64_t{1} << kind);
       const int32_t i = num_fields++;
