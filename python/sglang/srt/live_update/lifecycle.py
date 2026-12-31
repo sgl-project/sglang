@@ -36,8 +36,8 @@ class Level(str, enum.Enum):
     """Update intensity, lightest first."""
 
     SWAP_ONLY = "swap only"
-    RUNTIME = "Runtime"
-    MODEL_FORWARD = "Model Forward"
+    RUNTIME = "runtime"
+    MODEL_FORWARD = "model forward"
     WARM_RESTART = "warm restart"
     FULL_RESTART = "full restart"
 
@@ -50,6 +50,7 @@ class Resource(str, enum.Enum):
     WEIGHTS = "weights"
 
 
+# An edit affects the union of resources for every stage that ran the changed code.
 STAGE_RESOURCES = {
     Stage.SERVE: (Resource.RUNTIME,),
     Stage.FWD: (Resource.GRAPHS,),
