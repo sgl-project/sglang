@@ -355,18 +355,7 @@ __global__ void Marlin(
     bool has_bias,
     bool use_atomic_add,   // whether to use atomic add to reduce
     bool use_fp32_reduce,  // whether to use fp32 global reduce
-#ifdef SGL_MARLIN_MOE_HOST_COPY
-    int max_shared_mem,
-    int64_t B_host_delta,                         // host weight table - B, in int4 units
-    int64_t scales_host_delta,                    // host scale table - scales_ptr, in int4 units
-    const uint16_t* __restrict__ scale2_host,     // host global scale table (NVFP4)
-    const int32_t* __restrict__ expert_slot_ptr,  // expert -> the slot it is paged into
-    int host_ids_start,                           // number of slots; ids from here on are on host
-    // [1] experts this launch reads from the host
-    const int32_t* __restrict__ missing_expert_count_ptr) {
-#else
-    int max_shared_mem) {
-#endif
+    int max_shared_mem MARLIN_PAGED_EXPERT_PARAMS) {
   // Each threadblock processes one "stripe" of the B matrix with (roughly) the
   // same size, which might involve multiple column "slices" (of width 16 *
   // `thread_n_blocks`). Stripes are defined as shown in the 3x3 matrix 5 SM
@@ -412,12 +401,13 @@ __global__ void Marlin(
   scalar_t2 global_scale;
 
   constexpr bool has_act_order = group_blocks == 0;
-#ifdef SGL_MARLIN_MOE_HOST_COPY
+  // Number of tiles that share one group of scales. Scales are fetched once per group, together with the
+  // weights of the group's first tile (see fetch_to_shared).
+  constexpr int tiles_per_scale_group = kReadsHostExperts ? div_ceil(group_blocks, thread_k_blocks) : 1;
   static_assert(
-      w_type == host::kFE2M1f && group_blocks > 0 && group_blocks <= thread_k_blocks && !kIsEP && !kHasBias &&
-          kExpertIdsAreSorted,
-      "the fused host copy covers NVFP4 and MXFP4 experts with sorted ids");
-#endif
+      !kReadsHostExperts || (can_read_host_experts(w_type, group_blocks) && stages % tiles_per_scale_group == 0 &&
+                             !kIsEP && !kHasBias && kExpertIdsAreSorted),
+      "the fused host copy covers NVFP4, MXFP4 and symmetric 4-bit and 8-bit integer experts with sorted ids");
 
   constexpr int pack_factor = 32 / w_type.size_bits();
   static_assert(thread_m_blocks == 1 || !m_block_size_8);
@@ -497,9 +487,10 @@ __global__ void Marlin(
   int k_tiles = prob_k / 16 / thread_k_blocks;
   int n_tiles = prob_n / 16 / thread_n_blocks;
   int iters = div_ceil(k_tiles * n_tiles * parallel, gridDim.x);
-#ifdef SGL_MARLIN_MOE_HOST_COPY
-  const int num_host_experts = missing_expert_count_ptr[0];  // experts this launch reads from the host
-#endif
+  // Paged experts: the extra arguments (all zero in a kernel built without SGL_MARLIN_MOE_HOST_COPY).
+  const PagedExpertInfo paged = MARLIN_PAGED_EXPERT_INFO;
+  // experts this launch reads from the host
+  [[maybe_unused]] const int num_host_experts = kReadsHostExperts ? paged.missing_expert_count_ptr[0] : 0;
 
   if constexpr (!has_act_order && group_blocks != -1) {
     if (group_blocks >= thread_k_blocks) {
@@ -523,13 +514,11 @@ __global__ void Marlin(
   int64_t expert_id = 0;  // use int64 to avoid computation result overflow
   int old_expert_id = 0;
   int64_t B_expert_off = 0;
-#ifdef SGL_MARLIN_MOE_HOST_COPY
   // Where the copy of a host expert goes on the GPU: the address of its slot in the weight table and in
   // the scale table.
-  const int4* const scale_table = scales_ptr;
+  [[maybe_unused]] const int4* const scale_table = scales_ptr;
   const int4* weights_slot_address = B;
   const int4* scales_slot_address = scales_ptr;
-#endif
 
   int4* sh_block_sorted_ids_int4 = sh;
   int4* sh_rd_block_sorted_ids_int4 = sh_block_sorted_ids_int4 + moe_block_size / 4;
@@ -550,41 +539,10 @@ __global__ void Marlin(
     slice_col = slice_col_par % n_tiles;
     par_id = slice_col_par / n_tiles;
   }
-#ifdef SGL_MARLIN_MOE_HOST_COPY
-  // We pseudo-randomly scatter the slices that read host experts (host expert slices) among the slices for
-  // resident experts (resident expert slices). A slice is one group's column slice, as above, and a group is up
-  // to moe_block_size tokens routed to one expert (8 to 64, chosen per launch; 8 for decode-sized batches). The
-  // order of slices that the stripes are cut from is divided into equal intervals, one for each host expert slice,
-  // and that slice goes at a pseudo-random position in its interval; the resident expert slices keep their
-  // sorted order around it.
-  int num_host_expert_groups = 0;                                       // 0: keep the sorted order
-  int interval = 0;                                                     // the interval the thread block is in
-  int interval_end = 0;                                                 // the position where the next interval starts
-  int host_expert_slice_position = 0;                                   // where the interval's host expert slice goes
-  int next_resident_expert_column = 0, next_resident_expert_group = 0;  // the next resident expert slice
-  bool on_host_expert_slice = false;                                    // the current slice is a host expert slice
-  auto find_host_expert_slice_position = [&](int s) {
-    const int64_t first = (static_cast<int64_t>(s) * parallel + num_host_expert_groups - 1) / num_host_expert_groups;
-    const int64_t end = (static_cast<int64_t>(s + 1) * parallel + num_host_expert_groups - 1) / num_host_expert_groups;
-    uint32_t h = static_cast<uint32_t>(s) * 2654435761u;
-    h ^= h >> 15;
-    interval = s;
-    interval_end = end;
-    host_expert_slice_position = first + h % (end - first);
-  };
-  if (num_host_experts > 0 && slice_col_par < n_tiles * parallel) {
-    num_host_expert_groups = min(num_host_experts, parallel);
-    find_host_expert_slice_position(static_cast<int64_t>(slice_col_par) * num_host_expert_groups / parallel);
-    on_host_expert_slice = slice_col_par == host_expert_slice_position;
-    // The resident expert slices before this position.
-    const int res = slice_col_par - interval - (slice_col_par > host_expert_slice_position);
-    const int column = on_host_expert_slice ? (parallel - num_host_expert_groups) * n_tiles + interval : res;
-    slice_col = column % n_tiles;
-    par_id = column / n_tiles;
-    next_resident_expert_column = (res + !on_host_expert_slice) % n_tiles;
-    next_resident_expert_group = (res + !on_host_expert_slice) / n_tiles;
-  }
-#endif
+  // Paged experts: a launch that reads experts from the host computes the slices in another order (see
+  // marlin_moe_fused_host_experts.cuh).
+  [[maybe_unused]] HostExpertSliceOrder slice_order{n_tiles, parallel};
+  if constexpr (kReadsHostExperts) slice_order.first_slice(num_host_experts, slice_col_par, slice_col, par_id);
   if (parallel * n_tiles >= gridDim.x) {
     // when parallel * n_tiles >= sms
     // then there are at most $sms$ conflict tile blocks
@@ -688,41 +646,41 @@ __global__ void Marlin(
       }
     }
 
-#ifdef SGL_MARLIN_MOE_HOST_COPY
-    // An expert id of host_ids_start + e means expert e, which is not on the GPU yet: read its global scale, weights
-    // and scales from the host tables instead of a slot.
-    const bool on_host = expert_id >= host_ids_start;
-    const bool was_on_host = old_expert_id >= host_ids_start;
-    const int64_t row = on_host ? expert_id - host_ids_start : expert_id;
-    const int64_t old_row = was_on_host ? old_expert_id - host_ids_start : old_expert_id;
-    if constexpr (w_type == host::kFE2M1f && s_type == host::kFE4M3fn) {
-      uint16_t val = (on_host ? scale2_host : scale2_ptr)[row];
-      global_scale = Dtype::num2num2(*reinterpret_cast<scalar_t*>(&val));
-    }
-
-    B_expert_off = row * prob_n * prob_k / (pack_factor * 4) + (on_host ? B_host_delta : 0);
-    scales_ptr += (row - old_row) * scales_expert_stride +
-                  (static_cast<int64_t>(on_host) - static_cast<int64_t>(was_on_host)) * scales_host_delta;
-
-    // A host expert is also copied into its slot: its weights and scales as they are read (store_stage), its
-    // global scale here.
-    if (on_host) {
-      const int64_t slot = expert_slot_ptr[row];
-      weights_slot_address = B + slot * prob_n * prob_k / (pack_factor * 4);
-      scales_slot_address = scale_table + slot * scales_expert_stride;
+    if constexpr (kReadsHostExperts) {
+      // An expert id of host_ids_start + e means expert e, which is not on the GPU yet: read its global scale, weights
+      // and scales from the host tables instead of a slot.
+      const bool on_host = expert_id >= paged.host_ids_start;
+      const bool was_on_host = old_expert_id >= paged.host_ids_start;
+      const int64_t row = on_host ? expert_id - paged.host_ids_start : expert_id;
+      const int64_t old_row = was_on_host ? old_expert_id - paged.host_ids_start : old_expert_id;
       if constexpr (w_type == host::kFE2M1f && s_type == host::kFE4M3fn) {
-        if (threadIdx.x == 0) const_cast<uint16_t*>(scale2_ptr)[slot] = scale2_host[row];
+        uint16_t val = (on_host ? paged.scale2_host : scale2_ptr)[row];
+        global_scale = Dtype::num2num2(*reinterpret_cast<scalar_t*>(&val));
       }
-    }
-#else
-    if constexpr (w_type == host::kFE2M1f && s_type == host::kFE4M3fn) {
-      uint16_t val = scale2_ptr[expert_id];
-      global_scale = Dtype::num2num2(*reinterpret_cast<scalar_t*>(&val));
-    }
 
-    B_expert_off = expert_id * prob_n * prob_k / (pack_factor * 4);
-    scales_ptr += (expert_id - old_expert_id) * scales_expert_stride;
-#endif
+      B_expert_off = row * prob_n * prob_k / (pack_factor * 4) + (on_host ? paged.B_host_delta : 0);
+      scales_ptr += (row - old_row) * scales_expert_stride +
+                    (static_cast<int64_t>(on_host) - static_cast<int64_t>(was_on_host)) * paged.scales_host_delta;
+
+      // A host expert is also copied into its GPU slot: its weights and scales as they are read (store_stage), its
+      // global scale here.
+      if (on_host) {
+        const int64_t slot = paged.expert_slot_ptr[row];
+        weights_slot_address = B + slot * prob_n * prob_k / (pack_factor * 4);
+        scales_slot_address = scale_table + slot * scales_expert_stride;
+        if constexpr (w_type == host::kFE2M1f && s_type == host::kFE4M3fn) {
+          if (threadIdx.x == 0) const_cast<uint16_t*>(scale2_ptr)[slot] = paged.scale2_host[row];
+        }
+      }
+    } else {
+      if constexpr (w_type == host::kFE2M1f && s_type == host::kFE4M3fn) {
+        uint16_t val = scale2_ptr[expert_id];
+        global_scale = Dtype::num2num2(*reinterpret_cast<scalar_t*>(&val));
+      }
+
+      B_expert_off = expert_id * prob_n * prob_k / (pack_factor * 4);
+      scales_ptr += (expert_id - old_expert_id) * scales_expert_stride;
+    }
     if constexpr (has_zp) {
       zp_ptr += (expert_id - old_expert_id) * zp_expert_stride;
     }
@@ -777,12 +735,12 @@ __global__ void Marlin(
           C[sorted_row * prob_n / 8 + col] = {0, 0, 0, 0};
         }
       }
-#ifdef SGL_MARLIN_MOE_HOST_COPY
       // In a launch that reads experts from the host, a host read can delay this thread block until the others
       // already wait on the lock. Make the zeros above visible before the lock is written, or a zero that
       // lands after their atomicAdd would erase it.
-      if (num_host_experts > 0) __threadfence();
-#endif
+      if constexpr (kReadsHostExperts) {
+        if (num_host_experts > 0) __threadfence();
+      }
       // After write zero to output, write a negative value to lock.
       // Every SM that processes the same slice would wait for
       // the negative value, and then atomicAdd 1 to it.
@@ -791,41 +749,16 @@ __global__ void Marlin(
       if (threadIdx.x == 0) locks[locks_off] = 1 - slice_count;
     }
 
-#ifdef SGL_MARLIN_MOE_HOST_COPY
-    // Calculate this thread block's next slice, and whether it reads from the host.
-    bool new_group = false;
-    if (num_host_expert_groups > 0) {
-      if (!first_init) {
-        if (slice_col_par == interval_end) find_host_expert_slice_position(interval + 1);
-        on_host_expert_slice = slice_col_par == host_expert_slice_position;
-        int next_par;
-        if (on_host_expert_slice) {
-          slice_col = interval % n_tiles;
-          next_par = parallel - num_host_expert_groups + interval / n_tiles;
-        } else {
-          slice_col = next_resident_expert_column;
-          next_par = next_resident_expert_group;
-          if (++next_resident_expert_column == n_tiles) {
-            next_resident_expert_column = 0;
-            next_resident_expert_group++;
-          }
-        }
-        new_group = next_par != par_id;
-        par_id = next_par;
+    if constexpr (kReadsHostExperts) {
+      // Calculate this thread block's next slice, and whether it reads from the host.
+      if (slice_order.next_slice(first_init, slice_col_par, slice_col, par_id)) update_next_moe_block_data();
+    } else {
+      if (slice_col == n_tiles) {
+        slice_col = 0;
+        par_id++;
+        update_next_moe_block_data();
       }
-    } else if (slice_col == n_tiles) {
-      slice_col = 0;
-      par_id++;
-      new_group = true;
     }
-    if (new_group) update_next_moe_block_data();
-#else
-    if (slice_col == n_tiles) {
-      slice_col = 0;
-      par_id++;
-      update_next_moe_block_data();
-    }
-#endif
   };
 
   update_next_moe_block_data();
@@ -907,6 +840,13 @@ __global__ void Marlin(
   b_gl_rd += b_gl_rd_delta_o * slice_row;
   auto b_sh_wr = threadIdx.x * b_thread_vecs;
   auto b_sh_rd = threadIdx.x * b_thread_vecs;
+  // With 8-bit weights, each thread fetches two weight vectors per iteration (b_thread_vecs == 2). When reading
+  // experts from host memory, the two vectors are b_sh_stride_threads apart instead of neighbouring, so that the
+  // threads of a warp fetch consecutive vectors in each cp_async. Each vector still lands at the same shared
+  // memory position. fetch_to_shared and store_stage both use this order.
+  const int b_vec_first =
+      kReadsHostExperts ? -static_cast<int>(threadIdx.x % b_sh_stride_threads) * (b_thread_vecs - 1) : 0;
+  constexpr int b_vec_delta = kReadsHostExperts ? b_sh_stride_threads : 1;
 
   // For act_order
   constexpr int k_iter_size = tb_k / b_sh_wr_iters;
@@ -1118,7 +1058,8 @@ __global__ void Marlin(
       for (int i = 0; i < b_sh_wr_iters; i++) {
 #pragma unroll
         for (int j = 0; j < b_thread_vecs; j++) {
-          cp_async4(&sh_b_stage[b_sh_wr_delta * i + b_sh_wr + j], B_ptr[i] + j + B_expert_off);
+          const int v = b_vec_first + b_vec_delta * j;
+          cp_async4(&sh_b_stage[b_sh_wr_delta * i + b_sh_wr + v], B_ptr[i] + v + B_expert_off);
         }
 
         B_ptr[i] += b_gl_rd_delta_o;
@@ -1186,26 +1127,29 @@ __global__ void Marlin(
     __syncthreads();
   };
 
-#ifdef SGL_MARLIN_MOE_HOST_COPY
   // Write the stage that has just landed in shared memory into the slot of the host expert it was read
   // from. The stage is `lead` tiles behind the fetch pointers.
   auto store_stage = [&](int pipe, int lead) {
-    if (expert_id < host_ids_start) return;
+    if (expert_id < paged.host_ids_start) return;
     const int4* sh_b_stage = sh_b + b_sh_stage * pipe;
 #pragma unroll
     for (int i = 0; i < b_sh_wr_iters; i++) {
       int4* dst = const_cast<int4*>(weights_slot_address + (B_ptr[i] - B)) - lead * b_gl_rd_delta_o;
 #pragma unroll
-      for (int j = 0; j < b_thread_vecs; j++)
-        dst[j] = sh_b_stage[b_sh_wr_delta * i + b_sh_wr + j];
+      for (int j = 0; j < b_thread_vecs; j++) {
+        const int v = b_vec_first + b_vec_delta * j;
+        dst[v] = sh_b_stage[b_sh_wr_delta * i + b_sh_wr + v];
+      }
     }
-    if (s_sh_wr_pred) {
+    // Only a stage that holds the first tile of a scale group holds scales. s_gl_rd has advanced once for each
+    // scale fetch since this stage was fetched: div_ceil(lead, tiles_per_scale_group) times.
+    if (s_sh_wr_pred && pipe % tiles_per_scale_group == 0) {
       int4* dst = const_cast<int4*>(scales_slot_address);
-      dst[s_gl_rd - lead * s_gl_rd_delta * s_tb_groups] = (sh_s + s_sh_stage * pipe)[s_sh_wr];
+      dst[s_gl_rd - div_ceil(lead, tiles_per_scale_group) * s_gl_rd_delta * s_tb_groups] =
+          (sh_s + s_sh_stage * pipe)[s_sh_wr];
     }
   };
 
-#endif
   // Load the next sub-tile from the current location in the shared memory pipe
   // into the current register buffer.
   auto fetch_to_registers = [&](int k, int pipe, int pipe_a = 0) {
@@ -1910,9 +1854,7 @@ __global__ void Marlin(
 
     zero_accums();
     wait_for_stage();
-#ifdef SGL_MARLIN_MOE_HOST_COPY
-    store_stage(0, min(stages - 1, slice_iters));
-#endif
+    if constexpr (kReadsHostExperts) store_stage(0, min(stages - 1, slice_iters));
     init_same_group(0);
     fetch_to_registers(0, 0);
     fetch_scales_to_registers(0, 0);
@@ -2102,10 +2044,8 @@ __global__ void Marlin(
       slice_col_par++;
       slice_col++;
       is_first_matmul_in_slice = true;
-#ifdef SGL_MARLIN_MOE_HOST_COPY
-      const int old_par_id = par_id;
-      const bool was_on_host_expert_slice = on_host_expert_slice;
-#endif
+      [[maybe_unused]] const int old_par_id = par_id;
+      [[maybe_unused]] const bool was_on_host_expert_slice = slice_order.on_host_expert_slice;
       init_slice();
 
       // Should we load A matrix in next slice?
@@ -2116,14 +2056,13 @@ __global__ void Marlin(
       // `prob_k > thread_k_blocks * 16 * stages * max_num_stage_groups`:
       //    when the required shared memory size is larger than
       //    the remaining shared memory
-#ifdef SGL_MARLIN_MOE_HOST_COPY
-      // With scattered host expert slices, a group can start at any column: load A when the
-      // group changed.
-      const bool group_start = num_host_expert_groups > 0 ? par_id != old_par_id : slice_col == 0;
+      bool group_start = slice_col == 0;
+      if constexpr (kReadsHostExperts) {
+        // With scattered host expert slices, a group can start at any column: load A when the
+        // group changed.
+        if (slice_order.num_host_expert_groups > 0) group_start = par_id != old_par_id;
+      }
       if (group_start || old_slice_row || prob_k > thread_k_blocks * 16 * stages * max_num_stage_groups) {
-#else
-      if (slice_col == 0 || old_slice_row || prob_k > thread_k_blocks * 16 * stages * max_num_stage_groups) {
-#endif
         should_load_a = true;
       } else {
         should_load_a = false;
@@ -2139,16 +2078,16 @@ __global__ void Marlin(
           for (int i = 0; i < b_sh_wr_iters; i++)
             B_ptr[i] -= b_gl_stride;
         }
-#ifdef SGL_MARLIN_MOE_HOST_COPY
-        if (on_host_expert_slice || was_on_host_expert_slice) {
-          // A host expert slice is not the neighbour of the slice before it: address it
-          // from scratch.
+        if constexpr (kReadsHostExperts) {
+          if (slice_order.on_host_expert_slice || was_on_host_expert_slice) {
+            // A host expert slice is not the neighbour of the slice before it: address it
+            // from scratch.
 #pragma unroll
-          for (int i = 0; i < b_sh_wr_iters; i++)
-            B_ptr[i] = B + b_gl_rd_delta_i * i + b_gl_stride * (threadIdx.x / b_sh_stride_threads) +
-                       (threadIdx.x % b_sh_stride_threads) * b_thread_vecs + b_sh_stride * slice_col;
+            for (int i = 0; i < b_sh_wr_iters; i++)
+              B_ptr[i] = B + b_gl_rd_delta_i * i + b_gl_stride * (threadIdx.x / b_sh_stride_threads) +
+                         (threadIdx.x % b_sh_stride_threads) * b_thread_vecs + b_sh_stride * slice_col;
+          }
         }
-#endif
 
         bias_gl_rd = (thread_n_blocks * 16 / 8) * slice_col + threadIdx.x;
         // Update slice k/n for scales loading
