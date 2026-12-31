@@ -375,8 +375,10 @@ class TestMagi2BaseSSA2(CustomTestCase):
             enable_cfg_parallel=False,
             dp_size=1,
             ring_degree=1,
+            ulysses_degree=1,
             tp_size=1,
             num_gpus=1,
+            nnodes=1,
         )
         with self.assertRaisesRegex(ValueError, "--enable-torch-compile"):
             config.validate_server_args(args)
