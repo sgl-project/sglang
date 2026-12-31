@@ -393,6 +393,25 @@ class TestKeenableOverHttp(unittest.IsolatedAsyncioTestCase):
         async def handle_search(request: web.Request):
             body = await request.json()
             seen.append((request.path, dict(request.headers), body))
+            if body.get("site") == "docs.sglang.io":
+                return web.json_response(
+                    {
+                        "request_id": "req_docs",
+                        "results": [
+                            {
+                                "title": "Docs Guide",
+                                "url": "https://docs.sglang.io/guide",
+                                "snippet": "docs guide",
+                            },
+                            {
+                                # Duplicate of example.com's hit without its metadata.
+                                "title": "Release Notes Mirror",
+                                "url": TARGET_URL,
+                                "snippet": "mirror",
+                            },
+                        ],
+                    }
+                )
             return web.json_response(
                 {
                     "results": [
@@ -499,35 +518,53 @@ class TestKeenableOverHttp(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(batch["results"][2]["error"], "Blocked by robots.txt")
         self.assertIsNone(batch["results"][2]["status_code"])
 
+        before = len(seen)
         keyless_data = await keyless.search(
             "sgl",
             num_results=99,
             domains=["example.com", "docs.sglang.io"],
             exclude_domains=["sub.example.com"],
         )
-        self.assertEqual(seen[-1][0], "/v1/search/public")
-        self.assertEqual(seen[-1][1].get(KEENABLE_TITLE_HEADER), KEENABLE_TITLE_VALUE)
-        self.assertNotIn("X-API-Key", seen[-1][1])
+        multi_seen = seen[before:]
+        self.assertEqual(len(multi_seen), 2)
+        for path, headers, payload in multi_seen:
+            self.assertEqual(path, "/v1/search/public")
+            self.assertEqual(headers.get(KEENABLE_TITLE_HEADER), KEENABLE_TITLE_VALUE)
+            self.assertNotIn("X-API-Key", headers)
+            self.assertEqual(payload["query"], "sgl")
+            self.assertEqual(payload["max_results"], 50)
+            self.assertEqual(payload["exclude_domains"], ["sub.example.com"])
         self.assertEqual(
-            seen[-1][2],
-            {
-                "query": "sgl",
-                "max_results": 50,
-                "exclude_domains": ["sub.example.com"],
-            },
+            sorted(payload["site"] for _, _, payload in multi_seen),
+            ["docs.sglang.io", "example.com"],
         )
+        self.assertEqual(keyless_data["requestId"], "req_docs")
         self.assertEqual(
-            [item["url"] for item in keyless_data["results"]], [TARGET_URL]
+            [item["url"] for item in keyless_data["results"]],
+            [TARGET_URL, "https://docs.sglang.io/guide"],
         )
+        self.assertEqual(keyless_data["results"][0]["title"], "Release Notes")
         self.assertEqual(
             keyless_data["results"][0]["published_at"], "2026-01-01T00:00:00Z"
         )
 
+        capped = await keyless.search(
+            "sgl", num_results=1, domains=["example.com", "docs.sglang.io"]
+        )
+        self.assertEqual([item["url"] for item in capped["results"]], [TARGET_URL])
+
         await keyed.search(
             "sgl", domains=["example.com"], exclude_domains=["sub.example.com"]
         )
-        self.assertEqual(seen[-1][2]["site"], "example.com")
-        self.assertEqual(seen[-1][2]["exclude_domains"], ["sub.example.com"])
+        self.assertEqual(
+            seen[-1][2],
+            {
+                "query": "sgl",
+                "max_results": 10,
+                "site": "example.com",
+                "exclude_domains": ["sub.example.com"],
+            },
+        )
 
         count_before = len(seen)
         self.assertEqual((await keyed.search("sgl", domains=["   "]))["results"], [])

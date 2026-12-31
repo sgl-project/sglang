@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
 import logging
 from typing import Any
 
@@ -35,6 +36,20 @@ class KeenableSearchConfig(msgspec.Struct, frozen=True, kw_only=True):
             )
             return cls()
         return cls(num_results=num_results)
+
+
+def _search_entry(item: dict[str, Any]) -> dict[str, Any]:
+    snippet = item.get("snippet") or ""
+    entry: dict[str, Any] = {
+        "url": item.get("url") or "",
+        "title": item.get("title") or "",
+        # The browser tool reads highlights first, then text.
+        "highlights": [snippet] if snippet else [],
+        "text": "",
+    }
+    if item.get("published_at") is not None:
+        entry["published_at"] = item["published_at"]
+    return entry
 
 
 def _page_error(
@@ -96,23 +111,24 @@ class KeenableClient(SearchClient):
             "Content-Type": "application/json",
         }
 
+    def _clamped_num_results(self, num_results: int | None) -> int:
+        wanted = self.config.num_results if num_results is None else int(num_results)
+        return max(KEENABLE_MIN_RESULTS, min(wanted, KEENABLE_MAX_RESULTS))
+
     def _search_payload(
         self,
         query: str,
         *,
         num_results: int | None = None,
-        allowed: list[str],
+        site: str | None = None,
         excluded: list[str],
     ) -> dict[str, Any]:
-        wanted = self.config.num_results if num_results is None else int(num_results)
         payload: dict[str, Any] = {
             "query": query,
-            "max_results": max(KEENABLE_MIN_RESULTS, min(wanted, KEENABLE_MAX_RESULTS)),
+            "max_results": self._clamped_num_results(num_results),
         }
-        # Keenable accepts a single ``site`` host; multi-domain allowlists are
-        # applied client-side in search().
-        if len(allowed) == 1:
-            payload["site"] = allowed[0]
+        if site is not None:
+            payload["site"] = site
         if excluded:
             payload["exclude_domains"] = excluded
         return payload
@@ -132,29 +148,72 @@ class KeenableClient(SearchClient):
             # The allowlist is exhausted; an unfiltered query would ignore it.
             return {"requestId": None, "results": []}
         allowed, excluded = filters
+        if len(allowed) > 1:
+            return await self._search_allowed_sites(
+                query,
+                num_results=num_results,
+                allowed=allowed,
+                excluded=excluded,
+            )
         payload = self._search_payload(
-            query, num_results=num_results, allowed=allowed, excluded=excluded
+            query,
+            num_results=num_results,
+            site=allowed[0] if allowed else None,
+            excluded=excluded,
         )
         data = await self._post(self._search_path, payload)
-        results = []
-        for item in data.get("results") or []:
-            if not isinstance(item, dict):
-                continue
-            url = item.get("url") or ""
-            if len(allowed) > 1 and not url_matches_domains(url, allowed):
-                continue
-            snippet = item.get("snippet") or ""
-            entry: dict[str, Any] = {
-                "url": url,
-                "title": item.get("title") or "",
-                # The browser tool reads highlights first, then text.
-                "highlights": [snippet] if snippet else [],
-                "text": "",
-            }
-            if item.get("published_at") is not None:
-                entry["published_at"] = item["published_at"]
-            results.append(entry)
+        results = [
+            _search_entry(item)
+            for item in data.get("results") or []
+            if isinstance(item, dict)
+        ]
         return {"requestId": data.get("request_id"), "results": results}
+
+    async def _search_allowed_sites(
+        self,
+        query: str,
+        *,
+        num_results: int | None,
+        allowed: list[str],
+        excluded: list[str],
+    ) -> dict[str, Any]:
+        # Keenable takes one ``site`` host per query, so fan out one query per
+        # allowed site and merge their matches up to the result cap.
+        responses = await asyncio.gather(
+            *(
+                self._post(
+                    self._search_path,
+                    self._search_payload(
+                        query,
+                        num_results=num_results,
+                        site=site,
+                        excluded=excluded,
+                    ),
+                )
+                for site in allowed
+            ),
+            return_exceptions=True,
+        )
+        results: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        request_id = None
+        for data in responses:
+            if isinstance(data, BaseException):
+                raise data
+            if request_id is None:
+                request_id = data.get("request_id")
+            for item in data.get("results") or []:
+                if not isinstance(item, dict):
+                    continue
+                url = item.get("url") or ""
+                if not url_matches_domains(url, allowed) or url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                results.append(_search_entry(item))
+        return {
+            "requestId": request_id,
+            "results": results[: self._clamped_num_results(num_results)],
+        }
 
     async def contents(self, urls: list[str]) -> dict[str, Any]:
         if not urls:
