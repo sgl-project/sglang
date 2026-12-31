@@ -288,11 +288,8 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
         else:
             images = torch.stack(images_list, dim=0)
 
-        if v2_layout:
-            # Bundled tensors split on dim 0; one crop-shape row per image.
-            images_spatial_crop = images_spatial_crop.unsqueeze(1)
-        else:
-            images_spatial_crop = torch.stack([images_spatial_crop], dim=0)
+        # Split crop shapes on the same page axis as pixel_values.
+        images_spatial_crop = images_spatial_crop.unsqueeze(1)
 
         prepare = VLChatProcessorOutput(
             input_ids=input_ids,
