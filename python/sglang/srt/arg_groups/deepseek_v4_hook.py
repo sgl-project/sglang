@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
+    EngramPlacement,
     EngramPoolConfig,
     EngramReplication,
     cols_per_rank,
@@ -18,6 +19,9 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
+from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
+    deepseek_v4_attention_is_tensor_parallel,
+)
 from sglang.srt.arg_groups.overrides import (
     _deepseek_v4_kv_cache_dtype,
     declare_resolution,
@@ -27,7 +31,6 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
-    derive_attn_tp_size,
     get_platform,
 )
 from sglang.srt.utils.device import is_gfx95_supported, is_gfx1250_supported, is_npu
@@ -46,18 +49,6 @@ def _is_npu_arch35() -> bool:
     return is_npu_arch35()
 
 
-def _attention_is_tensor_parallel(cfg) -> bool:
-    # validate_deepseek_v4_cp sets attn_cp_size to the whole TP group after this runs.
-    if cfg.enable_prefill_cp:
-        return False
-    attn_tp_size = derive_attn_tp_size(
-        tp_size=cfg.tp_size,
-        attn_cp_size=cfg.attn_cp_size,
-        attn_dp_size=cfg.attn_dp_size,
-    )
-    return attn_tp_size > 1
-
-
 def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
     from sglang.srt.utils.device import is_sm100_supported
 
@@ -69,7 +60,10 @@ def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
         or not is_sm100_supported()
         or cfg.kv_cache_dtype != "fp8_e4m3"
         # MegaAttention pads each rank to a 64-head tile under attention TP.
-        or (cfg.disaggregation_mode == "null" and _attention_is_tensor_parallel(cfg))
+        or (
+            cfg.disaggregation_mode == "null"
+            and deepseek_v4_attention_is_tensor_parallel(cfg)
+        )
         or (layout.is_set() and layout.get().lower() not in ("auto", "v41", "v41_new"))
     ):
         return "flashmla"
@@ -107,11 +101,20 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
             "--engram-config: lookup 'all_gather' needs ROCm on gfx950, "
             "--tp-size above 1 and no DP attention."
         )
+    cp_all_to_all = (
+        config.lookup == EngramLookup.ALL_TO_ALL
+        and cfg.enable_prefill_cp
+        and cfg.tp_size > 1
+        and cfg.attn_dp_size == 1
+        and config.placement == EngramPlacement.CPU
+        and config.replication == EngramReplication.NONE
+    )
     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
-        cfg.attn_dp_size <= 1 or not get_platform().is_cuda
+        (cfg.attn_dp_size <= 1 and not cp_all_to_all) or not get_platform().is_cuda
     ):
         raise ValueError(
-            f"--engram-config: lookup {config.lookup!r} applies to DP attention on CUDA."
+            f"--engram-config: lookup {config.lookup!r} needs DP attention on CUDA "
+            "or, for all_to_all, TP-sized prefill CP with per-rank CPU tables."
         )
     if config.lookup in (EngramLookup.ALL_TO_ALL, EngramLookup.ALL_GATHER):
         text_config = model_config_of(server_args).hf_text_config

@@ -115,7 +115,7 @@ SGLANG_KERNEL_API_LOGLEVEL=3 SGLANG_KERNEL_API_LOGDEST=debug.log \
 
 ### Kernel-Level `printf()` & Assertions
 
-Flush device `printf()` after launch with `torch.cuda.synchronize()`. In warp-specialized kernels, do not gate on `threadIdx.x == 0` alone (it only prints warp 0 and misses other warps/groups):
+Flush device `printf()` after launch with `torch.cuda.synchronize()`. Remove temporary `printf()` calls, host `print()` probes, and synchronization flushes before committing — do not leave bringup trace switches behind in runtime code or `python/sglang/srt/environ.py`. In warp-specialized kernels, do not gate on `threadIdx.x == 0` alone (it only prints warp 0 and misses other warps/groups):
 
 ```cpp
 // Representative lane per warp:

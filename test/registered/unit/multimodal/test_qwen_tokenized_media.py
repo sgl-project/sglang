@@ -82,13 +82,15 @@ from sglang.srt.multimodal.processors.interns1pro import InternS1_1ImageProcesso
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
 )
+from sglang.srt.multimodal.qwen_vl_media_processing import (
+    qwen_video_frame_timestamps,
+)
 from sglang.srt.multimodal.token_space_mm_process.expansion import (
     expand_token_placeholders,
 )
 from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (
     QwenTokenSpaceProcessStrategy,
     QwenTokenSpaceServingSpec,
-    _frame_timestamps,
 )
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
@@ -422,7 +424,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
                     expected = Qwen3VLProcessor._calculate_timestamps(
                         None, list(frame_indices), fps, temporal_patch_size
                     )
-                    actual = _frame_timestamps(
+                    actual = qwen_video_frame_timestamps(
                         frame_indices=frame_indices,
                         fps=fps,
                         temporal_patch_size=temporal_patch_size,

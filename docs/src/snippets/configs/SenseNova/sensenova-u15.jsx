@@ -27,7 +27,6 @@ export const config = (() => {
     modelName: "SenseNova-U1.5-8B-MoT",
     supportedHardware: ["cuda"],
     hardware: [{ id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" }],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {
