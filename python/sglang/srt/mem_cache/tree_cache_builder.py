@@ -214,14 +214,16 @@ def maybe_register_hicache_draft(
     if not isinstance(tree_cache, UnifiedRadixCache):
         raise NotImplementedError("HiCache draft pools require UnifiedRadixCache.")
 
+    from sglang.srt.mem_cache.hybrid_cache.host_backend import host_pool_scope
     from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
         build_hicache_draft_sidecars,
     )
 
-    specs, entries = build_hicache_draft_sidecars(
-        draft_device_pools=draft_plan.device_pools,
-        tree_cache=tree_cache,
-    )
+    with host_pool_scope(tree_cache.host_backend):
+        specs, entries = build_hicache_draft_sidecars(
+            draft_device_pools=draft_plan.device_pools,
+            tree_cache=tree_cache,
+        )
     for spec, entry in zip(specs, entries, strict=True):
         tree_cache.register_sidecar_pool(spec, entry)
 

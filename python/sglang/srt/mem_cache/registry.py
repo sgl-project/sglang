@@ -28,6 +28,7 @@ from sglang.srt.runtime_context import (
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.mem_cache.hybrid_cache.host_backend import HiCacheHostBackend
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang.srt.server_args import ServerArgs
 
@@ -181,9 +182,12 @@ def create_unified_radix_cache(
     ctx: TreeCacheBuildContext,
     *,
     cache_class: type[UnifiedRadixCache] | None = None,
+    host_backend: HiCacheHostBackend | None = None,
 ) -> BasePrefixCache:
     """Initialize a UnifiedRadixCache with proper components and optional HiCache."""
     server_args, params = ctx.server_args, ctx.params
+    if host_backend is not None and not ctx.enable_hierarchical_cache:
+        raise ValueError("A host backend requires --enable-hierarchical-cache.")
     if get_disagg().disaggregation_decode_retraction_backup == "host_pool":
         if ctx.is_hybrid_ssm:
             raise ValueError("Host-pool retraction does not support Mamba models.")
@@ -234,7 +238,12 @@ def create_unified_radix_cache(
         ctx.enable_hierarchical_cache
         or get_disagg().disaggregation_decode_retraction_backup == "host_pool"
     ):
-        cache.init_hicache(server_args, params)
+        from sglang.srt.mem_cache.hybrid_cache.host_backend import host_pool_scope
+
+        if host_backend is not None:
+            cache.host_backend = host_backend
+        with host_pool_scope(host_backend):
+            cache.init_hicache(server_args, params)
         ctx.tp_worker.register_hicache_layer_transfer_counter(
             cache.cache_controller.layer_done_counter
         )

@@ -98,6 +98,15 @@ a new file in that family's module, not a new class in a catch-all one.
 - **host tensor allocator** -- `HostTensorAllocator` and its subclasses, hands out pinned
   host memory, lives in `pool_host/common.py` and `storage/`.
 
+## Choosing HiCache host pools
+
+A registered radix factory can pass a [HiCacheHostBackend](hybrid_cache/host_backend.py)
+to `create_unified_radix_cache(ctx, host_backend=backend)`. Its `pool_classes` map
+selects a host subclass per active role before allocation on static full-KV
+and KV + Mamba stacks. Bind the active `PoolName` roles for KV, state, index
+and draft pools. Supply the native class explicitly to keep a role unchanged.
+The device pool's `get_host_pool_wrapper` still runs after construction.
+
 ## Conventions
 
 - **Names drop affixes that do not differentiate.** If every file in a directory shares

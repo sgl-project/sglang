@@ -20,6 +20,10 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     SidecarPoolSpec,
 )
+from sglang.srt.mem_cache.hybrid_cache.host_backend import (
+    build_host_pool,
+    hand_off_host_pools,
+)
 from sglang.srt.mem_cache.hybrid_cache.host_pool_config import (
     HostPoolConfig,
     HostPoolGroupConfig,
@@ -244,7 +248,9 @@ def build_kv_host_pool(
         )
         kwargs["dcp_size"] = parallel.attn_dcp_size
         kwargs["dcp_rank"] = parallel.attn_dcp_rank
-    host_pool = kv_host_pool_cls(
+    host_pool = build_host_pool(
+        PoolName.KV,
+        kv_host_pool_cls,
         host_input,
         get_memory().hicache_ratio,
         get_memory().hicache_size if host_size is None else host_size,
@@ -366,6 +372,7 @@ def _build_cache_controller(
     kv_storage=None,
 ) -> HybridCacheController:
     memory = get_memory()
+    hand_off_host_pools()
     return HybridCacheController(
         params.token_to_kv_pool_allocator,
         host_pool_group,
@@ -1561,7 +1568,9 @@ def build_mamba_host_pool(
     from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
 
     mamba_dtype = get_memory().hicache_mamba_dtype
-    return MambaPoolHost(
+    return build_host_pool(
+        PoolName.MAMBA,
+        MambaPoolHost,
         pool_info.buffer_info,
         mamba_host_ratio(get_memory().hicache_ratio),
         host_size,
@@ -2025,8 +2034,9 @@ def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
 
 
 def _build_sidecar_host_pool(
-    *, config: HostPoolConfig, root: Any, root_host_pool: Any
+    *, config: HostPoolConfig, root: Any, root_host_pool: Any, is_draft: bool = False
 ) -> DSAIndexerPoolHost | QSAIndexerPoolHost | SdsaIndexerPoolHost:
+    name = PoolName.DRAFT_INDEXER if is_draft else config.pool_name
     if config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS:
         # One key per token is SDSA's; compressed keys are QSA's.
         build = (
@@ -2034,8 +2044,10 @@ def _build_sidecar_host_pool(
             if config.buffer_info.compress_ratio == 1
             else _build_qsa_indexer_host_pool
         )
-        return build(config=config, root_host_pool=root_host_pool)
-    host = DSAIndexerPoolHost(
+        return build(config=config, root_host_pool=root_host_pool, name=name)
+    host = build_host_pool(
+        name,
+        DSAIndexerPoolHost,
         config.buffer_info,
         layer_mapping=config.device_to_host_layer,
         target_device_layer_num=root.layer_num,
@@ -2065,7 +2077,7 @@ def _build_sidecar_host_pool(
 
 
 def _build_qsa_indexer_host_pool(
-    *, config: HostPoolConfig, root_host_pool: Any
+    *, config: HostPoolConfig, root_host_pool: Any, name: PoolName = PoolName.INDEXER
 ) -> QSAIndexerPoolHost:
     info = config.buffer_info
     # Compressed rows span several tokens, so the host moves whole KV pages
@@ -2081,7 +2093,9 @@ def _build_qsa_indexer_host_pool(
             f"compress_ratio={info.compress_ratio}, page_size={info.page_size}, "
             f"device_to_host_layer={config.device_to_host_layer}"
         )
-    return QSAIndexerPoolHost(
+    return build_host_pool(
+        name,
+        QSAIndexerPoolHost,
         info,
         num_host_pages=root_host_pool.page_num,
         layout=root_host_pool.layout,
@@ -2092,7 +2106,7 @@ def _build_qsa_indexer_host_pool(
 
 
 def _build_sdsa_indexer_host_pool(
-    *, config: HostPoolConfig, root_host_pool: Any
+    *, config: HostPoolConfig, root_host_pool: Any, name: PoolName = PoolName.INDEXER
 ) -> SdsaIndexerPoolHost:
     info = config.buffer_info
     if info.page_size != root_host_pool.page_size or any(
@@ -2103,7 +2117,9 @@ def _build_sdsa_indexer_host_pool(
             f"pages with every device layer, got page_size={info.page_size}, "
             f"device_to_host_layer={config.device_to_host_layer}"
         )
-    return SdsaIndexerPoolHost(
+    return build_host_pool(
+        name,
+        SdsaIndexerPoolHost,
         info,
         num_host_pages=root_host_pool.page_num,
         layout=root_host_pool.layout,
@@ -2195,8 +2211,12 @@ def _build_mha_mla_host_pool(
     )
     if is_mha:
         host_cls, host_kwargs = _mha_host_inputs(pool, buffer_info)
-        return host_cls(buffer_info, **host_kwargs, **kwargs)
-    return MLATokenToKVPoolHost(
+        return build_host_pool(
+            PoolName.DRAFT, host_cls, buffer_info, **host_kwargs, **kwargs
+        )
+    return build_host_pool(
+        PoolName.DRAFT,
+        MLATokenToKVPoolHost,
         buffer_info,
         device_capacity_tokens=_device_capacity_tokens(pool),
         start_layer=pool.start_layer,
@@ -2294,7 +2314,7 @@ def build_full_draft_pools(
 
     for sidecar in config.sidecars:
         indexer_host_pool = _build_sidecar_host_pool(
-            config=sidecar, root=pool, root_host_pool=draft_host_pool
+            config=sidecar, root=pool, root_host_pool=draft_host_pool, is_draft=True
         )
         specs.append(SidecarPoolSpec(PoolName.DRAFT_INDEXER, PoolName.KV))
         entries.append(
@@ -3064,6 +3084,8 @@ def attach_hybrid_pool_to_unified_cache(
             params.req_to_token_pool, params.token_to_kv_pool_allocator
         )
         if isinstance(storage, KVStorage):
+            if cache.host_backend is not None:
+                raise ValueError("External host pools require static KV storage.")
             # A unified pool: one host pool per sub-pool of its plan.
             result = build_unified_host_stack(
                 storage=storage,
@@ -3083,6 +3105,11 @@ def attach_hybrid_pool_to_unified_cache(
         else:
             components = set(cache.components.keys())
             strategy = _select_strategy(kvcache, components)
+            if cache.host_backend is not None and type(strategy) not in (
+                _KvStrategy,
+                _MambaStrategy,
+            ):
+                raise ValueError("External host pools require a KV or KV+Mamba stack.")
             result = strategy.build(
                 cache=cache,
                 kvcache=kvcache,
