@@ -157,7 +157,11 @@ class _RecorderState:
         self.active.remove(stage)
         if complete:
             self.completed.add(stage)
-            if stage is self.lifecycle.Stage.SCHED_INIT:
+            if (
+                stage is self.lifecycle.Stage.SCHED_INIT
+                and self.lifecycle.Stage.SERVE
+                not in self.lifecycle.STAGE_MARKERS.values()
+            ):
                 self.serving = True
         elif stage not in (self.lifecycle.Stage.SERVE, self.lifecycle.Stage.FWD):
             # Serving and forward warmup may catch exceptions to select a fallback.
@@ -198,7 +202,18 @@ class _RecorderState:
                     if not self.pending:
                         self.monitor(False)
                     return
-            if stage := self._marker(code):
+            stage = self._marker(code)
+            if stage is self.lifecycle.Stage.SERVE:
+                # The dispatcher and its enclosing scheduler loop stay on the
+                # stack until shutdown. Dispatch completes one-time loop setup.
+                if self.scopes.get() == (self.lifecycle.Stage.SCHED_INIT,):
+                    frame = sys._getframe(1).f_back
+                    while frame is not None and frame not in self.frames:
+                        frame = frame.f_back
+                    if frame is not None:
+                        self.leave(self.frames.pop(frame), complete=True)
+                self.serving = True
+            elif stage:
                 if id(code) not in self.marker_codes:
                     sys.monitoring.set_local_events(
                         self.tool_id, code, sys.monitoring.events.PY_RETURN
