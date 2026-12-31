@@ -3,10 +3,10 @@
 import unittest
 from types import SimpleNamespace
 
+import msgspec
 import torch
 from test_declared_parts import _build
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -20,7 +20,7 @@ from sglang.srt.models.qwen4_exp import (
 from sglang.srt.runtime_context import reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestPLEStateCoordinates(unittest.TestCase):
@@ -62,6 +62,7 @@ class TestPLEStateCoordinates(unittest.TestCase):
         backend.req_to_token_pool = req
         backend.state_pool = alloc.state.pool
         backend._state_ids = reader.state_ids(req.state_sub_pool)
+        backend._request_ids = reader.request_ids()
         fb = ForwardBatch(
             forward_mode=ForwardMode.DECODE,
             batch_size=1,
@@ -78,7 +79,7 @@ class TestPLEStateCoordinates(unittest.TestCase):
             backend._fused_state_indices_ok = False
             backend.replayssm_write_pos_list = None
             backend.replayssm_force_flush_list = None
-            backend.replayssm_ring_indices_list = None
+            backend.request_units_list = None
             backend.state_indices_list = [torch.zeros(1, dtype=torch.int32)]
             backend.query_start_loc_list = [torch.zeros(2, dtype=torch.int32)]
             backend.cached_cuda_graph_decode_query_start_loc = torch.arange(2)
@@ -136,11 +137,14 @@ class TestPLEStateCoordinates(unittest.TestCase):
                     )
                 )
             ),
-            envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.override(fast),
         ):
             batch = _prepare_ple_batch(
                 fb.input_ids, fb, ngram_size=4, ngram_eos_token_id=17
             )
+            self.assertTrue(batch.use_decode_fast_path)
+            if not fast:
+                # Exercise the general state update with the same one-token rows.
+                batch = msgspec.structs.replace(batch, use_decode_fast_path=False)
             torch.testing.assert_close(
                 batch.ngram_context, torch.cat((history, fb.input_ids[:, None]), 1)
             )

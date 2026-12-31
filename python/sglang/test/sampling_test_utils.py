@@ -1,11 +1,64 @@
+import itertools
+from array import array
+from typing import Optional
+
 import numpy as np
 import torch
 
+from sglang.srt import runtime_context as rc
+from sglang.srt.managers.req import Req
 from sglang.srt.sampling.logit_bias import LogitBiasRows
-from sglang.srt.sampling.penalties import StepPenalties
+from sglang.srt.sampling.penalties import PenaltyRows
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import ServerArgs
+
+_REQ_IDS = itertools.count(1)
 
 
-def build_step_penalties(reqs, pool):
+def make_sampling_req(
+    *,
+    rid: Optional[str] = None,
+    slot: Optional[int] = None,
+    origin_input_ids=(),
+    output_ids=(),
+    filler_seed: int = 0,
+    grammar=None,
+    custom_logit_processor: Optional[str] = None,
+    return_sampling_mask: bool = False,
+    sampling_logprobs_mode: str = "selected",
+    eos_token_ids=None,
+    vocab_size: Optional[int] = None,
+    **sampling_params_kwargs,
+) -> Req:
+    req = Req(
+        rid=rid or f"r{next(_REQ_IDS)}",
+        origin_input_text="",
+        origin_input_ids=array("q", origin_input_ids),
+        sampling_params=SamplingParams(**sampling_params_kwargs),
+        return_sampling_mask=return_sampling_mask,
+        sampling_logprobs_mode=sampling_logprobs_mode,
+        custom_logit_processor=custom_logit_processor,
+        eos_token_ids=eos_token_ids,
+        vocab_size=vocab_size,
+        filler_seed=filler_seed,
+    )
+    if slot is not None:
+        req.kv.req_pool_idx = slot
+    if output_ids:
+        req.output_ids = array("q", output_ids)
+    req.grammar = grammar
+    return req
+
+
+def publish_sampling_context(test, **server_args_kwargs) -> None:
+    test.addCleanup(rc.reset_context)
+    rc.publish(
+        ServerArgs(model_path="dummy", device="cpu", **server_args_kwargs),
+        role="test",
+    )
+
+
+def build_penalty_rows(reqs, pool):
     """The step's penalties from each request's index, as the scheduler's
     `SamplingParamsPool` gather gives them."""
     host = np.array(
@@ -13,7 +66,7 @@ def build_step_penalties(reqs, pool):
         dtype=np.int64,
     )
     indices = torch.tensor(host, dtype=torch.int32, device=pool.device)
-    return StepPenalties.build(pool, indices, host)
+    return PenaltyRows.build(pool, indices, host)
 
 
 def dense_logit_bias_rows(bias: torch.Tensor) -> LogitBiasRows:
