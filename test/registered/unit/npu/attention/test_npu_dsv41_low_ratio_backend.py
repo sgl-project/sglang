@@ -235,6 +235,68 @@ class TestDecoderReplay(CustomTestCase):
         self.assertIsNone(backend.tail_source_kv_layer_id)
         torch.testing.assert_close(batch.out_cache_loc, rows + 128)
 
+    def test_zigzag_cp_rejected_only_with_decoder_replay(self):
+        from sglang.srt.arg_groups import deepseek_v4_hook
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang.srt.runtime_context import override_platform
+
+        def _validate(*, cp_strategy, replay):
+            view = SimpleNamespace(
+                dsv4_attn_backend="dsv4",
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(backend=Backend.DISABLED)
+                ),
+                enable_encoder_swa_bounded_replay=False,
+                enable_lora=False,
+                lora_paths=None,
+                lora_backend="triton_v2",
+                speculative_algorithm=None,
+                enable_hisparse=False,
+                enable_two_batch_overlap=False,
+                pp_size=1,
+                disaggregation_mode="null",
+                tp_size=2,
+                attn_dp_size=1,
+                attn_cp_size=2,
+                dcp_size=1,
+                enable_prefill_cp=True,
+                cp_strategy=cp_strategy,
+                enable_return_hidden_states=False,
+                ep_join_mode=None,
+                moe_a2a_backend="none",
+                enable_decoder_swa_bounded_replay=replay,
+            )
+            model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="deepseek_v41")
+            )
+            with (
+                override_platform(
+                    is_cuda=False, is_hip=False, is_npu=True, is_musa=False
+                ),
+                patch.object(deepseek_v4_hook, "is_npu", return_value=True),
+                patch.object(deepseek_v4_hook, "is_npu_arch35", return_value=True),
+                patch.object(deepseek_v4_hook, "resolving_view", return_value=view),
+                patch.object(
+                    deepseek_v4_hook, "model_config_of", return_value=model_config
+                ),
+                patch.object(deepseek_v4_hook, "declare_resolution") as declare,
+                patch(
+                    "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
+                    return_value=False,
+                ),
+            ):
+                deepseek_v4_hook.validate_deepseek_v41_features(object())
+            if declare.call_args is None:
+                return None
+            return declare.call_args.kwargs["enable_decoder_swa_bounded_replay"]
+
+        with self.assertRaisesRegex(ValueError, "zigzag prefill CP"):
+            _validate(cp_strategy="zigzag", replay=True)
+        # Ordinary zigzag CP and eager interleave CP with decoder replay stay allowed.
+        self.assertIsNone(_validate(cp_strategy="zigzag", replay=False))
+        self.assertFalse(_validate(cp_strategy="zigzag", replay=None))
+        self.assertIsNone(_validate(cp_strategy="interleave", replay=True))
+
 
 def _seed_graph_index_page_tables(backend, *, bs, cols):
     """Mirror ``_init_dsv4_graph_buffers``: one shared index-page-table buffer
