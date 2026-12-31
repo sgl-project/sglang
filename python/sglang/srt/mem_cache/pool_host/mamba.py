@@ -255,9 +255,13 @@ class MambaPoolHost(HostKVCache):
         self.size_per_token = self.get_size_per_token()
 
         if host_size > 0:
-            self.size = sync_fixed_hicache_size(
-                int(host_size * 1e9 // self.size_per_token), host_size
+            # A PP stage that stores no state must not limit the others.
+            size = (
+                int(host_size * 1e9 // self.size_per_token)
+                if self.size_per_token > 0
+                else torch.iinfo(torch.int64).max
             )
+            self.size = sync_fixed_hicache_size(size, host_size)
         else:
             self.size = int(device_capacity * host_to_device_ratio)
 
@@ -268,7 +272,7 @@ class MambaPoolHost(HostKVCache):
             logger.warning(
                 "HiCache host KV pool (%d tokens) is smaller than the device pool (%d tokens);"
                 "L2 cache effectiveness is reduced."
-                "Consider increasing --hicache-ratio (or --hicache-size) for higher L2 cache hit rate.",
+                "Consider increasing --hicache-ratio (or --hicache-size, --hicache-mamba-size) for higher L2 cache hit rate.",
                 self.size,
                 device_capacity,
             )
