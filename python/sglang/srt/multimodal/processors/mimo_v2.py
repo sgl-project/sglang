@@ -955,6 +955,12 @@ class MiMoProcessor:
             :: self.temporal_patch_size * self.temporal_compression_ratio
         ]
         audio_token_per_second = self.audio_token_per_second
+        # Only pre-tokenized audio is sliced. The encoder consumes the full mel.
+        audio_end = (
+            int(video_meta["segment_end_time"] * audio_token_per_second)
+            if is_tokenized
+            else audio_token_len
+        )
 
         units = []
         for i in range(len(grid_t_timestamps)):
@@ -962,7 +968,7 @@ class MiMoProcessor:
             audio_end_token_idx = (
                 int(grid_t_timestamps[i + 1] * audio_token_per_second)
                 if i < len(grid_t_timestamps) - 1
-                else int(video_meta["segment_end_time"] * audio_token_per_second)
+                else audio_end
             )
             segment_audio_token_len = (
                 min(audio_end_token_idx, audio_token_len) - audio_start_token_idx
