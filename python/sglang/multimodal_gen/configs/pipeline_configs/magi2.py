@@ -275,6 +275,7 @@ class Magi2BasePipelineConfig(PipelineConfig):
     refiner_dit_config: Magi2RefinerConfig = field(default_factory=Magi2RefinerConfig)
     refiner_flow_shift: float = Magi2PipelineConfig.refiner_flow_shift
     refiner_renoise_index: int = Magi2PipelineConfig.refiner_renoise_index
+    npu_shard_text: bool = True
     dit_precision: str = "bf16"
     vae_config: Magi2VideoVAEConfig = field(default_factory=Magi2VideoVAEConfig)
     audio_vae_precision: str = "fp32"

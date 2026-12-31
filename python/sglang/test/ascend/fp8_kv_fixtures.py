@@ -94,7 +94,7 @@ def fp8_kv_manager(*, page_size=4, resident_rows=4, query_heads=1):
     ]
     host_pool = SimpleNamespace(buffers=(layers,), rank=1, publish=Mock())
     kernels = {
-        "sgl_kernel_npu.sparsity_driven_kv_offload": SimpleNamespace(
+        "sgl_kernel_npu.operators.mem_cache": SimpleNamespace(
             unidex_copy_inplace=Mock()
         ),
         "sgl_kernel_npu.operators.indexer.fused_prepare_lim_metadata": SimpleNamespace(
@@ -102,7 +102,7 @@ def fp8_kv_manager(*, page_size=4, resident_rows=4, query_heads=1):
         ),
     }
     real_unidex_copy_inplace = getattr(
-        sys.modules.get("sgl_kernel_npu.sparsity_driven_kv_offload"),
+        sys.modules.get("sgl_kernel_npu.operators.mem_cache"),
         "unidex_copy_inplace",
         None,
     )
@@ -124,7 +124,7 @@ def fp8_kv_manager(*, page_size=4, resident_rows=4, query_heads=1):
         if not fused_manager_was_loaded:
             fused_manager.unidex_copy_inplace = fallback
         unidex_copy_inplace = kernels[
-            "sgl_kernel_npu.sparsity_driven_kv_offload"
+            "sgl_kernel_npu.operators.mem_cache"
         ].unidex_copy_inplace
         with (
             patch.object(
