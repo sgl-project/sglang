@@ -23,15 +23,10 @@ unused_qualifications = "warn"
 
 [dependencies]
 # Pin Dynamo versions and commit Cargo.lock so builds are reproducible.
-dynamo-tokenizers = "=4.3.1"
-# Renders the model's chat template (HF Jinja, or Dynamo's built-in encoder for
-# template-less models like DeepSeek-V4) so cache-aware routing hashes the same
-# tokens the engine caches.
-dynamo-renderer = "=10.4.3"
-# `OAIChatLikeRequest` speaks minijinja values.
-minijinja = "2.24"
-# SGLang chat rendering shared with the Rust server; DeepSeek-V4 renders through it.
-sglang-processor = { path = "../rust/sglang-processor", default-features = false, features = ["render", "openai"] }
+dynamo-tokenizers = { version = "=5.1.1", default-features = false, features = ["fastokens", "baseten"] }
+# SGLang chat rendering shared with the Rust server; DeepSeek-V4, GLM-5.3, Kimi-K3,
+# MiniMax-M3, Qwen3.8, StepFun, and HF Jinja templates render through it.
+sglang-processor = { path = "../rust/sglang-processor", default-features = false, features = ["render", "openai", "tokenizer"] }
 
 # Async runtime + http
 tokio = { version = "1.42", features = ["full"] }
@@ -76,11 +71,28 @@ thiserror = "2"
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# Distributed tracing: an `OpenTelemetry` span exporter for the `tracing`
+# spans the router already emits, over OTLP gRPC or OTLP/HTTP. Kept opt-in
+# (`--enable-trace`); nothing is initialized or exported without it.
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "rt-tokio"] }
+# Both transports reuse what the router already links: tonic for gRPC, and for
+# OTLP/HTTP the reqwest client below, which is why no built-in HTTP client
+# feature is enabled (it would bring a second reqwest). An `https://` endpoint
+# is TLS on either transport: gRPC through `tls-ring` with webpki roots, HTTP
+# through reqwest's `rustls-tls`.
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "http-proto", "trace", "tls-ring", "tls-webpki-roots"] }
+opentelemetry-http = { version = "0.33.1", default-features = false }
+# `opentelemetry_http::HttpClient`, which the OTLP/HTTP client below implements, is an `async` trait.
+async-trait = "0.1"
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
 futures = "0.3"
 bytes = "1"
 # Gzips the /internal/kv_snapshot body once per build and inflates a peer's (see `fetch_body` in state/kv_events/bootstrap/fetch.rs).
 base64 = "0.22"
 flate2 = "1"
+ipnet = "2"
+memchr = "2"
 rand = "0.8"
 tokio-stream = { version = "0.1", features = ["net"] }
 dashmap = "6"
@@ -133,9 +145,11 @@ serde_json = "1"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1.42", features = ["test-util"] }
-# The hand-rolled mock engine in tests/proxy/grpc_routing.rs.
+# The hand-rolled mock engine in tests/proxy/common/grpc_engine.rs.
 prost = "0.14"
 tonic-prost = "0.14.6"
+# The mock OTLP collector in tests/tracing_support/mod.rs, which decodes what the router exports.
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "trace"] }
 # Low-level msgpack encoder used to hand-construct wire bytes in
 # kv_events golden-bytes tests (decode-only path uses rmp-serde).
 rmp = "0.8"

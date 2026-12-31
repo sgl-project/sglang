@@ -138,13 +138,25 @@ class ViduS3PipelineConfig(PipelineConfig):
             dit_weight_gb=16,
             # One active DiT and the VAE peaked at 26.5 GiB on a single 5090.
             keep_resident_min_available_gb=28,
+            dit_layerwise_fallback_on_overflow=True,
             auto_auxiliary_layerwise_offload=False,
             auto_enable_cfg_parallel=False,
             supports_cfg_parallel=False,
         )
 
+    def serves_realtime(self) -> bool:
+        return self.task_type == ModelTaskType.S2V
+
     def extra_dit_components(self, server_args):
         return ("transformer_2",)
+
+    def resident_component_gb(self, server_args):
+        if not fold_text_encoder(server_args):
+            # the loader keeps an unfolded T5Gemma on the CPU
+            return {"text_encoder": 0.0}
+        # bf16 T5Gemma-9B encoder: folding splits its 15.5 GiB of projections,
+        # and every GPU keeps the 1.71 GiB embedding whole
+        return {"text_encoder": 1.71 + 15.5 / server_args.num_gpus}
 
     def supports_disaggregation(self):
         return False

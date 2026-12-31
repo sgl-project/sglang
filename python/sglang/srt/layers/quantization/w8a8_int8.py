@@ -24,7 +24,7 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.compressed_tensors.utils import should_ignore_layer
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.layers.quantization.utils import register_w8a8_moe_weights
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
@@ -103,6 +103,32 @@ class W8A8Int8Config(QuantizationConfig):
     def from_config(cls, config: Dict[str, Any]) -> W8A8Int8Config:
         return cls(config)
 
+    def can_fuse_shared_expert(self) -> bool:
+        if not _is_sail or not self.ignore:
+            return True
+        from sglang.srt.runtime_context import process_model_config
+
+        # NextN can have its own exclusions beyond the last target layer.
+        config = process_model_config().hf_text_config
+        depth = config.num_hidden_layers + (
+            getattr(config, "num_nextn_predict_layers", None) or 0
+        )
+        return not any(
+            should_ignore_layer(
+                f"model.layers.{i}.mlp.shared_experts{suffix}", ignore=self.ignore
+            )
+            for i in range(depth)
+            for suffix in ("", ".gate_proj", ".up_proj", ".gate_up_proj", ".down_proj")
+        )
+
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper):
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+                remap_exclusions,
+            )
+
+            remap_exclusions(self, hf_to_sglang_mapper)
+
     def get_quant_method(
         self,
         layer: torch.nn.Module,
@@ -118,6 +144,12 @@ class W8A8Int8Config(QuantizationConfig):
         if isinstance(layer, LinearBase):
             return W8A8Int8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
+            if _is_sail:
+                from sglang.srt.hardware_backend.sail.quantization.moe import (
+                    make_int8_moe_method,
+                )
+
+                return make_int8_moe_method(self)
             return W8A8Int8MoEMethod(self)
         return None
 
@@ -247,58 +279,15 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
-
         # WEIGHTS
-        w13_weight = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                2 * intermediate_size_per_partition,
-                hidden_size,
-                dtype=torch.int8,
-            ),
-            requires_grad=False,
+        register_w8a8_moe_weights(
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            torch.int8,
+            extra_weight_attrs,
         )
-        layer.register_parameter("w13_weight", w13_weight)
-        set_weight_attrs(w13_weight, extra_weight_attrs)
-
-        w2_weight = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                hidden_size,
-                intermediate_size_per_partition,
-                dtype=torch.int8,
-            ),
-            requires_grad=False,
-        )
-        layer.register_parameter("w2_weight", w2_weight)
-        set_weight_attrs(w2_weight, extra_weight_attrs)
-
-        w13_weight_scale = torch.nn.Parameter(
-            torch.ones(
-                num_experts, 2 * intermediate_size_per_partition, 1, dtype=torch.float32
-            ),
-            requires_grad=False,
-        )
-        w2_weight_scale = torch.nn.Parameter(
-            torch.ones(num_experts, hidden_size, 1, dtype=torch.float32),
-            requires_grad=False,
-        )
-        layer.register_parameter("w13_weight_scale", w13_weight_scale)
-        layer.register_parameter("w2_weight_scale", w2_weight_scale)
-
-        extra_weight_attrs.update(
-            {"quant_method": FusedMoeWeightScaleSupported.CHANNEL.value}
-        )
-
-        set_weight_attrs(w13_weight_scale, extra_weight_attrs)
-        set_weight_attrs(w2_weight_scale, extra_weight_attrs)
-
-        w13_input_scale = None
-        layer.register_parameter("w13_input_scale", w13_input_scale)
-
-        w2_input_scale = None
-        layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu_amx_available:

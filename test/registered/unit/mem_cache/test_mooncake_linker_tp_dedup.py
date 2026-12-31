@@ -283,6 +283,7 @@ class TestStorageSharing(CustomTestCase):
             rows_are_pages=True,
         )
         store = SimpleNamespace(
+            linker_pool_suffixes=None,
             unified_suffixes=None,
             registered_pools={PoolName.KV: entry},
             pool_suffixes={},
@@ -312,6 +313,7 @@ class TestStorageSharing(CustomTestCase):
             )
             group = _build_dsa_device_pool_group(pool, 2)
             store = SimpleNamespace(
+                linker_pool_suffixes=None,
                 unified_suffixes=None,
                 registered_pools=group.entry_map,
                 pool_suffixes={},
@@ -333,30 +335,58 @@ class TestStorageSharing(CustomTestCase):
 
     def test_pp_probe_includes_the_last_stages_draft_pool(self):
         """The final stage may be the only stage that loads a draft sidecar."""
-        linker = object.__new__(MooncakeDirectLinker)
-        linker.pp_rank = 0
-        linker.stats = {"lookup": 0}
         kv = PoolName.KV
         draft = PoolName.DRAFT
-        linker.pp_stage_suffixes = [
-            {kv: (kv, "pp0_target")},
-            {kv: (kv, "pp1_target"), draft: (kv, "pp1_draft_v2")},
-        ]
-        linker.pool_group = SimpleNamespace(
-            resolve_transfers=lambda transfers: transfers
+        entry = DevicePoolEntry(
+            name=kv,
+            indices_from_pool=kv,
+            device_pool=None,
+            components=[[torch.zeros((4, 8), dtype=torch.uint8)]],
+            layer_mapping={0: 0},
+            page_size=2,
+            rows_are_pages=True,
         )
-        store = linker.storage = object.__new__(MooncakeStore)
-        store.unified_suffixes = store.config_prefix = None
-        store.registered_pools = {kv: object.__new__(DevicePoolEntry)}
         stored = {f"p{i}_pp{stage}_target_k" for stage in (0, 1) for i in (0, 1)}
         stored.update({"p0_pp1_draft_v1_draft", "p1_pp1_draft_v1_draft"})
-        store._batch_exist = lambda keys: [int(key in stored) for key in keys]
+        store = SimpleNamespace(
+            linker_pool_suffixes=None,
+            unified_suffixes=None,
+            config_prefix=None,
+            registered_pools={kv: entry},
+            _batch_exist=lambda keys: [int(key in stored) for key in keys],
+            _tag_keys=lambda keys: list(keys),
+        )
+        store._get_hybrid_page_component_keys = (
+            lambda page_keys, transfer, pool_suffix=None: (
+                MooncakeStore._get_hybrid_page_component_keys(
+                    store, page_keys, transfer, pool_suffix
+                )
+            )
+        )
+        linker = SimpleNamespace(
+            pp_rank=0,
+            stats={"lookup": 0},
+            pp_stage_suffixes=[
+                {kv: (kv, "pp0_target")},
+                {kv: (kv, "pp1_target"), draft: (kv, "pp1_draft_v2")},
+            ],
+            storage=store,
+        )
+        linker._record_lookup = lambda rid, restorable: (
+            MooncakeDirectLinker._record_lookup(linker, rid, restorable)
+        )
         transfers = [PoolTransfer(name=kv, keys=["p0", "p1"])]
-        self.assertEqual(linker.lookup("rid", transfers), [])
+        self.assertEqual(
+            MooncakeDirectLinker.lookup_many(linker, [("rid", transfers)])[0], []
+        )
         stored.add("p0_pp1_draft_v2_draft")
-        self.assertEqual(linker.lookup("rid", transfers), [1])
+        self.assertEqual(
+            MooncakeDirectLinker.lookup_many(linker, [("rid", transfers)])[0], [1]
+        )
         stored.add("p1_pp1_draft_v2_draft")
-        self.assertEqual(linker.lookup("rid", transfers), [1, 2])
+        self.assertEqual(
+            MooncakeDirectLinker.lookup_many(linker, [("rid", transfers)])[0], [1, 2]
+        )
 
     def test_non_owner_rank_offloads_nothing(self):
         _, offload, _ = _sharing(tp_rank=3, tp_size=8, offload_owner=False)

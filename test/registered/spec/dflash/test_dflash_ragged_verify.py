@@ -8,6 +8,7 @@ import unittest
 import torch
 
 from sglang.srt.managers import overlap_utils
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import dflash_worker_v2 as worker_mod
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -37,6 +38,7 @@ def _selector_accept(candidates, target_tokens, cutoff_verify_lens):
         _block_verification=False,
         _tp_sync=types.SimpleNamespace(sync=lambda site, tensor: tensor),
         _use_triton_accept_bonus=False,
+        _split_accept_group=None,
         block_size=block,
     )
     worker._selector_sampling_accept = types.MethodType(
@@ -107,7 +109,8 @@ class TestDFlashRaggedVerify(CustomTestCase):
             relay.issue_ring_copy(stream=side, publish_ready=ready)
 
         batch = types.SimpleNamespace(
-            spec_info=types.SimpleNamespace(future_indices=torch.tensor([0])),
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=indices,
             req_pool_indices_cpu=torch.tensor([1, 2]),
         )
         # The copy of the first step is still queued: resolving waits for it
