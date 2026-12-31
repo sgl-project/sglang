@@ -1945,7 +1945,7 @@ class LogitsProcessor(nn.Module):
                 device=local.device,
             )
             group.all_gather_into_tensor(gathered.view(-1, 2), local)
-        if is_hip():
+        if gathered.is_cuda and gathered.is_contiguous():
             return merge_row_argmax_shards(gathered)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
@@ -1958,7 +1958,11 @@ class LogitsProcessor(nn.Module):
         col_offset = group.rank_in_group * shard_width
         valid_width = self._shard_valid_width(col_offset, shard_width)
         return softcap_row_argmax(
-            logits, self.final_logit_softcapping, valid_width, col_offset
+            logits,
+            self.final_logit_softcapping,
+            valid_width,
+            col_offset,
+            split_rows=logits.is_cuda and not is_hip() and valid_width > 4096,
         )
 
     def _gather_softcap_fused(
