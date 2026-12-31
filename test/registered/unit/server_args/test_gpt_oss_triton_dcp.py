@@ -62,22 +62,21 @@ def _resolve_gpt_oss(*, dcp_size, prefill, decode):
     )
     platform = SimpleNamespace(is_npu=False, is_xpu=False, is_cuda=True, is_hip=False)
     server_args = SimpleNamespace(_resolved_overrides=[])
-    with patch.object(model_hook, "resolving_view", return_value=cfg), patch.object(
-        model_hook, "model_config_of", return_value=model_config
-    ), patch.object(model_hook, "get_platform", return_value=platform), patch.object(
-        model_hook, "attention_backends_of", return_value=(prefill, decode)
-    ), patch.object(
-        model_hook, "parse_connector_type", return_value=object()
-    ), patch.object(
-        model_hook, "is_nemotron_decision", return_value=False
-    ), patch.object(
-        model_hook, "collect_model_override_declarations", return_value=[]
-    ), patch.object(
-        model_hook, "validate_declarations", return_value=None
-    ), patch.object(
-        model_hook, "declare_resolution", return_value=None
-    ), patch.object(
-        model_hook, "run_post_process_pass", return_value=None
+    with (
+        patch.object(model_hook, "resolving_view", return_value=cfg),
+        patch.object(model_hook, "model_config_of", return_value=model_config),
+        patch.object(model_hook, "get_platform", return_value=platform),
+        patch.object(
+            model_hook, "attention_backends_of", return_value=(prefill, decode)
+        ),
+        patch.object(model_hook, "parse_connector_type", return_value=object()),
+        patch.object(model_hook, "is_nemotron_decision", return_value=False),
+        patch.object(
+            model_hook, "collect_model_override_declarations", return_value=[]
+        ),
+        patch.object(model_hook, "validate_declarations", return_value=None),
+        patch.object(model_hook, "declare_resolution", return_value=None),
+        patch.object(model_hook, "run_post_process_pass", return_value=None),
     ):
         model_hook.handle_model_specific_adjustments(server_args)
 
