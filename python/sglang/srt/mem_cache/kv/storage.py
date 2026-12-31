@@ -829,6 +829,14 @@ class KVStorage:
         """The key PD peers tell entries of one state type apart by."""
         return entry.key
 
+    def entry_page_scope(self, entry: WireEntry) -> Optional[str]:
+        """Local page-selection rule for a transfer entry, or None."""
+        return None
+
+    def entry_page_sub_pool(self, entry: WireEntry) -> Optional[str]:
+        """Local window sub-pool identity for a page-scoped entry, or None."""
+        return None
+
     def host_pool_name(self, sub_pool: str) -> str:
         """The host pool a sub-pool's rows back up to and load from."""
         return self._plan.sub_pool(sub_pool).external.host_pool
@@ -1100,6 +1108,7 @@ class KVStorage:
         reads them, before its first wait, so nothing else pays a device
         read for them."""
         release = ReceiveHold()
+        self.end_receive_hold(req)
         self._receive_holds[_lifetime(req)] = (req, release)
         # One copy of the rows, which every member band's record shares.
         tokens = self.requests.req_to_token[
@@ -1185,17 +1194,22 @@ class KVStorage:
         runs on."""
         state = None
         if self._allocator.mamba_allocator is not None and not state_writes_unknown:
-            written = [self.requests.get_mamba_indices(req_pool_indices)]
-            written += [slots for slots in state_slots if slots is not None]
-            pieces = [slots.reshape(-1).to(torch.int64) for slots in written]
-            # The table gather is a fresh tensor, and so is a cat: the state
-            # band's ledger keeps it without a copy of its own.
-            state = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+            # The gather owns its storage. Keep native int32 working slots
+            # until translation and only concatenate on steps with extra writes.
+            state = self.requests.get_mamba_indices(req_pool_indices)
+            if state_slots:
+                extra = [
+                    slots.reshape(-1) for slots in state_slots if slots is not None
+                ]
+                if extra:
+                    state = torch.cat([state.reshape(-1), *extra])
         self._allocator.set_inflight_forward(
             forward_done,
             written_tokens,
             state,
-            request_rows=req_pool_indices.reshape(-1).to(torch.int64),
+            request_rows=req_pool_indices.reshape(-1).to(torch.int64)
+            if self._allocator.request_allocators
+            else None,
             token_writes_unknown=token_writes_unknown,
             state_writes_unknown=state_writes_unknown,
             state_slots_owned=True,

@@ -6,14 +6,17 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.dspark import dspark_accept
+from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia import dspark_binding
 from sglang.srt.layers import logits_processor as logits_processor_mod
-from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.speculative.dspark_components import dspark_verify
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     DsparkDraftSampler,
     make_draft_sampler_buffers,
 )
+from sglang.srt.speculative.dspark_components.dspark_vp_shard import DsparkVpShard
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -88,6 +91,65 @@ class TestDraftSamplerBuffers(CustomTestCase):
                     self.assertRaisesRegex(AssertionError, error),
                 ):
                     build(candidate)
+
+
+class TestPluginDraftSampler(CustomTestCase):
+    def test_runs_on_tp_shards_but_not_on_vp_shards(self):
+        """A plugin's draft sampler drafts from this TP rank's shard of the step
+        logits. A vocab-parallel head's shard belongs to another group, so that
+        draft stays on SGLang's own Markov block."""
+        width = VOCAB // 2
+        tokens = torch.arange(BS * GAMMA).view(BS, GAMMA)
+
+        def factory(*, step_logits, max_bs, **_):
+            self.assertEqual(step_logits.shape, (BS, GAMMA, width))
+            return lambda bs: lambda hidden, anchor: (tokens[:bs], None)
+
+        model = SimpleNamespace(
+            markov_head=SimpleNamespace(
+                vocab_shard=SimpleNamespace(width=width),
+                step_logits_dtype=lambda dtype: dtype,
+            ),
+            lm_head=SimpleNamespace(
+                org_vocab_size=VOCAB, num_embeddings_per_partition=width
+            ),
+            sample_from_anchor=False,
+            confidence_head=None,
+            _megakernel=SimpleNamespace(built=SimpleNamespace(draft_sampler=factory)),
+        )
+
+        def drafts_with_plugin(vp_shard):
+            with (
+                mock.patch.object(DsparkVpShard, "for_head", return_value=vp_shard),
+                mock.patch.object(
+                    dspark_binding,
+                    "get_dp_tp_group",
+                    return_value=SimpleNamespace(world_size=1),
+                ),
+            ):
+                sampler = DsparkDraftSampler(
+                    model=model,
+                    gamma=GAMMA,
+                    max_bs=BS,
+                    device="cpu",
+                    noise=None,
+                    tp_sync=None,
+                    greedy_draft=False,
+                    sampling_params_table=None,
+                    sharded_accept=True,
+                )
+            stock = object()
+            drafted = sampler._draft_strategy.run(
+                model_hidden=None,
+                sample_hidden=None,
+                anchor_tokens=torch.zeros(BS, dtype=torch.int64),
+                batch_size=BS,
+                stock=lambda *args, **kwargs: stock,
+            )
+            return drafted is not stock and torch.equal(drafted[0], tokens)
+
+        self.assertTrue(drafts_with_plugin(None))
+        self.assertFalse(drafts_with_plugin(SimpleNamespace(spans_replicas=False)))
 
 
 class TestGreedyDraftAccept(CustomTestCase):
@@ -206,6 +268,111 @@ class TestAcceptSamplingPrimitives(CustomTestCase):
         self.assertTrue(torch.equal(seen["u_final"], u_final))
         self.assertTrue(torch.equal(after_next, expected_next))
         torch.testing.assert_close(seen["target_probs"], expected_probs)
+
+    def test_caller_uniforms_and_target_probs_contract(self):
+        def cpu_chain_sample(**kw):
+            u = kw["uniform_samples"]
+            u_final = kw["uniform_samples_for_final_sampling"]
+            cands, p, q = kw["candidates"], kw["target_probs"], kw["draft_probs"]
+            self.assertTrue(u.is_contiguous() and u_final.is_contiguous())
+            for r in range(cands.shape[0]):
+                acc = cands.shape[1] - 1
+                dist = p[r, acc]
+                for s in range(acc):
+                    tok = int(cands[r, s + 1])
+                    if float(u[r, s] * q[r, s, tok]) > float(p[r, s, tok]):
+                        acc, dist = s, (p[r, s] - q[r, s]).clamp_min(0.0)
+                        break
+                cdf = (dist / dist.sum()).cumsum(-1)
+                kw["accept_index"][r, : acc + 1] = kw["retrive_index"][r, : acc + 1]
+                kw["accept_token_num"][r] = acc
+                kw["predicts"][kw["accept_index"][r, acc]] = min(
+                    int(torch.searchsorted(cdf, u_final[r])), cdf.numel() - 1
+                )
+
+        bs, gamma, vocab = 3, 2, 4
+        width = gamma + 1
+        target_probs = torch.tensor(
+            [[[0.0, 0.4, 0.2, 0.4], [0.0, 0.2, 0.4, 0.4], [0.25] * 4]] * bs
+        )
+        # Combined (bs, gamma + 1) draw buffer: u[:, -1] is non-contiguous (stride 3).
+        u = torch.tensor([[0.9, 0.1, 0.1], [0.1, 0.9, 0.9], [0.1, 0.1, 0.6]])
+        self.assertFalse(u[:, -1].is_contiguous())
+        base = dict(
+            candidates=torch.tensor([[0, 1, 2]] * bs, dtype=torch.int64),
+            draft_probs=torch.tensor(
+                [[[0.2, 0.8, 0.0, 0.0], [0.2, 0.0, 0.8, 0.0]]] * bs
+            ),
+            draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+            gamma=gamma,
+            verify_num_draft_tokens=width,
+        )
+        top_p_info = SamplingBatchInfo(
+            vocab_size=vocab,
+            temperatures=torch.ones((bs, 1)),
+            top_ps=torch.full((bs,), 0.9),
+            facts=SamplingFacts(need_top_p=True),
+        )
+        zero_logits = torch.zeros((bs * width, vocab))
+
+        def execute(**extra):
+            return dspark_accept.AcceptSampling.execute(
+                **{
+                    **base,
+                    "target_logits": zero_logits,
+                    "sampling_info": top_p_info,
+                    **extra,
+                }
+            )
+
+        with (
+            envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS.override(0),
+            mock.patch.object(
+                dspark_accept, "chain_speculative_sampling_triton", cpu_chain_sample
+            ),
+        ):
+            for probs_arg, group in (
+                (target_probs, SimpleNamespace(world_size=2)),
+                (target_probs.view(bs * width, vocab), None),
+            ):
+                got = execute(
+                    split_group=group,
+                    uniform_samples=u[:, :gamma],
+                    uniform_samples_final=u[:, -1],
+                    target_probs=probs_arg,
+                )
+                self.assertEqual(
+                    [t.tolist() for t in got], [[0, 1, 2], [2, 3, 2], [0, 0, 0]]
+                )
+
+            plain = SimpleNamespace(temperatures=torch.ones(bs), facts=SamplingFacts())
+            logits = torch.randn(bs * width, vocab)
+            torch.manual_seed(42)
+            default_out = execute(target_logits=logits, sampling_info=plain)
+            rng_default = torch.rand(1)
+            torch.manual_seed(42)
+            u_draw, u_final_draw = torch.rand((bs, gamma)), torch.rand((bs,))
+            self.assertTrue(torch.equal(rng_default, torch.rand(1)))
+            supplied_out = execute(
+                sampling_info=plain,
+                uniform_samples=u_draw,
+                uniform_samples_final=u_final_draw,
+                target_probs=torch.softmax(logits, dim=-1),
+            )
+            for got_t, want_t in zip(supplied_out, default_out, strict=True):
+                self.assertTrue(torch.equal(got_t, want_t))
+
+        for field, shape in (
+            ("target_probs", (bs, width * 2, vocab // 2)),
+            ("target_probs", (bs * width * 2, vocab // 2)),
+            ("target_probs", (bs * width * vocab,)),
+            ("uniform_samples", (bs, width)),
+            ("uniform_samples", (bs + 1, gamma)),
+            ("uniform_samples_final", (bs, 1)),
+            ("uniform_samples_final", (bs + 1,)),
+        ):
+            with self.assertRaisesRegex(ValueError, f"{field} must have shape"):
+                execute(**{field: torch.zeros(shape)})
 
     def test_softmax_temp_execute_routes_fp32_to_flashinfer_and_bf16_to_triton(self):
         temps = torch.ones(2)

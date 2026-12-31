@@ -83,6 +83,7 @@ def _make_unit_server_args():
     )
     return SimpleNamespace(
         attention_backend=None,
+        component_attention_backends=None,
         attention_backend_config=None,
         comfyui_mode=False,
         disable_autocast=False,
