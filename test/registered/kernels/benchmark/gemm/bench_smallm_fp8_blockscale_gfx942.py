@@ -4,8 +4,8 @@ fused in (`fused`), against the pair it stands in for (`pair`): aiter's 1x128
 activation quant + the CK bpreshuffle GEMM. Both are `aiter_w8a8_block_fp8_linear`,
 with the kernel on and off.
 
-Shapes are the kernel's own (GLM-5.3 at TP8, MiniMax-M3.1-Flash at TP4); M is the rows
-of a decode step. Every timed call reads its own copy of the weight, 1 GiB of copies
+Shapes are the kernel's own (GLM-5.3 at TP8, MiniMax-M3.1-Flash at TP4 and TP8); M is the
+rows of a decode step. Every timed call reads its own copy of the weight, 1 GiB of copies
 a pass, so the weight comes from HBM as it does between decode steps. MI300X keeps
 256 MB of Infinity Cache behind the 4 MB L2 that `marker.do_bench` rotates past, and
 out of that cache the pair runs a tenth faster than it serves.

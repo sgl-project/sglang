@@ -37,6 +37,7 @@ from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.configs.ernie55 import ERNIE5_5_ARCHS
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.configs.ling import LingSparseConfig, resolve_ling_sparse_config
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
 from sglang.srt.configs.nemotron_decision import (
@@ -1498,6 +1499,10 @@ class ModelConfig:
         ]
 
     @cached_property
+    def ling_sparse_config(self) -> Optional[LingSparseConfig]:
+        return resolve_ling_sparse_config(self.hf_config)
+
+    @cached_property
     def bailing_has_linear_layers(self) -> bool:
         # Resolve after target/draft conversion; DP batches reuse this classification.
         config = get_hf_text_config(self.hf_config)
@@ -2211,7 +2216,13 @@ class ModelConfig:
                 for layer_info in quantized_layers.values()
                 if isinstance(layer_info, dict)
             )
-            if has_modelopt_nvfp4_layers:
+            has_only_fp8_layers = bool(quantized_layers) and all(
+                isinstance(layer_info, dict)
+                and layer_info.get("quant_algo", "").upper()
+                in ("FP8", "MXFP8", "FP8_PB_WO", "FP8_BLOCK_SCALES")
+                for layer_info in quantized_layers.values()
+            )
+            if has_modelopt_nvfp4_layers or has_only_fp8_layers:
                 return {"quant_method": "modelopt_mixed", "quant_algo": quant_algo}
             return {"quant_method": "w4afp8", "quant_algo": quant_algo}
         elif quant_algo and ("FP4" in quant_algo or "NVFP4" in quant_algo):
