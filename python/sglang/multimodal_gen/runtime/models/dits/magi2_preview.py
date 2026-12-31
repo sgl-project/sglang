@@ -29,6 +29,10 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
     FlashAttentionImpl,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
+from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+    prepare_magi2_lora_adapter,
+    validate_magi2_non_expert_lora_layers,
+)
 from sglang.multimodal_gen.runtime.layers.utils import direct_register_custom_op
 from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
@@ -103,7 +107,7 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
     # Per block, not the whole stack: fusing the mHC and norm chains is the win, and
     # the expert GEMMs inside stay uncompiled.
     _compile_conditions = [is_block]
-    param_names_mapping: dict = {}
+    param_names_mapping: dict = {r"^block\.layers\.": r"blocks."}
     # Adapters/mHC are fp32 and blocks bf16, so FSDP gathers per-parameter dtypes.
     _fsdp_mixed_dtype_params = True
     layer_names = ["blocks"]
@@ -134,6 +138,15 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.post_adapter = Magi2PostAdapter(arch)
 
         self.__post_init__()
+
+    def validate_lora_layers(self, layer_names: list[str]) -> None:
+        validate_magi2_non_expert_lora_layers(layer_names)
+        super().validate_lora_layers(layer_names)
+
+    def prepare_lora_adapter(
+        self, adapter: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        return prepare_magi2_lora_adapter(self, adapter)
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         """Sink impls hold a dtype-cast copy of the logits, and the rope projection is
