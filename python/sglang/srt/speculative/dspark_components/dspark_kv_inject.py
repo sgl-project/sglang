@@ -19,6 +19,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     compute_position,
     compute_spec_mrope_positions,
 )
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.utils import is_pin_memory_available
 
@@ -141,7 +142,7 @@ class TargetHiddenKvInjector:
         if hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope"):
             if pool.swa_req_ring_size is not None:
                 num_tokens = sum(batch.extend_lens)
-                if positions.is_cuda:
+                if positions.is_cuda and get_platform().is_cuda:
                     swa_loc = build_ring_prefill_swa_loc(
                         req_pool_indices=batch.req_pool_indices.to(
                             device=device, non_blocking=True
