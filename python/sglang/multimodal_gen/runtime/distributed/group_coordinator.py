@@ -492,7 +492,7 @@ class GroupCoordinator:
 
     def all_gather(
         self, input_: torch.Tensor, dim: int = 0, separate_tensors: bool = False
-    ) -> Union[torch.Tensor, List[torch.Tensor]]:
+    ) -> torch.Tensor | list[torch.Tensor]:
         world_size = self.world_size
         # Bypass the function if we are using only 1 GPU.
         if world_size == 1:
@@ -529,6 +529,10 @@ class GroupCoordinator:
             input_ = input_.contiguous()
         all_gather_single(output_tensor, input_, group=self.device_group)
 
+        if separate_tensors:
+            # all_gather_into_tensor packs each rank's input along dimension zero.
+            return list(output_tensor.chunk(world_size, dim=0))
+
         if dim != 0:
             input_size[0] //= world_size
             output_tensor = output_tensor.reshape(
@@ -539,20 +543,9 @@ class GroupCoordinator:
             )
             output_tensor = output_tensor.movedim(0, dim)
 
-        if separate_tensors:
-            tensor_list = [
-                output_tensor.reshape(-1)
-                .narrow(0, input_.numel() * i, input_.numel())
-                .view_as(input_)
-                for i in range(world_size)
-            ]
-            return tensor_list
-        else:
-            input_size = list(input_.size())
-            input_size[dim] = input_size[dim] * world_size
-            # Reshape
-            output_tensor = output_tensor.reshape(input_size)
-            return output_tensor
+        input_size = list(input_.size())
+        input_size[dim] *= world_size
+        return output_tensor.reshape(input_size)
 
     def gather(self, input_: torch.Tensor, dst: int = 0, dim: int = -1) -> torch.Tensor:
         """
