@@ -45,13 +45,14 @@ logger.info(f"PYTHON_FOR_TEST_TOOL: {PYTHON_FOR_TEST_TOOL}")
 DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH = 3600
 MAX_SERVER_KEEP_ALIVE_TIME = 3600
 
-# The modelscope dataset cache under /root/.cache is read-only on the runners,
-# so keep the evalscope dataset cache under /tmp.
-DEFAULT_EVALSCOPE_DATASET_DIR = "/tmp/evalscope_datasets"
-
-# Same for the modelscope hub itself: it writes download lock files under
-# MODELSCOPE_CACHE (<root>/hub/datasets) even when evalscope's dataset_dir moves.
-DEFAULT_MODELSCOPE_CACHE = "/tmp/modelscope"
+# evalscope and modelscope default their dataset caches to
+# /root/.cache/modelscope/hub/datasets, a read-only mount on the runners: a
+# dataset that is not prebuilt there fails with EROFS while writing its download
+# lock. Fall back to /tmp only when that path cannot be written, so a writable
+# cache keeps reusing the prebuilt splits.
+MODELSCOPE_DATASET_CACHE_DIR = "/root/.cache/modelscope/hub/datasets"
+FALLBACK_EVALSCOPE_DATASET_DIR = "/tmp/evalscope_datasets"
+FALLBACK_MODELSCOPE_CACHE = "/tmp/modelscope"
 
 ACCURACY_TOLERANCE = 0.99
 
@@ -227,7 +228,11 @@ def run_evalscope(
     }
     if dataset_args:
         config_dict["dataset_args"] = dataset_args
-    config_dict["dataset_dir"] = dataset_dir or DEFAULT_EVALSCOPE_DATASET_DIR
+    cache_writable = os.access(MODELSCOPE_DATASET_CACHE_DIR, os.W_OK)
+    if dataset_dir:
+        config_dict["dataset_dir"] = dataset_dir
+    elif not cache_writable:
+        config_dict["dataset_dir"] = FALLBACK_EVALSCOPE_DATASET_DIR
 
     config_json = json.dumps(config_dict, ensure_ascii=False, indent=2)
     config_json_escaped = config_json.replace("\\", "\\\\").replace("'''", "\\'\\'\\'")
@@ -255,9 +260,10 @@ def run_evalscope(
     logger.info(f"Command: {cmd}")
 
     env = os.environ.copy()
-    # evalscope's dataset_dir only covers its own cache; the modelscope hub still
-    # writes download lock files under /root/.cache, which is read-only here.
-    env["MODELSCOPE_CACHE"] = DEFAULT_MODELSCOPE_CACHE
+    if not cache_writable:
+        # evalscope's dataset_dir only covers its own cache; the modelscope hub
+        # still writes download lock files under MODELSCOPE_CACHE.
+        env["MODELSCOPE_CACHE"] = FALLBACK_MODELSCOPE_CACHE
 
     process = subprocess.Popen(
         cmd,

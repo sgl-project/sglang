@@ -104,11 +104,10 @@ jobs:
           fi
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
           # TEMP: pull_request runs carry no inputs, so pin the PR rerun to the
-          # GLM-5.3 1P1D 32P DCP and PCP accuracy cases
-          # (nightly-poc-multi-node-specified-tests); every other test job is
-          # disabled in this temporary pipeline.
+          # single-node accuracy suite (nightly-acc-test-2-npu-a3); every other
+          # test job is disabled in this temporary pipeline.
           if [ -z "${JOB_FILTER}" ] && [ "${{ github.event_name }}" = "pull_request" ]; then
-            JOB_FILTER="nightly-poc-multi-node-specified-tests"
+            JOB_FILTER="nightly-acc-test-2-npu-a3"
           fi
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
           # Reject unknown job ids so a typo cannot skip every job while the gate
@@ -349,9 +348,10 @@ jobs:
   # The acc-2 suite is split across 4 parallel partition jobs via the single `partitions` input.
   nightly-acc-test-2-npu-a3:
     name: nightly-acc-test-2-npu-a3
-    # TEMP: disabled in the temporary PR rerun pipeline; restore the job_filter gate below.
+    # TEMP: re-enabled in the temporary PR rerun pipeline to verify the evalscope
+    # cache-path fallback; restore the job_filter gate below.
     # if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-acc-test-2-npu-a3,')) }}
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -411,9 +411,9 @@ jobs:
   # The router the PD tests in nightly-test-4-npu-a3, nightly-poc-multi-node-tests
   # and the nightly-poc-multi-node-accuracy-* jobs launch.
   sgl-router-build-aarch64:
-    # TEMP: re-enabled for the GLM-5.3 1P1D 32P DCP and PCP cases, whose router
-    # node consumes the prebuilt router artifact.
-    if: true
+    # TEMP: disabled in the temporary PR rerun pipeline; only the multi-node PD
+    # jobs consume the prebuilt router artifact and they are all disabled.
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_pr-test-sgl-router-build.yml
     with:
@@ -507,7 +507,9 @@ jobs:
   # the set-image-config rule (gsm8k Mon-Sat, gpqa_diamond on Sunday).
   nightly-poc-multi-node-specified-tests:
     name: multi-node-poc-specified-tests
-    if: true
+    # TEMP: disabled in the temporary PR rerun pipeline; the GLM-5.3 1P1D 32P DCP
+    # and PCP cases already passed with the merged timeout changes.
+    if: false
     needs: [set-image-config, sgl-router-build-aarch64]
     strategy:
       fail-fast: false

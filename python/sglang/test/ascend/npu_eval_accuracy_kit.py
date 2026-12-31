@@ -92,8 +92,8 @@ class NPUGSM8KMixin(GSM8KMixin):
                 limit=limit,
                 eval_batch_size=self.gsm8k_eval_batch_size,
                 generation_config=generation_config,
-                # Keep the default dataset_dir: run_evalscope points it at a
-                # writable /tmp cache because /root/.cache is read-only.
+                # Keep the default dataset_dir: run_evalscope falls back to a
+                # writable /tmp cache only when the modelscope cache is read-only.
             )
             best = max(best, float(metrics.get("accuracy", 0.0)))
             if best >= threshold:
