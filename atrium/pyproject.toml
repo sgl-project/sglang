@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atrium"
+version = "0.2.0"
+description = "KV-cache pool for disaggregated LLM serving: directory service, host daemons and the SGLang adapter"
+requires-python = ">=3.10"
+dependencies = ["numpy", "msgpack", "pyzmq"]
+
+# SGLang loads its plugins by this group: every SGLang process loads atrium's entry, which registers nothing unless
+# ATRIUM_ROLE and a service address are set
+[project.entry-points."sglang.srt.plugins"]
+atrium = "atrium.adapters.sglang.connector:register"
+
+[tool.setuptools.packages.find]
+include = ["atrium*"]
+
+[tool.setuptools.package-data]
+"atrium" = ["_prebuilt/*.so"]
+"atrium.metrics" = ["_granttrace.c", "_granttrace.h"]
+"atrium.mover" = ["_pacer.c", "_epoch.c"]
+"atrium.adapters.sglang" = ["_notify.c", "_earlygrant.h", "_chainpost.h", "_chainpost_api.h", "_grantbind.c", "_tierorder.cpp"]
