@@ -45,6 +45,22 @@ class DsaGraphVariants:
         return DSA_DENSE if batch_max_kv_len <= self.index_topk else DSA_SPARSE
 
 
+VERIFY_UNSPLIT = "verify_unsplit"
+VERIFY_AUTO = "verify_auto"
+
+
+class VerifyKVGraphVariants(msgspec.Struct, frozen=True):
+    capture_labels: ClassVar[tuple[str, str]] = (VERIFY_UNSPLIT, VERIFY_AUTO)
+    max_unsplit_kv: int
+    capture_sizes: frozenset[int]
+
+    def select(self, forward_batch: ForwardBatch) -> str:
+        length = forward_batch.max_seq_len_host
+        if length is not None and 0 < length <= self.max_unsplit_kv:
+            return VERIFY_UNSPLIT
+        return VERIFY_AUTO
+
+
 class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
     """Graphs keyed by the batch's longest request: the first bucket whose limit
     covers it, else the fallback, which must serve any length."""
