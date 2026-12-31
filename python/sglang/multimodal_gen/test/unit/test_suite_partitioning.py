@@ -164,6 +164,7 @@ def test_b200_servers_share_runner_without_sharing_state(
 ):
     monkeypatch.setenv("SUITE", "base-b-diffusion-test-4-gpu-b200")
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("SGLANG_IS_IN_CI", "true")
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,1,2,0")
     monkeypatch.setattr(run_suite.torch.cuda, "device_count", lambda: 4)
@@ -179,13 +180,16 @@ def test_b200_servers_share_runner_without_sharing_state(
 
     calls = {}
     barrier = threading.Barrier(2, timeout=10)
+    disabled_ids = {case.id for case in run_suite.ONE_GPU_B200_CASES if case.disabled}
 
     def record(files, junit_xml_path, env):
         device = env["CUDA_VISIBLE_DEVICES"]
         ids = [node.split("[")[1].rstrip("]") for node in files]
         calls[device] = (ids, env, junit_xml_path)
         barrier.wait()
-        results = dict.fromkeys(ids, "pass")
+        results = {
+            case_id: "skip" if case_id in disabled_ids else "pass" for case_id in ids
+        }
         if failure == "missing" and device == "3":
             results.pop(ids[0])
         return int(failure == "failed" and device == "1"), ids, results

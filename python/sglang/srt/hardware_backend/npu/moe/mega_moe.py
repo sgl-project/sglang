@@ -39,6 +39,7 @@ _COMPACT_INDEX_MIN_SOC_VERSION = 250
 _COMPACT_INDEX_SOC_VERSION_LIMIT = 260
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
+_STATIC_ACTIVE_MASKS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 _MASK_CACHE: dict[tuple[int, torch.device, int, torch.dtype], torch.Tensor] = {}
 _MASK_CACHE_OWNER: Optional[weakref.ReferenceType] = None
 
@@ -663,6 +664,23 @@ def _get_active_mask(
     return mask
 
 
+def _is_npu_stream_capturing(device: torch.device) -> bool:
+    return device.type == "npu" and torch.npu.is_current_stream_capturing()
+
+
+def _get_static_active_mask(
+    mask_rows: int, active_rows: int, device: torch.device
+) -> torch.Tensor:
+    key = (device, mask_rows, active_rows)
+    mask = _STATIC_ACTIVE_MASKS.get(key)
+    if mask is None:
+        mask = torch.zeros(mask_rows, dtype=torch.int8, device=device)
+        mask[:active_rows] = 1
+        if not _is_npu_stream_capturing(device):
+            _STATIC_ACTIVE_MASKS[key] = mask
+    return mask
+
+
 def _prepare_inputs_fast(
     x: torch.Tensor,
     state: _MegaMoEState,
@@ -692,11 +710,12 @@ def _prepare_inputs_fast(
             mask_rows = state.buffer_capacity
         else:
             mask_rows = rows
-        mask = (
-            None
-            if num_token_non_padded is None
-            else _get_active_mask(mask_rows, num_token_non_padded)
-        )
+        if num_token_non_padded is not None:
+            mask = _get_active_mask(mask_rows, num_token_non_padded)
+        elif rows < mask_rows:
+            mask = _get_static_active_mask(mask_rows, rows, x.device)
+        else:
+            mask = None
     return x.contiguous(), ids, weights, mask
 
 
