@@ -58,6 +58,7 @@ from sglang.srt.kv_canary.req_to_expected_token_ids_manager import (
 )
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
+    aiter_megamoe_routes_by_dp_rows,
     dp_slot_in,
     set_dp_buffer_len_from_batch,
     set_is_extend_in_batch,
@@ -74,6 +75,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_memory,
     get_parallel,
+    get_platform,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
@@ -262,21 +264,6 @@ def _maybe_build_forward_token_modalities(
     )
 
 
-def _mega_moe_materializes_idle_rank(batch: ForwardBatch) -> bool:
-    """Whether aiter MegaMoE needs this idle rank to carry a token anyway.
-
-    MegaMoE's dispatch is rank-synchronous: when the batch is globally a
-    prefill, a rank with nothing to do still has to enter the collective, so it
-    runs a fabricated one-token extend instead of sitting the forward out.
-    """
-    return bool(
-        _is_hip
-        and envs.SGLANG_AITER_MEGA_RANK_SYNC.get()
-        and batch.is_extend_in_batch
-        and batch.forward_mode.is_idle()
-    )
-
-
 def _elastic_should_preserve_local_token_counts(
     *,
     model_runner: ModelRunner,
@@ -418,12 +405,18 @@ def prefill_graph_tolerates_sum_len() -> bool:
 
     The graph body is captured with MAX_LEN geometry, so a graph that recorded
     a DP gather/scatter only replays correctly when every rank uses one bucket.
+    So does a graph of aiter MegaMoEv2: it bakes the route of its bucket's rows,
+    and ranks replaying different buckets would enter one call on different
+    routes.
     """
     from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
     from sglang.srt.layers.cp.utils import is_mla_cp_enabled
     from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
-    if not get_moe_a2a_backend().is_megamoe():
+    moe_a2a_backend = get_moe_a2a_backend()
+    if not moe_a2a_backend.is_megamoe():
+        return False
+    if aiter_megamoe_routes_by_dp_rows(moe_a2a_backend):
         return False
     if get_flags().dp.prefill_graph_has_dp_gather:
         return False
@@ -573,6 +566,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # "Borrowed" into a dedicated "Forward-resolved snapshot" group.
     # The original sequence length without being chunked. Qwen-1M related.
     orig_seq_lens: Optional[torch.Tensor] = None
+    # Original prompt lengths for reference SWA. Unlike orig_seq_lens these
+    # exclude generated tokens when a retracted request is prefetched again.
+    reference_lens_cpu: Optional[List[int]] = None
 
     # This iteration's KV ids, translated once per sub-pool (`IterationIds`).
     # Every forward of the iteration holds the same plan; `out_cache_loc` is
@@ -603,6 +599,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
     mamba_cow_src_indices: Optional[torch.Tensor] = None
     mamba_cow_dst_indices: Optional[torch.Tensor] = None
+    mamba_cow_rows: tuple[int, ...] = ()
     mamba_clear_indices: Optional[torch.Tensor] = None
     # recurrent history can survive a zero-length full-attention prefix after eviction
     retained_recurrent_state: Optional[torch.Tensor] = None
@@ -649,9 +646,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For two-batch overlap
     tbo_split_seq_index: Optional[int] = None
-
-    # the decode graph owns input_ids and positions until replay or eager fallback
-    input_ids_from_graph: bool = False
 
     # === Borrowed from ScheduleBatch: host metadata (CPU lists / mirrors) ===
     # Optional seq_lens on cpu (CPU mirror of seq_lens)
@@ -847,6 +841,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For Qwen2-VL
     mrope_positions: torch.Tensor = None
+
+    # Eager draft selection survives registry copies. Other batches leave it unset.
+    _qwen_mtp_last_token_only: Optional[bool] = None
 
     # For two-batch overlap
     tbo_parent_token_range: Optional[Tuple[int, int]] = None
@@ -1079,7 +1076,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         pp_loras: Optional[set[Optional[str]]] = None,
         iteration_ids: Optional[IterationIds] = None,
         write_cols: Optional[Cols] = None,
-        input_ids_from_graph: bool = False,
     ):
         # init_new must not mutate ScheduleBatch; use explicit forward overrides.
         # Speculative forwards share iteration_ids and select their write_cols;
@@ -1109,9 +1105,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             extend_prefix_lens = batch.prefix_lens
             extend_logprob_start_lens = batch.extend_logprob_start_lens
 
-        # ScheduleBatch.sampling_info is already swapped to the forward-only
-        # copy by Scheduler.run_batch under overlap mode (see save/restore
-        # block there). Use it directly.
         seq_lens_cpu = batch.seq_lens_cpu
 
         beam = None
@@ -1181,6 +1174,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 else None
             ),
             orig_seq_lens=batch.orig_seq_lens,
+            reference_lens_cpu=(
+                [len(req.origin_input_ids) for req in batch.reqs]
+                if _is_npu
+                and model_runner.prefill_aware_swa
+                and batch.forward_mode.is_extend_without_speculative()
+                else None
+            ),
             out_cache_loc_dsv4=batch.out_cache_loc_dsv4,
             engram_history=batch.engram_history,
             engram_staged_rows=batch.engram_staged_rows,
@@ -1197,9 +1197,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if batch.mamba_track_seqlens_cpu is not None
                 else None
             ),
-            mamba_cow_src_indices=batch.mamba_cow_src_indices,
-            mamba_cow_dst_indices=batch.mamba_cow_dst_indices,
-            mamba_clear_indices=batch.mamba_clear_indices,
+            mamba_cow_rows=batch.pending_state_init.cow_rows,
+            mamba_cow_src_indices=batch.pending_state_init.cow_sources,
+            mamba_cow_dst_indices=batch.pending_state_init.cow_destinations,
+            mamba_clear_indices=batch.pending_state_init.clear_indices,
             encoder_lens=batch.encoder_lens,
             encoder_out_cache_loc=batch.encoder_out_cache_loc,
             input_embeds=batch.input_embeds,
@@ -1223,7 +1224,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
             tbo_split_seq_index=batch.tbo_split_seq_index,
-            input_ids_from_graph=input_ids_from_graph,
             # Host-side metadata
             top_logprobs_nums=batch.top_logprobs_nums,
             input_candidate_selectors=input_candidate_selectors(batch),
@@ -1268,18 +1268,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         iteration_ids.bind(ret, runner_ids, cols=write_cols)
 
         if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
-            hashed = _hash_rids_to_tensor(
+            ret.rids_int = _hash_rids_to_tensor(
                 rids=[req.rid for req in batch.reqs],
                 device=device,
             )
-            bootstrap_room_ids = _bootstrap_rooms_to_tensor(
+            ret.bootstrap_room_ids_int = _bootstrap_rooms_to_tensor(
                 bootstrap_rooms=[req.bootstrap_room for req in batch.reqs],
                 device=device,
             )
-            batch.sampling_info.rids_int = hashed
-            batch.sampling_info.bootstrap_room_ids_int = bootstrap_room_ids
-            ret.rids_int = hashed
-            ret.bootstrap_room_ids_int = bootstrap_room_ids
 
         if envs.SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT.get():
             ret.req_all_ids_flat, ret.req_all_ids_lens = compute_req_all_ids_info(
@@ -1350,7 +1346,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         # Init position information
         if ret.forward_mode.is_decode() or ret.forward_mode.is_target_verify():
-            if ret.positions is None and not ret.input_ids_from_graph:
+            if ret.positions is None:
                 ret.positions = clamp_position(batch.seq_lens)
         else:
             if isinstance(extend_seq_lens, list):
@@ -1638,8 +1634,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     def mamba_track_aligned_lens(self) -> Optional[torch.Tensor]:
         """Tokens of this extend chunk covered by the tracked mamba state,
-        floored to the mamba_cache_chunk_size boundary the scheduler snapshots at;
-        the +1 that _force_track_h adds cancels under the floor.
+        floored to a cache chunk boundary relative to the prefix. This removes
+        the interior offset added by encode_track_seqlen.
         Every side state snapshotting alongside mamba shares mamba_track_aligned_len.
         None means tracking is skipped for this forward:
         no mask, or a prefill CUDA-graph replay without mamba_track_seqlens.
@@ -1974,6 +1970,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         return positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
 
     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
+        if tensor.shape[0] == size:
+            return tensor
         if value == 0:
             return torch.cat(
                 [tensor, tensor.new_zeros(size - tensor.shape[0], *tensor.shape[1:])],
@@ -2015,11 +2013,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         self._original_batch_size = self.batch_size
         global_num_tokens = list(self.global_num_tokens_cpu)
         dp_real_rows = list(self.global_num_tokens_cpu)
-        # MegaMoEv2 dispatch is rank-synchronous, so an idle rank still carries the
-        # one row _run_mega_routed fabricates for it. HIP-only, False elsewhere.
-        mega_moe_idle_materialize = _mega_moe_materializes_idle_rank(self)
-        if mega_moe_idle_materialize:
-            global_num_tokens = [1] * len(global_num_tokens)
         sync_group_size = len(global_num_tokens)
         attn_tp_size = get_parallel().attn_tp_size
 
@@ -2106,11 +2099,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # Preserve each rank's forward mode on coordinated steps.
             dp_padding_mode = DpPaddingMode.SUM_LEN
         self.dp_padding_mode = dp_padding_mode
-        # Read once here, where dp_padding_mode is final: the idle-row branch
-        # below runs after another arm may have rewritten self.forward_mode.
-        materializes_dummy_extend = mega_moe_idle_materialize or (
-            self.is_extend_in_batch and dp_padding_mode.is_max_len()
-        )
 
         if dp_padding_mode.is_max_len():
             # when DP gather mode is all gather, we will use
@@ -2163,7 +2151,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.forward_mode = ForwardMode.TARGET_VERIFY
                 # Invert the spec_scale_global_num_tokens scaling.
                 bs = self.batch_size = num_tokens // self.spec_info.num_tokens_per_req
-            elif materializes_dummy_extend:
+            elif self.is_extend_in_batch and dp_padding_mode.is_max_len():
                 self._original_forward_mode = self.forward_mode
                 self.forward_mode = ForwardMode.EXTEND
                 # Fabricate a single dummy request covering num_tokens for an
@@ -2295,7 +2283,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.forward_mode.is_idle()
                     or self.forward_mode.is_extend_without_speculative()
                 )
-                late_layout = torch.empty(2 * sync_group_size, dtype=torch.int64)
+                # Attention TP ranks share one request batch and report the same
+                # tail length. The collective still receives every rank's vote.
+                late_layout = torch.empty(
+                    2 * sync_group_size * attn_tp_size, dtype=torch.int64
+                )
                 all_gather_single(
                     late_layout,
                     torch.tensor(
@@ -2303,7 +2295,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     ),
                     group=get_parallel().tp_group.cpu_group,
                 )
-                late_rows, tail_graph_votes = late_layout.view(-1, 2).T.tolist()
+                late_rows, tail_graph_votes = late_layout.view(sync_group_size, -1, 2)[
+                    :, 0
+                ].T.tolist()
                 self.global_late_layer_num_tokens_cpu = late_rows
                 self.global_late_layer_tail_graph_compatible = all(tail_graph_votes)
 
@@ -2439,14 +2433,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         if self.rids_int is not None:
             self.rids_int = self._pad_tensor_to_size(self.rids_int, bs)
-            if self.sampling_info is not None:
-                self.sampling_info.rids_int = self.rids_int
         if self.bootstrap_room_ids_int is not None:
             self.bootstrap_room_ids_int = self._pad_tensor_to_size(
                 self.bootstrap_room_ids_int, bs, value=-1
             )
-            if self.sampling_info is not None:
-                self.sampling_info.bootstrap_room_ids_int = self.bootstrap_room_ids_int
 
         if self.spec_info is not None and self.spec_info.is_draft_input():
             spec_info = self.spec_info
@@ -2632,6 +2622,8 @@ def enable_num_token_non_padded():
         get_parallel().moe_ep_size > 1
         or world_dp_gather_enabled()
         or get_moe_a2a_backend().is_customized()
+        # A replayed SAIL MegaMoE graph can contain padding even at EP=1.
+        or (get_platform().is_sail and get_moe_a2a_backend().is_megamoe())
     ):
         return True
     # DP attention + TP MoE gathers each rank's whole padded chunk into the MoE,

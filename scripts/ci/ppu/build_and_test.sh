@@ -128,18 +128,23 @@ cat "$artifacts/platform-pins-after.txt"
 
 python3 - <<'PY'
 import blake3
+
+# SGLang sets the server's JIT cache paths before FlashInfer picks its workspace.
+from sglang.srt.platforms import current_platform
+from sglang.srt.utils import is_sail
+
 import flashinfer.sampling as sampling
 import flashinfer.topk as topk
+import meteorjson
 import pytest
 import sailify
 import sgl_kernel
 import torch
 import triton_kernels
 from sgl_eval.registry import get
-from sglang.srt.platforms import current_platform
 
 assert torch.cuda.device_count() == 1, "Expected a single visible PPU"
-assert current_platform.is_sail(), "Expected SAIL"
+assert current_platform.is_sail() and is_sail(), "Expected SAIL"
 print(
     "Runtime device:",
     torch.cuda.get_device_name(0),
@@ -151,6 +156,7 @@ print(
     getattr(torch.version, "ppu", None),
 )
 _ = blake3.blake3
+_ = meteorjson.dumps({"ok": True})
 _ = pytest.__version__
 _ = sgl_kernel.common_ops
 assert get("mmlu").name == "mmlu"

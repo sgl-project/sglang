@@ -98,7 +98,7 @@ def _worker() -> int:
         IPC_A2A_MULTI,
         ulysses_pipelined_attention,
     )
-    from sglang.multimodal_gen.runtime.layers.usp import (
+    from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
         _usp_all_to_all_single,
         _usp_input_all_to_all_packed_qkv,
         _usp_output_all_to_all,
@@ -617,17 +617,18 @@ class TestPeerTimeoutMultiGpu(CustomTestCase):
 
 class TestAutoPipelineGroups(CustomTestCase):
     def test_group_counts_at_known_shapes(self):
-        """SM100 (B200, 148 SMs) chooses up to 4 groups with >= 4 heads/group
-        when local_heads >= 8 (MiniMax-H3: (4, 5, 5) at Ulysses 4, (7, 7, 7, 7)
-        at Ulysses 2; Wan 14B: (5, 5) at Ulysses 4, (5, 5, 5, 5) at Ulysses 2)
-        and rescues small/prime counts (7 -> (2, 3, 2) at Ulysses 8; Wan 1.3B
-        3 heads/rank stays sequential). Non-SM100 GPUs (Hopper 132 SMs, SM103)
-        retain up to 7 groups."""
+        """SM100 (B200, 148 SMs) caps at 2 groups for world == 2 when
+        local_heads >= 24 (MiniMax-H3: (14, 14) at Ulysses 2) and otherwise
+        chooses up to 4 groups with >= 4 heads/group when local_heads >= 8
+        (MiniMax-H3: (4, 5, 5) at Ulysses 4; Wan 14B: (5, 5) at Ulysses 4,
+        (5, 5, 5, 5) at Ulysses 2) while rescuing small/prime counts (7 ->
+        (2, 3, 2) at Ulysses 8; Wan 1.3B 3 heads/rank stays sequential).
+        Non-SM100 GPUs (Hopper 132 SMs, SM103) retain up to 7 groups."""
         from sglang.multimodal_gen.runtime.distributed.device_communicators import (
             ipc_a2a_multi,
         )
 
-        def group_sizes(rows, heads, world=4):
+        def group_sizes(rows, heads, world=4, *, min_waves=None):
             plan = ipc_a2a_multi._PipelinePlan(
                 batch=1,
                 s_local=rows // world,
@@ -638,7 +639,9 @@ class TestAutoPipelineGroups(CustomTestCase):
                 world=world,
                 groups=-1,
             )
-            return ipc_a2a_multi._auto_pipeline_group_sizes(plan)
+            if min_waves is None:
+                return ipc_a2a_multi._auto_pipeline_group_sizes(plan)
+            return ipc_a2a_multi._auto_pipeline_group_sizes(plan, min_waves=min_waves)
 
         with mock.patch.object(torch.cuda, "current_device", return_value=0):
             with (
@@ -649,7 +652,7 @@ class TestAutoPipelineGroups(CustomTestCase):
             ):
                 self.assertEqual(group_sizes(33024, 56), (4, 5, 5))
                 self.assertEqual(group_sizes(37120, 56), (4, 5, 5))
-                self.assertEqual(group_sizes(37120, 56, world=2), (7, 7, 7, 7))
+                self.assertEqual(group_sizes(37120, 56, world=2), (14, 14))
                 self.assertEqual(group_sizes(75600, 40, world=4), (5, 5))
                 self.assertEqual(group_sizes(75600, 40, world=2), (5, 5, 5, 5))
                 self.assertEqual(group_sizes(37120, 56, world=8), (2, 3, 2))
@@ -671,6 +674,23 @@ class TestAutoPipelineGroups(CustomTestCase):
                 ),
             ):
                 self.assertEqual(group_sizes(37120, 56, world=8), (1,) * 7)
+            with (
+                mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=188),
+                mock.patch.object(
+                    ipc_a2a_multi, "_device_capability", return_value=(12, 0)
+                ),
+            ):
+                # RTX PRO 6000: MiniMax-H3 TP2xCP2 and Qwen-Image-2.1 SP4.
+                pcie = ipc_a2a_multi._PCIE_MIN_GROUP_WAVES
+                self.assertEqual(group_sizes(4128, 28, world=2), ())
+                self.assertEqual(group_sizes(4128, 28, world=2, min_waves=pcie), (7, 7))
+                self.assertEqual(group_sizes(16448, 28, world=2), (7, 7))
+                self.assertEqual(
+                    group_sizes(16448, 28, world=2, min_waves=pcie), (2,) * 7
+                )
+                self.assertEqual(group_sizes(16384, 32), (4, 4))
+                self.assertEqual(group_sizes(16384, 32, min_waves=pcie), (2,) * 4)
+                self.assertEqual(group_sizes(256, 16, min_waves=pcie), ())
 
 
 class TestPlainExchangeTransport(CustomTestCase):

@@ -14,8 +14,8 @@ ones: no power telemetry, the server and router addresses, and the image.
 The image is the day's sglang CI image (``image`` in the record), not the one
 the row names (``inferencex_image``). A point is comparable with the one
 InferenceX publishes only when the two are the same ROCm and sglang build;
-InferenceX runs some rows on another ROCm (the Qwen3.5 and GLM-5.2 MXFP4 rows on
-rocm720, while the nightly runs rocm10).
+InferenceX runs some rows on another ROCm (the GLM-5.2 MXFP4 row on rocm720, while
+the nightly runs rocm10).
 
 Reports rather than gates: a point fails only when the server, router or client
 fails, including InferenceX's result validation.
@@ -263,7 +263,7 @@ def _router_cli_args(config: dict) -> list:
 # still set. A recipe's own value for the replacement wins.
 _REMOVED_MONOKERNEL_BACKENDS = {
     "amd": "enable-amd-monokernel",
-    "msa": "enable-nvidia-megakernel",
+    "msa": "enable-megakernel",
 }
 
 
@@ -276,6 +276,9 @@ def _migrate_removed_options(args: dict, env: dict) -> None:
     for key in list(args):
         if "_" in key:
             args.setdefault(key.replace("_", "-"), args.pop(key))
+
+    if "enable-nvidia-megakernel" in args:
+        args.setdefault("enable-megakernel", args.pop("enable-nvidia-megakernel"))
 
     backend = args.pop("monokernel-backend", None)
     if backend is not None:

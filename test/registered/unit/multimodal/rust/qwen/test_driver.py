@@ -11,13 +11,9 @@ undecodable image, missing prompt). This pins that contract for each
 rejection class.
 """
 
-import io
 import sys
 import unittest
 from pathlib import Path
-
-import numpy as np
-from PIL import Image
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -38,12 +34,6 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 QWEN_CORE = getattr(load_core(), "qwen_vl", None)
 SPEC = spec_json(PROCESSOR_CONFIGS["qwen2_5_vl"])
 IMAGE_IDS = [7, VISION_START_ID, IMAGE_TOKEN_ID, VISION_END_ID, 8]
-
-
-def gif_bytes():
-    buffer = io.BytesIO()
-    Image.fromarray(np.zeros((16, 16, 3), dtype=np.uint8)).save(buffer, format="GIF")
-    return buffer.getvalue()
 
 
 @unittest.skipUnless(

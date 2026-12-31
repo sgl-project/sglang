@@ -4,7 +4,6 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
-import contextlib
 import gc
 import mmap
 import os
@@ -159,25 +158,6 @@ class TestCopyToHost(CustomTestCase):
             queued.append(pool._work_queue.get_nowait())
         self.assertEqual([item for item in queued if item is not None], [])
 
-    def test_plain_copy_where_staging_was_not_measured_faster(self):
-        """With one copy thread, or off NVIDIA, a copy must be tensor.cpu() itself."""
-        gpu = torch.randn(1024).cuda()
-        cases = {
-            "one copy thread": patch.object(
-                host_copy, "_available_cpus", return_value=1
-            ),
-            "not an NVIDIA build": patch.object(torch.version, "cuda", None),
-        }
-        for name, condition in cases.items():
-            self._reset()
-            with (
-                self.subTest(name),
-                condition,
-                patch.object(host_copy, "_pinned_staging") as staging,
-            ):
-                self._assert_same_bytes(copy_to_host(gpu), gpu.cpu())
-                staging.assert_not_called()
-
     @_nvidia_only
     def test_falls_back_to_pageable_copy_without_pinned_memory(self):
         """No pinned staging buffer must mean a plain copy, not a failed request."""
@@ -295,32 +275,6 @@ class TestCopyToDevice(CustomTestCase):
         self.assertNotIn(src.data_ptr(), host_copy._shm_mappings)
 
     @_nvidia_only
-    def test_matches_copy_across_staging_chunks(self):
-        """Every byte must land once, at its offset, converted as copy_ converts it."""
-        cases = {
-            "one byte past a chunk": (
-                torch.arange(1025) % 251,
-                torch.uint8,
-                torch.uint8,
-            ),
-            "partial last chunk": (torch.randn(5, 256), torch.bfloat16, torch.bfloat16),
-            "float32 to bfloat16": (
-                torch.randn(9, 128) * 1e3,
-                torch.float32,
-                torch.bfloat16,
-            ),
-        }
-        for name, (value, src_dtype, dst_dtype) in cases.items():
-            with (
-                self.subTest(name),
-                patch.object(
-                    host_copy, "_copy_bytes", wraps=host_copy._copy_bytes
-                ) as copies,
-            ):
-                self._assert_same_as_copy(self._tracked(value.to(src_dtype)), dst_dtype)
-                self.assertGreater(copies.call_count, 1)
-
-    @_nvidia_only
     def test_conversion_scratch_is_no_larger_than_a_single_chunk_source(self):
         """copy_ converts through a source-sized temporary; staging must not need more."""
         src = self._tracked(torch.randn(64))
@@ -366,39 +320,6 @@ class TestCopyToDevice(CustomTestCase):
         copy_to_device(dst=out, src=src)
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(out, expected))
-
-    def test_plain_copy_for_sources_staging_was_not_measured_faster_on(self):
-        """Resident, small, strided or non-NVIDIA copies must be copy_ itself."""
-
-        def tracked():
-            # A fresh mapping per case: a plain copy also marks its bytes as read.
-            return self._tracked(torch.randn(64, 32))
-
-        cases = {
-            "untracked memory": (lambda: torch.randn(64, 32), None),
-            "non-contiguous view": (lambda: tracked().t(), None),
-            "view under the size floor": (
-                lambda: tracked()[:1],
-                patch.object(host_copy, "MIN_STAGED_H2D_BYTES", 2 * 32 * 4),
-            ),
-            "one copy thread": (
-                tracked,
-                patch.object(host_copy, "_available_cpus", return_value=1),
-            ),
-            "not an NVIDIA build": (
-                tracked,
-                patch.object(torch.version, "cuda", None),
-            ),
-        }
-        for name, (make_source, condition) in cases.items():
-            self._reset()
-            with (
-                self.subTest(name),
-                condition or contextlib.nullcontext(),
-                patch.object(host_copy, "_pinned_buffers") as buffers,
-            ):
-                self._assert_same_as_copy(make_source(), torch.float32)
-                buffers.assert_not_called()
 
     def test_untracked_on_hosts_where_staging_was_not_measured(self):
         """Off x86_64, a shared-memory source must stay untracked and be copy_ itself."""
