@@ -196,6 +196,32 @@ def test_flydsl_decode_matches_fused_front(layers, tokens, case):
 
 
 @_needs_gfx950
+# one token count per weight kernel: front, front with stage 2, wide tokens, wide tokens with stage 2
+@pytest.mark.parametrize("tokens", [1, 4, 8, 16])
+def test_flydsl_decode_weighs_routes_whose_sigmoids_underflow(layers, tokens):
+    """Finite logits far below FP32's exp range keep the expert weights finite, as the fused front does."""
+    from sglang.srt.models.inkling_common import inkling2_moe_aiter
+
+    off, on = layers
+    gate = _gate("mixed", seed=tokens)
+    g = torch.Generator(device="cuda").manual_seed(200 + tokens)
+    # logits near -100: exp(-logit) overflows FP32, every sigmoid is 0 and routes follow the bias
+    logits = -100 - 4 * torch.rand(tokens, GLOBAL_EXPERTS, device="cuda", generator=g)
+    partials = torch.stack([logits, *[torch.zeros_like(logits)] * 4])
+
+    def fixed_partials(x):
+        return partials
+
+    gate.partials = fixed_partials
+    x = torch.randn(tokens, HIDDEN, device="cuda", generator=g).bfloat16()
+    expected = inkling2_moe_aiter.forward_fused_front(off, gate, x, combine=True)
+    out = inkling2_moe_aiter.forward_fused_front(on, gate, x, combine=True)
+    assert torch.isfinite(expected).all()
+    assert torch.isfinite(out).all()
+    assert _rel(out, expected) < REL_BOUND, _rel(out, expected)
+
+
+@_needs_gfx950
 def test_flydsl_decode_replays_in_a_cuda_graph(layers):
     """A decode batch captured after load replays new inputs and routing (x and the router bias rewritten in place)
     as the fused front computes them eagerly."""
