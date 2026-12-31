@@ -147,11 +147,11 @@ def _get_arena_verify_indices_kernel():
             tl.int64
         )
         c_val = t_base + pid_l * t_layer_stride + slot * t_pitch
-        c_out = tl.where(b_mask & (slot >= 0), c_val, -1).to(tl.int32)
+        c_out = tl.where(slot >= 0, c_val, -1).to(tl.int32)
         tl.store(
             committed_out_ptr + pid_l * c_stride + b_offs,
             c_out,
-            mask=b_offs < c_stride,
+            mask=b_mask,
         )
 
         row = tl.load(scratch_rows_ptr + b_offs * sr_stride, mask=b_mask, other=0).to(
@@ -167,14 +167,6 @@ def _get_arena_verify_indices_kernel():
             out_offs = b_offs[:, None] * T + t_offs[None, :]
             tl.store(
                 scratch_out_ptr + pid_l * s_out_stride + out_offs, s_val, mask=t_mask
-            )
-
-        if pid_b == 0:
-            tail_offs = B * T + tl.arange(0, 8)
-            tl.store(
-                scratch_out_ptr + pid_l * s_out_stride + tail_offs,
-                0,
-                mask=tail_offs < s_out_stride,
             )
 
     return triton, _arena_verify_indices_kernel
