@@ -36,22 +36,22 @@ class RankScheduler(Protocol):
     def invalidate_cuda_graph_archive(self) -> None:
         """Mark any saved Foundry CUDA graph archive stale before recapture."""
 
-    def release_cuda_graphs(self) -> None:
-        """Release every captured decode, prefill, and metadata-glue CUDA graph."""
+    @property
+    def stashed_graph_epoch(self) -> str:
+        """Only advertise a slot whose captured addresses are still valid."""
+
+    def matching_graph_epoch(self, signature: bytes) -> str: ...
+    def evict_stashed_cuda_graphs(self) -> None: ...
+    def can_stash_cuda_graphs(self) -> bool: ...
+    def stash_cuda_graphs(self, epoch: str, baseline_sig: bytes) -> None: ...
+    def restore_stashed_cuda_graphs(self, expected_epoch: str) -> bytes: ...
+    def release_cuda_graphs(self, *, evict_stash: bool = True) -> None: ...
 
     def capture_model_signature(self) -> bytes:
-        """Snapshot parameters, buffers, and module attributes across all active
-        model runners (including target and draft runners).
-
-        Reuses ``srt/weight_cache``'s ``nn.Module`` traversal to record
-        weight/buffer storage pointers (e.g. RoPE ``cos_sin_cache``) and
-        module-level attributes without copying device bytes.
-        """
+        """Cover every parameter and buffer, including content, layout and address."""
 
     def verify_model_signature(self, baseline: bytes) -> None:
-        """Raise ``WeightCorruptedError`` if shared weight pointers moved on any
-        active model runner, or ``RuntimeError`` if buffers or lazy module
-        attributes drifted."""
+        """Raise WeightCorruptedError on drift."""
 
     def request_event_loop_reentry(self) -> None:
         """Leave the event loop after this step and enter it again."""
