@@ -107,7 +107,6 @@ from sglang.srt.disaggregation.utils import (
     draft_kv_ring_row_pairs,
     first_kv_item_len,
     is_elided_entry,
-    resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
 )
@@ -1390,11 +1389,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         decode_only_spec_dec = n_dst > n_src
 
         if self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank):
-            dst_indices = resolve_dcp_dst_entry_indices(
-                self.kv_args.kv_layer_ids,
-                layout.kv_layer_ids,
-                n_src,
-                n_dst,
+            # DCP re-splits by context only; the layer mapping is the same as without it.
+            dst_indices = self._build_transfer_dst_indices(
+                layout=layout, n_src=n_src, n_dst=n_dst
             )
             dst_kv_mem_kinds = [layout.kv_mem_kinds[j] for j in dst_indices]
             dst_kv_item_lens = [layout.kv_item_lens[j] for j in dst_indices]
