@@ -473,8 +473,7 @@ struct DFlashSelectWalkKernel {
       tvm::ffi::TensorView tokens,
       tvm::ffi::TensorView candidate_ids,
       tvm::ffi::TensorView q,
-      float output_multiplier,
-      uint32_t shard_width) {
+      float output_multiplier) {
     using namespace host;
     using Trait = device::dflash_select_walk::SelectWalkTrait<K>;
     auto BS = SymbolicSize{"batch_size"};
@@ -524,16 +523,17 @@ struct DFlashSelectWalkKernel {
         .with_dtype<float>()
         .with_device(device_)
         .verify(q);
-    const auto bs = static_cast<uint32_t>(BS.unwrap());
+    const auto bs = BS.unwrap();
+    const auto vocab = V.unwrap();
     const auto& push = *plane.get();
     const auto tp = push.world_size;
-    CHECK_HOST(tp <= device::distributed::kMaxWorldSize) << "select_walk: tp " << tp;
-    const auto required_bytes = static_cast<int64_t>(bs) * kGamma * K * 4;
-    CHECK_HOST(required_bytes <= push.slot_bytes) << required_bytes << " > " << push.slot_bytes;
-    CHECK_HOST(hp.size(0) == bs * kGamma) << "select_walk: hp rows " << hp.size(0);
-    CHECK_HOST(shard_width <= 0xFFFFu && static_cast<int64_t>(shard_width) * tp == V.unwrap())
-        << "select_walk: shard width " << shard_width << " x tp " << tp << " != vocab " << V.unwrap();
+    const auto slot_bytes = push.slot_bytes;
+    CHECK_HOST(tp <= device::distributed::kMaxWorldSize) << tp;
+    CHECK_HOST(bs * kGamma * K * 4 <= slot_bytes) << bs << ' ' << slot_bytes;
+    CHECK_HOST(hp.size(0) == bs * kGamma) << hp.size(0) << ' ' << bs;
+    CHECK_HOST(vocab > 0 && vocab % tp == 0 && vocab / tp <= 0xFFFF) << vocab << ' ' << tp;
     if (bs == 0) return;
+    const auto shard_width = static_cast<uint32_t>(vocab / tp);
     const auto params = device::dflash_select_walk::SelectWalkParams{
         .workspace = push.workspaces[push.rank],
         .counter = push.counter,
@@ -552,9 +552,9 @@ struct DFlashSelectWalkKernel {
         .output_multiplier = output_multiplier,
         .tp_size = tp,
         .shard_width = shard_width,
-        .slot_bytes = static_cast<uint32_t>(push.slot_bytes),
+        .slot_bytes = static_cast<uint32_t>(slot_bytes),
     };
-    LaunchKernel({kGamma, bs}, Trait::kNumThreads, device_.unwrap())
+    LaunchKernel({kGamma, static_cast<uint32_t>(bs)}, Trait::kNumThreads, device_.unwrap())
         .config({.use_pdl = kUsePDL, .cluster_dim = {kGamma}})(kernel, params);
   }
 };
