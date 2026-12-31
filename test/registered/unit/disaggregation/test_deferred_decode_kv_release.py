@@ -24,14 +24,14 @@ import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation import decode as decode_mod
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
-    ABORT_ACK_TAG,
-    AbortNotification,
-    AckTarget,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG
+from sglang.srt.disaggregation.common.messages import AbortNotification, AckTarget
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
 from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -49,7 +49,7 @@ from sglang.test.scheduler_test_utils import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 ABORT_GENERATION = 7
 
@@ -165,12 +165,14 @@ class DeferredAbortNotificationScenarios:
         manager._maybe_ack_drained_abort(self.room)
 
     def _abort_message(self) -> list[bytes]:
-        return AbortNotification(
-            self.room,
-            self.decode_ip,
-            self.decode_port,
-            ABORT_GENERATION,
-        ).to_zmq()
+        return legacy.encode(
+            AbortNotification(
+                self.room,
+                self.decode_ip,
+                self.decode_port,
+                ABORT_GENERATION,
+            )
+        )
 
     def test_deferred_ack_follows_room_status_and_outstanding_transfers(self):
         target = AckTarget(
@@ -240,14 +242,12 @@ class TestCommonAbortAckDispatch(CustomTestCase):
         mgr.clear_deferred_abort_state(103)
         mgr.register_deferred_abort_room(103)
 
-        claimed = mgr.handle_abort_ack_message([ABORT_ACK_TAG, b"103", b"4", b"1"])
+        mgr.on_abort_ack(legacy.parse_abort_ack([ABORT_ACK_TAG, b"103", b"4", b"1"]))
 
-        self.assertTrue(claimed)
         self.assertFalse(mgr.is_abort_release_safe(103, required_acks=1))
 
-        claimed = mgr.handle_abort_ack_message([ABORT_ACK_TAG, b"103", b"4", b"2"])
+        mgr.on_abort_ack(legacy.parse_abort_ack([ABORT_ACK_TAG, b"103", b"4", b"2"]))
 
-        self.assertTrue(claimed)
         self.assertTrue(mgr.is_abort_release_safe(103, required_acks=1))
 
     def _make_notifying_receiver(self, mgr, room, init_time):
@@ -271,7 +271,7 @@ class TestCommonAbortAckDispatch(CustomTestCase):
                 sent.append(
                     (
                         room in mgr._deferred_abort_ack_tracker,
-                        AbortNotification.from_zmq(frames),
+                        legacy.parse_abort(frames),
                     )
                 )
 
@@ -448,8 +448,8 @@ def _make_queue(timeout=30.0, enable_metrics=False):
         q.metadata_buffers.bootstrap_room.__setitem__(idx, 0)
     )
     q.req_to_metadata_buffer_idx_allocator = _FakeIdxAllocator()
+    q.request_retirer = leaving_retirer()
     q.scheduler = SimpleNamespace(
-        request_retirer=leaving_retirer(),
         enable_decode_hicache=False,
         enable_hisparse=False,
         output_streamer=MagicMock(),
@@ -513,7 +513,7 @@ class TestResolveDeferredReleases(CustomTestCase):
         queue._defer_release(entry)
         self.assertEqual(list(queue._deferred_releases.items())[0][-1], 0)
         queue.resolve_deferred_releases()
-        queue.scheduler.request_retirer.release.assert_called_once_with(
+        queue.request_retirer.release.assert_called_once_with(
             entry.req, checkpoint=False
         )
         self.assertEqual(list(queue._deferred_releases.items()), [])
@@ -532,7 +532,7 @@ class TestResolveDeferredReleases(CustomTestCase):
             generations[room] = mgr.register_deferred_abort_room(room)
             move([entry], q.queue)
             q._defer_release(entry)
-        release = q.scheduler.request_retirer.release
+        release = q.request_retirer.release
         with (
             patch("torch.distributed.get_world_size", return_value=2),
             patch("torch.distributed.all_reduce") as reduce,
@@ -566,7 +566,7 @@ class TestResolveDeferredReleases(CustomTestCase):
         ):
             move([dreq], q.queue)
             q._defer_release(dreq)
-            rel = q.scheduler.request_retirer.release
+            rel = q.request_retirer.release
             # Not yet acked -> held, not released.
             q.resolve_deferred_releases()
             rel.assert_not_called()
@@ -606,9 +606,7 @@ class TestResolveDeferredReleases(CustomTestCase):
 
         with patch.object(decode_mod.time, "monotonic", return_value=42.0):
             q.resolve_deferred_releases()
-        q.scheduler.request_retirer.release.assert_called_once_with(
-            dreq.req, checkpoint=False
-        )
+        q.request_retirer.release.assert_called_once_with(dreq.req, checkpoint=False)
 
         self.assertEqual(list(q._deferred_releases.items()), [])
         self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [idx])
@@ -627,7 +625,7 @@ class TestResolveDeferredReleases(CustomTestCase):
         move([(bad, 10.0, float("-inf"), 2, 1)], q._deferred_releases)
         move([(good, 10.0, float("-inf"), 1, 1)], q._deferred_releases)
 
-        retirer = q.scheduler.request_retirer
+        retirer = q.request_retirer
         leave = retirer.release.side_effect
 
         def release(req, *, checkpoint):
@@ -774,7 +772,7 @@ def _make_pop_queue():
 
 def _released(q):
     """The requests the queue released, in order."""
-    return [c.args[0] for c in q.scheduler.request_retirer.release.call_args_list]
+    return [c.args[0] for c in q.request_retirer.release.call_args_list]
 
 
 def _make_failed_req(mgr, room, idx, abort_notified, notifiable=True):
@@ -954,7 +952,7 @@ class TestHiSparseDestinationFollowsTheHold(CustomTestCase):
 
     def _queue(self, mgr, log):
         q = _make_pop_queue()
-        q.scheduler.request_retirer = release_only_retirer(
+        q.request_retirer = release_only_retirer(
             q.tree_cache,
             SimpleNamespace(
                 release_request=lambda req: log.append(("hisparse", req.rid))
@@ -969,7 +967,7 @@ class TestHiSparseDestinationFollowsTheHold(CustomTestCase):
         )
         with (
             patch.object(decode_mod, "prepare_abort", side_effect=abort),
-            patch.object(q.scheduler.request_retirer, "_detach"),
+            patch.object(q.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache", side_effect=release),
         ):
             q.move_transferred(IndexedReqList(ListKind.WAITING))

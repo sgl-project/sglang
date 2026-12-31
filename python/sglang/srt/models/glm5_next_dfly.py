@@ -1,13 +1,14 @@
 """AngelSlim DFly2 draft model for GLM-5.3-Flash."""
 
-from dataclasses import dataclass
 from typing import Iterable
 
+import msgspec
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.attention.dsa.dfly_kv import gather_dfly_kv
+from sglang.srt.configs.model_execution import in_draft_model_scope
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -113,8 +114,7 @@ class _SlotZeroFusion(nn.Module):
         return result
 
 
-@dataclass(frozen=True)
-class GLM53DFlyConfig:
+class GLM53DFlyConfig(msgspec.Struct, frozen=True):
     num_layers: int
     block_size: int
     mask_token_id: int
@@ -129,7 +129,8 @@ class GLM53DFlyConfig:
         layers = tuple(draft["target_kv_layers"])
         correction = draft["hidden_correction"]["attentive"]
         if (
-            not layers
+            int(draft["block_size"]) != 6
+            or not layers
             or len(layers) != config.num_hidden_layers
             or draft.get("mtp_fusion") != "slot0"
             or not draft.get("causal")
@@ -426,6 +427,7 @@ class DFlyGlm53DraftModel(nn.Module):
         best = gathered[..., 0].contiguous().view(torch.float32).argmax(dim=0)
         return gathered[best, torch.arange(len(pair), device=best.device), 1].long()
 
+    @in_draft_model_scope
     def draft_into_verify(
         self,
         input_ids: torch.Tensor,

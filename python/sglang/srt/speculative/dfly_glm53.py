@@ -2,11 +2,11 @@
 
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
-from sglang.srt.layers.moe.utils import draft_model_build_scope
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     build_load_config,
 )
@@ -38,7 +38,7 @@ def load_glm53_dfly_draft(server_args, model_runner) -> DFlyGlm53DraftModel:
         weight_cache_mode="off",
         weight_cache_socket=None,
     )
-    with draft_model_build_scope():
+    with draft_model_scope():
         draft = load_srt_model(
             model_config=draft_config,
             load_config=load_config,

@@ -18,13 +18,47 @@ set -u
 # `uv cache prune --ci` keeps downloaded wheels + sdist archives (no re-download)
 # but drops built wheels, so a later install may recompile source-built packages.
 # Best effort; runs regardless of venv mode; never fails the job.
+#
+# Concurrent jobs on other runners may be using the shared cache. uv's cache
+# lock makes the prune wait for them (bounded by UV_LOCK_TIMEOUT; on timeout we
+# skip). It does not cover the per-runner caches install_sglang keeps next to
+# the shared root, so only this runner's own one is touched, below.
 if command -v uv >/dev/null 2>&1; then
     cache_dir="$(uv cache dir 2>/dev/null || echo "${HOME:-/root}/.cache/uv")"
-    [ -d "$cache_dir" ] || cache_dir=/
-    used="$(df --output=pcent "$cache_dir" 2>/dev/null | tr -dc '0-9')"
+    df_dir="$cache_dir"
+    [ -d "$df_dir" ] || df_dir=/
+    used="$(df --output=pcent "$df_dir" 2>/dev/null | tr -dc '0-9')"
     if [ "${used:-0}" -ge 85 ]; then
         echo "uv cache filesystem at ${used}% — pruning"
-        uv cache prune --ci >/dev/null 2>&1 || true
+        UV_LOCK_TIMEOUT="${UV_LOCK_TIMEOUT:-120}" UV_CACHE_DIR="$cache_dir" \
+            uv cache prune --ci >/dev/null 2>&1 \
+            || echo "uv cache prune skipped for $cache_dir (busy or failed)"
+        prune_runner_cache=1
+    fi
+    # This runner's own install cache: only this runner uses it and its job is
+    # over, so clear it outright. `prune --ci` keeps downloaded wheels, which
+    # pile up across dependency bumps. Also clear it when it outgrows
+    # SGLANG_CI_UV_RUNNER_CACHE_MAX_GB, so it stays bounded on hosts that never
+    # reach disk pressure.
+    runner_cache="${cache_dir}-runners/${RUNNER_NAME:-}"
+    if [ -n "${RUNNER_NAME:-}" ] && [ -d "$runner_cache" ]; then
+        clear_runner_cache="${prune_runner_cache:-0}"
+        # du walks the whole cache, so measure it against the cap at most
+        # once a day rather than at the end of every job.
+        size_stamp="${runner_cache}.size-checked"
+        if [ "$clear_runner_cache" -eq 0 ] \
+            && [ -z "$(find "$size_stamp" -mmin -1440 2>/dev/null)" ]; then
+            touch "$size_stamp"
+            runner_cache_gb="$(du -sxBG "$runner_cache" 2>/dev/null | cut -f1 | tr -dc '0-9')"
+            if [ "${runner_cache_gb:-0}" -gt "${SGLANG_CI_UV_RUNNER_CACHE_MAX_GB:-30}" ]; then
+                clear_runner_cache=1
+            fi
+        fi
+        if [ "$clear_runner_cache" -eq 1 ]; then
+            echo "Clearing this runner's uv cache ${runner_cache}"
+            UV_CACHE_DIR="$runner_cache" uv cache clean >/dev/null 2>&1 \
+                || rm -rf "$runner_cache"
+        fi
     fi
 fi
 

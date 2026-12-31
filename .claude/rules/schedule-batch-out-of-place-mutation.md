@@ -1,6 +1,14 @@
 ---
 paths:
-  - "python/sglang/srt/**/*.py"
+  - "python/sglang/srt/managers/**/*.py"
+  - "python/sglang/srt/speculative/**/*.py"
+  - "python/sglang/srt/disaggregation/**/*.py"
+  - "python/sglang/srt/beam_search/**/*.py"
+  - "python/sglang/srt/dllm/**/*.py"
+  - "python/sglang/srt/model_executor/**/*.py"
+  - "python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py"
+  - "python/sglang/srt/mem_cache/static_kv_storage.py"
+  - "python/sglang/srt/models/unlimited_ocr_v2_support/document_reuse.py"
 ---
 
 # Mutate ScheduleBatch fields out of place

@@ -2,7 +2,7 @@ import unittest
 
 import torch
 
-from sglang.srt.layers.attention.deepseek_v4_backend import LateLayerTail
+from sglang.srt.layers.attention.dsv4.late_layer_tail import LateLayerTail
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.models.deepseek_v4 import (
     _finalize_dspark_aux,
@@ -10,7 +10,7 @@ from sglang.srt.models.deepseek_v4 import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 def _tail(**overrides):

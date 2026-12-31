@@ -1,5 +1,4 @@
-"""load_diff_format: the load-diff format: where the walk looks, storages and views, values
-as data, and the checks a reader runs before it maps anything."""
+"""Test the model walk, storage views, value encoding and preflight checks."""
 
 import collections
 import enum
@@ -7,14 +6,14 @@ import functools
 import types
 import unittest
 
-import blake3
 import msgspec
 import numpy as np
 import torch
 from torch import nn
 
-from sglang.srt.weight_cache import load_diff_format as load_diff
-from sglang.srt.weight_cache.load_diff_format import (
+from sglang.srt.weight_cache.load_diff.format import (
+    FORMAT_VERSION,
+    MAX_DEPTH,
     DecodeContext,
     EncodeContext,
     ModuleLevel,
@@ -27,16 +26,13 @@ from sglang.srt.weight_cache.load_diff_format import (
     encode_value,
     make_view,
     resolve_path,
-    storage_digests,
     structure_digest,
     walk_model,
 )
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-# The GPU digest test compares the BLAKE3 kernel with the host digest.
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
 CPU = torch.device("cpu")
 
@@ -93,15 +89,24 @@ class Model(nn.Module):
 
 
 def walk(model):
-    return walk_model(model, module_level=ModuleLevel(), keep_objects=True)
+    return walk_model(model, module_level=ModuleLevel())
 
 
 class TestWalk(CustomTestCase):
-    def test_reader_stops_where_the_owner_stopped(self):
+    def test_shared_module_keeps_all_names_but_only_one_registration(self):
         owner = walk(Model())
-        reader = walk_model(Model(), boundaries=set(owner.boundaries))
-        self.assertEqual(set(owner.boundaries), set(reader.boundaries))
-        self.assertEqual(set(owner.tensors), set(reader.tensors))
+        self.assertIs(owner.modules["a"], owner.modules["first"])
+        self.assertEqual([name for name, _ in owner.registries], ["", "a", "b"])
+        self.assertIn(("a", ("a", "settings")), owner.boundaries)
+        self.assertNotIn(("a", ("a", "settings"), ("a", "flag")), owner.values)
+
+    def test_ambiguous_module_paths_are_rejected(self):
+        model = nn.Module()
+        model.a = nn.Module()
+        model.a.b = nn.Linear(2, 2)
+        setattr(model, "a.b", nn.Linear(2, 2))
+        with self.assertRaisesRegex(SnapshotError, "duplicate module path"):
+            walk(model)
 
     def test_module_level_state_has_one_level_of_containers(self):
         model = Model()
@@ -308,9 +313,9 @@ class TestValues(CustomTestCase):
 
 def manifest(**overrides):
     m = {
-        "version": load_diff.FORMAT_VERSION,
+        "version": FORMAT_VERSION,
         "structure": [bytes(32), 3, 4],
-        "storages": [[48, "model", bytes(32)]],
+        "storages": [[48, "model"]],
         "tensors": [
             [
                 0,
@@ -343,7 +348,7 @@ class TestValidateManifest(CustomTestCase):
     def test_refuses_bad_ones(self):
         home = ["a", [["p", "weight"]]]
         deep_key = functools.reduce(
-            lambda acc, _: ["tuple", [acc]], range(load_diff.MAX_DEPTH + 2), 0
+            lambda acc, _: ["tuple", [acc]], range(MAX_DEPTH + 2), 0
         )
         bad = {
             "version": manifest(version=99),
@@ -358,9 +363,10 @@ class TestValidateManifest(CustomTestCase):
             "one path twice": manifest(
                 ops=[["set", ["a", [["a", "x"]]], 1], ["del", ["a", [["a", "x"]]]]]
             ),
-            "negative size": manifest(storages=[[-1, "model", bytes(32)]]),
-            "short digest": manifest(storages=[[48, "model", bytes(8)]]),
-            "an extra column": manifest(storages=[[48, "model", bytes(32), 0]]),
+            "negative size": manifest(storages=[[-1, "model"]]),
+            "short structure digest": manifest(structure=[bytes(8), 3, 4]),
+            "old version": manifest(version=1),
+            "an extra column": manifest(storages=[[48, "model", bytes(32)]]),
             "a dtype that is a list": manifest(ops=[["set", ["a", [["a", "x"]]], ["dtype", []]]]),
             "a factory that is a list": manifest(
                 ops=[["set", ["a", [["a", "x"]]], ["ddict", [], []]]]
@@ -389,11 +395,11 @@ class TestValidateManifest(CustomTestCase):
             ),
             "a local with no place": manifest(local=[["int32", [2], "model", []]]),
             "unknown step": manifest(ops=[["del", ["a", [["z", "x"]]]]]),
-            "view past a cpu storage": manifest(storages=[[4, "cpu", bytes(32)]]),
+            "view past a cpu storage": manifest(storages=[[4, "cpu"]]),
             "missing field": {k: v for k, v in manifest().items() if k != "ops"},
             "too deep": manifest(
                 ops=[["set", ["a", [["a", "x"]]], functools.reduce(
-                    lambda acc, _: ["list", [acc]], range(load_diff.MAX_DEPTH + 2), 0)]]
+                    lambda acc, _: ["list", [acc]], range(MAX_DEPTH + 2), 0)]]
             ),
         }  # fmt: skip
         for why, m in bad.items():
@@ -403,6 +409,18 @@ class TestValidateManifest(CustomTestCase):
 
 
 class TestManifestBytes(CustomTestCase):
+    def test_local_wire_layout(self):
+        root = ["uint8", [8], "cpu", [["a", [["a", "workspace"]]]], None]
+        alias = ["uint8", [8], "cpu", [["a", [["a", "offsets"]]]], 0]
+        for local in ([root], [root, alias]):
+            with self.subTest(local=local):
+                data = msgspec.msgpack.encode(manifest(local=local))
+                decoded = decode_manifest(data)
+                self.assertIsNone(decoded.local[0].same_as)
+                if len(local) == 2:
+                    self.assertEqual(decoded.local[1].same_as, 0)
+                self.assertEqual(encode_manifest(decoded), data)
+
     def test_round_trip(self):
         m = manifest(
             ops=[
@@ -431,26 +449,22 @@ class TestManifestBytes(CustomTestCase):
             encode_manifest(manifest(ops=[["set", ["a", [["a", "x"]]], 1 << 70]]))
 
 
-class TestDigests(CustomTestCase):
-    def test_cpu_digest_is_blake3_of_the_bytes(self):
-        data = torch.arange(100, dtype=torch.uint8)
-        empty = torch.empty(0, dtype=torch.uint8)
-        self.assertEqual(
-            storage_digests([data, empty]),
-            [blake3.blake3(bytes(range(100))).digest(), blake3.blake3(b"").digest()],
-        )
-
-
 class TestStructureDigest(CustomTestCase):
     def test_same_construction_same_digest_on_any_device(self):
         with torch.device("meta"):
             on_meta = Model()
-        self.assertEqual(structure_digest(Model()), structure_digest(on_meta))
+        self.assertEqual(
+            structure_digest(walk(Model()).modules),
+            structure_digest(walk(on_meta).modules),
+        )
 
     def test_module_sharing_changes_it(self):
         other = Model()
         other.first = Layer()  # same names and classes, no longer the same module
-        self.assertNotEqual(structure_digest(Model())[0], structure_digest(other)[0])
+        self.assertNotEqual(
+            structure_digest(walk(Model()).modules)[0],
+            structure_digest(walk(other).modules)[0],
+        )
 
 
 if __name__ == "__main__":
