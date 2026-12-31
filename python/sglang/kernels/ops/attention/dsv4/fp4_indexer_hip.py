@@ -654,6 +654,22 @@ def opus_prefill_mqa_logits(
     return logits
 
 
+@functools.lru_cache(maxsize=1)
+def aiter_has_fp4_mqa_logits_gfx942() -> bool:
+    """Whether the installed AITER ships the gfx942 FlyDSL FP4 MQA logits kernels
+    (ROCm/aiter#7017) that aiter_fp4_paged_mqa_logits calls on gfx942."""
+    try:
+        from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_gfx942 import (  # noqa: F401
+            flydsl_pa_mqa_logits_fp4_gfx942,
+        )
+        from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_prefill_gfx942 import (  # noqa: F401
+            flydsl_pa_mqa_logits_fp4_prefill_gfx942,
+        )
+    except Exception:
+        return False
+    return True
+
+
 def aiter_fp4_paged_mqa_logits(
     *,
     q_fp4: torch.Tensor,
