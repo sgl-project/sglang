@@ -331,6 +331,34 @@ def test_chunk_gated_delta_rule(B, T_PER_SEQ, HK, HV, K, V, POOL_SIZE):
         )
 
 
+def test_chunk_gated_delta_rule_strong_decay():
+    """A log decay beyond the float32 exponent range within one chunk gave NaN."""
+    T, H, D = 70, 4, 128
+    q, k, v = (torch.randn((1, T, H, D), dtype=torch.bfloat16) for _ in range(3))
+    g = torch.tensor([-0.1, -3.0, -10.0, -100.0]).expand(1, T, H).contiguous()
+    beta = torch.sigmoid(torch.randn((1, T, H), dtype=torch.bfloat16))
+    state = torch.randn((1, H, D, D), dtype=torch.float32) * 0.1
+    out_ref, state_ref = torch_recurrent_gated_delta_rule(
+        q, k, v, g, beta, state, True, use_qk_l2norm_in_kernel=True
+    )
+    out = torch.ops.sgl_kernel.chunk_gated_delta_rule_cpu(
+        query=q,
+        key=k,
+        value=v,
+        g=g,
+        beta=beta,
+        initial_state=state,
+        output_final_state=True,
+        cu_seqlens=torch.tensor([0, T], dtype=torch.int32),
+        head_first=False,
+        use_qk_l2norm_in_kernel=True,
+        initial_state_indices=torch.tensor([0], dtype=torch.int32),
+    )
+    atol = rtol = precision[out.dtype]
+    torch.testing.assert_close(out, out_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(state, state_ref, atol=atol, rtol=rtol)
+
+
 @pytest.mark.parametrize("dim", [6, 32])
 @pytest.mark.parametrize(
     "A_log_dtype",
