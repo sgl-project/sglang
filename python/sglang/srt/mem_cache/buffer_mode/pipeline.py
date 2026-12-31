@@ -222,17 +222,15 @@ def validate_buffer_only_stack(
     (device-only ring, never offloaded) still has no staging path.
     """
     entry_map = host_pool_group.entry_map
-    if isinstance(host_pool_group.anchor_entry.host_pool, PageInterleaveHostPool):
+    kv_entry = entry_map.get(PoolName.KV)
+    if kv_entry is not None and isinstance(kv_entry.host_pool, PageInterleaveHostPool):
         kv_derived = {
             spec.pool_name
             for spec in sidecar_pool_specs
             if spec.indices_from_pool == PoolName.KV
         }
         unsupported = [
-            entry.name
-            for entry in host_pool_group.entries
-            if entry is not host_pool_group.anchor_entry
-            and entry.name not in kv_derived
+            name for name in entry_map if name != PoolName.KV and name not in kv_derived
         ]
         if unsupported:
             raise ValueError(
