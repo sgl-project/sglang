@@ -17,12 +17,10 @@ import torch
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.role_switch.local import prefill_hooks
+from sglang.srt.disaggregation.role_switch.local.request_list import LocalListKind
 from sglang.srt.disaggregation.role_switch.local.role_switch_admission import (
     _swa_reservation,
     admit_whole_prefill,
-)
-from sglang.srt.disaggregation.role_switch.local.role_switch_dsv4 import (
-    release_drained_carry,
 )
 from sglang.srt.disaggregation.role_switch.local.role_switch_pending import (
     reserve_carry_decode,
@@ -39,7 +37,11 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
 )
-from sglang.srt.managers.scheduler_components.request_list import KeyedReqList, ListKind
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
+)
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
@@ -130,15 +132,18 @@ class _Pool:
                 model_config=SimpleNamespace(spec_hidden_size=8, vocab_size=100)
             ),
         )
-        s.disagg_carry_queue = KeyedReqList(ListKind.PD_HELD)
+        s.disagg_carry_queue = IndexedReqList(LocalListKind.CARRY)
+        s.waiting_queue = IndexedReqList(ListKind.WAITING)
+        s.paused_decode_queue = IndexedReqList(LocalListKind.PAUSED_DECODE)
         s.chunked_req = None
+        self.sent_abort_outputs = []
         s.request_retirer = RequestRetirer(
             tree_cache=self.cache,
             beam_coordinator=SimpleNamespace(retire_group=lambda req: None),
             hisparse_coordinator=None,
             uocr_runtime=None,
             sampling_params_pool=SimpleNamespace(release=lambda req: None),
-            send_abort_output=lambda *args: None,
+            send_abort_output=self.sent_abort_outputs.append,
             stream_output=lambda *args: None,
         )
         self.aborts = []
@@ -149,11 +154,14 @@ class _Pool:
         self.steps = []
         self.carry_tails = {}
         self.tail_identity_checks = 0
+        self.p_to_d_released = 0
 
     def check_carry_tails(self):
         """Eviction/allocation/checkpoint must not recycle any parked tail slot."""
         for req, row, full, swa in self.carry_tails.values():
-            assert req.kv.holds_kv and req.kv.req_pool_idx == row
+            if not req.kv.holds_kv:
+                continue
+            assert req.kv.req_pool_idx == row
             end = len(req.origin_input_ids)
             live_full = self.pool.req_to_token[row, end - self.window : end]
             assert torch.equal(live_full, full)
@@ -299,18 +307,55 @@ class _Pool:
             assert any(r is req for r in adder.can_run_list), req.rid
         return req
 
+    def distribute(self, *, rank=0, width=4):
+        """Run the real P->D owner distribution and replica release on one rank."""
+        from sglang.srt.disaggregation.role_switch.local import (
+            role_switch_dp_distribute as distribute,
+        )
+
+        releases = []
+        original = self.scheduler.request_retirer.release
+
+        def tracked(req, *, checkpoint):
+            releases.append((req.rid, checkpoint))
+            return original(req, checkpoint=checkpoint)
+
+        parallel = SimpleNamespace(attn_dp_size=width, attn_dp_rank=rank, tp_rank=rank)
+        with (
+            patch(
+                "sglang.srt.disaggregation.role_switch.local.role_switch_speculative.validate_carry"
+            ),
+            patch.object(distribute, "_maybe_connect_detok"),
+            patch.object(distribute, "get_parallel", return_value=parallel),
+            patch.object(
+                self.scheduler.request_retirer,
+                "release",
+                side_effect=tracked,
+            ),
+        ):
+            distribute._distribute_and_reinject(self.scheduler)
+        self.p_to_d_released += len(releases)
+        return releases
+
     def close(self, label):
         self.check_carry_tails()
-        held = len(self.scheduler.disagg_carry_queue)
-        release_drained_carry(self.scheduler, "decode")
-        assert len(self.scheduler.disagg_carry_queue) == held
+        carry_before = list(self.scheduler.disagg_carry_queue)
+        waiting_before = {req.rid for req in self.scheduler.waiting_queue}
+        released = self.distribute()
+        assert len(self.scheduler.disagg_carry_queue) == 0
+        released_rids = {rid for rid, _ in released}
+        assert all(checkpoint is False for _, checkpoint in released)
+        released_reqs = [req for req in carry_before if req.rid in released_rids]
+        owners = [req for req in carry_before if req.rid not in released_rids]
+        assert all(not req.kv.holds_kv for req in released_reqs)
+        assert all(req.kv.holds_kv for req in owners)
+        assert {req.rid for req in self.scheduler.waiting_queue} == (
+            waiting_before | {req.rid for req in owners}
+        )
+        assert self.sent_abort_outputs == []
+        # Repeated P->D on empty carry is a no-op.
+        assert self.distribute() == []
         self.check_carry_tails()
-        with patch(
-            "sglang.srt.disaggregation.role_switch.local.role_switch_dsv4.live_owner_rids",
-            return_value=set(),
-        ):
-            release_drained_carry(self.scheduler, "prefill")
-            release_drained_carry(self.scheduler, "prefill")
         for req in self.reqs:
             if req.kv.holds_kv:
                 req.finish_outside_step(FINISH_ABORT())
@@ -332,7 +377,9 @@ class _Pool:
                         swa=self.swa,
                         steps=self.steps,
                         aborts=self.aborts,
-                        released_carry=held,
+                        released_carry=len(released),
+                        p_to_d_released=self.p_to_d_released,
+                        abort_outputs=len(self.sent_abort_outputs),
                         tail_identity_checks=self.tail_identity_checks,
                         protected_tail_tokens=sum(
                             len(t[2]) for t in self.carry_tails.values()
@@ -361,7 +408,7 @@ class SwaLifecycleTests(CustomTestCase):
         self.addCleanup(self.cp.__exit__, None, None, None)
 
     def test_native_eight_carries_and_continuations_recycle_swa(self):
-        """Non-owner FULL stays alive while old SWA windows are evictable."""
+        """Replicated P carry FULL stays alive while old SWA windows are evictable."""
         strategy = get_cp_strategy()
         self.assertEqual(strategy.cp_size, 4)
         self.assertFalse(strategy.cp_kv_sharded)
@@ -387,6 +434,49 @@ class SwaLifecycleTests(CustomTestCase):
                         p.steps[-1]["protected"], 8 * (512 if eagle else 256)
                     )
                     p.close(f"native_eight_eagle{eagle}_eager{eager}")
+
+    def test_p_to_d_release_reclaims_rank_kv_and_keeps_paused_owner(self):
+        """P->D keeps only rank-owned carry KV, freeing non-owner FULL/SWA slots."""
+        for eagle in (False, True):
+            with self.subTest(eagle=eagle):
+                p = _Pool(eagle=eagle, swa=32768)
+                # Skip tree insertion to observe exact allocator reclamation.
+                for _ in range(8):
+                    p.run(p.req(length=2048, skip=True), bypass=True)
+                self.assertEqual(len(p.scheduler.disagg_carry_queue), 8)
+                before_full = p.allocator.full_available_size()
+                before_swa = p.allocator.swa_available_size()
+                paused = p.reqs[0]
+                paused._pd_decode_owner = 0
+                move([paused], p.scheduler.paused_decode_queue)
+                releases = p.distribute(rank=0, width=4)
+                # Fresh carries are reqs[1..7]; rank 0 owns indices 1 and 5.
+                released = [p.reqs[i] for i in (2, 3, 4, 6, 7)]
+                owners = [p.reqs[i] for i in (1, 5)]
+                self.assertEqual(
+                    [rid for rid, _ in releases],
+                    [req.rid for req in released],
+                )
+                self.assertEqual(
+                    {req.rid for req in p.scheduler.waiting_queue},
+                    {req.rid for req in owners},
+                )
+                self.assertEqual(list(p.scheduler.paused_decode_queue), [paused])
+                self.assertTrue(paused.kv.holds_kv)
+                self.assertFalse(paused.finished())
+                self.assertTrue(all(req.kv.holds_kv for req in owners))
+                self.assertTrue(all(not req.kv.holds_kv for req in released))
+                freed = sum(len(req.origin_input_ids) for req in released)
+                self.assertEqual(p.allocator.full_available_size(), before_full + freed)
+                self.assertGreater(p.allocator.swa_available_size(), before_swa)
+                self.assertEqual(p.sent_abort_outputs, [])
+                p.check_carry_tails()
+                # Repeated P->D is idempotent and preserves the paused decode owner.
+                self.assertEqual(p.distribute(rank=0, width=4), [])
+                self.assertEqual(p.allocator.full_available_size(), before_full + freed)
+                self.assertEqual(list(p.scheduler.paused_decode_queue), [paused])
+                self.assertTrue(paused.kv.holds_kv)
+                p.close(f"p_to_d_release_eagle{eagle}")
 
     def test_reclaimable_whole_guard_allows_eight_long_carries(self):
         """Regression: whole-input SWA admission rejects a viable 32K chunk stream."""

@@ -196,9 +196,7 @@ def prefill_retry_ready(scheduler):
     previous = getattr(scheduler, "_pd_prefill_retry_capacity", None)
     if scheduler.disaggregation_mode.value != "decode" or previous is None:
         return True
-    # Owner completion can free space on one rank first. The controller uses
-    # ANY rank increase: the collective D->P boundary then frees its replicas
-    # everywhere. Requiring every rank's replica to free first would deadlock.
+    # Any owner completion can free local KV; retry prefill on any rank increase.
     if any(now > old for now, old in zip(capacity_fingerprint(scheduler), previous)):
         return True
     return any(

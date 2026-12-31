@@ -184,7 +184,7 @@ def abort_queue(scheduler, recv_req):
 
 
 def decode_reserve(reqs, page_size, dp_size=None, *, extra_tokens=0):
-    """Largest owner's page-rounded growth; non-owner carry stays allocated."""
+    """Largest owner's page-rounded growth for replicated P carry."""
     if dp_size is None:
         from sglang.srt.disaggregation.role_switch.local.role_switch_capabilities import (
             fixed_dsv4_capabilities,

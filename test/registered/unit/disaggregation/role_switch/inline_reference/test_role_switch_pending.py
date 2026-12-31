@@ -14,6 +14,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.managers.scheduler_components.request_retirer import _leave_owner_list
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -729,9 +730,8 @@ class PendingTests(unittest.TestCase):
             )
             self.assertFalse(control.prefill_quiesced(s))
 
-    def test_d_to_p_non_owner_carry_release_is_idempotent(self):
-        # D->P: non-owner carry copies are released after the all-owner drain.
-        # A second release pass (retry) must not double-free or emit output.
+    def test_d_to_p_stale_carry_release_is_idempotent(self):
+        # P->D releases non-owner replicas; D->P cleanup stays idempotent.
         from sglang.srt.disaggregation.role_switch.local.role_switch_dsv4 import (
             release_drained_carry,
         )
@@ -757,6 +757,108 @@ class PendingTests(unittest.TestCase):
             move([req], parked)
             release_drained_carry(s, "prefill")
             self.assertEqual(s.request_retirer.release.call_count, 1)
+
+    def test_incremental_fresh_owners_keep_round_robin_cursor_across_flips(self):
+        # Owner cursor persists across flips; P->D releases non-owner replicas.
+        from sglang.srt.disaggregation.role_switch.local import (
+            role_switch_dp_distribute as distribute,
+        )
+
+        width = 4
+        rounds = [["a", "b"], ["c"], ["d", "e", "f"]]
+        expected = {
+            "a": 0,
+            "b": 1,
+            "c": 2,
+            "d": 3,
+            "e": 0,
+            "f": 1,
+        }
+        schedulers = {}
+        for rank in range(width):
+            s = scheduler(Mode.DECODE)
+            s.request_retirer.release.side_effect = lambda req, **kwargs: (
+                _leave_owner_list(req)
+            )
+            schedulers[rank] = s
+        owners_seen = {}
+        with (
+            patch(
+                "sglang.srt.disaggregation.role_switch.local.role_switch_speculative.validate_carry"
+            ),
+            patch.object(distribute, "_maybe_connect_detok"),
+        ):
+            for fresh_ids in rounds:
+                round_reqs = {}
+                for rank in range(width):
+                    s = schedulers[rank]
+                    fresh = [request(rid=rid, partial=True) for rid in fresh_ids]
+                    round_reqs[rank] = fresh
+                    for req in fresh:
+                        move([req], s.disagg_carry_queue)
+                    parallel = SimpleNamespace(
+                        attn_dp_size=width,
+                        attn_dp_rank=rank,
+                        tp_rank=rank,
+                    )
+                    before_releases = s.request_retirer.release.call_count
+                    with patch.object(
+                        distribute, "get_parallel", return_value=parallel
+                    ):
+                        distribute._distribute_and_reinject(s)
+                    for req in fresh:
+                        seen = owners_seen.setdefault(req.rid, set())
+                        seen.add(req._pd_decode_owner)
+                        if expected[req.rid] == rank:
+                            req.finish_outside_step.assert_not_called()
+                        else:
+                            req.finish_outside_step.assert_called_once()
+                    released = [
+                        call.args[0].rid
+                        for call in s.request_retirer.release.call_args_list[
+                            before_releases:
+                        ]
+                    ]
+                    self.assertEqual(
+                        released,
+                        [rid for rid in fresh_ids if expected[rid] != rank],
+                    )
+                    s.request_retirer.abort.assert_not_called()
+                # Ranks agree on owners; only owner copies move to waiting.
+                for rid in fresh_ids:
+                    self.assertEqual(owners_seen[rid], {expected[rid]})
+                seen_rids = list(owners_seen)
+                for rank in range(width):
+                    s = schedulers[rank]
+                    waiting = {req.rid for req in s.waiting_queue}
+                    carried = {req.rid for req in s.disagg_carry_queue}
+                    self.assertEqual(carried, set())
+                    for rid in seen_rids:
+                        self.assertEqual(rid in waiting, expected[rid] == rank)
+                    self.assertEqual(
+                        s._pd_decode_owner_cursor,
+                        len(seen_rids) % width,
+                    )
+                    self.assertEqual(
+                        s.request_retirer.release.call_count,
+                        sum(1 for rid in seen_rids if expected[rid] != rank),
+                    )
+            # Repeating P->D on an empty carry queue is a no-op.
+            for rank in range(width):
+                s = schedulers[rank]
+                calls = s.request_retirer.release.call_count
+                with patch.object(
+                    distribute,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        attn_dp_size=width,
+                        attn_dp_rank=rank,
+                        tp_rank=rank,
+                    ),
+                ):
+                    distribute._distribute_and_reinject(s)
+                self.assertEqual(s.request_retirer.release.call_count, calls)
+                s.request_retirer.abort.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@ def initialize_local_control(scheduler, port_args):
     )
     scheduler._pd_pending_max_requests = config.pending_prefill_max_requests
     scheduler._pd_pending_timeout_s = config.pending_prefill_timeout_s
+    scheduler._pd_decode_owner_cursor = 0
     scheduler._pd_snapshot_endpoint = port_args.tokenizer_ipc_name
 
     scheduler._pd_snapshot_context = zmq.Context(1)

@@ -77,7 +77,7 @@ def live_owner_rids(scheduler):
 
 
 def release_drained_carry(scheduler, new_role: str) -> None:
-    """Release only finished-owner replicas after collective preflight on D->P."""
+    """Clean up stale carry replicas at the D->P boundary."""
     if not dsv4_role_switch_enabled() or new_role != "prefill":
         return
     from sglang.srt.managers.req_types import FINISH_ABORT

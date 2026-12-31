@@ -4,11 +4,15 @@ No import-time or first-flip class/function monkey patches. Ordinary serving
 never installs these routes.
 """
 
+import logging
+
 from sglang.srt.disaggregation.role_switch.local.role_switch_config import (
     local_role_switch_enabled,
 )
 from sglang.srt.managers.scheduler_components.request_list import move
 from sglang.srt.runtime_context import get_parallel
+
+logger = logging.getLogger(__name__)
 
 _detok_ipc = None
 
@@ -60,6 +64,7 @@ def _distribute_and_reinject(scheduler):
     from sglang.srt.disaggregation.role_switch.local.role_switch_speculative import (
         validate_carry,
     )
+    from sglang.srt.managers.req_types import FINISH_ABORT
 
     fresh = [
         req
@@ -70,11 +75,30 @@ def _distribute_and_reinject(scheduler):
     _maybe_connect_detok(scheduler)
     parallel = get_parallel()
     width = max(1, parallel.attn_dp_size)
+    # Preserve the round-robin phase across flips.
+    cursor = getattr(scheduler, "_pd_decode_owner_cursor", 0)
     for index, req in enumerate(fresh):
-        req._pd_decode_owner = index % width
+        req._pd_decode_owner = (cursor + index) % width
+    if fresh:
+        scheduler._pd_decode_owner_cursor = (cursor + len(fresh)) % width
     reqs = [req for req in fresh if req._pd_decode_owner == parallel.attn_dp_rank]
     for req in reqs:
         req.last_node = None
     if reqs:
         move(reqs, scheduler.waiting_queue)
-    # Non-owner copies remain parked until the all-owner drain preflight.
+    # P->D keeps only the local owner's KV; release other carry replicas without output.
+    non_owners = [
+        req
+        for req in scheduler.disagg_carry_queue
+        if getattr(req, "_pd_decode_owner", None) is not None
+        and req._pd_decode_owner != parallel.attn_dp_rank
+    ]
+    for req in non_owners:
+        req.finish_outside_step(FINISH_ABORT())
+        scheduler.request_retirer.release(req, checkpoint=False)
+    if non_owners:
+        logger.info(
+            "DSV4 role switch: released %d non-owner carry replicas on rank %d",
+            len(non_owners),
+            parallel.attn_dp_rank,
+        )
