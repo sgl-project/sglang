@@ -63,6 +63,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     input_to_float8,
     normalize_e4m3fn_to_e4m3fnuz,
     requant_weight_ue8m0_inplace,
+    use_aiter_bpreshuffle_gemm,
 )
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     apply_fp8_marlin_linear,
@@ -90,6 +91,8 @@ _use_hip_int4 = get_bool_env_var("SGLANG_INT4_WEIGHT") and _is_hip
 
 if USE_AITER or _use_hip_int4:
     pass
+if USE_AITER:
+    from aiter.ops.shuffle import shuffle_weight
 
 
 logger = logging.getLogger(__name__)
@@ -413,8 +416,16 @@ class Fp8LinearMethod(LinearMethodBase):
         if self.per_channel_serialized:
             # Rowwise FP8 checkpoints store weights in the conventional
             # (out_features, in_features) layout, while apply_fp8_linear expects
-            # its column-major transposed view.
-            layer.weight.data = layer.weight.data.t()
+            # its column-major transposed view, pre-shuffled where it runs aiter's
+            # bpreshuffle GEMM. That GEMM serves only dynamic per-token
+            # activations; a static input_scale takes a path reading the plain
+            # layout.
+            weight = layer.weight.data
+            if layer.input_scale is None and use_aiter_bpreshuffle_gemm(
+                weight.shape[0]
+            ):
+                weight = shuffle_weight(weight.contiguous(), (16, 16))
+            layer.weight.data = weight.t()
             return
 
         if self.block_quant:
