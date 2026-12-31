@@ -307,8 +307,18 @@ class TestResidentLayers(CustomTestCase):
                 args = ServerArgs.from_cli_args(parser.parse_args(argv))
                 self.assertEqual(args.scala_resident_layers, ids)
         help_text = " ".join(parser.format_help().split())
-        self.assertIn("Valid KDA IDs: " + " ".join(map(str, KDA)), help_text)
-        self.assertIn("including checkpoints", help_text)
+        self.assertIn("KDA state (including checkpoints) or MLA KV pages", help_text)
+        self.assertIn("zero-based global layer IDs", help_text)
+        self.assertIn("--enable-scala --scala-resident-layers 0 3", help_text)
+        self.assertNotIn(" ".join(map(str, KDA)), help_text)
+
+        # Model-specific IDs belong in the validation error, not general help.
+        args = ServerArgs.from_cli_args(
+            parser.parse_args(["--model-path", "dummy", "--scala-resident-layers", "0"])
+        )
+        with self.assertRaisesRegex(ValueError, "requires --enable-scala") as error:
+            validate_scala_resident_layers(args)
+        self.assertIn(f"KDA {KDA}, MLA {MLA}", str(error.exception))
         for argv in (["--scala-resident-layers"], ["--scala-resident-layers", "x"]):
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
