@@ -678,5 +678,73 @@ class TestDecoderReplayTailBridge(CustomTestCase):
         self.assertEqual(tail._bridge(key, 8)[0][:2].tolist(), [[1.0, 1.0]] * 2)
 
 
+class TestSetLocalNumTokenNonPaddedDpSlot(CustomTestCase):
+    """``set_local_num_token_non_padded`` must index this rank's DP slot even
+    when ``require_mlp_tp_gather()`` is False (e.g. DP+EP A2A / DeepEP)."""
+
+    def test_nonzero_dp_rank_replicated_a2a_ep_uses_own_slot(self):
+        batch = _forward_batch(sharded=False, local=None, glob=128)
+        batch.global_num_tokens_cpu = [0, 128]
+        with (
+            get_parallel().override(
+                attn_dp_size=2, attn_dp_rank=1, attn_tp_size=1, attn_tp_rank=0
+            ),
+            patch(
+                "sglang.srt.layers.dp_attention.require_mlp_tp_gather",
+                return_value=False,
+            ),
+            sparse_moe_input("local"),
+        ):
+            batch.set_local_num_token_non_padded(sharded=False)
+            self.assertEqual(int(batch.num_token_non_padded), 128)
+            self.assertEqual(_value(batch), 128)
+
+    def test_nonzero_dp_rank_sharded_a2a_ep_conserves_tokens(self):
+        counts = []
+        for rank in range(4):
+            batch = _forward_batch(sharded=True, local=None, glob=100)
+            batch.global_num_tokens_cpu = [16, 128]
+            with (
+                get_parallel().override(
+                    attn_dp_size=2, attn_dp_rank=1, attn_tp_size=4, attn_tp_rank=rank
+                ),
+                patch(
+                    "sglang.srt.layers.dp_attention.require_mlp_tp_gather",
+                    return_value=False,
+                ),
+            ):
+                batch.set_local_num_token_non_padded(sharded=True)
+                counts.append(int(batch.num_token_non_padded))
+        self.assertEqual(counts, [32, 32, 32, 4])
+        self.assertEqual(sum(counts), 100)
+
+    def test_single_entry_local_control_broadcast_uses_slot_zero(self):
+        batch = _forward_batch(sharded=False, local=None, glob=128)
+        batch.global_num_tokens_cpu = [128]
+        with (
+            get_parallel().override(
+                attn_dp_size=2, attn_dp_rank=1, attn_tp_size=1, attn_tp_rank=0
+            ),
+            patch(
+                "sglang.srt.layers.dp_attention.require_mlp_tp_gather",
+                return_value=False,
+            ),
+        ):
+            batch.set_local_num_token_non_padded(sharded=False)
+        self.assertEqual(int(batch.num_token_non_padded), 128)
+
+    def test_pure_tp_sp_without_global_num_tokens_uses_local_input_width(self):
+        counts = []
+        for rank in range(4):
+            batch = _forward_batch(sharded=True, local=None, glob=10)
+            batch.input_ids = torch.zeros(16, dtype=torch.int64)
+            with get_parallel().override(
+                attn_dp_size=1, attn_dp_rank=0, attn_tp_size=4, attn_tp_rank=rank
+            ):
+                batch.set_local_num_token_non_padded(sharded=True)
+                counts.append(int(batch.num_token_non_padded))
+        self.assertEqual(counts, [4, 4, 2, 0])
+
+
 if __name__ == "__main__":
     unittest.main()
