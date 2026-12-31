@@ -58,22 +58,13 @@ def validate(cfg):
         )
     if not re.fullmatch(r"[A-Za-z0-9][\w.:-]*", t["alias"]):
         raise ValueError("Invalid SSH alias; specify user and port separately")
-    if not m.get("client") and (
-        os.getenv("CODEX_THREAD_ID") or os.getenv("CODEX_SESSION_ID")
+    client = m.get("client")
+    if (
+        not isinstance(client, str)
+        or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", client)
+        or client.lower() in ("all", "auto")
     ):
-        m["client"] = "codex"
-    if m.get("client") not in (
-        "codex",
-        "cc",
-        "agy",
-        "dsh",
-        "kimi",
-        "wb",
-        "oc",
-        "omp",
-        "zcode",
-    ):
-        raise ValueError("Use the client ID (codex or cc), not a hostname")
+        raise ValueError("Set mindie.client to a single MindIE integration ID")
     for section, key in (
         (c, "privileged"),
         (m, "auto_install"),

@@ -1,6 +1,7 @@
 {
   "schema": "npu-bringup-e0/v1",
   "target": {"alias": "<ssh-alias>", "machine_type": "<platform>", "npu_mode": "static-only"},
+  "mindie": {"client": "<integration-id>"},
   "container": {
     "image": "<user-supplied-image>",
     "privileged": true,
