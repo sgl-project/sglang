@@ -5,6 +5,7 @@
 """Custom normalization layers."""
 
 import functools
+import weakref
 from typing import Optional, Tuple, Union
 
 import torch
@@ -546,16 +547,34 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         )
         self._forward_method = self.dispatch_forward()
 
+    @staticmethod
+    def _clear_fp32_cache(state: dict) -> None:
+        state.pop("_weight_fp32_cache", None)
+        state.pop("_bias_fp32_cache", None)
+
+    def _apply(self, fn, recurse=True):
+        # A device or dtype round trip can preserve both parameter identity and version.
+        self._clear_fp32_cache(self.__dict__)
+        return super()._apply(fn, recurse=recurse)
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        self._clear_fp32_cache(state)
+        return state
+
     def _cached_fp32_param(
         self, attr: str, param: torch.Tensor | None, device: torch.device
     ) -> torch.Tensor | None:
         if param is None:
+            self.__dict__.pop(attr, None)
             return None
 
-        # Keep autograd semantics identical to the old path. The diffusion
-        # runtime enters here for inference, where grad is disabled.
         if torch.is_grad_enabled():
             return param.float().to(device=device)
+
+        if param.is_inference():
+            self.__dict__.pop(attr, None)
+            return param.to(device=device, dtype=torch.float32)
 
         key = (
             param.data_ptr(),
@@ -565,11 +584,12 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
             param.dtype,
         )
         cache = self.__dict__.get(attr)
-        if cache is not None and cache[0] == key:
+        # The allocator can reuse a previous parameter's address at the same version.
+        if cache is not None and cache[0] == key and cache[2]() is param:
             return cache[1]
 
         fp32_param = param.detach().to(device=device, dtype=torch.float32)
-        self.__dict__[attr] = (key, fp32_param)
+        self.__dict__[attr] = (key, fp32_param, weakref.ref(param))
         return fp32_param
 
     def forward_native(self, inputs: torch.Tensor) -> torch.Tensor:
