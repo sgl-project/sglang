@@ -290,6 +290,7 @@ from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.state_capturer.base import TopkCaptureOutput
 from sglang.srt.state_capturer.indexer_topk import (
     create_indexer_capturer,
+    disable_indexer_capture,
     get_global_indexer_capturer,
     set_global_indexer_capturer,
 )
@@ -405,6 +406,12 @@ def _in_model_scope(method):
             return method(self, *args, **kwargs)
 
     return wrapper
+
+
+@contextlib.contextmanager
+def _draft_model_context(model_ctx):
+    with model_ctx, disable_indexer_capture():
+        yield
 
 
 class ModelRunner:
@@ -1659,7 +1666,12 @@ class ModelRunner:
             )
         )
 
+    @_in_model_scope
     def init_indexer_capturer(self):
+        if self.is_draft_worker:
+            # A colocated draft must never replace the target capture buffer.
+            return
+
         set_global_indexer_capturer(
             create_indexer_capturer(
                 model_config=self.model_config,
@@ -1668,6 +1680,8 @@ class ModelRunner:
                 ),
                 max_running_requests=self.max_running_requests,
                 device=self.device,
+                is_draft_worker=self.is_draft_worker,
+                max_decode_tokens=self._max_decode_capture_tokens(),
             )
         )
 
@@ -1999,7 +2013,10 @@ class ModelRunner:
 
     def model_context(self):
         """Select this runner's resolved entry and restore prior values on exit, even on error."""
-        return get_model().override(**entry_leaf_values(self.execution_config))
+        ctx = get_model().override(**entry_leaf_values(self.execution_config))
+        if self.is_draft_worker:
+            return _draft_model_context(ctx)
+        return ctx
 
     def weight_update_scope(self):
         """Select this runner's model values for weight restore, loading, and post-processing."""
@@ -2353,7 +2370,10 @@ class ModelRunner:
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
             )
 
-        if (indexer_capturer := get_global_indexer_capturer()) is not None:
+        if (
+            not self.is_draft_worker
+            and (indexer_capturer := get_global_indexer_capturer()) is not None
+        ):
             output.indexer_topk_output = indexer_capturer.on_forward_end(
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,

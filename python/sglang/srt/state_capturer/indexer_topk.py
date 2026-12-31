@@ -1,4 +1,6 @@
+import contextlib
 import logging
+from contextvars import ContextVar
 from typing import Optional
 
 import numpy as np
@@ -17,6 +19,21 @@ from sglang.srt.state_capturer.base import BaseTopkCapturer
 logger = logging.getLogger(__name__)
 
 
+_capture_disabled: ContextVar[bool] = ContextVar(
+    "indexer_capture_disabled", default=False
+)
+
+
+@contextlib.contextmanager
+def disable_indexer_capture():
+    """Suppress indexer-topk capture on the current context (used for drafts)."""
+    token = _capture_disabled.set(True)
+    try:
+        yield
+    finally:
+        _capture_disabled.reset(token)
+
+
 class IndexerTopkCapturer(BaseTopkCapturer):
     def __init__(
         self,
@@ -25,6 +42,7 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         index_topk: int,
         max_running_requests: int,
         device: str,
+        max_decode_tokens: int = 0,
     ):
         self.num_indexer_layers = num_indexer_layers
         self.index_topk = index_topk
@@ -34,7 +52,11 @@ class IndexerTopkCapturer(BaseTopkCapturer):
 
         # DP-attention capture is per-rank-local: each rank writes [:local_batch, ...]
         # to its own device_cache, so the buffer only needs to fit one rank's batch.
-        max_batch_size = max(get_schedule().chunked_prefill_size, max_running_requests)
+        max_batch_size = max(
+            get_schedule().chunked_prefill_size,
+            max_running_requests,
+            max_decode_tokens,
+        )
 
         super().__init__(
             num_tokens=num_tokens,
@@ -73,7 +95,10 @@ def maybe_capture_indexer_topk(
     """
     if topk_indices is None:
         return None
-    if (cap := get_global_indexer_capturer()) is not None:
+    if (
+        not _capture_disabled.get()
+        and (cap := get_global_indexer_capturer()) is not None
+    ):
         cap.capture(layer_id=layer_id, topk_indices=topk_indices)
     return topk_indices
 
@@ -95,7 +120,11 @@ def create_indexer_capturer(
     num_tokens: int,
     max_running_requests: int,
     device: str,
+    is_draft_worker: bool = False,
+    max_decode_tokens: int = 0,
 ) -> Optional[IndexerTopkCapturer]:
+    if is_draft_worker:
+        return None
 
     enable = get_exec().features.enable_return_indexer_topk
     # Producer wiring is CUDA/NPU-only; other backends
@@ -117,6 +146,7 @@ def create_indexer_capturer(
         num_tokens=num_tokens,
         max_running_requests=max_running_requests,
         device=device,
+        max_decode_tokens=max_decode_tokens,
     )
 
 
@@ -127,6 +157,7 @@ def _create_indexer_capturer_raw(
     num_tokens: int,
     max_running_requests: int,
     device: str,
+    max_decode_tokens: int = 0,
 ) -> Optional[IndexerTopkCapturer]:
     if not enable:
         return None
@@ -144,4 +175,5 @@ def _create_indexer_capturer_raw(
         index_topk=index_topk,
         max_running_requests=max_running_requests,
         device=device,
+        max_decode_tokens=max_decode_tokens,
     )

@@ -286,11 +286,17 @@ def model_role_scope(role: ModelRole):
     from sglang.srt.runtime_context import get_model
 
     entry = model_execution_config(role)
-    if entry is None:
-        yield
-        return
-    with get_model().override(**entry_leaf_values(entry)):
-        yield
+    scope = contextlib.nullcontext()
+    if role is ModelRole.DRAFT:
+        from sglang.srt.state_capturer.indexer_topk import disable_indexer_capture
+
+        scope = disable_indexer_capture()
+    with scope:
+        if entry is None:
+            yield
+            return
+        with get_model().override(**entry_leaf_values(entry)):
+            yield
 
 
 def draft_model_scope():
