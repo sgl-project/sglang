@@ -2268,6 +2268,7 @@ def load_magi2_base_dit(
     ep_group: dist.ProcessGroup | None = None,
     ring_group: dist.ProcessGroup | None = None,
     sp_group: dist.ProcessGroup | None = None,
+    ep_across_ring: bool = False,
     pack_experts: bool = False,
     quant_tier: str | None = None,
     tier_spec: Magi2BaseTierSpec | None = None,
@@ -2333,11 +2334,22 @@ def load_magi2_base_dit(
                 "ModelSlim uses the checkpoint recipe. Remove the online quantization override."
             )
     arch = config.arch_config
+    if ep_across_ring and (ring_group is None or sp_group is None):
+        raise ValueError("MAGI-2 cross-ring EP requires Ring and SP groups")
+    expert_group = sp_group if ep_across_ring else ep_group
     shard = Magi2ExpertShard.from_group(
-        ep_group=ep_group,
+        ep_group=expert_group,
         num_heads=arch.moe_num_heads,
         num_experts=arch.moe_num_experts,
     )
+    # Dense tensor owners are indexed within the local broadcast group.
+    broadcast_shard = shard
+    if ep_across_ring:
+        broadcast_shard = Magi2ExpertShard.from_group(
+            ep_group=ep_group,
+            num_heads=arch.moe_num_heads,
+            num_experts=arch.moe_num_experts,
+        )
     projection_prefetch = current_platform.is_npu() and config.npu_projection_prefetch
     if projection_prefetch and (
         quantizer is not None
@@ -2364,7 +2376,11 @@ def load_magi2_base_dit(
         resolved_tier.validate(quant_device, shard.ep_size, arch.moe_top_k)
     with torch.device("meta"):
         model = Magi2BaseDiT(
-            config, ep_group=ep_group, ring_group=ring_group, sp_group=sp_group
+            config,
+            ep_group=ep_group,
+            ring_group=ring_group,
+            sp_group=sp_group,
+            ep_across_ring=ep_across_ring,
         )
     if offline is not None:
         from sglang.srt.hardware_backend.npu.utils import is_ascend_950
@@ -2376,13 +2392,14 @@ def load_magi2_base_dit(
         return _load_base_mx(model, path, shard, offline, device)
     tp = model.blocks[0].attention.tp_group
     tp_widths = _tp_projections(model) if tp is not None else None
-    # EP spans TP × Ulysses even when TP is off. Use the CPU group so a
-    # failed GPU allocation does not prevent a rank from reporting the error.
+    # A rank must still be able to report a failed GPU allocation.
     vote_group = None
     vote_device = torch.device("cpu")
     if shard.ep_size > 1 and dist.is_initialized():
         vote_group = (
-            get_tp_sp_group().cpu_group if model_parallel_is_initialized() else ep_group
+            get_tp_sp_group().cpu_group
+            if model_parallel_is_initialized()
+            else expert_group
         )
         if dist.get_backend(vote_group) != dist.Backend.GLOO:
             vote_device = current_platform.get_local_torch_device()
@@ -2530,8 +2547,8 @@ def load_magi2_base_dit(
         n_lin_total = bytes_read = 0
         block_device = quant_device if use_fast else device
         group = (
-            ep_group
-            if isinstance(ep_group, dist.ProcessGroup)
+            expert_group
+            if isinstance(expert_group, dist.ProcessGroup)
             and dist.is_initialized()
             and shard.ep_size > 1
             else None
@@ -2570,7 +2587,7 @@ def load_magi2_base_dit(
                 handle = None
             else:
                 handle = pool.start_load_specs(
-                    specs, state, shard=shard, ep_group=ep_group
+                    specs, state, shard=broadcast_shard, ep_group=ep_group
                 )
             if state:
                 if handle is not None:
@@ -2611,7 +2628,9 @@ def load_magi2_base_dit(
             adapter_state.update(model.post_adapter.state_dict(prefix="post_adapter."))
             num_tensors = sum(len(specs) for specs in plan.values())
             if pool is not None and device.type == "cuda":
-                pool.load_specs(adapters, adapter_state, shard=shard, ep_group=ep_group)
+                pool.load_specs(
+                    adapters, adapter_state, shard=broadcast_shard, ep_group=ep_group
+                )
             else:
                 _, bytes_read = _legacy_load_base_specs(adapters, adapter_state, device)
             if adapter_state:
@@ -2706,7 +2725,7 @@ def load_magi2_base_dit(
             plan,
             state,
             target_device=device,
-            shard=shard,
+            shard=broadcast_shard,
             ep_group=ep_group,
             num_threads=num_threads,
             direct_io=direct_io,
@@ -2717,8 +2736,10 @@ def load_magi2_base_dit(
             plan,
             state,
             num_threads,
-            shard=shard,
-            cpu_broadcast_group=build_expert_parallel_cpu_group(shard, ep_group),
+            shard=broadcast_shard,
+            cpu_broadcast_group=build_expert_parallel_cpu_group(
+                broadcast_shard, ep_group
+            ),
         )
         direct_files, total_files = 0, len(plan)
         fast_label = "cpu"
@@ -2726,7 +2747,7 @@ def load_magi2_base_dit(
         with _ParallelBaseReaderPool(
             device=device, num_threads=num_threads, direct_io=direct_io
         ) as pool:
-            pool.load_specs(plan, state, shard=shard, ep_group=ep_group)
+            pool.load_specs(plan, state, shard=broadcast_shard, ep_group=ep_group)
             bytes_read = pool.bytes_read
             direct_files = pool.direct_files
             total_files = pool.total_files
@@ -3222,11 +3243,14 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         if tp > 1 and sp.ring_world_size > 1:
             raise ValueError("MAGI-2 base cannot combine TP > 1 with ring_degree > 1")
         ep_group = get_tp_sp_group().device_group if tp > 1 else sp.ulysses_group
-        if getattr(server_args.pipeline_config, "ep_size", None) not in (
-            None,
-            tp * sp.ulysses_world_size,
-        ):
-            raise ValueError("MAGI-2 base requires EP size equal to TP x Ulysses")
+        local_size = tp * sp.ulysses_world_size
+        ep_size = server_args.pipeline_config.ep_size
+        if ep_size is None:
+            ep_size = local_size
+        if ep_size not in (local_size, local_size * sp.ring_world_size):
+            raise ValueError(
+                "MAGI-2 base requires EP size equal to TP x Ulysses or num_gpus"
+            )
         tier = resolve_magi2_base_tier(envs.SGLANG_MAGI2_BASE_TIER)
         if tp > 1 and tier is not None:
             raise ValueError("MAGI-2 DiT TP currently supports BF16 only")
@@ -3261,7 +3285,7 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             and not gptq
             and not current_platform.is_npu()
             and is_cuda_sm(9)
-            and tp * sp.ulysses_world_size < 8
+            and ep_size < 8
         )
         hybrid = None
         if current_platform.is_npu() and layerwise:
@@ -3311,6 +3335,7 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             ep_group=ep_group,
             ring_group=sp.ring_group if sp.ring_world_size > 1 else None,
             sp_group=sp.device_group if sp.ring_world_size > 1 else sp.ulysses_group,
+            ep_across_ring=ep_size > local_size,
             device=self.target_device(
                 not auto_gptq
                 and server_args.should_start_component_on_cpu(component_name)

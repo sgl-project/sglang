@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-stage MAGI-2 with one shared process group for Ulysses and MoE."""
+"""Single-stage MAGI-2 with Ulysses attention and head-parallel MoE."""
 
 from __future__ import annotations
 
@@ -4582,6 +4582,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         ep_group=None,
         ring_group=None,
         sp_group=None,
+        ep_across_ring: bool = False,
     ):
         super().__init__(config=config, hf_config=hf_config or {})
         self._bcg_owned_tensors: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
@@ -4628,6 +4629,12 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
         if cfg.num_query_groups % self.size:
             raise ValueError("MAGI-2 Ulysses size must divide the KV head count")
+        # Ulysses still splits the KV heads when the MoE spans Ring peers.
+        expert_group = self.sp_group if ep_across_ring else ep_group
+        self.ep_size = (
+            dist.get_world_size(expert_group) if expert_group is not None else 1
+        )
+        self.ep_across_ring = ep_across_ring
         width = cfg.hidden_size * cfg.num_stream
         self.pre_adapter = nn.Module()
         self.post_adapter = nn.Module()
@@ -4651,7 +4658,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             _Block(
                 cfg,
                 i,
-                ep_group,
+                expert_group,
                 self.size,
                 self.rank,
                 ring_group=self.ring_group,
@@ -4665,7 +4672,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             block.attention._sol_stats = self.sol_attn_stats
             if isinstance(block.mlp, _MoE):
                 block.mlp.moe_mlp.npu_shared_overlap = config.npu_shared_expert_overlap
-        if envs.SGLANG_MAGI2_SM90_EP_DIRECT and self.size == 8:
+        if envs.SGLANG_MAGI2_SM90_EP_DIRECT and self.size == 8 and not ep_across_ring:
             from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
 
             if is_cuda_cap(9, 0):
@@ -4819,7 +4826,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 else block.attention.linear_qkv
             )
             tier.validate(
-                next(owner.parameters()).device, self.size, self.config.moe_top_k
+                next(owner.parameters()).device, self.ep_size, self.config.moe_top_k
             )
         keep_bf16 = tier.keep_mm_layers_bf16 and block_idx in self.config.mm_layers
         if (
@@ -5062,9 +5069,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             if model_parallel_is_initialized():
                 sp = get_sp_group()
                 if self.size > 1 and sp.ulysses_group is not self.group:
-                    raise ValueError(
-                        "MAGI-2 requires the same Ulysses and expert group"
-                    )
+                    raise ValueError("MAGI-2 attention must use the SP Ulysses group")
                 if self.ring_size > 1 and sp.ring_group is not self.ring_group:
                     raise ValueError("MAGI-2 ring_group must match the SP ring group")
             elif self.size > 1:
@@ -5135,21 +5140,20 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         elif first_vid and vid_trans == 2 and 0 < vid_count < valid:
             nv_start = int(first_nonvid)
             attn_nonvideo_span = (nv_start, nv_start + valid - int(vid_count))
-        # _MoE exchanges only within this Ring node's EP (= Ulysses) subgroup,
-        # covering global tokens [ring_rank * S_ring, (ring_rank + 1) * S_ring).
-        s_ring = self.size * count
-        node_lo = self.ring_rank * s_ring
-        node_hi = node_lo + s_ring
+        # Modality spans follow the source ranks of the MoE all-to-all.
+        first = 0 if self.ep_across_ring else self.ring_rank * self.size
+        shards_per_group = self.sp_size if self.ep_across_ring else self.size
+        moe_shards = range(first, first + shards_per_group)
+        moe_lo = moe_shards.start * count
+        moe_hi = moe_shards.stop * count
         moe_video_prefix_len = 0
         moe_nonvideo_spans: tuple[tuple[int, int], ...] | None = None
         if video_prefix_len > 0:
-            if node_lo < video_prefix_len < node_hi:
-                moe_video_prefix_len = video_prefix_len - node_lo
-            elif video_prefix_len <= node_lo and node_lo < valid:
-                # Entire Ring node lies in the non-video tail.
+            if moe_lo < video_prefix_len < moe_hi:
+                moe_video_prefix_len = video_prefix_len - moe_lo
+            elif video_prefix_len <= moe_lo < valid:
                 spans_list = []
-                for u in range(self.size):
-                    g = self.ring_rank * self.size + u
+                for g in moe_shards:
                     pad_g = (
                         max(0, (g + 1) * count - max(valid, g * count))
                         if pad_all_text
@@ -5160,8 +5164,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                     moe_nonvideo_spans = tuple(spans_list)
         elif 0 < vid_count < valid:
             spans_list = []
-            for u in range(self.size):
-                g = self.ring_rank * self.size + u
+            for g in moe_shards:
                 pad_g = (
                     max(0, (g + 1) * count - max(valid, g * count))
                     if pad_all_text

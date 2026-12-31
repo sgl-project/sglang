@@ -300,6 +300,12 @@ class Magi2BasePipelineConfig(PipelineConfig):
     @staticmethod
     def add_pipeline_cli_args(parser):
         parser.add_argument(
+            "--ep-size",
+            type=int,
+            help="MAGI-2 Base expert group size. Defaults to TP x Ulysses. "
+            "Set to num_gpus to shard MoE heads across the Ring.",
+        )
+        parser.add_argument(
             "--target",
             type=json.loads,
             help="MAGI-2 Base output as JSON, e.g. "
@@ -397,8 +403,8 @@ class Magi2BasePipelineConfig(PipelineConfig):
             raise ValueError(
                 "MAGI-2 TP requires Ring=1, CUDA FA and TP x Ulysses = num_gpus"
             )
-        expected_ep = size // ring_size
-        expected_ulysses = expected_ep // tp_size
+        local_size = size // ring_size
+        expected_ulysses = local_size // tp_size
         ulysses_size = server_args.ulysses_degree
         if ulysses_size is not None and ulysses_size != expected_ulysses:
             raise ValueError(
@@ -407,20 +413,24 @@ class Magi2BasePipelineConfig(PipelineConfig):
                 f"ring_degree={ring_size}, num_gpus={size})"
             )
         local_gpus = size // nnodes
-        if local_gpus % expected_ep:
+        if local_gpus % local_size:
             raise ValueError(
-                "MAGI-2 keeps EP and Qwen TP intra-node: local_gpus "
+                "MAGI-2 keeps Ulysses and Qwen TP intra-node: local_gpus "
                 f"({local_gpus} = {size} / {nnodes}) must be divisible by "
-                f"EP=tp_size*ulysses_degree ({expected_ep}, "
+                f"tp_size*ulysses_degree ({local_size}, "
                 f"tp_size={tp_size}, ulysses_degree={expected_ulysses}, "
                 f"ring_degree={ring_size})"
             )
         arch = self.dit_config.arch_config
-        if self.ep_size not in (None, expected_ep) or any(
-            n % expected_ep for n in (arch.num_query_groups, arch.moe_num_heads)
+        ep_size = local_size if self.ep_size is None else self.ep_size
+        if (
+            ep_size not in (local_size, size)
+            or arch.num_query_groups % local_size
+            or arch.moe_num_heads % ep_size
         ):
             raise ValueError(
-                "MAGI-2 requires EP=TP x Ulysses dividing KV and MoE heads "
+                "MAGI-2 requires TP x Ulysses to divide KV heads and "
+                "EP (TP x Ulysses or num_gpus) to divide MoE heads "
                 f"(got tp={tp_size}, ulysses={expected_ulysses}, ep={self.ep_size}, "
                 f"kv_heads={arch.num_query_groups}, moe_heads={arch.moe_num_heads}); "
                 "for >8 GPUs combine --ulysses-degree (<=8) with --ring-degree"
