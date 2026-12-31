@@ -252,7 +252,7 @@ class TestReaderSetup(CustomTestCase):
                         ),
                         expected,
                     )
-        # Every small tensor takes 512 bytes, so two of these fit into 1024.
+        # Every small tensor takes 512 bytes, so two of these take 1024.
         small = [
             StreamTensor("a", torch.uint8, [1], 8 * i, 8 * i + 1) for i in range(3)
         ]
@@ -428,16 +428,11 @@ class TestParallelSafetensorsParity(CustomTestCase):
         with mock.patch.object(parallel_safetensors.os, "preadv", counting_preadv):
             yield read_bytes
 
-    def assert_shared(
-        self, read_bytes: list[int], kept: int, world_size: int, staging_bytes: int
-    ) -> None:
-        """Every byte is read once, except for the last ones, which take over the memory
-        of the windows and which every rank reads."""
-        self.assertGreaterEqual(sum(read_bytes), kept)
-        # in the file, a converted element takes twice its size in the window
-        repeated = (world_size - 1) * 2 * staging_bytes
-        self.assertLess(repeated, (world_size - 1) * kept or 1)
-        self.assertLessEqual(sum(read_bytes), kept + repeated)
+    def assert_shared(self, read_bytes: list[int], kept: int, world_size: int) -> None:
+        """Every byte is read once, except for the last tensors, which take over the
+        memory of the windows and which every rank reads."""
+        last = self.expected["f3.b"].nbytes + self.expected["f3.c"].nbytes
+        self.assertEqual(sum(read_bytes), kept + (world_size - 1) * last)
 
     def test_tensors_match_safetensors_across_every_boundary(self):
         """Tensors that straddle chunks and windows, filtered or converted, must keep
@@ -458,7 +453,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
             ):
                 ranks = ThreadRanks(world_size)
                 with (
-                    tiny_sizes() as staging_bytes,
+                    tiny_sizes(),
                     self.count_read_bytes() as read_bytes,
                 ):
                     loaded_per_rank = ranks.run(
@@ -486,9 +481,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
                     )
                 # O_DIRECT reads whole blocks around the kept bytes
                 if direct_io == "never":
-                    self.assert_shared(
-                        read_bytes, self.kept_bytes(keep), world_size, staging_bytes
-                    )
+                    self.assert_shared(read_bytes, self.kept_bytes(keep), world_size)
 
     def test_converted_tensors_fill_their_destination(self):
         """A tensor of a dtype that the reader keeps must not be written into memory of
@@ -518,7 +511,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
             with self.subTest(same_filter=filters[0] is filters[1]):
                 ranks = ThreadRanks(world_size=2)
                 with (
-                    tiny_sizes() as staging_bytes,
+                    tiny_sizes(),
                     self.count_read_bytes() as read_bytes,
                 ):
                     loaded_per_rank = ranks.run(
@@ -536,7 +529,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
                     self.assert_matches_safetensors(loaded, keep)
                 if filters[0] is filters[1]:
                     kept = self.kept_bytes(filters[0])
-                    self.assert_shared(read_bytes, kept, 2, staging_bytes)
+                    self.assert_shared(read_bytes, kept, 2)
                 else:
                     self.assertEqual(
                         sum(read_bytes), sum(self.kept_bytes(keep) for keep in filters)
@@ -633,18 +626,26 @@ class TestParallelSafetensorsParity(CustomTestCase):
                 )
                 self.assertLessEqual(pinned["allocated_bytes.current"], pinned_before)
                 kept = sum(tensor.nbytes for tensor in loaded_per_rank[0].values())
-                staging = 0
-                if world_size > 1 and fits:
-                    staging += (
-                        parallel_safetensors.WINDOW_COUNT
-                        * parallel_safetensors.WINDOW_BYTES
-                    )
-                    # the last tensor with bytes takes over memory of the windows
-                    staging -= self.expected["f3.c"].nbytes
-                self.assertLess(
-                    device_peak, world_size * (kept + staging + 4 * DIRECT_IO_ALIGN)
-                )
+                self.assertLess(device_peak, world_size * (kept + 4 * DIRECT_IO_ALIGN))
                 del loaded_per_rank
+
+    def test_a_shared_load_stays_in_the_memory_of_the_model(self):
+        """The last tensor is larger than the windows and needs their memory too."""
+        mib = 1 << 20
+        path = f"{self.tmp.name}/large.safetensors"
+        save_file(
+            {name: torch.zeros(16 * mib, dtype=torch.uint8) for name in "abc"}, path
+        )
+        ranks = ThreadRanks(world_size=1)
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.empty(48 * mib, dtype=torch.uint8, device="cuda")
+        reserved = torch.cuda.memory_reserved()
+        with mock.patch.object(parallel_safetensors, "WINDOW_BYTES", 4 * mib):
+            (loaded,) = ranks.run(lambda: dict(stage_safetensors_on_gpu([path], ranks)))
+        self.assertEqual(list(loaded), ["a", "b", "c"])
+        # The rest is the segment of the small tensors.
+        self.assertLessEqual(torch.cuda.memory_reserved(), reserved + 2 * mib)
 
     def test_late_gpu_work_does_not_corrupt_weights(self):
         """Copies into a tensor may still be queued when it is yielded, and work on it
