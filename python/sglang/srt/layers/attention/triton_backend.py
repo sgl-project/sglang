@@ -2397,19 +2397,53 @@ class TritonAttnBackend(AttentionBackend):
             )
             return (o, lse) if return_lse else o
 
-        (
-            k_buffer,
-            v_buffer,
-            extend_kv_indices,
-            extend_page_size,
-            extend_identity_kv_indices,
-        ) = self._read_extend_kv_for_indices(
-            layer.layer_id,
-            kv_indices,
-            forward_batch.forward_mode,
-            kv_indptr=kv_indptr,
-            allow_identity_indices=self.dllm_attention is None,
-        )
+        # A captured verify graph can reserve more indices than the entire pool.
+        # Read the live prefix in the kernel and keep the tree mask for the draft.
+        raw_fp4 = None
+        if (
+            self._fp4_block16_kv_enabled
+            and _is_cuda
+            and self.topk > 1
+            and forward_batch.forward_mode.is_target_verify()
+            # Wider trees would decode the same prefix across multiple query tiles.
+            and self.forward_metadata.max_extend_len <= 32
+            and custom_mask is not None
+            and self.dllm_attention is None
+            and layer.qk_head_dim == layer.v_head_dim == 128
+            and q.dtype == torch.bfloat16
+        ):
+            raw_fp4 = self._get_fp4_block16_raw_kv(layer.layer_id)
+
+        fp4_scales = None
+        if (
+            raw_fp4 is not None
+            and kv_indices.numel() >= raw_fp4[0].shape[0]
+            and raw_fp4[4] == q.dtype
+            # Both packed values and scales must admit a uint16 view.
+            and not any(
+                t.storage_offset() % 2 or any(s % 2 for s in t.stride()[:-1])
+                for t in raw_fp4[:4]
+            )
+        ):
+            k_buffer, v_buffer, ks, vs, _ = raw_fp4
+            fp4_scales = (ks, vs)
+            extend_kv_indices = kv_indices
+            extend_page_size, extend_identity_kv_indices = 1, False
+        else:
+            (
+                k_buffer,
+                v_buffer,
+                extend_kv_indices,
+                extend_page_size,
+                extend_identity_kv_indices,
+            ) = self._read_extend_kv_for_indices(
+                layer.layer_id,
+                kv_indices,
+                forward_batch.forward_mode,
+                kv_indptr=kv_indptr,
+                allow_identity_indices=self.dllm_attention is None,
+                raw_fp4=raw_fp4,
+            )
         self._forward_extend_kernel(
             layer,
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
@@ -2438,6 +2472,7 @@ class TritonAttnBackend(AttentionBackend):
             aux_tensors=aux_tensors,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             bf16_dot=self.draft_bf16_dot,
+            **({"fp4_scales": fp4_scales} if fp4_scales is not None else {}),
             **({"identity_kv_indices": True} if extend_identity_kv_indices else {}),
             **({"lse_extend": lse} if lse is not None else {}),
         )
@@ -2566,8 +2601,10 @@ class TritonAttnBackend(AttentionBackend):
         *,
         kv_indptr: Optional[torch.Tensor] = None,
         allow_identity_indices: bool = False,
+        raw_fp4=None,
     ):
-        raw_fp4 = self._get_fp4_block16_raw_kv(layer_id)
+        if raw_fp4 is None:
+            raw_fp4 = self._get_fp4_block16_raw_kv(layer_id)
         if (
             raw_fp4 is not None
             and forward_mode.is_extend()

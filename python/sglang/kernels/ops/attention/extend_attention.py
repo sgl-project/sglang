@@ -27,6 +27,10 @@ import triton.language as tl
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
+from sglang.kernels.ops.attention.fp4_block16_attention import (
+    _dequant_fp4_mx_tile_2d,
+    _reshape_block16_scales_3d,
+)
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
@@ -377,6 +381,22 @@ def build_unified_kv_indices(
 
 
 @triton.jit
+def _load_fp4_prefix(ptr, sf, loc, head, mask, stride_s, stride_h, D: tl.constexpr):
+    # Pair both byte streams to preserve the BF16 dot operand layout.
+    scale, stride_ss, stride_sh = sf
+    data_ptr = ptr + (loc * stride_s + head * stride_h)[:, None]
+    scale_ptr = scale + (loc * stride_ss + head * stride_sh)[:, None]
+    x = tl.load(data_ptr + tl.arange(0, D // 4)[None, :], mask[:, None], other=0)
+    s = tl.load(scale_ptr + tl.arange(0, D // 32)[None, :], mask[:, None], other=0)
+    return _dequant_fp4_mx_tile_2d(
+        tl.interleave(x & 255, x >> 8),
+        tl.interleave(s & 255, s >> 8),
+        loc.shape[0],
+        D,
+    ).to(tl.bfloat16)
+
+
+@triton.jit
 def _fwd_kernel(
     Q_Extend,
     K_Extend,
@@ -451,6 +471,8 @@ def _fwd_kernel(
     aux0_stride_t=0,
     aux0_stride_h=0,
     aux0_len=0,
+    K_Scale=None,
+    V_Scale=None,
 ):
     if USE_COMPACT_TILE_GRID:
         output_tile = tl.program_id(0)
@@ -617,11 +639,23 @@ def _fwd_kernel(
                     + cur_kv_head * stride_buf_kh
                     + offs_d[:, None]
                 )
-            k = tl.load(
-                K_Buffer + offs_buf_k,
-                mask=(mask_n[None, :]) & (mask_d[:, None]),
-                other=0.0,
-            )
+            if K_Scale is not None:
+                k = _load_fp4_prefix(
+                    K_Buffer,
+                    K_Scale,
+                    offs_kv_loc,
+                    cur_kv_head,
+                    mask_n,
+                    stride_buf_kbs,
+                    stride_buf_kh,
+                    BLOCK_DMODEL,
+                ).T
+            else:
+                k = tl.load(
+                    K_Buffer + offs_buf_k,
+                    mask=(mask_n[None, :]) & (mask_d[:, None]),
+                    other=0.0,
+                )
             # gfx1250: triton tl.dot(fp8, fp8) returns garbage (~1e34+) for contraction
             # dim K>=128 (K=64 ok). This prefix read fires when a radix-cache prefix is
             # reused (prefill reads the cached fp8 KV), and the MLA nope dot has K=512,
@@ -711,11 +745,23 @@ def _fwd_kernel(
                     + cur_kv_head * stride_buf_vh
                     + offs_dv[None, :]
                 )
-            v = tl.load(
-                V_Buffer + offs_buf_v,
-                mask=mask_n[:, None] & mask_dv[None, :],
-                other=0.0,
-            )
+            if V_Scale is not None:
+                v = _load_fp4_prefix(
+                    V_Buffer,
+                    V_Scale,
+                    offs_kv_loc,
+                    cur_kv_head,
+                    mask_n,
+                    stride_buf_vbs,
+                    stride_buf_vh,
+                    BLOCK_DV,
+                )
+            else:
+                v = tl.load(
+                    V_Buffer + offs_buf_v,
+                    mask=mask_n[:, None] & mask_dv[None, :],
+                    other=0.0,
+                )
             if USE_FP8_PREFIX:
                 p_dot = (p * FP8_MAX).to(v.dtype)
                 acc = acc * re_scale[:, None] + tl.dot(p_dot, v) * (v_scale / FP8_MAX)
@@ -983,6 +1029,7 @@ def extend_attention_fwd(
     identity_kv_indices: bool = False,
     bf16_dot: bool = False,
     block_boundaries=None,
+    fp4_scales: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ):
     """
     q_extend, k_extend, v_extend, o_extend: contiguous tensors
@@ -995,6 +1042,7 @@ def extend_attention_fwd(
     respectively so DCP can compute those two parts separately.
     ``score_mod`` / ``aux_tensors`` add a custom term to the attention logits;
     see score_mod.py for the contract.
+    ``fp4_scales`` supplies block-16 UE8M0 scales for packed FP4-MX K/V.
     ``identity_kv_indices`` promises that the prefix buffer is densely packed,
     allowing direct addressing instead of loading an index for every token.
     ``bf16_dot``: with an FP8 cache and BF16 q, upcast the cached K/V and run the
@@ -1127,6 +1175,9 @@ def extend_attention_fwd(
         # ptxas 13.4 spills heavily on SM80 with 128 query rows and score_mod (#61826).
         BLOCK_M, num_warps = 32, 4
 
+    if fp4_scales is not None and (BLOCK_M, BLOCK_N) == (64, 128):
+        # One query tile suffices. Other tile shapes need their native MMA layout.
+        BLOCK_M = 16 if max_len_extend <= 16 else 32
     USE_CUSTOM_MASK = custom_mask is not None
     # Skip custom mask for prefix part
     SKIP_PREFIX_CUSTOM_MASK = skip_prefix_custom_mask
@@ -1190,6 +1241,14 @@ def extend_attention_fwd(
     if _is_hip:
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
 
+    if fp4_scales is not None:
+        for name, sf in zip(("K_Scale", "V_Scale"), fp4_scales):
+            scale = _reshape_block16_scales_3d(
+                sf, k_buffer.size(0), k_buffer.size(1), Lq
+            ).view(torch.uint16)
+            extra_kargs[name] = (scale, scale.stride(0), scale.stride(1))
+        k_buffer = k_buffer.view(torch.uint16)
+        v_buffer = v_buffer.view(torch.uint16)
     k_slot_stride, k_head_stride, k_page_stride, k_tok_stride = _extract_kv_strides(
         k_buffer, page_size
     )
