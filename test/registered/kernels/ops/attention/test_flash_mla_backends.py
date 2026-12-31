@@ -245,6 +245,33 @@ class TestGatherAndDequant(_SM120TestCase):
         )
 
 
+class TestSparseDecodeTorch(CustomTestCase):
+    def test_ignore_indices_past_each_cache_length(self):
+        """Padding past either top-k length need not point to allocated KV pages."""
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        cache, values = _build_kvcache(1, 64, device=device)
+        q = torch.zeros((2, 1, 1, _D), dtype=torch.bfloat16, device=device)
+        indices = torch.tensor(
+            [[[1, 64]], [[64, 64]]], dtype=torch.int32, device=device
+        )
+        extra = torch.tensor([[[64, 64]], [[2, 64]]], dtype=torch.int32, device=device)
+        lengths = torch.tensor([1, 0], dtype=torch.int32, device=device)
+        out, lse = _sm120_sparse_decode_fwd(
+            q,
+            cache,
+            indices,
+            lengths,
+            None,
+            _D,
+            _D**-0.5,
+            cache,
+            extra,
+            lengths.flip(0),
+        )
+        torch.testing.assert_close(out[:, 0, 0], values[0, 1:3])
+        torch.testing.assert_close(lse, torch.zeros_like(lse))
+
+
 class TestSparseDecodeTritonVsTorch(_SM120TestCase):
     def _run(
         self,
