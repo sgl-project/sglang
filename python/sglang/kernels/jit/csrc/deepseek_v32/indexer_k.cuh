@@ -1,3 +1,5 @@
+#pragma once
+
 // DSA indexer K kernels: single-head LayerNorm (not RMS), ropes the leading
 // kRopeDim dims, and fp8-quantizes the rotated activations. V3.2 drops the
 // Hadamard incoherence rotation; it is logit-preserving (see main_norm_rope.cuh).
@@ -9,23 +11,23 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/math.cuh>
-#include <sgl_kernel/tile.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
-#include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
 #include <sgl_kernel/dsa/indexer_rope.cuh>
+#include <sgl_kernel/quantization/fp8.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 
 namespace sglang {
 
-using deepseek_v4::fp8::pack_fp8;
+using device::fp8::pack_fp8;
 
 constexpr uint32_t kFusedKIndexerBlockSize = 128;
 constexpr uint32_t kFusedKIndexerNumWarps = kFusedKIndexerBlockSize / device::kWarpThreads;
@@ -159,6 +161,12 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope(const __grid_constant__ FusedKIn
 
 template <typename DType, bool kUsePDL, bool kHadamard = false, bool kNeoxStyle = false>
 struct FusedKIndexerNormRopeKernel {
+  static constexpr int64_t kHeadDim = 128;
+  static constexpr int64_t kRopeDim = 64;
+  static constexpr int64_t kInputAlign = alignof(device::AlignedVector<DType, 4>);
+  static constexpr int64_t kFloat4Align = alignof(device::AlignedVector<float, 4>);
+  static constexpr int64_t kCosSinAlign = kNeoxStyle ? kFloat4Align : alignof(float);
+
   template <typename PosT>
   static constexpr auto kernel = fused_k_indexer_norm_rope<DType, PosT, kUsePDL, kHadamard, kNeoxStyle>;
 
@@ -169,10 +177,8 @@ struct FusedKIndexerNormRopeKernel {
       const tvm::ffi::TensorView bias,
       const tvm::ffi::TensorView cos_sin_cache,
       const tvm::ffi::TensorView positions,
-      double eps) {
+      float eps) {
     using namespace host;
-    constexpr int64_t kHeadDim = 128;
-    constexpr int64_t kRopeDim = 64;
 
     auto B = SymbolicSize{"batch_size"};
     auto device_ = SymbolicDevice{};
@@ -182,23 +188,27 @@ struct FusedKIndexerNormRopeKernel {
         .with_strides({-1, 1})
         .with_dtype<DType>()
         .with_device(device_)
+        .ensure_alignment(kInputAlign)
         .verify(k_input);
     TensorMatcher({B, kHeadDim})  //
-        .with_strides({kHeadDim, 1})
         .with_dtype<DType>()
         .with_device(device_)
+        .ensure_alignment(kInputAlign)
         .verify(k_out);
     TensorMatcher({kHeadDim})  //
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kFloat4Align)
         .verify(weight);
     TensorMatcher({kHeadDim})  //
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kFloat4Align)
         .verify(bias);
     TensorMatcher({-1, kRopeDim})  //
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kCosSinAlign)
         .verify(cos_sin_cache);
     auto pos_dtype = SymbolicDType{};
     TensorMatcher({B})  //
@@ -208,6 +218,7 @@ struct FusedKIndexerNormRopeKernel {
 
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
     if (batch_size == 0) return;
+    CHECK_HOST(cos_sin_cache.size(0) > 0);
 
     const auto params = FusedKIndexerNormRopeParams{
         .k_input = k_input.data_ptr(),
@@ -218,7 +229,7 @@ struct FusedKIndexerNormRopeKernel {
         .positions = positions.data_ptr(),
         .k_input_stride_batch = k_input.stride(0),
         .batch_size = batch_size,
-        .eps = static_cast<float>(eps),
+        .eps = eps,
     };
     const auto num_blocks = div_ceil(batch_size, kFusedKIndexerNumWarps);
     const auto k_int32 = kernel<int32_t>;
@@ -382,6 +393,8 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ Fu
   if (lane_id == 0) *reinterpret_cast<float*>(scale_ptr) = scale;
 }
 
+#undef K_INDEXER_KERNEL
+
 template <
     typename DType,
     bool kUsePDL,
@@ -391,9 +404,16 @@ template <
     bool kSkipRope = false,
     bool kPow2Scale = false>
 struct FusedKIndexerNormRopeStoreKernel {
+  static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
+
+  static constexpr int64_t kHeadDim = 128;
+  static constexpr int64_t kRopeDim = 64;
   static constexpr int32_t kPageBits = std::countr_zero(kPageSize);
   static constexpr int64_t kPageBytes = 132ll * kPageSize;
-  static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
+  static constexpr int64_t kInputAlign = alignof(device::AlignedVector<DType, 4>);
+  static constexpr int64_t kFloat4Align = alignof(device::AlignedVector<float, 4>);
+  static constexpr int64_t kCosSinAlign = kNeoxStyle ? kFloat4Align : alignof(float);
+  static constexpr int64_t kCacheAlign = std::max(alignof(device::AlignedVector<fp8x2_e4m3_t, 2>), alignof(float));
 
   template <typename PosT>
   static constexpr auto kernel =
@@ -406,23 +426,22 @@ struct FusedKIndexerNormRopeStoreKernel {
       const tvm::ffi::TensorView indices,
       const tvm::ffi::TensorView weight,
       const tvm::ffi::TensorView bias,
-      double eps,
+      float eps,
       host::SymbolicSize& B,
       host::SymbolicDevice& device_) {
     using namespace host;
-    constexpr int64_t kHeadDim = 128;
 
     TensorMatcher({B, kHeadDim})  //
         .with_strides({-1, 1})
         .with_dtype<DType>()
         .with_device(device_)
+        .ensure_alignment(kInputAlign)
         .verify(k_input);
-    auto num_pages = SymbolicSize{"num_pages"};
-    auto page_stride = SymbolicSize{"page_stride"};
-    TensorMatcher({num_pages, kPageBytes})  // one row per page, rows may be strided
-        .with_strides({page_stride, 1})
+    TensorMatcher({-1, kPageBytes})  // one row per page, rows may be strided
+        .with_strides({-1, 1})
         .with_dtype<uint8_t>()
         .with_device(device_)
+        .ensure_alignment(kCacheAlign)
         .verify(cache);
     TensorMatcher({B})  //
         .with_dtype<int64_t>()
@@ -431,19 +450,17 @@ struct FusedKIndexerNormRopeStoreKernel {
     TensorMatcher({kHeadDim})  //
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kFloat4Align)
         .verify(weight);
     TensorMatcher({kHeadDim})  //
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kFloat4Align)
         .verify(bias);
 
     // A single-page view may report any row stride (DLPack normalizes it).
-    const int64_t cache_page_stride = num_pages.unwrap() > 1 ? page_stride.unwrap() : kPageBytes;
-    // the fp32 scales need 4-byte alignment in every page
-    RuntimeCheck(
-        cache_page_stride >= kPageBytes && cache_page_stride % 4 == 0,
-        "invalid index-K page stride: ",
-        cache_page_stride);
+    const auto cache_page_stride = cache.size(0) > 1 ? cache.stride(0) : kPageBytes;
+    CHECK_HOST(cache_page_stride >= kPageBytes) << cache_page_stride;
 
     return FusedKIndexerNormRopeStoreParams{
         .k_input = k_input.data_ptr(),
@@ -456,7 +473,7 @@ struct FusedKIndexerNormRopeStoreKernel {
         .k_input_stride_batch = k_input.stride(0),
         .cache_page_stride = cache_page_stride,
         .batch_size = static_cast<uint32_t>(B.unwrap()),
-        .eps = static_cast<float>(eps),
+        .eps = eps,
     };
   }
 
@@ -466,7 +483,8 @@ struct FusedKIndexerNormRopeStoreKernel {
       const tvm::ffi::TensorView indices,
       const tvm::ffi::TensorView weight,
       const tvm::ffi::TensorView bias,
-      double eps) {
+      float eps) {
+    static_assert(kSkipRope, "FusedKIndexerNormRopeStoreKernel::forward_nope requires kSkipRope == true");
     using namespace host;
 
     auto B = SymbolicSize{"batch_size"};
@@ -474,6 +492,7 @@ struct FusedKIndexerNormRopeStoreKernel {
     device_.set_options<kDLGPU>();
     const auto params = make_params(k_input, cache, indices, weight, bias, eps, B, device_);
     if (params.batch_size == 0) return;
+    CHECK_HOST(cache.size(0) > 0);
 
     const auto num_blocks = div_ceil(params.batch_size, kFusedKIndexerNumWarps);
     // kSkipRope never reads positions, so PosT = int32_t is an arbitrary instantiation.
@@ -489,9 +508,9 @@ struct FusedKIndexerNormRopeStoreKernel {
       const tvm::ffi::TensorView bias,
       const tvm::ffi::TensorView cos_sin_cache,
       const tvm::ffi::TensorView positions,
-      double eps) {
+      float eps) {
+    static_assert(!kSkipRope, "FusedKIndexerNormRopeStoreKernel::forward requires kSkipRope == false");
     using namespace host;
-    constexpr int64_t kRopeDim = 64;
 
     auto B = SymbolicSize{"batch_size"};
     auto device_ = SymbolicDevice{};
@@ -500,6 +519,7 @@ struct FusedKIndexerNormRopeStoreKernel {
     TensorMatcher({-1, kRopeDim})  //
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kCosSinAlign)
         .verify(cos_sin_cache);
     auto pos_dtype = SymbolicDType{};
     TensorMatcher({B})  //
@@ -507,6 +527,8 @@ struct FusedKIndexerNormRopeStoreKernel {
         .with_device(device_)
         .verify(positions);
     if (params.batch_size == 0) return;
+    CHECK_HOST(cache.size(0) > 0);
+    CHECK_HOST(cos_sin_cache.size(0) > 0);
 
     params.cos_sin_cache = static_cast<const float*>(cos_sin_cache.data_ptr());
     params.positions = positions.data_ptr();

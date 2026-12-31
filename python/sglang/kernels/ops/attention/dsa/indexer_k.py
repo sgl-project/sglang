@@ -10,6 +10,7 @@ from sglang.kernels.jit.utils import (
 )
 
 _CUDA_FILE = "deepseek_v32/indexer_k.cuh"
+_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 
 
 def _rope_suffix(hadamard: bool, neox_style: bool) -> str:
@@ -20,6 +21,8 @@ def _rope_suffix(hadamard: bool, neox_style: bool) -> str:
 def _jit_k_indexer_norm_rope_module(
     dtype: torch.dtype, hadamard: bool, neox_style: bool
 ):
+    if dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"Unsupported dtype {dtype}. Supported: bfloat16, float16")
     args = make_cpp_args(dtype, is_arch_support_pdl(), hadamard, neox_style)
     return load_jit(
         "dpsk_v32_k_indexer_norm_rope" + _rope_suffix(hadamard, neox_style),
@@ -39,6 +42,8 @@ def _jit_k_indexer_norm_rope_store_module(
     neox_style: bool,
     pow2_scale: bool,
 ):
+    if dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"Unsupported dtype {dtype}. Supported: bfloat16, float16")
     args = make_cpp_args(
         dtype, is_arch_support_pdl(), page_size, hadamard, neox_style, False, pow2_scale
     )
@@ -65,11 +70,11 @@ def fused_k_indexer_norm_rope(
     hadamard: bool = False,
     neox_style: bool = False,
 ) -> torch.Tensor:
-    """Indexer K: LayerNorm + RoPE on leading dims (+ 128-pt Hadamard) -> bf16.
+    """Indexer K: LayerNorm + RoPE on leading dims (+ 128-pt Hadamard) -> bf16/fp16.
     CUDA only."""
+    module = _jit_k_indexer_norm_rope_module(k_input.dtype, hadamard, neox_style)
     # k_input may be a non-contiguous wk slice; output is always contiguous.
     k_out = torch.empty(k_input.shape, dtype=k_input.dtype, device=k_input.device)
-    module = _jit_k_indexer_norm_rope_module(k_input.dtype, hadamard, neox_style)
     module.forward(
         k_input,
         k_out,
@@ -77,7 +82,7 @@ def fused_k_indexer_norm_rope(
         bias,
         cos_sin_cache,
         positions,
-        float(eps),
+        eps,
     )
     return k_out
 
@@ -102,9 +107,8 @@ def fused_k_indexer_norm_rope_store(
 
     ``cache`` is (num_pages, 132 * page_size) uint8 with one row per page; its
     rows may be strided, and the kernel follows ``cache.stride(0)``. With
-    ``pow2_scale`` the fp32 scale is rounded up to a power of two."""
-    if not out_cache_loc.is_contiguous():
-        out_cache_loc = out_cache_loc.contiguous()
+    ``pow2_scale`` the fp32 scale is rounded up to a power of two.
+    ``out_cache_loc`` must be a contiguous 1D int64 tensor."""
     module = _jit_k_indexer_norm_rope_store_module(
         k_input.dtype, page_size, hadamard, neox_style, pow2_scale
     )
@@ -116,7 +120,7 @@ def fused_k_indexer_norm_rope_store(
         bias,
         cos_sin_cache,
         positions,
-        float(eps),
+        eps,
     )
 
 
@@ -124,6 +128,8 @@ def fused_k_indexer_norm_rope_store(
 def _jit_k_indexer_norm_store_module(
     dtype: torch.dtype, page_size: int, hadamard: bool
 ):
+    if dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"Unsupported dtype {dtype}. Supported: bfloat16, float16")
     neox_style, skip_rope = False, True
     args = make_cpp_args(
         dtype, is_arch_support_pdl(), page_size, hadamard, neox_style, skip_rope
@@ -151,9 +157,9 @@ def fused_k_indexer_norm_store(
     hadamard: bool = False,
 ) -> None:
     """NoPE Indexer K + fused store: LayerNorm (+ Hadamard) + fp8 act-quant +
-    paged index-k cache write, in one launch. CUDA only."""
-    if not out_cache_loc.is_contiguous():
-        out_cache_loc = out_cache_loc.contiguous()
+    paged index-k cache write, in one launch. CUDA only.
+
+    ``out_cache_loc`` must be a contiguous 1D int64 tensor."""
     module = _jit_k_indexer_norm_store_module(k_input.dtype, page_size, hadamard)
     module.forward(
         k_input,
@@ -161,5 +167,5 @@ def fused_k_indexer_norm_store(
         out_cache_loc,
         weight,
         bias,
-        float(eps),
+        eps,
     )
