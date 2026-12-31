@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
+from packaging.version import Version
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
@@ -40,7 +43,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_npu
 
 _is_npu = is_npu()
 _is_cuda = is_cuda()
@@ -48,6 +51,40 @@ _is_cuda = is_cuda()
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
+
+
+@functools.lru_cache(maxsize=1)
+def _gfx950_indexer_enabled() -> bool:
+    if not (
+        envs.SGLANG_ROCM_GFX950_QSA_INDEXER.get()
+        and torch.version.hip is not None
+        and is_gfx95_supported()
+    ):
+        return False
+    import triton
+
+    # The top-k's shared-memory histogram has no AMD lowering before Triton 3.8.
+    return Version(triton.__version__) >= Version("3.8")
+
+
+def _use_gfx950_indexer(
+    q: torch.Tensor, compressed_cache: torch.Tensor, block_topk: int
+) -> bool:
+    # Head width 128 matches the gfx950 shared-memory profile; larger heads
+    # (e.g. 320 rounded to 512) exceed the 160 KiB workgroup limit.
+    return (
+        _gfx950_indexer_enabled()
+        and q.is_cuda
+        and q.dtype == torch.bfloat16
+        and q.shape[-1] == 128
+        and compressed_cache.dtype == torch.bfloat16
+        and compressed_cache.dim() == 4
+        and compressed_cache.shape[2] == 1
+        and compressed_cache.is_contiguous()
+        and 0 < block_topk <= 2048
+        and block_topk & (block_topk - 1) == 0
+        and not is_batch_invariant_mode_enabled()
+    )
 
 
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
@@ -682,6 +719,23 @@ class QSAIndexer(MultiPlatformOp):
         defer_expansion: bool = False,
         rows_per_request: int = 1,
     ) -> torch.Tensor:
+        if _use_gfx950_indexer(q, compressed_cache, self.block_topk):
+            block_indices = self._gfx950_select_decode_blocks(
+                q,
+                compressed_cache,
+                compressed_page_table,
+                compressed_lengths,
+                rows_per_request,
+            )
+            if defer_expansion:
+                return block_indices
+            return expand_qsa_block_indices(
+                block_indices,
+                query_positions,
+                sequence_lengths,
+                compress_ratio=self.compress_ratio,
+                token_topk=self.token_topk,
+            )
         # Ragged v2 selects every key on short rows without reading their scores.
         use_topk_v2 = (
             not _is_npu
@@ -715,6 +769,46 @@ class QSAIndexer(MultiPlatformOp):
             sequence_lengths,
             compress_ratio=self.compress_ratio,
             token_topk=self.token_topk,
+        )
+
+    def _gfx950_select_decode_blocks(
+        self,
+        q: torch.Tensor,
+        compressed_cache: torch.Tensor,
+        compressed_page_table: torch.Tensor,
+        compressed_lengths: torch.Tensor,
+        rows_per_request: int,
+    ) -> torch.Tensor:
+        """Block top-k of decode rows with the gfx950 Gluon indexer: the same
+        relu head-sum scores and selection, sorted, -1 padded."""
+        from sglang.kernels.ops.attention.qsa_indexer_gluon_gfx950 import (
+            launch_gluon_qsa_block_scores_gfx950,
+            launch_gluon_qsa_block_topk_select_gfx950,
+        )
+
+        rows = q.shape[0]
+        # The scorer reads lengths and page ids with unit stride.
+        lengths = compressed_lengths.to(torch.int32).contiguous()
+        page_table = compressed_page_table.to(torch.int32).contiguous()
+        request_rows = torch.arange(rows, device=q.device, dtype=torch.int32)
+        if rows_per_request > 1 and rows % rows_per_request == 0:
+            # Verify rows of one request are consecutive and share its page-table row.
+            page_table = page_table[::rows_per_request].contiguous()
+            request_rows = request_rows // rows_per_request
+        else:
+            rows_per_request = 1
+        logits = launch_gluon_qsa_block_scores_gfx950(
+            q[:, : self.index_n_heads],
+            compressed_cache.view(-1, 1, compressed_cache.shape[-1]),
+            page_table,
+            request_rows,
+            lengths,
+            page_size=compressed_cache.shape[1],
+            min_scored_len=self.block_topk,
+            queries_per_request=rows_per_request,
+        )
+        return launch_gluon_qsa_block_topk_select_gfx950(
+            logits, self.block_topk, lengths=lengths
         )
 
     def forward_cuda_cp(
