@@ -31,10 +31,14 @@ pub enum Error {
     #[error("to_scheduler channel full")]
     QueueFull(QueueStage),
 
+    /// A worker could not start a multimodal offload. Preserve the legacy
+    /// display text and MM counter; the opt-in response names the resource.
+    #[error("to_scheduler channel full")]
+    MmOffloadFull,
+
     /// MM family admission turned the request away: its media is new and the
     /// MM queue is at or above its high-water mark (`FamilyAdmission`).
-    /// Surfaced as 429, not a full queue's 503, so a router does not count it
-    /// toward ejecting the engine.
+    /// Always surfaced as 429 so a router does not count it toward ejection.
     #[error("mm queue above its high-water mark: new media refused")]
     MmFamilyShed,
 
@@ -60,7 +64,7 @@ impl Error {
                 | Error::Detokenize(_)
                 | Error::Codec(_)
                 | Error::Internal(_)
-        )
+        ) || matches!(self, Error::Encode(MediaError::Status(abort)) if abort.http_status().is_server_error())
     }
 
     /// Why the client's request is at fault, as the client reads it, or `None`
@@ -70,6 +74,9 @@ impl Error {
         match self {
             Error::Validation(message) | Error::Encode(MediaError::Client(message)) => {
                 Some(message)
+            }
+            Error::Encode(MediaError::Status(abort)) if abort.http_status().is_client_error() => {
+                Some(abort.client_message())
             }
             _ => None,
         }

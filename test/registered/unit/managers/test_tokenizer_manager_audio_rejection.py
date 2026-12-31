@@ -45,6 +45,7 @@ def _make_mm_processor(declares_audio: bool):
     return SimpleNamespace(
         mm_tokens=SimpleNamespace(audio_token="<|audio|>" if declares_audio else None),
         prefer_tokenized_input=False,
+        generates_input_ids_from_raw_prompt=False,
     )
 
 

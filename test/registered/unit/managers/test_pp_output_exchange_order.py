@@ -78,7 +78,12 @@ def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
         role="scheduler", ranks={"world_rank": pp_rank}, pp_size=2, **server_args
     ):
         scheduler._pp_send_recv_and_preprocess_output_tensors(
-            0, 1, [None, target], [None, None], deque(), None
+            0,
+            1,
+            [None, target],
+            [None, pp_mod.PPBatchMetadata(can_run_cuda_graph=False)],
+            deque(),
+            None,
         )
     return ops
 
