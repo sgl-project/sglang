@@ -6,14 +6,33 @@ import triton.language as tl
 
 
 @triton.jit
-def _mark(Indices, Bits, WORDS: tl.constexpr):
+def _mark(
+    Indices, Bits, CuQ, CuK, Lengths, Rows, LIMIT: tl.constexpr, WORDS: tl.constexpr
+):
     row = tl.program_id(0)
     col = tl.arange(0, 512)
-    ids = tl.load(Indices + row * 2051 + col * 4) // 4
+    base = Indices + row * 2051
+    start = tl.load(base + col * 4)
+    valid = (start >= 0) & (start <= LIMIT - 4) & ((start & 3) == 0)
+    for i in tl.static_range(1, 4):
+        valid &= tl.load(base + col * 4 + i) == start + i
+    ids = start >> 2
+    ok = (tl.load(CuQ) == 0) & (tl.load(CuQ + 1) == Rows)
+    ok &= (tl.load(CuK) == 0) & (tl.load(CuK + 1) == LIMIT)
+    ok &= tl.load(Lengths) == LIMIT
+    first = tl.load(base + 2048)
+    for i in tl.static_range(3):
+        token = tl.load(base + 2048 + i)
+        ok &= (token == -1) | ((first >= 0) & (token == first + i) & (token < LIMIT))
+        if i > 0:
+            ok &= (token == -1) | (tl.load(base + 2047 + i) >= 0)
+    # A causal tail starts at the next open block.
+    ok &= (first == -1) | ((first & 3) == 0)
+    valid &= (first == -1) | (start < first)
     tl.atomic_or(
         Bits + row * WORDS + (ids >> 5),
         1 << (ids & 31),
-        mask=(ids >= 0) & (ids < WORDS * 32),
+        mask=valid & ok,
         sem="relaxed",
     )
 
@@ -30,7 +49,9 @@ def _compact(Bits, Blocks, Counts, WORDS: tl.constexpr):
     keep = (tag != 0).to(tl.int32)
     rank = tl.cumsum(keep, 0)
     tl.store(Blocks + pair * 1024 + rank - 1, block * 4 + tag, tag != 0)
-    tl.store(Counts + pair, tl.sum(keep, 0))
+    # Missing, invalid and repeated blocks all reduce the bitmap cardinality.
+    complete = (tl.sum(tag & 1, 0) == 512) & (tl.sum(tag & 2, 0) == 1024)
+    tl.store(Counts + pair, tl.where(complete, tl.sum(keep, 0), -1))
 
 
 @triton.jit
@@ -58,7 +79,9 @@ def _attend(
     mx = tl.full((16,), -float("inf"), tl.float32)
     z = tl.full((16,), 0.0, tl.float32)
     acc = tl.full((16, 256), 0.0, tl.float32)
-    end = tl.load(Counts + pair) * 4
+    # A rejected pair runs no tiles, including the two partial tails.
+    count_blocks = tl.load(Counts + pair)
+    end = tl.where(count_blocks < 0, -64, count_blocks * 4)
     for start in range(split * 64, end + 6, SPLITS * 64):
         x = start + tl.arange(0, 64)
         packed = tl.load(Blocks + pair * 1024 + x // 4, x < end, 0)
@@ -122,6 +145,9 @@ def paired_prefill(
     k,
     v,
     indices,
+    cu_q,
+    cu_k,
+    kv_lens,
 ):
     """Run FP16 prefill over packed K/V with -1 padded causal tails.
     Each row must contain 512 distinct complete four-token blocks. The caller
@@ -139,7 +165,10 @@ def paired_prefill(
         raise ValueError("Expected packed KV with two heads of size 256")
     out = torch.empty_like(q)
     data = (q, k, v)
-    tensors = (*data, indices)
+    metadata = (cu_q, cu_k, kv_lens)
+    if any(t.dtype != torch.int32 for t in metadata):
+        raise ValueError("Expected int32 packed lengths")
+    tensors = (*data, indices, *metadata)
     if not 2048 <= limit <= 16384 or indices.shape != (n, 2051):
         raise ValueError("Unsupported paired QSA context or index layout")
     if any(x.device != q.device or not x.is_contiguous() for x in tensors):
@@ -162,8 +191,10 @@ def paired_prefill(
             if splits > 1
             else out
         )
-        _mark[(n,)](indices, bits, words)
+        _mark[(n,)](indices, bits, cu_q, cu_k, kv_lens, n, limit, words)
         _compact[(n // 2,)](bits, blocks, counts, words)
+        if not torch.cuda.is_current_stream_capturing() and (counts < 0).any().item():
+            raise ValueError("Invalid paired QSA selection or request metadata")
         _attend[(n // 2, 2, splits)](
             q,
             k,

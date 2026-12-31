@@ -2812,12 +2812,7 @@ def test_qsa_triton_empty_rows_and_all_masked_tiles_are_finite():
     assert torch.equal(out_pf[1], torch.zeros_like(out_pf[1]))
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 0),
-    reason="SM80 paired prefill",
-)
-@pytest.mark.parametrize("shift", [0, 15, 512])
-def test_paired_sm80_preserves_selection_and_tail(shift):
+def _paired_sm80_case(shift, invalid=None):
     # A union of 527 blocks puts the final six tail slots across a tile boundary.
     n, length = 4, 4112
     device = torch.device("cuda")
@@ -2833,24 +2828,88 @@ def test_paired_sm80_preserves_selection_and_tail(shift):
         4 * blocks[:, :, None] + torch.arange(4, device=device, dtype=torch.int32)
     ).reshape(n, -1)
     ids = torch.cat((expanded, tail), dim=1)
-    actual = sparse_gqa_fwd_interface_triton_ck(
-        q,
-        k,
-        v,
-        ids,
-        torch.tensor([0, n], device=device, dtype=torch.int32),
-        torch.tensor([0, length], device=device, dtype=torch.int32),
-        torch.tensor([length], device=device, dtype=torch.int32),
-        1 / 16,
-        n,
-        paired_sm80=True,
-    )
-    for row in range(n):
+    gate = None
+    cu_q = torch.tensor([0, n], device=device, dtype=torch.int32)
+    cu_k = torch.tensor([0, length], device=device, dtype=torch.int32)
+    kv_lens = torch.tensor([length], device=device, dtype=torch.int32)
+    if invalid == "duplicate":
+        ids[0, 4:8] = ids[0, :4]
+    elif invalid == "short":
+        ids[0, 2044:] = -1
+    elif invalid == "misaligned":
+        ids[0, 2] = 7
+    elif invalid == "tail":
+        ids[0, 2049] = 4096
+    elif invalid == "bounds":
+        ids[0, :4] += length
+    elif invalid == "length":
+        kv_lens[0] -= 1
+
+    def run():
+        return sparse_gqa_fwd_interface_triton_ck(
+            q,
+            k,
+            v,
+            ids,
+            cu_q,
+            cu_k,
+            kv_lens,
+            1 / 16,
+            n,
+            paired_sm80=True,
+        )
+
+    return run, ids, q, k, v, ids, gate
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 0),
+    reason="SM80 paired prefill",
+)
+@pytest.mark.parametrize("shift", [0, 15, 512])
+def test_paired_sm80_preserves_selection_and_tail(shift):
+    run, _, q, k, v, ids, gate = _paired_sm80_case(shift)
+    actual = run()
+    for row in range(q.shape[0]):
         selected = ids[row][ids[row] >= 0].long()
         keys, values = [x[selected].transpose(0, 1).float() for x in (k, v)]
         scores = q[row].view(2, 8, 256).float() @ keys.transpose(1, 2)
         ref = ((scores / 16).softmax(-1) @ values).reshape(16, 256)
         torch.testing.assert_close(actual[row].float(), ref, atol=0.0004, rtol=0.02)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 0),
+    reason="SM80 paired prefill",
+)
+@pytest.mark.parametrize(
+    "invalid", ["duplicate", "short", "misaligned", "tail", "bounds", "length"]
+)
+def test_paired_sm80_rejects_invalid_selection(invalid):
+    run, *_ = _paired_sm80_case(0, invalid)
+    with pytest.raises(ValueError, match="Invalid paired QSA"):
+        run()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 0),
+    reason="SM80 paired prefill",
+)
+def test_paired_sm80_revalidates_graph_inputs():
+    with torch.cuda.stream(torch.cuda.Stream()):
+        run, selection, *_ = _paired_sm80_case(15)
+        expected = run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            out = run()
+        first = selection[0, 0].clone()
+        selection[0, 0] = -1
+        graph.replay()
+        torch.testing.assert_close(out[:2], torch.zeros_like(out[:2]))
+        torch.testing.assert_close(out[2:], expected[2:], atol=0, rtol=0)
+        selection[0, 0] = first
+        graph.replay()
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
 if __name__ == "__main__":
