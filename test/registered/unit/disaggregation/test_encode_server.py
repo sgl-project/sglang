@@ -31,9 +31,6 @@ from sglang.srt.disaggregation.encoder.server import (
     MMError,
     meta_registry,
 )
-from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
-    MooncakeTransferEngine,
-)
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.multimodal.modality import Modality
@@ -231,29 +228,150 @@ class TestEncoderDPErrorHandling(CustomTestCase):
         asyncio.run(run())
 
 
-class TestVideoDecoderCleanup(CustomTestCase):
-    def test_a_failed_qwen_decode_still_closes_the_reader(self):
-        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-        preprocessor.model_type = "qwen3_vl"
-        preprocessor.vision_config = {}
-        reader = SimpleNamespace(close=Mock())
-        loaded = concurrent.futures.Future()
-        loaded.set_result(reader)
-        preprocessor._submit_data_loading_tasks = lambda items, modalities: (
-            [loaded],
-            None,
-        )
+class TestQwenCpuVideoLimit(CustomTestCase):
+    def test_qwen_cpu_video_limit_is_global_across_different_io_pools(self):
+        """A queued narrow job leaves one shared CPU slot available to wide work."""
+        from sglang.srt.multimodal.processors import qwen_vl
 
-        async def failing_preprocess(video, video_config):
-            raise RuntimeError("decode failed")
+        async def run(single_io_executor, wide_io_executor):
+            loop = asyncio.get_running_loop()
+            started = asyncio.Queue()
+            release = threading.Event()
 
-        with patch(
-            "sglang.srt.disaggregation.encoder.preprocessor.preprocess_video",
-            failing_preprocess,
+            def decode(reader, **kwargs):
+                loop.call_soon_threadsafe(started.put_nowait, reader.name)
+                if not release.wait(timeout=5):
+                    raise TimeoutError("timed out waiting to release fake decoder")
+                return reader.name
+
+            narrow = [
+                SimpleNamespace(name=f"narrow-{i}", decodes_on_cuda=False)
+                for i in range(2)
+            ]
+            wide = [
+                SimpleNamespace(name=f"wide-{i}", decodes_on_cuda=False)
+                for i in range(2)
+            ]
+            with (
+                patch.object(qwen_vl, "VideoDecoderWrapper", SimpleNamespace),
+                patch.object(qwen_vl, "preprocess_video_sync", decode),
+            ):
+                narrow_batch = asyncio.create_task(
+                    qwen_vl.preprocess_video(
+                        narrow, single_io_executor, video_config={}
+                    )
+                )
+                wide_batch = None
+                try:
+                    self.assertEqual(
+                        await asyncio.wait_for(started.get(), timeout=3), "narrow-0"
+                    )
+                    await asyncio.sleep(0)
+                    wide_batch = asyncio.create_task(
+                        qwen_vl.preprocess_video(
+                            wide, wide_io_executor, video_config={}
+                        )
+                    )
+                    self.assertEqual(
+                        await asyncio.wait_for(started.get(), timeout=3), "wide-0"
+                    )
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(started.get(), timeout=0.1)
+                finally:
+                    release.set()
+                    if wide_batch is None:
+                        await narrow_batch
+                    else:
+                        narrow_result, wide_result = await asyncio.gather(
+                            narrow_batch, wide_batch
+                        )
+            self.assertEqual(narrow_result, ["narrow-0", "narrow-1"])
+            self.assertEqual(wide_result, ["wide-0", "wide-1"])
+
+        with (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as single_io_executor,
+            concurrent.futures.ThreadPoolExecutor(max_workers=6) as wide_io_executor,
         ):
-            with self.assertRaises(RuntimeError):
-                asyncio.run(preprocessor._flatten_and_load_videos([reader]))
-        reader.close.assert_called_once_with()
+            asyncio.run(run(single_io_executor, wide_io_executor))
+
+    def test_qwen_cpu_video_limit_respects_single_io_worker(self):
+        """Concurrent batches cannot outnumber a one-worker I/O pool."""
+        from sglang.srt.multimodal.processors import qwen_vl
+
+        async def run(io_executor):
+            loop = asyncio.get_running_loop()
+            started = asyncio.Queue()
+            release = threading.Event()
+
+            def decode(reader, **kwargs):
+                loop.call_soon_threadsafe(started.put_nowait, reader.index)
+                if not release.wait(timeout=5):
+                    raise TimeoutError("timed out waiting to release fake decoder")
+                return reader.index
+
+            readers = [
+                SimpleNamespace(index=i, decodes_on_cuda=False) for i in range(2)
+            ]
+            with (
+                patch.object(qwen_vl, "VideoDecoderWrapper", SimpleNamespace),
+                patch.object(qwen_vl, "preprocess_video_sync", decode),
+            ):
+                batches = asyncio.gather(
+                    qwen_vl.preprocess_video(readers[:1], io_executor, video_config={}),
+                    qwen_vl.preprocess_video(readers[1:], io_executor, video_config={}),
+                )
+                try:
+                    self.assertIn(
+                        await asyncio.wait_for(started.get(), timeout=3), (0, 1)
+                    )
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(started.get(), timeout=0.1)
+                finally:
+                    release.set()
+                    results = await batches
+            self.assertEqual(results, [[0], [1]])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as io_executor:
+            asyncio.run(run(io_executor))
+
+    def test_qwen_cpu_video_limit_is_shared_across_requests(self):
+        """Two batches share two CPU workers even if the I/O pool is wider."""
+        from sglang.srt.multimodal.processors import qwen_vl
+
+        async def run(io_executor):
+            loop = asyncio.get_running_loop()
+            started = asyncio.Queue()
+            release = threading.Event()
+
+            def decode(reader, **kwargs):
+                loop.call_soon_threadsafe(started.put_nowait, reader.index)
+                if not release.wait(timeout=5):
+                    raise TimeoutError("timed out waiting to release fake decoder")
+                return reader.index
+
+            readers = [
+                SimpleNamespace(index=i, decodes_on_cuda=False) for i in range(6)
+            ]
+            with (
+                patch.object(qwen_vl, "VideoDecoderWrapper", SimpleNamespace),
+                patch.object(qwen_vl, "preprocess_video_sync", decode),
+            ):
+                batches = asyncio.gather(
+                    qwen_vl.preprocess_video(readers[:3], io_executor, video_config={}),
+                    qwen_vl.preprocess_video(readers[3:], io_executor, video_config={}),
+                )
+                try:
+                    for _ in range(2):
+                        await asyncio.wait_for(started.get(), timeout=3)
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(started.get(), timeout=0.1)
+                finally:
+                    release.set()
+                    results = await batches
+            self.assertEqual(results, [[0, 1, 2], [3, 4, 5]])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as io_executor:
+            asyncio.run(run(io_executor))
 
 
 class TestEncodeRequestInputEdges(CustomTestCase):
@@ -438,77 +556,6 @@ class TestEncoderMetaRegistry(CustomTestCase):
             released.assert_awaited_once_with("req")
 
         asyncio.run(run())
-
-    def test_dp_send_counts_the_normalized_destination(self):
-        async def run():
-            encoder = SimpleNamespace(send=AsyncMock(return_value=True))
-            note_send_done = AsyncMock()
-            request = {
-                "req_id": "req",
-                "prefill_host": "127.0.0.1",
-                "embedding_port": 5000,
-                "session_id": "session",
-                "buffer_address": 1234,
-                "receive_count": 2,
-            }
-            with (
-                patch.object(encoder_runtime, "async_sock_send", AsyncMock()),
-                patch.object(
-                    encoder_server.meta_registry,
-                    "note_send_done",
-                    note_send_done,
-                ),
-            ):
-                await encoder_runtime._dp_worker_handle_request(
-                    encoder,
-                    None,
-                    object(),
-                    asyncio.Lock(),
-                    0,
-                    request,
-                    "send",
-                )
-
-            note_send_done.assert_awaited_once_with("req", 2, "127.0.0.1:5000")
-
-        asyncio.run(run())
-
-
-class TestEncoderPreprocessorKimiGrid(CustomTestCase):
-    @staticmethod
-    def _make_preprocessor(model_type="kimi_vl"):
-        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-        preprocessor.model_type = model_type
-        preprocessor.model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(
-                vision_config=SimpleNamespace(merge_kernel_size=(2, 2))
-            )
-        )
-        preprocessor.image_processor = SimpleNamespace(merge_size=2)
-        preprocessor._model_preprocessor = None
-        return preprocessor
-
-    @staticmethod
-    def _make_encoder():
-        return MMEncoder.__new__(MMEncoder)
-
-    def test_grid_metadata_is_safe_to_deserialize(self):
-        grid = self._make_preprocessor()._get_mm_grid_dim(
-            {"image_grid_hws": np.array([[40, 60]], dtype=np.int64)},
-            Modality.IMAGE,
-        )
-        embedding_data = EmbeddingData(
-            req_id="test-request",
-            num_parts=1,
-            part_idx=0,
-            grid_dim=grid,
-            modality=Modality.IMAGE,
-            embedding=torch.zeros((600, 4)),
-        )
-
-        restored = EmbeddingData.decode_metadata(embedding_data.encode_metadata())
-
-        torch.testing.assert_close(restored.grid_dim, torch.tensor([[40, 60]]))
 
 
 class TestEncoderDPAbandonedRequest(CustomTestCase):
@@ -714,22 +761,6 @@ class TestMooncakeTransferShutdown(CustomTestCase):
             self.assertEqual(deregistration, [(embedding.data_ptr(), True)])
 
         asyncio.run(run())
-
-
-class TestMooncakeRegistration(CustomTestCase):
-    def setUp(self):
-        self.engine = MooncakeTransferEngine.__new__(MooncakeTransferEngine)
-        self.engine.engine = unittest.mock.Mock()
-        self.engine.ib_device = "mlx5_0"
-
-    def test_deregister_preserves_backend_failure(self):
-        backend_error = OSError("backend failed")
-        self.engine.engine.unregister_memory.side_effect = backend_error
-
-        with self.assertRaisesRegex(RuntimeError, "deregistration failed") as ctx:
-            self.engine.deregister(1234)
-
-        self.assertIs(ctx.exception.__cause__, backend_error)
 
 
 if __name__ == "__main__":

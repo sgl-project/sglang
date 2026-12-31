@@ -65,6 +65,23 @@ class TestRouterLogitsPrecision(CustomTestCase):
         self.assertEqual(cpu_topk - {a, b}, ref_topk - {a, b})
         self.assertLessEqual(len(cpu_topk ^ ref_topk), 2)
 
+    def test_fp32_output_resolves_near_tie_topk(self):
+        x, w, topk, a, b = self._make_near_tie()
+        packed_w = torch.ops.sgl_kernel.convert_weight_packed(w)
+
+        out = torch.ops.sgl_kernel.weight_packed_linear(
+            x, packed_w, None, True, torch.float32
+        )
+        self.assertEqual(out.dtype, torch.float32)
+
+        cpu_logits = out[0]
+        fp32_logits = torch.mm(x.float(), w.float().t())[0]
+        torch.testing.assert_close(cpu_logits, fp32_logits, atol=1e-5, rtol=1e-5)
+        self.assertEqual(
+            torch.sigmoid(cpu_logits).topk(topk).indices.tolist(),
+            torch.sigmoid(fp32_logits).topk(topk).indices.tolist(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
