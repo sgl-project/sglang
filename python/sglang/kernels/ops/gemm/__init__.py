@@ -184,8 +184,9 @@ def _sm120_torch_fp8_max_n(device: torch.device) -> int:
     props = torch.cuda.get_device_properties(device)
     if (props.major, props.minor) != (12, 0) or get_cuda_version() < (12, 8):
         return 0
-    # Limit 128-column CUTLASS tiles to one third of the available SMs.
-    return props.multi_processor_count // 3 * 128
+    # Limit 128-column CUTLASS tiles to at most half of the available SMs
+    # (so 64-col / Split-K cuBLASLt Pingpong stays within one full wave at M<=128).
+    return props.multi_processor_count // 2 * 128
 
 
 def _prefer_sm120_torch_rowwise_fp8(
@@ -197,11 +198,11 @@ def _prefer_sm120_torch_rowwise_fp8(
     bias: Optional[torch.Tensor],
 ) -> bool:
     """Whether Torch's SM120 cuBLASLt kernel wins for this small-M rowwise shape."""
-    if bias is not None or mat_a.ndim != 2 or mat_b.ndim != 2:
+    if mat_a.ndim != 2 or mat_b.ndim != 2:
         return False
     m, k = mat_a.shape
     n = mat_b.shape[1]
-    if m <= 0 or m > 128 or k < 4096 or n < 1536:
+    if m <= 0 or m > 128 or k < 2048 or n < 512 or (k & 15) != 0 or (n & 15) != 0:
         return False
 
     dev = mat_a.device
@@ -229,6 +230,16 @@ def _prefer_sm120_torch_rowwise_fp8(
         or (n > 1 and mat_b.stride(1) != k)
         or not scales_a.is_contiguous()
         or not scales_b.is_contiguous()
+        or (
+            bias is not None
+            and (
+                bias.ndim != 1
+                or bias.shape[0] != n
+                or bias.dtype is not out_dtype
+                or bias.device != dev
+                or not bias.is_contiguous()
+            )
+        )
         or torch.compiler.is_compiling()
         or batch_invariant_ops.is_batch_invariant_mode_enabled()
     ):

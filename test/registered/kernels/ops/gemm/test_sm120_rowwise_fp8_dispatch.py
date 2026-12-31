@@ -59,9 +59,11 @@ def _make_rowwise_inputs(
 @pytest.mark.parametrize(
     "major,minor,sm_count,cuda_ver,expected",
     [
-        (12, 0, 156, (12, 8), 6656),  # RTX 6000D
-        (12, 0, 170, (13, 0), 7168),  # RTX 5090
-        (12, 0, 188, (13, 0), 7936),  # RTX PRO 6000 Blackwell
+        (12, 0, 84, (13, 0), 5376),  # RTX 5080
+        (12, 0, 110, (13, 0), 7040),  # RTX PRO 5000 Blackwell
+        (12, 0, 156, (12, 8), 9984),  # RTX 6000D
+        (12, 0, 170, (13, 0), 10880),  # RTX 5090
+        (12, 0, 188, (13, 0), 12032),  # RTX PRO 6000 Blackwell
         (12, 1, 48, (13, 0), 0),  # SM121 / GB10 excluded
         (10, 0, 148, (13, 0), 0),  # SM100 excluded
         (9, 0, 132, (12, 8), 0),  # SM90 excluded
@@ -133,19 +135,21 @@ def _apply_rowwise(x, weight, weight_scale):
     "m,k,n,dtype,col_major,with_bias,max_n,compiling,tuned_cfg,expected_backend",
     [
         # Compatible shapes route through Fp8ScaledMMOp to torch._scaled_mm.
-        (1, 4096, 4096, torch.bfloat16, True, False, 6656, False, None, "torch"),
-        (16, 4096, 1536, torch.bfloat16, True, False, 6656, False, None, "torch"),
-        (128, 5120, 6656, torch.float16, True, False, 6656, False, None, "torch"),
-        # Shape boundaries fall back to AOT CUTLASS.
-        (129, 4096, 4096, torch.bfloat16, True, False, 6656, False, None, "aot"),
-        (16, 3968, 4096, torch.bfloat16, True, False, 6656, False, None, "aot"),
-        (16, 4096, 1408, torch.bfloat16, True, False, 6656, False, None, "aot"),
-        (16, 4096, 6784, torch.bfloat16, True, False, 6656, False, None, "aot"),
-        # Non-SM120, bias, non-col-major weight, and torch.compile fall back.
+        (1, 2048, 512, torch.bfloat16, True, False, 7040, False, None, "torch"),
+        (16, 4096, 1536, torch.bfloat16, True, False, 7040, False, None, "torch"),
+        (128, 5120, 6144, torch.float16, True, False, 7040, False, None, "torch"),
+        (16, 4096, 5120, torch.bfloat16, True, True, 7040, False, None, "torch"),
+        # Shape boundaries fall back to AOT CUTLASS; non-16-aligned shapes fall back to Triton.
+        (129, 4096, 4096, torch.bfloat16, True, False, 7040, False, None, "aot"),
+        (16, 1920, 4096, torch.bfloat16, True, False, 7040, False, None, "aot"),
+        (16, 4096, 384, torch.bfloat16, True, False, 7040, False, None, "aot"),
+        (16, 4096, 7168, torch.bfloat16, True, False, 7040, False, None, "aot"),
+        (16, 2056, 512, torch.bfloat16, True, False, 7040, False, None, "triton"),
+        (16, 2048, 520, torch.bfloat16, True, False, 7040, False, None, "triton"),
+        # Non-SM120, non-col-major weight, and torch.compile fall back.
         (16, 4096, 4096, torch.bfloat16, True, False, 0, False, None, "aot"),
-        (16, 4096, 4096, torch.bfloat16, True, True, 6656, False, None, "aot"),
-        (16, 4096, 4096, torch.bfloat16, False, False, 6656, False, None, "aot"),
-        (16, 4096, 4096, torch.bfloat16, True, False, 6656, True, None, "aot"),
+        (16, 4096, 4096, torch.bfloat16, False, False, 7040, False, None, "aot"),
+        (16, 4096, 4096, torch.bfloat16, True, False, 7040, True, None, "aot"),
         # Tuned Triton configs keep precedence over Fp8ScaledMMOp.
         (
             16,
@@ -154,7 +158,7 @@ def _apply_rowwise(x, weight, weight_scale):
             torch.bfloat16,
             True,
             False,
-            6656,
+            7040,
             False,
             {
                 "BLOCK_SIZE_M": 16,
@@ -196,7 +200,10 @@ def test_apply_fp8_linear_sm120_dispatch_and_fallbacks(
         assert scale_a.shape == (m, 1)
         assert scale_b.shape == (1, n)
         assert out_dtype == dtype
-        assert bias is None
+        if with_bias:
+            assert bias is not None and bias.shape == (n,) and bias.dtype == dtype
+        else:
+            assert bias is None
         assert use_fast_accum is False
         return torch.zeros((m, n), dtype=out_dtype, device=q.device)
 
@@ -340,6 +347,31 @@ def test_static_scalar_input_scale_falls_back_to_cutlass():
     assert called == ["aot"]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("bad_bias_kind", ["fp32", "noncontiguous"])
+def test_incompatible_bias_falls_back_to_cutlass(bad_bias_kind: str):
+    m, k, n = 16, 4096, 4096
+    x, weight, weight_scale, _ = _make_rowwise_inputs(m, k, n, dtype=torch.bfloat16)
+    qx = torch.empty((m, k), dtype=torch.float8_e4m3fn, device="cuda")
+    x_scale = torch.full((m, 1), 0.05, dtype=torch.float32, device="cuda")
+    if bad_bias_kind == "fp32":
+        bias = torch.zeros((n,), dtype=torch.float32, device="cuda")
+    else:
+        bias = torch.zeros((n * 2,), dtype=torch.bfloat16, device="cuda")[::2]
+    with (
+        _sm120_platform(max_n=7040),
+        mock.patch.object(
+            fp8_utils, "sglang_per_token_quant_fp8", return_value=(qx, x_scale)
+        ),
+        _record_mm_calls(m, n) as called,
+    ):
+        fp8_utils.apply_fp8_linear(
+            x, weight, weight_scale, bias=bias, cutlass_fp8_supported=True
+        )
+
+    assert called == ["aot"]
+
+
 def _check_live_width(n):
     max_n = gemm_ops._sm120_torch_fp8_max_n(torch.device("cuda:0"))
     if n > max_n:
@@ -350,19 +382,33 @@ def _check_live_width(n):
     not _is_live_sm120(), reason="requires CUDA SM120 with CUDA >= 12.8"
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("with_bias", [False, True])
 @pytest.mark.parametrize(
-    "m,k,n", [(1, 4096, 4096), (16, 4096, 4096), (128, 5120, 5120)]
+    "m,k,n",
+    [
+        (1, 2048, 512),
+        (16, 4096, 4096),
+        (128, 5120, 5120),
+    ],
 )
-def test_sm120_live_numerics_match_cutlass(m: int, k: int, n: int, dtype: torch.dtype):
+def test_sm120_live_numerics_match_cutlass(
+    m: int, k: int, n: int, dtype: torch.dtype, with_bias: bool
+):
     _check_live_width(n)
 
-    x, weight, weight_scale, _ = _make_rowwise_inputs(m, k, n, dtype=dtype, seed=7)
+    x, weight, weight_scale, bias = _make_rowwise_inputs(
+        m, k, n, dtype=dtype, with_bias=with_bias, seed=7
+    )
     with mock.patch.object(
         fp8_utils, "get_w8a8_channelwise_fp8_config", return_value=None
     ):
-        actual = _apply_rowwise(x, weight, weight_scale)
+        actual = fp8_utils.apply_fp8_linear(
+            x, weight, weight_scale, bias=bias, cutlass_fp8_supported=True
+        )
         with mock.patch.object(gemm_ops, "_sm120_torch_fp8_max_n", return_value=0):
-            expected = _apply_rowwise(x, weight, weight_scale)
+            expected = fp8_utils.apply_fp8_linear(
+                x, weight, weight_scale, bias=bias, cutlass_fp8_supported=True
+            )
 
     rel_l2 = (
         (actual.float() - expected.float()).norm()
