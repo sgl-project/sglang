@@ -194,6 +194,7 @@ class TestUnlimitedOCRPageLayout(CustomTestCase):
         item.set("images_spatial_crop", torch.tensor([[[3, 2]]]))
 
         def encode(images):
+            self.assertEqual(images.dtype, self.model.vision_model.dtype)
             return torch.arange(images.shape[0] * 16, dtype=torch.float32).view(
                 -1, 4, 4
             )

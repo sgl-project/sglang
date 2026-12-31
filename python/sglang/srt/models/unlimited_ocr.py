@@ -135,8 +135,8 @@ class UnlimitedOCRForCausalLM(BaseOCRForCausalLM):
         spatial_crop_shapes: Optional[List[Tuple[int, int]]] = None,
     ) -> List[torch.Tensor]:
         pages = []
-        for i in range(images_spatial_crop.size(0)):
-            patches = images_crop[i][0].to(torch.bfloat16)
+        for i in range(pixel_values.size(0)):
+            patches = images_crop[i][0]
             use_local = (
                 has_local_crops[i]
                 if has_local_crops is not None
