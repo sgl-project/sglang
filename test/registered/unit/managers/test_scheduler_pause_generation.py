@@ -1033,10 +1033,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                 "sglang.srt.managers.scheduler_pp_mixin.get_parallel",
                 return_value=pp_view,
             ),
-            patch(
-                "sglang.srt.managers.scheduler_pp_mixin._pp_exchange_outputs_before_forward",
-                return_value=False,
-            ),
             self.assertRaises(StopLoop),
         ):
             SchedulerPPMixin.event_loop_pp.__wrapped__(scheduler)

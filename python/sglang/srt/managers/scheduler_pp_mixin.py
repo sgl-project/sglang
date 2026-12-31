@@ -172,22 +172,6 @@ def _pp_snapshot_forward_batch(batch: ScheduleBatch) -> Optional[ScheduleBatch]:
     return fwd_batch
 
 
-def _pp_exchange_outputs_before_forward(
-    cur_batch: Optional[ScheduleBatch],
-    spec_relay: bool,
-    is_last_rank: bool,
-    async_batch_depth: int,
-) -> bool:
-    """Extend microbatches launch first: they need nothing from the relay, and
-    exchanging first caps every stage at (pp_size - 1) / pp_size. A verify round
-    must exchange first or the ring deadlocks on its tree rebuild."""
-    if async_batch_depth > 0:
-        return True
-    if not spec_relay or is_last_rank or cur_batch is None:
-        return False
-    return not (cur_batch.forward_mode.is_extend() or cur_batch.is_extend_in_batch)
-
-
 @dataclass
 class PPBatchMetadata:
     can_run_cuda_graph: bool
@@ -328,6 +312,7 @@ class SchedulerPPMixin:
         ====================================================================
         """
         self.init_pp_loop_state()
+        async_batch_depth = get_parallel().pp_async_batch_depth
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
@@ -366,8 +351,12 @@ class SchedulerPPMixin:
                 next_pp_outputs = None
                 next_batch_result = None
                 d2h_event = None
-                exchange_outputs_before_forward = (
-                    self._pp_should_exchange_outputs_before_forward(cur_batch)
+                # When the next slot is empty (e.g. c=1 single microbatch),
+                # recv is a no-op; flush ready pp_outputs before forward on
+                # non-last stages so they do not queue behind forward ahead of
+                # proxy send.
+                exchange_outputs_before_forward = async_batch_depth > 0 or (
+                    not self.pp_group.is_last_rank and self.mbs[next_mb_id] is None
                 )
                 if exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -1712,16 +1701,11 @@ class SchedulerPPMixin:
             p2p_work.extend(
                 self.pp_group.send_tensor_dict(
                     tensor_dict=tensor_dict,
-                    # Send last-stage outputs in full to stage 0 to avoid an
-                    # AllGather on the model group during graph replay.
-                    # The forward direction stays sharded for proxy messages.
+                    # Output messages travel alongside an in-flight forward;
+                    # send them whole so receivers never launch a concurrent
+                    # TP all_gather on attn_tp_group.
                     all_gather_group=(
-                        None
-                        if _is_npu
-                        and get_parallel().pp_size == 2
-                        and self.pp_group.is_last_rank
-                        and msg_type == "output"
-                        else self.attn_tp_group
+                        None if msg_type == "output" else self.attn_tp_group
                     ),
                     async_send=async_send,
                 )
@@ -1793,15 +1777,12 @@ class SchedulerPPMixin:
     def _pp_recv_dict_from_prev_stage(
         self: Scheduler,
     ) -> Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]:
+        # Pass attn_tp_group as the reconstruction capability so a sliced
+        # "proxy" arriving ahead of "output" on the shared channel still
+        # gathers cleanly; "output" tensors arrive unsliced and skip all_gather.
         return self._pp_recv_typed_dict(
             expected_kind="output",
-            all_gather_group=(
-                None
-                if _is_npu
-                and get_parallel().pp_size == 2
-                and self.pp_group.is_first_rank
-                else self.attn_tp_group
-            ),
+            all_gather_group=self.attn_tp_group,
         )
 
     def _pp_make_skip_output_result(
@@ -1835,17 +1816,6 @@ class SchedulerPPMixin:
         )
         d2h_event = self._pp_result_done_event(mb_metadata, side_stream=True)
         return None, batch_result, d2h_event
-
-    def _pp_should_exchange_outputs_before_forward(
-        self: Scheduler,
-        cur_batch: Optional[ScheduleBatch],
-    ) -> bool:
-        return _pp_exchange_outputs_before_forward(
-            cur_batch=cur_batch,
-            spec_relay=self._pp_spec_relay,
-            is_last_rank=self.pp_group.is_last_rank,
-            async_batch_depth=get_parallel().pp_async_batch_depth,
-        )
 
     def _pp_output_copy_waits_schedule_stream(self: Scheduler) -> bool:
         return True
@@ -2421,7 +2391,6 @@ class SchedulerPPMixin:
                     envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.get()
                     and get_parallel().pp_async_batch_depth == 0
                     and self.pp_group.is_first_rank
-                    and not self._pp_spec_relay
                     and self.launch_event is not None
                 ):
                     with self.pp_comm_stream_ctx:
@@ -2493,8 +2462,6 @@ class SchedulerPPMixin:
         batch_result = None
         send_output_work = []
 
-        all_gather_group = self.attn_tp_group
-
         # On NPU, always send something (full output or a lightweight skip
         # marker) so the peer's recv in batch_isend_irecv always has a
         # matching send.  Without this, SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM
@@ -2556,12 +2523,8 @@ class SchedulerPPMixin:
             with torch.profiler.record_function("send_recv_res_dict"):
                 recv_dict = self.pp_group.send_recv_tensor_dict(
                     send_tensor_dict=send_dict,
-                    send_all_gather_group=(
-                        None if self.pp_group.is_last_rank else all_gather_group
-                    ),
-                    recv_all_gather_group=(
-                        None if self.pp_group.is_first_rank else all_gather_group
-                    ),
+                    send_all_gather_group=None,
+                    recv_all_gather_group=self.attn_tp_group,
                 )
             _handle_recv_dict(recv_dict)
         elif send_dict is not None:

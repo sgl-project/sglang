@@ -288,6 +288,88 @@ class TestPPCommOverlap(CustomTestCase):
         )
         torch.testing.assert_close(split["odd"], torch.arange(10, 13))
 
+    def test_output_messages_skip_tp_allgather_across_demux_and_batch_p2p(self):
+        """Scheduler sends outputs whole and proxies sliced; receivers obey
+        TensorMetadata.sliced across demux, host_part, and paired exchange."""
+        q, gathered, active = defaultdict(deque), [], [0]
+        work, cpu_g, dev_g = SimpleNamespace(wait=lambda: None), object(), object()
+
+        def send(t, dst, group=None, tag=0):
+            q[active[0], dst, group].append(t.clone())
+            return work
+
+        def recv(t, src, group=None, tag=0):
+            sent = q[src, active[0], group].popleft()
+            self.assertEqual((t.shape, t.dtype), (sent.shape, sent.dtype))
+            t.copy_(sent)
+            return work
+
+        class _StubGroup(GroupCoordinator):
+            def __init__(self, r):
+                self.rank = self.rank_in_group = r
+                self.ranks, self.world_size = [0, 1], 2
+                self.cpu_group, self.device_group = cpu_g, dev_g
+
+        g0, g1 = _StubGroup(0), _StubGroup(1)
+        big = torch.empty(128, 256, dtype=torch.float16, device="meta")
+        tp = SimpleNamespace(
+            world_size=2,
+            rank_in_group=0,
+            all_gather=lambda t, dim=0: gathered.append(tuple(t.shape)) or t.repeat(2),
+        )
+        tx, rx = SchedulerPPMixin(), SchedulerPPMixin()
+        tx.pp_group, tx.attn_tp_group, rx.pp_group, rx.attn_tp_group = g0, tp, g1, tp
+        rx._pp_tensor_dict_inbox = defaultdict(deque)
+        with patch.multiple(
+            torch.distributed,
+            is_initialized=lambda: True,
+            isend=send,
+            irecv=recv,
+            P2POp=lambda op, t, p, group=None: (op, t, p, group),
+            batch_isend_irecv=lambda ops: (
+                [fn(t, p, g) for fn in (send, recv) for op, t, p, g in ops if op is fn]
+                and [work]
+            ),
+        ):
+            recv_for = {
+                "proxy": lambda: rx._pp_recv_typed_dict("proxy", all_gather_group=tp)[
+                    0
+                ],
+                "output": lambda: rx._pp_recv_dict_from_prev_stage()[0],
+            }
+            for first, second in (("output", "proxy"), ("proxy", "output")):
+                active[0] = 0
+                for kind in (first, second):
+                    tx._pp_send_dict_to_next_stage(
+                        {"h": big}, async_send=True, msg_type=kind
+                    )
+                active[0] = 1
+                got = [recv_for[second](), recv_for[first]()]
+                self.assertEqual([d["h"].shape for d in got], [big.shape] * 2)
+                self.assertEqual(gathered, [(16384,)])
+                gathered.clear()
+            active[0] = 0
+            tx._pp_send_dict_to_next_stage(
+                {"h": big, "ids": torch.arange(4)}, async_send=True, msg_type="output"
+            )
+            active[0] = 1
+            hp = g1.recv_tensor_dict_host_part(all_gather_group=tp)
+            got_s = g1.recv_tensor_dict(all_gather_group=tp, host_part=hp)
+            active[0] = 0
+            got_b = g0.send_recv_tensor_dict({"h": big}, 0, 0, None, tp)
+            self.assertEqual([got_s["h"].shape, got_b["h"].shape], [big.shape] * 2)
+            torch.testing.assert_close(got_s["ids"], torch.arange(4))
+            self.assertEqual(gathered, [])
+            got_sym = g0.send_recv_tensor_dict({"h": big}, 0, 0, tp, tp)
+            self.assertEqual(got_sym["h"].shape, big.shape)
+            self.assertEqual(gathered, [(16384,)])
+            tx._pp_send_dict_to_next_stage(
+                {"h": big}, async_send=True, msg_type="proxy"
+            )
+            active[0] = 1
+            with self.assertRaises(AssertionError):
+                g1.recv_tensor_dict(all_gather_group=None)
+
 
 class _StreamIdOnlyStream:
     """Like torch.xpu.Stream: names its pool slot by ``stream_id``, has no ``cuda_stream``."""
