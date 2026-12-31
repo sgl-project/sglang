@@ -20,12 +20,13 @@ import torch.distributed as dist
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.speculative.dflash_select import (
     dflash_local_topk,
+    dflash_select_push_slot_bytes,
     dflash_select_reference,
     dflash_select_walk,
-    get_dflash_select_workspace_request,
     reference_candidates,
 )
 from sglang.srt.distributed.device_communicators.symm_workspace import (
+    WorkspaceRequest,
     request_symm_workspace,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -44,7 +45,10 @@ def _lease():
     """Per worker: the group of every rank and its symmetric workspace (None when it cannot host one)."""
     local_rank = int(os.environ["LOCAL_RANK"])
     coord = init_world_group_once(non_default_stream=False, silence_logging=False)
-    request = get_dflash_select_workspace_request(MAX_ROWS, MAX_K)
+    request = WorkspaceRequest(
+        owner="dflash_select",
+        push_slot_bytes=dflash_select_push_slot_bytes(MAX_ROWS, MAX_K),
+    )
     return request_symm_workspace(
         coord.cpu_group, torch.device("cuda", local_rank), request
     )
