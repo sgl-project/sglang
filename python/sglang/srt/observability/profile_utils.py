@@ -553,11 +553,17 @@ def build_step_span_name(
     if detailed_annotations:
         emit_staged_seq_lens()
         suffix = build_detailed_annotation_suffix(forward_batch)
+        if not suffix and not (
+            forward_id is not None
+            # No host length mirror: a later step_lens span carries the sums.
+            and stage_generation_seq_lens(forward_batch, stage, forward_id)
+        ):
+            # No step_lens span either: label from the host upper bound.
+            suffix = build_detailed_annotation_suffix(
+                forward_batch, use_upper_bound=True
+            )
         if suffix:
             base = f"{base} {suffix}"
-        elif forward_id is not None:
-            # No host length mirror: a later step_lens span carries the sums.
-            stage_generation_seq_lens(forward_batch, stage, forward_id)
         if forward_id is not None:
             base = f"{base} forward_id={forward_id}"
     return f"{base}]"
