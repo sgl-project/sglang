@@ -583,33 +583,6 @@ def fused_qkvzba_causal_conv1d_update_contiguous(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Decode-only fused Qwen3.5 projection unpack and Conv1D state update."""
     batch = mixed_qkvz.shape[0]
-    assert qkv_dim > 0 and v_dim > 0 and num_v_heads > 0
-    assert v_dim == num_v_heads * head_v_dim
-    assert mixed_qkvz.shape == (batch, qkv_dim + v_dim)
-    assert mixed_ba.shape == (batch, 2 * num_v_heads)
-    assert conv_state.ndim == 3 and conv_state.shape[1] == qkv_dim
-    assert conv_weight.ndim == 2 and conv_weight.shape[0] == qkv_dim
-    assert conv_state.shape[2] >= conv_weight.shape[1] - 1
-    assert conv_state_indices.shape == (batch,)
-    assert conv_state_indices.dtype in (torch.int32, torch.int64)
-    assert all(
-        t.device == mixed_qkvz.device
-        for t in (mixed_ba, conv_state, conv_weight, conv_state_indices)
-    )
-    if conv_bias is not None:
-        assert conv_bias.shape == (qkv_dim,)
-        assert conv_bias.device == mixed_qkvz.device
-
-    eligible, reason = can_use_fused_qkvzba_causal_conv1d_update_contiguous(
-        mixed_qkvz,
-        mixed_ba,
-        conv_state,
-        conv_weight,
-        conv_bias,
-        activation=activation,
-    )
-    if not eligible:
-        raise ValueError(f"Ineligible fused GDN decode projection/Conv1D: {reason}")
     mixed_qkv = torch.empty(
         (batch, qkv_dim), dtype=mixed_qkvz.dtype, device=mixed_qkvz.device
     )
