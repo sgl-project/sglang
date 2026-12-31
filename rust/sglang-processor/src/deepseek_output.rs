@@ -3,7 +3,7 @@
 //! `parser/deepseek_recipe_output.py` parse it: `</think>` and the DSML tags are
 //! recognized by token id, and tool-call arguments arrive as recipe streams them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -39,6 +39,8 @@ pub struct DeepSeekOutputOptions {
     special_tokens: Arc<SpecialTokensMap>,
     thinking_stage: Option<ThinkingInitialStage>,
     parse_tool_calls: bool,
+    // The calls to return, `None` to return every call.
+    callable_names: Option<Arc<HashSet<String>>>,
     parse_json_output: bool,
     separate_reasoning: bool,
     stream_reasoning: bool,
@@ -54,6 +56,7 @@ impl std::fmt::Debug for DeepSeekOutputOptions {
             .field("special_tokens", &self.special_tokens)
             .field("thinking_stage", &self.thinking_stage)
             .field("parse_tool_calls", &self.parse_tool_calls)
+            .field("callable_names", &self.callable_names)
             .field("parse_json_output", &self.parse_json_output)
             .field("separate_reasoning", &self.separate_reasoning)
             .field("stream_reasoning", &self.stream_reasoning)
@@ -73,15 +76,14 @@ impl DeepSeekOutput {
     }
 
     /// The parsing of `request`, a chat body, under the server's default
-    /// template kwargs. `separate_reasoning` is whether the server has a
-    /// reasoning parser, and `parse_tool_calls` whether the request's output
-    /// runs through the tool-call parser (`_tool_call_parsing_active`).
+    /// template kwargs. `separate_reasoning` and `has_tool_call_parser` are
+    /// whether the server has a reasoning and a tool-call parser.
     pub fn for_request(
         &self,
         request: &Value,
         defaults: &HashMap<String, Value>,
         separate_reasoning: bool,
-        parse_tool_calls: bool,
+        has_tool_call_parser: bool,
     ) -> Result<DeepSeekOutputOptions, String> {
         let flag = |name: &str| request.get(name).map_or(Ok(true), pydantic_bool);
         let task = deepseek_v4_task(request)?;
@@ -101,15 +103,25 @@ impl DeepSeekOutput {
             .iter()
             .filter_map(|stop| stop.as_str().map(|stop| stop.chars().count()))
             .max();
+        let parse_json_output = matches!(
+            request["response_format"]["type"].as_str(),
+            Some("json_object" | "json_schema")
+        );
+        let tools = declared_tool_names(request);
+        let disables_tools = request["tool_choice"] == "none";
         Ok(DeepSeekOutputOptions {
             tokenizer: self.tokenizer.full().clone(),
             special_tokens: self.special_tokens.clone(),
             thinking_stage,
-            parse_tool_calls: task.is_none() && parse_tool_calls,
-            parse_json_output: matches!(
-                request["response_format"]["type"].as_str(),
-                Some("json_object" | "json_schema")
-            ),
+            // Disabled tools are parsed too, so their DSML is dropped instead of
+            // returned as text. A JSON answer can contain those spellings as data.
+            parse_tool_calls: task.is_none()
+                && has_tool_call_parser
+                && !tools.is_empty()
+                && !(disables_tools && parse_json_output),
+            callable_names: callable_names(tools, disables_tools, forwards_unknown_tools())
+                .map(Arc::new),
+            parse_json_output,
             separate_reasoning: separate_reasoning && flag("separate_reasoning")?,
             stream_reasoning: flag("stream_reasoning")?,
             keep_matched_stop: request
@@ -118,6 +130,43 @@ impl DeepSeekOutput {
             stop_hold_chars: longest_stop.unwrap_or(1).saturating_sub(1),
         })
     }
+}
+
+/// `_effective_tools`: the names `request` and its system messages declare.
+fn declared_tool_names(request: &Value) -> HashSet<String> {
+    let messages = request["messages"].as_array().into_iter().flatten();
+    let system = messages.filter(|message| {
+        matches!(
+            message["role"].as_str(),
+            Some("root" | "system" | "developer")
+        )
+    });
+    std::iter::once(request)
+        .chain(system)
+        .filter_map(|holder| holder["tools"].as_array())
+        .flatten()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `_callable_names`: the calls to return, `None` to return every call.
+fn callable_names(
+    tools: HashSet<String>,
+    disables_tools: bool,
+    forwards_unknown: bool,
+) -> Option<HashSet<String>> {
+    match (disables_tools, forwards_unknown) {
+        (true, _) => Some(HashSet::new()),
+        (false, true) => None,
+        (false, false) => Some(tools),
+    }
+}
+
+/// `SGLANG_FORWARD_UNKNOWN_TOOLS`, in `EnvBool`'s spellings.
+fn forwards_unknown_tools() -> bool {
+    std::env::var("SGLANG_FORWARD_UNKNOWN_TOOLS")
+        .is_ok_and(|v| ["true", "1", "yes", "y", "on"].contains(&v.to_lowercase().as_str()))
 }
 
 impl DeepSeekOutputOptions {
@@ -208,7 +257,10 @@ pub struct DeepSeekOutputParser {
     keep_matched_stop: bool,
     stop_hold_chars: usize,
     pending_ids: Vec<u32>,
+    callable_names: Option<Arc<HashSet<String>>>,
     next_tool_call_index: usize,
+    // The index the call being parsed is returned at, `None` for a dropped call.
+    current_call: Option<usize>,
     num_consumed_tokens: usize,
 }
 
@@ -247,7 +299,9 @@ impl DeepSeekOutputParser {
             keep_matched_stop: options.keep_matched_stop,
             stop_hold_chars: options.stop_hold_chars,
             pending_ids: Vec::new(),
+            callable_names: options.callable_names.clone(),
             next_tool_call_index: 0,
+            current_call: None,
             num_consumed_tokens: 0,
         }
     }
@@ -257,7 +311,7 @@ impl DeepSeekOutputParser {
         self.num_consumed_tokens
     }
 
-    /// Whether the parse has named a tool call.
+    /// Whether the parse has returned a tool call.
     pub fn has_tool_calls(&self) -> bool {
         self.next_tool_call_index > 0
     }
@@ -441,6 +495,23 @@ impl DeepSeekOutputParser {
             })
     }
 
+    /// `_reported_call`: the index a call to `name` is returned at, `None` when
+    /// it is outside `callable_names`.
+    fn call_index(&mut self, name: &str) -> Option<usize> {
+        if let Some(names) = &self.callable_names
+            && !names.contains(name)
+        {
+            // No callable name is `tool_choice: none`, which drops calls by design.
+            if !names.is_empty() {
+                tracing::warn!(name, "model attempted to call an undefined function");
+            }
+            return None;
+        }
+        let index = self.next_tool_call_index;
+        self.next_tool_call_index += 1;
+        Some(index)
+    }
+
     fn push(&mut self, chunk: InferenceChunk) -> Vec<OutputChunk> {
         if let Some(input) = &self.input {
             // The receiver lives as long as the output stream, which is unfinished.
@@ -489,19 +560,16 @@ impl DeepSeekOutputParser {
                 }
                 OutputChunk::Reasoning { content: text, .. } => reasoning = text,
                 OutputChunk::ToolCallNamed { tool_name } => {
-                    tool_call = Some(DeepSeekToolCallDelta {
-                        index: self.next_tool_call_index,
+                    self.current_call = self.call_index(&tool_name);
+                    tool_call = self.current_call.map(|index| DeepSeekToolCallDelta {
+                        index,
                         name: Some(tool_name),
                         arguments: String::new(),
                     });
-                    self.next_tool_call_index += 1;
                 }
                 OutputChunk::ToolCallArgumentsDelta { arguments } => {
                     // recipe names a call before its arguments.
-                    let Some(index) = self.next_tool_call_index.checked_sub(1) else {
-                        continue;
-                    };
-                    tool_call = Some(DeepSeekToolCallDelta {
+                    tool_call = self.current_call.map(|index| DeepSeekToolCallDelta {
                         index,
                         name: None,
                         arguments,
@@ -555,6 +623,8 @@ pub(crate) fn select_new_output_ids(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn byte_level_parser() -> DeepSeekOutputParser {
@@ -574,6 +644,7 @@ mod tests {
             special_tokens: Arc::new(deepseek_v4_special_tokens()),
             thinking_stage: None,
             parse_tool_calls: true,
+            callable_names: None,
             parse_json_output: false,
             separate_reasoning: true,
             stream_reasoning: true,
@@ -601,5 +672,30 @@ mod tests {
         let mut content = parser.step(&[0, 2], None).content;
         content += &parser.finish(&[3], DeepSeekFinish::Length).content;
         assert_eq!(content, "xa¢");
+    }
+
+    #[test]
+    fn declared_tools_include_the_system_messages_own() {
+        let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
+        let request = json!({
+            "messages": [
+                {"role": "developer", "content": "", "tools": [tool("a")]},
+                {"role": "user", "content": "", "tools": [tool("b")]},
+            ],
+            "tools": [tool("c")],
+        });
+        let names = declared_tool_names(&request);
+        assert_eq!(names, HashSet::from(["a".to_owned(), "c".to_owned()]));
+    }
+
+    #[test]
+    fn forwarding_unknown_calls_keeps_disabled_tools_off() {
+        let tools = HashSet::from(["a".to_owned()]);
+        assert_eq!(callable_names(tools.clone(), false, true), None);
+        assert_eq!(
+            callable_names(tools.clone(), true, true),
+            Some(HashSet::new())
+        );
+        assert_eq!(callable_names(tools.clone(), false, false), Some(tools));
     }
 }

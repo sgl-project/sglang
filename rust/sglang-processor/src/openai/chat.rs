@@ -48,7 +48,6 @@ mod deepseek {
         model: &ChatModel,
         settings: &OpenAiSettings,
         _request: &Value,
-        _has_tools: bool,
     ) -> Result<Option<DeepSeekParsing>, Unsupported> {
         match model.recipe_parses_output(
             settings.reasoning_parser.as_deref(),
@@ -488,7 +487,7 @@ pub fn lower_chat_value(
         tools.check_parsers(&parsers)?;
     }
     // recipe parses DeepSeek output from its token ids in place of both parsers.
-    let deepseek = deepseek::parsing(model, settings, original, tools.is_some())?;
+    let deepseek = deepseek::parsing(model, settings, original)?;
     let parser = match reasoning_parser {
         Some(name) if deepseek.is_none() => {
             Some(think_config(name).ok_or(Unsupported("reasoning_parser"))?)
