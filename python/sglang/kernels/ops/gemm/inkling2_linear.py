@@ -167,15 +167,20 @@ def lds_layout(device: int) -> tuple[int, bool]:
     """(LDS bytes, whether Triton's stream pipeliner stages global loads through
     registers rather than async copies straight into LDS)."""
     props = triton.runtime.driver.active.utils.get_device_properties(device)
-    return props["max_shared_mem"], props["arch"].startswith("gfx94")
+    # The gfx94x default is registers; TRITON_HIP_USE_ASYNC_COPY=1 selects async copies.
+    via_registers = (
+        props["arch"].startswith("gfx94") and not triton.knobs.amd.use_async_copy
+    )
+    return props["max_shared_mem"], via_registers
 
 
 def fit_num_stages(num_stages: int, stage_bytes: int, device: torch.device) -> int:
     """num_stages, lowered on ROCm until the pipelined operand tiles (stage_bytes per
     stage) fit in device's LDS. gfx942 keeps num_stages - 1 copies in its 64 KB (at
-    least one: a single stage still holds a tile); gfx950 keeps num_stages copies in
-    its 160 KB. The stage count does not change the accumulation order, so results
-    stay bitwise identical. Raises if even one stage does not fit."""
+    least one: a single stage still holds a tile), num_stages with async copy; gfx950
+    keeps num_stages copies in its 160 KB. The stage count does not change the
+    accumulation order, so results stay bitwise identical. Raises if even one stage
+    does not fit."""
     if not _is_hip:
         return num_stages
     limit, via_registers = lds_layout(device.index)
