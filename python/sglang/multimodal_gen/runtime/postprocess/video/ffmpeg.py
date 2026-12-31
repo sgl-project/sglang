@@ -34,6 +34,14 @@ def x264_auto_thread_count(height: int) -> int:
     return min(cpu_limit, row_limit, 128)
 
 
+def _x264_scale_args(width: int, height: int) -> list[str]:
+    # x264 pads coded macroblocks internally. Keep the visible 1080p frame
+    # intact instead of stretching it to 1088 rows in the RGB input.
+    if (width, height) == (1920, 1080) or (width % 16 == 0 and height % 16 == 0):
+        return []
+    return ["-vf", f"scale={(width + 15) // 16 * 16}:{(height + 15) // 16 * 16}"]
+
+
 def cuda_video_ffmpeg_command(
     save_file_path: str,
     *,
@@ -75,19 +83,7 @@ def cuda_video_ffmpeg_command(
         str(crf),
     ]
 
-    macro_block_size = 16
-    if width % macro_block_size or height % macro_block_size:
-        output_width = (
-            width
-            if width % macro_block_size == 0
-            else width + macro_block_size - width % macro_block_size
-        )
-        output_height = (
-            height
-            if height % macro_block_size == 0
-            else height + macro_block_size - height % macro_block_size
-        )
-        command += ["-vf", f"scale={output_width}:{output_height}"]
+    command += _x264_scale_args(width, height)
 
     command += ["-threads", str(x264_auto_thread_count(height))]
     if wav_path is not None:
@@ -150,11 +146,7 @@ def save_video_ffmpeg(
         "-crf",
         str(int((1 - quality / 10.0) * 51)),
     ]
-    if width % 16 or height % 16:
-        command += [
-            "-vf",
-            f"scale={(width + 15) // 16 * 16}:{(height + 15) // 16 * 16}",
-        ]
+    command += _x264_scale_args(width, height)
     command += [save_file_path]
     with tempfile.TemporaryFile() as stderr:
         with subprocess.Popen(
