@@ -46,21 +46,7 @@ class TestForFreqs(CustomTestCase):
         inst = r.Dsv4NpuRoPE(freqs, "rotary")
         self.assertIs(inst.freqs_cis, freqs)
         self.assertEqual(inst.rotary_emb, "rotary")
-        self.assertIsNone(inst._real_imag)
         self.assertEqual(inst._tables, {})
-
-
-class TestRealImag(CustomTestCase):
-    def test_contiguous_and_cached(self):
-        freqs = _freqs()
-        _bump_position(freqs, 1)
-        inst = r.Dsv4NpuRoPE(freqs)
-        real, imag = inst._contig_real_imag()
-        self.assertTrue(real.is_contiguous())
-        self.assertEqual(real.shape, (8, 4))
-        self.assertEqual(real[1, 0].item(), 1.0)
-        again = inst._contig_real_imag()
-        self.assertIs(again, inst._real_imag)
 
 
 class TestBufferNames(CustomTestCase):
@@ -97,6 +83,21 @@ class TestRegisterOrSetBuffer(CustomTestCase):
 
 
 class TestEnsureTables(CustomTestCase):
+    def test_interleaved_tables_match_both_precisions(self):
+        angles = torch.linspace(-2, 2, 12).reshape(3, 4)
+        freqs = torch.polar(torch.ones_like(angles), angles)
+        inst = r.Dsv4NpuRoPE(freqs, torch.nn.Module())
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                cos, sin = inst.ensure_tables(dtype)
+                for table, src in ((cos, freqs.real), (sin, freqs.imag)):
+                    expected = src.repeat_interleave(2, dim=-1).to(dtype)
+                    torch.testing.assert_close(table, expected, rtol=0, atol=0)
+                    self.assertTrue(table.is_contiguous())
+                cached_cos, cached_sin = inst.ensure_tables(dtype, allow_build=False)
+                self.assertIs(cached_cos, cos)
+                self.assertIs(cached_sin, sin)
+
     def test_builds_without_owner(self):
         inst = r.Dsv4NpuRoPE(_freqs(8, 4))
         cos, sin = inst.ensure_tables(torch.bfloat16)
@@ -178,28 +179,6 @@ class TestApplyRotaryMulInplace(CustomTestCase):
         mod.inplace_partial_rotary_mul.assert_called_once()
         _, kwargs = mod.inplace_partial_rotary_mul.call_args
         self.assertEqual(kwargs["partial_slice"], [4, 8])
-
-    def test_kv_3d(self):
-        mod, ctx = self._patch()
-        with ctx:
-            r.Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                torch.zeros(2, 2, 8),
-                torch.zeros(2, 1, 8),
-                torch.zeros(2, 1, 1, 4),
-                torch.zeros(2, 1, 1, 4),
-            )
-        self.assertEqual(mod.inplace_partial_rotary_mul.call_count, 2)
-
-    def test_kv_4d(self):
-        mod, ctx = self._patch()
-        with ctx:
-            r.Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                torch.zeros(2, 2, 8),
-                torch.zeros(2, 1, 1, 8),
-                torch.zeros(2, 1, 1, 4),
-                torch.zeros(2, 1, 1, 4),
-            )
-        self.assertEqual(mod.inplace_partial_rotary_mul.call_count, 2)
 
 
 class TestPrimeAndLookup(CustomTestCase):

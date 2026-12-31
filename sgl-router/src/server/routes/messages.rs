@@ -14,6 +14,7 @@ use axum::middleware::Next;
 use axum::response::IntoResponse;
 use bytes::Bytes;
 
+use crate::discovery::ModelId;
 use crate::off_worker;
 use crate::protocol::anthropic::{
     self, response::chat_to_message, stream::MessagesStream, EchoContext,
@@ -24,19 +25,18 @@ use crate::server::error::ApiError;
 use crate::server::routes::chat::{
     enforce_minimax_m31_thinking, serve_http, Endpoint, MESSAGES_STREAM_HEADER,
 };
-use crate::server::routes::reply::{
-    is_sse, model_supports_inline_system, rebuild, MAX_REPLY_BYTES,
-};
+use crate::server::routes::reply::{is_sse, rebuild, MAX_REPLY_BYTES};
 use crate::server::routes::tokenize::served_tokenizer;
+use crate::server::spans::{self, ANTHROPIC_MESSAGES as FROM, CHAT_COMPLETIONS};
+use crate::workers::Worker;
 
 pub(crate) async fn messages(
     State(ctx): State<Arc<AppContext>>,
     mut headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    let inline_system = model_supports_inline_system(&ctx);
     let prepared = off_worker::run_for_body(body.len(), || {
-        let converted = parse(&body, false, inline_system)?;
+        let (converted, _) = convert(&ctx, &body, false)?;
         let chat_body = Bytes::from(serde_json::to_vec(&converted.chat).expect("serialize chat"));
         Ok::<_, ApiError>((converted, chat_body))
     });
@@ -61,9 +61,8 @@ pub(crate) async fn count_tokens(
     State(ctx): State<Arc<AppContext>>,
     body: Bytes,
 ) -> Response<Body> {
-    let inline_system = model_supports_inline_system(&ctx);
-    let mut converted =
-        match off_worker::run_for_body(body.len(), || parse(&body, true, inline_system)) {
+    let (mut converted, mistral_common) =
+        match off_worker::run_for_body(body.len(), || convert(&ctx, &body, true)) {
             Ok(c) => c,
             Err(e) => return adapt(e.into_response(), None).await,
         };
@@ -77,11 +76,11 @@ pub(crate) async fn count_tokens(
         }
     }
     // No raw-text fallback: a count without template and tool overhead is wrong.
-    match ctx
-        .preprocessor
-        .tokenizers()
-        .encode_chat(model, &converted.chat)
-    {
+    match ctx.preprocessor.tokenizers().encode_chat_for_count_tokens(
+        model,
+        &converted.chat,
+        mistral_common,
+    ) {
         Some(ids) => axum::Json(serde_json::json!({"input_tokens": ids.len()})).into_response(),
         None => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -95,14 +94,33 @@ pub(crate) async fn count_tokens(
     }
 }
 
-fn parse(
+fn convert(
+    ctx: &AppContext,
     body: &Bytes,
     count_only: bool,
-    inline_system: bool,
-) -> Result<anthropic::Converted, ApiError> {
+) -> Result<(anthropic::Converted, bool), ApiError> {
+    let span = spans::convert_span(FROM, CHAT_COMPLETIONS);
+    let _entered = span.enter();
+    let converted = parse(ctx, body, count_only);
+    spans::set_stage_error(&span, converted.as_ref().err());
+    converted
+}
+
+fn parse(
+    ctx: &AppContext,
+    body: &Bytes,
+    count_only: bool,
+) -> Result<(anthropic::Converted, bool), ApiError> {
     let req: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| ApiError::BadRequest(format!("request body is not valid JSON: {e}")))?;
-    anthropic::to_chat(req, count_only, inline_system).map_err(ApiError::BadRequest)
+    let workers = ctx
+        .registry
+        .workers_for(&ModelId(ctx.config.model.id.clone()));
+    let mistral_common = Worker::all_support_mistral_common_thinking(&workers);
+    let inline_system = !workers.is_empty() && workers.iter().all(|w| w.supports_inline_system());
+    let converted = anthropic::to_chat(req, count_only, inline_system, mistral_common)
+        .map_err(ApiError::BadRequest)?;
+    Ok((converted, mistral_common))
 }
 
 /// `echo` is `Some((echo, streaming))`, `None` on the error paths.
@@ -111,10 +129,10 @@ async fn adapt(resp: Response<Body>, echo: Option<(EchoContext, bool)>) -> Respo
     if let Some((echo, true)) = &echo {
         if parts.status.is_success() && is_sse(&parts) {
             parts.headers.remove(header::CONTENT_LENGTH);
-            return Response::from_parts(
-                parts,
-                transduce_body(body, MessagesStream::new(echo.clone())),
-            );
+            // Every chunk is converted as it passes; the span lasts as long as the stream.
+            let span = spans::convert_span(CHAT_COMPLETIONS, FROM);
+            let stream = transduce_body(body, MessagesStream::new(echo.clone()));
+            return Response::from_parts(parts, spans::trace_body(stream, span));
         }
     }
 
@@ -138,6 +156,8 @@ async fn adapt(resp: Response<Body>, echo: Option<(EchoContext, bool)>) -> Respo
     };
     // A non-streaming reply can be as large as a request body.
     off_worker::run_for_body(bytes.len(), || {
+        let span = spans::convert_span(CHAT_COMPLETIONS, FROM);
+        let _entered = span.enter();
         match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(chat) => {
                 let body = serde_json::to_vec(&chat_to_message(&chat, &echo)).expect("serialize");
@@ -145,6 +165,7 @@ async fn adapt(resp: Response<Body>, echo: Option<(EchoContext, bool)>) -> Respo
             }
             Err(e) => {
                 tracing::warn!(error = %e, "messages: upstream reply is not JSON");
+                spans::set_response_status(&span, 502);
                 parts.status = StatusCode::BAD_GATEWAY;
                 rebuild(
                     parts,

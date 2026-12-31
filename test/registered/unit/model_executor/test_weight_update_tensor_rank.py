@@ -115,6 +115,9 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
         for patcher in (
             patch("torch.distributed.barrier"),
             patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.monkey_patch_torch_reductions"
+            ),
+            patch(
                 "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
@@ -140,10 +143,12 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
                     weight_update_runners=lambda: [("target", target)],
                     deserialize_own_rank=lambda payloads: named_tensors,
                 ),
-                draft_worker=SimpleNamespace(
+                spec_worker=SimpleNamespace(
                     weight_update_runners=lambda: (
                         [] if draft is None else [("draft", draft)]
-                    )
+                    ),
+                    refresh_weight_copies=lambda: None,
+                    draft_weight_update_error=None,
                 ),
                 memory_saver_adapter=None,
                 flush_cache=flush_cache or (lambda **kwargs: True),

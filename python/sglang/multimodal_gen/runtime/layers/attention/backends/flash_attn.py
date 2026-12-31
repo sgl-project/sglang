@@ -481,7 +481,9 @@ class FlashAttentionImpl(AttentionImpl):
                 return_softmax_lse=return_softmax_lse,
                 ver=fa_ver,
             )
-            return output
+            # FA3 appends its split accumulators after the LSE. Callers expect
+            # the same (output, lse) pair as FA4.
+            return output[:2] if return_softmax_lse else output
 
         if fa_ver == 4:
             if return_softmax_lse:
@@ -559,6 +561,51 @@ class FlashAttentionImpl(AttentionImpl):
         )
         return True
 
+    supports_asymmetric_varlen: bool = True
+
+    def forward_padded_single_sequence(
+        self, query, key, value, *, cu_seqlens, max_seqlen
+    ) -> torch.Tensor:
+        """Attend to a live prefix with [0, used, total] offsets on device.
+
+        Only the live output rows are consumed. Keeping Q dense lets FA4 use
+        the two-CTA kernel on SM103. The live K/V length still changes on
+        every graph replay, without specializing the capture on prompt length.
+        """
+        if (
+            fa_ver == 4
+            and self.packed_trailing_padding
+            and not self.causal
+            and self.sinks is None
+            and tuple(self.window_size) == (-1, -1)
+            and query.is_cuda
+            and query.dtype == torch.bfloat16
+            and query.shape == key.shape == value.shape
+            and query.shape[1:] == (56, 128)
+            and query.shape[0] == max_seqlen
+            and 8192 <= max_seqlen <= 32768
+            and cu_seqlens.shape == (3,)
+            and torch.cuda.get_device_capability(query.device) == (10, 3)
+        ):
+            output = flash_attn_varlen_func(
+                query.unsqueeze(0),
+                key.unsqueeze(0),
+                value.unsqueeze(0),
+                cu_seqlens_q=None,
+                cu_seqlens_k=None,
+                seqused_k=cu_seqlens[1:2],
+                max_seqlen_q=max_seqlen,
+                max_seqlen_k=max_seqlen,
+                softmax_scale=self.softmax_scale,
+                ver=fa_ver,
+            )
+            if isinstance(output, tuple):
+                output = output[0]
+            return output.squeeze(0)
+        return self.forward_varlen(
+            query, key, value, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+        )
+
     def forward_varlen(
         self,
         query: torch.Tensor,
@@ -568,7 +615,15 @@ class FlashAttentionImpl(AttentionImpl):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         cu_seqlens_host: tuple[int, ...] | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        max_seqlen_k: int | None = None,
+        cu_seqlens_k_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
+        is_asymmetric = cu_seqlens_k is not None
+        eff_cu_k = cu_seqlens if cu_seqlens_k is None else cu_seqlens_k
+        eff_max_k = max_seqlen if max_seqlen_k is None else max_seqlen_k
+        eff_cu_k_host = cu_seqlens_host if cu_seqlens_k is None else cu_seqlens_k_host
+
         use_trtllm, skip_threshold = self._request_skip_softmax_threshold()
         if use_trtllm:
             assert self.sinks is None, "run_skip_softmax does not support sinks"
@@ -579,7 +634,9 @@ class FlashAttentionImpl(AttentionImpl):
                     max_seqlen=max_seqlen,
                     bounds=bounds,
                 )
-                if self.packed_trailing_padding and bounds is not None
+                if not is_asymmetric
+                and self.packed_trailing_padding
+                and bounds is not None
                 else None
             )
             if used is not None:
@@ -605,10 +662,15 @@ class FlashAttentionImpl(AttentionImpl):
                 output[:used] = live_output
                 return output
 
-            seq_lens = cu_seqlens[1:] - cu_seqlens[:-1]
-            seq_lens_cpu = (
+            seq_lens = eff_cu_k[1:] - eff_cu_k[:-1]
+            q_seq_lens_cpu = (
                 get_host_sequence_lengths(cu_seqlens_host)
                 if cu_seqlens_host is not None
+                else None
+            )
+            kv_seq_lens_cpu = (
+                get_host_sequence_lengths(eff_cu_k_host)
+                if eff_cu_k_host is not None
                 else None
             )
             return run_skip_softmax(
@@ -617,17 +679,17 @@ class FlashAttentionImpl(AttentionImpl):
                 value,
                 seq_lens=seq_lens,
                 cu_seqlens_q=cu_seqlens,
-                cu_seqlens_kv=cu_seqlens,
+                cu_seqlens_kv=eff_cu_k,
                 max_seqlen_q=max_seqlen,
-                max_seqlen_kv=max_seqlen,
+                max_seqlen_kv=eff_max_k,
                 softmax_scale=self.softmax_scale,
                 causal=self.causal,
                 threshold_scale_factor=skip_threshold,
-                q_seq_lens_cpu=seq_lens_cpu,
-                kv_seq_lens_cpu=seq_lens_cpu,
+                q_seq_lens_cpu=q_seq_lens_cpu,
+                kv_seq_lens_cpu=kv_seq_lens_cpu,
             )
         used = None
-        if fa_ver == 3 and cu_seqlens_host is not None:
+        if not is_asymmetric and fa_ver == 3 and cu_seqlens_host is not None:
             if tuple(cu_seqlens_host) == (0, query.shape[0]):
                 used = query.shape[0]
             elif self.packed_trailing_padding:
@@ -669,9 +731,9 @@ class FlashAttentionImpl(AttentionImpl):
             key,
             value,
             cu_seqlens_q=cu_seqlens,
-            cu_seqlens_k=cu_seqlens,
+            cu_seqlens_k=eff_cu_k,
             max_seqlen_q=max_seqlen,
-            max_seqlen_k=max_seqlen,
+            max_seqlen_k=eff_max_k,
             softmax_scale=self.softmax_scale,
             causal=self.causal,
             window_size=tuple(self.window_size),

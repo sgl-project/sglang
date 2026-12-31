@@ -92,6 +92,8 @@ Keys and defaults (ports are bases; each rank adds its DP/TP/CP offset):
   both. Lower abandonment shortens a dead peer's stall; raise both for links
   slower than that rate.
 - `enable_remote_hint` and `publish_inventory` (`false`): see below.
+- `fetch_hinted_trailing` (`true`): trust remote hints for trailing pools;
+  see below.
 - `enable_telemetry` (`false`): log KVCR's transfer telemetry (see
   Telemetry).
 - `share_replicated_kv` (`false`): one copy of rank-replicated KV per replica;
@@ -160,12 +162,17 @@ host pages as fetchable too, but a peer's KVCR serves only its own DRAM, so
 many of those hints miss and the target recomputes. Use `publish_inventory`
 with Dynamo's `kvcr` worker-selection policy.
 
-For models with trailing/checkpoint pools (SWA, Mamba, DeepSeek V4 states),
-peer reuse is effectively disabled in this version. A hinted page does not
-prove that the peer holds the checkpoint state, so those pools count only local
-hits, and every restorable prefix must end where the checkpoint is in local
-DRAM. Peer pages cannot extend a prefix past that point. Confirming peer
-checkpoint state is left to a follow-up.
+For models with trailing pools (SWA, Mamba, DeepSeek V4 states), hints and the
+inventory cover logical pages, not whether a peer still holds a page's trailing
+state. With `fetch_hinted_trailing` (the default), a hinted page's trailing
+state is fetched from the peer too. If the peer no longer holds it, the whole
+hybrid prefetch is discarded and the request recomputes, as when a hinted full
+page misses. Set it to `false` to count only trailing state in local DRAM; a
+replica then restores a hinted prefix only up to where it last wrote that state
+itself. The option is interim, until router hints report trailing-state
+residency. Trailing state stays in DRAM longer when `local_dram_pool_pages`
+gives each pool its share of the writes; the default split can give SWA too few
+pages.
 
 ## Shared replicated KV
 

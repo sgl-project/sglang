@@ -11,7 +11,7 @@ is bit-exact on CPU; the test exercises CUDA too when available. It calls the re
 model methods on a lightweight stub holding a real ``nn.Embedding`` (no model
 weights / distributed init needed).
 
-    python -m pytest test/registered/models/test_vit_pos_embed_interpolate.py -v
+    python -m pytest test/registered/unit/models/test_vit_pos_embed_interpolate.py -v
 """
 
 import unittest
@@ -38,6 +38,7 @@ GRID_CASES = {
     "multi_mixed": [[1, 16, 24], [1, 32, 12], [1, 8, 40]],
     "video": [[4, 16, 20]],
     "video_plus_image": [[3, 12, 16], [1, 20, 28], [2, 8, 8]],
+    "shared_axes": [[1, 2, 2], [2, 2, 6], [1, 6, 6]],
     "many": [[1, 24, 24]] * 8,
 }
 

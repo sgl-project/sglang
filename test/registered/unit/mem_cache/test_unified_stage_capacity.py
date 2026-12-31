@@ -202,6 +202,7 @@ def _request_stage(
     from types import SimpleNamespace as NS
 
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
     s = Scheduler.__new__(Scheduler)
     s.token_to_kv_pool_allocator = allocator
@@ -209,6 +210,7 @@ def _request_stage(
         s._pp_checked_allocator = allocator
     s.page_size = allocator.page_size
     s.max_req_len, s.max_req_input_len = max_req_len, max_req_input_len
+    s.num_reserved_tokens = 0
     s.max_total_num_tokens = 1 << 14
     s.kv_shard_widening = 1
     s.max_new_tokens_limit = None
@@ -217,6 +219,7 @@ def _request_stage(
     s.tree_cache = NS(
         supports_prefix_sharing=lambda: True,
         window_checkpoint_interval=lambda: 0,
+        window_reprefill_tail_tokens=lambda req=None: 0,
         cache_controller=None,
     )
     s.enable_session_radix_cache = False
@@ -225,11 +228,7 @@ def _request_stage(
     s.metrics_reporter = NS(enable_metrics=False)
     s.tokenizer = s.dllm_config = None
     s._embedding_preserve_last_token_id = None
-    s.spec_algorithm = NS(
-        is_dflash_family=lambda: False,
-        uses_block_verify=lambda: False,
-        is_uno=lambda: False,
-    )
+    s.spec_algorithm = SpeculativeAlgorithm.NONE
     s._maybe_namespace_elastic_radix_cache = lambda req: None
     s._record_kv_event_lora_name = lambda req, name: None
     s.invariant_checker = NS(expect_output=lambda req: None)

@@ -1,26 +1,18 @@
 ---
 title: DiffusionGemma
-metatags:
-    description: "Deploy DiffusionGemma with SGLang - Google's uniform-state renoising block-diffusion language model (26B-A4B MoE) served with the Gemma4Renoise sampler."
+description: "Deploy DiffusionGemma with SGLang, Google's 26B-A4B MoE uniform-state renoising block-diffusion language model served with the Gemma4Renoise sampler."
 tag: NEW
 modalities: [text]
+capabilities: [vlm, mllm, vqa, dllm, moe]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=dllm">dLLM</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a></div>
 
 ## 1. Model Introduction
 
-DiffusionGemma is a uniform-state (renoising) block-diffusion language model from Google. An encoder builds causal context, and a decoder denoises a fixed-length bidirectional canvas of `canvas_length` tokens. The `Gemma4Renoise` sampler runs `max_denoising_steps` reverse steps over the canvas, feeding the previous step's logits back as self-conditioning and emitting the greedy argmax of the processed logits.
+DiffusionGemma is a uniform-state (renoising) block-diffusion language model from Google on a 26B-A4B Mixture-of-Experts architecture with a ~550M vision encoder for text and image inputs. An encoder builds causal context KV, and a decoder attends bidirectionally over a fixed-length canvas of `canvas_length` tokens starting from random tokens with no mask token.
 
-**Key Features:**
-
-- **Uniform-State Renoising**: The canvas starts from random tokens and is refined each step by accepting confident positions and re-noising the rest, with no mask token.
-- **Encoder / Decoder Canvas**: The encoder produces causal context KV, the decoder attends bidirectionally over the canvas.
-- **Self-Conditioning**: Each step conditions on the previous step's logits.
-- **EntropyBound Acceptance**: Each step accepts the lowest-entropy canvas positions within an entropy budget and re-noises the rest.
-- **StableAndConfident Stopping**: A canvas stops early once it is stable and confident.
-- **MoE Architecture**: The 26B-A4B model uses a Mixture-of-Experts architecture for efficient inference.
-- **Multimodal Input**: Accepts text and image inputs (via a ~550M vision encoder) and generates text output.
-
-**Available Models:**
+At each reverse step, the `Gemma4Renoise` sampler conditions on the previous step's logits, accepts the lowest-entropy canvas positions within an entropy budget (`EntropyBound`), re-noises the remaining positions, and stops early once the canvas becomes stable and confident (`StableAndConfident`), emitting the greedy argmax of the processed logits.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -37,31 +29,45 @@ DiffusionGemma is a uniform-state (renoising) block-diffusion language model fro
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>[google/diffusiongemma-26B-A4B-it](https://huggingface.co/google/diffusiongemma-26B-A4B-it)</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://huggingface.co/google/diffusiongemma-26B-A4B-it">google/diffusiongemma-26B-A4B-it</a></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MoE, uniform-state diffusion (text + image)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>25.2B total / 3.8B active</td>
     </tr>
   </tbody>
 </table>
 
-**Architecture Specifications:**
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "40.0%"}} />
+    <col style={{width: "60.0%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Specification</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Parameters</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>25.2B total, 3.8B active (~550M vision encoder)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Layers and experts</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>30 layers, 8 active of 128 routed experts plus 1 shared expert</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Context and windows</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Up to 256K context, 1024-token sliding window, canvas length 256</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Vocabulary and modalities</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>262K vocabulary, text and image input</td>
+    </tr>
+  </tbody>
+</table>
 
-| Spec | Value |
-| --- | --- |
-| Total Parameters | 25.2B |
-| Active Parameters | 3.8B |
-| Layers | 30 |
-| Sliding Window | 1024 tokens |
-| Context Length | Up to 256K tokens |
-| Canvas Length | 256 |
-| Vocabulary Size | 262K |
-| Experts | 8 active / 128 total + 1 shared |
-| Supported Modalities | Text, Image |
-| Vision Encoder | ~550M parameters |
-
-**License:**
-
-Refer to the model card for license details.
+See the Hugging Face model card for license details.
 
 ## 2. SGLang Installation
 
@@ -98,17 +104,17 @@ sglang serve \
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--dllm-algorithm`</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--dllm-algorithm"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Diffusion decoding algorithm</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`Gemma4Renoise`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>Gemma4Renoise</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--trust-remote-code`</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--trust-remote-code"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Required to load the checkpoint's modeling code</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Always enabled</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--dllm-algorithm-config`</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--dllm-algorithm-config"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Optional YAML overriding the renoise schedule</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Checkpoint defaults</td>
     </tr>

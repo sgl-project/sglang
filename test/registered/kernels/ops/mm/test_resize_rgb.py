@@ -2,13 +2,19 @@
 """Bit-exactness and storage-lifetime checks for GPU RGB resampling."""
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from sglang.kernels.ops.mm.process.resize import _upload, resize_rgb
+from sglang.kernels.ops.mm.process.resize import (
+    _resample_pass,
+    _rings,
+    _TableRing,
+    resize_rgb,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -81,6 +87,25 @@ def _patterns(rng, shape):
         "checkerboard": np.repeat(checkerboard[..., None], 3, axis=2),
         "impulse": impulse,
     }
+
+
+_LUT = torch.linspace(-1.0, 1.0, 768, dtype=torch.float32).reshape(3, 256)
+
+
+def _compiled_variants():
+    caches = getattr(_resample_pass, "device_caches", None)
+    if caches is None:
+        return None
+    return sum(len(v[0]) if isinstance(v, tuple) else len(v) for v in caches.values())
+
+
+def _active_bytes(pool: torch.cuda.MemPool) -> int:
+    return sum(
+        block["size"]
+        for segment in pool.snapshot()
+        for block in segment["blocks"]
+        if block["state"] == "active_allocated"
+    )
 
 
 class TestResizeRGB(CustomTestCase):
@@ -340,14 +365,98 @@ class TestResizeRGB(CustomTestCase):
             with self.subTest(**extra), self.assertRaises(ValueError):
                 resize_rgb(rgba, 4, 4, **extra)
 
-    def test_tables_start_on_16_byte_boundaries(self):
-        """Table views must not change Triton's pointer specialization with image size."""
-        arrays = [np.arange(n, dtype=np.int32) for n in (5, 3, 6)]
-        arrays.append(np.linspace(-1.0, 1.0, 21, dtype=np.float32).reshape(3, 7))
-        views = _upload(arrays, torch.device("cuda"))
-        for array, view in zip(arrays, views):
-            self.assertEqual(view.data_ptr() % 16, 0)
-            np.testing.assert_array_equal(view.cpu().numpy(), array.ravel())
+    def test_table_offsets_compile_no_new_kernel_variants(self):
+        """Each option set compiles one kernel, whatever the table sizes.
+
+        Tables sit at varying offsets in one buffer. If an offset specialized
+        the kernel, a new image size could compile a variant while serving.
+        """
+        image = torch.zeros((97, 131, 3), dtype=torch.uint8, device="cuda")
+        options = dict(filter="bicubic", reference="torchvision", lut=_LUT)
+        resize_rgb(image, 50, 60, **options)
+        before = _compiled_variants()
+        if before is None:
+            self.skipTest("Triton JITFunction exposes no device_caches")
+        for step in range(1, 17):
+            resize_rgb(image, 50 + step, 60 + 3 * step, **options)
+        self.assertEqual(_compiled_variants(), before)
+
+    def test_cached_tables_leave_a_temporary_pool_releasable(self):
+        """Processors resize inside a temporary pool and release it afterwards.
+
+        The table ring, created on first use, must not take a block of it.
+        """
+        image = torch.zeros((48, 80, 3), dtype=torch.uint8, device="cuda")
+        pool = torch.cuda.MemPool()
+        with patch.dict(_rings.rings, clear=True):
+            with torch.cuda.use_mem_pool(pool):
+                resize_rgb(
+                    image, 37, 53, filter="lanczos", reference="pillow", lut=_LUT
+                )
+            torch.cuda.synchronize()
+            self.assertEqual(_active_bytes(pool), 0)
+
+    def test_a_table_uploaded_on_another_stream_is_not_read_early(self):
+        """A second stream must not read a table still being copied on the first.
+
+        The table copy on the first stream waits behind a GPU sleep, while the
+        same resize on another stream runs at once.
+        """
+        array = np.random.default_rng(5).integers(0, 256, (52, 77, 3), np.uint8)
+        image = torch.from_numpy(array).cuda()
+        options = dict(filter="bicubic", reference="pillow")
+        blocked, other = torch.cuda.Stream(), torch.cuda.Stream()
+        # Load the kernels and both streams' rings with another size first: a
+        # cold first call outlasts the sleep.
+        for stream in (blocked, other):
+            with torch.cuda.stream(stream):
+                resize_rgb(image, 30, 44, **options)
+        torch.cuda.synchronize()
+        sleep_done = torch.cuda.Event()
+        with torch.cuda.stream(blocked):
+            torch.cuda._sleep(100_000_000)
+            sleep_done.record()
+            first = resize_rgb(image, 31, 45, **options)
+        with torch.cuda.stream(other):
+            second = resize_rgb(image, 31, 45, **options)
+        other.synchronize()
+        # The second resize finished before the first stream copied its table.
+        self.assertFalse(sleep_done.query())
+        torch.cuda.synchronize()
+        expected = pillow_reference(array, 31, 45, filter="bicubic")
+        self.assertTrue(torch.equal(second.cpu(), expected))
+        self.assertTrue(torch.equal(first.cpu(), expected))
+
+    def test_a_ring_made_in_inference_mode_takes_writes_outside_it(self):
+        """The first call may run in inference mode and a later one outside it."""
+        array = np.random.default_rng(7).integers(0, 256, (40, 60, 3), np.uint8)
+        image = torch.from_numpy(array).cuda()
+        options = dict(filter="bicubic", reference="pillow")
+        with patch.dict(_rings.rings, clear=True):
+            with torch.inference_mode():
+                resize_rgb(image, 30, 44, **options)
+            # A new size, so its tables are written into that ring.
+            second = resize_rgb(image, 31, 45, **options)
+        expected = pillow_reference(array, 31, 45, filter="bicubic")
+        self.assertTrue(torch.equal(second.cpu(), expected))
+
+    def test_tables_overwritten_in_the_ring_are_uploaded_again(self):
+        """Once the ring wraps over a call's slot, that call must not reuse it."""
+        array = np.random.default_rng(6).integers(0, 256, (64, 64, 3), np.uint8)
+        image = torch.from_numpy(array).cuda()
+        options = dict(filter="bicubic", reference="pillow")
+        with (
+            patch.object(_TableRing, "size", 16 << 10),
+            patch.dict(_rings.rings, clear=True),
+        ):
+            first = resize_rgb(image, 64, 90, **options)
+            # About 140 KiB of tables: the 16 KiB ring wraps several times.
+            for width in range(91, 140):
+                resize_rgb(image, 64, width, **options)
+            again = resize_rgb(image, 64, 90, **options)
+        expected = pillow_reference(array, 64, 90, filter="bicubic")
+        self.assertTrue(torch.equal(first.cpu(), expected))
+        self.assertTrue(torch.equal(again.cpu(), expected))
 
     def test_batch_matches_independent_frames_with_padded_strides(self):
         """Batch offsets must not mix frames, including gaps between rows/images."""

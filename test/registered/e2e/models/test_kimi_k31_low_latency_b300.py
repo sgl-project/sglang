@@ -1,9 +1,10 @@
 """B300 CI for the Kimi-K3.1 Low-Latency recipe; unlike the cookbook's TP8 cell, it
-adds DCP8 and runs mem fraction 0.92 and 72 running requests, not 0.85 and 64."""
+adds DCP8, enables breakable prefill CUDA graphs with automatic post-capture KV sizing,
+and runs 72 running requests."""
 
 import unittest
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import declare_models, register_cuda_ci
 from sglang.test.kits.eval_accuracy_kit import MMMUProMixin
 from sglang.test.kits.spec_decoding_kit import SpecDecodingMixin
 from sglang.test.test_utils import (
@@ -15,6 +16,9 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=1908, stage="extra-b", runner_config="8-gpu-b300")
+# mmmu_pro_load_preset_from_model_id names moonshotai/Kimi-K3 only for the
+# sgl-eval preset; skip prefetching legacy K3 weights on B300 CI runners.
+declare_models(skip_models=["moonshotai/Kimi-K3"])
 
 MODEL_PATH = "moonshotai/Kimi-K3.1-Pro"
 DFLASH_DRAFT_MODEL = "RadixArk/Kimi-K3.1-Dflash2-Preview"
@@ -46,8 +50,8 @@ class TestKimiK31LowLatencyB300(MMMUProMixin, SpecDecodingMixin, CustomTestCase)
                 "8",
                 "--dcp-size",
                 "8",
-                "--mem-fraction-static",
-                "0.92",
+                "--cuda-graph-backend-prefill",
+                "breakable",
                 "--max-running-requests",
                 "72",
                 "--weight-loader-prefetch-checkpoints",

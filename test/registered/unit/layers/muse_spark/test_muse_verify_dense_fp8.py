@@ -3,8 +3,9 @@
 With the switch, target-verify QKV / O / unpooler calls at each projection's rows run fp8w_verify_dense_gemm; other
 rows, modes and the switch off keep their routes, O's reductions are unchanged (also with the fused QKV cache and the
 verify reduce-norm-gate deferral on), the unpooler gets the verify flag only in target verify without sequence
-parallelism, a weight reload rewrites the unpooler's preshuffled copy in place, the load step refuses LoRA on the
-routed projections, and an aiter that cannot parse the unpooler's launch names leaves the unpooler on its route.
+parallelism, the unpooler folded into the FFN boundary routes as the unpooler does, a weight reload rewrites the
+unpooler's preshuffled copy in place, the load step refuses LoRA on the routed projections, and an aiter that cannot
+parse the unpooler's launch names leaves the unpooler on its route.
 """
 
 import contextlib
@@ -21,6 +22,15 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=25, stage="base-a", runner_config="cpu")
 
 F8 = torch.float8_e4m3fn
+
+
+# The real __init__ builds the TP4 layer (process groups, attention backend, weights) and needs GPUs.
+def _bare(cls):
+    class _Bare(cls):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+
+    return _Bare()
 
 
 class _Linear:
@@ -93,8 +103,7 @@ class TestMuseVerifyDenseFp8CallSites(CustomTestCase):
             reduces.append(x.shape)
             return x
 
-        attn = model.MuseSpark1xAttention.__new__(model.MuseSpark1xAttention)
-        torch.nn.Module.__init__(attn)
+        attn = _bare(model.MuseSpark1xAttention)
         attn.qkv_proj = _Linear(self.Q + 2 * self.KV, self.HIDDEN)
         attn.o_proj = _Linear(self.HIDDEN, self.Q, **flags)
         attn.q_size, attn.kv_size, attn.use_o_gate, attn.tp_size = (
@@ -131,11 +140,11 @@ class TestMuseVerifyDenseFp8CallSites(CustomTestCase):
         attn.attn = attention
         attn._fused_o_norm_gate = types.SimpleNamespace(
             forward=lambda o, g: o,
-            merges_verify_partials=lambda: True,
+            # the deferral runs wherever the norm-gate kernel merges the partials
+            merges_verify_partials=lambda: defer,
             forward_verify_partials=partials,
         )
-        moe = model.MuseSpark1xMoE.__new__(model.MuseSpark1xMoE)
-        torch.nn.Module.__init__(moe)
+        moe = _bare(model.MuseSpark1xMoE)
         moe.post_expert_proj = _Linear(self.HIDDEN, self.POOLED)
         forward_flags = types.SimpleNamespace(
             sp_active=flags.get("sp_active", False),
@@ -149,14 +158,12 @@ class TestMuseVerifyDenseFp8CallSites(CustomTestCase):
             mock.patch.object(dense, "verify_o", fake("o")),
             mock.patch.object(dense, "verify_unpool", fake("unpool")),
             mock.patch.object(dense, "_flydsl_bpreshuffle", return_value=object()),
-            mock.patch.object(model, "FUSED_QKV_CACHE", fused_qkv),
-            mock.patch.object(model, "QK_ROPE_CACHE", fused_qkv),
-            mock.patch.object(model, "_USE_FUSED_QK_NORM", fused_qkv),
+            # The fused QKV-cache kernels run wherever ROCm is (their switches are gone from main).
+            mock.patch.object(model, "_IS_ROCM", fused_qkv),
             mock.patch.object(
                 model, "qkv_proj_norm_rope_kv_write", side_effect=fused_projection
             ),
             mock.patch.object(model, "qk_norm_rope_kv_write", side_effect=fused_qk_kv),
-            mock.patch.object(model, "_VERIFY_REDUCE_NORM_GATE", defer),
             mock.patch.object(model, "_prefill_fp8_rows", return_value=False),
             mock.patch.object(model, "fp8_gemm_applies", return_value=False),
             mock.patch.object(model, "tensor_model_parallel_all_reduce", all_reduce),
@@ -348,6 +355,42 @@ class TestMuseVerifyDenseFp8CallSites(CustomTestCase):
         got = self._check_paths_on_and_off(defer=True, fused_qkv=True)
         self.assertEqual(got[True][1]["partials"], 1)
 
+    def test_folded_unpooler_takes_the_same_route(self):
+        """Where the FFN boundary folds the unpooler (unpool_partials), the verify rows run the same GEMM as unpool;
+        other rows, modes and the switch off keep the split-K partials route."""
+        from sglang.kernels.ops.gemm import fp8w_verify_dense_gemm as dense
+        from sglang.srt.rocm_muse_spark import model
+
+        moe = _bare(model.MuseSpark1xMoE)
+        moe.post_expert_proj = _Linear(self.HIDDEN, self.POOLED)
+        for m in sorted(set(dense.UNPOOL_ROWS) | {32, 72, 112}):
+            for on, verify in ((True, True), (True, False), (False, True)):
+                routed, partials = [], []
+                with (
+                    mock.patch.object(model, "_VERIFY_DENSE_FP8", on),
+                    mock.patch.object(
+                        dense, "_flydsl_bpreshuffle", return_value=object()
+                    ),
+                    mock.patch.object(
+                        dense,
+                        "verify_unpool",
+                        side_effect=lambda x, w: routed.append(x.shape[0]) or x,
+                    ),
+                    mock.patch.object(
+                        model,
+                        "_unpool_partials",
+                        side_effect=lambda x, proj: partials.append(x.shape[0]) or x,
+                    ),
+                ):
+                    moe.unpool_partials(
+                        torch.zeros(m, self.POOLED, dtype=torch.bfloat16), verify=verify
+                    )
+                with self.subTest(m=m, on=on, verify=verify):
+                    want = on and verify and m in dense.UNPOOL_ROWS
+                    self.assertEqual(
+                        (routed, partials), ([m], []) if want else ([], [m])
+                    )
+
 
 class TestMuseVerifyDenseFp8MoEForward(CustomTestCase):
     """MuseSpark1xMoE.forward hands the unpooler the verify flag only in target verify without SP, at both returns."""
@@ -365,8 +408,7 @@ class TestMuseVerifyDenseFp8MoEForward(CustomTestCase):
             calls.append(x.shape[0])
             return torch.zeros(x.shape[0], weight[0].shape[0], dtype=torch.bfloat16)
 
-        moe = model.MuseSpark1xMoE.__new__(model.MuseSpark1xMoE)
-        torch.nn.Module.__init__(moe)
+        moe = _bare(model.MuseSpark1xMoE)
         moe.post_expert_proj = _Linear(self.HIDDEN, self.POOLED)
         moe.pre_expert_norm = None
         moe.post_expert_norm = types.SimpleNamespace(eps=1e-6)
@@ -477,8 +519,7 @@ class TestMuseVerifyDenseFp8LoadStep(CustomTestCase):
         from sglang.kernels.ops.gemm import fp8w_verify_dense_gemm as dense
         from sglang.srt.rocm_muse_spark import model
 
-        lm = model.MuseSparkTextForCausalLM.__new__(model.MuseSparkTextForCausalLM)
-        torch.nn.Module.__init__(lm)
+        lm = _bare(model.MuseSparkTextForCausalLM)
         lm.model = types.SimpleNamespace(layers=[])
         moe_layers = [
             types.SimpleNamespace(post_expert_proj=object()) for _ in range(3)
