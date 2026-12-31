@@ -500,9 +500,8 @@ class InternVLProcessor(BaseMultimodalProcessor):
                 per_video_tiles = []
                 per_video_patch_cnt = []
                 for fi in frame_indices:
-                    img_np = vr[int(fi)]
                     frame_t = (
-                        torch.from_numpy(img_np)
+                        torch.as_tensor(vr[int(fi)])
                         .permute(2, 0, 1)
                         .to(get_device())
                         .float()

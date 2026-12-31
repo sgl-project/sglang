@@ -35,4 +35,11 @@ class JoyEchoSamplingParams(LTX2SamplingParams):
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
-        return super().video_request_extra_fields() | {"enable_memory_bank"}
+        return super().video_request_extra_fields() | frozenset({"enable_memory_bank"})
+
+    def _validate(self) -> None:
+        super()._validate()
+        if not isinstance(self.enable_memory_bank, bool):
+            raise ValueError("enable_memory_bank must be a boolean")
+        if not isinstance(self.reset_memory_bank, bool):
+            raise ValueError("reset_memory_bank must be a boolean")

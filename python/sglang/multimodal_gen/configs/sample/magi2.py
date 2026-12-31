@@ -120,6 +120,8 @@ class Magi2SamplingParams(SamplingParams):
             raise ValueError("num_inference_steps must be >= 1")
         if self.refiner_num_inference_steps < 1:
             raise ValueError("refiner_num_inference_steps must be >= 1")
+        if not isinstance(self.generate_audio, bool):
+            raise ValueError("generate_audio must be a boolean")
 
         for name in ("attention_backend_override", "skip_softmax_params"):
             if getattr(self, name, None) is not None:
@@ -158,7 +160,19 @@ class Magi2SamplingParams(SamplingParams):
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
-        return super().video_request_extra_fields() | {"refiner_num_inference_steps"}
+        return frozenset(
+            {
+                "audio_guidance_scale",
+                "generate_audio",
+                "preview_height",
+                "preview_width",
+                "refiner_audio_guidance_scale",
+                "refiner_guidance_scale",
+                "refiner_num_inference_steps",
+                "skimmed_guidance_scale",
+                "use_skimmed_guidance",
+            }
+        )
 
     @classmethod
     def lower_video_request_kwargs(
@@ -329,6 +343,26 @@ class Magi2BaseSamplingParams(SamplingParams):
             raise ValueError("MAGI-2 always generates synchronized audio")
 
     @staticmethod
+    def _npu_dit_quantization(server_args) -> str | None:
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if not current_platform.is_npu():
+            return None
+        return (
+            server_args.component_quantizations.get("transformer")
+            or server_args.quantization
+        )
+
+    def _adjust(self, server_args: Any) -> None:
+        quantization = self._npu_dit_quantization(server_args)
+        if quantization is not None and self.quality != "high":
+            raise ValueError(
+                f"MAGI-2 on Ascend with {quantization} DiT weights requires "
+                f"quality='high', got {self.quality!r}. Use BF16 for stricter quality."
+            )
+        super()._adjust(server_args)
+
+    @staticmethod
     def _quantized_tier() -> str | None:
         from sglang.multimodal_gen import envs
         from sglang.multimodal_gen.runtime.models.dits.magi2_base import (
@@ -388,7 +422,10 @@ class Magi2BaseSamplingParams(SamplingParams):
 
     def prepare_synthetic_warmup_request_for_queue(self, req, server_args):
         self.prepare_video_request_for_queue(req)
-        if self._quantized_tier() is not None:
+        if (
+            self._quantized_tier() is not None
+            or self._npu_dit_quantization(server_args) is not None
+        ):
             self.quality = "high"
         # The server caps video probes at an arbitrary frame count. Restore
         # the causal decoder's frame grid even when the request skips _adjust.
