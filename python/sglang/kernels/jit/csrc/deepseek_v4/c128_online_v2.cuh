@@ -1,8 +1,8 @@
-#include <sgl_kernel/ffi.h>
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/tile.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
@@ -18,8 +18,6 @@
 #include <algorithm>
 #include <cfloat>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <type_traits>
 
 namespace sglang {
@@ -451,6 +449,10 @@ struct FlashCompress128OnlineKernel {
   static constexpr int64_t kTileDim = kTileElements * device::kWarpThreads;  // 64
   static constexpr uint32_t kNumSplit = kHeadDim / kTileDim;
   static constexpr uint32_t kDecodeBlockSize = kHeadDim / 4;
+  static constexpr int64_t kDecodeBufAlign = alignof(device::AlignedVector<BufferFloat, 4>);
+  static constexpr int64_t kDecodeFloatAlign = alignof(device::AlignedVector<float, 4>);
+  static constexpr int64_t kPrefillBufAlign = alignof(device::AlignedVector<BufferFloat, kTileElements>);
+  static constexpr int64_t kPrefillFloatAlign = alignof(PrefillStorage);
 
   static void run_decode(
       const tvm::ffi::TensorView kv_score_buffer,
@@ -467,23 +469,29 @@ struct FlashCompress128OnlineKernel {
     TensorMatcher({-1, 1, kHeadDim * 3})  // kv score buffer (max, sum, kv)
         .with_dtype<BufferFloat>()
         .with_device(device_)
+        .ensure_alignment(kDecodeBufAlign)
         .verify(kv_score_buffer);
     TensorMatcher({B, kHeadDim * 2})  // kv score input
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kDecodeFloatAlign)
         .verify(kv_score_input);
     TensorMatcher({B, kHeadDim})  // kv compressed output (sparse by batch_id)
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kDecodeFloatAlign)
         .verify(kv_compressed_output);
     TensorMatcher({128, kHeadDim})  // ape
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kDecodeFloatAlign)
         .verify(ape);
 
     const auto plan_d = compress::verify_plan_d(plan_d_, B, device_);
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
     if (batch_size == 0) return;
+    CHECK_HOST(kv_score_buffer.size(0) > 0);
+
     const auto params = Compress128OnlineDecodeParams{
         .kv_score_buffer = kv_score_buffer.data_ptr(),
         .kv_score_input = kv_score_input.data_ptr(),
@@ -514,18 +522,22 @@ struct FlashCompress128OnlineKernel {
     TensorMatcher({-1, 1, kHeadDim * 3})  // kv score buffer
         .with_dtype<BufferFloat>()
         .with_device(device_)
+        .ensure_alignment(kPrefillBufAlign)
         .verify(kv_score_buffer);
     TensorMatcher({N, kHeadDim * 2})  // kv score input (ragged)
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kPrefillFloatAlign)
         .verify(kv_score_input);
     TensorMatcher({C, kHeadDim})  // kv compressed output (compact, by plan_c index)
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kPrefillFloatAlign)
         .verify(kv_compressed_output);
     TensorMatcher({128, kHeadDim})  // ape
         .with_dtype<float>()
         .with_device(device_)
+        .ensure_alignment(kPrefillFloatAlign)
         .verify(ape);
 
     // Both compress and write segments use PlanC layout. Stage 1 stores the
@@ -536,7 +548,10 @@ struct FlashCompress128OnlineKernel {
     const auto num_q_tokens = static_cast<uint32_t>(N.unwrap());
     const auto num_c = static_cast<uint32_t>(C.unwrap());
     const auto num_w = static_cast<uint32_t>(W.unwrap());
-    RuntimeCheck(num_q_tokens >= num_w, "invalid prefill plan: num_q < num_w");
+    CHECK_HOST(num_q_tokens >= num_c) << num_q_tokens << ' ' << num_c;
+    CHECK_HOST(num_q_tokens >= num_w) << num_q_tokens << ' ' << num_w;
+    CHECK_HOST((num_c == 0 && num_w == 0) || kv_score_buffer.size(0) > 0);
+
     const auto params = Compress128OnlinePrefillParams{
         .kv_score_buffer = kv_score_buffer.data_ptr(),
         .kv_score_input = kv_score_input.data_ptr(),
@@ -624,14 +639,10 @@ inline void plan_online_decode(
   auto device_ = SymbolicDevice{};
   device_.set_options<kDLGPU>();
 
-  auto seq_dtype = SymbolicDType{};
-  TensorMatcher({B})  //
-      .with_dtype<int64_t>(seq_dtype)
-      .with_device(device_)
-      .verify(seq_lens);
   TensorMatcher({B})  //
       .with_dtype<int64_t>()
       .with_device(device_)
+      .verify(seq_lens)
       .verify(req_pool_indices);
   TensorMatcher({-1, -1})  //
       .with_dtype<int32_t>()
@@ -640,9 +651,10 @@ inline void plan_online_decode(
   TensorMatcher({B, sizeof(DecodePlan)})  //
       .with_dtype<uint8_t>()
       .with_device(device_)
+      .ensure_alignment(alignof(DecodePlan))
       .verify(plan_d_dev_);
-  RuntimeCheck(state_slot_offset >= 0);
 
+  CHECK_HOST(state_slot_offset >= 0) << state_slot_offset;
   const auto batch_size = static_cast<uint32_t>(B.unwrap());
   if (batch_size == 0) return;
 
@@ -680,11 +692,13 @@ inline std::tuple<uint32_t, uint32_t> _plan_prefill_partial(const OnlinePrefillS
   uint32_t compress_count = 0;
   uint32_t write_count = 0;
   for (const auto i : irange(p.batch_size)) {
-    const uint32_t seq_len = static_cast<uint32_t>(p.seq_lens[i]);
-    const uint32_t extend_len = static_cast<uint32_t>(p.extend_lens[i]);
-    RuntimeCheck(0 < extend_len && extend_len <= seq_len);
-    const uint32_t prefix_len = seq_len - extend_len;
-    const uint32_t end_pos = prefix_len + extend_len;
+    const auto seq_len = p.seq_lens[i];
+    const auto extend_len = p.extend_lens[i];
+    CHECK_HOST(0 < extend_len && extend_len <= seq_len) << seq_len << ' ' << extend_len << ' ' << i;
+    CHECK_HOST(extend_len <= static_cast<int64_t>(p.num_q_tokens) - static_cast<int64_t>(counter))
+        << extend_len << ' ' << p.num_q_tokens;
+    const auto prefix_len = static_cast<uint32_t>(seq_len - extend_len);
+    const auto end_pos = static_cast<uint32_t>(seq_len);
 
     uint32_t pos = prefix_len;
     while (pos < end_pos) {
@@ -694,8 +708,8 @@ inline std::tuple<uint32_t, uint32_t> _plan_prefill_partial(const OnlinePrefillS
       const uint32_t chunk_off = pos - chunk_start;
       const uint32_t last_pos = seg_end - 1;
       const uint32_t last_ragged = counter + (last_pos - prefix_len);
-      RuntimeCheck(last_ragged < (1u << 16), "PlanC.ragged_id is uint16; ragged ", last_ragged, " overflows");
-      RuntimeCheck(seg_len <= 128u);
+      CHECK_HOST(last_ragged < (1u << 16)) << last_ragged;
+      CHECK_HOST(seg_len <= 128u) << seg_len;
       // Stash batch_id in `read_page_0` for stage 1 to translate. A
       // chunk-aligned segment never loads, so we still need stage 1 to fill
       // a slot in -- the kernel keys the load on `chunk_offset != 0`.
@@ -708,18 +722,18 @@ inline std::tuple<uint32_t, uint32_t> _plan_prefill_partial(const OnlinePrefillS
       };
       if (chunk_off + seg_len == 128u) {
         // close-chunk segment
-        RuntimeCheck(compress_count < p.num_q_tokens);
+        CHECK_HOST(compress_count < p.num_q_tokens) << compress_count << ' ' << p.num_q_tokens;
         p.plan_c[compress_count++] = plan;
       } else {
         // trailing partial segment
-        RuntimeCheck(write_count < p.num_q_tokens);
+        CHECK_HOST(write_count < p.num_q_tokens) << write_count << ' ' << p.num_q_tokens;
         p.plan_w[write_count++] = plan;
       }
       pos = seg_end;
     }
-    counter += extend_len;
+    counter += static_cast<uint32_t>(extend_len);
   }
-  RuntimeCheck(counter == p.num_q_tokens, "input size ", counter, " != num_q_tokens ", p.num_q_tokens);
+  CHECK_HOST(counter == p.num_q_tokens) << counter << ' ' << p.num_q_tokens;
   return std::tuple<uint32_t, uint32_t>{compress_count, write_count};
 }
 
@@ -766,14 +780,12 @@ inline OnlinePrefillPlan plan_online_prefill(
     const bool use_cuda_graph) {
   auto B = SymbolicSize{"batch_size"};
   auto N = SymbolicSize{"num_q_tokens"};
-  auto cpu = SymbolicDevice{};
   auto device_ = SymbolicDevice{};
-  cpu.set_options<kDLCPU, kDLGPUHost>();
   device_.set_options<kDLGPU>();
 
   TensorMatcher({B})  //
       .with_dtype<int64_t>()
-      .with_device(cpu)
+      .with_device<kDLCPU, kDLGPUHost>()
       .verify(seq_lens)
       .verify(extend_lens);
   TensorMatcher({B})  //
@@ -786,82 +798,31 @@ inline OnlinePrefillPlan plan_online_prefill(
       .verify(req_to_token);
   TensorMatcher({N, sizeof(CompressPlan)})  //
       .with_dtype<uint8_t>()
-      .with_device(cpu)
+      .with_device<kDLCPU, kDLGPUHost>()
+      .ensure_alignment(alignof(CompressPlan))
       .verify(plan_c_pin)
       .verify(plan_w_pin);
   TensorMatcher({N, sizeof(CompressPlan)})  //
       .with_dtype<uint8_t>()
       .with_device(device_)
+      .ensure_alignment(alignof(CompressPlan))
       .verify(plan_c_dev_)
       .verify(plan_w_dev_);
-  RuntimeCheck(state_slot_offset >= 0);
 
+  CHECK_HOST(state_slot_offset >= 0) << state_slot_offset;
+  const auto num_q_tokens = static_cast<uint32_t>(N.unwrap());
   const auto stage0_params = OnlinePrefillStage0Params{
       .plan_c = static_cast<CompressPlan*>(plan_c_pin.data_ptr()),
       .plan_w = static_cast<CompressPlan*>(plan_w_pin.data_ptr()),
       .seq_lens = static_cast<const int64_t*>(seq_lens.data_ptr()),
       .extend_lens = static_cast<const int64_t*>(extend_lens.data_ptr()),
       .batch_size = static_cast<uint32_t>(B.unwrap()),
-      .num_q_tokens = static_cast<uint32_t>(N.unwrap()),
+      .num_q_tokens = num_q_tokens,
   };
 
-  // Debug instrumentation: SGLANG_DEBUG_C128_ONLINE_GUARD=1 wraps stage 0
-  // with redzone + post-write magic-check on the pin buffers, plus a strict
-  // upper-bound check on `batch_size` and `num_q_tokens`. If stage 0 has a
-  // CPU OOB this trips a clear panic at the offending byte instead of a
-  // delayed CUDA IMA from corrupted heap memory.
-  static const bool kGuard = []() {
-    const char* v = std::getenv("SGLANG_DEBUG_C128_ONLINE_GUARD");
-    return v != nullptr && v[0] == '1';
-  }();
-  if (kGuard) {
-    RuntimeCheck(stage0_params.batch_size <= 65536u, "batch_size out of bound: ", stage0_params.batch_size);
-    RuntimeCheck(stage0_params.num_q_tokens <= 65536u, "num_q_tokens out of bound: ", stage0_params.num_q_tokens);
-    // Stamp the pin buffers with 0xAB so we can detect any byte still 0xAB
-    // beyond what stage 0 should have written (= OOB never reached, that's fine)
-    // or any byte BEYOND num_q_tokens*16 written to (= true OOB into
-    // adjacent allocation).
-    auto* pc = static_cast<uint8_t*>(plan_c_pin.data_ptr());
-    auto* pw = static_cast<uint8_t*>(plan_w_pin.data_ptr());
-    const auto bytes = static_cast<size_t>(N.unwrap()) * sizeof(CompressPlan);
-    std::memset(pc, 0xAB, bytes);
-    std::memset(pw, 0xAB, bytes);
-  }
-
   const auto [num_c, num_w] = _plan_prefill_partial(stage0_params);
-  const auto num_c_padded = use_cuda_graph ? static_cast<uint32_t>(N.unwrap()) : num_c;
-  const auto num_w_padded = use_cuda_graph ? static_cast<uint32_t>(N.unwrap()) : num_w;
-
-  if (kGuard) {
-    // Verify stage 0 wrote ONLY to the [0, num_c*16) and [0, num_w*16) prefix.
-    auto* pc = static_cast<const uint8_t*>(plan_c_pin.data_ptr());
-    auto* pw = static_cast<const uint8_t*>(plan_w_pin.data_ptr());
-    const auto end_c = static_cast<size_t>(num_c) * sizeof(CompressPlan);
-    const auto end_w = static_cast<size_t>(num_w) * sizeof(CompressPlan);
-    const auto pin_bytes = static_cast<size_t>(N.unwrap()) * sizeof(CompressPlan);
-    for (size_t k = end_c; k < pin_bytes; ++k) {
-      RuntimeCheck(
-          pc[k] == 0xAB,
-          "GUARD: plan_c_pin OOB write at byte ",
-          k,
-          " (num_c=",
-          num_c,
-          ", num_q_tokens=",
-          N.unwrap(),
-          ")");
-    }
-    for (size_t k = end_w; k < pin_bytes; ++k) {
-      RuntimeCheck(
-          pw[k] == 0xAB,
-          "GUARD: plan_w_pin OOB write at byte ",
-          k,
-          " (num_w=",
-          num_w,
-          ", num_q_tokens=",
-          N.unwrap(),
-          ")");
-    }
-  }
+  const auto num_c_padded = use_cuda_graph ? num_q_tokens : num_c;
+  const auto num_w_padded = use_cuda_graph ? num_q_tokens : num_w;
 
   const auto device = device_.unwrap();
   // Out-params pre-allocated by Python. Cast to typed pointers for use.
@@ -882,24 +843,9 @@ inline OnlinePrefillPlan plan_online_prefill(
 
   if (const auto total = num_c_padded + num_w_padded) {
     const auto stream = LaunchKernel::resolve_device(device);
-    // SGLANG_DEBUG_C128_ONLINE_SYNC_H2D=1 forces a synchronous H2D copy.
-    static const bool kSyncH2D = []() {
-      const char* v = std::getenv("SGLANG_DEBUG_C128_ONLINE_SYNC_H2D");
-      return v != nullptr && v[0] == '1';
-    }();
-    // SGLANG_DEBUG_C128_ONLINE_NO_H2D=1 skips the H2D copy entirely (debug only).
-    static const bool kNoH2D = []() {
-      const char* v = std::getenv("SGLANG_DEBUG_C128_ONLINE_NO_H2D");
-      return v != nullptr && v[0] == '1';
-    }();
-    const auto copy_to_device = [stream](void* dst, void* src, int64_t count) {
-      if (kNoH2D) return;
-      const auto bytes = count * sizeof(CompressPlan);
-      if (kSyncH2D) {
-        RuntimeDeviceCheck(::cudaMemcpy(dst, src, bytes, ::cudaMemcpyHostToDevice));
-      } else {
-        RuntimeDeviceCheck(::cudaMemcpyAsync(dst, src, bytes, ::cudaMemcpyHostToDevice, stream));
-      }
+    const auto copy_to_device = [stream](void* dst, const void* src, uint32_t count) {
+      const auto bytes = static_cast<size_t>(count) * sizeof(CompressPlan);
+      CHECK_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream));
     };
     if (num_c_padded) copy_to_device(plan_c_dev_ptr, plan_c_pin.data_ptr(), num_c_padded);
     if (num_w_padded) copy_to_device(plan_w_dev_ptr, plan_w_pin.data_ptr(), num_w_padded);

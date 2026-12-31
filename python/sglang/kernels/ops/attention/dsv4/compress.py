@@ -279,7 +279,7 @@ class CompressorDecodePlan(NamedTuple):
             req_pool_indices,
             req_to_token,
             plan_d,
-            int(state_slot_offset),
+            state_slot_offset,
         )
         return CompressorDecodePlan(128, plan_d)
 
@@ -378,12 +378,10 @@ class CompressorPrefillPlan(NamedTuple):
         use_cuda_graph: bool = False,
         state_slot_offset: int = 0,
     ) -> CompressorPrefillPlan:
-        seq_lens_cpu = seq_lens.detach().to(torch.int64).cpu()
-        extend_lens_cpu = extend_lens.detach().to(torch.int64).cpu()
-        rid_i64 = req_pool_indices.to(torch.int64)
-        r2t_i32 = req_to_token.to(torch.int32)
+        seq_lens_cpu = seq_lens.detach().to(device="cpu", dtype=torch.int64)
+        extend_lens_cpu = extend_lens.detach().to(device="cpu", dtype=torch.int64)
         pin_buffer = torch.empty(
-            (2, num_q_tokens, 16), dtype=torch.uint8, pin_memory=True
+            (2, num_q_tokens, 16), dtype=torch.uint8, pin_memory=num_q_tokens > 0
         )
         plan_c_pin, plan_w_pin = pin_buffer[0], pin_buffer[1]
         device = req_pool_indices.device
@@ -393,20 +391,20 @@ class CompressorPrefillPlan(NamedTuple):
         num_c, num_w = module.plan_prefill(
             seq_lens_cpu,
             extend_lens_cpu,
-            rid_i64,
-            r2t_i32,
+            req_pool_indices,
+            req_to_token,
             plan_c_pin,
             plan_w_pin,
             plan_c_dev,
             plan_w_dev,
-            int(state_slot_offset),
-            bool(use_cuda_graph),
+            state_slot_offset,
+            use_cuda_graph,
         )
         _retain_pin_buffer(pin_buffer, device)
         return CompressorPrefillPlan(
             128,
-            plan_c_dev[: int(num_c)],
-            plan_w_dev[: int(num_w)],
+            plan_c_dev[:num_c],
+            plan_w_dev[:num_w],
             pin_buffer,
         )
 
@@ -442,7 +440,7 @@ def compress_forward(
                 head_dim, kv_score_buffer.dtype, dtype_in, dtype_out, compress_ratio
             )
 
-    if _is_xpu:
+    if _is_xpu and not is_online:
         fn = decode_fn if plan.is_decode else prefill_fn
     else:
         fn = module.decode if plan.is_decode else module.prefill
