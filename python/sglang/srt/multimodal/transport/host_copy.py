@@ -6,7 +6,6 @@ import math
 import mmap
 import os
 import platform
-import re
 import sys
 import threading
 import time
@@ -17,6 +16,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.process import _cgroup_cpu_quota as _process_cgroup_cpu_quota
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,16 @@ _device_staging = _DeviceStaging()
 _shm_mappings = weakref.WeakValueDictionary()
 # Sorted disjoint byte ranges of each tracked mapping already read: they are resident.
 _copied_ranges = weakref.WeakKeyDictionary()
+
+
+def move_feature_to_cpu(value):
+    if isinstance(value, torch.Tensor):
+        return copy_to_host(value)
+    if isinstance(value, list):
+        return [move_feature_to_cpu(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(move_feature_to_cpu(v) for v in value)
+    return value
 
 
 def copy_to_host(
@@ -261,6 +271,23 @@ def _pinned_buffers() -> Optional[list[torch.Tensor]]:
     return _device_staging.buffers
 
 
+def clone_host_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Own the CPU storage, parallelizing large copies over the host copy pool."""
+    if (
+        tensor.device.type != "cpu"
+        or not tensor.is_contiguous()
+        or tensor.is_conj()
+        or tensor.is_neg()
+        or tensor.nbytes < 1 << 20
+    ):
+        return tensor.clone()
+    out = torch.empty_like(tensor)
+    _copy_bytes(
+        dst=out.view(-1).view(torch.uint8), src=tensor.view(-1).view(torch.uint8)
+    )
+    return out
+
+
 def _copy_bytes(*, dst: torch.Tensor, src: torch.Tensor) -> None:
     # torch's copy_ would spread this over every intra-op thread, which spin
     # when the process has fewer cores than that pool. memmove releases the GIL.
@@ -372,86 +399,7 @@ def _cgroup_cpu_quota() -> Optional[int]:
 
     None if unlimited or unknown. Quotas on parent cgroups are deliberately not read.
     """
-    try:
-        with open(_PROC_CGROUP) as f:
-            entries = [line.split(":", 2) for line in f.read().splitlines()]
-        with open(_PROC_MOUNTINFO) as f:
-            mounts = [_parse_mountinfo_line(line) for line in f.read().splitlines()]
-    except (OSError, ValueError, IndexError):
-        return None
-    quotas = []
-    for _, controllers, path in entries:
-        if controllers == "":
-            fstype, controller, read = "cgroup2", None, _read_cgroup_v2_quota
-        elif "cpu" in controllers.split(","):
-            fstype, controller, read = "cgroup", "cpu", _read_cgroup_v1_quota
-        else:
-            continue
-        directories = _cgroup_directories(
-            mounts, path=path, fstype=fstype, controller=controller
-        )
-        # Several mounts showing the path may cover one another, so none is trusted.
-        if len(directories) != 1:
-            continue
-        mount_point, parts = directories[0]
-        quota = read(os.path.join(mount_point, *parts))
-        if quota is not None:
-            quotas.append(quota)
-    return min(quotas, default=None)
-
-
-def _parse_mountinfo_line(line: str) -> tuple[str, str, str, set[str]]:
-    """(root, mount point, fstype, super options) of one /proc/self/mountinfo line."""
-    fields, _, tail = line.partition(" - ")
-    fields, tail = fields.split(), tail.split()
-    return (
-        _unescape_mount_path(fields[3]),
-        _unescape_mount_path(fields[4]),
-        tail[0],
-        set(tail[2].split(",")),
+    quota = _process_cgroup_cpu_quota(
+        proc_cgroup=_PROC_CGROUP, mountinfo=_PROC_MOUNTINFO
     )
-
-
-def _unescape_mount_path(value: str) -> str:
-    # mountinfo writes space, tab, newline and backslash as octal escapes.
-    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
-
-
-def _cgroup_directories(
-    mounts: list[tuple[str, str, str, set[str]]],
-    *,
-    path: str,
-    fstype: str,
-    controller: Optional[str],
-) -> list[tuple[str, list[str]]]:
-    """Each mount point that shows `path`, with `path`'s parts below its mounted root."""
-    directories = []
-    for root, mount_point, mount_fstype, options in mounts:
-        if mount_fstype != fstype or (controller and controller not in options):
-            continue
-        relative = os.path.relpath(path, root)
-        if relative == ".." or relative.startswith("../"):
-            continue
-        parts = [part for part in relative.split("/") if part not in ("", ".")]
-        directories.append((mount_point, parts))
-    return directories
-
-
-def _read_cgroup_v2_quota(directory: str) -> Optional[int]:
-    try:
-        with open(os.path.join(directory, "cpu.max")) as f:
-            quota, period = f.read().split()
-    except (OSError, ValueError):
-        return None
-    return None if quota == "max" else math.ceil(int(quota) / int(period))
-
-
-def _read_cgroup_v1_quota(directory: str) -> Optional[int]:
-    try:
-        with open(os.path.join(directory, "cpu.cfs_quota_us")) as f:
-            quota = int(f.read())
-        with open(os.path.join(directory, "cpu.cfs_period_us")) as f:
-            period = int(f.read())
-    except (OSError, ValueError):
-        return None
-    return None if quota < 0 else math.ceil(quota / period)
+    return None if quota is None else math.ceil(quota)

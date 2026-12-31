@@ -2,6 +2,7 @@
 settings read from the checkpoint's config, tensor-parallel GDP sharding, GDP
 state snapshots for the radix cache, and the processor's image-token rows."""
 
+import copy
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +13,11 @@ from PIL import Image
 from transformers import PretrainedConfig
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
@@ -21,21 +26,43 @@ from sglang.srt.configs.linear_attn_model_registry import (  # noqa: E402
     get_linear_attn_config,
     get_linear_attn_spec,
 )
+from sglang.srt.configs.mistral_large_5 import (  # noqa: E402
+    MistralLarge5Config,
+    mistral_large_5_config_dict,
+    parse_hybrid_layer_pattern,
+)
 from sglang.srt.configs.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutLayout,
     gdp_conv_dim,
+    resolve_sdsa_indexer_dtype,
+    sdsa_index_dtype,
     sdsa_index_head_dim,
 )
 from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
     build_gdp_track_plan,
 )
+from sglang.srt.layers.moe import MoeRunnerBackend  # noqa: E402
+from sglang.srt.layers.moe.fused_moe_triton.layer import (  # noqa: E402
+    _fuses_routed_scaling_factor_in_topk,
+)
 from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (  # noqa: E402
+    NVFP4KVCacheMethod,
+)
+from sglang.srt.layers.quantization.mistral5_mx import (  # noqa: E402
+    Mistral5Mxfp4MoEMethod,
+)
+from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool  # noqa: E402
+from sglang.srt.models.mistral_large_5 import gdp_fused_weights  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
+    NemotronShortcutForConditionalGeneration,
     NemotronShortcutGDPMixer,
     NemotronShortcutWideResidualConnection,
     _check_parallel_layout,
     _fp8_linear_scale_name,
+    _load_kv_cache_scale,
     gdp_in_proj_blocks,
+    route_mistral5,
     shard_gdp_rows,
 )
 from sglang.srt.models.nemotron_shortcut_mtp import (  # noqa: E402
@@ -44,6 +71,7 @@ from sglang.srt.models.nemotron_shortcut_mtp import (  # noqa: E402
 from sglang.srt.multimodal.processors.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutMMProcessor,
 )
+from sglang.srt.runtime_context import get_flags  # noqa: E402
 
 _MODEL = "sglang.srt.models.nemotron_shortcut"
 
@@ -180,6 +208,34 @@ class TestSdsaGating(CustomTestCase):
         draft = _config(arch="NemotronShortcutForCausalLMMTP")
         self.assertIsNone(sdsa_index_head_dim(draft))
         self.assertIsInstance(get_linear_attn_config(draft)[1], NemotronShortcutLayout)
+
+    def test_index_keys_follow_the_indexer_projection(self):
+        # NVFP4 index keys when the checkpoint quantizes the indexer.
+        for quantized, dtype in ((True, "nvfp4"), (False, "bf16")):
+            config = _config()
+            self.assertEqual(
+                resolve_sdsa_indexer_dtype(config.text_config, quantized), dtype
+            )
+            self.assertEqual(sdsa_index_dtype(config), dtype)
+        explicit = _text_config(sdsa_indexer_dtype="bf16")
+        self.assertEqual(resolve_sdsa_indexer_dtype(explicit, True), "bf16")
+        with self.assertRaises(ValueError):
+            resolve_sdsa_indexer_dtype(_text_config(sdsa_indexer_dtype="fp8"), True)
+        # The pool must not be sized before the model has resolved it.
+        with self.assertRaises(AttributeError):
+            sdsa_index_dtype(_config())
+        with self.assertRaises(RuntimeError):
+            sdsa_index_dtype(_config(_text_config(sdsa_indexer_dtype="auto")))
+
+    def test_index_key_bytes(self):
+        # BF16: two bytes a value; NVFP4: half a byte plus an E4M3 scale per 16 values.
+        for dtype, per_layer in (("bf16", 256), ("nvfp4", 72)):
+            self.assertEqual(
+                SdsaTokenToKVPool.sdsa_bytes_per_token(
+                    index_head_dim=128, index_dtype=dtype, num_layers=3
+                ),
+                3 * per_layer,
+            )
 
 
 HEADS, HOUSEHOLDER = 4, 3
@@ -341,7 +397,7 @@ class TestDecayClamp(CustomTestCase):
             # The GDP kernels' g = -exp(A_log) * softplus(a + dt_bias).
             return -mixer.A_log.exp() * F.softplus(x.float() + mixer.dt_bias)
 
-        clamped = NemotronShortcutGDPMixer._clamp_decay_input(mixer, a)
+        clamped = torch.minimum(a, NemotronShortcutGDPMixer.decay_upper(mixer))
         g_before, g_after = log_decay(a), log_decay(clamped)
         self.assertTrue(bool((g_after >= -clamp - 1e-3).all()))
         inside = g_before >= -clamp
@@ -435,6 +491,69 @@ CHECKPOINT_ROWS = {
 }
 
 
+def _attention_only_model(attention_layer_ids, num_layers):
+    """The module path from the checkpoint's KV-scale names to each attention."""
+    layers = torch.nn.ModuleList(torch.nn.Module() for _ in range(num_layers))
+    for layer_id in attention_layer_ids:
+        attn = torch.nn.Module()
+        attn.layer_id = layer_id
+        layers[layer_id].self_attn = torch.nn.Module()
+        layers[layer_id].self_attn.attn = attn
+    language_model = torch.nn.Module()
+    language_model.layers = layers
+    # The real model nesting, over stubs of the text stack and the LM head.
+    with (
+        patch(f"{_MODEL}.NemotronShortcutTextModel", return_value=language_model),
+        patch(f"{_MODEL}._check_parallel_layout"),
+        patch(f"{_MODEL}.get_parallel"),
+        patch(f"{_MODEL}.ParallelLMHead", return_value=torch.nn.Module()),
+        patch(f"{_MODEL}.LogitsProcessor", return_value=torch.nn.Module()),
+    ):
+        return NemotronShortcutForConditionalGeneration(
+            config=SimpleNamespace(
+                get_text_config=lambda: SimpleNamespace(vocab_size=8, hidden_size=8),
+                language_model_only=True,
+            ),
+        )
+
+
+class TestKvCacheScales(CustomTestCase):
+    def test_checkpoint_scales_reach_the_nvfp4_kv_cache(self):
+        scales = {
+            "model.language_model.layers.1.self_attn.k_proj.k_scale": 0.5,
+            "model.language_model.layers.1.self_attn.v_proj.v_scale": 0.25,
+            "model.language_model.layers.3.self_attn.k_proj.k_scale": 0.125,
+            "model.language_model.layers.3.self_attn.v_proj.v_scale": 2.0,
+        }
+        platform = SimpleNamespace(is_sm100=False)
+        for kv_cache_dtype, expected in (
+            ("nvfp4", {1: (0.5, 0.25), 3: (0.125, 2.0)}),
+            ("bf16", {1: (1.0, 1.0), 3: (1.0, 1.0)}),
+        ):
+            model = _attention_only_model([1, 3], num_layers=4)
+            with (
+                patch(
+                    f"{_MODEL}.get_model",
+                    return_value=SimpleNamespace(kv_cache_dtype=kv_cache_dtype),
+                ),
+                patch(
+                    "sglang.srt.layers.quantization.fp4_kv_cache_quant_method"
+                    ".get_platform",
+                    return_value=platform,
+                ),
+                # The inner model hides its layers without the prefill graph.
+                patch(f"{_MODEL}._prefill_graph_enabled", return_value=False),
+            ):
+                for name, value in scales.items():
+                    _load_kv_cache_scale(model, name, torch.tensor(value))
+                method = NVFP4KVCacheMethod(
+                    num_layers=4, device="cpu", native_scale_layout=False
+                )
+                method.load_scales_from_model(SimpleNamespace(model=model))
+            for layer_id, pair in expected.items():
+                self.assertEqual(method.get_bmm_scales(layer_id), pair)
+
+
 class TestImageRows(CustomTestCase):
     def test_rows_match_the_checkpoint_processor(self):
         processor = NemotronShortcutMMProcessor.__new__(NemotronShortcutMMProcessor)
@@ -444,6 +563,224 @@ class TestImageRows(CustomTestCase):
         self.assertEqual(
             processor._get_image_nrows(images), list(CHECKPOINT_ROWS.values())
         )
+
+
+def _mistral5_params(**overrides):
+    params = copy.deepcopy(
+        dict(
+            dim=64,
+            n_heads=2,
+            n_kv_heads=1,
+            head_dim=16,
+            hidden_dim=32,
+            norm_eps=1e-5,
+            vocab_size=128,
+            max_position_embeddings=4096,
+            squared_relu_tanh_clamp_scale=16.0,
+            hybrid_layer_pattern="M-ME*E-",
+            gdp=dict(
+                conv_kernel_size=4,
+                decay=dict(activation="softplus", lower_bound=None),
+                n_qk_heads=2,
+                n_v_heads=2,
+                num_householder=3,
+                output_gate="mamba2",
+                qk_head_dim=8,
+                v_head_dim=4,
+            ),
+            dsa=dict(
+                fp8_indexer=True,
+                fp8_kv_cache=True,
+                head_dim=128,
+                n_heads=2,
+                norm_eps=1e-6,
+                sharing="off,off,off,off,full,off,off",
+                topk=4,
+            ),
+            moe=dict(
+                expert_hidden_dim=8,
+                expert_latent_dim=16,
+                num_experts=2,
+                num_experts_per_tok=1,
+                num_shared_experts=1,
+                renorm_strategy="NORMALIZED_SIGMOID",
+                routed_scale=3.16,
+                router_bias_space="score",
+            ),
+            mtp=dict(depth=3, n_layers=1, shortcut_moe=True),
+            residual=dict(
+                wide_residual=dict(num_residuals=3, retention=dict(max_forget=0.1))
+            ),
+            tied_embeddings=False,
+            unemb_logits_in_fp32=True,
+        )
+    )
+    for key, value in overrides.items():
+        section, _, field = key.partition("__")
+        if field:
+            params[section][field] = value
+        else:
+            params[section] = value
+    return params
+
+
+class TestMistralLarge5Contracts(CustomTestCase):
+    def _text(self, **overrides):
+        return MistralLarge5Config(
+            **mistral_large_5_config_dict(_mistral5_params(**overrides), "")
+        ).text_config
+
+    def test_hybrid_layer_pattern_and_rejections(self):
+        """Sublayer ``E`` folds into the preceding mixer without advancing checkpoint layer ids."""
+        types, ids = parse_hybrid_layer_pattern("M-ME*E-")
+        self.assertEqual(
+            types,
+            ["linear_attention", "mlp", "shortcut_moe_gdp", "shortcut_moe_attn", "mlp"],
+        )
+        self.assertEqual(ids, [0, 1, 2, 4, 6])
+        for pattern in ("E-", "-E", "MEE", "MX"):
+            with self.assertRaises(ValueError, msg=pattern):
+                parse_hybrid_layer_pattern(pattern)
+        with self.assertRaises(NotImplementedError):
+            parse_hybrid_layer_pattern("M*-")
+
+    def test_params_json_converts_nano_and_flash_variants(self):
+        """params.json must map layer ids, decay clamp, routing bias space, FP32/FP8 flags, and MTP fields."""
+        config = MistralLarge5Config(
+            **mistral_large_5_config_dict(_mistral5_params(), "")
+        )
+        self.assertTrue(config.language_model_only)
+        nano = config.text_config
+        self.assertEqual(nano.model_type, "mistral_large_5_text")
+        self.assertEqual(nano.checkpoint_layer_ids, [0, 1, 2, 4, 6])
+        self.assertIsNone(nano.gdp_g_clamp_value)
+        self.assertEqual(nano.moe_router_bias_space, "score")
+        self.assertEqual(nano.moe_shared_expert_intermediate_size, 8)
+        self.assertEqual(nano.num_nextn_predict_layers, 3)
+        self.assertTrue(nano.mtp_shortcut_moe)
+        self.assertTrue(nano.lm_head_in_fp32)
+        self.assertTrue(nano.residual_in_fp32)
+        self.assertTrue(nano.dsa_fp8_kv_cache)
+        self.assertFalse(self._text(dsa__fp8_kv_cache=False).dsa_fp8_kv_cache)
+
+        flash = self._text(
+            gdp__decay=dict(lower_bound=-20.0),
+            moe__router_bias_space="logit",
+            mtp=dict(depth=3, n_layers=1),
+        )
+        self.assertEqual(flash.gdp_g_clamp_value, 20.0)
+        self.assertEqual(flash.moe_router_bias_space, "logit")
+        self.assertFalse(flash.mtp_shortcut_moe)
+        self.assertEqual(self._text(mtp={}).num_nextn_predict_layers, 0)
+        for bad in (
+            dict(dsa__sharing="off,off,off,off,shared,off,off"),
+            dict(dsa__fp8_indexer=False),
+            dict(moe__renorm_strategy="SOFTMAX"),
+            dict(gdp__n_v_heads=4),
+        ):
+            with self.assertRaises(NotImplementedError, msg=str(bad)):
+                self._text(**bad)
+
+    def test_gdp_slots_transpose_to_householder_major(self):
+        """Head-major ``[H, n, d]`` GDP projections and conv channels must transpose to slot-major."""
+        h_cnt, slots, dk, dv = 2, 3, 8, 4
+        seq = lambda n: torch.arange(n, dtype=torch.float32).reshape(-1, 1)
+        flip = lambda dim: (
+            seq(h_cnt * slots * dim)
+            .view(h_cnt, slots, dim)
+            .transpose(0, 1)
+            .reshape(-1, 1)
+        )
+        parts = dict(
+            wo_gate=seq(h_cnt * dv) + 0.5,
+            wv=seq(h_cnt * slots * dv),
+            wk=seq(h_cnt * slots * dk),
+            wq=seq(h_cnt * dk) + 0.25,
+            w_beta=seq(h_cnt * slots),
+            w_decay=seq(h_cnt) + 0.75,
+            v_conv1d=seq(h_cnt * slots * dv),
+            k_conv1d=seq(h_cnt * slots * dk),
+            q_conv1d=seq(h_cnt * dk) + 0.25,
+        )
+        in_proj, conv = gdp_fused_weights(parts, self._text())
+        expected = [
+            parts["wo_gate"],
+            flip(dv),
+            flip(dk),
+            parts["wq"],
+            flip(1),
+            parts["w_decay"],
+        ]
+        torch.testing.assert_close(in_proj, torch.cat(expected))
+        torch.testing.assert_close(
+            conv.squeeze(1), torch.cat([flip(dv), flip(dk), parts["q_conv1d"]])
+        )
+
+    def test_mistral5_routing_scale_and_w4a8_topk_fusion(self):
+        """Router bias selects in logit or score space while weights sum to 3.16."""
+        logits = torch.tensor([[4.0, 0.0, 3.5]])
+        for space, expected in (("logit", [0, 2]), ("score", [0, 1])):
+            weights, ids = route_mistral5(
+                hidden_states=torch.zeros(1, 8),
+                gating_output=logits,
+                topk=2,
+                renormalize=True,
+                bias=torch.tensor([0.0, 0.6, 0.0]),
+                bias_space=space,
+                routed_scale=3.16,
+            )
+            self.assertEqual(sorted(ids[0].tolist()), expected)
+            scores = logits.gather(1, ids.long()).sigmoid()
+            torch.testing.assert_close(weights, scores / scores.sum() * 3.16)
+            self.assertAlmostEqual(weights.sum().item(), 3.16, places=5)
+
+    def test_mxfp4_runners_scale_before_the_expert_sum(self):
+        """Both MXFP4 runners sum routes without a second output scale."""
+        for backend in (MoeRunnerBackend.FLASHINFER_CUTEDSL, MoeRunnerBackend.MARLIN):
+            with (
+                self.subTest(backend=backend),
+                published_topology(),
+                get_flags().moe.override(runner_backend=backend),
+            ):
+                method = Mistral5Mxfp4MoEMethod("experts")
+                self.assertTrue(_fuses_routed_scaling_factor_in_topk(method, backend))
+
+    def test_mtp_draft_defaults_to_marlin_when_target_is_marlin(self):
+        """Mistral 5 MTP defaults the draft MoE backend to marlin when the target uses marlin."""
+        from sglang.srt.arg_groups.nemotron_shortcut_hook import _mtp_defaults
+
+        text_config = SimpleNamespace(
+            mtp_fp8_kv_cache=False, num_nextn_predict_layers=3
+        )
+        base_cfg = dict(
+            model_path="/model",
+            speculative_draft_model_path=None,
+            speculative_draft_kv_cache_dtype=None,
+            speculative_moe_runner_backend=None,
+            speculative_num_steps=None,
+            speculative_eagle_topk=None,
+            speculative_num_draft_tokens=None,
+        )
+        for is_mistral, target_backend, expected in (
+            (True, "marlin", "marlin"),
+            (True, "flashinfer_cutedsl", "flashinfer_cutedsl"),
+            (False, "marlin", "triton"),
+        ):
+            with self.subTest(is_mistral=is_mistral, target_backend=target_backend):
+                defaults = _mtp_defaults(
+                    SimpleNamespace(**base_cfg),
+                    text_config,
+                    is_mistral_large_5=is_mistral,
+                    moe_runner_backend=target_backend,
+                )
+                self.assertEqual(defaults["speculative_moe_runner_backend"], expected)
+        explicit = _mtp_defaults(
+            SimpleNamespace(**{**base_cfg, "speculative_moe_runner_backend": "triton"}),
+            text_config,
+            is_mistral_large_5=True,
+            moe_runner_backend="marlin",
+        )
+        self.assertNotIn("speculative_moe_runner_backend", explicit)
 
 
 if __name__ == "__main__":

@@ -391,13 +391,42 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
         else:
             self.acknowledge_consumption(consumer_count)
 
+    @property
+    def data_nbytes(self) -> int:
+        if "data_nbytes" in self.__dict__:
+            return int(self.__dict__["data_nbytes"])
+        return int(self.proxy_state["ipc_extra"]["nbytes"])
+
+    @data_nbytes.setter
+    def data_nbytes(self, value: int) -> None:
+        self.__dict__["data_nbytes"] = int(value)
+
+    def mapped_view(self, device_index: int) -> torch.Tensor:
+        """This tensor in the producer's pool, readable until the slice is released."""
+        if self._consumer_acknowledged:
+            raise RuntimeError("CUDA IPC tensor has already released its pool slice")
+        ipc_extra = self.proxy_state["ipc_extra"]
+        with torch.cuda.device(device_index):
+            slice_tensor, storage = self._open_pool_slice(device_index)
+            self._wait_until_ready(storage.data_ptr(), device_index)
+            view = slice_tensor.view(ipc_extra["recons_dtype"]).reshape(
+                ipc_extra["recons_shape"]
+            )
+        # Keep uncached storage alive until reconstruction or release finishes.
+        self._pool_storage = storage
+        return view
+
     def reconstruct_on_target_device(
         self,
         rebuild_device_idx,
         consumer_count: int = 1,
         consumer_rank: Optional[int] = None,
+        *,
+        to_host: bool = False,
     ):
-        rebuild_device = torch.device(f"cuda:{rebuild_device_idx}")
+        rebuild_device = torch.device(
+            "cpu" if to_host else f"cuda:{rebuild_device_idx}"
+        )
         if (
             isinstance(self.reconstruct_tensor, torch.Tensor)
             and self.reconstruct_tensor.device == rebuild_device
@@ -405,16 +434,28 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
             return self.reconstruct_tensor
 
         ipc_extra = self.proxy_state["ipc_extra"]
-        with torch.cuda.device(rebuild_device):
+        cuda_device = torch.device(f"cuda:{rebuild_device_idx}")
+        with torch.cuda.device(cuda_device):
             slice_tensor, storage = self._open_pool_slice(rebuild_device_idx)
             base_address = storage.data_ptr()
             self._wait_until_ready(base_address, rebuild_device_idx)
-            reconstructed_tensor = torch.empty(
-                ipc_extra["recons_shape"],
-                dtype=ipc_extra["recons_dtype"],
-                device=rebuild_device,
-            ).contiguous()
-            reconstructed_tensor.view(torch.uint8).reshape(-1).copy_(slice_tensor)
+            if to_host:
+                reconstructed_tensor = torch.empty(
+                    ipc_extra["recons_shape"],
+                    dtype=ipc_extra["recons_dtype"],
+                    device="cpu",
+                    pin_memory=True,
+                )
+                reconstructed_tensor.view(torch.uint8).reshape(-1).copy_(
+                    slice_tensor, non_blocking=True
+                )
+            else:
+                reconstructed_tensor = torch.empty(
+                    ipc_extra["recons_shape"],
+                    dtype=ipc_extra["recons_dtype"],
+                    device=cuda_device,
+                ).contiguous()
+                reconstructed_tensor.view(torch.uint8).reshape(-1).copy_(slice_tensor)
             self._acknowledge_on_stream(
                 base_address,
                 rebuild_device_idx,

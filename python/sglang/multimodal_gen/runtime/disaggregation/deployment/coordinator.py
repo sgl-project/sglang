@@ -2,7 +2,6 @@
 """Asynchronous dependency scheduling without routing tensors through the head."""
 
 import asyncio
-import pickle
 import threading
 import time
 import uuid
@@ -22,11 +21,12 @@ from sglang.multimodal_gen.runtime.disaggregation.dispatch_policy import (
     create_dispatch_policy,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    request_pickle_globals,
+    encode_message,
+    request_types,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.utils.image_io import inline_local_image_paths
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 
 
 class DeploymentServer:
@@ -43,7 +43,7 @@ class DeploymentServer:
     ):
         if timeout <= 0 or capacity < 1:
             raise ValueError("Deployment timeout and capacity must be positive")
-        self._request_globals = request_pickle_globals(sampling_params_cls)
+        self._request_types = request_types(sampling_params_cls)
         self.plan = plan
         self.timeout = timeout
         self.capacity = capacity
@@ -137,13 +137,17 @@ class DeploymentServer:
                     self.free_slots[name][index] += 1
                     self.available.notify_all()
 
+        async def wait_for_roles():
+            # On Python 3.10, cancelling wait_for(gather(...)) can leave the
+            # gather future's CancelledError unconsumed. Await it inside a task.
+            await asyncio.gather(*tasks.values())
+
         try:
             # tasks are created topologically; independent branches can run concurrently
             for name in self.plan.order:
                 if name in selected:
                     tasks[name] = asyncio.create_task(run_role(name))
-            async with asyncio.timeout(self.timeout):
-                await asyncio.gather(*tasks.values())
+            await asyncio.wait_for(wait_for_roles(), timeout=self.timeout)
             return {
                 "sources": [
                     {
@@ -286,7 +290,7 @@ class DeploymentServer:
                 if isinstance(message, dict)
                 else OutputBatch(error=str(exc))
             )
-        await socket.send_multipart([*envelope, pickle.dumps(response)])
+        await socket.send_multipart([*envelope, encode_message(response)])
 
     async def serve(self, endpoint):
         self.context = zmq.asyncio.Context()
@@ -314,10 +318,10 @@ class DeploymentServer:
                 }
                 try:
                     frames = await asyncio.wait_for(socket.recv_multipart(), 0.2)
-                except TimeoutError:
+                except asyncio.TimeoutError:
                     continue
                 message = await decode_request(
-                    socket, frames, self._request_globals, coordinator=True
+                    socket, frames, self._request_types, coordinator=True
                 )
                 if message is None:
                     continue
@@ -331,7 +335,7 @@ class DeploymentServer:
                         if isinstance(message, dict)
                         else OutputBatch(error=error)
                     )
-                    await socket.send_multipart([*frames[:-1], pickle.dumps(reply)])
+                    await socket.send_multipart([*frames[:-1], encode_message(reply)])
                     continue
                 task = asyncio.create_task(self._handle(socket, frames[:-1], message))
                 tasks.add(task)

@@ -63,6 +63,7 @@ def try_flux2_token_cat_nvfp4(
         or _env_enabled("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH")
         or _env_enabled("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH")
         or _env_enabled("FLASHINFER_NVFP4_4OVER6")
+        or torch.version.cuda is None
         or torch.cuda.get_device_capability(attention.device) != (10, 3)
     ):
         return None

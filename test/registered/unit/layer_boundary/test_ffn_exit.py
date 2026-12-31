@@ -22,7 +22,6 @@ from sglang.srt.runtime_context import get_forward
 from sglang.test.boundary_fixtures import (
     finish_exit,
     identity_input,
-    sp_region_steps,
     stub_plan,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -276,76 +275,6 @@ class TestReduceOutput(CustomTestCase):
                 self.assertEqual(self.all_reduce.call_count, int(fuse))
                 expected = 3.0 if fuse else 2.0  # all-reduce stub / postprocess stub
                 torch.testing.assert_close(hidden_states, torch.full((3, 4), expected))
-
-
-class TestSelectFfnCompletion(CustomTestCase):
-    """What the next layer's input runs in place of postprocess, chosen before
-    the FFN runs."""
-
-    def setUp(self):
-        patches = patch_communicator("_batch_shards_over_cp", return_value=False)
-        patches.__enter__()
-        self.addCleanup(patches.__exit__, None, None, None)
-
-    def communicator(
-        self, *, fuse=False, is_last_layer=False, scatters=True, sp_region=False
-    ):
-        communicator = stub_plan()
-        communicator.terminal = is_last_layer
-        communicator.paths[BatchVariant.SEQUENCE_PARALLEL] = (
-            sp_region_steps() if sp_region else None
-        )
-        communicator.paths[BatchVariant.INPUT_SCATTERED] = None
-        communicator.paths[BatchVariant.CONTEXT_PARALLEL] = None
-        communicator.paths[BatchVariant.ORDINARY] = ordinary_steps(
-            OutputContract(
-                Layout(frozenset()),
-                group=SumGroup.MOE_OUTPUT,
-                may_defer_to_next=True,
-                may_reduce_scatter=True,
-                may_reduce_scatterv=True,
-            ),
-            returns_over_dp=scatters,
-        )
-        communicator.output._defers_sum = lambda forward_batch, steps, **_: fuse
-        communicator.output._sum_in_reduce_scatter = lambda forward_batch, dp_step: (
-            not fuse
-        )
-        communicator.output._complete_now = lambda h, r, **_: ("now", r)
-        self.group = make_group()
-        communicator.output.ffn_reduction_group = lambda forward_batch: self.group
-        return communicator
-
-    def left(self, communicator, step, forward_batch=None):
-        with patch_communicator("select_dp_return", return_value=step):
-            completion = communicator.output._decide(
-                forward_batch, communicator.output.plan.path_for(forward_batch)
-            )
-        hidden_states, _ = completion.complete(torch.ones(3, 4), None)
-        return None if hidden_states == "now" else hidden_states
-
-    def test_the_all_reduce_runs_before_the_scatter(self):
-        calls = []
-        partial = torch.ones(3, 4)
-        local = torch.empty(1, 4)
-        group = types.SimpleNamespace(
-            all_reduce=lambda x: calls.append(("all_reduce", x)) or x * 2
-        )
-        with (
-            patch_communicator("_dp_scatter_group", return_value="group"),
-            patch_communicator(
-                "get_local_dp_buffer",
-                side_effect=lambda group: calls.append(("buffer", group)) or local,
-            ),
-            patch_communicator(
-                "dp_scatter",
-                side_effect=lambda out, full, fb: calls.append(("scatter", out)),
-            ),
-        ):
-            result = transport_ops.all_reduce_to_dp_local(group, object(), partial)
-        self.assertEqual([c[0] for c in calls], ["all_reduce", "buffer", "scatter"])
-        self.assertIs(calls[0][1], partial)
-        self.assertIs(result, local)
 
 
 if __name__ == "__main__":

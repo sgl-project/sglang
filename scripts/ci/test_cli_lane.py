@@ -22,7 +22,7 @@ path_routing = _load(
     "path_routing", ROOT / "python" / "sglang" / "test" / "ci" / "path_routing.py"
 )
 
-LANES = {"cli-test-cpu", "diffusion-test-cpu"}
+LANES = {"cli-test-cpu", "diffusion-test-cpu", "vlm-test-cpu"}
 COMMAND_FILE = "python/sglang/cli/_commands/Cloudflare--clef.json"
 
 

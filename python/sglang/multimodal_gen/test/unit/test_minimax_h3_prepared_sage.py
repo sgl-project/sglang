@@ -7,7 +7,9 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from sglang.multimodal_gen.runtime.distributed import sage_ulysses as adapter
+from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+    sage_ulysses as adapter,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
     prepared_sage_attention as attention_backend,
 )
@@ -98,11 +100,14 @@ def test_cake_receives_exact_tail_and_noncontiguous_routing(
         input_dtype=torch.bfloat16,
         layout="sage2_sm89_sm120",
     )
-    out = attention_backend.PreparedSubBlockSageAttention(schedule, mask)(
-        operands, softmax_scale=128**-0.5
-    )
+    dense_index = attention_backend._route_dense(q[:, :used].transpose(1, 2)).index
+    dense_before = dense_index.clone()
+    out = attention_backend.PreparedSubBlockSageAttention(
+        schedule, mask, softmax_scale=128**-0.5, dense=False
+    )(operands)
     assert torch.all(out[:, :used] == 3)
     assert torch.count_nonzero(out[:, used:]) == 0
+    assert torch.equal(dense_index, dense_before)
     indices, count = calls[0]
     if heterogeneous:
         assert count == blocks
@@ -112,10 +117,10 @@ def test_cake_receives_exact_tail_and_noncontiguous_routing(
 
 def test_subblock_consumer_rejects_an_incompatible_quantized_layout():
     consumer = attention_backend.PreparedSubBlockSageAttention(
-        SimpleNamespace(n_k=4, n_q=4)
+        SimpleNamespace(n_k=4, n_q=4), softmax_scale=128**-0.5, dense=False
     )
     with pytest.raises(ValueError, match="requires sage2_sm89_sm120"):
-        consumer(SimpleNamespace(layout="sage2_sm90"), softmax_scale=128**-0.5)
+        consumer(SimpleNamespace(layout="sage2_sm90"))
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -149,7 +154,7 @@ def test_ulysses_accepts_an_independent_attention_consumer(monkeypatch, fail):
         calls.append("gather")
         return output.reshape(1, *q.shape)
 
-    def get_transport(group, query, used):
+    def get_transport(group, query, used, backend="nccl"):
         assert group == "group" and query is q and used == 130
         calls.append("prepare")
         return SimpleNamespace(exchange=exchange, gather=gather)
@@ -232,10 +237,13 @@ def test_invalid_prepared_qkv_configuration_is_rejected(monkeypatch, config):
         "compile",
     ],
 )
-def test_geometry_guards_precede_collectives(monkeypatch, case):
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_geometry_guards_precede_collectives(monkeypatch, case, world):
     from contextlib import nullcontext
 
-    from sglang.multimodal_gen.runtime.distributed import sage_ulysses_route as route
+    from sglang.multimodal_gen.runtime.layers.attention.parallel import (
+        sage_ulysses_route as route,
+    )
 
     monkeypatch.setattr(torch.version, "hip", "test" if case == "rocm" else None)
     monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV", raising=False)
@@ -249,20 +257,24 @@ def test_geometry_guards_precede_collectives(monkeypatch, case):
     )
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: case == "compile")
     monkeypatch.setattr(
-        route, "get_ulysses_parallel_world_size", lambda: 2 if case == "world" else 4
+        route,
+        "get_ulysses_parallel_world_size",
+        lambda: 3 if case == "world" else world,
     )
     monkeypatch.setattr(
         route, "get_sp_group", lambda: SimpleNamespace(ulysses_group="group")
     )
     monkeypatch.setattr(
-        route.dist, "get_world_size", lambda group: 3 if case == "group" else 4
+        route.dist,
+        "get_world_size",
+        lambda group: world + 1 if case == "group" else world,
     )
     total = 2**21 if case == "long_sequence" else 256
     used = total - 17 if case == "long_sequence" else 130
     q = SimpleNamespace(
         shape=(
-            total // 4,
-            10 if case == "heads" else 8,
+            total // world,
+            world + 1 if case == "heads" else 8,
             64 if case == "head_dim" else 128,
         ),
         dtype=torch.float32 if case == "dtype" else torch.bfloat16,
@@ -289,7 +301,7 @@ def test_transport_cache_replaces_geometries_without_a_lifetime_limit(monkeypatc
     created = []
 
     class Transport:
-        def __init__(self, group, query, used):
+        def __init__(self, group, query, used, backend="nccl"):
             self.used = used
             self.closed = False
             calls.append(("prepare", used))
@@ -322,7 +334,7 @@ def test_transport_cache_replaces_changed_tensor_geometry(monkeypatch, change):
     calls = []
 
     class Transport:
-        def __init__(self, *args):
+        def __init__(self, *args, **kwargs):
             calls.append("prepare")
 
         def close(self):
@@ -344,9 +356,9 @@ def test_transport_cache_replaces_changed_tensor_geometry(monkeypatch, change):
     adapter.shutdown_prepared_sage_ulysses()
 
 
-def test_transport_replacement_is_scoped_to_group_and_device(monkeypatch):
+def test_transport_replacement_is_scoped_to_group_device_and_backend(monkeypatch):
     class Transport:
-        def __init__(self, *args):
+        def __init__(self, *args, **kwargs):
             self.closed = False
 
         def close(self):
@@ -359,13 +371,18 @@ def test_transport_replacement_is_scoped_to_group_and_device(monkeypatch):
     first = adapter._get_transport("first", q, 130)
     other_group = adapter._get_transport("second", q, 130)
     other_device = adapter._get_transport("first", on_meta, 130)
+    other_backend = adapter._get_transport("first", q, 130, "pcie")
+    assert other_backend is not first
     replacement = adapter._get_transport("first", q, 131)
     assert first.closed and replacement is not first
     assert not other_group.closed and not other_device.closed
+    assert not other_backend.closed
     assert adapter._get_transport("second", q, 130) is other_group
     assert adapter._get_transport("first", on_meta, 130) is other_device
+    assert adapter._get_transport("first", q, 130, "pcie") is other_backend
     adapter.shutdown_prepared_sage_ulysses()
     assert other_group.closed and other_device.closed and replacement.closed
+    assert other_backend.closed
 
 
 def test_failed_transport_replacement_can_be_retried(monkeypatch):
@@ -373,7 +390,7 @@ def test_failed_transport_replacement_can_be_retried(monkeypatch):
     closed = []
 
     class Transport:
-        def __init__(self, group, query, used):
+        def __init__(self, group, query, used, backend="nccl"):
             self.used = used
             if used == 131 and fail:
                 raise RuntimeError("prepare failed")
@@ -394,9 +411,8 @@ def test_failed_transport_replacement_can_be_retried(monkeypatch):
     adapter.shutdown_prepared_sage_ulysses()
 
 
-@pytest.mark.parametrize("stage", ["prepare", "gather"])
 def test_transport_initialization_closes_communicator_on_failure(
-    monkeypatch, flashinfer_comm, stage
+    monkeypatch, flashinfer_comm
 ):
     import torch.distributed as dist
 
@@ -407,9 +423,7 @@ def test_transport_initialization_closes_communicator_on_failure(
             pass
 
         def prepare_qkv(self, *args, **kwargs):
-            if stage == "prepare":
-                raise RuntimeError("allocation failed")
-            return "workspace"
+            raise RuntimeError("allocation failed")
 
         def close(self):
             calls.append("close")
@@ -417,12 +431,6 @@ def test_transport_initialization_closes_communicator_on_failure(
     q = torch.zeros(64, 8, 128)
     monkeypatch.setattr(flashinfer_comm, "UlyssesCommunicator", Communicator)
     monkeypatch.setattr(dist, "get_rank", lambda group: 0)
-    if stage == "gather":
-
-        def fail_allocation(*args, **kwargs):
-            raise RuntimeError("allocation failed")
-
-        monkeypatch.setattr(torch, "empty", fail_allocation)
     with pytest.raises(RuntimeError, match="allocation failed"):
         adapter._PreparedSageTransport("group", q, 130)
     assert calls == ["close"]
@@ -444,6 +452,12 @@ def test_transport_close_releases_owned_buffers_and_is_idempotent(
         def prepare_qkv(self, *args, **kwargs):
             return torch.empty(1)
 
+        def allocate_output(self, operand, op):
+            return torch.empty(1, 64, 8, 128)
+
+        def gather_heads(self, operand, out):
+            return out
+
         def close(self):
             calls.append("close")
 
@@ -451,6 +465,7 @@ def test_transport_close_releases_owned_buffers_and_is_idempotent(
     monkeypatch.setattr(dist, "get_rank", lambda group: 0)
     transport = adapter._PreparedSageTransport("group", torch.zeros(64, 8, 128), 130)
     transport.encoded = torch.empty(1)
+    transport.gather(torch.empty(1, 256, 2, 128))
     refs = [
         weakref.ref(getattr(transport, name))
         for name in ("workspace", "encoded", "gathered")
@@ -526,7 +541,9 @@ def test_prepared_exchange_zeros_only_rank_local_padding(
 
 
 def test_subblock_routing_budget_declines_before_shared_exchange(monkeypatch):
-    from sglang.multimodal_gen.runtime.distributed import sage_ulysses_route
+    from sglang.multimodal_gen.runtime.layers.attention.parallel import (
+        sage_ulysses_route,
+    )
 
     monkeypatch.setattr(
         sage_ulysses_route,
@@ -558,3 +575,86 @@ def test_subblock_routing_budget_declines_before_shared_exchange(monkeypatch):
         )
         is None
     )
+
+
+@pytest.fixture
+def prepared_communicator(monkeypatch, flashinfer_comm):
+    calls = []
+    query = torch.zeros(64, 8, 128, dtype=torch.bfloat16)
+    output = torch.zeros(1, 128, 4, 128, dtype=query.dtype)
+
+    class Communicator:
+        def __init__(self, group, **kwargs):
+            assert kwargs["backend"] == "pcie"
+
+        def prepare_qkv(self, shape, **kwargs):
+            calls.append("prepare")
+            return "workspace"
+
+        def scatter_qkv(self, q, k, v, **kwargs):
+            return q
+
+        def allocate_output(self, operand, op):
+            assert operand is output
+            assert op == "gather_heads"
+            calls.append("allocate")
+            return torch.empty(1, 64, 8, 128, dtype=operand.dtype)
+
+        def gather_heads(self, operand, out):
+            calls.append("gather")
+            out.fill_(len(calls))
+            return out
+
+        def close(self):
+            calls.append("close")
+
+    monkeypatch.setattr(flashinfer_comm, "UlyssesCommunicator", Communicator)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
+    return SimpleNamespace(
+        communicator=Communicator, calls=calls, query=query, output=output
+    )
+
+
+def test_gather_allocates_once_and_borrows_backend_output(prepared_communicator):
+    state = prepared_communicator
+    transport = adapter._PreparedSageTransport("g", state.query, 117, "pcie")
+    assert state.calls == ["prepare"]
+
+    returned = transport.gather(state.output)
+    assert returned is transport.gathered
+    before = returned.clone()
+    assert transport.gather(state.output) is returned
+    assert not torch.equal(returned, before)  # Borrowed, not a snapshot.
+    assert state.calls == ["prepare", "allocate", "gather", "gather"]
+    transport.close()
+
+
+def test_cached_forward_retires_failed_output_registration_and_retries(
+    monkeypatch, prepared_communicator
+):
+    """A failed output registration must not poison later same-geometry requests."""
+    state = prepared_communicator
+    monkeypatch.setattr(adapter, "_TRANSPORTS", {})
+    failed = adapter._get_transport("g", state.query, 117, "pcie")
+    allocate = state.communicator.allocate_output
+
+    def fail_allocation(self, operand, op):
+        raise RuntimeError("output registration failed")
+
+    monkeypatch.setattr(state.communicator, "allocate_output", fail_allocation)
+    args = (state.query, state.query, state.query)
+    kwargs = dict(
+        group="g", used_sequence=117, attention=lambda _: state.output, backend="pcie"
+    )
+    with pytest.raises(RuntimeError, match="output registration failed"):
+        adapter.prepared_sage_ulysses_forward(*args, **kwargs)
+    assert state.calls == ["prepare", "close"]
+    assert not adapter._TRANSPORTS
+    assert failed.comm is failed.workspace is failed.encoded is failed.gathered is None
+
+    monkeypatch.setattr(state.communicator, "allocate_output", allocate)
+    returned = adapter.prepared_sage_ulysses_forward(*args, **kwargs)
+    recovered = adapter._get_transport("g", state.query, 117, "pcie")
+    assert recovered is not failed
+    assert returned.data_ptr() == recovered.gathered.data_ptr()
+    adapter.shutdown_prepared_sage_ulysses()
