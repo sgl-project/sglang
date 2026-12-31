@@ -382,6 +382,36 @@ class TestGemm(CustomTestCase):
             out, ref.to(dtype), atol=precision[dtype], rtol=precision[dtype]
         )
 
+    @parametrize(
+        M=[1, 2, 3, 4], block=[(1, 512), (32, 128), (64, 128)], has_bias=[False, True]
+    )
+    def test_fp8_small_batch_paired_tiles(self, M, block, has_bias):
+        """Each output column uses its own scale and bias when column tiles are paired."""
+        n, k = 160, 512  # five 32-column tiles: two pairs and one single
+        block_n, block_k = block
+        weight = torch.randint(-8, 9, (n, k)).to(torch.float8_e4m3fn)
+        scales = torch.randint(1, 9, (-(-n // block_n), k // block_k)).float() / 256
+        packed = torch.ops.sgl_kernel.convert_weight_packed(weight)
+        bias = torch.randn(n) if has_bias else None
+        x = torch.randn(M, k, dtype=torch.bfloat16)
+        num_threads = torch.get_num_threads()
+        torch.set_num_threads(1)  # tiles are only paired within one thread
+        try:
+            out = fp8_scaled_mm_cpu(x, packed, scales, list(block), bias)
+        finally:
+            torch.set_num_threads(num_threads)
+
+        dq = weight.float() * scales.repeat_interleave(block_n, 0)[
+            :n
+        ].repeat_interleave(block_k, 1)
+        ref = x.float() @ dq.T
+        if has_bias:
+            ref += bias
+        dtype = torch.bfloat16
+        torch.testing.assert_close(
+            out, ref.to(dtype), atol=precision[dtype], rtol=precision[dtype]
+        )
+
     @parametrize(M=[1, 11], N=[128, 224], K=[512, 576], has_bias=[False, True])
     def test_mxfp4_gemm(self, M, N, K, has_bias):
         prepack = True
