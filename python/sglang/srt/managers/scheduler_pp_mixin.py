@@ -23,6 +23,13 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
+from sglang.srt.distributed.pp_copy_engine import (
+    PPCopyEngineTransport,
+    agree_on_copy_engine,
+    copy_engine_refusal,
+    plan_layout,
+    set_up_pp_copy_engine,
+)
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
 from sglang.srt.environ import InvariantCheckLevel, envs
@@ -41,8 +48,8 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
-    allocate_distinct_stream,
     copy_pp_prefill_result_to_host,
+    create_pp_comm_stream,
     get_logprob_dict_from_result,
     get_logprob_from_pp_outputs,
     pp_output_rows_to_host,
@@ -53,8 +60,15 @@ from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_schedule,
+    get_spec,
+)
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
@@ -64,7 +78,7 @@ from sglang.srt.state_capturer.routed_experts import (
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import async_d2h, is_npu
+from sglang.srt.utils.device import async_d2h, is_cuda, is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
@@ -72,8 +86,11 @@ logger = logging.getLogger(__name__)
 
 # Keeps verdicts apart from the untagged objects the stages exchange.
 _VERDICT_TAG = 1
+# Message key of a copy-engine staging descriptor (pp_copy_engine.py).
+_COPY_ENGINE_KEY = "__copy_engine__"
 
 if TYPE_CHECKING:
+    from sglang.srt.kv_canary.prefix import PrefixObservation
     from sglang.srt.managers.io_struct import (
         ReleaseMemoryOccupationReqInput,
         ReleaseMemoryOccupationReqOutput,
@@ -187,6 +204,7 @@ class PPBatchMetadata:
     routed_experts_slots: Optional[torch.Tensor] = None
     # The step's launch record, which its processed result carries.
     forward_launch: Optional[ForwardLaunch] = None
+    prefix_observation: PrefixObservation | None = None
     # Rank-local: the unified pool's record of this forward, retired when its
     # result is processed.
     unified_forward_done: Optional[torch.cuda.Event] = None
@@ -212,6 +230,10 @@ class SchedulerPPMixin:
     disagg_metadata_buffers: Optional[MetadataBuffers] = None
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
+    # The copy-engine PP transport, when chosen (made before KV sizing, kept across
+    # loop re-entry), and the staging-done event of the proxy sent since the last commit.
+    pp_copy_engine: Optional[PPCopyEngineTransport] = None
+    _pp_copy_engine_proxy_staged: Optional[torch.Event] = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
     # the stages compare, and their digest up to this iteration (`init_pp_loop_state`).
     _pp_checked_allocator: Optional[ChainAllocator] = None
@@ -595,15 +617,17 @@ class SchedulerPPMixin:
     ) -> Tuple[None, GenerationBatchResult, torch.Event]:
         """This stage's own result for a micro-batch off the output ring."""
         if not self.pp_group.is_last_rank:
-            # The last stage owns the draft state decode needs.
-            batch.spec_info = None
             return self._pp_make_skip_output_result(batch, mb_metadata)
         ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
         with self.copy_stream_ctx:
             self.copy_stream.wait_stream(self.schedule_stream)
             self.copy_stream.wait_event(ready_event)
             batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
-            batch_result.next_token_ids = async_d2h(batch_result.next_token_ids)
+            copy_pp_prefill_result_to_host(
+                batch_result,
+                copy_draft=self._pp_prefill_draft_async_d2h
+                and any(req is not batch.chunked_req for req in batch.reqs),
+            )
             d2h_event = self._pp_result_done_event(mb_metadata)
         return None, batch_result, d2h_event
 
@@ -718,6 +742,7 @@ class SchedulerPPMixin:
                     batch = prefill_plan.batch_to_run
                     self.running_batch = prefill_plan.running_batch
                     self.signal_prefill_start_decode_readiness(batch)
+                    self.pace_decode_readiness(batch)
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
@@ -929,6 +954,15 @@ class SchedulerPPMixin:
                     )
                 )
 
+                # Reclamation in this loop can evict SWA mappings before we
+                # retire the older microbatch. Order it after this launch's
+                # sweep. Keep the normal late barrier on all other steps.
+                late_read = (
+                    cur_batch is not None and self._consume_canary_late_shared_read()
+                )
+                if late_read:
+                    self._apply_war_barrier(canary_late_read=True)
+
                 if get_disagg().disaggregation_decode_enable_offload_kvcache:
                     self.decode_offload_manager.check_offload_progress()
 
@@ -991,8 +1025,8 @@ class SchedulerPPMixin:
                 release_rids = next_release_rids
                 consensus_retract_rids = next_consensus_retract_rids
                 consensus_prealloc_rids = next_consensus_prealloc_rids
-                if cur_batch:
-                    self._pp_apply_war_barrier()
+                if cur_batch and not late_read:
+                    self._apply_war_barrier(canary_late_read=False)
 
                 self.running_batch.batch_is_full = False
 
@@ -1172,20 +1206,18 @@ class SchedulerPPMixin:
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
         # stream so async sends do not fence the next forward through the
         # scheduler stream. Otherwise they stay on the current stream.
-        if (
-            self.pp_comm_stream is None
-            and envs.SGLANG_PP_COMM_OVERLAP.get()
-            and torch.cuda.is_available()
-            and str(self.device).startswith("cuda")
-        ):
-            self.pp_comm_stream = allocate_distinct_stream(
-                self.device_module,
-                (self.schedule_stream, self.forward_stream, self.copy_stream),
+        if self.pp_comm_stream is None and envs.SGLANG_PP_COMM_OVERLAP.get():
+            self.pp_comm_stream = create_pp_comm_stream(
+                device=self.device,
+                device_module=self.device_module,
+                avoid_streams=(
+                    self.schedule_stream,
+                    self.forward_stream,
+                    self.copy_stream,
+                ),
             )
-            self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
-            logger.info(
-                "PP tensor communication overlap enabled on a dedicated CUDA stream"
-            )
+            if self.pp_comm_stream is not None:
+                self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
 
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
@@ -1314,6 +1346,115 @@ class SchedulerPPMixin:
         event.record(self.pp_comm_stream)
         return event
 
+    def maybe_init_pp_copy_engine(self: Scheduler) -> None:
+        """Choose the PP transport and set up the copy engine's staging, before KV
+        sizing measures free memory; collective over the PP group."""
+        parallel = get_parallel()
+        if parallel.pp_size == 1:
+            return
+        model_runner = self.tp_worker.model_runner
+        refusal = copy_engine_refusal(
+            backend=parallel.pp_transport_backend,
+            disaggregation_mode=get_disagg().disaggregation_mode,
+            on_cuda=is_cuda() and str(model_runner.device).startswith("cuda"),
+            attn_tp_size=parallel.attn_tp_size,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            enable_pd_role_switch=get_disagg().enable_pd_role_switch,
+        )
+        if refusal is None:
+            device = torch.device(model_runner.device, model_runner.gpu_id)
+            refusal, staging_bytes = agree_on_copy_engine(
+                cpu_group=parallel.pp_group.cpu_group,
+                device=device,
+                staging_bytes=self._pp_copy_engine_staging_bytes(model_runner),
+            )
+        if refusal is None:
+            self.pp_copy_engine, refusal = set_up_pp_copy_engine(
+                cpu_group=parallel.pp_group.cpu_group,
+                device_group=parallel.pp_group.device_group,
+                rank=parallel.pp_group.rank_in_group,
+                world_size=parallel.pp_group.world_size,
+                staging_bytes=staging_bytes,
+                device=device,
+            )
+        if refusal is None:
+            logger.info(
+                "PP transport: copy_engine, %.1f MiB of staging",
+                staging_bytes / (1 << 20),
+            )
+        elif parallel.pp_transport_backend == "copy_engine":
+            logger.warning("PP transport: nccl (%s)", refusal)
+        else:
+            logger.info("PP transport: nccl")
+
+    def _pp_copy_engine_staging_bytes(self: Scheduler, model_runner) -> int:
+        """Bytes of the largest proxy this stage receives: one prefill forward of
+        the chunk size, or of the prefill token budget that dynamic chunking may
+        reach or that bounds an unchunked prefill."""
+        schedule = get_schedule()
+        chunk = schedule.chunked_prefill_size
+        chunked = chunk is not None and chunk > 0
+        num_tokens = chunk if chunked else schedule.max_prefill_tokens
+        if chunked and schedule.enable_dynamic_chunking:
+            num_tokens = max(chunk, schedule.max_prefill_tokens)
+        model_config = model_runner.model_config
+        with torch.device("meta"):
+            tensors = allocate_pp_proxy_tensors(
+                max_num_tokens=num_tokens,
+                max_hidden_tokens=num_tokens,
+                hidden_size=model_config.hidden_size,
+                dtype=model_runner.dtype,
+                hc_hidden_size=model_config.hc_hidden_size,
+                pp_proxy_topk_size=model_runner.get_pp_proxy_topk_size(),
+                pp_proxy_residual_num_blocks=(
+                    model_runner.get_pp_proxy_residual_num_blocks()
+                ),
+                pp_proxy_dspark_hidden_size=(
+                    model_runner.get_pp_proxy_dspark_hidden_size()
+                ),
+            )
+        return plan_layout(list(tensors.items()))[1]
+
+    def _pp_send_proxy_by_copy_engine(
+        self: Scheduler,
+        tensor_dict: Dict[str, torch.Tensor],
+        *,
+        ready_event: torch.Event,
+    ) -> Optional[List[P2PWork]]:
+        """Stage the dict's device tensors for the next rank and send the rest, with
+        the staging descriptor, on the CPU channel; None to use the NCCL path."""
+        tensors = [
+            (key, value)
+            for key, value in tensor_dict.items()
+            if isinstance(value, torch.Tensor) and not value.is_cpu
+        ]
+        staged = self.pp_copy_engine.send(tensors, ready_event=ready_event)
+        if staged is None:
+            logger.warning_once(
+                "A PP proxy exceeds the copy-engine staging; sending it over NCCL."
+            )
+            return None
+        descriptor, self._pp_copy_engine_proxy_staged = staged
+        message = {
+            key: value
+            for key, value in tensor_dict.items()
+            if not (isinstance(value, torch.Tensor) and not value.is_cpu)
+        }
+        message[_COPY_ENGINE_KEY] = descriptor
+        return self.pp_group.send_tensor_dict(
+            tensor_dict=message, all_gather_group=None, async_send=True
+        )
+
+    def _pp_pull_copy_engine_message(
+        self: Scheduler, tensor_dict: Dict[str, torch.Tensor]
+    ) -> torch.Event:
+        """Replace the descriptor of a copy-engine message by its pulled tensors."""
+        tensors, pulled = self.pp_copy_engine.recv(
+            tensor_dict.pop(_COPY_ENGINE_KEY), device=self.device
+        )
+        tensor_dict.update(tensors)
+        return pulled
+
     def _pp_commit_comm_work(
         self: Scheduler,
         work: List[P2PWork],
@@ -1334,6 +1475,13 @@ class SchedulerPPMixin:
             self.send_proxy_work,
             fence_next_forward=self.send_proxy_requires_forward_fence,
         )
+        if (
+            self.send_proxy_requires_forward_fence
+            and self._pp_copy_engine_proxy_staged is not None
+        ):
+            # The graph's output buffers are free once staged.
+            self.pp_send_done_event = self._pp_copy_engine_proxy_staged
+        self._pp_copy_engine_proxy_staged = None
         self.send_proxy_requires_forward_fence = False
 
     def _pp_wait_forward_dependencies(self: Scheduler) -> None:
@@ -1546,6 +1694,12 @@ class SchedulerPPMixin:
                 "Consider adding msg_type='proxy' or 'output' to avoid recv conflicts."
             )
         tensor_dict["__msg_type__"] = msg_type
+        if self.pp_copy_engine is not None and msg_type == "proxy":
+            p2p_work = self._pp_send_proxy_by_copy_engine(
+                tensor_dict, ready_event=ready_event
+            )
+            if p2p_work is not None:
+                return p2p_work
         p2p_work = []
         with self.pp_comm_stream_ctx:
             if ready_event is not None:
@@ -1603,6 +1757,8 @@ class SchedulerPPMixin:
                     all_gather_group=all_gather_group
                 )
                 recv_event = self._pp_record_comm_event()
+            if _COPY_ENGINE_KEY in tensor_dict:
+                recv_event = self._pp_pull_copy_engine_message(tensor_dict)
             received_kind = tensor_dict.get("__msg_type__", "default")
             if received_kind == expected_kind:
                 if received_kind == "default":
@@ -1648,6 +1804,9 @@ class SchedulerPPMixin:
         batch: ScheduleBatch,
         mb_metadata: Optional[PPBatchMetadata],
     ):
+        # A skipped result carries no draft. Drop the last stage's local
+        # proposal too so PD prefill sees the same draft on batch and result.
+        batch.spec_info = None
         # On the host: read back from the device, it would wait for the schedule
         # stream, which follows the newest forward.
         placeholder = torch.zeros(len(batch.reqs), dtype=torch.int64)
@@ -1664,6 +1823,7 @@ class SchedulerPPMixin:
             skipped_output_comm=True,
             fpm_timing=mb_metadata.fpm_timing if mb_metadata else None,
             forward_launch=mb_metadata.forward_launch if mb_metadata else None,
+            prefix_observation=mb_metadata.prefix_observation if mb_metadata else None,
             unified_forward_done=(
                 mb_metadata.unified_forward_done if mb_metadata else None
             ),
@@ -1812,6 +1972,7 @@ class SchedulerPPMixin:
                 can_run_cuda_graph=mb_metadata.can_run_cuda_graph,
                 fpm_timing=mb_metadata.fpm_timing,
                 forward_launch=mb_metadata.forward_launch,
+                prefix_observation=mb_metadata.prefix_observation,
                 unified_forward_done=mb_metadata.unified_forward_done,
             )
             return output_result
@@ -1915,6 +2076,7 @@ class SchedulerPPMixin:
                 rows=routed_experts_rows, slots=mb_metadata.routed_experts_slots
             ),
             forward_launch=mb_metadata.forward_launch,
+            prefix_observation=mb_metadata.prefix_observation,
             unified_forward_done=mb_metadata.unified_forward_done,
         )
         output_result.copy_auxiliary_output_to_cpu()
@@ -2501,6 +2663,7 @@ class SchedulerPPMixin:
                     fpm_timing=result.fpm_timing,
                     routed_experts_slots=_pp_routed_experts_slots(result),
                     forward_launch=result.forward_launch,
+                    prefix_observation=result.prefix_observation,
                     unified_forward_done=result.unified_forward_done,
                     forward_done=event,
                     pd_local_result=pd_local_result,

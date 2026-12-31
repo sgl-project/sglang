@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import logging
 import os
 import pathlib
@@ -39,8 +40,16 @@ if TYPE_CHECKING:
 
     _DISABLE_TORCH_COMPILE = lambda f: f
 else:
-    # NOTE: this is not friendly to type checking
-    _DISABLE_TORCH_COMPILE = torch.compiler.disable
+
+    def _DISABLE_TORCH_COMPILE(fn):
+        disabled = torch.compiler.disable(fn)
+
+        # Eager parallel builds must not toggle Dynamo's frame evaluator.
+        return functools.wraps(fn)(
+            lambda *a, **kw: (disabled if torch.compiler.is_compiling() else fn)(
+                *a, **kw
+            )
+        )
 
 
 logger = logging.getLogger(__name__)
@@ -154,7 +163,8 @@ def load_jit(
         cuda_files = converted  # absolute paths pass through resolve_sources below
         extra_cuda_cflags = _filter_hgcc_flags(extra_cuda_cflags) + sailify_flags
 
-    module_args = tuple(str(arg) for arg in args)
+    # Build lists first so concurrent gc.get_objects() cannot crash tuple resize.
+    module_args = tuple([str(arg) for arg in args])
     compile_arch = resolve_compile_arch(cuda_arch_policy, module_args[0])
     spec = BuildSpec(
         module_args=module_args,
@@ -167,7 +177,7 @@ def load_jit(
         ldflags=tuple(DEFAULT_LDFLAGS + (extra_ldflags or [])),
         include_paths=tuple(includes),
         header_only=header_only,
-        cuda_units=tuple(tuple(unit) for unit in cuda_units or ()),
+        cuda_units=tuple([tuple(unit) for unit in cuda_units or ()]),
         compile_arch=compile_arch,
     )
     # On HIP the default flags probe the GPU, which only a module hipcc compiles needs.
