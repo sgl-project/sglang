@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 INDEX_TOPK, INDEX_HEADS, INDEX_HEAD_DIM = 512, 32, 128
 CANDIDATE_BLOCKS, CANDIDATE_BLOCK_SIZE = 2048, 8
-INDEX_K_PAGE_SIZE, INDEX_K_SLOT_BYTES = 64, 68
+INDEX_K_PAGE_SIZE = 64
 MAX_ROWS, MAX_REQUESTS = 4096, 16  # of a batch
 MAX_CONTEXT = 1 << 20  # the longest context the kernels are tested on
 # Source: rows x blocks of a batch, 512 MiB of fp32 block maxima.
@@ -139,12 +139,12 @@ def plan(
     rows = [r for _, r, _ in segs]
     contexts = [c for _, _, c in segs]
     todo, row = [], 0
+    sizes = torch.empty(3, dtype=torch.int64)
     for ids in split(rows, [c // ratio for c in contexts]):
         buf = torch.empty(_PLAN_BYTES, dtype=torch.uint8)
         args = torch.tensor(
             [[x[i] for i in ids] for x in (rows, contexts, starts)], dtype=torch.int32
         )
-        sizes = torch.empty(3, dtype=torch.int64)
         rc = module.plan(sms, args[0], args[1], args[2], ratio, late, buf, sizes)
         if rc != 0:
             raise RuntimeError(

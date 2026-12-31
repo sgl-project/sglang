@@ -386,9 +386,12 @@ class TestKernelsOnGPU(CustomTestCase):
             capturing = sm90_prefill._takes(x, 1)
         self.assertFalse(capturing)
         # Most of a short context in one step: the full layer keeps the other path, the source does not.
-        for rows, lens, want in ((16384, 16384, False), (16384, 20480, False), (12288, 16384, False),
-                                 (8192, 8192, True), (12288, 20480, True), (16384, 24576, True)):  # fmt: skip
-            w = _World((rows,), (lens,), seed=3)
+        # A neighbor that gains more keeps the batch.
+        for rows, lens, want in (((16384,), (16384,), False), ((16384,), (20480,), False), ((12288,), (16384,), False),
+                                 ((8192,), (8192,), True), ((12288,), (20480,), True), ((16384,), (24576,), True),
+                                 ((12288, 4096), (16384, 131072), True), ((12288, 4096), (16384, 32768), False),
+                                 ((12288, 1024), (16384, 131072), False), ((12288, 128), (16384, 262144), True)):  # fmt: skip
+            w = _World(rows, lens, seed=3)
             full, src = w.inputs(2, 2, out), w.inputs(20, 1, out)
             self.assertEqual(sm90_prefill._plan(FULL, full) is not None, want)
             self.assertIsNotNone(sm90_prefill._plan(SOURCE, src))

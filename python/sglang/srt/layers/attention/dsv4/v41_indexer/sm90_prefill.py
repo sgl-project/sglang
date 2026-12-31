@@ -7,6 +7,7 @@ A consumer follows its source: ``FusedCandidates`` from the kernels, else ``Bloc
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, List, Optional
 
 import msgspec
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
     from .selector import TopKSelector
+
+logger = logging.getLogger(__name__)
 
 _PLAN_KEY = "sm90_fused_full"  # of the ratio-2 plan in PrefillInputs.index_plans
 
@@ -102,9 +105,12 @@ def _takes(inputs: PrefillInputs, ratio: int) -> bool:
 
 
 def _full_is_slower(rows: List[int], lens: List[int]) -> bool:
-    """Where the full top-k loses to the other path (H200, up to 16K rows, contexts of 8K-32K):
-    more than 8192 rows that are more than two thirds of their context."""
-    return any(r > 8192 and 2 * n < 3 * r for r, n in zip(rows, lens))
+    """Where the full top-k loses to the other path (H200, up to 16K rows): a request of
+    more than 8192 rows that are more than two thirds of its context, unless a long
+    request of the batch gains more than that one loses."""
+    return any(r > 8192 and 2 * n < 3 * r for r, n in zip(rows, lens)) and not any(
+        n >= 1 << 18 or (n >= 1 << 15 and r * n > 1 << 27) for r, n in zip(rows, lens)
+    )
 
 
 def _plan(mode: kernels.Mode, inputs: PrefillInputs) -> Optional[kernels.Plan]:
@@ -121,8 +127,12 @@ def _plan(mode: kernels.Mode, inputs: PrefillInputs) -> Optional[kernels.Plan]:
         or inputs.positions.shape[0] == 0
         or inputs.k_slots.shape[0] == 0
         or max(lens) > kernels.MAX_CONTEXT
-        or (mode == kernels.Mode.FULL and _full_is_slower(rows, lens))
     ):
+        return None
+    if mode == kernels.Mode.FULL and _full_is_slower(rows, lens):
+        logger.info_once(
+            "V4.1 full index layers: a step with most of a short context keeps the DeepGEMM path"
+        )
         return None
     return kernels.plan(
         rows=rows,

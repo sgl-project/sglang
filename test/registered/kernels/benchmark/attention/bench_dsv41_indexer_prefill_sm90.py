@@ -55,6 +55,8 @@ def benchmark(rows, context, mode):
         late=mode != kernels.Mode.FULL,
         device=args["table"].device,
     )
+    if plan is None:
+        marker.skip("the block maxima of this source pass MAX_BLOCK_SCORES")
     scratch = torch.empty(plan.scratch, dtype=torch.uint8, device="cuda")
     if mode == kernels.Mode.CONSUME:
         # The consumer reads the candidates and widened keys its source left.
