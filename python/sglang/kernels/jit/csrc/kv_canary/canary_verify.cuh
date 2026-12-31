@@ -1,7 +1,7 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For div_ceil, RuntimeCheck
+#include <sgl_kernel/utils.h>   // For CHECK_HOST
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE
 #include <sgl_kernel/warp.cuh>   // For device::warp::reduce_sum
@@ -244,7 +244,7 @@ struct CanaryVerifyKernel {
       int32_t reference_limit,
       tvm::ffi::TensorView verify_num_valid,
       tvm::ffi::TensorView verify_enable,
-      int64_t kernel_kind,
+      int32_t kernel_kind,
       tvm::ffi::TensorView violation_ring,
       tvm::ffi::TensorView violation_write_index,
       tvm::ffi::TensorView slot_run_counter,
@@ -254,8 +254,8 @@ struct CanaryVerifyKernel {
       tvm::ffi::TensorView real_kv_buf_2,
       tvm::ffi::TensorView real_kv_buf_3,
       tvm::ffi::TensorView real_kv_source_params,
-      int64_t num_sources,
-      int64_t real_kv_hash_mode,
+      int32_t num_sources,
+      int32_t real_kv_hash_mode,
       bool skip_unknown_stored_token) {
     using namespace host;
 
@@ -267,31 +267,46 @@ struct CanaryVerifyKernel {
 
     if constexpr (COMPACT) {
       SymbolicSize lanes = {"lanes"};
-      SymbolicSize boundaries = {"boundaries"};
-      SymbolicSize history = {"history"};
-      RuntimeCheck(offsets.has_value() && history_offsets.has_value(), "missing compact offsets");
-      RuntimeCheck(row_layout.has_value(), "missing row layout");
-      RuntimeCheck(address_page_size > 0 && first_slot > 0 && reference_limit > 0, "invalid physical read bounds");
-      TensorMatcher({lanes, 5}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(row_layout.value());
+      CHECK_HOST(offsets.has_value() && history_offsets.has_value());
+      CHECK_HOST(row_layout.has_value());
+      CHECK_HOST(address_page_size > 0 && first_slot > 0 && reference_limit > 0)
+          << address_page_size << ' ' << first_slot << ' ' << reference_limit;
+      TensorMatcher({lanes, 5})  //
+          .with_dtype<int64_t>()
+          .with_device<kDLGPU>(device_)
+          .verify(row_layout.value());
+      const auto num_lanes = lanes.unwrap();
+      CHECK_HOST(num_lanes > 0) << num_lanes;
       if (observations.has_value()) {
-        TensorMatcher({lanes, 2}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(observations.value());
+        TensorMatcher({lanes, 2})  //
+            .with_dtype<int64_t>()
+            .with_device<kDLGPU>(device_)
+            .verify(observations.value());
       }
       if (wide_ids) {
-        TensorMatcher({N_verify}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(verify_slot_indices);
+        TensorMatcher({N_verify})  //
+            .with_dtype<int64_t>()
+            .with_device<kDLGPU>(device_)
+            .verify(verify_slot_indices);
       } else {
-        TensorMatcher({N_verify}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(verify_slot_indices);
+        TensorMatcher({N_verify})  //
+            .with_dtype<int32_t>()
+            .with_device<kDLGPU>(device_)
+            .verify(verify_slot_indices);
       }
-      TensorMatcher({boundaries})
+      TensorMatcher({num_lanes + 1})  //
           .with_dtype<int64_t>()
           .with_device<kDLGPU>(device_)
           .verify(offsets.value())
           .verify(history_offsets.value());
-      TensorMatcher({history}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(verify_expected_tokens);
-      RuntimeCheck(lanes.unwrap() > 0 && boundaries.unwrap() == lanes.unwrap() + 1, "invalid compact offsets");
+      TensorMatcher({-1})  //
+          .with_dtype<int64_t>()
+          .with_device<kDLGPU>(device_)
+          .verify(verify_expected_tokens);
     } else {
-      RuntimeCheck(verify_expected_positions.has_value(), "missing sweep positions");
-      RuntimeCheck(verify_prev_slot_indices.has_value(), "missing sweep predecessors");
-      TensorMatcher({N_verify})
+      CHECK_HOST(verify_expected_positions.has_value());
+      CHECK_HOST(verify_prev_slot_indices.has_value());
+      TensorMatcher({N_verify})  //
           .with_dtype<int64_t>()
           .with_device<kDLGPU>(device_)
           .verify(verify_slot_indices)
@@ -299,24 +314,23 @@ struct CanaryVerifyKernel {
           .verify(verify_expected_positions.value())
           .verify(verify_prev_slot_indices.value());
     }
-    RuntimeCheck(COMPACT || N_verify.unwrap() <= INT32_MAX, "verification count exceeds int32");
-    TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(verify_num_valid);
-    TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(verify_enable);
-
-    TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(violation_write_index);
-    SymbolicSize N_ring = {"ring_capacity"};
-    TensorMatcher({N_ring, static_cast<int64_t>(kViolationFields)})
+    CHECK_HOST(COMPACT || N_verify.unwrap() <= INT32_MAX) << N_verify.unwrap();
+    TensorMatcher({1})  //
+        .with_dtype<int32_t>()
+        .with_device<kDLGPU>(device_)
+        .verify(verify_num_valid)
+        .verify(verify_enable)
+        .verify(violation_write_index);
+    TensorMatcher({-1, kViolationFields})  //
         .with_dtype<int64_t>()
         .with_device<kDLGPU>(device_)
         .verify(violation_ring);
-    TensorMatcher({1})
+    TensorMatcher({1})  //
         .with_dtype<int64_t>()
         .with_device<kDLGPU>(device_)
         .verify(slot_run_counter)
         .verify(kernel_run_counter);
 
-    const int32_t verify_capacity = static_cast<int32_t>(N_verify.unwrap());
-    const int32_t ring_capacity = static_cast<int32_t>(N_ring.unwrap());
     const DLDevice device = device_.unwrap();
 
     VerifyKernelParams p{};
@@ -343,11 +357,11 @@ struct CanaryVerifyKernel {
     p.verify_expected_tokens = static_cast<const int64_t*>(verify_expected_tokens.data_ptr());
     p.verify_num_valid = static_cast<const int32_t*>(verify_num_valid.data_ptr());
     p.verify_enable = static_cast<const int32_t*>(verify_enable.data_ptr());
-    p.verify_capacity = COMPACT ? reference_limit : verify_capacity;
+    p.verify_capacity = COMPACT ? reference_limit : static_cast<int32_t>(N_verify.unwrap());
     p.violation_sink.ring = static_cast<int64_t*>(violation_ring.data_ptr());
     p.violation_sink.write_index = static_cast<int32_t*>(violation_write_index.data_ptr());
-    p.violation_sink.ring_capacity = ring_capacity;
-    p.violation_sink.kernel_kind = static_cast<int32_t>(kernel_kind);
+    p.violation_sink.ring_capacity = static_cast<int32_t>(violation_ring.size(0));
+    p.violation_sink.kernel_kind = kernel_kind;
     p.slot_run_counter = static_cast<int64_t*>(slot_run_counter.data_ptr());
     p.kernel_run_counter = static_cast<int64_t*>(kernel_run_counter.data_ptr());
 
@@ -357,7 +371,7 @@ struct CanaryVerifyKernel {
         real_kv_source_params,
         num_sources,
         device_);
-    p.num_sources = static_cast<int32_t>(num_sources);
+    p.num_sources = num_sources;
     p.real_kv_hash_mode = static_cast<RealKvHashMode>(real_kv_hash_mode);
     p.skip_unknown_stored_token = skip_unknown_stored_token;
 

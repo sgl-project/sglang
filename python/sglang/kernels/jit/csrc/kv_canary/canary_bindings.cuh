@@ -41,7 +41,7 @@ inline void match_real_kv_sources(
     RealKvSourceHandle (&sources)[kMaxRealKvSources],
     const tvm::ffi::TensorView (&buffers)[kMaxRealKvSources],
     tvm::ffi::TensorView params,
-    int64_t count,
+    int32_t count,
     host::SymbolicDevice& device) {
   using namespace host;
   CHECK_HOST(count >= 0 && count <= kMaxRealKvSources) << "canary: invalid real KV source count " << count;
