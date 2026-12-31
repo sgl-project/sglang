@@ -161,7 +161,6 @@ def _init_compressed_attn_metadata_kernel(
 
 def _init_compressed_attn_metadata_triton(
     seq_lens: torch.Tensor,
-    positions: Optional[torch.Tensor],
     raw_out_loc: torch.Tensor,
     page_table: Optional[torch.Tensor] = None,
     page_size: int = 0,
@@ -179,7 +178,6 @@ def _init_compressed_attn_metadata_triton(
     Optional[torch.Tensor],
     Optional[torch.Tensor],
 ]:
-    del positions
     bs = seq_lens.shape[0]
     # CP may add padding rows to the attention metadata, but those rows have
     # no cache-write locations. Keep the write buffers unpadded and mask those
@@ -238,15 +236,6 @@ def _init_compressed_attn_metadata_triton(
         if page_table is None:
             page_table = torch.empty(0, dtype=torch.int32, device=device)
 
-    empty_i32 = (
-        torch.empty(0, dtype=torch.int32, device=device)
-        if (
-            c128_page_indices is None
-            or c128_seq_lens_raw is None
-            or c4_sparse_topk_lengths is None
-        )
-        else None
-    )
     grid = (bs,)
     _init_compressed_attn_metadata_kernel[grid](
         seq_lens,
@@ -255,12 +244,16 @@ def _init_compressed_attn_metadata_triton(
         c4_out_loc,
         c4_seq_lens_raw,
         c4_seq_lens_clamp1,
-        c4_sparse_topk_lengths if c4_sparse_topk_lengths is not None else empty_i32,
-        c4_sparse_page_indices if c4_sparse_page_indices is not None else empty_i32,
+        c4_sparse_topk_lengths
+        if c4_sparse_topk_lengths is not None
+        else c4_seq_lens_raw,
+        c4_sparse_page_indices
+        if c4_sparse_page_indices is not None
+        else c4_seq_lens_raw,
         c128_out_loc,
-        c128_seq_lens_raw if c128_seq_lens_raw is not None else empty_i32,
+        c128_seq_lens_raw if c128_seq_lens_raw is not None else c4_seq_lens_raw,
         c128_seq_lens_clamp1,
-        c128_page_indices if c128_page_indices is not None else empty_i32,
+        c128_page_indices if c128_page_indices is not None else c4_seq_lens_raw,
         bs,
         num_write_tokens,
         max_pages,
@@ -289,7 +282,6 @@ def _init_compressed_attn_metadata_triton(
 
 def init_compression_metadata(
     seq_lens: torch.Tensor,
-    positions: Optional[torch.Tensor],
     raw_out_loc: torch.Tensor,
     page_table: Optional[torch.Tensor] = None,
     page_size: int = 0,
@@ -309,7 +301,6 @@ def init_compression_metadata(
 ]:
     return _init_compressed_attn_metadata_triton(
         seq_lens,
-        positions,
         raw_out_loc,
         page_table,
         page_size,

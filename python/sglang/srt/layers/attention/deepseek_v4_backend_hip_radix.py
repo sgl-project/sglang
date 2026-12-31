@@ -610,7 +610,6 @@ class DSV4AttnMetadata:
             _,
         ) = _init_compression_metadata_triton(
             self.seq_lens_casual,
-            self.positions_casual,
             self.raw_out_loc,
             self.page_table,
             self.page_size,
