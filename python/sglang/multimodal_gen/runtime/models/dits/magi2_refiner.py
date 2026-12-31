@@ -30,6 +30,7 @@ from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
     validate_magi2_non_expert_lora_layers,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -45,6 +46,9 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     pad_rows_to_multiple,
     shard_packed_rows,
     swiglu7_interleaved,
+)
+from sglang.multimodal_gen.runtime.models.dits.magi2_triton_ops import (
+    fused_attn_head_gate,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
@@ -271,7 +275,8 @@ class Magi2RefinerAttention(nn.Module):
             q, k = fused_qk
 
         out = self.attention(q, k, v, grid=grid)
-        out = out * torch.sigmoid(gate).unsqueeze(-1)
+        gated = fused_attn_head_gate(out, gate) if request_allows("lossless") else None
+        out = gated if gated is not None else out * torch.sigmoid(gate).unsqueeze(-1)
         return self.linear_proj(out.reshape(tokens, q_width), modality_ids)
 
 
