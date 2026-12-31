@@ -1949,6 +1949,10 @@ def get_block_fp8_tuple_input_layout(
     if not isinstance(method, Fp8LinearMethod) or not method.block_quant:
         return None
 
+    # Branching on m first would specialize Dynamo graphs on the token count.
+    if torch.compiler.is_compiling():
+        return None
+
     # Preserve the per-projection W8A16 cutoff before any runtime context reads.
     if m <= getattr(linear, "small_m_w8a16_max_tokens", 0):
         return None
@@ -1970,7 +1974,6 @@ def get_block_fp8_tuple_input_layout(
         or _is_sail  # SAIL needs unpadded column-major scales.
         or hasattr(linear, "base_layer")
         or not linear.input_is_parallel
-        or torch.compiler.is_compiling()
         or get_forward().sp_active
         or get_fused_op_backend() is not None
         or is_batch_invariant_mode_enabled()

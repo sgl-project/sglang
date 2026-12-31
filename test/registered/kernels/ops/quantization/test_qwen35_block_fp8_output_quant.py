@@ -142,7 +142,8 @@ def test_fused_sigmoid_mul_block_fp8_quant(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_qwen35_block_fp8_output_quant_cuda_graph():
+@pytest.mark.parametrize("scale_ue8m0", [False, True])
+def test_qwen35_block_fp8_output_quant_cuda_graph(scale_ue8m0: bool):
     torch.manual_seed(123)
     T, nv, hd = 8, 32, 128
     nh, attn_hd = 16, 256
@@ -153,32 +154,7 @@ def test_qwen35_block_fp8_output_quant_cuda_graph():
     gate_backing = torch.randn(T, nh, attn_hd * 2, device="cuda", dtype=torch.bfloat16)
     gate = gate_backing[:, :, attn_hd:]
 
-    # Warmup
-    _layer_norm_fwd(
-        x,
-        w,
-        None,
-        1e-6,
-        z=z,
-        is_rms_norm=True,
-        activation="swish",
-        quant_heads=nv,
-        return_stats=False,
-        block_fp8_quant=True,
-        scale_ue8m0=False,
-        scale_transposed=True,
-    )
-    fused_sigmoid_mul(
-        attn_out,
-        gate,
-        block_fp8_quant=True,
-        scale_ue8m0=False,
-        scale_transposed=True,
-    )
-    torch.cuda.synchronize()
-
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    def run_gates():
         (gdn_q, gdn_s), _, _ = _layer_norm_fwd(
             x,
             w,
@@ -190,16 +166,24 @@ def test_qwen35_block_fp8_output_quant_cuda_graph():
             quant_heads=nv,
             return_stats=False,
             block_fp8_quant=True,
-            scale_ue8m0=False,
+            scale_ue8m0=scale_ue8m0,
             scale_transposed=True,
         )
         attn_q, attn_s = fused_sigmoid_mul(
             attn_out,
             gate,
             block_fp8_quant=True,
-            scale_ue8m0=False,
+            scale_ue8m0=scale_ue8m0,
             scale_transposed=True,
         )
+        return gdn_q, gdn_s, attn_q, attn_s
+
+    run_gates()
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        gdn_q, gdn_s, attn_q, attn_s = run_gates()
 
     # Overwrite inputs in-place and replay graph.
     x.normal_()
@@ -209,27 +193,9 @@ def test_qwen35_block_fp8_output_quant_cuda_graph():
     g.replay()
     torch.cuda.synchronize()
 
-    (exp_gdn_q, exp_gdn_s), _, _ = _layer_norm_fwd(
-        x,
-        w,
-        None,
-        1e-6,
-        z=z,
-        is_rms_norm=True,
-        activation="swish",
-        quant_heads=nv,
-        return_stats=False,
-        block_fp8_quant=True,
-        scale_ue8m0=False,
-        scale_transposed=True,
-    )
-    exp_attn_q, exp_attn_s = fused_sigmoid_mul(
-        attn_out,
-        gate,
-        block_fp8_quant=True,
-        scale_ue8m0=False,
-        scale_transposed=True,
-    )
+    exp_gdn_q, exp_gdn_s, exp_attn_q, exp_attn_s = run_gates()
+    scale_dtype = torch.int32 if scale_ue8m0 else torch.float32
+    assert gdn_s.dtype == attn_s.dtype == scale_dtype
     assert torch.equal(gdn_q.view(torch.uint8), exp_gdn_q.view(torch.uint8))
     assert torch.equal(gdn_s, exp_gdn_s)
     assert torch.equal(attn_q.view(torch.uint8), exp_attn_q.view(torch.uint8))
