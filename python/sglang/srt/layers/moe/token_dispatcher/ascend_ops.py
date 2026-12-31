@@ -6,8 +6,10 @@ AllGather, AllToAllV and MC2 communication paths and selects the fused MegaMoE p
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, replace
 from typing import Any, NamedTuple, Optional
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.distributed as dist
@@ -43,6 +45,8 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import (
+    get_buffer,
+    get_exec,
     get_forward,
     get_parallel,
     get_schedule,
@@ -206,22 +210,50 @@ class AscendOpsDispatcher(BaseDispatcher):
                     "placement (per-rank fused shared slots included)"
                 )
 
+    def _needs_arch22_draft_fallback(self, config: MoeRunnerConfig) -> bool:
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUUnquantMoEMethod,
+        )
+
+        # Draft construction can precede the target's first buffer allocation.
+        geometries = get_buffer("ascend_ops_arch22_geometry", WeakKeyDictionary)
+        geometry = (
+            self.num_experts,
+            self._fused_buffer_capacity,
+            self.top_k,
+            self.hidden_size,
+            config.intermediate_size_per_partition,
+            isinstance(config.layer.w2_kernel, NPUUnquantMoEMethod),
+        )
+        if not config.layer.is_draft:
+            geometries[self.ep_group] = geometry
+            return False
+        return (
+            config.layer.w13_weight.dtype == torch.bfloat16
+            and geometries.get(self.ep_group, geometry) != geometry
+        )
+
     def _init_fused_op(self, config: MoeRunnerConfig) -> None:
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
         is_arch35 = is_npu_arch35()
-        if (
-            not is_arch35
-            and getattr(config.layer, "is_draft", False)
-            and config.layer.w13_weight.dtype == torch.bfloat16
-        ):
-            # To avoid EP buffer conflicts with quantized targets, we use GMM
-            # for all BF16 drafts, even when a BF16 target could share its buffer.
+        if not is_arch35 and not config.layer.is_draft and get_exec().moe.enable_eplb:
+            raise ValueError(
+                "ascend_ops fused_op on arch22 does not support --enable-eplb "
+                "because rebalancing does not migrate cached per-expert weights."
+            )
+        self._init_fused_capacities(is_arch35)
+        if not is_arch35 and self._needs_arch22_draft_fallback(config):
             ops = self.moe_ascend_ops_config
             self.moe_ascend_ops_config = replace(
                 ops,
                 prefill="alltoallv" if ops.prefill == "fused_op" else ops.prefill,
                 decode="low_latency",
+            )
+            logging.getLogger(__name__).warning_once(
+                "BF16 draft cannot share the arch22 MegaMoE EP buffer. "
+                "Falling back to prefill=%s, decode=low_latency.",
+                self.moe_ascend_ops_config.prefill,
             )
             return
 
@@ -242,6 +274,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         if not config.is_gated:
             raise ValueError("ascend_ops fused_op requires a gated expert FFN")
 
+    def _init_fused_capacities(self, is_arch35: bool) -> None:
         if self.moe_ascend_ops_config.prefill == "fused_op":
             prefill_capacity = (
                 max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens

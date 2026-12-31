@@ -3,6 +3,7 @@
 import os
 import unittest
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -413,11 +414,20 @@ class TestDispatcherInit(CustomTestCase):
         super().setUp()
         self.enterContext(_NpuAllocationsOnCpu())
 
-    def test_arch22_bf16_draft_uses_padded_mc2(self):
-        """A BF16 draft needs padded MC2 decode and cannot capture alltoallv prefill."""
+    def test_arch22_bf16_draft_buffer_compatibility(self):
+        """Only BF16 drafts with incompatible EP buffers need the MC2 fallback."""
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUUnquantMoEMethod,
+            NPUW8A8Int8MoEMethod,
+        )
+
         config = AscendOpsConfig(prefill="fused_op", decode="fused_op")
+        parallel = _parallel()
+        parallel.moe_ep_group.device_group = torch.distributed.ProcessGroup(0, 2)
         layer = SimpleNamespace(
-            is_draft=True, w13_weight=torch.ones(2, 8, 4, dtype=torch.bfloat16)
+            is_draft=True,
+            w2_kernel=NPUUnquantMoEMethod(),
+            w13_weight=torch.ones(2, 8, _HIDDEN, dtype=torch.bfloat16),
         )
         runner = disp.MoeRunnerConfig(
             layer=layer,
@@ -425,9 +435,12 @@ class TestDispatcherInit(CustomTestCase):
             num_local_experts=2,
             top_k=1,
             hidden_size=_HIDDEN,
+            intermediate_size_per_partition=4,
         )
+        hidden, ids, weights = _topk(2)
         with (
-            patch.object(disp, "get_parallel", return_value=_parallel()),
+            patch.object(disp, "get_parallel", return_value=parallel),
+            patch.object(disp, "get_exec") as get_exec,
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
                 return_value=False,
@@ -435,11 +448,22 @@ class TestDispatcherInit(CustomTestCase):
             patch.object(disp, "max_prefill_buffer_tokens", return_value=8),
             envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(4),
         ):
+            get_exec.return_value.moe.enable_eplb = False
+            target = SimpleNamespace(is_draft=False, w2_kernel=NPUUnquantMoEMethod())
+            AscendOpsDispatcher(replace(runner, layer=target), config)
+            compatible = AscendOpsDispatcher(runner, config)
+            with get_forward().scoped(is_extend_in_batch=False):
+                out = compatible.dispatch(hidden, (weights, ids, None))
+            self.assertIsInstance(out.forward_state, _MegaMoEState)
+            other = AscendOpsDispatcher(replace(runner, top_k=2), config)
+            self.assertFalse(other.moe_ascend_ops_config.uses_fused_op)
+
+            quantized = SimpleNamespace(is_draft=False, w2_kernel=NPUW8A8Int8MoEMethod())
+            AscendOpsDispatcher(replace(runner, layer=quantized), config)
             d = AscendOpsDispatcher(runner, config)
         draft = d.moe_ascend_ops_config
         self.assertEqual((draft.prefill, draft.decode), ("alltoallv", "low_latency"))
         self.assertEqual((config.prefill, config.decode), ("fused_op", "fused_op"))
-        hidden, ids, weights = _topk(2)
         *_, mask = d._pad_batch(hidden, ids, weights, num_tokens=2, padded_bs=4)
         self.assertEqual(mask.tolist(), [True, True, False, False])
 
