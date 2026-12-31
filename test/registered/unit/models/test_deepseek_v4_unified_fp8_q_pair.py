@@ -82,6 +82,7 @@ class _Harness(deepseek_v4.MQALayer):
         self.use_fused_wo_a = False
         self.use_fused_rope_quant = False
         self.use_npu_arch35_mxfp8_wo_a = False
+        self.use_xpu_mxfp8_wo_a = False
         self.compressor = object()
         self.wo_a = SimpleNamespace(
             weight=torch.ones(
@@ -166,6 +167,7 @@ def _run(fp8, mode=ForwardMode.DECODE, cp=False):
         # the ROCm model glue is only imported on ROCm; the unified path needs none of it
         patch.object(deepseek_v4, "_hip", _NO_HIP_GLUE),
         patch.object(deepseek_v4, "_is_npu", False),
+        patch.object(deepseek_v4, "_is_xpu", False),
     ):
         layer.forward(
             torch.zeros(TOKENS, 4, dtype=torch.bfloat16),
