@@ -5,7 +5,7 @@ tests (8 experts, hidden 512) never reach it. These tests pin the lookup for the
 two MiniMax-M3.1-Flash and two GLM-5.4 shapes, check which constraints each GEMM
 call sees, check that a caller's own triton_kernels flags or constraints take
 precedence, and on gfx942 compare tuned and default outputs across MiniMax's
-512 / 513 token cutoff, where the tile size changes.
+512 / 513 token cutoff, where the tile size changes, and on GLM-5.4's largest prefills.
 """
 
 import sys
@@ -154,7 +154,9 @@ def _stub_scheme(shape: str):
     return scheme, hidden, intermediate
 
 
-def _dispatch(num_tokens: int, hidden: int, num_experts: int, seed: int = 0):
+def _dispatch(
+    num_tokens: int, hidden: int, num_experts: int, seed: int = 0, top_k: int = TOP_K
+):
     g = torch.Generator(device="cuda").manual_seed(seed)
     x = (
         torch.randn(
@@ -163,7 +165,7 @@ def _dispatch(num_tokens: int, hidden: int, num_experts: int, seed: int = 0):
         * 0.1
     )
     logits = torch.randn(num_tokens, num_experts, device="cuda", generator=g)
-    topk_weights, topk_ids = torch.topk(logits.softmax(-1), TOP_K, dim=-1)
+    topk_weights, topk_ids = torch.topk(logits.softmax(-1), top_k, dim=-1)
     return StandardDispatchOutput(
         hidden_states=x,
         hidden_states_scale=None,
@@ -352,7 +354,7 @@ def _is_gfx942() -> bool:
     return torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx942"
 
 
-def _random_weights(intermediate: int, seed: int) -> dict:
+def _random_weights(num_experts: int, intermediate: int, seed: int) -> dict:
     g = torch.Generator(device="cuda").manual_seed(seed)
 
     def u8(shape, low=0, high=256):
@@ -362,25 +364,21 @@ def _random_weights(intermediate: int, seed: int) -> dict:
 
     # Scales stay near e8m0 bias 127 so outputs remain finite.
     return {
-        "w13_weight": u8((NUM_EXPERTS, 2 * intermediate, HIDDEN // 2)),
-        "w2_weight": u8((NUM_EXPERTS, HIDDEN, intermediate // 2)),
-        "w13_weight_scale": u8((NUM_EXPERTS, 2 * intermediate, HIDDEN // 32), 118, 124),
-        "w2_weight_scale": u8((NUM_EXPERTS, HIDDEN, intermediate // 32), 118, 124),
+        "w13_weight": u8((num_experts, 2 * intermediate, HIDDEN // 2)),
+        "w2_weight": u8((num_experts, HIDDEN, intermediate // 2)),
+        "w13_weight_scale": u8((num_experts, 2 * intermediate, HIDDEN // 32), 118, 124),
+        "w2_weight_scale": u8((num_experts, HIDDEN, intermediate // 32), 118, 124),
     }
 
 
-def _build_layer(intermediate: int):
+def _build_layer(num_experts: int, intermediate: int, config: MoeRunnerConfig):
     scheme = QuarkW4A4MXFp4MoE(
         weight_config={"qscheme": "per_group"},
         input_config={"qscheme": "per_group", "is_dynamic": True},
     )
     layer = torch.nn.Module()
-    for name, tensor in _random_weights(intermediate, seed=0).items():
+    for name, tensor in _random_weights(num_experts, intermediate, seed=0).items():
         layer.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
-    # MiniMax-M3.1's clamped SwiGLU-OAI.
-    config = MoeRunnerConfig(
-        activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0
-    )
     scheme.create_moe_runner(layer, config)
     scheme.process_weights_after_loading(layer)
     return scheme, layer
@@ -419,9 +417,13 @@ class _OptFlagsSpy:
 class TestGfx942TunedTilesOnDevice(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # MiniMax-M3.1's clamped SwiGLU-OAI.
+        config = MoeRunnerConfig(
+            activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0
+        )
         cls.layers = {
-            shape: _build_layer(intermediate)
-            for shape, (_, _, intermediate) in SHAPES.items()
+            shape: _build_layer(num_experts, intermediate, config)
+            for shape, (num_experts, _, intermediate) in SHAPES.items()
         }
 
     def _run(self, shape, num_tokens, tuned: bool):
@@ -471,6 +473,28 @@ class TestGfx942TunedTilesOnDevice(unittest.TestCase):
                         self.assertEqual(tuned_spy.tiles[0][2], 256)
                     else:
                         self.assertNotEqual(tuned_spy.tiles[0][2], 256)
+
+    def test_glm54_matches_default_on_large_prefills(self):
+        # A wrong w2 tile failed in about a third of the runs at 65536 tokens.
+        for shape, (num_experts, _, intermediate) in GLM54_SHAPES.items():
+            scheme, layer = _build_layer(
+                num_experts, intermediate, MoeRunnerConfig(activation="silu", top_k=8)
+            )
+            table = scheme._w4a16_tile_table
+            for num_tokens, runs in ((12288, 8), (65536, 16)):
+                for seed in range(runs):
+                    dispatch_output = _dispatch(
+                        num_tokens, HIDDEN, num_experts, seed=seed, top_k=8
+                    )
+                    outs = []
+                    for tiles in (None, table):
+                        scheme._w4a16_tile_table = tiles
+                        out = scheme.apply_weights(layer, dispatch_output)
+                        outs.append(out.hidden_states.float())
+                    default, tuned = outs
+                    error = (tuned - default).abs().max() / default.abs().max()
+                    with self.subTest(shape=shape, num_tokens=num_tokens, seed=seed):
+                        self.assertLess(error.item(), 5e-3)
 
     def test_outer_explicit_flags_run_unchanged(self):
         # Before the fix, the inner table scope made make_opt_flags assert here.
