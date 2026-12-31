@@ -440,14 +440,15 @@ def topk_transform_kpool_ragged_v2(
     page_table_row_index: Optional[torch.Tensor] = None,
     page_size: int = 1,
     out_offsets: Optional[torch.Tensor] = None,
+    deterministic: bool = False,
 ) -> None:
     """Ragged (prefill) :func:`topk_transform_kpool_v2`: row ``i`` selects among
     ``scores[i, ks : ks + pool_lens[i]]`` (``ks = row_starts[i]``, 0 when omitted);
-    no plan is needed.
+    no plan is needed. Deterministic mode fixes tie membership, not output order.
 
     NOTE: ``scores`` is written in place, as in :func:`topk_transform_ragged_v2`.
     """
-    _jit_topk_v2_module().topk_transform_kpool_ragged(
+    _jit_topk_v2_module(deterministic).topk_transform_kpool_ragged(
         scores,
         pool_lens,
         row_starts,
@@ -492,7 +493,7 @@ def topk_transform_packed_v2(
     pass a view with overlapping rows.
     ``seq_lens`` entries must be NON-NEGATIVE, as for the paged entry point.
     """
-    module = _jit_topk_v2_module(deterministic)
+    module = _jit_topk_v2_module(deterministic, scores.dtype == torch.bfloat16)
     module.topk_transform_packed(
         scores,
         seq_lens,
