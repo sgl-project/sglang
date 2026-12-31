@@ -1199,13 +1199,15 @@ def _merge_attention_pair(
     out_b: torch.Tensor,
     lse_b: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # out_*: [T, H, D] or [B, T, H, D]; lse_*: [H, T] or [B, H, T].
+    # Match _SDPAMerger / Triton ring_merge sigmoid rounding;
+    # out_*: [T, H, D] or [B, T, H, D], lse_*: [H, T] or [B, H, T].
     lse_a_f32 = lse_a.to(torch.float32)
     lse_b_f32 = lse_b.to(torch.float32)
+    out_a_f32 = out_a.to(torch.float32)
+    out_b_f32 = out_b.to(torch.float32)
+    weight = torch.sigmoid(lse_b_f32 - lse_a_f32).transpose(-2, -1).unsqueeze(-1)
+    merged = out_a_f32 - weight * (out_a_f32 - out_b_f32)
     new_lse = torch.logaddexp(lse_a_f32, lse_b_f32)
-    weight_a = torch.exp(lse_a_f32 - new_lse).transpose(-2, -1).unsqueeze(-1)
-    weight_b = torch.exp(lse_b_f32 - new_lse).transpose(-2, -1).unsqueeze(-1)
-    merged = out_a.to(torch.float32) * weight_a + out_b.to(torch.float32) * weight_b
     return merged, new_lse
 
 
