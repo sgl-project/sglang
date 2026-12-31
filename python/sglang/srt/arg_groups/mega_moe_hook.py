@@ -39,7 +39,11 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
             "--enable-single-batch-overlap."
         )
     platform = get_platform()
-    if not (
+    if platform.is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import validate_mega_moe
+
+        validate_mega_moe(platform.device_sm)
+    elif not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip
     ):
@@ -80,8 +84,16 @@ def mega_moe_needs_token_budget(
     return model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts
 
 
-def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
+def validate_mega_moe_token_budget_for_model(
+    server_args: ServerArgs, draft_runner=None
+) -> None:
     # Runs after speculative resolution so the decode / verify bound is final.
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_config import validate_config
+
+        return validate_config(server_args, draft_runner)
+    if draft_runner is not None:
+        return
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe" or cfg.encoder_only:
         return

@@ -270,6 +270,23 @@ def lingbot_sp_strategy() -> str:
     return value
 
 
+def _validate_lingbot_causal_sp(strategy: str, sp_size: int) -> None:
+    if get_ring_parallel_world_size() > 1:
+        raise NotImplementedError(
+            "LingBot causal sequence sharding currently supports ulysses_degree > 1 with ring_degree = 1 only."
+        )
+    ulysses_size = get_ulysses_parallel_world_size()
+    if ulysses_size <= 1:
+        raise NotImplementedError(
+            "LingBot causal sequence sharding currently requires ulysses_degree > 1."
+        )
+    if strategy == "ulysses" and ulysses_size != sp_size:
+        raise NotImplementedError(
+            "LingBot causal 'ulysses' strategy requires ulysses_degree "
+            f"({ulysses_size}) == sp_degree ({sp_size})."
+        )
+
+
 class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1772,14 +1789,7 @@ class CausalLingBotWorldTransformer3DModel(CausalWanTransformer3DModel):
             and self.sp_size > 1
         )
         if sequence_shard_enabled:
-            if get_ring_parallel_world_size() > 1:
-                raise NotImplementedError(
-                    "LingBot causal sequence sharding currently supports ulysses_degree > 1 with ring_degree = 1 only."
-                )
-            if get_ulysses_parallel_world_size() <= 1:
-                raise NotImplementedError(
-                    "LingBot causal sequence sharding currently requires ulysses_degree > 1."
-                )
+            _validate_lingbot_causal_sp(lingbot_sp_strategy(), self.sp_size)
         orig_dtype = hidden_states.dtype
         if not isinstance(encoder_hidden_states, torch.Tensor):
             encoder_hidden_states = encoder_hidden_states[0]

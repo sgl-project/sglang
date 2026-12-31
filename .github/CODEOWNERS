@@ -112,6 +112,7 @@
 /python/sglang/kernels/jit/csrc/ngram_corpus @hnyls2002 @Qiaolin-Yu @kpham-sgl
 /python/sglang/srt/models/laguna.py @Jiminator
 /python/sglang/srt/configs/laguna.py @Jiminator
+/tools/sglang-live-update @Shunkangz @hzh0425 @zanes-ops
 /tools/sglang-simulator @littlefatfat @hzh0425 @zhuzi-z @LinSiyuan814
 /python/sglang/kernels/**/paged_experts* @N3mezis @BBuf
 /python/sglang/srt/layers/moe/paged_experts/ @N3mezis @BBuf

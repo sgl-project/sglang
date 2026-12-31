@@ -59,7 +59,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     process_generation_batch,
     reject_unknown_form_fields,
     reject_unknown_request_fields,
-    request_extra_value,
+    request_extra_values,
     request_field_value,
     request_model_kwargs,
     resolve_sampling_params_cls,
@@ -308,6 +308,26 @@ async def _save_multipart_media_uploads(
             register_request_upload(field_name, saved, allow_ambiguous=True)
 
 
+_VIDEO_EXTRA_FIELDS = (
+    "enable_cache_dit",
+    "vae_decoder",
+    "preview_interval",
+    "cache_dit_params",
+    "cfg_gate_step",
+    "attention_backend_override",
+    "skip_softmax_params",
+    "step_precision",
+    "ulysses_comm_quantization",
+    "quality",
+)
+
+
+def _video_extra_values(request: Any) -> dict[str, Any]:
+    values = {field: None for field in _VIDEO_EXTRA_FIELDS}
+    values.update(request_extra_values(request, _VIDEO_EXTRA_FIELDS))
+    return values
+
+
 def _build_video_sampling_params(request_id: str, request: VideoGenerationsRequest):
     """Resolve video-specific defaults (fps, seconds → num_frames) then
     delegate to the shared build_sampling_params."""
@@ -350,20 +370,8 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "max_sequence_length": request.max_sequence_length,
         "flow_shift": request.flow_shift,
         "enable_teacache": request.enable_teacache,
-        "enable_cache_dit": request_extra_value(request, "enable_cache_dit"),
-        "vae_decoder": request_extra_value(request, "vae_decoder"),
-        "preview_interval": request_extra_value(request, "preview_interval"),
-        "cache_dit_params": request_extra_value(request, "cache_dit_params"),
-        "cfg_gate_step": request_extra_value(request, "cfg_gate_step"),
-        "attention_backend_override": request_extra_value(
-            request, "attention_backend_override"
-        ),
-        "skip_softmax_params": request_extra_value(request, "skip_softmax_params"),
+        **_video_extra_values(request),
         "lora": request_field_value(request, "lora"),
-        "step_precision": request_extra_value(request, "step_precision"),
-        "ulysses_comm_quantization": request_extra_value(
-            request, "ulysses_comm_quantization"
-        ),
         "enable_frame_interpolation": request.enable_frame_interpolation,
         "frame_interpolation_exp": request.frame_interpolation_exp,
         "frame_interpolation_scale": request.frame_interpolation_scale,
@@ -372,7 +380,6 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "upscaling_model_path": request.upscaling_model_path,
         "upscaling_scale": request.upscaling_scale,
         "output_path": request.output_path,
-        "quality": request_extra_value(request, "quality"),
         "output_compression": request.output_compression,
         "x264_preset": request.x264_preset,
         "output_quality": request.output_quality,
