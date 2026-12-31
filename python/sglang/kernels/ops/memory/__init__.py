@@ -5,8 +5,9 @@ The Triton kernels migrated here live in this package
 ``KernelSpec`` metadata is registered below for inventory (backend = Triton).
 """
 
-from sglang.kernels.registry import _register_op, register_kernel
-from sglang.kernels.spec import CUDA_ONLY, KernelBackend, KernelSpec
+from sglang.kernels import spec
+from sglang.kernels.registry import register_op
+from sglang.kernels.spec import KernelBackend
 
 # (module, public_fn) migrated from mem_cache/triton_ops.
 _TRITON_KERNELS = [
@@ -24,44 +25,39 @@ _TRITON_KERNELS = [
     ("scatter_ranges", "scatter_ranges"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
-    _register_op(f"memory.{_fn}", KernelBackend.TRITON, module=_mod)
+    register_op(f"memory.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
 __all__ = []
 
 
 # Migrated from srt/layers (RFC #29630, Phase 2.5).
-_register_op(
+register_op(
     "memory.gpu_tensor_blake3",
     KernelBackend.TRITON,
+    spec.CUDA_ONLY,
     module="gpu_tensor_hash_blake3",
-    capabilities=CUDA_ONLY,
 )
-_register_op("memory.memcpy_triton", KernelBackend.TRITON)
+register_op("memory.memcpy_triton", KernelBackend.TRITON)
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
-_register_op(
+register_op(
     "memory.gpu_tensors_blake3",
     KernelBackend.TRITON,
+    spec.CUDA_ONLY,
     module="gpu_tensor_hash_blake3",
-    capabilities=CUDA_ONLY,
 )
 for _op in ("memory.adler32_strided_checksum", "memory.adler32_items_checksum"):
-    _register_op(_op, KernelBackend.JIT, module="adler32", capabilities=CUDA_ONLY)
+    register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="adler32")
 del _op
-register_kernel(
-    KernelSpec(
-        op="memory.small_field_copy",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.memory.small_field_copy:SmallFieldCopyPlan",
-        capabilities=CUDA_ONLY,
-    )
-)
-_register_op(
-    "memory.row_compact_bf16",
+register_op(
+    "memory.small_field_copy",
     KernelBackend.JIT,
-    module="row_compact",
-    capabilities=CUDA_ONLY,
+    spec.CUDA_ONLY,
+    target="sglang.kernels.ops.memory.small_field_copy:SmallFieldCopyPlan",
 )
-_register_op("memory.interleave_rows", KernelBackend.TRITON)
+register_op(
+    "memory.row_compact_bf16", KernelBackend.JIT, spec.CUDA_ONLY, module="row_compact"
+)
+register_op("memory.interleave_rows", KernelBackend.TRITON)

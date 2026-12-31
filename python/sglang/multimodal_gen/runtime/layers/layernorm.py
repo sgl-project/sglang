@@ -5,6 +5,7 @@
 """Custom normalization layers."""
 
 import functools
+import weakref
 from typing import Optional, Tuple, Union
 
 import torch
@@ -55,19 +56,16 @@ _is_npu = current_platform.is_npu()
 _is_musa = current_platform.is_musa()
 _is_cpu = current_platform.is_cpu()
 _is_xpu = current_platform.is_xpu()
-_use_rocm_flydsl = get_bool_env_var("SGLANG_USE_ROCM_FLYDSL")
+_use_rocm_flydsl = envs.SGLANG_USE_ROCM_FLYDSL
 # SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT=true is set on the serve command line by whoever
 # wants the FP32-compute Triton LayerNorm + scale/shift on ROCm Wan. It is off by
 # default because its output differs from the default norm at BF16 rounding, and a
 # 40-step Wan2.2 run has not matched the default path yet.
-_use_rocm_triton_norm = _is_rocm and get_bool_env_var(
-    "SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT", "false"
-)
+_use_rocm_triton_norm = _is_rocm and envs.SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT
 if _use_rocm_triton_norm:
     from sglang.kernels.ops.diffusion.norm.rocm_norm_scale_shift_triton import (
         rocm_norm_scale_shift,
     )
-_npu_layer_norm = None
 
 if _is_cuda or _is_xpu:
     from sgl_kernel import fused_add_rmsnorm, rmsnorm
@@ -75,26 +73,6 @@ if _is_cuda or _is_xpu:
 if _is_npu:
     from sgl_kernel_npu.operators import norm as npu_norm_ops
     from sgl_kernel_npu.operators.norm import fused_rmsnorm_without_weight
-
-    try:
-        from sgl_kernel_npu.operators.norm import layer_norm as _npu_layer_norm
-
-        # An older sgl_kernel_npu may provide the Python facade without the
-        # CANN layernorm operator, so probe the registered torch op as well.
-        if not hasattr(torch.ops.npu, "layernorm"):
-            _npu_layer_norm = None
-    except (ImportError, RuntimeError):
-        _npu_layer_norm = None
-
-    if _npu_layer_norm is None:
-        from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-
-        logger = init_logger(__name__)  # pylint: disable=invalid-name
-        logger.warning_once(
-            "The NPU layernorm operator is unavailable. Falling back to native layernorm. "
-            "Upgrade sgl_kernel_npu to enable it. "
-            "See: sgl-project/sgl-kernel-npu"
-        )
 
 if _is_musa:
     from sgl_kernel import fused_add_rmsnorm
@@ -301,12 +279,17 @@ class RMSNorm(CustomOp):
         x: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        weight = self.weight.data
+        # aclnnRmsNorm rejects FP32 activations paired with BF16/FP16 weights
+        # (e.g., MiniMax-H3 Image VAE ViT decoder with FP32 norm and BF16 weights).
+        if x.dtype == torch.float32 and weight.dtype != torch.float32:
+            weight = weight.to(torch.float32)
         if residual is not None:
             out, _, residual_out = npu_norm_ops.add_rms_norm(
-                residual, x, self.weight.data, self.variance_epsilon
+                residual, x, weight, self.variance_epsilon
             )
             return out, residual_out
-        return npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        return npu_norm_ops.rms_norm(x, weight, self.variance_epsilon)[0]
 
     def forward_hip(
         self,
@@ -393,6 +376,8 @@ class RMSNorm(CustomOp):
         else:
             weight = self._get_weight(x.dtype)
             out = F.rms_norm(x, (self.hidden_size,), weight, self.variance_epsilon)
+            if out.dtype != x.dtype:
+                out = out.to(x.dtype)
         out = out.view(shape)
         return out
 
@@ -562,9 +547,6 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         )
         self._forward_method = self.dispatch_forward()
 
-        if _is_npu and _npu_layer_norm is None:
-            self._forward_method = self.forward_native
-
     def _cached_fp32_param(
         self, attr: str, param: torch.Tensor | None, device: torch.device
     ) -> torch.Tensor | None:
@@ -576,6 +558,11 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         if torch.is_grad_enabled():
             return param.float().to(device=device)
 
+        # Inference tensors do not track a version counter and can be mutated
+        # in place under inference_mode, so caching them is never sound.
+        if param.is_inference():
+            return param.detach().to(device=device, dtype=torch.float32)
+
         key = (
             param.data_ptr(),
             param._version,
@@ -584,12 +571,21 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
             param.dtype,
         )
         cache = self.__dict__.get(attr)
-        if cache is not None and cache[0] == key:
+        if cache is not None and cache[0] == key and cache[2]() is param:
             return cache[1]
 
         fp32_param = param.detach().to(device=device, dtype=torch.float32)
-        self.__dict__[attr] = (key, fp32_param)
+        self.__dict__[attr] = (key, fp32_param, weakref.ref(param))
         return fp32_param
+
+    def _apply(self, fn, recurse=True):
+        out = super()._apply(fn, recurse=recurse)
+        # .to()/.cuda() replace param.data in place; the allocator may reuse a
+        # freed address with version 0, which the (data_ptr, version) key
+        # alone cannot distinguish from the cached entry.
+        self.__dict__.pop("_weight_fp32_cache", None)
+        self.__dict__.pop("_bias_fp32_cache", None)
+        return out
 
     def forward_native(self, inputs: torch.Tensor) -> torch.Tensor:
         origin_dtype = inputs.dtype
@@ -608,20 +604,24 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         return self.forward_native(inputs)
 
     def forward_npu(self, inputs: torch.Tensor) -> torch.Tensor:
-        origin_dtype = inputs.dtype
+        # TODO Explicitly cast input data to fp32 type with the quality parameter set to "exact"
+        if inputs.dtype != torch.bfloat16:
+            return self.forward_native(inputs)
+
         device = inputs.device
         weight = self._cached_fp32_param("_weight_fp32_cache", self.weight, device)
         bias = self._cached_fp32_param("_bias_fp32_cache", self.bias, device)
 
-        output, _, _ = _npu_layer_norm(
-            input=inputs,
-            normalized_shape=list(self.normalized_shape),
-            weight=weight,
-            bias=bias,
-            eps=self.eps,
-            impl_mode=0,
-        )
-        return output.to(origin_dtype)
+        # CANN accepts BF16 activations with FP32 affine parameters. Disable
+        # autocast to avoid allocating an FP32 copy of the input.
+        with torch.autocast(device_type=inputs.device.type, enabled=False):
+            return F.layer_norm(
+                inputs,
+                self.normalized_shape,
+                weight,
+                bias,
+                self.eps,
+            )
 
     def forward_xpu(self, inputs: torch.Tensor) -> torch.Tensor:
         def matches_input(param: torch.Tensor | None) -> bool:

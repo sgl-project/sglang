@@ -4,6 +4,7 @@ from typing import Any, Callable, List
 
 import torch
 
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import local_types
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
@@ -15,6 +16,9 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 )
 from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
 from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
+from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
+    RequestCancelledError,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor import (
     PipelineExecutor,
@@ -25,6 +29,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     StageParallelismType,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.utils.device_errors import (
+    DiffusionRuntimeError,
+    is_out_of_memory_error,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -66,6 +74,61 @@ def _relocate_batch_to_local_device(batch: Req) -> Req:
     return batch
 
 
+def _capture_local_sessions(batch: Any):
+    if isinstance(batch, Req):
+        return batch.session
+    if isinstance(batch, list):
+        return [item.session if isinstance(item, Req) else None for item in batch]
+    return None
+
+
+def _detach_local_sessions(batch: Any):
+    sessions = _capture_local_sessions(batch)
+    if isinstance(batch, Req):
+        batch.session = None
+    elif isinstance(batch, list):
+        for item in batch:
+            if isinstance(item, Req):
+                item.session = None
+    return sessions
+
+
+def _restore_local_sessions(batch: Any, sessions: Any) -> None:
+    if isinstance(batch, Req):
+        batch.session = sessions
+    elif isinstance(batch, list) and isinstance(sessions, list):
+        for item, session in zip(batch, sessions):
+            if isinstance(item, Req):
+                item.session = session
+
+
+def _pack_rank0_error(exc: Exception) -> dict[str, Any]:
+    if isinstance(exc, RequestCancelledError):
+        return {"kind": "cancelled", "request_ids": list(exc.request_ids)}
+    if is_out_of_memory_error(exc):
+        return {"kind": "oom", "message": str(exc)}
+    if isinstance(exc, DiffusionRuntimeError):
+        return {"kind": "runtime", "message": str(exc)}
+    return {"kind": "error", "type": type(exc).__name__, "message": str(exc)}
+
+
+def _raise_rank0_error(info: Any) -> None:
+    if isinstance(info, dict):
+        kind = info.get("kind")
+        msg = info.get("message", "")
+        if kind == "cancelled":
+            raise RequestCancelledError(list(info.get("request_ids") or ()))
+        if kind == "oom":
+            raise torch.OutOfMemoryError(f"Error on rank 0: {msg}")
+        if kind == "runtime":
+            raise DiffusionRuntimeError(f"Error on rank 0: {msg}")
+        err_type = info.get("type")
+        if err_type:
+            raise RuntimeError(f"Error on rank 0 ({err_type}): {msg}")
+        raise RuntimeError(f"Error on rank 0: {msg}")
+    raise RuntimeError(f"Error on rank 0: {info}")
+
+
 class ParallelExecutor(PipelineExecutor):
     """
     The correctness of the execution relies on the parallelism_type declared by stages
@@ -90,6 +153,8 @@ class ParallelExecutor(PipelineExecutor):
         group = get_world_group()
 
         use_nvtx = self._should_use_stage_nvtx(batch, server_args)
+        # Keep the input requests for cancellation and the broadcast schema.
+        # A terminal stage can replace the batch with an OutputBatch on rank 0.
         requests = batch if isinstance(batch, list) else [batch]
 
         with self._component_residency_request(stages, batch, server_args):
@@ -114,18 +179,23 @@ class ParallelExecutor(PipelineExecutor):
 
                 elif paradigm == StageParallelismType.CFG_PARALLEL:
                     local_batch = batch
+                    local_sessions = _capture_local_sessions(batch)
                     local_batch_fields = stage.cfg_parallel_local_batch_fields(
                         batch, server_args
                     )
-                    # filter local batch fields from batch
-                    if rank == 0 and local_batch_fields:
-                        local_field_values = {
-                            name: getattr(batch, name) for name in local_batch_fields
-                        }
+                    # filter local batch fields and live realtime sessions from batch
+                    if rank == 0:
+                        local_field_values = (
+                            {name: getattr(batch, name) for name in local_batch_fields}
+                            if local_batch_fields
+                            else {}
+                        )
                         for name in local_batch_fields:
                             setattr(batch, name, None)
+                        rank0_sessions = _detach_local_sessions(batch)
                     else:
                         local_field_values = {}
+                        rank0_sessions = None
 
                     obj_list = [batch] if rank == 0 else []
                     try:
@@ -133,16 +203,19 @@ class ParallelExecutor(PipelineExecutor):
                         broadcasted_list = broadcast_pyobj(
                             obj_list,
                             rank=get_world_rank(),
+                            types=local_types(type(requests[0].sampling_params)),
                             dist_group=cfg_group.cpu_group,
                             src=cfg_group.ranks[0],
                         )
                     finally:
                         if rank == 0:
-                            # resume local batch fields on rank 0
+                            # resume live session and local batch fields on rank 0
+                            _restore_local_sessions(batch, rank0_sessions)
                             for name, value in local_field_values.items():
                                 setattr(batch, name, value)
                     if rank != 0:
                         batch = broadcasted_list[0]
+                        _restore_local_sessions(batch, local_sessions)
                         for name in local_batch_fields:
                             setattr(batch, name, getattr(local_batch, name))
                     batch = self._run_stage_with_executor_hooks(
@@ -176,6 +249,7 @@ class ParallelExecutor(PipelineExecutor):
                             use_nvtx,
                         )
                 elif paradigm == StageParallelismType.MAIN_RANK_ONLY_AND_SEND_TO_OTHERS:
+                    local_sessions = _capture_local_sessions(batch)
                     obj_list = []
                     if rank == 0:
                         # Only main rank executes, others just wait
@@ -190,23 +264,34 @@ class ParallelExecutor(PipelineExecutor):
                             )
                             obj_list = [True, batch]
                         except Exception as e:
-                            obj_list = [False, e]
+                            obj_list = [False, _pack_rank0_error(e)]
 
-                    # Send batch to other ranks
-                    broadcasted_list = broadcast_pyobj(
-                        obj_list, rank=rank, dist_group=group.cpu_group, src=0
+                    # Keep live RealtimeSession objects local to each worker rank.
+                    rank0_sessions = (
+                        _detach_local_sessions(batch) if rank == 0 else None
                     )
+                    try:
+                        # Send batch to other ranks
+                        broadcasted_list = broadcast_pyobj(
+                            obj_list,
+                            rank=rank,
+                            dist_group=group.cpu_group,
+                            src=0,
+                            types=local_types(type(requests[0].sampling_params)),
+                        )
+                    finally:
+                        if rank == 0:
+                            _restore_local_sessions(batch, rank0_sessions)
                     success, broadcasted_batch = broadcasted_list
 
                     if not success:
-                        if isinstance(broadcasted_batch, BaseException):
-                            raise RuntimeError("Error on rank 0") from broadcasted_batch
-                        raise RuntimeError(f"Error on rank 0: {broadcasted_batch}")
+                        _raise_rank0_error(broadcasted_batch)
 
                     if rank != 0:
                         batch = broadcasted_batch
                         if stage.relocate_broadcast_batch:
                             batch = _relocate_batch_to_local_device(batch)
+                        _restore_local_sessions(batch, local_sessions)
 
                     torch.distributed.barrier()
                 # every rank is back here, whichever ranks ran the stage

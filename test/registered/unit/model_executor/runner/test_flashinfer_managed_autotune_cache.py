@@ -7,9 +7,8 @@ the store. A restart drops every in-memory winner and re-reads the store, which
 is what a new process attaching the same root sees.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 import json
@@ -126,6 +125,7 @@ class TestManagedAutotuneCache(_PublishedConfig):
         self.tuner._managed_cache = None
         self.tuner._managed_stores.clear()
         get_resources().flashinfer_autotune_root = None
+        get_resources().flashinfer_autotune_run_id = None
 
     def _choose(self, op=OP):
         inputs = [torch.zeros(8, 16)]
@@ -193,6 +193,26 @@ class TestManagedAutotuneCache(_PublishedConfig):
         self._restart()
         self.assertEqual(self._tune(), [2])
         self.assertEqual(json.loads(self._entry_for(OP).read_text())["tactic"], 2)
+
+    def test_reuse_off_tunes_a_fresh_store_and_leaves_the_canonical_one(self):
+        self._tune()
+        (canonical,) = self._entries()
+        published = canonical.read_bytes()
+        self.times = dict(SHIFTED_TIMES)
+        with autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False):
+            self._restart()
+            fresh_root = self._root()
+            self.assertEqual(fresh_root.parent.name, "runs")
+            # Every tactic is profiled again, and the new winner kept apart.
+            self.assertEqual(self._tune(), [2])
+            self.assertEqual(sorted(self.profiled), [-1, 0, 1, 2])
+            (fresh,) = fresh_root.glob("v2/*/entries/*.json")
+            self.assertEqual(json.loads(fresh.read_text())["tactic"], 2)
+        self.assertEqual(canonical.read_bytes(), published)
+        # Reuse back on serves the canonical winner without profiling.
+        self._restart()
+        self.assertEqual(self._tune(), [1])
+        self.assertEqual(self.profiled, [])
 
     def test_unwritable_root_still_serves_what_it_tuned(self):
         blocker = self.cache_dir / "not_a_directory"
@@ -461,6 +481,15 @@ class TestManagedAutotuneCacheEligibility(_PublishedConfig):
                     max_world_size=8, nnodes=nnodes, pp_size=2
                 ):
                     self.assert_managed(True)
+
+    def test_reuse_off_takes_the_same_path(self):
+        # Reuse off tunes into a fresh managed store, not the JSON cache.
+        with autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False):
+            self.assert_managed(True)
+            with get_parallel().override(max_world_size=8, pp_size=2):
+                self.assert_managed(True)
+            with get_parallel().override(max_world_size=2, max_ep_size=4):
+                self.assert_managed(False)
 
     def test_multi_rank_layouts_not_yet_validated_keep_the_per_rank_cache(self):
         for name, fields in (

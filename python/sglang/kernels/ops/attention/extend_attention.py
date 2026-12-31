@@ -38,23 +38,6 @@ _is_gfx1250 = _is_hip and is_gfx1250_supported()
 logger = logging.getLogger(__name__)
 
 
-# DFlash draft blocks (Muse Spark DFlash2 at TP8) on gfx950 take the split-KV kernel.
-def _gfx1250_try_gfx95():
-    import os as _os
-
-    if _os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1":
-        return False
-    try:
-        import torch as _t
-
-        return "gfx1250" in _t.cuda.get_device_properties(0).gcnArchName
-    except Exception:
-        return False
-
-
-_use_dflash_block_splitkv = (
-    _is_gfx95 or _gfx1250_try_gfx95()
-) and envs.SGLANG_ROCM_MUSE_DFLASH_SPLITKV.get()
 _dflash_block_splitkv_logged: set = set()
 
 try:
@@ -764,8 +747,7 @@ def _fwd_kernel(
     extend_end = 0 if SKIP_EXTEND else cur_block_m_end
     # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
     # so no tile under this floor holds an unmasked element -- tight for any
-    # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
-    # their cross-wave tl.max.
+    # BLOCK_M/BLOCK_N.
     extend_start = 0
     if SLIDING_WINDOW_SIZE > 0:
         extend_start = (
@@ -827,7 +809,13 @@ def _fwd_kernel(
             final_mask &= window_mask
 
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or USE_BLOCK_MASK or SLIDING_WINDOW_SIZE > 0:
+        # In causal SWA every visited tile intersects the visible range
+        # [max(0, first_q - window), last_q]. No tile-wide reduction is needed.
+        if (
+            USE_CUSTOM_MASK
+            or USE_BLOCK_MASK
+            or (SLIDING_WINDOW_SIZE > 0 and not IS_CAUSAL)
+        ):
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:
@@ -1031,7 +1019,7 @@ def extend_attention_fwd(
     # 2048-token window at 2 KV heads (TP4): 15.5 / 24.3 / 27.1 / 49.2 us at 8 / 12 / 16 / 32
     # requests with 8 splits vs 87 / 97 / 91 / 192 us generic (16 splits: 17.9 / 24.4 / 30.7 / 55.9).
     if (
-        _use_dflash_block_splitkv
+        (_is_gfx95 or _is_gfx1250)
         and 1 <= batch_size <= 64
         and Lq == Lk == Lv == 128
         and k_extend.shape[1] in (1, 2)
@@ -1135,6 +1123,9 @@ def extend_attention_fwd(
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
         _get_block_sizes_for_extend_attention(Lq, Lv)
     )
+    if score_mod is not None and Lq == Lv == 128 and current_arch().is_sm(8, 0):
+        # ptxas 13.4 spills heavily on SM80 with 128 query rows and score_mod (#61826).
+        BLOCK_M, num_warps = 32, 4
 
     USE_CUSTOM_MASK = custom_mask is not None
     # Skip custom mask for prefix part
@@ -1176,13 +1167,8 @@ def extend_attention_fwd(
     stride_lse_bs = lse_extend.stride(0) if STORE_LSE else 0
     stride_lse_h = lse_extend.stride(1) if STORE_LSE else 0
 
-    # Compact grid: HIP only (parity with flash-attn's ragged-aware launch);
-    # SGLANG_TRITON_COMPACT_EXTEND_ATTENTION=0 turns it off.
-    use_compact_tile_grid = (
-        _is_hip and envs.SGLANG_TRITON_COMPACT_EXTEND_ATTENTION.get()
-    )
     compact_q_tiles = None
-    if use_compact_tile_grid:
+    if _is_hip:
         compact_q_tiles = _compact_extend_q_tiles_per_head(
             batch_size=batch_size,
             max_len_extend=max_len_extend,
@@ -1419,12 +1405,23 @@ def _fwd_kernel_unified(
     e_max = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
 
     start_k, end_k = 0, cur_seq_kv_len
-    if IS_CAUSAL and SLIDING_WINDOW_SIZE > 0 and not USE_CUSTOM_MASK:
+    BOUNDED_SWA: tl.constexpr = (
+        IS_CAUSAL and SLIDING_WINDOW_SIZE > 0 and not USE_CUSTOM_MASK
+    )
+    if BOUNDED_SWA:
         first_query = cur_block_m * BLOCK_M
         last_query = tl.minimum(first_query + BLOCK_M, cur_seq_q_len)
-        start_k = tl.maximum(0, cur_seq_prefix_len + first_query - SLIDING_WINDOW_SIZE)
-        start_k = start_k // BLOCK_N * BLOCK_N
+        first_key = tl.maximum(
+            0, cur_seq_prefix_len + first_query - SLIDING_WINDOW_SIZE
+        )
+        start_k = first_key // BLOCK_N * BLOCK_N
         end_k = tl.minimum(cur_seq_kv_len, cur_seq_prefix_len + last_query)
+        # Match the signed range of k_abs_pos + SLIDING_WINDOW_SIZE below.
+        if (cur_window_start + end_k).dtype == tl.int32:
+            limit = 2147483647 - (SLIDING_WINDOW_SIZE - 1) - cur_window_start
+            end_k = tl.minimum(end_k, limit)
+        # Rounding down must not turn an empty visible interval into a KV load.
+        end_k = tl.where(first_key < end_k, end_k, 0)
     for start_n in range(start_k, end_k, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
         mask_n = (start_n + offs_n) < cur_seq_kv_len
@@ -1486,9 +1483,9 @@ def _fwd_kernel_unified(
                 window_mask &= k_abs_pos <= (q_abs_pos + SLIDING_WINDOW_SIZE)
             final_mask &= window_mask
 
-        # Check if we can skip this tile
+        # For plain causal SWA, every visited tile intersects the visible key interval.
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or SLIDING_WINDOW_SIZE > 0:
+        if not BOUNDED_SWA and (USE_CUSTOM_MASK or SLIDING_WINDOW_SIZE > 0):
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:

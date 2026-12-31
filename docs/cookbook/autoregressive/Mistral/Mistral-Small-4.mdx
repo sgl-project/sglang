@@ -8,7 +8,8 @@ capabilities: [vlm, mllm, vqa, moe, reasoning, tool-calling]
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
-import { MistralSmall4Deployment } from '/src/snippets/autoregressive/mistral-small-4-deployment.jsx';
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/mistralai/mistral-small-4.jsx";
 
 ## 1. Model Introduction
 
@@ -61,7 +62,7 @@ Mistral Small 4 support landed in [sgl-project/sglang#20708](https://github.com/
 
 **Interactive Command Generator**: Use the configuration selector below to generate a launch command for Mistral Small 4.
 
-<MistralSmall4Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
