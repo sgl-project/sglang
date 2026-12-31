@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Dict, List
 
-from sglang.kernels.spec import KernelBackend, KernelSpec
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 
 
 class KernelRegistry:
@@ -76,3 +76,26 @@ registry = KernelRegistry()
 def register_kernel(spec: KernelSpec) -> KernelSpec:
     """Register ``spec`` in the process-wide :data:`registry`."""
     return registry.register(spec)
+
+
+def register_op(
+    op: str,
+    backend: KernelBackend,
+    capabilities: frozenset[CapabilityRequirement] = frozenset(),
+    *,
+    module: str | None = None,
+    target: str | None = None,
+) -> KernelSpec:
+    """Register a function in its operator group, or an explicit import target.
+
+    For group.name, module defaults to name. Aliases, bound methods and
+    external implementations supply the full module:attribute as target.
+    """
+    if target is None:
+        group, name = op.split(".", 1)
+        target = f"sglang.kernels.ops.{group}.{module or name}:{name}"
+    elif module is not None:
+        raise ValueError("Specify either module or target")
+    return register_kernel(
+        KernelSpec(op=op, backend=backend, target=target, capabilities=capabilities)
+    )

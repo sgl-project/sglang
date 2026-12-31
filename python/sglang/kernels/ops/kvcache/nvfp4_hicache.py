@@ -15,6 +15,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.kvcache.hicache import hicache_host_link_block_quota
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -23,13 +24,13 @@ if TYPE_CHECKING:
 # rows: ~51 GB/s H2D and ~52 GB/s D2H, vs 46 / 35 GB/s with 8 / 32 per lane.
 _VECS_PER_LANE = 16
 _BLOCK_SIZE = 512
-# Two CTAs saturate B300 PCIe; MI350X needs 16 or more (measured on gfx950).
-_BLOCK_QUOTA = 32 if is_hip_runtime() else 2
 
 
 @cache_once
 def _jit_page_row_module(*, load: bool) -> Module:
-    args = make_cpp_args(load, _VECS_PER_LANE, _BLOCK_SIZE, _BLOCK_QUOTA)
+    # MI350X needs 16 or more CTAs (measured on gfx950).
+    block_quota = 32 if is_hip_runtime() else hicache_host_link_block_quota()
+    args = make_cpp_args(load, _VECS_PER_LANE, _BLOCK_SIZE, block_quota)
     return load_jit(
         "page_row",
         *args,

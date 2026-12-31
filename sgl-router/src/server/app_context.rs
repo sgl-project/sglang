@@ -10,6 +10,7 @@ use crate::policies::PolicyRegistry;
 use crate::proxy::Proxy;
 use crate::server::inflight::InflightHttp;
 use crate::server::metrics::MetricsRegistry;
+use crate::server::mm_prefetch::MmPrefetcher;
 use crate::server::routes::chat::Preprocessor;
 use crate::state::kv_events::{
     BlockSizeOracle, KvEventIndex, KvIndexMetrics, RadixTreePrefixProvider,
@@ -71,6 +72,7 @@ pub struct AppContext {
     /// responses_total), the chat handler (worker_requests_total), the
     /// active-load registry, policy-specific counters, and PD dispatch.
     pub metrics: Arc<MetricsRegistry>,
+    pub mm_prefetch: Option<Arc<MmPrefetcher>>,
     /// Shared Engine LoadStat table; ingress captures one immutable snapshot per request.
     pub engine_reported_load: Arc<EngineReportedLoadTable>,
     pub prefix_index: Option<Arc<dyn sgl_kv_indexer::PrefixIndex>>,
@@ -112,9 +114,10 @@ impl AppContext {
     }
 
     /// Construct an [`AppContext`] with an explicit [`RouterInflightLoadRegistry`].
-    /// Production wires the default (5-minute timeout, SystemTimeClock)
-    /// via [`Self::new`]; tests that exercise the janitor pass a registry
-    /// built with a `MockClock`.
+    /// Production passes one built from the configured stale-request timeout;
+    /// [`Self::new`] falls back to the default (10-minute timeout,
+    /// SystemTimeClock) for tests that need none, and tests that exercise the
+    /// janitor pass a registry built with a `MockClock`.
     pub fn with_router_inflight_load(
         config: Config,
         tokenizers: Arc<TokenizerRegistry>,
@@ -132,6 +135,7 @@ impl AppContext {
         // The metrics registry is built after the policy registry, so attach
         // it here for policies that emit their own counters.
         policies.attach_metrics(Arc::clone(&metrics));
+        proxy.attach_metrics(Arc::clone(&metrics));
         let bucket_selector = Arc::new(BucketSelector::new(config.model.bucket_config.clone()));
         let decode_gate = DecodeGate::new(config.proxy.decode_dispatch_limit);
         Self {
@@ -146,6 +150,7 @@ impl AppContext {
             router_inflight_load,
             decode_gate,
             metrics,
+            mm_prefetch: None,
             prefix_index: None,
             radix_tree_prefix_provider: None,
             dp_rank_prefix_provider: None,
@@ -263,6 +268,7 @@ impl AppContext {
             router_inflight_load: RouterInflightLoadRegistry::with_defaults(),
             decode_gate: DecodeGate::new(None),
             metrics,
+            mm_prefetch: None,
             prefix_index: None,
             radix_tree_prefix_provider: None,
             dp_rank_prefix_provider: None,

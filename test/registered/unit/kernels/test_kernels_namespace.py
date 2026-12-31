@@ -74,6 +74,9 @@ def test_platform_detection_distinguishes_musa_cuda_alias(
     )
     if musa_available is not None:
         torch.musa = SimpleNamespace(is_available=lambda: musa_available)
+    # detect(use_cache=False) still publishes its result. Restore the real
+    # platform so a later JIT launch cannot pick the simulated toolchain.
+    monkeypatch.setattr("sglang.kernels.spec._DETECTED_PLATFORM", None)
     monkeypatch.setitem(sys.modules, "torch", torch)
     assert PlatformInfo.detect(use_cache=False).device_type == expected_device
 
@@ -97,6 +100,10 @@ def test_import_stays_metadata_only():
         "'sglang.kernels.ops.activation.softcap', "
         "'sglang.kernels.ops.activation.kimi_k3_situ_and_mul', "
         "'sglang.kernels.ops.quantization.sail_mxfp4', "
+        "'sglang.kernels.ops.mamba.mamba_state_scatter_triton', "
+        "'sglang.srt.hardware_backend.sail.kernels.kda', 'pla', "
+        "'sglang.srt.platforms', "
+        "'sglang.kernels.ops.attention.ling.csa_mqa', "
         "'sglang.kernels.ops.attention.dllm_kv_pack', "
         "'sglang.kernels.ops.attention.flash_attention_v4', "
         "'sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16', "
@@ -173,6 +180,17 @@ def test_backend_directories_register_their_backend():
             assert spec.backend is expected, spec
 
 
+def test_ling_csa_kernel_inventory():
+    impls = {
+        "prepare_verify_members": KernelBackend.TRITON,
+        "commit_verify_pending_cuda": KernelBackend.TRITON,
+    }
+    for name, backend in impls.items():
+        op = K.registry.get_backend(f"attention.ling_csa_{name}", backend)
+        assert op.is_available(_SM90) and op.is_available(_SM100)
+        assert not op.is_available(_CPU) and not op.is_available(_HIP)
+
+
 def test_tlx_kernels_register_the_tlx_backend():
     """TLX kernels need facebookexperimental/triton or uTLX, so they must not take an op's ``TRITON`` slot."""
     for spec in K.registry.all_specs():
@@ -246,7 +264,6 @@ def test_reclassified_public_entry_points_are_inventoried():
         "attention.dllm_kv_pack",
         "attention.gemma_qkv_norm_rope",
         "attention.minicpm_sala.get_block_table",
-        "attention.fast_topk",
         "attention.dsa.kpool_topk_transform",
         "attention.dsa.indexer_k",
         "attention.dsv4.wo_a",
@@ -278,15 +295,16 @@ def test_reclassified_public_entry_points_are_inventoried():
         "activation.kimi_k3_situ_and_mul",
         "quantization.sail_mxfp4",
         "moe.gemma4_routing",
+        "moe.w4a16_expert_routing",
         "moe.shared_expert_gate",
         "memory.adler32",
         "memory.row_compact",
-        "kv_canary.plan.api",
+        "kv_canary.plan.offsets_kernel",
         "kv_canary.write",
         "kv_canary.verify",
-        "kv_canary.scatter_req_token_ids",
-        "mm.process.image",
+        "mm.process.resize",
         "speculative.row_argmax",
+        "speculative.domino_rollout_fused",
         "sampling.topk",
     )
     for module in modules:
@@ -296,12 +314,47 @@ def test_reclassified_public_entry_points_are_inventoried():
         for node in tree.body:
             if not isinstance(node, ast.FunctionDef):
                 continue
-            if (
-                node.name.startswith(("_", "can_", "is_", "use_"))
-                or node.name == "make_name"
+            if node.name.startswith(("_", "can_", "is_", "use_")) or node.name in (
+                "make_name",
+                "max_width",
             ):
                 continue
             assert f"sglang.kernels.ops.{module}:{node.name}" in targets
+
+
+@pytest.mark.parametrize(
+    "sm, expected",
+    [
+        ((9, 0), False),
+        ((10, 0), True),
+        ((10, 3), True),
+        ((10, 7), True),
+        ((12, 0), False),
+    ],
+)
+def test_fp8_fused_a_gemm_registered_architecture_boundaries(sm, expected):
+    spec = K.registry.get_backend("gemm.dsv3_fused_a_gemm_fp8", KernelBackend.JIT)
+    platform = PlatformInfo(
+        device_type="cuda", cuda_arch_major=sm[0], cuda_arch_minor=sm[1]
+    )
+    assert K.capabilities_satisfied(spec.capabilities, platform) is expected
+    assert not K.capabilities_satisfied(spec.capabilities, _CPU)
+
+
+@pytest.mark.parametrize(
+    "op, module",
+    [
+        ("attention.sparse_gqa_prefill_sm120", "sparse_gqa_prefill_sm120"),
+        ("gemm.hc_norm_mix_sm120", "hc_mix_sm120"),
+        ("gemm.hc_mix_sm120", "hc_mix_sm120"),
+        ("moe.routed_bf16_sm120", "routed_bf16_sm120"),
+    ],
+)
+def test_sm120_jit_registrations(op, module):
+    spec = K.registry.get_backend(op, KernelBackend.JIT)
+    group, name = op.split(".")
+    assert spec.target == f"sglang.kernels.ops.{group}.{module}:{name}"
+    assert spec.capabilities == frozenset({Cap.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 
 
 def test_convrot_int8_specs_match_wrapper_capabilities():

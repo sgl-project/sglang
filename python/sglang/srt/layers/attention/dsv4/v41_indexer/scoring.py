@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_scores import (
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+    VerifyWorkspace,
     finish_paged_indexer_topk,
     finish_prefill_indexer_topk,
     flat_selection_slots,
@@ -363,7 +364,7 @@ def sharded_dense_prefill_topk(
 # ---------- torch ----------
 
 
-# Arbitrary cap on one bf16 [rows, heads, lc] score chunk; transients run ~3x this.
+# Arbitrary soft cap on one BF16 [rows, heads, lc] score chunk.
 _TORCH_SCORE_BUDGET_BYTES = 1 << 30
 
 
@@ -424,27 +425,17 @@ def prefill_requests(
             inputs.req_pool_indices, repeats, output_size=pos.numel()
         )
     assert inputs.seq_lens_cpu is not None
-    # First flattened-K column of each request row, as inputs.k_slots lays them out.
-    k_starts = dict(
-        zip(
-            inputs.req_pool_indices.tolist(),
-            itertools.accumulate((s // ratio for s in inputs.seq_lens_cpu), initial=0),
-        )
-    )
     inputs.reset_outputs()
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
     topk = indexer.index_topk
-    for r in torch.unique_consecutive(req).tolist():
-        tok = (req == r).nonzero().squeeze(1)
-        lens = compress_lens[tok]
-        lc = int(lens.max().item())
+    for k_start, tok, lens, lc in _request_rows(inputs, req, compress_lens):
         if lc == 0:
             continue
         j = torch.arange(lc, device=pos.device)
-        slots = inputs.k_slots[k_starts[r] : k_starts[r] + lc]
+        slots = inputs.k_slots[k_start : k_start + lc]
         # Dequantize only this request's visible K rows; the table is pool-sized.
         index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
         # Keep BF16 GEMM output rows aligned for Hopper tensor-core kernels.
@@ -468,6 +459,38 @@ def prefill_requests(
                 candidate_block_size=candidate_block_size,
             ),
         )
+
+
+def _request_rows(
+    inputs: PrefillInputs,
+    req: torch.Tensor,
+    compress_lens: torch.Tensor,
+) -> Iterator[tuple[int, torch.Tensor, torch.Tensor, int]]:
+    """Yield the K offset, query rows, per-row lengths and visible K width."""
+    widths = [s // inputs.compress_ratio for s in inputs.seq_lens_cpu]
+    starts = itertools.accumulate(widths, initial=0)
+    rows = inputs.rows_per_request
+    if (
+        inputs.rows_grouped
+        and rows is not None
+        and len(rows) == len(widths)
+        and sum(rows) == compress_lens.numel()
+    ):
+        tokens = torch.arange(compress_lens.numel(), device=compress_lens.device)
+        start = 0
+        for k_start, n, width in zip(starts, rows, widths):
+            if n:
+                end = start + n
+                yield k_start, tokens[start:end], compress_lens[start:end], width
+                start = end
+        return
+
+    # A CP rank may not hold the newest row, so use the actual local positions.
+    by_req = dict(zip(inputs.req_pool_indices.tolist(), starts))
+    for r in torch.unique_consecutive(req).tolist():
+        tok = (req == r).nonzero().squeeze(1)
+        lens = compress_lens[tok]
+        yield by_req[r], tok, lens, int(lens.max().item())
 
 
 def _score_chunks(
@@ -546,6 +569,15 @@ def write_prefill(
     inputs.out_raw_indices[chunk.tok, :k] = torch.where(reach, idx, -1).to(torch.int32)
 
 
+class CandidateRows(msgspec.Struct, frozen=True):
+    """Index-K pool slots of each row's candidate positions as of publication, in
+    position order. Only the first valid_lens slots of a row are valid."""
+
+    req: torch.Tensor
+    slots: torch.Tensor
+    valid_lens: torch.Tensor
+
+
 class PagedDecodeScores(msgspec.Struct, frozen=True):
     """Paged decode scores with graph-stable capacity ``lmax``.
 
@@ -563,6 +595,7 @@ class PagedDecodeScores(msgspec.Struct, frozen=True):
     ratio: int
     plan: Optional[torch.Tensor]  # None when the caller skips the top-k v2 plan
     has_candidate_mask: bool
+    row_shard: Optional[RowShard] = None
 
 
 def decode_scores(
@@ -570,8 +603,10 @@ def decode_scores(
     inputs: DecodeInputs,
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
-    candidate_mask: Optional[torch.Tensor] = None,
+    candidates: Optional[torch.Tensor | CandidateRows] = None,
+    workspace: Optional[VerifyWorkspace] = None,
     compute_topk_plan: bool = True,
+    row_shard: Optional[RowShard] = None,
 ) -> Optional[DecodeScores | PagedDecodeScores]:
     """None when there is no row, or nothing visible yet."""
     pool = token_to_kv_pool
@@ -586,7 +621,6 @@ def decode_scores(
     if bs == 0:
         inputs.reset_outputs()
         return None
-    lens = (pos + 1) // ratio
     metadata = inputs.paged_metadata
     # V4 reserves the replay bound in metadata; visibility stays on device.
     # A capture-time length read would both synchronize and truncate replay.
@@ -594,10 +628,25 @@ def decode_scores(
     if lmax == 0:
         inputs.reset_outputs()
         return None
+    candidate_mask = None
+    if isinstance(candidates, CandidateRows):
+        req, lens = candidates.req, candidates.valid_lens
+        req_to_token, ratio = candidates.slots, 1
+        lmax = min(lmax, req_to_token.shape[1])
+    else:
+        lens = (pos + 1) // ratio
+        candidate_mask = candidates
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
     if paged:
+        # Keep projection shapes unchanged. The source and consumers score
+        # the same local rows, so the candidate mask stays local.
+        if row_shard is not None:
+            rows = row_shard.local_rows(bs)
+            q, weights = q[rows], weights[rows]
+            req, lens = req[rows], lens[rows]
+            bs = req.shape[0]
         lens = lens.to(torch.int32)
         # Prepare the device-side plan before scoring, away from its top-k consumer.
         plan = plan_topk_v2(lens) if compute_topk_plan else None
@@ -612,6 +661,7 @@ def decode_scores(
             lmax,
             ratio,
             candidate_mask,
+            workspace=workspace,
             rows_per_request=(
                 metadata.rows_per_request
                 if inputs.is_verify
@@ -629,6 +679,7 @@ def decode_scores(
             ratio=ratio,
             plan=plan,
             has_candidate_mask=candidate_mask is not None,
+            row_shard=row_shard,
         )
     inputs.reset_outputs()
     j = torch.arange(lmax, device=pos.device)
@@ -652,17 +703,35 @@ def select_decode(
     if isinstance(d, PagedDecodeScores):
         idx = torch.empty((d.bs, k), dtype=torch.int32, device=d.scores.device)
         selector.raw(d.scores, d.lens, out=idx, plan=d.plan)
+        pages = inputs.out_page_indices
+        shard = d.row_shard
+        raw = None
+        if shard is not None:
+            rows = inputs.req_rows.numel()
+            # The finish kernel pads a short final share with -1.
+            pages = pages[: shard.rows_per_rank(rows)]
+            raw = torch.empty_like(pages)
         finish_paged_indexer_topk(
             idx,
             d.scores,
             d.lens,
             d.req,
             d.req_to_token,
-            inputs.out_page_indices,
-            None,
+            pages,
+            raw,
             d.ratio,
             d.has_candidate_mask,
         )
+        if shard is not None:
+            # Gather logical indices. Each peer has its own physical KV slots.
+            starts = inputs.req_rows.long() * d.req_to_token.stride(0)
+            flat_selection_slots(
+                shard.gather(raw, rows),
+                starts,
+                d.req_to_token.view(-1),
+                inputs.out_page_indices,
+            )
+            inputs.out_page_indices[rows:].fill_(-1)
     else:
         write_decode(inputs, d, selector.dense(d.scores, k)[1])
 
