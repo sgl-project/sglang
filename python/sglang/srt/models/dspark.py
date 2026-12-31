@@ -148,9 +148,9 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
 
 
 def _npu_mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
-    """logits = hidden @ weight.T via the Ascend MXFP8 quantized GEMM.
+    """logits = hidden @ weight.T via the NPU MXFP8 quantized GEMM.
 
-    Both 'fp8' and 'mxfp8' route here: Ascend's fp8 matmul is block-scaled
+    Both 'fp8' and 'mxfp8' route here: the NPU fp8 matmul is block-scaled
     (e4m3 payload + UE8M0 1x32-group scales), so the two CLI choices share
     one kernel. Mirrors NPUMXFP8LinearMethod.apply.
     """
@@ -244,7 +244,7 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     weight = lm_head.weight
     dtype = get_spec().speculative_dspark_lm_head_dtype
     if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
-        # NPU: both dtype choices run the shared Ascend MXFP8 kernel; it
+        # NPU: both dtype choices run the shared MXFP8 kernel; it
         # requires K (hidden) divisible by 2 * 32-group size. Compare the
         # device type — Tensor.is_npu only exists when torch_npu is loaded,
         # and this module is imported on every platform.

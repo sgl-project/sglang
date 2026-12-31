@@ -14,7 +14,7 @@ torch.cuda.get_device_capability = lambda device=None: (0, 0)
 
 # triton>=3.6 picks its backend through CudaDriver.is_active(), which becomes
 # active as soon as torch.cuda.is_available() is True. transfer_to_npu maps
-# torch.cuda onto NPU, so both the Ascend and the NVIDIA driver look active.
+# torch.cuda onto NPU, so both the NPU and the NVIDIA driver look active.
 # torch_npu<=2.10 shipped this same patch inside transfer_to_npu.
 try:
     from triton.backends.nvidia.driver import CudaDriver

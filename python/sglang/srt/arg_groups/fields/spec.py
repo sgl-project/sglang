@@ -211,7 +211,7 @@ class Spec(msgspec.Struct):
             "gfx95x; 'mxfp8' runs FlashInfer's CuTe DSL mm_mxfp8 and requires "
             "Blackwell; 'none' keeps the lm_head's own dtype even when a model "
             "defaults to a quantized dtype (e.g. Mistral Large 4 on SM100 defaults "
-            "to 'mxfp8'). On Ascend NPU both 'fp8' and 'mxfp8' run the native "
+            "to 'mxfp8'). On NPU both 'fp8' and 'mxfp8' run the native "
             "MXFP8 npu_quant_matmul. Target verify logits are unaffected.",
             choices=["none", "fp8", "mxfp8"],
             resolvable=True,

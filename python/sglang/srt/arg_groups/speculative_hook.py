@@ -1051,7 +1051,7 @@ def _target_checkpoint_dspark_subfolder(
     return os.path.join(snapshot, _DSPARK_DRAFT_SUBFOLDER)
 
 
-# A dtype passes when ANY listed platform probe is true. On Ascend NPU both
+# A dtype passes when ANY listed platform probe is true. On NPU both
 # values run the same native MXFP8 kernel (npu_quant_matmul with e4m3 + UE8M0
 # block scales), so NPU accepts either choice.
 _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {
