@@ -1,30 +1,45 @@
 # Copyright 2026 SGLang Team
 # Copyright the HuggingFace Inc. team.
 # Licensed under the Apache License, Version 2.0.
-"""Render Nemotron Decision's checkpoint-owned prompt and answer labels."""
+"""Render and score Nemotron Decision's checkpoint-owned prompts."""
 
 import json
 import math
 import re
 
+import msgspec
+
 from sglang.srt.configs.nemotron_decision import (
     PACKED_ATTENTION_LAYOUT,
     is_nemotron_decision,
     nemotron_decision_attention_layout,
+    nemotron_decision_packing_error,
+    nemotron_decision_state_end_token_id,
 )
 from sglang.srt.entrypoints.openai.protocol import (
     DecisionChoiceQuestion,
     DecisionScoreQuestion,
 )
+from sglang.srt.entrypoints.systemone.nemotron_packing import score_packed_decisions
 from sglang.srt.entrypoints.systemone.protocol import NemotronDecisionRequest
+from sglang.srt.runtime_context import get_device
+
+
+class _RequestCache(msgspec.Struct):
+    # The state is constant, but the rendered prefix can vary by question.
+    state_prefix: str | None = None
+    prefix_ids: dict[str, list[int]] = msgspec.field(default_factory=dict)
 
 
 class NemotronDecisionEncoder:
     # Version 1 uses the generic /v1/decisions prompt, not the checkpoint template.
     prompt_format_version = 2
 
-    def __init__(self, *, config, metadata, tokenizer, max_prompt_tokens):
+    def __init__(
+        self, *, config, metadata, tokenizer, max_prompt_tokens, packing_error=None
+    ):
         self.default_attention_layout = nemotron_decision_attention_layout(config)
+        self.packing_error = packing_error
         self.tokenizer = tokenizer
         self.metadata = metadata
         self.mask_token_id = config.mask_token_id
@@ -46,7 +61,7 @@ class NemotronDecisionEncoder:
             key=lambda token: (-len(token), token),
         )
         self.control_tokens = re.compile("|".join(map(re.escape, controls)) or "(?!)")
-        self.state_end_token_id = vars(config).get("state_end_token_id")
+        self.state_end_token_id = nemotron_decision_state_end_token_id(config)
         self.state_end_token = ""
         self.can_reuse_state_prefix = False
         if self.state_end_token_id is not None:
@@ -55,8 +70,7 @@ class NemotronDecisionEncoder:
                 value: token for token, value in tokenizer.get_added_vocab().items()
             }
             if (
-                type(token_id) is not int
-                or token_id not in added
+                token_id not in added
                 or not added[token_id]
                 or token_id == self.mask_token_id
             ):
@@ -93,8 +107,45 @@ class NemotronDecisionEncoder:
                 f"got {layout!r}"
             )
         if layout == PACKED_ATTENTION_LAYOUT:
-            raise ValueError("This server does not support packed decision reads")
+            if self.state_end_token_id is None:
+                raise ValueError(
+                    "Packed reads require state_end_token_id in the checkpoint"
+                )
+            if self.packing_error is not None:
+                raise ValueError(self.packing_error)
         return layout
+
+    async def score(
+        self,
+        manager,
+        prompts,
+        label_token_ids,
+        request,
+        *,
+        read_kwargs=None,
+        temperature=1.0,
+        lora_path=None,
+    ):
+        if self.resolve_attention_layout(read_kwargs) == PACKED_ATTENTION_LAYOUT:
+            return await score_packed_decisions(
+                manager,
+                self,
+                prompts,
+                label_token_ids,
+                request,
+                self.packing_prefix(prompts[0]),
+                lora_path=lora_path,
+            )
+        adapter = {"lora_path": lora_path} if lora_path is not None else {}
+        return await manager.score_prompts(
+            prompts=prompts,
+            label_token_ids=label_token_ids,
+            apply_softmax=True,
+            request=request,
+            temperature=temperature,
+            return_token_logprobs=True,
+            **adapter,
+        )
 
     def validate_request(self, request):
         if len(request.questions) > self.metadata["max_questions"]:
@@ -109,7 +160,14 @@ class NemotronDecisionEncoder:
                 return f"question {name!r} needs 2–{limit} options or levels"
         return None
 
-    def encode(self, state, question, chat_template_kwargs, *, prefix_cache=None):
+    def encode(
+        self,
+        state,
+        question,
+        chat_template_kwargs,
+        *,
+        prefix_cache: _RequestCache | None = None,
+    ):
         if chat_template_kwargs:
             raise ValueError(
                 "Nemotron Decision's trained prompt takes no chat_template_kwargs"
@@ -156,7 +214,7 @@ class NemotronDecisionEncoder:
 
     def encode_questions(self, state, questions, chat_template_kwargs):
         # Keep state tokens within this request, including when iterators interleave.
-        prefix_cache = {}
+        prefix_cache = _RequestCache()
         for name, question in questions.items():
             try:
                 yield self.encode(
@@ -211,6 +269,10 @@ class NemotronDecisionEncoder:
         total = math.fsum(weights)
         return [weight / total for weight in weights]
 
+    def packing_prefix(self, prompt):
+        # The trained separator fixes the boundary even for one question.
+        return prompt[: prompt.index(self.state_end_token_id) + 1]
+
     def _json_content(self, value):
         text = json.dumps(value, ensure_ascii=False, allow_nan=False)
         if self.control_tokens.search(text) is None:
@@ -247,15 +309,23 @@ class NemotronDecisionEncoder:
                 return '"' + text + '"'
             text = "".join((*pieces, text[last:]))
 
-    def _encode_content(self, content, *, prefix_cache=None):
-        state = self._json_content(dict(state=content["state"]))[:-1]
+    def _state_prefix(self, state):
+        return self._json_content(dict(state=state))[:-1] + self.state_end_token + ", "
+
+    def _encode_content(self, content, *, prefix_cache: _RequestCache | None = None):
+        if prefix_cache is None:
+            state_prefix = self._state_prefix(content["state"])
+        else:
+            if prefix_cache.state_prefix is None:
+                prefix_cache.state_prefix = self._state_prefix(content["state"])
+            state_prefix = prefix_cache.state_prefix
         question = self._json_content(
             {key: value for key, value in content.items() if key != "state"}
         )[1:]
         rendered = self.tokenizer.apply_chat_template(
             [{"role": "user", "content": ""}],
             chat_template=self.metadata["chat_template"],
-            decision_content=state + self.state_end_token + ", " + question,
+            decision_content=state_prefix + question,
             tokenize=False,
             add_generation_prompt=False,
         )
@@ -265,7 +335,7 @@ class NemotronDecisionEncoder:
         if rendered.count(self.state_end_token) != 1:
             return self.tokenizer.encode(rendered, add_special_tokens=False)
         prefix, separator, suffix = rendered.partition(self.state_end_token)
-        cached = prefix_cache.get(prefix) if separator else None
+        cached = prefix_cache.prefix_ids.get(prefix) if separator else None
         if cached is not None:
             # Include the added token so its whitespace rules stay the same.
             tail = self.tokenizer.encode(separator + suffix, add_special_tokens=False)
@@ -274,7 +344,7 @@ class NemotronDecisionEncoder:
         ids = self.tokenizer.encode(rendered, add_special_tokens=False)
         if separator and ids.count(self.state_end_token_id) == 1:
             boundary = ids.index(self.state_end_token_id) + 1
-            prefix_cache[prefix] = ids[:boundary]
+            prefix_cache.prefix_ids[prefix] = ids[:boundary]
         return ids
 
     def _check_prompt(self, ids):
@@ -298,9 +368,19 @@ class NemotronDecisionEncoder:
 def create_decision_encoder(model_config, tokenizer, max_prompt_tokens):
     if tokenizer is None or not is_nemotron_decision(model_config.hf_config):
         return None
+    error = nemotron_decision_packing_error(
+        model_config.hf_config, model_config.dtype, get_device().device
+    )
+    if (
+        nemotron_decision_attention_layout(model_config.hf_config)
+        == PACKED_ATTENTION_LAYOUT
+        and error
+    ):
+        raise ValueError(error)
     return NemotronDecisionEncoder(
         config=model_config.hf_config,
         metadata=model_config.nemotron_decision_config,
         tokenizer=tokenizer,
         max_prompt_tokens=max_prompt_tokens,
+        packing_error=error,
     )

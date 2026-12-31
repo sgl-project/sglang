@@ -18,7 +18,6 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels import step5_dsa_reference as ref
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
     not is_deep_select_supported(), reason="requires a DeepSelect-capable GPU"
@@ -88,6 +87,7 @@ def _append(plan, state, index_key, logits):
         index_key=index_key,
         compression_logits=logits,
         **state,
+        region_size=REGION,
     )
 
 
@@ -148,6 +148,106 @@ def test_ring_compression_matches_reference():
             torch.testing.assert_close(
                 blocks[address].float(), expected.float(), atol=1e-2, rtol=0.13
             )
+
+
+def _ring_state(num_slots, capacity, num_pages):
+    return dict(
+        index_key_ring=torch.empty(num_slots, capacity, 1, INDEX_DIM).bfloat16().cuda(),
+        compression_logits_ring=torch.empty(num_slots, capacity, 1, INDEX_DIM)
+        .bfloat16()
+        .cuda(),
+        ring_positions=torch.full((num_slots, capacity), -1, device="cuda"),
+        compressed_index_keys=torch.zeros(
+            num_pages, STEP5_PAGE_SIZE // REGION, 1, INDEX_DIM, dtype=torch.uint8
+        ).cuda(),
+    )
+
+
+def test_rejected_verify_tokens_leave_compressed_keys_unchanged():
+    torch.manual_seed(4)
+    width, prefill, length = 4, (21, 30), 120
+    mapping = _request_mapping(len(prefill), 256)
+    num_pages = int(mapping.max()) // STEP5_PAGE_SIZE + 2
+    num_slots = mapping.shape[0]
+    slots = torch.arange(1, len(prefill) + 1, device="cuda")
+    keys = [
+        torch.randn(length, 1, INDEX_DIM, device="cuda").bfloat16() for _ in prefill
+    ]
+    logits = [
+        torch.randn(length, 1, INDEX_DIM, device="cuda").bfloat16() for _ in prefill
+    ]
+
+    def prefill_into(state):
+        plan = _plan(
+            slots=slots,
+            bases=torch.zeros_like(slots),
+            lengths=torch.tensor(prefill, device="cuda"),
+            mapping=mapping,
+        )
+        _append(
+            plan,
+            state,
+            torch.cat([k[:n] for k, n in zip(keys, prefill)]),
+            torch.cat([z[:n] for z, n in zip(logits, prefill)]),
+        )
+
+    decoded = _ring_state(num_slots, REGION, num_pages)
+    prefill_into(decoded)
+    for step in range(length - max(prefill)):
+        plan = _plan(
+            slots=slots,
+            bases=torch.tensor([n + step for n in prefill], device="cuda"),
+            lengths=torch.ones_like(slots),
+            mapping=mapping,
+        )
+        _append(
+            plan,
+            decoded,
+            torch.stack([k[n + step] for k, n in zip(keys, prefill)]).contiguous(),
+            torch.stack([z[n + step] for z, n in zip(logits, prefill)]).contiguous(),
+        )
+
+    verified = _ring_state(num_slots, 16, num_pages)
+    prefill_into(verified)
+    bases = list(prefill)
+    while max(bases) + width <= length:
+        window_keys, window_logits = [], []
+        accepted = torch.randint(1, width + 1, (len(prefill),)).tolist()
+        for request, base in enumerate(bases):
+            k = keys[request][base : base + width].clone()
+            z = logits[request][base : base + width].clone()
+            k[accepted[request] :] = torch.randn_like(k[accepted[request] :])
+            z[accepted[request] :] = torch.randn_like(z[accepted[request] :])
+            window_keys.append(k)
+            window_logits.append(z)
+        plan = _plan(
+            slots=slots,
+            bases=torch.tensor(bases, device="cuda"),
+            lengths=torch.full_like(slots, width),
+            mapping=mapping,
+        )
+        _append(plan, verified, torch.cat(window_keys), torch.cat(window_logits))
+        bases = [base + a for base, a in zip(bases, accepted)]
+
+    decoded_lengths = [n + length - max(prefill) for n in prefill]
+    for request, base in enumerate(bases):
+        for region in range(min(base, decoded_lengths[request]) // REGION):
+            address = int(mapping[request + 1, region * REGION]) // REGION
+            got = verified["compressed_index_keys"].view(-1, INDEX_DIM)[address]
+            want = decoded["compressed_index_keys"].view(-1, INDEX_DIM)[address]
+            assert torch.equal(got, want), (request, region)
+
+    rollback = _ring_state(2, 16, num_pages)
+    one = torch.tensor([1], device="cuda")
+    for base, n in ((0, 68), (68, 4), (72, 4), (71, 4)):
+        plan = _plan(
+            slots=one,
+            bases=torch.tensor([base], device="cuda"),
+            lengths=torch.tensor([n], device="cuda"),
+            mapping=mapping,
+        )
+        _append(plan, rollback, keys[0][base : base + n], logits[0][base : base + n])
+    torch.cuda.synchronize()
 
 
 def test_region_compression_shares_one_shift_across_channels():
@@ -294,6 +394,49 @@ def test_selection_is_deterministic():
     second = _select(inputs)
     assert torch.equal(first["packed"], second["packed"])
     assert torch.equal(first["counts"], second["counts"])
+
+
+def test_sparse_attention_fp8_kv_with_scales_matches_reference():
+    positions = [5, 100, 300]
+    inputs = _selection_inputs(positions)
+    workspace = _select(inputs)
+    rows, heads, head_dim = len(positions), 16, 192
+    num_tokens = int(inputs["mapping"].max()) + 1
+    q = torch.randn(rows, heads, head_dim, device="cuda").bfloat16()
+    k_cache = torch.randn(num_tokens, 1, head_dim, device="cuda").to(
+        torch.float8_e4m3fn
+    )
+    v_cache = torch.randn(num_tokens, 1, head_dim, device="cuda").to(
+        torch.float8_e4m3fn
+    )
+    k_scale, v_scale = 0.35, 0.65
+    scale = head_dim**-0.5
+    out = step5_dsa_sparse_attention(
+        q,
+        k_cache,
+        v_cache,
+        packed=workspace["packed"],
+        counts=workspace["counts"],
+        lengths=workspace["lengths"],
+        out=torch.empty_like(q),
+        scale=scale,
+        region_size=REGION,
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+    k_ref = k_cache.bfloat16() * k_scale
+    v_ref = v_cache.bfloat16() * v_scale
+    for row in range(rows):
+        expected = _expected_blocks(inputs, row)
+        position = int(inputs["positions"][row])
+        logical = torch.tensor(expected, device="cuda")[:, None] * REGION
+        logical = (logical + torch.arange(REGION, device="cuda")).flatten()
+        logical = logical[logical <= position]
+        slots = inputs["mapping"][row + 1, logical].long()
+        expected_out = ref.sparse_attention(
+            q[row], k_ref, v_ref, token_slots=slots, scale=scale
+        )
+        torch.testing.assert_close(out[row], expected_out, atol=2e-2, rtol=2e-2)
 
 
 if __name__ == "__main__":

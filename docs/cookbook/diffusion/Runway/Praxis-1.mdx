@@ -5,11 +5,44 @@ metatags:
 tag: WAM
 modalities: [action]
 use_cases: [robotics]
+capabilities: [moe]
 ---
 
-## 1. Model Introduction
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=wam">WAM</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/runwayml/praxis-1.jsx";
+
+## 1. Quick start
+
+<a id="2-installation" />
+
+Install [SGLang Diffusion from source](/docs/sglang-diffusion/installation). Choose DROID for one arm or YAM for two. The example sends the first observation of a new episode.
+
+```bash Command
+pip install 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git#subdirectory=python'
+```
+
+<Deployment config={config} />
+
+<a id="1-model-introduction" />
+
+## 2. Model capabilities
 
 Praxis-1 is a 27.2B-parameter sparse mixture-of-experts policy from Runway. From the camera frames, the end-effector state and a language instruction, it denoises a chunk of future video latents **jointly** with a chunk of continuous actions. The actions are returned; the predicted video can be decoded on request.
+
+Choose the checkpoint that matches your cameras and arm layout. DROID uses two views and video guidance. YAM uses three views and skips the second guidance pass by default. Both produce 24 actions at 15 Hz, but their state and action formats are not interchangeable.
+
+| Checkpoint | Embodiment | Cameras | State | Action chunk | Rate |
+| --- | --- | --- | --- | --- | ---: |
+| [`runwayml/praxis-1-droid-lerobot`](https://huggingface.co/runwayml/praxis-1-droid-lerobot) | Single-arm DROID | `exterior`, `wrist` | 8 values | 24 rows of 13 values | 15 Hz |
+| [`runwayml/praxis-1-yam-lerobot`](https://huggingface.co/runwayml/praxis-1-yam-lerobot) | Bimanual YAM (two arms) | `exterior` (top), `wrist_left`, `wrist_right` | 16 values | 24 rows of 26 values | 15 Hz |
+
+SGLang selects the embodiment from the checkpoint. Each checkpoint contains 54.4 GB of BF16 weights in 17 shards.
+
+Calls of one episode share a `session_id`: the first call has no context (one frame per view), later calls carry the 25 frames executed since the previous call and run with one context chunk.
+
+<Accordion title="Model architecture and sampler defaults">
 
 The model has three parts:
 
@@ -24,51 +57,14 @@ The sampler is a 2-step Euler window-joint sampler. Classifier-free guidance on 
 | DROID | `12.5` | `4.0` | `1.0` |
 | YAM | `1.0` | `1.0` (off) | `1.0` |
 
-Calls of one episode share a `session_id`: the first call has no context (one frame per view), later calls carry the 25 frames executed since the previous call and run with one context chunk.
-
-SGLang runs it in the native `multimodal_gen` runtime, not through the reference code.
-
-Supported checkpoints, both public Hugging Face repos in the LeRobot layout:
-
-| Checkpoint | Embodiment | Cameras | State | Action chunk | Rate |
-| --- | --- | --- | --- | --- | ---: |
-| [`runwayml/praxis-1-droid-lerobot`](https://huggingface.co/runwayml/praxis-1-droid-lerobot) | Single-arm DROID | `exterior`, `wrist` | 8 values | 24 rows of 13 values | 15 Hz |
-| [`runwayml/praxis-1-yam-lerobot`](https://huggingface.co/runwayml/praxis-1-yam-lerobot) | Bimanual YAM (two arms) | `exterior` (top), `wrist_left`, `wrist_right` | 16 values | 24 rows of 26 values | 15 Hz |
-
-The server picks the embodiment from the checkpoint, so the same command serves either one. The weights of the two checkpoints are 54.4 GB each (bf16, 17 shards).
+</Accordion>
 
 References:
 
 - [Praxis-1 DROID (LeRobot checkpoint)](https://huggingface.co/runwayml/praxis-1-droid-lerobot)
 - [Praxis-1 YAM (LeRobot checkpoint)](https://huggingface.co/runwayml/praxis-1-yam-lerobot)
 
-## 2. Installation
-
-```bash Command
-git clone https://github.com/sgl-project/sglang.git
-cd sglang
-pip install -e "python[diffusion]"
-```
-
 ## 3. Model Deployment
-
-Serve the DROID policy:
-
-```bash Command
-sglang serve runwayml/praxis-1-droid-lerobot \
-  --model-type diffusion \
-  --host 127.0.0.1 \
-  --port 30000
-```
-
-Serve the YAM policy:
-
-```bash Command
-sglang serve runwayml/praxis-1-yam-lerobot \
-  --model-type diffusion \
-  --host 127.0.0.1 \
-  --port 30000
-```
 
 The text encoder and the VAE are downloaded from their own Hub repositories on first start. A local copy of the policy (a directory holding `config.json` and the `.safetensors` shards) is detected automatically when passed as the model path. Pass `--revision` to pin a Hub revision.
 
@@ -123,6 +119,8 @@ The response returns `data[0].action` with shape `[24, 13]` for DROID: position 
 Send msgpack with numpy arrays: a 25-frame stack of two views is too large to encode as JSON lists. `pack_msgpack` and `unpack_msgpack` come with SGLang.
 
 ```python Example
+from uuid import uuid4
+
 import numpy as np
 import requests
 
@@ -157,8 +155,9 @@ def step(frames: int, session_id: str) -> np.ndarray:
     return out["data"][0]["action"]["values"]
 
 
-first = step(1, "episode-0")  # no context: one frame per view
-later = step(25, "episode-0")  # the 25 frames executed since the first call
+episode = uuid4().hex
+first = step(1, episode)  # no context: one frame per view
+later = step(25, episode)  # the 25 frames executed since the first call
 print(later.shape)  # (24, 13)
 ```
 
@@ -167,6 +166,8 @@ Predicted video: add `"return_video": True` to the observation and read `out["ex
 For the YAM policy, send three views and a 16-value state. The server returns 26 values per row, 13 for each arm:
 
 ```python Example
+from uuid import uuid4
+
 import numpy as np
 import requests
 
@@ -202,7 +203,14 @@ def step(frames: int, session_id: str) -> np.ndarray:
     return out["data"][0]["action"]["values"]
 
 
-first = step(1, "episode-0")  # no context: one frame per view
-later = step(25, "episode-0")  # the 25 frames executed since the first call
+episode = uuid4().hex
+first = step(1, episode)  # no context: one frame per view
+later = step(25, episode)  # the 25 frames executed since the first call
 print(later.shape)  # (24, 26)
 ```
+
+## 5. Run in ComfyUI
+
+import { ComfyUISupport } from "/src/snippets/diffusion/comfyui-support.jsx";
+
+<ComfyUISupport model="action" />

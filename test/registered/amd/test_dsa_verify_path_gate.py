@@ -75,6 +75,8 @@ class TestVerifyPathGate(CustomTestCase):
             ),
             mock.patch.object(H, "hist_topk_workspace", return_value=None),
             mock.patch.object(H, "_prefill_mqa_logits_fn"),
+            # main's prefill filter top-k gate is not under test here
+            mock.patch.object(H, "_filter_topk_supported", return_value=False),
             mock.patch(
                 "sglang.kernels.ops.attention.dsa.hip_gfx950.loader."
                 "verify_stream_module_or_none",

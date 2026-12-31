@@ -73,7 +73,7 @@ def is_plain_dflash_gguf(path):
 
     from sglang.srt.hf_transformers.gguf_native import _read_gguf_metadata
 
-    _, metadata = _read_gguf_metadata(path)
+    _, metadata, _ = _read_gguf_metadata(path)
     return (
         metadata is not None
         and "dflash.target_layers" in metadata["fields"]
@@ -127,7 +127,7 @@ def _read_plain_dflash_gguf_config(path) -> dict:
 
     from sglang.srt.hf_transformers.gguf_native import _read_gguf_metadata
 
-    _, metadata = _read_gguf_metadata(path)
+    _, metadata, _ = _read_gguf_metadata(path)
     _validate_plain_dflash_gguf(metadata)
     meta = metadata["fields"]
     if metadata["token_types"] is None:

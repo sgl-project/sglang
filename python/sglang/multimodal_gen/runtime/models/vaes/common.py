@@ -24,15 +24,40 @@ from sglang.multimodal_gen.runtime.cache.conditioning import (
 from sglang.multimodal_gen.runtime.distributed import (
     get_decode_parallel_group_coordinator,
     get_decode_parallel_world_size,
-    get_sp_group,
-    get_sp_parallel_rank,
-    get_sp_world_size,
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.srt.utils.media_collectives import gather_values
+
+
+def blend_tile_overlap(
+    a: torch.Tensor, b: torch.Tensor, blend_extent: int, dim: int
+) -> torch.Tensor:
+    """Cross-fade `a`'s last `blend_extent` slices into `b`'s first along `dim`, in place.
+
+    Bitwise equal to scaling one slice at a time by the Python floats
+    `1 - i / extent` and `i / extent`: those scalars run in the op-math dtype,
+    so the weights are the same doubles rounded to it, and each product is
+    rounded to `b`'s dtype before the add.
+    """
+    blend_extent = min(a.shape[dim], b.shape[dim], blend_extent)
+    if blend_extent <= 0:
+        return b
+    opmath = torch.float64 if b.dtype == torch.float64 else torch.float32
+    shape = [1] * b.dim()
+    shape[dim] = blend_extent
+    take = (
+        torch.arange(blend_extent, device=b.device, dtype=torch.float64) / blend_extent
+    )
+    keep = (1 - take).to(opmath).view(shape)
+    take = take.to(opmath).view(shape)
+    head = b.narrow(dim, 0, blend_extent)
+    tail = a.narrow(dim, a.shape[dim] - blend_extent, blend_extent)
+    head.copy_((tail * keep).to(b.dtype) + (head * take).to(b.dtype))
+    return b
 
 
 @lru_cache(maxsize=1)
@@ -182,7 +207,8 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
             self.parallel_decode_mode == "tiled"
             and self.use_tiling
             and self.use_parallel_tiling
-            and get_sp_world_size() > 1
+            and self.use_parallel_decode
+            and _decode_parallel_world_size() > 1
         ):
             return self.parallel_tiled_decode(z)[:, :, :num_sample_frames]
         if (
@@ -203,29 +229,7 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
     def _blend(
         a: torch.Tensor, b: torch.Tensor, blend_extent: int, dim: int
     ) -> torch.Tensor:
-        """Cross-fade `a`'s last `blend_extent` slices into `b`'s first along `dim`, in place.
-
-        Bitwise equal to scaling one slice at a time by the Python floats
-        `1 - i / extent` and `i / extent`: those scalars run in the op-math dtype,
-        so the weights are the same doubles rounded to it, and each product is
-        rounded to `b`'s dtype before the add.
-        """
-        blend_extent = min(a.shape[dim], b.shape[dim], blend_extent)
-        if blend_extent <= 0:
-            return b
-        opmath = torch.float64 if b.dtype == torch.float64 else torch.float32
-        shape = [1] * b.dim()
-        shape[dim] = blend_extent
-        take = (
-            torch.arange(blend_extent, device=b.device, dtype=torch.float64)
-            / blend_extent
-        )
-        keep = (1 - take).to(opmath).view(shape)
-        take = take.to(opmath).view(shape)
-        head = b.narrow(dim, 0, blend_extent)
-        tail = a.narrow(dim, a.shape[dim] - blend_extent, blend_extent)
-        head.copy_((tail * keep).to(b.dtype) + (head * take).to(b.dtype))
-        return b
+        return blend_tile_overlap(a, b, blend_extent, dim)
 
     def blend_v(
         self, a: torch.Tensor, b: torch.Tensor, blend_extent: int
@@ -303,8 +307,8 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         """
         Parallel version of tiled_decode that distributes both temporal and spatial computation across GPUs
         """
-        sp_group = get_sp_group()
-        world_size, rank = sp_group.world_size, sp_group.rank_in_group
+        decode_group = get_decode_parallel_group_coordinator()
+        world_size, rank = decode_group.world_size, decode_group.rank_in_group
         _, _, T, H, W = z.shape
 
         (
@@ -313,12 +317,16 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
             tile_latent_stride_height,
             tile_latent_stride_width,
         ) = self._spatial_tile_geometry()
-        tile_latent_min_num_frames = (
-            self.tile_sample_min_num_frames // self.temporal_compression_ratio
-        )
-        tile_latent_stride_num_frames = (
-            self.tile_sample_stride_num_frames // self.temporal_compression_ratio
-        )
+        if self.use_temporal_tiling:
+            tile_latent_min_num_frames = (
+                self.tile_sample_min_num_frames // self.temporal_compression_ratio
+            )
+            tile_latent_stride_num_frames = (
+                self.tile_sample_stride_num_frames // self.temporal_compression_ratio
+            )
+        else:
+            # every tile spans the clip, as in spatial_tiled_decode
+            tile_latent_min_num_frames = tile_latent_stride_num_frames = T
 
         blend_height = self.tile_sample_min_height - self.tile_sample_stride_height
         blend_width = self.tile_sample_min_width - self.tile_sample_stride_width
@@ -331,13 +339,28 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         num_w_tiles = (W + tile_latent_stride_width - 1) // tile_latent_stride_width
         total_spatial_tiles = num_h_tiles * num_w_tiles
         total_tiles = num_t_tiles * total_spatial_tiles
-        tiles_per_rank = (total_tiles + world_size - 1) // world_size
-        start_tile_idx = rank * tiles_per_rank
-        end_tile_idx = min((rank + 1) * tiles_per_rank, total_tiles)
+        tile_order: range | list[int] = range(total_tiles)
+        if not self.use_temporal_tiling:
+
+            def tile_area(idx: int) -> int:
+                row, col = divmod(idx, num_w_tiles)
+                h = min(tile_latent_min_height, H - row * tile_latent_stride_height)
+                w = min(tile_latent_min_width, W - col * tile_latent_stride_width)
+                return h * w
+
+            by_area = sorted(tile_order, key=tile_area, reverse=True)
+            # Pack round-robin assignments in the rank order used by all-gather.
+            tile_order = [
+                idx for r in range(world_size) for idx in by_area[r::world_size]
+            ]
+
+        base_tiles, extra_tiles = divmod(total_tiles, world_size)
+        start_tile_idx = rank * base_tiles + min(rank, extra_tiles)
+        end_tile_idx = start_tile_idx + base_tiles + (1 if rank < extra_tiles else 0)
 
         local_results = []
         local_dim_metadata = []
-        for global_idx in range(start_tile_idx, end_tile_idx):
+        for global_idx in tile_order[start_tile_idx:end_tile_idx]:
             t_idx = global_idx // total_spatial_tiles
             spatial_idx = global_idx % total_spatial_tiles
             h_idx = spatial_idx // num_w_tiles
@@ -373,25 +396,29 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
             torch.zeros(1, device=results.device, dtype=torch.int64)
             for _ in range(world_size)
         ]
-        dist.all_gather(all_sizes, local_size, group=sp_group.device_group)
+        dist.all_gather(all_sizes, local_size, group=decode_group.device_group)
         max_size = max(size.item() for size in all_sizes)
 
-        padded_results = torch.zeros(
-            max_size, device=results.device, dtype=results.dtype
-        )
-        padded_results[: results.size(0)] = results
+        if results.size(0) == max_size:
+            padded_results = results
+        else:
+            padded_results = torch.empty(
+                max_size, device=results.device, dtype=results.dtype
+            )
+            if results.size(0) > 0:
+                padded_results[: results.size(0)].copy_(results)
 
         gathered_dim_metadata = [None] * world_size
-        gathered_results = (
-            torch.zeros_like(padded_results)
-            .repeat(world_size, *[1] * len(padded_results.shape))
-            .contiguous()
+        gathered_results = torch.empty(
+            (world_size, max_size),
+            device=results.device,
+            dtype=results.dtype,
         )
         all_gather_single(
-            gathered_results.view(-1), padded_results, group=sp_group.device_group
+            gathered_results.view(-1), padded_results, group=decode_group.device_group
         )
-        dist.all_gather_object(
-            gathered_dim_metadata, local_dim_metadata, group=sp_group.cpu_group
+        gather_values(
+            gathered_dim_metadata, local_dim_metadata, group=decode_group.cpu_group
         )
         gathered_dim_metadata = cast(list[list[torch.Size]], gathered_dim_metadata)
 
@@ -399,7 +426,7 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
             [[[] for _ in range(num_w_tiles)] for _ in range(num_h_tiles)]
             for _ in range(num_t_tiles)
         ]
-        global_idx = 0
+        gather_idx = 0
         for i, per_rank_metadata in enumerate(gathered_dim_metadata):
             start_shape = 0
             for shape in per_rank_metadata:
@@ -407,14 +434,23 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
                 current_data = gathered_results[
                     i, start_shape : start_shape + mul_shape
                 ].reshape(shape)
+                global_idx = tile_order[gather_idx]
                 t_idx = global_idx // total_spatial_tiles
                 spatial_idx = global_idx % total_spatial_tiles
                 h_idx = spatial_idx // num_w_tiles
                 w_idx = spatial_idx % num_w_tiles
                 data[t_idx][h_idx][w_idx] = current_data
                 start_shape += mul_shape
-                global_idx += 1
+                gather_idx += 1
 
+        if not self.use_temporal_tiling:
+            return self._merge_spatial_tiles(
+                data[0],
+                blend_height,
+                blend_width,
+                self.tile_sample_stride_height,
+                self.tile_sample_stride_width,
+            )
         result_slices = []
         last_slice_data = None
         for i, tem_data in enumerate(data):
@@ -440,7 +476,8 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         return torch.cat(result_slices, dim=2)
 
     def parallel_patch_decode(self, z: torch.FloatTensor) -> torch.FloatTensor:
-        world_size, rank = get_sp_world_size(), get_sp_parallel_rank()
+        decode_group = get_decode_parallel_group_coordinator()
+        world_size, rank = decode_group.world_size, decode_group.rank_in_group
         if world_size <= 1:
             return self._decode(z)
 
@@ -502,7 +539,9 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         gathered_positions = [
             torch.empty_like(local_position) for _ in range(world_size)
         ]
-        dist.all_gather(gathered_positions, local_position)
+        dist.all_gather(
+            gathered_positions, local_position, group=decode_group.device_group
+        )
 
         local_size = torch.tensor(
             [local_result.size(0)], device=z.device, dtype=torch.int64
@@ -510,23 +549,29 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         gathered_dim_metadata = [
             torch.empty_like(local_dim_metadata) for _ in range(world_size)
         ]
-        dist.all_gather(gathered_dim_metadata, local_dim_metadata)
+        dist.all_gather(
+            gathered_dim_metadata, local_dim_metadata, group=decode_group.device_group
+        )
 
         all_sizes = [
             torch.zeros(1, device=z.device, dtype=torch.int64)
             for _ in range(world_size)
         ]
-        dist.all_gather(all_sizes, local_size)
+        dist.all_gather(all_sizes, local_size, group=decode_group.device_group)
         max_size = max(size.item() for size in all_sizes)
 
-        padded_results = torch.zeros(max_size, device=z.device, dtype=z.dtype)
-        padded_results[: local_result.size(0)] = local_result
+        padded_results = torch.empty(
+            max_size, device=z.device, dtype=local_result.dtype
+        )
+        padded_results[: local_result.size(0)].copy_(local_result)
         gathered_results = torch.empty(
             (world_size, *padded_results.shape),
             device=padded_results.device,
             dtype=padded_results.dtype,
         )
-        all_gather_single(gathered_results, padded_results)
+        all_gather_single(
+            gathered_results.view(-1), padded_results, group=decode_group.device_group
+        )
 
         dec = z.new_empty(
             (

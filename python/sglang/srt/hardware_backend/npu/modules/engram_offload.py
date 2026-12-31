@@ -18,6 +18,7 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
+from sglang.srt.arg_groups.engram_config import EngramPoolConfig
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 from sglang.srt.layers.engram import EngramLayout, _e8m0_to_float
 from sglang.srt.runtime_context import (
@@ -243,7 +244,7 @@ def _allocate_pool(entity, config, entry_bytes: int, rows_per_slot: int):
 
 
 def _open_engram_offload(layout: EngramLayout) -> EngramOffloadManager:
-    pool = get_exec().offload.engram_config.pool
+    pool = get_exec().offload.engram_config.pool or EngramPoolConfig()
     aicpu = pool.executor == "aicpu"
     if aicpu and is_npu_arch22():
         raise ValueError(
@@ -330,13 +331,17 @@ class NpuEngramOffloadBackend:
     """Full-table A3/A5 lookup through the process-wide MemFabric pool."""
 
     def __init__(
-        self, layout: EngramLayout, dim: int, layer_id: int, storage: dict | None = None
+        self,
+        layout: EngramLayout,
+        dim: int,
+        layer_id: int,
+        weight_dtype: torch.dtype = torch.float8_e4m3fn,
     ):
         layer_hash_index = layout.layer_ids.index(layer_id)
         self._layer_hash_index = layer_hash_index
         self._dim = dim
         self._n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
-        self._code_dtype = torch.int8 if storage is not None else torch.float8_e4m3fn
+        self._code_dtype = weight_dtype
         self._packed = is_npu_arch22()
         self._manager = get_engram_offload_manager(layout)
         self._table = self._manager.table(layer_hash_index)

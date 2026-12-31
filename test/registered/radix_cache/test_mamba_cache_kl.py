@@ -145,6 +145,78 @@ class TestMambaLazyFullPoolKL(MambaCacheKLMixin, DefaultServerBase):
         self.assertLess(kl, 3e-3, "Cache reuse changed the next-token distribution")
 
 
+class TestMambaBranchTailKL(MambaCacheKLMixin, DefaultServerBase):
+    """A one-token response after a prefix fork must leave its tail reusable."""
+
+    model = "Qwen/Qwen3.5-0.8B"
+    ignore_eos = True
+    other_args = [
+        "--hybrid-cache-checkpoints-level",
+        "2",
+        "--skip-tokenizer-init",
+        "--mamba-radix-cache-strategy",
+        "extra_buffer",
+        "--mamba-track-interval",
+        "1024",
+        "--max-mamba-cache-size",
+        "64",
+        "--max-running-requests",
+        "1",
+        "--max-total-tokens",
+        "8192",
+        "--mem-fraction-static",
+        "0.3",
+        "--cuda-graph-max-bs-decode",
+        "1",
+        "--cuda-graph-backend-prefill",
+        "disabled",
+        "--chunked-prefill-size",
+        "2048",
+        "--attention-backend",
+        "triton",
+        "--linear-attn-backend",
+        "triton",
+        "--mamba-backend",
+        "triton",
+        "--random-seed",
+        "42",
+    ]
+
+    def test_branch_tail_reuse(self):
+        config = AutoConfig.from_pretrained(self.model)
+        self.vocab_ids = list(range(config.get_text_config().vocab_size))
+        rng = random.Random(42)
+        divergences = []
+        for sample in range(32):
+            prompt_len = 511 if sample % 2 else 512
+            shared = [rng.randrange(1000, 100000) for _ in range(256)]
+            seed = shared + [rng.randrange(1000, 100000) for _ in range(256)]
+            fork = shared + [
+                rng.randrange(1000, 100000) for _ in range(prompt_len - 256)
+            ]
+            self._flush_cache()
+            self._generate(seed, 1)
+            branched = self._generate(fork, 1)
+            self.assertEqual(branched["meta_info"]["cached_tokens"], 0)
+            probe = fork + [42]
+            warm = self._generate(probe, 1, score=True)
+            self.assertEqual(warm["meta_info"]["cached_tokens"], prompt_len // 64 * 64)
+            self._flush_cache()
+            cold = self._generate(probe, 1, score=True)
+            self.assertEqual(cold["meta_info"]["cached_tokens"], 0)
+            cold_logprobs = self._distribution(cold)
+            warm_logprobs = self._distribution(warm)
+            kl = float(np.sum(np.exp(cold_logprobs) * (cold_logprobs - warm_logprobs)))
+            divergences.append(kl)
+            self.assertGreaterEqual(kl, -1e-12)
+            self.assertLess(kl, 3e-3, "Branch-tail reuse corrupted the state")
+        print(
+            f"branch-tail KL: samples={len(divergences)}, "
+            f"max={max(divergences):.9g}, mean={np.mean(divergences):.9g}",
+            flush=True,
+        )
+
+
 class TestMambaSpecTruncationKL(MambaCacheKLMixin, DefaultServerBase):
     """NEXTN can advance the no_buffer state past max_new_tokens. Compare warm
     and cold distributions for identical token IDs to detect a misaligned key.
