@@ -47,6 +47,25 @@ from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES, media_budget
 logger = init_logger(__name__)
 
 
+class StageExecutionDomain(str, Enum):
+    """Hardware/runtime domain where a pipeline stage primarily executes."""
+
+    GPU = "gpu"
+    CPU = "cpu"
+    MEDIA_CODEC = "media_codec"
+
+
+class StageExecutionMode(str, Enum):
+    """Scheduling contract between a stage and the pipeline forward loop."""
+
+    SYNC = "sync"
+    # Runs detached off the main GPU compute stream after a recorded device
+    # event so output materialization/encoding overlaps with the next request.
+    ASYNC_TAIL = "async_tail"
+    # Consumes bounded chunks concurrently while an upstream stage produces them.
+    STREAMING = "streaming"
+
+
 class StageParallelismType(Enum):
     # execute on all gpus
     REPLICATED = auto()
@@ -84,6 +103,9 @@ class PipelineStage(StageDedupMixin, ABC):
     _registered_stage_name: str | None = None
     _profile_stage_name: str | None = None
     _progress_range: tuple[float, float] = (0.0, 1.0)
+    # Default execution contract: synchronous GPU stage inline in forward().
+    execution_domain: StageExecutionDomain = StageExecutionDomain.GPU
+    execution_mode: StageExecutionMode = StageExecutionMode.SYNC
     # MAIN_RANK_ONLY_AND_SEND_TO_OTHERS: move the received batch's device tensors,
     # unpickled on the sender's device index, to the receiving rank's device.
     relocate_broadcast_batch: bool = False

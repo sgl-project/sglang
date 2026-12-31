@@ -153,13 +153,13 @@ class TestPdNgramPromptSeeding(CustomTestCase):
         return worker
 
     @staticmethod
-    def admit(spec_algorithm, draft_worker, req):
+    def admit(spec_algorithm, spec_worker, req):
         batch = SimpleNamespace(
             reqs=[req], chunked_req=None, process_prebuilt=MagicMock()
         )
         scheduler = SimpleNamespace(
             spec_algorithm=spec_algorithm,
-            draft_worker=draft_worker,
+            spec_worker=spec_worker,
             chunked_req=None,
             future_map=None,
             ngram_embedding_manager=MagicMock(),

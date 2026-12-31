@@ -74,6 +74,7 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
+        supports_decode_context_parallel=True,
         supported_speculative_algorithms=frozenset(
             {
                 "EAGLE",
@@ -94,6 +95,11 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
         from sglang.srt.hardware_backend.npu.dsv4 import model_ops
 
         return model_ops
+
+    def get_dwdp_manager_cls(self) -> type:
+        from sglang.srt.hardware_backend.npu.dwdp.manager import NpuDwdpManager
+
+        return NpuDwdpManager
 
     def get_dispatch_key_name(self) -> str:
         return "npu"
