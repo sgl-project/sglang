@@ -1008,6 +1008,77 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
   assert.ok(badPro6000Official.builder.errors.length > 0);
 });
 
+test("MAGI-2 Ring x Ulysses enforces intra-node EP 4/8 residency and runtime constraints", () => {
+  const magi = get("SandAI/MAGI-2.mdx");
+
+  // Single-node Ring must reject EP < 4 so residency tables (30/18 BF16 layers) never land on EP1/EP2 ranks.
+  for (const bad of [
+    { hw: "b300", nodes: 1, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 1, ring_degree: 4 },
+    { hw: "b300", nodes: 1, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 2 },
+    { hw: "mi355x", nodes: 1, gpus_per_node: 8, topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 4 },
+    { hw: "b300", nodes: 2, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 8, ring_degree: 1 },
+    { hw: "b300", nodes: 2, gpus_per_node: 4, topology_mode: "manual", tp_size: 2, ulysses_degree: 2, ring_degree: 2 },
+    { hw: "b300", nodes: 4, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 8, ring_degree: 2 },
+    { hw: "b300", nodes: 2, gpus_per_node: 4, profile: "fp8_sol" },
+    { hw: "mi355x", nodes: 2, gpus_per_node: 8, profile: "dense", quality: "exact" },
+    { hw: "ascend950", nodes: 2, gpus_per_node: 8, profile: "mxfp8" },
+  ]) {
+    const res = resolve(magi, { checkpoint: "official", profile: "dense", ...bad });
+    assert.ok(res.builder.errors.length > 0, `expected error for ${JSON.stringify(bad)}`);
+  }
+
+  // Single-node 8-GPU manual U4xR2 keeps EP=4 and maps to EP4 residency (30/40 BF16, 40/40 FP8).
+  const mi355xU4R2 = resolve(magi, {
+    hw: "mi355x",
+    nodes: 1,
+    gpus_per_node: 8,
+    checkpoint: "official",
+    profile: "dense",
+    clip: "full",
+    cache: "off",
+    topology_mode: "manual",
+    tp_size: 1,
+    ulysses_degree: 4,
+    ring_degree: 2,
+  });
+  assert.deepEqual(mi355xU4R2.builder.errors, []);
+  assert.equal(mi355xU4R2.nnodes, 1);
+  assert.ok(mi355xU4R2.flags.includes("--ring-degree 2"));
+  assert.ok(mi355xU4R2.flags.includes("--dit-layerwise-resident-layers 30"));
+  assert.equal(mi355xU4R2.builder.verification.serve, "offline");
+  assert.equal(mi355xU4R2.builder.verification.request, "offline");
+
+  // Multi-node 2x8 MI355X BF16 dense (U8xR2) emits multi-node flags, --encoder-parallel fold, and verified serve badge.
+  const mi355x16 = resolve(magi, {
+    hw: "mi355x",
+    nodes: 2,
+    gpus_per_node: 8,
+    checkpoint: "official",
+    profile: "dense",
+    clip: "full",
+    cache: "off",
+  });
+  assert.deepEqual(mi355x16.builder.errors, []);
+  assert.equal(mi355x16.nnodes, 2);
+  assert.ok(mi355x16.flags.includes("--num-gpus 16"));
+  assert.ok(mi355x16.flags.includes("--ulysses-degree 8"));
+  assert.ok(mi355x16.flags.includes("--ring-degree 2"));
+  assert.ok(mi355x16.flags.includes("--encoder-parallel fold"));
+  assert.ok(mi355x16.env.includes("SGLANG_ROCM_MHA_V4=1"));
+  assert.equal(mi355x16.builder.verification.serve, "verified");
+  assert.equal(mi355x16.builder.verification.request, "offline");
+
+  // Multi-node 2x4 B300 / B200 BF16 dense emit 30 / 18 strided offload layers and remain unverified.
+  for (const [hw, layers] of [["b300", "30"], ["b200", "18"]]) {
+    const res = resolve(magi, { hw, nodes: 2, gpus_per_node: 4, checkpoint: "official", profile: "dense", cache: "s5" });
+    assert.deepEqual(res.builder.errors, []);
+    assert.equal(res.nnodes, 2);
+    assert.ok(res.flags.includes(`--dit-layerwise-resident-layers ${layers}`));
+    assert.equal(res.builder.verification.serve, "unverified");
+    assert.ok(res.builder.warnings.some((w) => w.includes("modality-split TaylorSeer")));
+  }
+});
+
 test("diffusion benchmark & quality card stays config-driven and validates MAGI-2 entries and playback invariants", async () => {
   const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
   const start = shared.indexOf("const renderDiffusionBenchmarkCard =");

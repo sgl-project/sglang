@@ -509,7 +509,6 @@ export const config = (() => {
           const tp = Number(t.tp_size);
           const sp = Number(t.ulysses_degree);
           const ring = Number(t.ring_degree);
-          const ep = tp * sp;
           const allowed = config.commandBuilder.resource.limits.gpus_per_node.allowedValues(s);
           const allowedNodes = config.commandBuilder.resource.limits.nodes.allowedValues(s);
           if (s.hw === "ascend950") {
@@ -541,16 +540,13 @@ export const config = (() => {
             if (n % sp !== 0) {
               return ["MAGI-2 keeps EP and Qwen3.5 TP strictly intra-node: GPUs per node (" + n + ") must be divisible by Ulysses (" + sp + ")."];
             }
-            if (8 % sp !== 0 || 16 % sp !== 0) {
-              return ["Ulysses (" + sp + ") must divide 8 KV heads and 16 MoE heads (1, 2, 4 or 8; use 4 or 8 per node)."];
-            }
-            if (nodes > 1 && ![4, 8].includes(sp)) {
-              return ["Multi-node recipes use Ulysses 4 or 8 per node so EP stays at 4 or 8 inside each host."];
+            if (![4, 8].includes(sp)) {
+              return ["Ring Attention (ring_degree > 1) requires Ulysses 4 or 8 per node so EP stays at 4 or 8 inside each host."];
             }
             return [];
           }
-          if (![1, 2, 4, 8].includes(tp) || 8 % ep !== 0 || 16 % ep !== 0 || n % ep !== 0) {
-            return ["Use one host with " + allowed.join("/") + " GPUs, Ring 1 and TP × Ulysses equal to the GPU count (dividing 8 KV and 16 MoE heads)."];
+          if (nodes !== 1) {
+            return ["Multi-node deployments require Ring equal to at least the node count (" + nodes + ") so EP stays intra-node."];
           }
           if (
             tp > 1 &&
@@ -608,19 +604,12 @@ export const config = (() => {
         if (s.profile === "a8w4" && !amd) {
           errors.push("A8W4 requires AMD gfx950 (MI350X or MI355X).");
         }
-        if (
-          s.profile === "fp8_dense" &&
-          (!supportsFp8(s) ||
-            (BLACKWELL.has(s.hw) && ep !== 4) ||
-            ((s.hw === "h200" || amd) && ![4, 8].includes(ep)))
-        ) {
-          errors.push("FP8 experts require EP 4 on B300/B200 or EP 4/8 on H200/MI355X/MI350X.");
+        if (s.profile === "fp8_dense" && !supportsFp8(s)) {
+          errors.push("FP8 experts require 4 × B300/B200, 4/8 × H200 or 4/8 × MI355X/MI350X.");
         }
         if (
           (s.checkpoint === "nvfp4_prequant" || NVFP4_PROFILES.has(profile)) &&
-          (!supportsNvfp4(s) ||
-            (BLACKWELL.has(s.hw) && ep !== 4) ||
-            (dualPro(s) && profile === "nvfp4_w4a16"))
+          (!supportsNvfp4(s) || (dualPro(s) && profile === "nvfp4_w4a16"))
         ) {
           errors.push(nvfp4Requirement);
         }

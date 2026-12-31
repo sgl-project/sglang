@@ -201,7 +201,7 @@ sglang serve --model-path "$MODEL_PATH" \
 ```
 </Tab>
 <Tab title="2 × 4 B300 / 2 × 8 H200">
-For `2 × 4` B300/B200 (`U4×R2`), run with `SGLANG_MAGI2_BASE_TIER=fp8_experts_fast` and `SGLANG_MAGI2_SM103_EP_OVERLAP=1` (or omit both for BF16 with 30/40 resident layers). For `2 × 8` H200 (`U8×R2`), set `--num-gpus 16 --ulysses-degree 8 --ring-degree 2` with `SGLANG_MAGI2_BASE_TIER=fp8_experts_sm90`, `SGLANG_MAGI2_SM90_EP_DIRECT=1`, and `SGLANG_MAGI2_SM90_EP_OVERLAP=0`.
+For `2 × 4` B300/B200 (`U4×R2`) FP8 experts, run with `SGLANG_MAGI2_BASE_TIER=fp8_experts_fast` and `SGLANG_MAGI2_SM103_EP_OVERLAP=1` (40/40 resident layers). For `2 × 8` H200 (`U8×R2`) FP8 experts, set `--num-gpus 16 --ulysses-degree 8 --ring-degree 2` with `SGLANG_MAGI2_BASE_TIER=fp8_experts_sm90`, `SGLANG_MAGI2_SM90_EP_DIRECT=1`, and `SGLANG_MAGI2_SM90_EP_OVERLAP=0`.
 
 ```bash 2 × 4 B300 FP8 experts (NODE_RANK=0 on head, 1 on worker)
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
@@ -214,6 +214,14 @@ sglang serve --model-path "$MODEL_PATH" \
   --attention-backend fa --use-fsdp-inference false --warmup-mode off \
   --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
   --host 0.0.0.0 --port 30000
+```
+
+For BF16 dense on `2 × 4` B300/B200 (or `2 × 8` H200), unset the FP8 variables and replace `--component-residency ... dit=resident` with the builder's layerwise-offload flags (`30` resident layers on B300, `18` on B200, or `24` on `2 × 8` H200):
+
+```bash BF16 layerwise-offload flags (30 on B300, 18 on B200, 24 on 2 × 8 H200)
+--component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
+--dit-layerwise-resident-layers 30 --dit-layerwise-residency-policy strided \
+--dit-layerwise-residency-lifetime permanent --dit-offload-prefetch-size 1
 ```
 </Tab>
 </Tabs>
