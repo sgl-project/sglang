@@ -20,8 +20,8 @@ use tokenizers::pipeline::{DecodeOptions, EncodeOptions, Token, Tokenizer};
 
 use crate::chat_protocol::pydantic_bool;
 use crate::render::{
-    DeepSeekTokenizer, deepseek_v4_continued_message, deepseek_v4_parse_start,
-    deepseek_v4_special_tokens, deepseek_v4_task, deepseek_v4_thinking,
+    DeepSeekTokenizer, allows_tool_declarations, deepseek_v4_continued_message,
+    deepseek_v4_parse_start, deepseek_v4_special_tokens, deepseek_v4_task, deepseek_v4_thinking,
 };
 
 /// A served DeepSeek-V4 or V4.1 checkpoint whose output recipe parses.
@@ -135,14 +135,8 @@ impl DeepSeekOutput {
 /// `_effective_tools`: the names `request` and its system messages declare.
 fn declared_tool_names(request: &Value) -> HashSet<String> {
     let messages = request["messages"].as_array().into_iter().flatten();
-    let system = messages.filter(|message| {
-        matches!(
-            message["role"].as_str(),
-            Some("root" | "system" | "developer")
-        )
-    });
     std::iter::once(request)
-        .chain(system)
+        .chain(messages.filter(|message| allows_tool_declarations(message)))
         .filter_map(|holder| holder["tools"].as_array())
         .flatten()
         .filter_map(|tool| tool["function"]["name"].as_str())
@@ -680,12 +674,13 @@ mod tests {
         let request = json!({
             "messages": [
                 {"role": "developer", "content": "", "tools": [tool("a")]},
-                {"role": "user", "content": "", "tools": [tool("b")]},
+                {"role": "System", "content": "", "tools": [tool("b")]},
+                {"role": "user", "content": "", "tools": [tool("c")]},
             ],
-            "tools": [tool("c")],
+            "tools": [tool("d")],
         });
         let names = declared_tool_names(&request);
-        assert_eq!(names, HashSet::from(["a".to_owned(), "c".to_owned()]));
+        assert_eq!(names, HashSet::from(["a", "b", "d"].map(str::to_owned)));
     }
 
     #[test]
