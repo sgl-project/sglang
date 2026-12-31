@@ -20,7 +20,7 @@ import triton
 import triton.language as tl
 from packaging.version import Version
 
-from sglang.kernels.ops.gemm.fp8w_small_m_gemm import F8, F8_MAX
+from sglang.kernels.ops.gemm.fp8w_small_m_gemm import F8, F8_MAX, quantize_weight
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
 # Rows from which the CK GEMM (+ the row quantization) beats hipBLASLt, measured cold on MI355X
@@ -201,6 +201,26 @@ def preshuffle_weight(fp8_weight):
     from aiter.ops.shuffle import shuffle_weight
 
     return shuffle_weight(wq, layout=(16, 16)), ws, config
+
+
+@torch.no_grad()
+def refresh_fp8_weight(fp8_weight, weight: torch.Tensor):
+    """``quantize_weight(weight)`` written into the tensors of ``fp8_weight``, the copy made at an earlier load, so
+    that captured graphs, which read them by address, see the new values. A new copy when there is none to refill."""
+    new = quantize_weight(weight)
+    if fp8_weight is None or new is None:
+        return new
+    if len(fp8_weight) == 3:
+        new = preshuffle_weight(new)
+    pairs = list(zip(fp8_weight[:2], new[:2]))
+    if len(fp8_weight) != len(new) or any(
+        (old.shape, old.dtype, old.device) != (t.shape, t.dtype, t.device)
+        for old, t in pairs
+    ):
+        return new
+    for old, t in pairs:
+        old.copy_(t)
+    return fp8_weight
 
 
 def _preshuffle_gemm():

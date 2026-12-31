@@ -45,14 +45,12 @@ from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     fp8_prefill_gemm_applies,
     preshuffle_weight,
     quantize_rows_fp8,
+    refresh_fp8_weight,
     warm_hipblaslt_widths,
 )
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
     fp8_gemm,
     fp8_gemm_applies,
-)
-from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
-    quantize_weight as quantize_fp8w_weight,
 )
 from sglang.kernels.ops.gemm.router_gemm_fp32 import (
     router_gemm_tlx,
@@ -66,6 +64,7 @@ from sglang.kernels.ops.gemm.unpool_gemm_norm_residual import (
     unpool_gemm_norm_residual_tlx,
     unpool_gemm_norm_residual_tlx_supported,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
@@ -91,6 +90,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.rocm_muse_spark import (
@@ -414,6 +414,10 @@ _FP8_MAX_ROWS = 128
 # prefill form of the FP8 dense GEMMs from GFX942_MIN_ROWS rows, and narrower ones stay BF16.
 _GFX942_DENSE_FP8 = _DENSE_FP8 and is_gfx942_supported()
 _SMALL_M_DENSE_FP8 = _DENSE_FP8 and not _GFX942_DENSE_FP8
+_GFX942_DIRECT_UPDATE_ERROR = (
+    'load_format="direct" is not supported by Muse Spark with FP8 dense weights on gfx942: it skips '
+    "post_load_weights, so decode and verify would keep the FP8 copies of the old weights. Use another load_format."
+)
 # Verify-SP MoE finalize pushing its rows into the reduce-scatter's slots (sp_push_target) up to this many bytes of
 # rows: faster at 128 rows on gfx1250 TP8; at 512 rows the Triton finalize's remote stores are slower than the RS
 # kernel's batched pushes, so wide batches keep finalize + RS.
@@ -547,10 +551,32 @@ def _aiter_tuned_moe_projections() -> frozenset:
     return frozenset(shapes)
 
 
+def _deterministic_inference() -> bool:
+    """Batch-invariant mode, or the server flag that turns it on: the mode itself starts after the weights load."""
+    return is_batch_invariant_mode_enabled() or (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
+
+
+def _prefill_dense_fp8() -> bool:
+    """Whether ``fp8_prefill_gemm`` serves the dense GEMMs, so their FP8 copies are needed. On gfx942 the row count
+    picks FP8 or BF16 for decode and verify too, so deterministic inference keeps every width in BF16 there."""
+    return _PREFILL_DENSE_FP8 and not (_GFX942_DENSE_FP8 and _deterministic_inference())
+
+
+def _fp8_weight_shapes() -> tuple:
+    """(N, K) of the attention projections that get an FP8 copy at load: only those some GEMM reads."""
+    if _prefill_dense_fp8():
+        return _FP8W_LINEAR_SHAPES + _ROWMAJOR_LINEAR_SHAPES
+    # The QKV copy also feeds the small-batch FP8 GEMM, which gfx942 does not have.
+    return _FP8W_LINEAR_SHAPES if _SMALL_M_DENSE_FP8 else ()
+
+
 def _prefill_fp8_rows(forward_batch: ForwardBatch, rows: int) -> bool:
     """Whether this forward's dense GEMMs over ``rows`` activation rows run on the FP8 weight copies."""
     if _GFX942_DENSE_FP8:
-        return _PREFILL_DENSE_FP8 and rows >= GFX942_MIN_ROWS
+        return rows >= GFX942_MIN_ROWS and _prefill_dense_fp8()
     return (
         _PREFILL_DENSE_FP8
         and rows > _FP8_MAX_ROWS
@@ -574,10 +600,15 @@ def _dense_rowmajor(x: torch.Tensor, linear: nn.Linear) -> bool:
     return linear.bias is None and rowmajor_gemm_applies(x, linear.weight)
 
 
+def _projection_fp8_weight(linear):
+    """The FP8 copy of an attention projection; None under a LoRA wrapper, whose own forward applies the adapter."""
+    return None if isinstance(linear, BaseLayerWithLoRA) else linear.small_m_fp8_weight
+
+
 def _stage_fp8_weight(linear):
-    """``linear.small_m_fp8_weight`` for a prefill GEMM; a pipeline stage keeps the full-width QKV / O copies in
+    """``_projection_fp8_weight`` for a prefill GEMM; a pipeline stage keeps the full-width QKV / O copies in
     the FlyDSL preshuffle layout, converted on first use (the loader makes them after ``post_load_weights``)."""
-    weight = linear.small_m_fp8_weight
+    weight = _projection_fp8_weight(linear)
     if (
         _PREFILL_FP8_PRESHUFFLE
         and weight is not None
@@ -898,6 +929,11 @@ class MuseSpark1xAttention(nn.Module):
             output = self._fused_o_norm_gate.forward(output, o_gate)
         if skip_o_proj:
             return output
+        return self._project_output(output, prefill_fp8, reduce)
+
+    def _project_output(
+        self, output: torch.Tensor, prefill_fp8: bool, reduce: bool
+    ) -> torch.Tensor:
         o_fp8 = _stage_fp8_weight(self.o_proj) if prefill_fp8 else None
         if prefill_fp8 and fp8_prefill_gemm_applies(output, o_fp8):
             xq, xs = quantize_rows_fp8(output)
@@ -1938,7 +1974,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
         prepared alike), None when it stays BF16; the gathered-shard attention projects the gather, not the shard."""
         attn = self.self_attn
         if sp is None:
-            return attn.qkv_proj.small_m_fp8_weight
+            return _projection_fp8_weight(attn.qkv_proj)
         return attn.ulysses_qkv_fp8 if ulysses_prepared(attn) else None
 
     def _can_fuse_unpool_boundary(
@@ -2194,11 +2230,13 @@ def _prepare_prefill_fp8_projections(moe: MuseSpark1xMoE) -> None:
             (moe.router_pooler_fp8_weight, moe.router_pooler_fp8_scale)
             if router_pooler.JOINT_POOLER_FP8
             and moe.router_pooler_fp8_weight is not None
-            else quantize_fp8w_weight(moe.pre_expert_proj.weight.data)
+            else refresh_fp8_weight(
+                moe.pre_expert_proj.small_m_fp8_weight, moe.pre_expert_proj.weight.data
+            )
         )
     if moe.post_expert_proj is not None:
-        moe.post_expert_proj.small_m_fp8_weight = quantize_fp8w_weight(
-            moe.post_expert_proj.weight.data
+        moe.post_expert_proj.small_m_fp8_weight = refresh_fp8_weight(
+            moe.post_expert_proj.small_m_fp8_weight, moe.post_expert_proj.weight.data
         )
 
 
@@ -2265,14 +2303,10 @@ class MuseSparkTextForCausalLM(nn.Module):
         # weights load: tiled small-M GEMMs for the attention O projection and the
         # DFlash draft's MLP (the draft loads after the target, in this process),
         # and the draft MLP's M = 24 GEMMs on the aiter Triton a16w16 kernel.
-        # The O projection's FP8 copy serves the prefill GEMMs only.
-        fp8_shapes = _FP8W_LINEAR_SHAPES + (
-            _ROWMAJOR_LINEAR_SHAPES if _PREFILL_DENSE_FP8 else ()
-        )
         register_gfx950_unquantized_gemm_shapes(
             tiled_weights=tuple(TILED_GEMM_LAYOUT),
             rowmajor_weights=_ROWMAJOR_LINEAR_SHAPES,
-            fp8_weights=fp8_shapes if _DENSE_FP8 else (),
+            fp8_weights=_fp8_weight_shapes(),
             triton_a16w16=_DRAFT_TRITON_A16W16_GEMMS,
         )
         if getattr(config, "inference_moe_w13_interleaved", False):
@@ -2314,6 +2348,12 @@ class MuseSparkTextForCausalLM(nn.Module):
             config, logit_scale=config.output_multiplier
         )
         self.capture_aux_hidden_states = False
+        # Read by the weight updater, which refuses a direct update before writing anything.
+        self._direct_weight_update_error = (
+            _GFX942_DIRECT_UPDATE_ERROR
+            if _GFX942_DENSE_FP8 and _prefill_dense_fp8()
+            else None
+        )
         # Called by the model runner after each forward (outside graphs); see expert_placement.
         self.expert_placement = None
 
@@ -2737,20 +2777,26 @@ class MuseSparkTextForCausalLM(nn.Module):
             for proj in (moe.pre_expert_proj, moe.post_expert_proj):
                 if proj is not None:
                     proj.small_m_tiled_weight = prepare_tiled_weight(proj.weight.data)
+        prefill_fp8 = _prefill_dense_fp8()
         if ulysses_enabled():
             for layer in self.model.layers:
-                prepare_ulysses(layer.self_attn, fp8=_PREFILL_DENSE_FP8)
-        if _PREFILL_DENSE_FP8:
+                prepare_ulysses(layer.self_attn, fp8=prefill_fp8)
+        if prefill_fp8:
             for moe in moe_layers:
                 _prepare_prefill_fp8_projections(moe)
                 if get_parallel().pp_size > 1 and _PREFILL_FP8_PRESHUFFLE:
                     # The pooler's copy can be the joint router / pooler kernel's, which stays as it is.
                     for proj in (moe.pre_expert_proj, moe.post_expert_proj):
-                        if proj is not None and proj.small_m_fp8_weight is not None:
+                        # A copy refilled by a later load is in that layout already.
+                        if (
+                            proj is not None
+                            and proj.small_m_fp8_weight is not None
+                            and len(proj.small_m_fp8_weight) == 2
+                        ):
                             proj.small_m_fp8_weight = preshuffle_weight(
                                 proj.small_m_fp8_weight
                             )
-        if _PREFILL_DENSE_FP8:
+        if prefill_fp8:
             # Every layer's copies have the same shapes: one layer's warm every hipBLASLt width.
             attn = self.model.layers[0].self_attn
             projs = (

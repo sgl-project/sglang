@@ -138,9 +138,7 @@ if _rowmajor_ok:
         tiled_gemm_applies,
     )
 if _rowmajor_ok or _is_gfx942:
-    from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
-        quantize_weight as quantize_fp8w_weight,
-    )
+    from sglang.kernels.ops.gemm.fp8_prefill_gemm import refresh_fp8_weight
 
 # gfx1250 (Muse Spark TP8): at verify widths of 129..512 rows hipBLASLt beats the untuned
 # default of aiter's tgemm on QKV [2304, 8192], attention O [8192, 1024], DFlash draft QKV
@@ -1169,9 +1167,11 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             and type(layer.weight.data) is torch.Tensor
             and tuple(layer.weight.shape) in _gfx950_rowmajor_weight_shapes
         )
-        # FP8 copy (+ per-channel scales) beside the BF16 weight; remade on every weight load.
+        # FP8 copy (+ per-channel scales) beside the BF16 weight; refilled in place on every weight load.
         layer.small_m_fp8_weight = (
-            quantize_fp8w_weight(layer.weight.data)
+            refresh_fp8_weight(
+                getattr(layer, "small_m_fp8_weight", None), layer.weight.data
+            )
             if (_is_gfx95 or _is_gfx942)
             and envs.SGLANG_ROCM_MUSE_DENSE_FP8.get()
             and type(layer.weight.data) is torch.Tensor

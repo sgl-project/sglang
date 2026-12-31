@@ -445,10 +445,11 @@ def rowmajor_gemm_partials(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
     n = weight.shape[0]
     bm = _bm(m)
     bn, bk, sk, warps, stages = ROW_MAJOR[(n, k, bm)]
-    # gfx94 has 64 KiB LDS; the gfx950 three-stage pipelines can need 96 KiB.
+    # gfx94 has 64 KiB LDS and one stage's tiles take up to 48 KiB. LDS holds one stage less than the pipeline has,
+    # or every stage with TRITON_HIP_USE_ASYNC_COPY=1. The stage count does not change the result.
     target = triton.runtime.driver.active.get_current_target()
     if target.backend == "hip" and str(target.arch).startswith("gfx94"):
-        stages = min(stages, 2)
+        stages = min(stages, 1 if triton.knobs.amd.use_async_copy else 2)
     p = (
         torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
         if sk == 1
