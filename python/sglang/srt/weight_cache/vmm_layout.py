@@ -286,21 +286,14 @@ def view_from_entry(
 
 def pack_slot(
     slot: VmmSlot,
-    dst: torch.Tensor,
+    dst: torch.UntypedStorage,
 ) -> None:
-    """Copy ``slot``'s retained source storages into ``dst``, then release them.
-
-    ``dst`` is a uint8 tensor whose storage is exactly the slot. Once the
-    bytes are copied, discard the source storage references for this slot. No
-    daemon model needs rebinding; engines rebuild views from the wire metadata.
-    """
-    if (
-        dst.dtype != torch.uint8
-        or dst.storage_offset() != 0
-        or dst.untyped_storage().nbytes() != slot.nbytes
-    ):
-        raise ValueError("dst must be a uint8 tensor covering exactly the slot")
+    """Copy a slot as bytes, keeping overlapping sources at their relative offsets."""
+    if dst.nbytes() != slot.nbytes:
+        raise ValueError("dst must cover exactly the slot")
     for source, rel in slot.sources:
-        src = torch.empty(0, dtype=torch.uint8, device=source.device).set_(source)
-        dst[rel : rel + source.nbytes()].copy_(src)
+        target = (
+            dst if source.nbytes() == slot.nbytes else dst[rel : rel + source.nbytes()]
+        )
+        target.copy_(source)
     slot.sources.clear()

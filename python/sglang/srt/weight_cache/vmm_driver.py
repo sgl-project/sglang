@@ -113,8 +113,9 @@ class HipVmmDriver:
         )
         for slot in slots:
             host = torch.empty(slot.nbytes, dtype=torch.uint8, device="cpu")
-            pack_slot(slot, host)
-            slot.sources.append((host.untyped_storage(), 0))
+            storage = host.untyped_storage()
+            pack_slot(slot, storage)
+            slot.sources.append((storage, 0))
         torch.cuda.empty_cache()
         free_bytes, _ = torch.cuda.mem_get_info(device)
         if size > free_bytes:
