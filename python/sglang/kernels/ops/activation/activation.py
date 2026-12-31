@@ -1,25 +1,33 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
+    is_musa_runtime,
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_musa
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
+_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
 
 @cache_once
 def activation_module(dtype: torch.dtype, *, fast_math: bool) -> Module:
-    if is_musa():
+    if dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(
+            f"Unsupported activation dtype {dtype}; expected one of {_SUPPORTED_DTYPES}"
+        )
+    if is_musa_runtime():
         from sglang.srt.hardware_backend.musa.kernels.activation import (
             load_torch_native,
         )
@@ -72,11 +80,12 @@ def activation_module(dtype: torch.dtype, *, fast_math: bool) -> Module:
 def _silu_rounding_table_supported(device_index: int) -> bool:
     # measured on sm_90 and sm_10x, where the expf + divide made the kernel
     # ALU-bound; the 128 KiB shared-memory table needs the opt-in carve-out
-    props = torch.cuda.get_device_properties(device_index)
+    arch = current_arch()
+    if not (arch.is_sm(9) or arch.is_sm(10)):
+        return False
     return (
-        torch.version.hip is None
-        and props.major in (9, 10)
-        and props.shared_memory_per_block_optin >= (1 << 16) * 2
+        torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
+        >= (1 << 16) * 2
     )
 
 
@@ -104,6 +113,12 @@ def _silu_rounding_table(input: torch.Tensor) -> torch.Tensor | None:
     return table
 
 
+def _as_2d(x: torch.Tensor) -> torch.Tensor:
+    if x.ndim == 2:
+        return x
+    return x.view(math.prod(x.shape[:-1]), x.shape[-1])
+
+
 SUPPORTED_ACTIVATIONS = {"silu", "gelu", "gelu_tanh"}
 SUPPORTED_UNARY_ACTIVATIONS = {"relu2"}
 
@@ -112,22 +127,18 @@ SUPPORTED_UNARY_ACTIVATIONS = {"relu2"}
 def _run_activation_inplace(
     op_name: str, input: torch.Tensor, out: torch.Tensor, fast_math: bool = True
 ) -> None:
-    hidden_size = input.shape[-1] // 2
     module = activation_module(input.dtype, fast_math=fast_math)
-    input_2d = input.view(-1, hidden_size * 2)
-    out_2d = out.view(-1, hidden_size)
-    module.run_activation(input_2d, out_2d, op_name)
+    module.run_activation(_as_2d(input), _as_2d(out), op_name)
 
 
 @register_custom_op(mutates_args=["out"])
 def _run_activation_with_rounding_inplace(
     op_name: str, input: torch.Tensor, out: torch.Tensor, clamp_limit: float = 0.0
 ) -> None:
-    hidden_size = input.shape[-1] // 2
     # Fast-math changes FP16 SiLU at eager rounding boundaries on SM90.
     module = activation_module(input.dtype, fast_math=False)
-    input_2d = input.view(-1, hidden_size * 2)
-    out_2d = out.view(-1, hidden_size)
+    input_2d = _as_2d(input)
+    out_2d = _as_2d(out)
     table = (
         _silu_rounding_table(input) if op_name == "silu" and not clamp_limit else None
     )
@@ -141,16 +152,13 @@ def _run_activation_with_rounding_inplace(
 def _run_silu_and_mul_with_rounding_inplace(input: torch.Tensor) -> None:
     hidden_size = input.shape[-1] // 2
     module = activation_module(input.dtype, fast_math=False)
-    input_2d = input.view(-1, hidden_size * 2)
+    input_2d = _as_2d(input)
+    out_2d = input_2d[:, :hidden_size]
     table = _silu_rounding_table(input)
     if table is not None:
-        module.run_silu_and_mul_rounded_table_input_inplace(
-            input_2d, input_2d[:, :hidden_size], table
-        )
+        module.run_silu_and_mul_rounded_table_input_inplace(input_2d, out_2d, table)
         return
-    module.run_activation_with_rounding_input_inplace(
-        input_2d, input_2d[:, :hidden_size], "silu"
-    )
+    module.run_activation_with_rounding_input_inplace(input_2d, out_2d, "silu")
 
 
 @register_custom_op(mutates_args=["out"])
@@ -161,11 +169,10 @@ def _run_activation_filtered_inplace(
     expert_ids: torch.Tensor,
     expert_step: int,
 ) -> None:
-    hidden_size = input.shape[-1] // 2
     module = activation_module(input.dtype, fast_math=True)
-    input_2d = input.view(-1, hidden_size * 2)
-    out_2d = out.view(-1, hidden_size)
-    module.run_activation_filtered(input_2d, out_2d, expert_ids, expert_step, op_name)
+    module.run_activation_filtered(
+        _as_2d(input), _as_2d(out), expert_ids, expert_step, op_name
+    )
 
 
 @register_custom_op(mutates_args=["out"])
@@ -179,11 +186,10 @@ def _run_activation_sorted_filtered_inplace(
     num_tokens_post_padded: torch.Tensor,
     num_valid_tokens: int,
 ) -> None:
-    hidden_size = input.shape[-1] // 2
     module = activation_module(input.dtype, fast_math=True)
     module.run_activation_sorted_filtered(
-        input.view(-1, hidden_size * 2),
-        out.view(-1, hidden_size),
+        _as_2d(input),
+        _as_2d(out),
         expert_ids,
         expert_step,
         sorted_token_ids,
@@ -217,23 +223,30 @@ def run_activation(
     to skip the padding rows the down GEMM never reads; skipped rows of ``out``
     are left unwritten.
     """
-    assert op_name in SUPPORTED_ACTIVATIONS, f"Unsupported activation: {op_name}"
     hidden_size = input.shape[-1] // 2
     if out is None:
         out = input.new_empty(*input.shape[:-1], hidden_size)
     if expert_ids is None:
+        if sorted_token_ids is not None or num_tokens_post_padded is not None:
+            raise ValueError(
+                "sorted_token_ids and num_tokens_post_padded require expert_ids"
+            )
         _run_activation_inplace(op_name, input, out)
     else:
         # The JIT kernel indexes expert ids as int32. Routing ids may arrive as
         # int64 (e.g. from torch.topk) and torch.compile realizes them at their
         # true dtype, so normalize here instead of asserting downstream.
-        if expert_ids.dtype != torch.int32:
+        if expert_ids.dtype == torch.int64:
             expert_ids = expert_ids.to(torch.int32)
         if sorted_token_ids is None:
+            if num_tokens_post_padded is not None:
+                raise ValueError("num_tokens_post_padded requires sorted_token_ids")
             _run_activation_filtered_inplace(
                 op_name, input, out, expert_ids, expert_step
             )
         else:
+            if num_tokens_post_padded is None:
+                raise ValueError("sorted_token_ids requires num_tokens_post_padded")
             _run_activation_sorted_filtered_inplace(
                 op_name,
                 input,
@@ -251,9 +264,8 @@ def run_activation(
 def _run_unary_activation_inplace(
     op_name: str, input: torch.Tensor, out: torch.Tensor, fast_math: bool = True
 ) -> None:
-    last = input.shape[-1]
     module = activation_module(input.dtype, fast_math=fast_math)
-    module.run_unary_activation(input.view(-1, last), out.view(-1, last), op_name)
+    module.run_unary_activation(_as_2d(input), _as_2d(out), op_name)
 
 
 def run_unary_activation(
@@ -268,9 +280,6 @@ def run_unary_activation(
     Unlike :func:`run_activation`, there is no gate/up split — ``input`` and
     ``out`` share the same shape.
     """
-    assert op_name in SUPPORTED_UNARY_ACTIVATIONS, (
-        f"Unsupported unary activation: {op_name}"
-    )
     if out is None:
         out = torch.empty_like(input)
     _run_unary_activation_inplace(op_name, input, out, fast_math)
