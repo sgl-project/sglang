@@ -65,6 +65,40 @@ class TestQwen35MoeSoftmaxTopK(CustomTestCase):
                 torch.testing.assert_close(ids, ref_ids, rtol=0, atol=0)
                 torch.testing.assert_close(weights, ref_weights, rtol=1e-5, atol=1e-6)
 
+    def test_batch_invariant_mode_uses_one_router(self):
+        """In batch-invariant mode a row's weights and ids do not depend on the row
+        count: 1 to 128, up to 4,096 and more rows used three different kernels."""
+        num_tokens = 4200
+        torch.manual_seed(0)
+        router_logits = torch.randn(
+            num_tokens, 512, device="cuda", dtype=torch.bfloat16
+        )
+        # 2048 Qwen3-Next, 2560 Qwen3.8-Flash-Next, 4096 Qwen3.5, 8192 Qwen3.8
+        for hidden_size in (2048, 2560, 4096, 8192):
+            hidden_states = torch.zeros(
+                num_tokens, hidden_size, device="cuda", dtype=torch.bfloat16
+            )
+            with (
+                patch.object(topk_module, "_use_aiter", True),
+                patch.object(topk_module, "_is_gfx95", True),
+                patch.object(
+                    topk_module, "is_batch_invariant_mode_enabled", return_value=True
+                ),
+            ):
+                ref_weights, ref_ids = topk_module.fused_topk(
+                    hidden_states, router_logits, topk=10, renormalize=True
+                )
+                for n in (1, 8, 128, 129, 1024, 4096):
+                    with self.subTest(hidden_size=hidden_size, num_tokens=n):
+                        weights, ids = topk_module.fused_topk(
+                            hidden_states[:n],
+                            router_logits[:n],
+                            topk=10,
+                            renormalize=True,
+                        )
+                        self.assertTrue(torch.equal(weights, ref_weights[:n]))
+                        self.assertTrue(torch.equal(ids, ref_ids[:n]))
+
     def test_dispatch_envelope_is_narrow(self):
         hidden_states = torch.empty(128, 4096, device="cuda", dtype=torch.bfloat16)
         logits = torch.empty(128, 512, device="cuda", dtype=torch.bfloat16)

@@ -180,13 +180,18 @@ def _use_rocm_triton_softmax_topk(
     packed_out: Optional[torch.Tensor],
 ) -> bool:
     """Use the lower-latency Triton router for Qwen3.5 and Qwen3-Next
-    decode-sized rows."""
+    decode-sized rows.
+
+    The AITER routers round the weights differently, so batch-invariant mode
+    uses the Triton router at every row count."""
+    batch_invariant = is_batch_invariant_mode_enabled()
+    hidden_sizes = (2048, 2560, 4096, 8192) if batch_invariant else (2048, 4096)
     return (
         _use_aiter
         and _is_gfx95
-        and hidden_states.shape[1] in (2048, 4096)
+        and hidden_states.shape[1] in hidden_sizes
         and hidden_states.dtype == torch.bfloat16
-        and gating_output.shape[0] <= 128
+        and (batch_invariant or gating_output.shape[0] <= 128)
         and gating_output.shape[1] == 512
         and gating_output.dtype == torch.bfloat16
         and topk == 10
