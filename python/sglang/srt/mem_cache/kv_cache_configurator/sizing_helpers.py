@@ -129,6 +129,19 @@ def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
     return flags if any(flags) else None
 
 
+def glm_loop_full_kv_shards(*, hf_config, is_draft_worker: bool) -> int:
+    """Number of owners sharing each GLM Loop target's full KV budget."""
+    width = get_parallel().attn_dcp_size
+    if (
+        width > 1
+        and not is_draft_worker
+        and envs.SGLANG_GLM_LOOP_DCP.get()
+        and is_glm_loop_config(hf_config)
+    ):
+        return width
+    return 1
+
+
 def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) -> int:
     if envs.SGLANG_GLM_LOOP_DCP.get() and is_glm_loop_config(hf_config):
         # The hybrid allocator already addresses the full global slot space.

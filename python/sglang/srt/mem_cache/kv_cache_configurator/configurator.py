@@ -2993,16 +2993,13 @@ class KVCacheConfigurator:
             "kv_lora_rank": self.model_config.swa_kv_lora_rank,
             "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
         }
-        if (
-            envs.SGLANG_GLM_LOOP_DCP.get()
-            and is_glm_loop_config(self.model_config.hf_config)
-            and get_parallel().attn_dcp_size > 1
-            and not self.is_draft_worker
-        ):
-            # Full KV collapses global owner slots; the bounded SWA pool does not.
+        shards = sizing_helpers.glm_loop_full_kv_shards(
+            hf_config=self.model_config.hf_config, is_draft_worker=self.is_draft_worker
+        )
+        if shards > 1:
             full_max_total_num_tokens = (
-                full_max_total_num_tokens + get_parallel().attn_dcp_size - 1
-            ) // get_parallel().attn_dcp_size
+                full_max_total_num_tokens + shards - 1
+            ) // shards
             swa_pool_kwargs["dcp_replicated"] = True
         swa_row_width = sizing_helpers.calculate_swa_mla_kv_cache_dim(
             model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype

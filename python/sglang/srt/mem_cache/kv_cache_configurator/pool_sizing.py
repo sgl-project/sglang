@@ -1089,7 +1089,12 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             swa_kv_elements = sizing_helpers.calculate_swa_mla_kv_cache_dim(
                 model_config=model_config, kv_cache_dtype=kv_cache_dtype
             )
-            self._full_per_token = full_kv_elements * kv_size
+            # Only the target latent rows are sharded. Index keys, the SWA
+            # window and private draft rows keep their replicated costs.
+            shards = sizing_helpers.glm_loop_full_kv_shards(
+                hf_config=model_config.hf_config, is_draft_worker=kvc.is_draft_worker
+            )
+            self._full_per_token = ceil_div(full_kv_elements * kv_size, shards)
             if is_deepseek_dsa(model_config.hf_config):
                 index_head_dim = get_dsa_index_head_dim(model_config.hf_config)
                 pool_cls = _get_dsa_pool_cls()
