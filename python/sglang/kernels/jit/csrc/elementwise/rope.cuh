@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -9,6 +11,7 @@
 
 #include <dlpack/dlpack.h>
 
+#include <algorithm>
 #include <numeric>
 
 namespace sglang {
@@ -381,6 +384,11 @@ struct FusedRopeKernel {
   static constexpr uint32_t kDimPerThread = std::gcd(16 / sizeof(DType), kRopeDim);
   static constexpr uint32_t kWorkThreads = next_pow2(kRopeDim, kDimPerThread);
   static constexpr bool kSupportFused = kWorkThreads * kDimPerThread == kRopeDim;
+  static constexpr int64_t kVecSize = next_pow2(kRopeDim, 2 * kWorkThreads * (1 + kIsNeox));
+  static constexpr int64_t kInputAlignBytes = sizeof(device::AlignedVector<packed_t<DType>, kVecSize>);
+  static constexpr int64_t kCacheAlignBytes =
+      sizeof(device::AlignedVector<std::conditional_t<kIsNeox, fp32x2_t, float>, kVecSize>);
+  static constexpr int64_t kQOutAlignBytes = sizeof(device::AlignedVector<packed_t<QOutType>, kVecSize>);
   static_assert(kRopeDim % kDimPerThread == 0);
   static_assert(kBlockSize % kWorkThreads == 0);
   static_assert(sizeof(QDType) == sizeof(DType), "q/k must be same-size dtypes");
@@ -420,15 +428,18 @@ struct FusedRopeKernel {
         .with_strides({Dq, Dd, 1})
         .with_dtype<QDType>()
         .with_device(device)
+        .ensure_alignment(kInputAlignBytes)
         .verify(q);
     TensorMatcher({N, K, D})  // k input
         .with_strides({Dk, Dd, 1})
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(kInputAlignBytes)
         .verify(k);
     TensorMatcher({-1, D})  // cos_sin_cache
         .with_dtype<float>()
         .with_device(device)
+        .ensure_alignment(kCacheAlignBytes)
         .verify(cos_sin_cache);
     TensorMatcher({N})  // positions
         .with_dtype<int32_t, int64_t>(id_type)
@@ -497,20 +508,24 @@ struct FusedRopeKernel {
         .with_strides({Dq, Dd, 1})
         .with_dtype<QDType>()
         .with_device(device)
+        .ensure_alignment(kInputAlignBytes)
         .verify(q);
     TensorMatcher({N, K, D})  // k input
         .with_strides({Dk, Dd, 1})
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(kInputAlignBytes)
         .verify(k);
     TensorMatcher({N, Q, D})  // q output
         .with_strides({Dqo, Ddo, 1})
         .with_dtype<QOutType>()
         .with_device(device)
+        .ensure_alignment(kQOutAlignBytes)
         .verify(q_out);
     TensorMatcher({-1, D})  // cos_sin_cache
         .with_dtype<float>()
         .with_device(device)
+        .ensure_alignment(kCacheAlignBytes)
         .verify(cos_sin_cache);
     TensorMatcher({N})  // positions
         .with_dtype<int32_t, int64_t>(id_type)
@@ -583,15 +598,16 @@ struct FusedRopeKernel {
       const tvm::ffi::TensorView out_loc) {
     using namespace host;
 
+    constexpr int64_t kVAlignBytes = sizeof(device::AlignedVector<DType, kRopeDim / kWorkThreads>);
+
     auto N = SymbolicSize{"num_tokens"};
     auto Q = SymbolicSize{"num_qo_heads"};
     auto K = SymbolicSize{"num_kv_heads"};
     auto D = SymbolicSize{"rope_dim"};
-    auto R = SymbolicSize{"row_size"};
+    auto C = SymbolicSize{"cache_size"};
     auto Dq = SymbolicSize{"q_stride"};
     auto Dk = SymbolicSize{"k_stride"};
     auto Dv = SymbolicSize{"v_stride"};
-    auto Dd = SymbolicSize{"head_stride"};
     auto Dc = SymbolicSize{"cache_stride"};
     auto device = SymbolicDevice{};
     auto id_type = SymbolicDType{};
@@ -599,47 +615,55 @@ struct FusedRopeKernel {
     device.set_options<kDLGPU>();
 
     TensorMatcher({N, Q, D})  // q input
-        .with_strides({Dq, Dd, 1})
+        .with_strides({Dq, D, 1})
         .with_dtype<QDType>()
         .with_device(device)
+        .ensure_alignment(kInputAlignBytes)
         .verify(q);
     TensorMatcher({N, K, D})  // k input
-        .with_strides({Dk, Dd, 1})
+        .with_strides({Dk, D, 1})
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(kInputAlignBytes)
         .verify(k);
     TensorMatcher({N, K, D})  // v input
-        .with_strides({Dv, Dd, 1})
+        .with_strides({Dv, D, 1})
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(kVAlignBytes)
         .verify(v);
     TensorMatcher({-1, D})  // cos_sin_cache
         .with_dtype<float>()
         .with_device(device)
+        .ensure_alignment(kCacheAlignBytes)
         .verify(cos_sin_cache);
     TensorMatcher({N})  // positions, out_loc
         .with_dtype<int32_t, int64_t>(id_type)
         .with_device(device)
         .verify(positions)
         .verify(out_loc);
-    TensorMatcher({-1, R})  // k_cache
-        .with_strides({Dc, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(k_cache)
-        .verify(v_cache);
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     const auto num_qo_heads = static_cast<uint32_t>(Q.unwrap());
     const auto num_kv_heads = static_cast<uint32_t>(K.unwrap());
+    const auto row_size = K.unwrap() * kRopeDim;
+
+    TensorMatcher({C, row_size})  // k_cache
+        .with_strides({Dc, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kInputAlignBytes)
+        .verify(k_cache);
+    TensorMatcher({C, row_size})  // v_cache
+        .with_strides({Dc, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kVAlignBytes)
+        .verify(v_cache);
+
     const auto q_stride_bytes = static_cast<int64_t>(Dq.unwrap() * sizeof(DType));
     const auto k_stride_bytes = static_cast<int64_t>(Dk.unwrap() * sizeof(DType));
-    const auto head_stride = Dd.unwrap();
-    const auto row_dim = R.unwrap();
-    const auto head_stride_bytes = static_cast<int64_t>(Dd.unwrap() * sizeof(DType));
-
-    RuntimeCheck(kRopeDim == head_stride, "rope_dim ", kRopeDim, " should = head_stride ", head_stride);
-    RuntimeCheck(num_kv_heads * kRopeDim == row_dim, "invalid kvcache");
+    constexpr int64_t head_stride_bytes = kRopeDim * sizeof(DType);
 
     // NOTE: we offset the k here to reduce computation cost in the kernel
     const int64_t k_offset = static_cast<int64_t>(num_qo_heads) * head_stride_bytes;
