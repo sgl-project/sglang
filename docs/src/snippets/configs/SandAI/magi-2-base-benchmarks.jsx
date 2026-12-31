@@ -23,12 +23,16 @@ export const benchmarks = (() => {
   });
 
   const OFFICIAL_BF16 = {
+    nodes: 1,
+    ring_degree: 1,
     checkpoint: "official",
     tp_size: 1,
     quality: ["auto", "lossless"],
     mode: "text",
   };
   const OFFICIAL_QUANT = {
+    nodes: 1,
+    ring_degree: 1,
     checkpoint: "official",
     tp_size: 1,
     quality: ["auto", "high"],
@@ -36,6 +40,8 @@ export const benchmarks = (() => {
   };
 
   const RTX_TEXT = {
+    nodes: 1,
+    ring_degree: 1,
     tp_size: 1,
     quality: ["auto", "high"],
     mode: "text",

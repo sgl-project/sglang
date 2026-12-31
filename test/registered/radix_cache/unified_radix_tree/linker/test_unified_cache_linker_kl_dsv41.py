@@ -29,6 +29,7 @@ class _DSV41FlashLinkerServer:
     """The small device pool evicts every turn, so each case must restore
     at least one page through the Mooncake direct linker."""
 
+    linker_config = {"enable_group_semantics": True}
     extra_args = []
 
     @classmethod
@@ -71,7 +72,7 @@ class _DSV41FlashLinkerServer:
                 "--enable-cache-report",
                 "--enable-unified-cache-external-linker",
                 "--unified-cache-external-linker-config",
-                json.dumps({"enable_group_semantics": True}),
+                json.dumps(cls.linker_config),
                 *cls.extra_args,
             ],
             env=cls.mooncake.server_env(),
@@ -145,6 +146,10 @@ class TestDSV41FlashLinkerKLPagedSWA(
 class TestDSV41FlashLinkerKLEncoderReplay(TestDSV41FlashLinkerKLPagedSWA):
     """The per-request window is rebuilt on restore instead of stored."""
 
+    linker_config = {
+        "enable_group_semantics": True,
+        "linker_load_layer_group": [4, 8, 12],
+    }
     extra_args = [
         "--enable-encoder-swa-bounded-replay",
         "--cuda-graph-backend-prefill",
