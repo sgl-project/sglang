@@ -293,6 +293,10 @@ class TestIpcKvGather(CustomTestCase):
         handle = mod._export_ipc(local)
         self.assertEqual(len(handle), 64)
 
+        # A buffer larger than a page can still end in a partial page.
+        odd = torch.empty(1, 113, 6, 128, dtype=torch.int16, device="cuda")
+        self.assertEqual(len(mod._export_ipc(mod._alloc_staging(odd))), 64)
+
 
 if __name__ == "__main__":
     unittest.main()

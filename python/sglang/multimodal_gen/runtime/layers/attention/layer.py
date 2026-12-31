@@ -90,6 +90,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER_GFX1250
 from sglang.multimodal_gen.runtime.utils.precision import get_compute_dtype
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -1901,6 +1902,30 @@ class USPAttention(nn.Module):
                 qs, ks, vs = _usp_input_all_to_all_qkv(q, k, v)
                 out = self.attn_impl.forward(qs, ks, vs, ctx_attn_metadata)
                 return _usp_output_all_to_all(out, head_dim=2)
+
+            if (
+                envs.SGLANG_DIFFUSION_ROCM_PEER_STORE
+                and USE_AITER_GFX1250
+                and self.backend == AttentionBackendEnum.AITER
+                and sp_size == 2
+                and not self.causal
+                and not self.dropout_p
+                and not envs.SGLANG_DIFFUSION_AITER_FP8_ATTN
+                and not ulysses_fp8_exchange.request_wants_fp8_exchange()
+                and not torch.is_grad_enabled()
+                and q.shape == k.shape == v.shape
+                and q.shape[0] == 1
+                and q.shape[2] % 2 == 0
+                and q.shape[3] == 128
+                and 0 < q.numel() < 2**30
+                and q.dtype == k.dtype == v.dtype == torch.bfloat16
+                and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+            ):
+                from sglang.multimodal_gen.runtime.distributed.device_communicators.ulysses_peer_store import (
+                    ulysses_peer_attention,
+                )
+
+                return ulysses_peer_attention(q, k, v, attend, sequential)
 
             out = self._pipelined_ulysses(
                 q,

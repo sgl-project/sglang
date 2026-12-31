@@ -103,6 +103,20 @@ class IpcPeerTimeoutError(RuntimeError):
     server must be restarted (the HTTP server turns unhealthy with this)."""
 
 
+class IpcTransferError(IpcPeerTimeoutError):
+    """An in-flight failure that peers cannot collectively recover from."""
+
+    @classmethod
+    def caused(cls, error: BaseException) -> bool:
+        seen = set()
+        while error is not None and id(error) not in seen:
+            if isinstance(error, cls):
+                return True
+            seen.add(id(error))
+            error = error.__cause__ or error.__context__
+        return False
+
+
 def describe_peer_timeouts(codes: list[int], ranks: list[int], budget_s: float) -> str:
     """The error for timeout words ``codes`` of the group members with global
     ranks ``ranks`` (0: that member's waits all completed)."""
