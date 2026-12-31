@@ -63,6 +63,7 @@ def rms_norm_gate(
     eps: float = 0.0,
     has_norm: bool = True,
     out: torch.Tensor | None = None,
+    gate_ready: bool = False,
 ) -> torch.Tensor:
     """``rms_norm(x) * weight * sigmoid(gate)``, per head, with all parts optional.
 
@@ -73,6 +74,9 @@ def rms_norm_gate(
     :param weight: ``[head_dim]`` effective weight (zero-centered gamma resolved
                    by the caller), same dtype as ``x``. Ignored when
                    ``has_norm`` is False.
+    :param gate_ready: when True under PDL, single-token CTAs load ``gate``
+                       before ``PDLWaitPrimary``; valid only when ``gate``'s
+                       producer is >=2 kernels back.
     """
     assert x.is_contiguous(), "x must be contiguous"
     assert x.shape[-1] % head_dim == 0
@@ -99,5 +103,5 @@ def rms_norm_gate(
         gate is not None,
         single_group,
     )
-    module.rms_norm_gate(x_rows, gate, weight, out_rows, float(eps))
+    module.rms_norm_gate(x_rows, gate, weight, out_rows, float(eps), bool(gate_ready))
     return out

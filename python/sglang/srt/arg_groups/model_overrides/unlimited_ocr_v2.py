@@ -11,7 +11,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.unlimited_ocr_v2 import UocrDocumentConfig
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.runtime_context import attn_dp_enabled_of
-from sglang.srt.utils.device import get_device_memory_capacity
+from sglang.srt.utils.device import get_device_memory_capacity, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +76,11 @@ def _unlimited_ocr_v2_overrides(server_args: Any, hf_config: Any) -> dict:
         "decode_attention_backend",
     ):
         current = getattr(cfg, field)
+        if is_npu() and current == "ascend":
+            # The NPU platform hook pins every model to "ascend"; DASH cannot
+            # use it, so take the field back instead of failing the launch.
+            overrides[field] = "unlimited_ocr_v2"
+            current = None
         if current not in (None, "unlimited_ocr_v2"):
             raise ValueError(
                 f"--{field.replace('_', '-')}={current!r} cannot serve "

@@ -16,8 +16,9 @@ from sglang.kernels.spec import KernelBackend
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_loader.loader import DefaultModelLoader
+from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.models import dflash
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel, get_spec
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=18, suite="base-a-test-cpu")
@@ -73,6 +74,33 @@ def _load_norm(norm):
     weight = torch.linspace(-0.4, 0.6, norm.weight.numel())
     loader = getattr(norm.weight, "weight_loader", dflash.default_weight_loader)
     loader(norm.weight, weight)
+
+
+@pytest.mark.parametrize(
+    "draft,prefill,expected",
+    [
+        ("trtllm_mha", "fa4", torch.float32),
+        (None, "trtllm_mha", torch.float32),
+        ("fa4", "trtllm_mha", torch.bfloat16),
+        (None, "fa3", torch.bfloat16),
+    ],
+)
+def test_attention_sink_dtype_and_checkpoint_shard(draft, prefill, expected):
+    config = _config(num_attention_heads=4, num_key_value_heads=2)
+    config.dflash_config["attention_sink_bias"] = True
+    with (
+        get_spec().override(speculative_draft_attention_backend=draft),
+        get_exec().kernel.override(prefill_attention_backend=prefill),
+        get_parallel().override(
+            tp_rank=1, tp_size=2, attn_tp_rank=1, attn_tp_size=2, moe_tp_size=2
+        ),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        sinks = dflash.DFlashAttention(config, layer_id=0).attention_sink_bias
+
+    source = torch.tensor([-2.5, 1.0, 0.375, -1.25], dtype=torch.bfloat16)
+    sinks.weight_loader(sinks, source)
+    torch.testing.assert_close(sinks, source[2:].to(expected), rtol=0, atol=0)
 
 
 def _reference_norm(x, norm, gemma):
@@ -152,7 +180,7 @@ def test_partial_rope_preserves_the_unrotated_half_of_each_head():
     torch.testing.assert_close(actual_k, _reference_partial_rope(k, positions))
 
 
-def test_gemma_attention_and_npu_context_preparation_share_correct_qk_math(monkeypatch):
+def test_gemma_attention_applies_correct_qk_math(monkeypatch):
     attention = dflash.DFlashAttention(_config(use_gemma_norm=True), layer_id=0)
     _load_norm(attention.q_norm)
     _load_norm(attention.k_norm)
@@ -169,10 +197,6 @@ def test_gemma_attention_and_npu_context_preparation_share_correct_qk_math(monke
     expected_k = _reference_partial_rope(
         _reference_norm(k, attention.k_norm, True), positions
     )
-    actual_q, actual_k, actual_v = attention.forward_prepare_npu(positions, hidden)
-    torch.testing.assert_close(actual_q, expected_q)
-    torch.testing.assert_close(actual_k, expected_k)
-    torch.testing.assert_close(actual_v, v)
     torch.testing.assert_close(
         attention.apply_k_norm(k), _reference_norm(k, attention.k_norm, True)
     )
@@ -187,29 +211,6 @@ def test_gemma_attention_and_npu_context_preparation_share_correct_qk_math(monke
 
     monkeypatch.setattr(attention.attn, "forward", capture_qkv)
     torch.testing.assert_close(attention(positions, hidden, None), expected_q)
-
-
-def test_npu_attention_projects_qkv_once_per_forward(monkeypatch):
-    """On NPU the draft attention must run a single QKV projection per call and
-    produce the same output as the default branch."""
-    attention = dflash.DFlashAttention(_config(use_gemma_norm=True), layer_id=0)
-    _load_norm(attention.q_norm)
-    _load_norm(attention.k_norm)
-    with torch.no_grad():
-        attention.qkv_proj.weight.copy_(torch.arange(128).reshape(16, 8) / 128)
-        attention.o_proj.weight.copy_(torch.eye(8))
-    hidden = torch.linspace(-1, 2, 16).reshape(2, 8)
-    positions = torch.tensor([1, 3])
-    monkeypatch.setattr(attention.attn, "forward", lambda q, k, v, forward_batch: q)
-    expected = attention(positions, hidden, None)
-
-    projections = []
-    attention.qkv_proj.register_forward_hook(
-        lambda module, args, output: projections.append(args[0])
-    )
-    monkeypatch.setattr(dflash, "_is_npu", True)
-    torch.testing.assert_close(attention(positions, hidden, None), expected)
-    assert len(projections) == 1
 
 
 def _serving_checkpoint(model, prefix=""):

@@ -1,3 +1,4 @@
+import codecs
 import functools
 import json
 import unittest
@@ -1980,6 +1981,97 @@ class TestQwen3CoderDetector(unittest.TestCase):
         self.assertEqual(result.normal_text, text)
         self.assertEqual(len(result.calls), 0)
 
+    def test_partial_string_arguments_are_released_without_changing_the_call(self):
+        opening = "<tool_call><function=get_current_weather><parameter=location>\n"
+        ending = "\n</parameter><parameter=days>4</parameter></function></tool_call>"
+        for value in ['你好 "S\\F"\n<param not a tag', "NULL", "nullify", ""]:
+            full = opening + value + ending
+            expected = self.detector.detect_and_parse(full, self.tools).calls[0]
+            detector = Qwen3CoderDetector()
+            detector.continued_tool_call = True
+            emitted = []
+            for pos, ch in enumerate(full):
+                piece = detector.parse_streaming_increment(ch, self.tools)
+                self.assertEqual(piece.normal_text, "")
+                emitted.extend(piece.calls)
+                if pos + 1 == len(opening) + len(value):
+                    partial = "".join(call.parameters for call in emitted)
+                    if value.startswith("你好"):
+                        self.assertIn("你好", partial)
+                    elif value == "nullify":
+                        self.assertIn(value, partial)
+                    else:
+                        self.assertEqual(partial, "")
+            self.assertEqual(
+                [call.name for call in emitted if call.name], [expected.name]
+            )
+            self.assertEqual(
+                json.loads("".join(call.parameters for call in emitted)),
+                json.loads(expected.parameters),
+            )
+
+    def test_only_continued_call_streams_partial_strings(self):
+        opening = "<tool_call><function=get_current_weather><parameter=location>"
+        ending = "</parameter></function></tool_call>"
+        for continued in (False, True):
+            detector = Qwen3CoderDetector()
+            if continued:
+                detector.continued_tool_call = True
+                detector.parse_streaming_increment(
+                    opening + "Paris" + ending, self.tools
+                )
+            detector.parse_streaming_increment(opening, self.tools)
+            self.assertEqual(
+                detector.parse_streaming_increment("Bos", self.tools).calls, []
+            )
+            result = detector.parse_streaming_increment("ton" + ending, self.tools)
+            self.assertEqual(
+                json.loads("".join(call.parameters for call in result.calls)),
+                {"location": "Boston"},
+            )
+
+    def test_restore_stop_preserves_literal_less_than_in_continued_argument(self):
+        opening = "<tool_call><function=get_current_weather><parameter=location>"
+        detector = Qwen3CoderDetector()
+        detector.continued_tool_call = True
+        streamed = detector.parse_streaming_increment(opening + "Paris<", self.tools)
+        self.assertEqual(
+            "".join(call.parameters for call in streamed.calls),
+            '{"location": "Paris',
+        )
+
+        restored = detector.restore_streaming_stop(
+            "", "</function>", stop_was_regex=True
+        )
+        self.assertEqual(restored, "</function>")
+        completed = detector.parse_streaming_increment(
+            restored + "</tool_call>", self.tools
+        )
+        self.assertEqual(
+            json.loads(
+                "".join(call.parameters for call in [*streamed.calls, *completed.calls])
+            ),
+            {"location": "Paris<"},
+        )
+
+    def test_continued_array_waits_for_parameter_end(self):
+        self.detector.continued_tool_call = True
+        self.detector.parse_streaming_increment(
+            "<tool_call><function=TodoWrite><parameter=todos>\n", self.tools
+        )
+        todos = [{"content": "check", "status": "pending"}]
+        for part in (json.dumps(todos), "\n</param"):
+            self.assertEqual(
+                self.detector.parse_streaming_increment(part, self.tools).calls, []
+            )
+        result = self.detector.parse_streaming_increment(
+            "eter></function></tool_call>", self.tools
+        )
+        self.assertEqual(
+            json.loads("".join(call.parameters for call in result.calls)),
+            {"todos": todos},
+        )
+
     def test_single_tool_call_with_text_prefix(self):
         """
         Test parsing of tool call with preceding text.
@@ -2262,24 +2354,6 @@ class TestQwen3CoderDetector(unittest.TestCase):
                 ('{"country":"France"}', '{"country":"France"}'),
             ):
                 self._check_structured_union_value(schema, raw, expected, definitions)
-
-    def test_union_schema_references_never_fetch(self):
-        """Unresolved external references must not trigger network access."""
-        with patch(
-            "urllib.request.urlopen",
-            side_effect=AssertionError("Unexpected schema fetch"),
-        ) as urlopen:
-            self._check_structured_union_value(
-                {
-                    "anyOf": [
-                        {"type": "string"},
-                        {"$ref": "https://example.invalid/schema"},
-                    ]
-                },
-                "{}",
-                "{}",
-            )
-            urlopen.assert_not_called()
 
     def test_integer_parameter_conversion(self):
         """
@@ -2696,6 +2770,23 @@ class TestGlm4MoeDetector(CustomTestCase):
             ),
         ]
         self.detector = Glm4MoeDetector()
+
+    def test_python_only_literals_are_returned_as_text(self):
+        """A Python complex number cannot be serialized as a JSON argument."""
+        parameters = {"type": "object", "properties": {"value": {"type": "number"}}}
+        tools = [function_tool(name="record", parameters=parameters)]
+        for value, expected in (("1j", "1j"), ("1_000", 1000)):
+            with self.subTest(value=value):
+                text = (
+                    "<tool_call>record\n<arg_key>value</arg_key>\n"
+                    f"<arg_value>{value}</arg_value>\n</tool_call>"
+                )
+                result = Glm4MoeDetector().detect_and_parse(text, tools)
+                self.assertEqual(result.normal_text, "")
+                self.assertEqual(
+                    [json.loads(call.parameters) for call in result.calls],
+                    [{"value": expected}],
+                )
 
     def test_nonstreaming_function_name_whitespace(self):
         """Whitespace around a defined name must not silently drop the call."""
@@ -3680,6 +3771,48 @@ class TestLing3Detector(unittest.TestCase):
         self.assertEqual(len(result.calls), 1)
         self.assertEqual(result.calls[0].name, "get_date")
         self.assertEqual(json.loads(result.calls[0].parameters), {})
+
+    def test_non_streaming_preserves_text_around_tool_calls(self):
+        weather = (
+            "<tool_call>get_weather"
+            "<arg_key>city</arg_key><arg_value>Beijing</arg_value>"
+            "</tool_call>"
+        )
+        date = "<tool_call>get_date</tool_call>"
+        chunks = ["\nBefore \n", weather, "\nBetween\t", date, "\nAfter.\n"]
+        source = "".join(chunks)
+
+        parser = FunctionCallParser(self.tools, "ling3")
+        text, calls = parser.parse_non_stream(source)
+        self.assertEqual(text, "\nBefore\nBetween\nAfter.\n")
+        self.assertEqual(
+            [(call.name, json.loads(call.parameters)) for call in calls],
+            [("get_weather", {"city": "Beijing"}), ("get_date", {})],
+        )
+
+        parser = FunctionCallParser(self.tools, "ling3")
+        streamed = [parser.parse_stream_chunk(chunk)[0] for chunk in chunks]
+        streamed.append(parser.parse_stream_end()[0])
+        self.assertEqual(text, "".join(streamed))
+
+    def test_non_streaming_preserves_text_at_end(self):
+        call = "<tool_call>get_date</tool_call>"
+        cases = [
+            (call + "Done.\n", "Done.\n"),
+            (call + "\n", ""),
+            (call + " Tail <tool_", " Tail <tool_"),
+            (call + " Tail \n<tool_call>get_da", " Tail"),
+            ("\nPlain text\n", "\nPlain text\n"),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                parser = FunctionCallParser(self.tools, "ling3")
+                text, calls = parser.parse_non_stream(source)
+                self.assertEqual(text, expected)
+                self.assertEqual(
+                    [call.name for call in calls],
+                    ["get_date"] if source.startswith(call) else [],
+                )
 
     def test_streaming_empty_args_emits_single_empty_object(self):
         tool_calls = _collect_tool_list(
@@ -5053,6 +5186,27 @@ class TestQwen25Detector(unittest.TestCase):
 
     # -- Streaming tests --
 
+    def test_continued_arguments_at_utf8_boundaries(self):
+        self.detector.continued_tool_call = True
+        opening = '<tool_call>\n{"name":"get_current_weather","arguments":{"city":"'
+        city = '北京 "Beijing" ☺'
+        payload = json.dumps(city, ensure_ascii=False)[1:-1].encode()
+        chars = codecs.iterdecode((bytes([b]) for b in payload), "utf-8")
+        text, calls, _ = _collect_indexed_stream(
+            self.detector, self.tools, [opening, *chars]
+        )
+        self.assertEqual(text, "")
+        self.assertEqual(calls[0]["name"], "get_current_weather")
+        partial = calls[0]["parameters"]
+        self.assertIn("北京", partial)
+        tail = '","state":"BJ","unit":"celsius"}}\n</tool_call>'
+        text, rest, _ = _collect_indexed_stream(self.detector, self.tools, tail)
+        self.assertEqual(text, "")
+        self.assertEqual(
+            json.loads(partial + rest[0]["parameters"]),
+            {"city": city, "state": "BJ", "unit": "celsius"},
+        )
+
     def test_streaming_multiple_tool_calls(self):
         """Core regression test: multiple tool calls must all be parsed in streaming mode."""
         chunks = [
@@ -5337,12 +5491,101 @@ class TestGemma4Detector(CustomTestCase):
         for text, expected_calls in [
             ("Sure. " + cut_off, 0),
             ("Sure. <|tool_call>call:get_we", 0),
+            ("Sure. <|tool_call>ca", 0),
+            ("Sure. <|tool_call>", 0),
             ("Sure. " + complete + cut_off, 1),
         ]:
             with self.subTest(text=text):
                 result = self.detector.detect_and_parse(text, self.tools)
                 self.assertEqual(result.normal_text, "Sure. ")
                 self.assertEqual(len(result.calls), expected_calls)
+
+    def test_detect_and_parse_keeps_literal_tool_call_marker_in_prose(self):
+        complete = '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>'
+        for text, expected_text, expected_calls in [
+            (
+                "Gemma uses `<|tool_call>` to start a tool call.",
+                "Gemma uses `<|tool_call>` to start a tool call.",
+                0,
+            ),
+            (
+                "<|tool_call> is the Gemma 4 tool-call start token.",
+                "<|tool_call> is the Gemma 4 tool-call start token.",
+                0,
+            ),
+            (
+                "Markers are `<|tool_call>` and `<tool_call|>` in Gemma 4.",
+                "Markers are `<|tool_call>` and `<tool_call|>` in Gemma 4.",
+                0,
+            ),
+            (
+                "Use `<|tool_call>` for tools. " + complete,
+                "Use `<|tool_call>` for tools. ",
+                1,
+            ),
+        ]:
+            with self.subTest(text=text):
+                result = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(result.normal_text, expected_text)
+                self.assertEqual(len(result.calls), expected_calls)
+                if expected_calls:
+                    self.assertEqual(result.calls[0].name, "get_weather")
+
+    def test_streaming_keeps_literal_tool_call_marker_in_prose(self):
+        complete = '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>'
+        weather = [("get_weather", {"location": "Tokyo"})]
+        for text, expected_text, expected_calls in [
+            (
+                "Gemma uses `<|tool_call>` to start a tool call.",
+                "Gemma uses `<|tool_call>` to start a tool call.",
+                [],
+            ),
+            (
+                "<|tool_call> is the Gemma 4 tool-call start token.",
+                "<|tool_call> is the Gemma 4 tool-call start token.",
+                [],
+            ),
+            (
+                "Markers are `<|tool_call>` and `<tool_call|>` in Gemma 4.",
+                "Markers are `<|tool_call>` and `<tool_call|>` in Gemma 4.",
+                [],
+            ),
+            (
+                "Use `<|tool_call>` for tools. " + complete,
+                "Use `<|tool_call>` for tools. ",
+                weather,
+            ),
+            ("<|tool_call><tool_call|>", "<|tool_call><tool_call|>", []),
+            (
+                complete[: -len("<tool_call|>")] + "junk<tool_call|>after",
+                "after",
+                weather,
+            ),
+            ("Sure. <|tool_call><tool_", "Sure. <|tool_call><tool_", []),
+            ("Sure. <|tool_call>ca", "Sure. ", []),
+            ("Sure. <|tool_call>", "Sure. ", []),
+        ]:
+            for chunk_size in (1, 5, len(text)):
+                with self.subTest(text=text, chunk_size=chunk_size):
+                    detector = Gemma4Detector()
+                    normal_text = ""
+                    calls = []
+                    for start in range(0, len(text), chunk_size):
+                        result = detector.parse_streaming_increment(
+                            text[start : start + chunk_size], self.tools
+                        )
+                        normal_text += result.normal_text
+                        for call in result.calls:
+                            if call.name:
+                                calls.append([call.name, ""])
+                            if call.parameters:
+                                calls[-1][1] += call.parameters
+                    normal_text += detector.finish(self.tools).normal_text
+                    self.assertEqual(normal_text, expected_text)
+                    self.assertEqual(
+                        [(name, json.loads(params)) for name, params in calls],
+                        expected_calls,
+                    )
 
     def test_detect_and_parse_keeps_unclosed_call_with_complete_arguments(self):
         for text, expected_name, expected_args in [

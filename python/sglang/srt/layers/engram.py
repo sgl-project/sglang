@@ -17,6 +17,7 @@ import mmap
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Protocol, Tuple
 
 import msgspec
@@ -53,7 +54,7 @@ from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.cuda_wrapper import (
     find_loaded_library,
 )
-from sglang.srt.distributed.parallel_state import inplace_all_reduce
+from sglang.srt.distributed.parallel_state import GroupCoordinator, inplace_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.layers.dp_attention import (
@@ -88,7 +89,12 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_serving,
 )
-from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils import (
+    is_cuda,
+    is_gfx95_supported,
+    is_hip,
+    log_info_on_rank0,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -327,7 +333,7 @@ class EngramHasher(nn.Module):
         )
         self.pad_row = num_req_slots
 
-    def history_row(self, ids: list[int]) -> list[int]:
+    def history_row(self, ids: list[int], req=None) -> list[int]:
         """Left-pad up to n - 1 predecessors into a history row. The hash reads every
         id at or above MM_PAD_SHIFT_VALUE as an image token, so multimodal pad ids
         clamp to it and fit the int32 history."""
@@ -690,7 +696,7 @@ def _in_checkpoint_mapping(t: torch.Tensor) -> bool:
     start = t.data_ptr()
     end = start + t.numel() * t.element_size()
     try:
-        with open("/proc/self/maps") as f:
+        with open("/proc/self/maps", errors="surrogateescape") as f:
             for line in f:
                 fields = line.rstrip("\n").split(None, 5)
                 lo, hi = (int(x, 16) for x in fields[0].split("-"))
@@ -723,6 +729,128 @@ def _unmap_pages(t: torch.Tensor) -> None:
     if hi > lo:
         _libc().madvise(
             ctypes.c_void_p(lo), ctypes.c_size_t(hi - lo), mmap.MADV_DONTNEED
+        )
+
+
+_PREAD_CHUNK_BYTES = 32 << 20
+_PREAD_THREADS = 8
+_MAPS_REGION = re.compile(
+    r"^([0-9a-f]+)-([0-9a-f]+) \S+ ([0-9a-f]+) ([0-9a-f]+):([0-9a-f]+) (\d+) +(.*)$"
+)
+_PAGEMAP_PRESENT, _PAGEMAP_SWAPPED, _PAGEMAP_FILE = 1 << 63, 1 << 62, 1 << 61
+
+
+def _pages_unwritten(lo: int, hi: int) -> bool:
+    """Whether no page of [lo, hi) in a private file mapping has been written:
+    a written page is copy-on-write anonymous memory (present without the
+    file-page bit, or swapped out)."""
+    page = mmap.PAGESIZE
+    first, last = lo // page, (hi - 1) // page
+    step = 1 << 20  # pages per read: 8 MiB of pagemap
+    with open("/proc/self/pagemap", "rb") as f:
+        for start in range(first, last + 1, step):
+            n = min(step, last + 1 - start)
+            f.seek(start * 8)
+            entries = np.frombuffer(f.read(n * 8), dtype=np.uint64)
+            if entries.size != n:
+                return False
+            anon = (entries & np.uint64(_PAGEMAP_PRESENT | _PAGEMAP_FILE)) == np.uint64(
+                _PAGEMAP_PRESENT
+            )
+            if anon.any() or (entries & np.uint64(_PAGEMAP_SWAPPED)).any():
+                return False
+    return True
+
+
+def _open_file_backing(t: torch.Tensor) -> Optional[tuple[int, int]]:
+    """(fd, byte offset) of the file whose mapping holds the contiguous CPU
+    tensor ``t`` unchanged, or None. The caller closes the fd.
+
+    safetensors' ``safe_open`` maps the whole file privately and slices its
+    tensors from that mapping, so the mapping names the exact file behind a
+    loaded weight. The path is opened once and the fd is checked with ``fstat``
+    against the mapping's device and inode, so reads through it come from the
+    mapped file even if another file is moved to the path. None when ``t`` is
+    not in a file mapping (a tensor update, a loader that read the file into
+    memory), when a page under ``t`` has been written (copy-on-write), or when
+    the path no longer names the mapped file."""
+    if t.device.type != "cpu" or not t.is_contiguous() or t.numel() == 0:
+        return None
+    lo = t.data_ptr()
+    hi = lo + t.numel() * t.element_size()
+    # [start, end, file offset, (dev major, dev minor), inode, path]
+    regions = []
+    try:
+        # Pathnames are bytes: surrogateescape keeps a non-UTF-8 one intact, and
+        # os.open encodes it back to the same bytes.
+        with open("/proc/self/maps", errors="surrogateescape") as f:
+            for line in f:
+                m = _MAPS_REGION.match(line.rstrip("\n"))
+                if m and int(m[1], 16) < hi and int(m[2], 16) > lo:
+                    dev = (int(m[4], 16), int(m[5], 16))
+                    regions.append(
+                        [
+                            int(m[1], 16),
+                            int(m[2], 16),
+                            int(m[3], 16),
+                            dev,
+                            int(m[6]),
+                            m[7],
+                        ]
+                    )
+    except OSError:
+        return None
+    if not regions or regions[0][0] > lo or regions[-1][1] < hi:
+        return None
+    first = regions[0]
+    for prev, cur in zip(regions, regions[1:]):
+        if cur[0] != prev[1] or cur[2] - prev[2] != cur[0] - prev[0]:
+            return None
+    if first[4] == 0 or any(r[3:6] != first[3:6] for r in regions):
+        return None
+    try:
+        fd = os.open(first[5], os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if (st.st_ino, os.major(st.st_dev), os.minor(st.st_dev)) == (
+            first[4],
+            *first[3],
+        ) and _pages_unwritten(lo, hi):
+            return fd, first[2] + (lo - first[0])
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
+def _pread_into(fd: int, offset: int, dst: torch.Tensor) -> None:
+    """Fill the contiguous host tensor ``dst`` from ``fd`` at ``offset`` with
+    parallel preadv, without faulting the file in through an mmap."""
+    view = memoryview(dst.view(-1).view(torch.uint8).numpy())
+
+    def read(start: int) -> None:
+        done, end = start, min(start + _PREAD_CHUNK_BYTES, len(view))
+        while done < end:
+            n = os.preadv(fd, [view[done:end]], offset + done)
+            if n == 0:
+                raise EOFError(f"short read at byte {offset + done}")
+            done += n
+
+    with ThreadPoolExecutor(_PREAD_THREADS) as pool:
+        list(pool.map(read, range(0, len(view), _PREAD_CHUNK_BYTES)))
+
+
+def _check_covers(fd: int, end: int, name: str) -> None:
+    """Raise if the file behind ``fd`` no longer reaches byte ``end``: its
+    mapping would then fault (SIGBUS) on the missing pages, so neither preadv
+    nor a copy from the mapping can load the rows."""
+    size = os.fstat(fd).st_size
+    if size < end:
+        raise RuntimeError(
+            f"engram {name}: the checkpoint file is {size} bytes, but these rows "
+            f"end at byte {end}. Was it truncated during the load?"
         )
 
 
@@ -1409,6 +1537,7 @@ class EngramEmbedding(nn.Module):
         layout: Optional[EngramLayout] = None,
     ):
         super().__init__()
+        self.layer_id = layer_id
         self.dim = dim
         mxfp4 = self.mxfp4 = weight_dtype == torch.uint8
         self.row_bytes = _table_row_bytes(dim, mxfp4)
@@ -1420,6 +1549,11 @@ class EngramEmbedding(nn.Module):
         # stages (enable_scheduler_staging asserts a host_table).
         self.staged_by_scheduler = False
         config = resolve_engram_config(len(column_bounds) - 1)
+        if config.lookup == EngramLookup.ALL_GATHER and mxfp4:
+            # The all-gather payload holds fp8 rows of dim bytes.
+            raise ValueError(
+                "--engram-config: lookup 'all_gather' needs FP8 Engram tables, not MXFP4."
+            )
         model_ops = _get_model_ops()
         if weight_dtype == torch.int8 and config.lookup == EngramLookup.PEER_READ:
             raise ValueError("INT8 Engram requires device-local table shards")
@@ -1507,14 +1641,31 @@ class EngramEmbedding(nn.Module):
                     self.rows,
                     dim // FP8_BLOCK_SIZE,
                     # INT8 lookup decodes E8M0 scales from the checkpoint bytes.
-                    dtype=torch.uint8
-                    if weight_dtype == torch.int8
-                    else torch.float8_e8m0fnu,
+                    dtype=(
+                        torch.uint8
+                        if weight_dtype == torch.int8
+                        else torch.float8_e8m0fnu
+                    ),
                 ),
                 requires_grad=False,
             )
         self.weight.weight_loader = self._load_rows
         self.scale.weight_loader = self._load_rows
+        # Needs whole hash columns per rank: the hash puts each column's ids in its
+        # own subtable, so a rank's share of every token's rows is its k columns.
+        self._all_gather_columns = (
+            self.lookup == EngramLookup.ALL_GATHER
+            and self.tp_size > 1
+            and self._cols_per_rank is not None
+            and self.peer is None
+            and self.host_table is None
+        )
+        if self._all_gather_columns:
+            log_info_on_rank0(
+                logger,
+                f"Engram layer {layer_id}: prefill all-gathers the fp8 rows of "
+                f"{self._cols_per_rank} hash columns per rank",
+            )
 
     def _init_host_table(
         self, num_embeddings: int, dim: int, layer_id: int, replication: str
@@ -1579,7 +1730,9 @@ class EngramEmbedding(nn.Module):
             f"{dst.dtype} {tuple(dst.shape)}; an MXFP4 table needs "
             "quantization_config.engram_embed_quant = 'mxfp4'"
         )
-        if self.host_table is None or not _in_checkpoint_mapping(src):
+        if self.host_table is not None and self._read_host_rows(param, src, dst):
+            pass
+        elif self.host_table is None or not _in_checkpoint_mapping(src):
             dst.copy_(src)
         else:
             # A rank reads a quarter of a ~100 GB checkpoint tensor; its pages would
@@ -1591,6 +1744,50 @@ class EngramEmbedding(nn.Module):
                 _unmap_pages(chunk)
         if self.host_table is not None:
             self.host_table.dirty = True
+
+    def _read_host_rows(
+        self, param: nn.Parameter, src: torch.Tensor, dst: torch.Tensor
+    ) -> bool:
+        """Fill this rank's rows of a host table (``dst``) from the file that
+        backs ``src``, its rows of the loaded weight, with preadv. Copying from
+        the safetensors mmap faults the file in one page at a time (about 20
+        minutes for two 94 GiB tables on a network filesystem). Returns False
+        when ``src`` isn't an unmodified file mapping whose bytes can be read as
+        they are, or when the read fails or ends early; the caller then copies
+        all of ``src``, including rows a failed read already wrote. Raises when
+        the file no longer covers the rows (truncated), before and after the
+        read, since a copy from the mapping would fault there."""
+        if src.dtype != dst.dtype or src.shape != dst.shape or not dst.is_contiguous():
+            return False
+        if dst.numel() == 0:
+            return True
+        found = _open_file_backing(src)
+        if found is None:
+            return False
+        fd, offset = found
+        kind = "weight" if param is self.weight else "scale"
+        name = f"layers.{self.layer_id}.engram.embed.{kind}"
+        end = offset + dst.nbytes
+        start = time.perf_counter()
+        try:
+            _check_covers(fd, end, name)
+            try:
+                _pread_into(fd, offset, dst)
+            except (OSError, EOFError) as e:
+                _check_covers(fd, end, name)
+                logger.warning(
+                    "engram %s: preadv failed (%s), copying instead", name, e
+                )
+                return False
+        finally:
+            os.close(fd)
+        logger.info(
+            "engram %s: %.1f GiB read in %.1f s",
+            name,
+            dst.nbytes / 2**30,
+            time.perf_counter() - start,
+        )
+        return True
 
     def finish_load(self, label: str):
         """Collective in the shared layout and with peer shards: every rank calls
@@ -1642,11 +1839,66 @@ class EngramEmbedding(nn.Module):
                 (parallel.attn_cp_size * local_rows, *indices.shape[1:])
             )
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
+            if self._cp_all_to_all_enabled(forward_batch):
+                out = self._all_to_all_lookup(
+                    all_indices,
+                    [local_rows] * parallel.attn_cp_size,
+                    parallel.attn_cp_group,
+                    parallel.attn_cp_rank,
+                )
+                # The old SUM adds +0 from unowned shards, normalizing -0.
+                out.add_(0)
+                return out.view(*indices.shape, self.dim)
             start = parallel.attn_cp_rank * local_rows
             return self._lookup(all_indices)[start : start + local_rows]
         if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
             return self._dp_sharded_lookup(indices, forward_batch)
+        if (
+            self._all_gather_columns
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            return self._all_gather_lookup(indices)
         return self._lookup(indices)
+
+    def _cp_all_to_all_enabled(self, batch: Optional[ForwardBatch]) -> bool:
+        """Uniform, unpadded eager CP whose rank order matches the table shards.
+
+        CP pads hash rows with zeros rather than valid per-column IDs. Keep those
+        batches on the original lookup, using metadata shared by every CP rank.
+        """
+        parallel = get_parallel()
+        if (
+            self.lookup != EngramLookup.ALL_TO_ALL
+            or _is_hip
+            or self.host_table is None
+            or self._shared
+            or self._cols_per_rank is None
+            or parallel.attn_cp_size != self.tp_size
+            or parallel.attn_cp_group.ranks != parallel.tp_group.ranks
+            or batch is None
+            or not batch.forward_mode.is_extend_without_speculative()
+            or batch.attn_cp_metadata is None
+            or batch.extend_seq_lens_cpu is None
+            or is_in_breakable_cuda_graph()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        metadata = batch.attn_cp_metadata
+        counts = metadata.per_rank_actual_token
+        padded = metadata.max_rank_len
+        return (
+            counts is not None
+            and padded is not None
+            and len(counts) == self.tp_size
+            and len(padded) == self.tp_size
+            # Small CP batches are launch-bound; retain the cheaper reduction.
+            and counts[0] >= 64
+            and all(n == counts[0] for n in counts)
+            and list(padded) == list(counts)
+            and sum(counts) == metadata.total_seq_lens
+            and sum(batch.extend_seq_lens_cpu) == metadata.total_seq_lens
+        )
 
     def dequant_staged(
         self,
@@ -1696,6 +1948,59 @@ class EngramEmbedding(nn.Module):
             )
             return values
         return tensor_model_parallel_all_reduce(values)
+
+    def _all_gather_lookup(self, indices: torch.Tensor) -> torch.Tensor:
+        # Every rank all-gathers its own columns' stored fp8 rows and scales, then
+        # dequantizes all of them with the all-reduce lookup's kernel: bitwise the same.
+        # Prefill CUDA graphs capture it, so it reads no device value on the host.
+        if indices.shape[0] == 0:
+            return self.new_rows(indices)
+        parallel = get_parallel()
+        k, world, num_tokens = self._cols_per_rank, self.tp_size, indices.shape[0]
+        n, scale_dim = num_tokens * k, self.dim // FP8_BLOCK_SIZE
+        # A rank's payload: its n fp8 rows, then their scales padded to whole rows.
+        span = n + (n * scale_dim + self.dim - 1) // self.dim
+        start = parallel.tp_rank * k
+        # The hash keeps every id in its own column's rows (compute_engram_hash_ids),
+        # so these ids lie in this rank's shard.
+        local = indices.flatten(1)[:, start : start + k].reshape(-1) - self.row_start
+        payload = torch.empty(
+            (span, self.dim), dtype=torch.uint8, device=indices.device
+        )
+        torch.index_select(self.weight.view(torch.uint8), 0, local, out=payload[:n])
+        torch.index_select(
+            self.scale.view(torch.uint8),
+            0,
+            local,
+            out=payload[n:].view(-1)[: n * scale_dim].view(n, scale_dim),
+        )
+        gathered = payload.new_empty((world * span, self.dim))
+        parallel.tp_group.all_gather_into_tensor(gathered, payload)
+        # The kernel reads a row's scales at the row's own index: lay the ranks'
+        # scales out like their rows.
+        scales = payload.new_empty((world, span, scale_dim))
+        scales[:, :n] = gathered.view(world, -1)[
+            :, n * self.dim : n * (self.dim + scale_dim)
+        ].view(world, n, scale_dim)
+        # [source rank, token, its columns] -> [token, columns in rank order]
+        arange = functools.partial(
+            torch.arange, dtype=torch.int32, device=indices.device
+        )
+        ids = (
+            arange(world).view(1, -1, 1) * span
+            + arange(num_tokens).view(-1, 1, 1) * k
+            + arange(k)
+        ).flatten()
+        out = self.new_rows(indices)
+        engram_gather(
+            weight_ptr=gathered.data_ptr(),
+            scale_ptr=scales.data_ptr(),
+            ids=ids,
+            out=out.view(-1, self.dim),
+            dim=self.dim,
+            block_size=FP8_BLOCK_SIZE,
+        )
+        return out
 
     def new_rows(self, indices: torch.Tensor) -> torch.Tensor:
         """An uninitialized output for the rows of ``indices``."""
@@ -1791,13 +2096,25 @@ class EngramEmbedding(nn.Module):
     def _dp_all_to_all_lookup(
         self, ids: torch.Tensor, sizes: list[int]
     ) -> torch.Tensor:
+        parallel = get_parallel()
+        return self._all_to_all_lookup(
+            ids, sizes, parallel.tp_group, parallel.attn_dp_rank
+        )
+
+    def _all_to_all_lookup(
+        self,
+        ids: torch.Tensor,
+        sizes: list[int],
+        group: GroupCoordinator,
+        rank: int,
+    ) -> torch.Tensor:
         """Look up this rank's own hash columns for every token, then send each rank
         its part, 1/tp of the bytes a reduce-scatter moves. Hash ids are [token,
-        n-gram size, head], so the columns are in that order."""
-        parallel = get_parallel()
-        group = parallel.tp_group
-        k, n = self._cols_per_rank, sizes[parallel.attn_dp_rank]
-        start = parallel.tp_rank * k
+        n-gram size, head], so the columns are in that order. ``sizes`` and
+        ``rank`` describe token ownership in group order; that order must also
+        match the TP column shards established by the checkpoint loader."""
+        k, n = self._cols_per_rank, sizes[rank]
+        start = group.rank_in_group * k
         own = ids.flatten(1)[:, start : start + k].contiguous()
         values = self._owned_rows(own).view(own.shape[0], -1)
         recv = values.new_empty((self.tp_size * n, values.shape[1]))
@@ -1832,7 +2149,10 @@ class EngramEmbedding(nn.Module):
         n = indices.shape[0]
         if padding.is_max_len():
             # Every rank holds n padded rows, so the counts survive a graph capture.
-            full = get_global_dp_buffer_len() == self.tp_size * n
+            # global_dp_buffer_len can be None when MLP/attn TP gather is disabled
+            # (e.g. DeepEP + --enable-dp-lm-head).
+            global_len = get_global_dp_buffer_len()
+            full = global_len is None or global_len == self.tp_size * n
             return [n] * self.tp_size if full else None
         if torch.cuda.is_current_stream_capturing():
             return None
@@ -1850,6 +2170,15 @@ class EngramEmbedding(nn.Module):
     ) -> torch.Tensor:
         """Look up every DP rank's indices in the global DP buffer and reduce them."""
         rows = get_global_dp_buffer_len()
+        if rows is None:
+            padding = forward_batch.dp_padding_mode
+            if padding is not None and padding.is_max_len():
+                rows = get_parallel().attn_dp_size * indices.shape[0]
+            else:
+                raise RuntimeError(
+                    "Engram DP global-buffer lookup requires global_dp_buffer_len "
+                    "when dp_padding_mode is not MAX_LEN."
+                )
         ids_global = torch.empty(
             (rows, *indices.shape[1:]), dtype=indices.dtype, device=indices.device
         )

@@ -19,8 +19,8 @@
 //! mark gets its own error, a 429 (a router need not count a 429 toward
 //! ejecting an engine), counted as
 //! `sglang:frontend_queue_full_total{stage="mm_family"}`; a full queue's
-//! refusal stays the 503 `QueueFull(Mm)`. Outputs are unchanged: only the
-//! choice of which requests are refused changes.
+//! refusal stays `QueueFull(Mm)` (503 unless `SGLANG_MM_QUEUE_FULL_SHED` is on).
+//! Family admission only changes which requests are refused.
 //!
 //! Media identity is a 64-bit SipHash of the request's media sources under a
 //! random per-process key: each source whole up to 8 KiB, a longer one
