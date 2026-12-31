@@ -3274,21 +3274,28 @@ class TestGlm47MoeDetector(unittest.TestCase):
 
     def test_closed_call_with_unfinished_value(self):
         """A tool call cannot succeed with a value still open at natural stop."""
-        text = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>London"
         stop = {"type": "stop"}
-        parser = FunctionCallParser(self.tools, "glm47")
-        parser.parse_non_stream(text + "</tool_call>")
-        with self.assertRaises(ToolCallParseError) as buffered:
-            parser.raise_for_unparsed_call(stop)
-        self.assertEqual(buffered.exception.error_type, "malformed_tool_call")
-
-        parser = FunctionCallParser(self.tools, "glm47")
-        parser.parse_stream_chunk(text)
-        with self.assertRaises(ToolCallParseError) as streamed:
-            parser.parse_stream_segments(
-                "</tool_call>", finished=True, finish_reason=stop
+        for name in ("glm", "ling3", "glm47", "flint"):
+            separator = "\n" if name == "glm" else ""
+            text = (
+                f"<tool_call>get_weather{separator}"
+                "<arg_key>city</arg_key><arg_value>London"
             )
-        self.assertEqual(streamed.exception.error_type, "malformed_tool_call")
+            with self.subTest(parser=name, stream=False):
+                parser = FunctionCallParser(self.tools, name)
+                parser.parse_non_stream(text + "</tool_call>")
+                with self.assertRaises(ToolCallParseError) as buffered:
+                    parser.raise_for_unparsed_call(stop)
+                self.assertEqual(buffered.exception.error_type, "malformed_tool_call")
+
+            with self.subTest(parser=name, stream=True):
+                parser = FunctionCallParser(self.tools, name)
+                parser.parse_stream_chunk(text)
+                with self.assertRaises(ToolCallParseError) as streamed:
+                    parser.parse_stream_segments(
+                        "</tool_call>", finished=True, finish_reason=stop
+                    )
+                self.assertEqual(streamed.exception.error_type, "malformed_tool_call")
 
     def test_partial_tool_call(self):
         """Test parsing a partial tool call that spans multiple chunks."""

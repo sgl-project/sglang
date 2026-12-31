@@ -1297,6 +1297,52 @@ class TestPrepareServerArgs(CustomTestCase):
                 False,
             )
 
+    def test_flashinfer_cutlass_accepts_fp8_only_with_hybrid_nvfp4_moe(self):
+        def resolve(quantization, nvfp4_moe_meta, device="cuda"):
+            args = ServerArgs(
+                model_path="dummy",
+                device=device,
+                quantization=quantization,
+                moe_runner_backend="flashinfer_cutlass",
+            )
+            args._model_config = SimpleNamespace(nvfp4_moe_meta=nvfp4_moe_meta)
+            handle_missing_default_values(args)
+            handle_moe_kernel_config(args)
+
+        meta = {"group_size": 16}
+        for arch in ("sm90", "sm110", "sm120"):
+            with (
+                self.subTest(arch=arch),
+                override_platform(
+                    is_cuda=True,
+                    is_sm90=arch == "sm90",
+                    is_sm100=False,
+                    is_sm110=arch == "sm110",
+                    is_sm120=arch == "sm120",
+                ),
+            ):
+                resolve("fp8", meta)
+                with self.assertRaisesRegex(
+                    AssertionError, "Invalid quantization 'fp8'"
+                ):
+                    resolve("fp8", None)
+                with self.assertRaisesRegex(
+                    AssertionError, "Invalid quantization 'awq'"
+                ):
+                    resolve("awq", meta)
+
+        for arch in ("sm100", "hip", "cpu"):
+            with (
+                self.subTest(arch=arch),
+                override_platform(
+                    is_cuda=arch != "hip",
+                    is_sm100=arch == "sm100",
+                    is_hip=arch == "hip",
+                ),
+                self.assertRaisesRegex(AssertionError, "Invalid quantization 'fp8'"),
+            ):
+                resolve("fp8", meta, device="cpu" if arch == "cpu" else "cuda")
+
     def test_draft_moe_runner_backend_explicitness(self):
         # The draft's NVFP4 MoE layers take their own answer from the draft's
         # resolved MoE choices: a draft backend the user passed is
@@ -3443,6 +3489,31 @@ class TestSSLArgs(unittest.TestCase):
 
 
 class TestHiCacheArgs(CustomTestCase):
+    def test_mamba_size_requires_a_separate_host_state_pool(self):
+        for size, enabled, unified, message in (
+            (0, True, False, "positive"),
+            (-1, True, False, "positive"),
+            (30, False, False, "--enable-hierarchical-cache"),
+            (30, True, True, "--enable-unified-memory"),
+        ):
+            with (
+                self.subTest(message=message, size=size),
+                self.assertRaisesRegex(ValueError, f"--hicache-mamba-size.*{message}"),
+            ):
+                self._make_args(
+                    hicache_mamba_size=size,
+                    enable_hierarchical_cache=enabled,
+                    enable_unified_memory=unified,
+                )
+
+        args = self._make_args(enable_hierarchical_cache=True, hicache_mamba_size=30)
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=None, get_text_config=lambda: None),
+            linear_attn_registry_result=None,
+        )
+        with self.assertRaisesRegex(ValueError, "--hicache-mamba-size.*Mamba state"):
+            handle_hicache(args)
+
     def test_host_receive_speculative_uses_shared_retraction_pool(self):
         """Speculation must still resolve host receive to the shared host pool."""
         for algorithm, threshold in (

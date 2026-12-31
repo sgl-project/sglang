@@ -153,6 +153,48 @@ def test_varlen_multiple_segments():
         assert relative_rms < 0.08, (start, stop, relative_rms)
 
 
+def test_packed_qkv_matches_contiguous(monkeypatch):
+    """Ulysses-packed [S, H, 3*D] QKV views must run fp8_fa_sm120 bit-identically without fallback."""
+    from sglang.kernels.ops.attention.fp8_fa_sm120.plan import validate_inputs
+
+    ours, _ = _make_impls()
+    monkeypatch.setattr(ours, "_report_fallback", pytest.fail)
+    used, total = 5980, 6016
+    packed = torch.randn(
+        (total, HEADS, 3 * HEAD_DIM),
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=torch.Generator(device="cuda").manual_seed(0),
+    )
+    q, k, v = packed.split(HEAD_DIM, dim=-1)
+    qc, kc, vc = (tensor.contiguous() for tensor in (q, k, v))
+    cu_seqlens = torch.tensor([0, used, total], device="cuda", dtype=torch.int32)
+
+    packed_out = ours.forward_varlen(
+        q,
+        k,
+        v,
+        cu_seqlens=cu_seqlens,
+        max_seqlen=used,
+        cu_seqlens_host=(0, used, total),
+    )
+    contig_out = ours.forward_varlen(
+        qc,
+        kc,
+        vc,
+        cu_seqlens=cu_seqlens,
+        max_seqlen=used,
+        cu_seqlens_host=(0, used, total),
+    )
+    assert torch.equal(packed_out.view(torch.int16), contig_out.view(torch.int16))
+
+    bad_q, bad_k = torch.empty(
+        (16, HEADS, 2 * HEAD_DIM), device="cuda", dtype=torch.bfloat16
+    ).split(HEAD_DIM, dim=-1)
+    with pytest.raises(ValueError):
+        validate_inputs(bad_q, bad_k, bad_q, SOFTMAX_SCALE)
+
+
 def test_distinct_shapes_release_memory():
     """A call must not retain GPU buffers keyed by shape: each distinct sequence length
     used to keep its FP8/output buffers and the last Q/K/V alive, ~2.2 GiB at H3 size."""

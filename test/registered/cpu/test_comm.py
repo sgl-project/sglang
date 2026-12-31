@@ -58,6 +58,35 @@ def all_reduce_fn(rank, world_size):
         torch.testing.assert_close(tensor, tensor_shm)
 
 
+def all_reduce_multi_shape_fn(rank, world_size):
+    op = dist.ReduceOp.SUM
+    # Cover small (<=1 KiB), odd-tail, multi-threaded symmetric (<256 KiB), and distributed (>=256 KiB).
+    shapes = [(2, 10), (3, 1027), (3, 5120), (128, 2048)]
+    for dtype in [torch.float32, torch.bfloat16, torch.float16]:
+        for shape in shapes:
+            for round_idx in range(5):
+                torch.manual_seed(1000 * round_idx + rank)
+                tensor = torch.randn(shape, dtype=dtype)
+                ref_fp32 = tensor.clone().float()
+                dist.all_reduce(ref_fp32, op=op)
+                ref = ref_fp32.to(dtype)
+
+                tensor_shm = tensor.clone()
+                torch.ops.sgl_kernel.shm_allreduce(tensor_shm, op)
+
+                atol = 1e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-4
+                rtol = 1e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-4
+                torch.testing.assert_close(tensor_shm, ref, atol=atol, rtol=rtol)
+
+                # Every rank must finish with bit-identical bytes.
+                gathered = [torch.empty_like(tensor_shm) for _ in range(world_size)]
+                dist.all_gather(gathered, tensor_shm)
+                for r in range(1, world_size):
+                    assert torch.equal(gathered[0], gathered[r]), (
+                        f"Rank mismatch for dtype={dtype}, shape={shape}, round={round_idx}"
+                    )
+
+
 def shared_memory_cleanup_fn(rank, world_size):
     dist.barrier()
     path = Path(
@@ -251,6 +280,11 @@ class TestComm(CustomTestCase):
 
     def test_all_reduce(self):
         self._spawn_and_check(all_reduce_fn, init_legacy_shm=True)
+
+    def test_all_reduce_world_size_4(self):
+        self._spawn_and_check(
+            all_reduce_multi_shape_fn, world_size=4, init_legacy_shm=True
+        )
 
     def test_shared_memory_cleanup(self):
         """Initialized CPU collectives must not leave named shared memory."""
