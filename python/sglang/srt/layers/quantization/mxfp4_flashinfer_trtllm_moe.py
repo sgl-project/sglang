@@ -134,11 +134,10 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         self._fp8 = fp8_method
         self.prefix = prefix
         self._bypassed_routing_method = None
-        # precision=fp8 is an SM90 knob (Humming W4A8); this SM100 trtllm path
-        # already runs MXFP8 activations, so the flag is inert here rather than
-        # an error -- one config can move across hardware.
+        # SM100 already uses MXFP8 activations by default.
+        precision = get_exec().moe.flashinfer_mxfp4_moe_precision
         self.flashinfer_mxfp4_moe_precision = (
-            get_exec().moe.flashinfer_mxfp4_moe_precision
+            "default" if precision == "fp8" else precision
         )
 
     def create_moe_runner(self, layer, moe_runner_config):

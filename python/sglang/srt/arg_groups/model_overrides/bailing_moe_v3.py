@@ -11,6 +11,7 @@ from sglang.srt.arg_groups.model_override_base import (
     require_static_dspark_ragged_verify,
     resolving_view,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
         or cfg.device != "cuda"
         or cfg.moe_a2a_backend not in (None, "none")
         or get_platform().is_hip
+        or envs.SGLANG_DSV4_FP4_DEQUANT.get()
     ):
         return overrides
     if not (
