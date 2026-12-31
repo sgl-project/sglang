@@ -3,6 +3,7 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice as _extra_libdevice
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 
@@ -111,7 +112,7 @@ def _clamped_relu2_kernel(
     offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_elements
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    clamped = clamp_limit * tl.extra.cuda.libdevice.tanh(x * inv_clamp_limit)
+    clamped = clamp_limit * _extra_libdevice.tanh(x * inv_clamp_limit)
     relu = tl.maximum(
         0.0, clamped.to(x_ptr.dtype.element_ty).to(tl.float32), tl.PropagateNan.ALL
     )

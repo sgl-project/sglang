@@ -22,10 +22,8 @@ def _rmsnorm_store_row(
     w = tl.load(norm_weight_ptr + cols, mask=mask, other=0.0)
     # Match eager path: wide-residual read casts to norm dtype before RMSNorm.
     x = tl.where(mask, mix.to(w.dtype).to(tl.float32), 0.0)
-    var = tl.extra.cuda.libdevice.div_rn(
-        tl.sum(x * x, axis=0), tl.full([], HIDDEN_SIZE, tl.float32)
-    )
-    out = (x * tl.extra.cuda.libdevice.rsqrt(var + eps) * w.to(tl.float32)).to(w.dtype)
+    var = tl.div_rn(tl.sum(x * x, axis=0), tl.full([], HIDDEN_SIZE, tl.float32))
+    out = (x * tl.rsqrt(var + eps) * w.to(tl.float32)).to(w.dtype)
     tl.store(out_ptr + row * out_row_stride + cols, out, mask=mask)
 
 
@@ -40,10 +38,8 @@ def _normalize_tiles(
     BLOCK: tl.constexpr,
     TILES: tl.constexpr,
 ):
-    var = tl.extra.cuda.libdevice.div_rn(
-        tl.sum(squares, axis=0), tl.full([], HIDDEN, tl.float32)
-    )
-    rstd = tl.extra.cuda.libdevice.rsqrt(var + eps)
+    var = tl.div_rn(tl.sum(squares, axis=0), tl.full([], HIDDEN, tl.float32))
+    rstd = tl.rsqrt(var + eps)
     for tile in tl.static_range(TILES):
         cols = tile * BLOCK + offsets
         value = tl.load(out + cols).to(tl.float32)

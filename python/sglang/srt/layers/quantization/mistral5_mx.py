@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 import torch
 from torch.nn import Module, Parameter
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
@@ -44,6 +45,9 @@ class Mistral5MxConfig(QuantizationConfig):
     def __init__(self, mxfp8_modules: List[str]) -> None:
         super().__init__()
         self.mxfp8_modules = frozenset(mxfp8_modules)
+        # The checkpoint stores the trunk in BF16 + block-32 scales; skipping
+        # MXFP8 keeps the BF16 weights for platforms without FP8 GEMM.
+        self.dense_bf16 = envs.SGLANG_MISTRAL5_NANO_DENSE_BF16.get()
         self.mxfp8_config = Fp8Config(
             is_checkpoint_fp8_serialized=True, use_mxfp8=True, scale_fmt="ue8m0"
         )
@@ -68,7 +72,8 @@ class Mistral5MxConfig(QuantizationConfig):
     def from_config(cls, config: Dict[str, Any]) -> Mistral5MxConfig:
         return cls(mxfp8_modules=config.get("mxfp8_modules", []))
 
-    def is_mxfp8_module(self, prefix: str) -> bool:
+    def is_native_mxfp8_module(self, prefix: str) -> bool:
+        """Whether the checkpoint stores this module's block-32 qscale."""
         if prefix in self.mxfp8_modules:
             return True
         # q/k/v are listed one by one and quantized together.
@@ -76,6 +81,11 @@ class Mistral5MxConfig(QuantizationConfig):
         return leaf == "qkv_proj" and any(
             f"{parent}.{name}" in self.mxfp8_modules for name in _FUSED_QKV
         )
+
+    def is_mxfp8_module(self, prefix: str) -> bool:
+        if self.dense_bf16:
+            return False
+        return self.is_native_mxfp8_module(prefix)
 
     @staticmethod
     def use_marlin() -> bool:
@@ -90,15 +100,23 @@ class Mistral5MxConfig(QuantizationConfig):
         if isinstance(layer, LinearBase):
             if self.is_mxfp8_module(prefix):
                 return Fp8LinearMethod(self.mxfp8_config)
+            if prefix != "lm_head":
+                from sglang.srt.layers.quantization.mistral5_fp8w import (
+                    Mistral5Fp8wLinearMethod,
+                    fp8w_enabled,
+                )
+
+                if fp8w_enabled():
+                    return Mistral5Fp8wLinearMethod(prefix)
             return UnquantizedLinearMethod()
         if isinstance(layer, FusedMoE):
-            if not (
-                get_moe_runner_backend().is_flashinfer_cutedsl() or self.use_marlin()
-            ):
-                raise NotImplementedError(
-                    "Mistral 5 MXFP4 experts require flashinfer_cutedsl or marlin on SM12x."
-                )
-            return Mistral5Mxfp4MoEMethod(prefix)
+            if get_moe_runner_backend().is_flashinfer_cutedsl() or self.use_marlin():
+                return Mistral5Mxfp4MoEMethod(prefix)
+            from sglang.srt.layers.quantization.mistral5_mx_triton import (
+                Mistral5Mxfp4TritonMoEMethod,
+            )
+
+            return Mistral5Mxfp4TritonMoEMethod(prefix)
         return None
 
     def get_scaled_act_names(self) -> List[str]:

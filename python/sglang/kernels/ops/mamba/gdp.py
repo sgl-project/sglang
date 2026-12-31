@@ -3,6 +3,7 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice as _extra_libdevice
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 
@@ -66,7 +67,7 @@ def _fused_gdp_decode_prep_kernel(
             # Cake decode applies L2 normalization and both gates internally.
             if PREFILL:
                 x = a.to(tl.float32) + tl.load(Dt + h, h < H, 0.0).to(tl.float32)
-                softplus = tl.maximum(x, 0.0) + tl.extra.cuda.libdevice.log1p(
+                softplus = tl.maximum(x, 0.0) + _extra_libdevice.log1p(
                     tl.exp(-tl.abs(x))
                 )
                 decay = tl.exp(
