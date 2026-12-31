@@ -1048,7 +1048,7 @@ test("MAGI-2 Ring x Ulysses enforces intra-node EP 4/8 residency and runtime con
   assert.equal(mi355xU4R2.builder.verification.serve, "offline");
   assert.equal(mi355xU4R2.builder.verification.request, "offline");
 
-  // Multi-node 2x8 MI355X BF16 dense (U8xR2) emits multi-node flags, --encoder-parallel fold, and verified serve badge.
+  // Multi-node 2x8 MI355X (U8xR2) emits multi-node flags, --encoder-parallel fold, and exact HTTP-verified coverage across BF16 / FP8 / A8W4.
   const mi355x16 = resolve(magi, {
     hw: "mi355x",
     nodes: 2,
@@ -1066,7 +1066,55 @@ test("MAGI-2 Ring x Ulysses enforces intra-node EP 4/8 residency and runtime con
   assert.ok(mi355x16.flags.includes("--encoder-parallel fold"));
   assert.ok(mi355x16.env.includes("SGLANG_ROCM_MHA_V4=1"));
   assert.equal(mi355x16.builder.verification.serve, "verified");
-  assert.equal(mi355x16.builder.verification.request, "offline");
+  assert.equal(mi355x16.builder.verification.request, "verified");
+
+  for (const [profile, verifiedPairs, unverifiedPairs] of [
+    [
+      "dense",
+      [["smoke", "off"], ["low", "off"], ["full", "off"], ["long", "off"]],
+      [["full", "s5"], ["low", "s5"]],
+    ],
+    [
+      "fp8_dense",
+      [["smoke", "off"], ["low", "off"], ["low", "s5"], ["full", "off"], ["full", "s5"]],
+      [["smoke", "s5"], ["long", "off"], ["long", "s5"]],
+    ],
+    [
+      "a8w4",
+      [["smoke", "off"], ["low", "s5"], ["full", "off"], ["full", "s5"], ["long", "off"]],
+      [["low", "off"], ["smoke", "s5"], ["long", "s5"]],
+    ],
+  ]) {
+    for (const [clip, cache] of verifiedPairs) {
+      const res = resolve(magi, { hw: "mi355x", nodes: 2, gpus_per_node: 8, checkpoint: "official", profile, clip, cache });
+      assert.deepEqual(res.builder.errors, [], `${profile} ${clip} ${cache}`);
+      assert.equal(res.builder.verification.serve, "verified", `${profile} ${clip} ${cache} serve`);
+      assert.equal(res.builder.verification.request, "verified", `${profile} ${clip} ${cache} request`);
+      assert.ok(!res.builder.warnings.some((w) => w.includes("development weights")), `${profile} no dev-weight warning`);
+    }
+    for (const [clip, cache] of unverifiedPairs) {
+      const res = resolve(magi, { hw: "mi355x", nodes: 2, gpus_per_node: 8, checkpoint: "official", profile, clip, cache });
+      assert.deepEqual(res.builder.errors, [], `${profile} ${clip} ${cache}`);
+      assert.equal(res.builder.verification.serve, "verified", `${profile} ${clip} ${cache} serve`);
+      assert.equal(res.builder.verification.request, "unverified", `${profile} ${clip} ${cache} unverified request`);
+    }
+    // Reference-input mode remains unverified on 2x8 MI355X.
+    const refsRes = resolve(magi, { hw: "mi355x", nodes: 2, gpus_per_node: 8, checkpoint: "official", profile, mode: "refs", clip: "full", cache: "off" });
+    assert.equal(refsRes.builder.verification.request, "unverified", `${profile} refs unverified`);
+  }
+
+  // Ring > 1 + Cache-DiT s5 request payload must NOT emit audio_never_skip: true (runtime rejects it).
+  const ringS5Payload = body(magi, {
+    hw: "mi355x",
+    nodes: 2,
+    gpus_per_node: 8,
+    checkpoint: "official",
+    profile: "fp8_dense",
+    clip: "full",
+    cache: "s5",
+  });
+  assert.deepEqual(ringS5Payload.cache_dit_params, { scm_preset: "magi2_s5" });
+  assert.equal("audio_never_skip" in ringS5Payload.cache_dit_params, false);
 
   // Multi-node 2x4 B300 / B200 BF16 dense emit 30 / 18 strided offload layers and remain unverified.
   for (const [hw, layers] of [["b300", "30"], ["b200", "18"]]) {

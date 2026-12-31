@@ -58,6 +58,17 @@ QWEN_VIDEO_PREPROCESS_CONFIG_KEYS = frozenset(
 )
 
 
+def qwen_video_frame_timestamps(*, frame_indices, fps, temporal_patch_size):
+    """seconds per temporal patch: mean of its first and last frame"""
+    indices = list(frame_indices)
+    indices += [indices[-1]] * (-len(indices) % temporal_patch_size)
+    timestamps = [index / fps for index in indices]
+    return [
+        (timestamps[start] + timestamps[start + temporal_patch_size - 1]) / 2
+        for start in range(0, len(timestamps), temporal_patch_size)
+    ]
+
+
 def is_qwen4_vl_processor(processor) -> bool:
     return type(processor).__name__ == "Qwen4VLProcessor"
 
