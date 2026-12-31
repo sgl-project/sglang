@@ -85,6 +85,11 @@ def _finalize_ids(moe, ids, valid, dispatch_info):
     # expert rebalancing cannot move every rank's padding to the same peer.
     if valid is not None:
         dispatcher = moe.experts.dispatcher
+        # Only defer to dispatchers that assign physical IDs in CANN input prep.
+        if dispatcher.fused_experts is None and getattr(
+            dispatcher, "pads_expert_ids", False
+        ):
+            return ids
         padding_ids = get_padding_expert_ids(
             ids.shape[1],
             ids.device,
