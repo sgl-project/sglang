@@ -161,17 +161,16 @@ def shutdown_scheduler_processes(
     _kill_alive_processes(alive, _WORKER_KILL_TIMEOUT_S)
 
 
-def _ulysses_peer_devices(server_args: ServerArgs, local_num_gpus: int) -> dict:
+def _ulysses_peer_devices(server_args: ServerArgs, devices: list[int]) -> dict:
     """Each local rank's Ulysses peers, when the node's GPUs form one Ulysses
     group whose exchanges run over CUDA IPC (else none)."""
     if (
         server_args.nnodes != 1
-        or local_num_gpus < 2
-        or server_args.ulysses_degree != local_num_gpus
+        or len(devices) < 2
+        or server_args.ulysses_degree != len(devices)
         or not server_args.pipeline_config.ulysses_exchange_over_cuda_ipc(server_args)
     ):
         return {}
-    devices = range(local_num_gpus)
     return {i: tuple(d for d in devices if d != i) for i in devices}
 
 
@@ -271,18 +270,20 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
     node_rank = server_args.node_rank
     local_num_gpus = num_gpus // nnodes
     rank_offset = node_rank * local_num_gpus
+    local_gpu_ids = server_args.gpu_ids
+    if local_gpu_ids is None:
+        local_gpu_ids = [
+            server_args.base_gpu_id + i if server_args.stage_role else i
+            for i in range(local_num_gpus)
+        ]
+    if len(local_gpu_ids) != local_num_gpus:
+        raise ValueError("--gpu-ids must contain one device per local worker")
     server_args_payload = ServerArgsPayload.capture(server_args)
     processes = _start_scheduler_processes(
         server_args_payload,
-        [
-            (
-                server_args.base_gpu_id + i if server_args.stage_role else i,
-                rank_offset + i,
-            )
-            for i in range(local_num_gpus)
-        ],
+        [(gpu_id, rank_offset + i) for i, gpu_id in enumerate(local_gpu_ids)],
         "sglang-diffusionWorker-",
-        _ulysses_peer_devices(server_args, local_num_gpus),
+        _ulysses_peer_devices(server_args, local_gpu_ids),
         numa_node=server_args.numa_node,
     )
 

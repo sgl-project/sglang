@@ -24,12 +24,11 @@ from __future__ import annotations
 
 import ast
 import os
-import subprocess
 import sys
 import warnings
-from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+from _diff_ratchet import MAIN_REFS, REPO_ROOT, changed_files, find_base, git
+
 ALL_SCAN_PATHS = ("test/registered/", "python/sglang/test/")
 TEST_ONLY_PATHS = ("test/registered/",)
 NICHE_HW_CPU_PATHS = (
@@ -38,8 +37,6 @@ NICHE_HW_CPU_PATHS = (
     "test/registered/unit/hardware_backend/mlu/",
     "test/registered/unit/hardware_backend/mlx/",
 )
-# Fork clones name the upstream repo `upstream`.
-MAIN_REFS = ("upstream/main", "origin/main")
 
 MOCK_ASSERT_ATTRS = frozenset(
     {
@@ -103,34 +100,6 @@ RULE_MESSAGES = {
         "instead of re-importing torch and sglang in every child process.",
     ),
 }
-
-
-def git(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True)
-
-
-def has_commit(ref: str) -> bool:
-    return git("rev-parse", "-q", "--verify", f"{ref}^{{commit}}").returncode == 0
-
-
-def find_base(in_ci: bool) -> str | None:
-    if in_ci:
-        # A PR's merge commit has the base tip as first parent; a push, the previous commit.
-        result = git("rev-parse", "-q", "--verify", "HEAD^1^{commit}")
-    else:
-        mains = [ref for ref in MAIN_REFS if has_commit(ref)]
-        if not mains:
-            return None
-        # During a sync, HEAD is still the topic tip. Compare with the incoming
-        # main tree even if main has advanced since the merge started.
-        if has_commit("MERGE_HEAD") and any(
-            git("merge-base", "--is-ancestor", "MERGE_HEAD", ref).returncode == 0
-            for ref in mains
-        ):
-            result = git("rev-parse", "--verify", "MERGE_HEAD^{commit}")
-        else:
-            result = git("merge-base", "HEAD", *mains)
-    return result.stdout.decode().strip() if result.returncode == 0 else None
 
 
 def _call_name(call: ast.Call) -> str:
@@ -309,26 +278,6 @@ def scanned(path: str) -> bool:
     return path.startswith(ALL_SCAN_PATHS) and path.endswith(".py")
 
 
-def changed_files(base: str) -> tuple[list[str], list[str]]:
-    """Scanned paths the change touches, as they were at base and as they are now."""
-    fields = git("diff", "-M", "--name-status", "-z", base).stdout.split(b"\0")
-    before, after = [], []
-    i = 0
-    while i < len(fields) - 1:
-        status = fields[i].decode()[0]
-        if status in "RC":
-            old, new = os.fsdecode(fields[i + 1]), os.fsdecode(fields[i + 2])
-            i += 3
-        else:
-            old = new = os.fsdecode(fields[i + 1])
-            i += 2
-        if status in "DMR" and scanned(old):
-            before.append(old)
-        if status in "AMRC" and scanned(new):
-            after.append(new)
-    return before, after
-
-
 def main() -> int:
     in_ci = bool(os.environ.get("GITHUB_ACTIONS"))
     base = find_base(in_ci)
@@ -342,7 +291,7 @@ def main() -> int:
 
     # Old escape sequences in some tests are not this check's business.
     warnings.simplefilter("ignore", SyntaxWarning)
-    old_paths, new_paths = changed_files(base)
+    old_paths, new_paths = changed_files(base, scanned)
 
     before = {rule: 0 for rule in RULE_MESSAGES}
     for path in old_paths:
