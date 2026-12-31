@@ -1093,20 +1093,18 @@ class EAGLEWorkerV2(BaseSpecWorker):
         another micro-batch drafts before this one verifies.
         """
         max_bs = self._draft_probs_max_bs
-        if max_bs == 0:
-            return torch.stack(draft_probs_list, dim=1)
         first = draft_probs_list[0]
         bs = first.shape[0]
         if bs > max_bs:
+            # Also the disabled case, where max_bs is 0.
             return torch.stack(draft_probs_list, dim=1)
-        shape = (len(draft_probs_list), first.shape[-1])
+        shape = (max_bs, len(draft_probs_list), first.shape[-1])
         out = self._draft_probs_out
-        # Keyed on the rows too: an adaptive-spec capture can raise max_bs.
-        if out is None or out.shape != (max_bs, *shape) or out.dtype != first.dtype:
+        if out is None or out.shape != shape or out.dtype != first.dtype:
             # Allocating inside a capture would place the buffer in that graph's pool.
             if torch.cuda.is_current_stream_capturing():
                 return torch.stack(draft_probs_list, dim=1)
-            out = torch.empty((max_bs, *shape), dtype=first.dtype, device=first.device)
+            out = torch.empty(shape, dtype=first.dtype, device=first.device)
             self._draft_probs_out = out
         self._draft_probs_aliased = True
         return torch.stack(draft_probs_list, dim=1, out=out[:bs])
