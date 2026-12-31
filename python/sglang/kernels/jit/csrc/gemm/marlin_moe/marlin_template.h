@@ -58,7 +58,8 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const int kFullK                     // K when one CTA per (M block, N tile) reduces all of K
     >
 __global__ void Marlin(
     const int4* __restrict__ A,                              // fp16 input matrix of shape mxk
@@ -325,7 +326,8 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const int kFullK                     // K when one CTA per (M block, N tile) reduces all of K
     >
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -411,6 +413,8 @@ __global__ void Marlin(
 
   scalar_t2 global_scale;
 
+  // A compile-time K lets the compiler fold the K loop and the A / B strides.
+  if constexpr (kFullK != 0) prob_k = kFullK;
   constexpr bool has_act_order = group_blocks == 0;
 #ifdef SGL_MARLIN_MOE_HOST_COPY
   static_assert(
@@ -496,7 +500,7 @@ __global__ void Marlin(
 
   int k_tiles = prob_k / 16 / thread_k_blocks;
   int n_tiles = prob_n / 16 / thread_n_blocks;
-  int iters = div_ceil(k_tiles * n_tiles * parallel, gridDim.x);
+  int iters = kFullK ? k_tiles : div_ceil(k_tiles * n_tiles * parallel, gridDim.x);
 #ifdef SGL_MARLIN_MOE_HOST_COPY
   const int num_host_experts = missing_expert_count_ptr[0];  // experts this launch reads from the host
 #endif
