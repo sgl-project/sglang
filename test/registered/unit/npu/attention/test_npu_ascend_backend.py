@@ -811,6 +811,7 @@ class TestAttentionMetadata(CustomTestCase):
         runner.modelslim_cache_layout = None
         runner.req_to_token_pool.req_to_token = torch.arange(384).reshape(2, 192)
         runner.is_hybrid_swa = runner.use_mla_backend = False
+        runner.prefill_aware_swa = False
         runner.spec_algorithm.is_dspark.return_value = False
         parallel = SimpleNamespace(attn_tp_size=1, attn_cp_size=1)
         # Keep the constructor's NPU-only speculative offset on CPU.
