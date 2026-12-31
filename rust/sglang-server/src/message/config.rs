@@ -129,6 +129,7 @@ pub struct ServerArgs {
     pub model_path: String,
     /// Model name reported by `/v1/models` and `/server_info`.
     pub served_model_name: String,
+    pub activation_monitor_score_owner: Option<String>,
     /// Tokenizer source this server loads (model dir / `tokenizer.json` / HF
     /// repo id). A model package may point it at a process-local copy of
     /// `--tokenizer-path`, which is why the info endpoints report
@@ -415,6 +416,7 @@ impl ServerArgs {
         runtime_logging,
         crash_dump,
         server_added_custom_params,
+        activation_monitor_score_owner=None,
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -499,10 +501,12 @@ impl ServerArgs {
         runtime_logging: Option<RuntimeLoggingConfig>,
         crash_dump: bool,
         server_added_custom_params: Vec<String>,
+        activation_monitor_score_owner: Option<String>,
     ) -> Self {
         Self {
             model_path,
             served_model_name,
+            activation_monitor_score_owner,
             tokenizer_path,
             public_tokenizer_path,
             revision,
@@ -598,6 +602,7 @@ impl Default for ServerArgs {
         Self {
             model_path: String::new(),
             served_model_name: String::new(),
+            activation_monitor_score_owner: None,
             tokenizer_path: String::new(),
             public_tokenizer_path: String::new(),
             revision: None,
