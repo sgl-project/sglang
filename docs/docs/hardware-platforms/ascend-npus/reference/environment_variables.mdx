@@ -43,6 +43,26 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_DSV41_BF16_LM_HEAD</code></td>
+      <td>Uses DeepGEMM for BF16 vocabulary projections in the target and DSpark models. All four projection settings require DeepSeek V4.1 Flash on A5, DeepGEMM-Ascend and a kernel build with the NT GEMM operators.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_DSV41_FP8_WQ_B</code></td>
+      <td>Uses DeepGEMM for eligible attention and indexer WQ-B projections and shares the MXFP8 query when both projections use it.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_DSV41_FP8_ENGRAM</code></td>
+      <td>Uses DeepGEMM for Engram WKV with up to 128 rows.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE</code></td>
+      <td>Precompiles selected DeepGEMM projections across local TP ranks before graph capture. Enable at least one projection above.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_USE_MULTI_STREAM</code></td>
       <td>Enables dual-stream computation of shared experts <br/> and routing experts in DeepSeek models.<br/> Enables dual-stream computation in DeepSeek DSA Indexer.</td>
       <td><code>false</code></td>
