@@ -25,6 +25,7 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_mla_page_unified_lf as jit_transfer_hicache_one_layer_mla_page_unified_lf,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.mem_cache.device_pool_info import MLABufferInfo, MLASplitBuffers
 from sglang.srt.mem_cache.pool_host._kvcacheio import (
@@ -42,7 +43,10 @@ from sglang.srt.mem_cache.pool_host.common import (
     make_kernel_ptr_table,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
-from sglang.srt.mem_cache.pool_host.npu_host_memory import reserve_mla_split_host_memory
+from sglang.srt.mem_cache.pool_host.npu_host_memory import (
+    reserve_mla_split_host_memory,
+    to_device_no_sync,
+)
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
@@ -172,6 +176,15 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         )
         self._layer_shard_enabled = layer_shard_enabled
         self._native_buffers = None
+        self._mla_tp_dedup = False
+        self._mla_tp_rank = 0
+        self._mla_tp_root_rank = 0
+        self._mla_tp_size = 1
+        self._mla_bcast_group = None
+        self._mla_bcast_chunk_pages = max(
+            1, envs.SGLANG_NPU_HICACHE_MLA_BCAST_CHUNK_PAGES.get()
+        )
+        self._mla_bcast_staging: dict[tuple[torch.dtype, torch.device], torch.Tensor] = {}
         if self._is_dummy:
             if draft_buffer_infos:
                 raise ValueError(
@@ -295,6 +308,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     if draft_buffer_infos
                     else buffer_info.data_ptrs
                 )
+        self._init_npu_mla_tp_dedup(
+            dcp_size=dcp_size, device=device, allocator_type=allocator_type
+        )
         super().__init__(
             dtype=self.dtype,
             device_capacity_tokens=device_capacity_tokens,
@@ -355,6 +371,16 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             )
         )
 
+        if self._is_mla_tp_dedup_peer:
+            self.can_use_jit = False
+            self.data_refs = []
+            self.data_ptrs = None
+            self.staging_page_capacity = 0
+            self.staging_token_capacity = 0
+            self.staging_buffer = None
+            self.can_use_write_back_jit = False
+            return
+
         if self.layout == "page_unified":
             # Transfers address the fused page buffer directly.
             self.data_refs = []
@@ -382,7 +408,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     def get_contiguous_buf_infos(self):
         """Return (data_ptrs, data_lens, item_lens) in the same format as device pool,
         for registering host memory with the disaggregation transfer engine."""
-        if self._is_dummy:
+        if self._is_dummy or self._is_mla_tp_dedup_peer:
             return [], [], []
         if self.layout == "page_unified":
             return (
@@ -452,6 +478,8 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 self._draft_indexer_page_bytes += (entries * scale_dtype.itemsize,)
 
     def get_mapping_lengths(self) -> list[int]:
+        if self._is_mla_tp_dedup_peer:
+            return []
         if self.page_stride_bytes != self.page_bytes:
             return [self.page_num * self.page_stride_bytes]
         if (
@@ -630,6 +658,40 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         v_dtype = self.dtype
         if v_width and native.v.dtype != native.k.dtype:
             v_dtype = native.v.dtype
+
+        if self._is_mla_tp_dedup_peer:
+            # Peer ranks keep 0-page host mirrors (0 bytes) and receive L2
+            # pages via HCCS broadcast from attn_tp rank 0 during H2D load.
+            page_axis = 0 if self.layout == "page_first_kv_split" else 1
+            empty_base = list(base_dims)
+            empty_base[page_axis] = 0
+            empty_idx = list(indexer_dims)
+            empty_idx[page_axis] = 0
+            self.k_buffer = torch.empty(
+                (*empty_base, k_width), dtype=self.dtype, device=self.device
+            )
+            self.v_buffer = torch.empty(
+                (*empty_base, v_width), dtype=v_dtype, device=self.device
+            )
+            self.index_k_buffer = (
+                torch.empty(
+                    (*empty_idx, native.index_width),
+                    dtype=native.index_k.dtype,
+                    device=self.device,
+                )
+                if native.index_k is not None
+                else None
+            )
+            self.index_k_scale_buffer = (
+                torch.empty(
+                    (*empty_idx, 1),
+                    dtype=native.index_scales.dtype,
+                    device=self.device,
+                )
+                if native.index_scales is not None
+                else None
+            )
+            return self.k_buffer
 
         reserve_mla_split_host_memory(
             num_pages=self.page_num,
@@ -865,20 +927,27 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             binding = self._npu_layer_bindings[layer_id]
             if binding is None:
                 return
-            transfer(
-                device_indices=device_indices,
-                host_indices=host_indices,
-                **binding,
-                impl="auto",
-            )
             indexer = self._npu_indexer_layer_bindings.get(layer_id)
-            if indexer is not None:
-                ratio = self.page_size // indexer["page_size"]
+            if not self._is_mla_tp_dedup_peer:
                 transfer(
-                    device_indices=device_indices[::ratio] // ratio,
-                    host_indices=host_indices[::ratio] // ratio,
-                    **indexer,
+                    device_indices=device_indices,
+                    host_indices=host_indices,
+                    **binding,
                     impl="auto",
+                )
+                if indexer is not None:
+                    ratio = self.page_size // indexer["page_size"]
+                    transfer(
+                        device_indices=device_indices[::ratio] // ratio,
+                        host_indices=host_indices[::ratio] // ratio,
+                        **indexer,
+                        impl="auto",
+                    )
+            if self._mla_tp_dedup:
+                self._broadcast_npu_layer_binding(
+                    binding=binding,
+                    indexer=indexer,
+                    device_indices=device_indices,
                 )
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
@@ -962,6 +1031,8 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     f"layer_first layout, got {self.layout}"
                 )
         elif io_backend == "kernel_ascend":
+            if self._is_mla_tp_dedup_peer:
+                return
             # Layer-sharded NPU D2H: the whole owned-layer range is transferred
             # in one call per pool, so only the first owned layer triggers the
             # transfer and later iterations return early.  Pools (target and
@@ -1007,6 +1078,191 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         **indexer_backup,
                         impl="auto",
                     )
+
+    @property
+    def _is_mla_tp_dedup_peer(self) -> bool:
+        return self._mla_tp_dedup and self._mla_tp_rank != 0
+
+    def _init_npu_mla_tp_dedup(
+        self, *, dcp_size: int, device: str, allocator_type: str = "default"
+    ) -> None:
+        """Enable Ascend NPU MLA host-memory TP deduplication when opted in.
+
+        Reuses the existing ``attn_tp.device_group`` HCCL communicator (zero
+        extra HCCL HBM buffers and zero extra hardware streams) by bridging
+        H2D work onto ``default_stream`` with NPU events.
+        """
+        if not (
+            _is_npu
+            and envs.SGLANG_NPU_HICACHE_MLA_TP_DEDUP.get()
+            and not self._is_dummy
+            and self._native_buffers is not None
+            and self.io_backend == "kernel_ascend"
+            and self.layout in ("page_first_kv_split", "layer_first_kv_split")
+            and dcp_size == 1
+            and device == "cpu"
+            and torch.distributed.is_initialized()
+        ):
+            return
+        # L3 storage backends (e.g. Mooncake) issue zero-copy prefetch reads on
+        # every TP rank and require per-rank host buffers.
+        storage_backend = None
+        try:
+            from sglang.srt.runtime_context import get_memory
+
+            storage_backend = get_memory().hicache_storage_backend
+        except Exception:
+            storage_backend = None
+        if storage_backend or allocator_type not in ("default", "shm", ""):
+            logger.warning(
+                "[HiCache MLA TP-Dedup] Disabled because L3 storage backend "
+                "(storage_backend=%r, allocator_type=%r) requires per-rank "
+                "host buffers for prefetch.",
+                storage_backend,
+                allocator_type,
+            )
+            return
+        try:
+            from sglang.srt.distributed.parallel_state import get_attn_tp_group
+
+            attn_tp = get_attn_tp_group()
+        except Exception:
+            return
+        if attn_tp is None or attn_tp.world_size <= 1:
+            return
+        self._mla_tp_dedup = True
+        self._mla_tp_rank = attn_tp.rank_in_group
+        self._mla_tp_root_rank = attn_tp.ranks[0]
+        self._mla_tp_size = attn_tp.world_size
+        self._mla_bcast_group = attn_tp.device_group
+        if self._mla_tp_rank == 0:
+            logger.info(
+                "[HiCache MLA TP-Dedup] Enabled on Ascend NPU (attn_tp_size=%d, "
+                "root=%d, layout=%s, chunk_pages=%d, shared attn_tp HCCL group): "
+                "only rank 0 allocates/registers host KV (saving %dx host RAM) "
+                "and runs D2H/H2D; H2D broadcasts via HCCS.",
+                self._mla_tp_size,
+                self._mla_tp_root_rank,
+                self.layout,
+                self._mla_bcast_chunk_pages,
+                self._mla_tp_size,
+            )
+
+    def _get_mla_bcast_staging(
+        self, dtype: torch.dtype, device: torch.device, min_elems: int
+    ) -> torch.Tensor:
+        key = (dtype, device)
+        buf = self._mla_bcast_staging.get(key)
+        if buf is None or buf.numel() < min_elems:
+            buf = torch.empty(min_elems, dtype=dtype, device=device)
+            self._mla_bcast_staging[key] = buf
+        return buf
+
+    def _broadcast_page_tensors_dim0(
+        self, tensors: Sequence[torch.Tensor], dev_page_ids: torch.Tensor
+    ) -> None:
+        """Chunked dim=0 broadcast of single-layer paged KV/indexer tensors.
+
+        Operating strictly on dim=0 keeps torch_npu index_select/index_copy_
+        in-place, avoiding torch_npu's full-tensor transpose copy on dim>=1.
+        """
+        num_pages = dev_page_ids.shape[0]
+        cp = self._mla_bcast_chunk_pages
+        root = self._mla_tp_root_rank
+        group = self._mla_bcast_group
+        is_root = self._mla_tp_rank == 0
+
+        for tensor in tensors:
+            row_shape = tensor.shape[1:]
+            row_elems = 1
+            for dim in row_shape:
+                row_elems *= dim
+            if row_elems == 0:
+                continue
+            staging = self._get_mla_bcast_staging(
+                tensor.dtype, tensor.device, min(cp, num_pages) * row_elems
+            )
+            for p0 in range(0, num_pages, cp):
+                p1 = min(p0 + cp, num_pages)
+                c = p1 - p0
+                pids = dev_page_ids[p0:p1]
+                chunk = staging[: c * row_elems].view(c, *row_shape)
+                if is_root:
+                    torch.index_select(tensor, 0, pids, out=chunk)
+                torch.distributed.broadcast(chunk, src=root, group=group)
+                if not is_root:
+                    tensor.index_copy_(0, pids, chunk)
+
+    def _broadcast_npu_layer_binding(
+        self,
+        *,
+        binding: dict,
+        indexer: Optional[dict],
+        device_indices: torch.Tensor,
+    ) -> None:
+        n_tok = len(device_indices)
+        if n_tok == 0:
+            return
+        ps = self.page_size
+        if n_tok % ps != 0:
+            raise ValueError(
+                f"Ascend MLA TP-Dedup requires page-aligned device_indices: "
+                f"got {n_tok} tokens for page_size={ps}."
+            )
+        num_pages = n_tok // ps
+        dev_k = binding["device_k"]
+        dev = dev_k.device
+
+        if device_indices.device == dev:
+            dev_page_ids = (device_indices.reshape(num_pages, ps)[:, 0] // ps).to(
+                dtype=torch.int64
+            )
+        else:
+            cpu_page_ids = (
+                (device_indices.reshape(num_pages, ps)[:, 0] // ps)
+                .to(dtype=torch.int64)
+                .contiguous()
+            )
+            if dev.type == "npu":
+                dev_page_ids = to_device_no_sync(cpu_page_ids, dev)
+            else:
+                dev_page_ids = cpu_page_ids.to(device=dev)
+
+        tensors = [
+            binding.get("device_k"),
+            binding.get("device_v"),
+            binding.get("device_index_k"),
+            binding.get("device_index_k_scale"),
+        ]
+        if indexer is not None:
+            tensors.extend(
+                (indexer.get("device_k"), indexer.get("device_index_k_scale"))
+            )
+        active_tensors = [
+            t.squeeze(0) for t in tensors if t is not None and t.numel() > 0
+        ]
+        if not active_tensors:
+            return
+
+        if dev.type == "npu":
+            h2d_stream = torch.npu.current_stream(dev)
+            def_stream = torch.npu.default_stream(dev)
+            cross_stream = h2d_stream != def_stream
+            if cross_stream:
+                dev_page_ids.record_stream(h2d_stream)
+                dev_page_ids.record_stream(def_stream)
+                ev_h2d_done = torch.npu.Event()
+                ev_h2d_done.record(h2d_stream)
+                def_stream.wait_event(ev_h2d_done)
+            with torch.npu.stream(def_stream):
+                self._broadcast_page_tensors_dim0(active_tensors, dev_page_ids)
+                if cross_stream:
+                    ev_bcast_done = torch.npu.Event()
+                    ev_bcast_done.record(def_stream)
+            if cross_stream:
+                h2d_stream.wait_event(ev_bcast_done)
+        else:
+            self._broadcast_page_tensors_dim0(active_tensors, dev_page_ids)
 
     def _init_npu_transfer_bindings(self):
         self._npu_layer_bindings = {}
@@ -1157,8 +1413,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             mismatch = ("k_buffer", device_k, self.k_buffer)
         elif (
             device_v is not None
-            and device_v.numel() > 0
-            and self.v_buffer.numel() > 0
+            and device_v.ndim > 0
+            and device_v.shape[-1] > 0
+            and self.v_buffer.ndim > 0
+            and self.v_buffer.shape[-1] > 0
             and (
                 device_v.shape[-1] != self.v_buffer.shape[-1]
                 or device_v.dtype != self.v_buffer.dtype
@@ -1308,6 +1566,8 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
+            if self._is_mla_tp_dedup_peer:
+                return
             if self.layout == "page_first_kv_split":
                 transfer = transfer_kv_all_layer_kv_split_lf_pf
             elif self.layout == "layer_first_kv_split":

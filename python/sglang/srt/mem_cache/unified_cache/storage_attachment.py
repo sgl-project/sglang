@@ -164,6 +164,15 @@ class StorageAttachment:
                     ),
                     storage_prefetch_threshold=prefetch_threshold,
                 )
+            if any(
+                getattr(getattr(entry, "host_pool", entry), "_mla_tp_dedup", False)
+                for entry in controller.mem_pool_host.entries
+            ):
+                raise ValueError(
+                    "Cannot attach L3 storage backend at runtime when "
+                    "NPU MLA TP-deduplicated host pools are active; "
+                    "configure --hicache-storage-backend at launch time."
+                )
             # New workers must see the requested policy from their first operation.
             self._apply_policies(hicache_storage_prefetch_policy, hicache_write_policy)
             controller.attach_storage_backend(

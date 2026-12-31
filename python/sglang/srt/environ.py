@@ -1578,6 +1578,14 @@ class Envs:
     # Enable only on CANN 9.2.x with an sgl-kernel-npu build that provides
     # flash_attn and flash_attn_metadata. Leave disabled on other CANN versions.
     SGLANG_NPU_USE_CANN_FLASH_ATTN = EnvBool(False)
+    # Deduplicate replicated MLA/DSA L2 HiCache host KV buffers across attention-TP
+    # ranks on Ascend NPU: only attn_tp rank 0 allocates/registers host KV and runs
+    # PCIe D2H/H2D, while H2D broadcasts to peer ranks over the shared attn_tp HCCL
+    # group (reduces host pinned/registered RAM by attn_tp_size, e.g., 16x on TP16).
+    SGLANG_NPU_HICACHE_MLA_TP_DEDUP = EnvBool(False)
+    # Number of pages staged per HCCS broadcast chunk when
+    # SGLANG_NPU_HICACHE_MLA_TP_DEDUP=1.
+    SGLANG_NPU_HICACHE_MLA_BCAST_CHUNK_PAGES = EnvInt(16)
 
     # ===================================================================
     # Quantization
