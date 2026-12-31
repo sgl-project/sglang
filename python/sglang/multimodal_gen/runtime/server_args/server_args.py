@@ -1963,7 +1963,11 @@ class ServerArgs(DisaggServerArgsMixin):
 
         fsdp_domain_size = self.sp_degree * self.cfg_parallel_degree
         if self.hsdp_shard_dim is None:
-            if self.dp_size > 1 and self.hsdp_replicate_dim > 1:
+            if (
+                self.use_fsdp_inference
+                and self.dp_size > 1
+                and self.hsdp_replicate_dim > 1
+            ):
                 raise ValueError(
                     "With --dp-size > 1, --hsdp-replicate-dim is scoped within "
                     "each DP replica's non-TP domain (sp_degree * "

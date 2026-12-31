@@ -4981,7 +4981,7 @@ class TestFSDPMeshSafety(unittest.TestCase):
         self.assertEqual(args.hsdp_shard_dim, 2)
 
     def test_dp_with_explicit_hsdp_replicate_dim_requires_explicit_shard_dim(self):
-        """DP > 1 + explicit --hsdp-replicate-dim > 1 without --hsdp-shard-dim fails fast instead of silently unsharding."""
+        """DP > 1 + explicit --hsdp-replicate-dim > 1 without --hsdp-shard-dim fails fast only when FSDP is enabled."""
         with self.assertRaisesRegex(ValueError, "hsdp-shard-dim"):
             _from_dict_without_model_resolution(
                 {
@@ -4993,6 +4993,36 @@ class TestFSDPMeshSafety(unittest.TestCase):
                     "performance_mode": "manual",
                 }
             )
+
+        # Disabled FSDP on the serve CLI must not reject legacy --hsdp-replicate-dim.
+        from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
+            add_multimodal_gen_serve_args,
+        )
+
+        disabled_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "/fake",
+                "--num-gpus",
+                "4",
+                "--dp-size",
+                "2",
+                "--sp-degree",
+                "2",
+                "--hsdp-replicate-dim",
+                "2",
+                "--performance-mode",
+                "manual",
+                "--use-fsdp-inference",
+                "false",
+            ],
+            add_args=add_multimodal_gen_serve_args,
+            prog=("sglang", "serve"),
+        )
+        self.assertFalse(disabled_args.use_fsdp_inference)
+        self.assertEqual(disabled_args.dp_size, 2)
+        self.assertEqual(disabled_args.sp_degree, 2)
+        self.assertEqual(disabled_args.hsdp_replicate_dim, 2)
 
         # Passing both flags explicitly confirms intra-replica HSDP (2 x 2 inside each 4-GPU DP replica).
         args = _from_dict_without_model_resolution(
