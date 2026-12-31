@@ -106,7 +106,12 @@ def rocm_norm_scale_shift(
         return None
     if (weight is None) != (bias is None):
         return None
-    if weight is not None and (weight.numel() != hidden or bias.numel() != hidden):
+    if weight is not None and (
+        weight.numel() != hidden
+        or bias.numel() != hidden
+        or not weight.is_contiguous()
+        or not bias.is_contiguous()
+    ):
         return None
     scale_vec, shift_vec = _vec(scale, hidden), _vec(shift, hidden)
     if scale_vec is None or shift_vec is None:
