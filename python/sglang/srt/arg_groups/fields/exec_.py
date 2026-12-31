@@ -1164,9 +1164,12 @@ class ExecMoe(msgspec.Struct):
     moe_ascend_ops_config: A[
         Optional[str],
         (
-            "AscendOps MoE configuration as JSON. 'fused_op_provider' defaults "
-            "to 'cann'. Selecting 'deepgemm' requires 'fused_op' for both "
-            "prefill and decode."
+            "Configuration for the ascend_ops MoE backend used by the main "
+            "model and/or speculative draft as a JSON object, "
+            'for example {"prefill":"alltoallv","decode":"fused_op"}. '
+            "Either phase can select fused_op to use MegaMoE. "
+            "The fused_op_provider defaults to 'cann'. Selecting 'deepgemm' "
+            "requires both prefill and decode to use 'fused_op'."
         ),
     ] = None
     elastic_ep_backend: A[
