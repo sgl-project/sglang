@@ -2,17 +2,14 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
 from sglang.srt.configs.dots_ocr import DotsOCRConfig
 from sglang.srt.models.dots_ocr import DotsOCRForCausalLM
-from sglang.srt.runtime_context import get_parallel, reset_context
-from sglang.srt.server_args import ServerArgs
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.parallel_groups import publish
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.parallel_groups import ModelContextTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -46,15 +43,9 @@ def _build_model(tie_word_embeddings: bool) -> DotsOCRForCausalLM:
         return DotsOCRForCausalLM(config)
 
 
-class TestDotsOCRLanguageHead(CustomTestCase):
-    def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-        # CPU CI does not enable the CPU engine; keep RoPE on the native path.
-        self.enterContext(
-            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True)
-        )
-        publish(ServerArgs(model_path="dummy", device="cpu"), role="test")
+class TestDotsOCRLanguageHead(ModelContextTestCase):
+    context_device = "cpu"
+    override_single_rank_pp = False
 
     def test_embed_and_head_are_the_weights_the_checkpoint_fills(self):
         """The embedding and LM head the wrapper hands to a draft model must be
