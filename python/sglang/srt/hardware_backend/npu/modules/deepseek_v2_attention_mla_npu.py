@@ -471,6 +471,9 @@ def forward_dsa_prepare_npu(
         is_mla_preprocess_enabled()
         and getattr(m.attn_mqa, "scheme", None) is None
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        and not get_mla_dcp_backend(
+            forward_context.get_attn_backend()
+        ).kv_cache_is_mxfp4
     )
     partial, replicate = _dcp_q_mode(m, forward_batch)
     # Set by the alt-stream NoPE overlap branch below; when True the

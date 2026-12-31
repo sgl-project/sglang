@@ -536,6 +536,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         self.mega_mod = mega_mod
         mega_mod._ROW_INDICES.clear()
         mega_mod._DUMMY_IDS.clear()
+        mega_mod._STATIC_ACTIVE_MASKS.clear()
         mega_mod._MASK_CACHE.clear()
         mega_mod._MASK_CACHE_OWNER = None
 
@@ -866,6 +867,67 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         self.assertEqual(kw["x_active_mask"].shape, (96,))
         self.assertEqual(kw["x_active_mask"][:4].tolist(), [1, 1, 1, 1])
         self.assertEqual(int(kw["x_active_mask"][4:].sum()), 0)
+
+    def test_padded_fast_prepare_passes_static_mask_without_token_count(self):
+        """Non-compact fast prep padding without num_token_non_padded must
+        return a cached int8 active mask marking tail rows inactive, return
+        None when unpadded, and not cache masks created during stream capture."""
+        state = _MegaMoEState(
+            group="ep",
+            topk_ids=torch.zeros((6, 8), dtype=torch.int64),
+            topk_weights=torch.ones((6, 8), dtype=torch.float32),
+            buffer_capacity=512,
+            valid_topk_ids=True,
+            ep_size=16,
+        )
+        x = torch.randn((6, _HIDDEN), dtype=torch.bfloat16)
+        px, pids, pw, mask1 = self.mega_mod._prepare_inputs_fast(
+            x, state, is_arch35=False, compact_index=False, num_token_non_padded=None
+        )
+        self.assertEqual(tuple(px.shape), (512, _HIDDEN))
+        self.assertEqual(tuple(pids.shape), (512, 8))
+        self.assertEqual(tuple(pw.shape), (512, 8))
+        self.assertIsNotNone(mask1)
+        self.assertEqual(tuple(mask1.shape), (512,))
+        self.assertEqual(mask1.dtype, torch.int8)
+        self.assertEqual(mask1[:6].tolist(), [1] * 6)
+        self.assertEqual(int(mask1[6:].sum()), 0)
+
+        _, _, _, mask2 = self.mega_mod._prepare_inputs_fast(
+            x, state, is_arch35=False, compact_index=False, num_token_non_padded=None
+        )
+        self.assertIs(mask1, mask2)
+
+        state_full = _MegaMoEState(
+            group="ep",
+            topk_ids=torch.zeros((6, 8), dtype=torch.int64),
+            topk_weights=torch.ones((6, 8), dtype=torch.float32),
+            buffer_capacity=6,
+            valid_topk_ids=True,
+            ep_size=16,
+        )
+        _, _, _, mask_full = self.mega_mod._prepare_inputs_fast(
+            x,
+            state_full,
+            is_arch35=False,
+            compact_index=False,
+            num_token_non_padded=None,
+        )
+        self.assertIsNone(mask_full)
+
+        self.mega_mod._STATIC_ACTIVE_MASKS.clear()
+        with patch.object(self.mega_mod, "_is_npu_stream_capturing", return_value=True):
+            _, _, _, mask_cap = self.mega_mod._prepare_inputs_fast(
+                x,
+                state,
+                is_arch35=False,
+                compact_index=False,
+                num_token_non_padded=None,
+            )
+        self.assertIsNotNone(mask_cap)
+        self.assertEqual(mask_cap[:6].tolist(), [1] * 6)
+        self.assertEqual(int(mask_cap[6:].sum()), 0)
+        self.assertEqual(self.mega_mod._STATIC_ACTIVE_MASKS, {})
 
 
 class TestMegaMoEShared(CustomTestCase):

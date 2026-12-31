@@ -72,7 +72,7 @@ def case(request):
     )
 
 
-def test_repeated_generation_and_editing(diffusion_server, case):
+def test_repeated_generation_and_editing(diffusion_server, case):  # noqa: F811
     url = f"http://localhost:{diffusion_server.port}/v1/images"
     layered = case.server_args.model_path.endswith("-Layer")
     reference = Image.new("RGBA", (512, 512), "white")

@@ -18,7 +18,7 @@ use sglang_processor::dynamo_protocols::types::{
     ChatCompletionMessageContent, CreateChatCompletionRequest, CreateChatCompletionResponse,
     CreateChatCompletionStreamResponse,
 };
-use sglang_processor::{ReasoningOptions, dynamo_tool_choice};
+use sglang_processor::{ReasoningOptions, ToolCallOptions, dynamo_tool_choice};
 use tonic::{Code, Status};
 
 use super::core::{CoreError, ReceivedAs};
@@ -1180,6 +1180,7 @@ impl Responses<'_> {
             rendered.prompt.as_str(),
             &mut sampling,
         );
+        let uses_tool_call_structural_tag = sampling.structural_tag.is_some();
         let routing = PDRoutingFields {
             bootstrap_host: request.bootstrap_host.clone(),
             bootstrap_port: request.bootstrap_port.clone(),
@@ -1230,6 +1231,10 @@ impl Responses<'_> {
                 },
                 tool_parser: parser,
                 tools,
+                tool_options: ToolCallOptions {
+                    choice: chat_request.tool_choice,
+                    uses_structural_tag: uses_tool_call_structural_tag,
+                },
             },
         })
     }
