@@ -1,7 +1,12 @@
 """Unit tests for packed NVFP4 PLE ngram_embedding in Qwen4-Exp (#62712)."""
 
+import errno
+import gc
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 from torch import nn
@@ -377,6 +382,126 @@ class TestQwen4ExpNvFp4PleEmbedding(CustomTestCase):
                     )
                 ]
             )
+
+    def _make_base_nvfp4_embedding(self):
+        cfg = _make_ple_text_config(
+            ple_embedding_dtype="nvfp4",
+            ple_offload_embedding=False,
+            split_ngram_parts=2,
+        )
+        ple_mod = Qwen4ExpNGramEmbedding(
+            cfg,
+            embedding_dim=cfg.ple_embed_dim,
+            ple_layer_index=0,
+            quant_config=None,
+            prefix="model.layers.1.ple.ple_embedding",
+        )
+        return ple_mod.ngram_embedding
+
+    def _make_file_backed_nvfp4_embedding(self, tmpdir):
+        base_emb = self._make_base_nvfp4_embedding()
+        with (
+            mock.patch(
+                "sglang.srt.models.qwen4_exp.device_faults_pageable_pages",
+                return_value=True,
+            ),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "current_device", return_value=0),
+        ):
+            return Qwen4ExpPinnedHostEmbedding(
+                base_emb, backend="file", table_dir=tmpdir
+            )
+
+    def test_pinned_nvfp4_closes_fds_on_release_and_explicit_close(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            emb = self._make_file_backed_nvfp4_embedding(tmpdir)
+            table_fd = emb._table_fd
+            scale_fd = emb._scale_table_fd
+            self.assertIsNotNone(table_fd)
+            self.assertIsNotNone(scale_fd)
+            os.fstat(table_fd)
+            os.fstat(scale_fd)
+
+            # Dropping the module closes both separate file descriptors.
+            del emb
+            gc.collect()
+            for fd in (table_fd, scale_fd):
+                with self.assertRaises(OSError) as ctx:
+                    os.fstat(fd)
+                self.assertEqual(ctx.exception.errno, errno.EBADF)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            emb = self._make_file_backed_nvfp4_embedding(tmpdir)
+            table_fd = emb._table_fd
+            scale_fd = emb._scale_table_fd
+            self.assertIsNotNone(table_fd)
+            self.assertIsNotNone(scale_fd)
+            emb.close()
+            emb.close()
+            self.assertIsNone(emb._table_fd)
+            self.assertIsNone(emb._scale_table_fd)
+            for fd in (table_fd, scale_fd):
+                with self.assertRaises(OSError) as ctx:
+                    os.fstat(fd)
+                self.assertEqual(ctx.exception.errno, errno.EBADF)
+
+    def test_pinned_nvfp4_closes_fds_on_partial_init_failure(self):
+        opened_fds = []
+        real_open = os.open
+
+        def tracking_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags == os.O_RDONLY:
+                opened_fds.append((str(path), fd))
+            return fd
+
+        call_count = {"n": 0}
+        from sglang.srt.models import qwen4_exp as qwen4_mod
+
+        real_make_prefetcher = qwen4_mod.make_ple_file_prefetcher
+
+        def failing_prefetcher(table):
+            call_count["n"] += 1
+            if call_count["n"] == 2:
+                # Fail after both _table_fd and _scale_table_fd are opened.
+                raise RuntimeError("injected scale prefetcher failure")
+            return real_make_prefetcher(table)
+
+        base_emb = self._make_base_nvfp4_embedding()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                mock.patch(
+                    "sglang.srt.models.qwen4_exp.os.open", side_effect=tracking_open
+                ),
+                mock.patch(
+                    "sglang.srt.models.qwen4_exp.make_ple_file_prefetcher",
+                    side_effect=failing_prefetcher,
+                ),
+                mock.patch(
+                    "sglang.srt.models.qwen4_exp.device_faults_pageable_pages",
+                    return_value=True,
+                ),
+                mock.patch.object(torch.cuda, "is_available", return_value=True),
+                mock.patch.object(torch.cuda, "current_device", return_value=0),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "injected scale prefetcher failure"
+                ):
+                    Qwen4ExpPinnedHostEmbedding(
+                        base_emb, backend="file", table_dir=tmpdir
+                    )
+
+            # _table_fd is the first O_RDONLY open; _scale_table_fd is the
+            # O_RDONLY open on the .scale backing file. Both must be closed
+            # synchronously before __init__ returns, without waiting for GC.
+            scale_fds = [fd for path, fd in opened_fds if ".scale" in path]
+            self.assertEqual(len(scale_fds), 1)
+            table_fd = opened_fds[0][1]
+            scale_fd = scale_fds[0]
+            for fd in (table_fd, scale_fd):
+                with self.assertRaises(OSError) as ctx:
+                    os.fstat(fd)
+                self.assertEqual(ctx.exception.errno, errno.EBADF)
 
 
 if __name__ == "__main__":

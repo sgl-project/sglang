@@ -4,6 +4,7 @@ import math
 import os
 import re
 import time
+import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -1166,6 +1167,13 @@ def _gather_ple_embedding_from_pinned_kernel(
     )
 
 
+def _close_fd(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """Host PLE table (pinned or mmap), gathered directly through UVA on NPU.
 
@@ -1257,72 +1265,94 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             and torch.cuda.is_available()
             and device_faults_pageable_pages(torch.cuda.current_device())
         )
-        # The host copy advises its rows' pages through this descriptor first.
-        self._table_fd = (
-            os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
-        )
-        cpu_weight = nn.Parameter(host_table, requires_grad=False)
-        for name, value in vars(source_weight).items():
-            setattr(cpu_weight, name, value)
-        cpu_weight.weight_loader = self.weight_loader
-        self.register_parameter("weight", cpu_weight)
-        self._npu_uva_table = None
-        if _is_npu:
-            from sglang.srt.hardware_backend.npu.ple import create_ple_uva_table
-
-            self._npu_uva_table = create_ple_uva_table(self.weight, backend=backend)
-            self._file_prefetcher = None
-            logger.info("NPU PLE lookup route: uva (backend=%s)", backend)
-        else:
-            self._file_prefetcher = make_ple_file_prefetcher(host_table)
-        self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
-        self._scale_table_fd = None
+        self._table_fd: Optional[int] = None
+        self._table_fd_finalizer: Optional[weakref.finalize] = None
+        self._scale_table_fd: Optional[int] = None
+        self._scale_table_fd_finalizer: Optional[weakref.finalize] = None
         self._scale_file_prefetcher = None
         self._scale_file_rss_trimmer = None
-        if self.is_nvfp4:
-            source_scale = embedding.weight_scale
-            host_scale = allocate_ple_host_table(
-                shape=source_scale.shape,
-                dtype=source_scale.dtype,
-                backend=backend,
-                table_dir=table_dir,
-                tag=(
-                    f"rows{self.shard_indices.org_vocab_start_index}"
-                    f"-{self.shard_indices.org_vocab_end_index}.scale"
-                ),
-            )
-            scale_path = getattr(host_scale, "_sglang_ple_file_path", None)
-            if self._stages_on_host and scale_path is not None:
-                self._scale_table_fd = os.open(scale_path, os.O_RDONLY)
-            cpu_scale = nn.Parameter(host_scale, requires_grad=False)
-            for name, value in vars(source_scale).items():
-                setattr(cpu_scale, name, value)
-            cpu_scale.weight_loader = self.weight_loader
-            self.register_parameter("weight_scale", cpu_scale)
-            self._scale_file_prefetcher = make_ple_file_prefetcher(host_scale)
-            self._scale_file_rss_trimmer = make_ple_file_rss_trimmer(host_scale)
-            # Global NVFP4 scale is a single FP32 scalar; keep it on the model device.
-            weight_scale_2 = nn.Parameter(
-                torch.ones(1, dtype=torch.float32), requires_grad=False
-            )
-            set_weight_attrs(
-                weight_scale_2,
-                {
-                    "weight_loader": lambda p, w: p.data.copy_(
-                        w.reshape(p.shape).float()
+        try:
+            # The host copy advises its rows' pages through this descriptor first.
+            if self._stages_on_host:
+                table_fd = os.open(table_path, os.O_RDONLY)
+                self._table_fd = table_fd
+                self._table_fd_finalizer = weakref.finalize(self, _close_fd, table_fd)
+            cpu_weight = nn.Parameter(host_table, requires_grad=False)
+            for name, value in vars(source_weight).items():
+                setattr(cpu_weight, name, value)
+            cpu_weight.weight_loader = self.weight_loader
+            self.register_parameter("weight", cpu_weight)
+            self._npu_uva_table = None
+            if _is_npu:
+                from sglang.srt.hardware_backend.npu.ple import create_ple_uva_table
+
+                self._npu_uva_table = create_ple_uva_table(self.weight, backend=backend)
+                self._file_prefetcher = None
+                logger.info("NPU PLE lookup route: uva (backend=%s)", backend)
+            else:
+                self._file_prefetcher = make_ple_file_prefetcher(host_table)
+            self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
+            if self.is_nvfp4:
+                source_scale = embedding.weight_scale
+                host_scale = allocate_ple_host_table(
+                    shape=source_scale.shape,
+                    dtype=source_scale.dtype,
+                    backend=backend,
+                    table_dir=table_dir,
+                    tag=(
+                        f"rows{self.shard_indices.org_vocab_start_index}"
+                        f"-{self.shard_indices.org_vocab_end_index}.scale"
+                    ),
+                )
+                scale_path = getattr(host_scale, "_sglang_ple_file_path", None)
+                if self._stages_on_host and scale_path is not None:
+                    scale_fd = os.open(scale_path, os.O_RDONLY)
+                    self._scale_table_fd = scale_fd
+                    self._scale_table_fd_finalizer = weakref.finalize(
+                        self, _close_fd, scale_fd
                     )
-                },
-            )
-            self.register_parameter("weight_scale_2", weight_scale_2)
-            del embedding.weight_scale
-        else:
-            # The scale is tiny; keep it with the model instead of offloading it
-            # with the table.
-            self.register_buffer(
-                "weight_scale", embedding.weight_scale, persistent=True
-            )
-        del embedding.weight
-        self._block_d = triton.next_power_of_2(self.embedding_dim)
+                cpu_scale = nn.Parameter(host_scale, requires_grad=False)
+                for name, value in vars(source_scale).items():
+                    setattr(cpu_scale, name, value)
+                cpu_scale.weight_loader = self.weight_loader
+                self.register_parameter("weight_scale", cpu_scale)
+                self._scale_file_prefetcher = make_ple_file_prefetcher(host_scale)
+                self._scale_file_rss_trimmer = make_ple_file_rss_trimmer(host_scale)
+                # Global NVFP4 scale is a single FP32 scalar; keep it on the model device.
+                weight_scale_2 = nn.Parameter(
+                    torch.ones(1, dtype=torch.float32), requires_grad=False
+                )
+                set_weight_attrs(
+                    weight_scale_2,
+                    {
+                        "weight_loader": lambda p, w: p.data.copy_(
+                            w.reshape(p.shape).float()
+                        )
+                    },
+                )
+                self.register_parameter("weight_scale_2", weight_scale_2)
+                del embedding.weight_scale
+            else:
+                # The scale is tiny; keep it with the model instead of offloading it
+                # with the table.
+                self.register_buffer(
+                    "weight_scale", embedding.weight_scale, persistent=True
+                )
+            del embedding.weight
+            self._block_d = triton.next_power_of_2(self.embedding_dim)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._scale_table_fd_finalizer is not None:
+            self._scale_table_fd_finalizer()
+            self._scale_table_fd_finalizer = None
+        self._scale_table_fd = None
+        if self._table_fd_finalizer is not None:
+            self._table_fd_finalizer()
+            self._table_fd_finalizer = None
+        self._table_fd = None
 
     def allocate_output(
         self, shape: Tuple[int, ...], device: torch.device
