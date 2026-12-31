@@ -6717,8 +6717,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
                     f"HIP preshuffle requires page_size to be a multiple of 16, got {physical_page_size}"
                 )
             else:
-                assert physical_page_size == 1, (
-                    f"HIP legacy DSA path requires page_size == 1, got {physical_page_size}"
+                assert physical_page_size in (1, 64), (
+                    f"HIP legacy DSA path requires page_size == 1 (or 64 for "
+                    f"sparse MQA), got {physical_page_size}"
                 )
         elif is_xpu():
             assert physical_page_size in (

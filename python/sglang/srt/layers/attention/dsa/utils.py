@@ -597,10 +597,26 @@ def resolve_num_sms() -> int:
 
 
 @lru_cache(maxsize=1)
+def _has_deep_gemm() -> bool:
+    try:
+        import deep_gemm  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _torch_paged_mqa_logits_metadata(lens, page_size, num_sms):
+    """The torch paged-logits fallback ignores the schedule metadata."""
+    return lens.new_empty(0, dtype=torch.int32)
+
+
+@lru_cache(maxsize=1)
 def resolve_paged_mqa_logits_metadata_fn():
-    if _use_torch_mqa_logits():
+    if _use_torch_mqa_logits() or not _has_deep_gemm():
         from sglang.kernels.ops.attention.dsv4 import get_paged_mqa_logits_metadata
 
+        if _use_torch_mqa_logits():
+            return _torch_paged_mqa_logits_metadata
         return get_paged_mqa_logits_metadata
     import deep_gemm
 

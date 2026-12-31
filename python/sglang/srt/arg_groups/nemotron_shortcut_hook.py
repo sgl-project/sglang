@@ -127,9 +127,14 @@ def _mtp_defaults(
         defaults["speculative_draft_kv_cache_dtype"] = "bfloat16"
     if cfg.speculative_moe_runner_backend is None:
         if is_mistral_large_5:
-            defaults["speculative_moe_runner_backend"] = (
-                "marlin" if moe_runner_backend == "marlin" else "flashinfer_cutedsl"
-            )
+            if moe_runner_backend == "marlin":
+                draft_backend = "marlin"
+            elif moe_runner_backend == "triton":
+                # Follow an explicit Triton target (e.g. ROCm/gfx115x).
+                draft_backend = "triton"
+            else:
+                draft_backend = "flashinfer_cutedsl"
+            defaults["speculative_moe_runner_backend"] = draft_backend
         else:
             defaults["speculative_moe_runner_backend"] = "triton"
     if (
