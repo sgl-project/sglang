@@ -66,7 +66,7 @@ def gemm_ag_supported(
     pooler: bool = False,
 ) -> bool:
     """``pooler`` selects the pre-expert projection's rule across SM100/103/107, where TP4
-    gathers up to TP4_MAX_TOKENS. The unpooler keeps its SM103 / SM100-TP8 rules."""
+    gathers up to TP4_MAX_TOKENS. The unpooler covers SM103, SM107 TP8, and SM100 TP8."""
     if comm is None or not comm.has_multicast or comm.world_size < 2:
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
@@ -83,6 +83,11 @@ def gemm_ag_supported(
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
                 and (current_arch().is_sm(10, 3) or pooler_arch)
+            )
+            or (
+                comm.world_size == 8
+                and n in (4096, 8192)
+                and current_arch().is_sm(10, 7)
             )
             or (
                 comm.world_size == 16

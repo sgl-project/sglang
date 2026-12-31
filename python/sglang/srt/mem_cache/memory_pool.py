@@ -93,7 +93,7 @@ from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.index_pool_ring import IndexPoolRing
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
-from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
+from sglang.srt.mem_cache.kv.memory.views import LabelViewSpec, MHAKVView, MLAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
@@ -2726,6 +2726,8 @@ def _set_mha_kv_buffer_prefix_valid(
 
 
 class MHATokenToKVPool(KVCache, MHAKVView):
+    kv_label_view = LabelViewSpec("separate_kv", cpu_copy="kv_chunks")
+
     _kv_fused: Optional[List[torch.Tensor]] = None  # per-layer [2, rows, ...] K/V
 
     def __init__(
@@ -4221,6 +4223,8 @@ class NoOpMHATokenToKVPool(MHATokenToKVPool):
 
 
 class MHATokenToKVPoolFP4(MHATokenToKVPool):
+    kv_label_view = LabelViewSpec("separate_kv", cpu_copy="kv_chunks", packed_fp4=True)
+
     def _create_buffers(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
@@ -4452,6 +4456,8 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
     K/V data is stored as FP8 E4M3. Per-32-element UE8M0 scale factors are
     stored beside it and passed to the FA4 MXFP8 kernel.
     """
+
+    kv_label_view = LabelViewSpec("separate_kv", cpu_copy="kv_chunks")
 
     MXFP8_SCALE_BLOCK_SIZE = 32
 
@@ -4843,6 +4849,8 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
 
 class HybridLinearKVPool(KVCache):
     """KV cache with separate pools for full and linear attention layers."""
+
+    kv_label_routing = "attention_only"
 
     cpu_copy_carries_mamba = True
 
@@ -5582,6 +5590,8 @@ def want_mla_seg_page_layout(
 
 
 class MLATokenToKVPool(KVCache, MLAKVView):
+    kv_label_view = LabelViewSpec("latent", cpu_copy="latent_chunks")
+
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False
@@ -6568,6 +6578,8 @@ class RequestTailCache(Protocol):
 
 
 class DSATokenToKVPool(MLATokenToKVPool):
+    kv_label_view = LabelViewSpec("indexed_latent")
+
     quant_block_size = 128
     index_k_with_scale_buffer_dtype = torch.uint8
     rope_storage_dtype = torch.bfloat16  # rope is always stored in bf16

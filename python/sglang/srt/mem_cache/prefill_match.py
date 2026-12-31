@@ -10,9 +10,15 @@ from typing import TYPE_CHECKING
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.kv.advance import TrackingAdvance
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.runtime_context import get_exec
+
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req, ReqKvInfo
+    from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+    from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.mem_cache.prefill_budget import PrefillBudget
     from sglang.srt.session.streaming_session import SessionMatch
 
@@ -108,6 +114,8 @@ def take_pending_state_init(
     previous: PendingStateInit,
     cow_rows: tuple[int, ...] = (),
     allow_readonly_ssm: bool = False,
+    pool: ReqToTokenPool | None = None,
+    allocator: BaseTokenToKVPoolAllocator | None = None,
 ) -> PendingStateInit:
     """Keep prior work for a stateless batch. Bound rows replace it, even with no ops."""
     if not any(req.kv.holds_mamba for req in reqs):
@@ -142,11 +150,39 @@ def take_pending_state_init(
             cow_destinations.append(kv.mamba_pool_idx.unsqueeze(0))
             kv.mamba_cow_src_index = None
             kv.mamba_needs_clear = False
+            kv.mamba_linker_prefix_len = 0
         else:
             all_readonly_ssm = False
             if kv.mamba_needs_clear:
                 clear_indices.append(kv.mamba_pool_idx.unsqueeze(0))
                 kv.mamba_needs_clear = False
+                kv.mamba_linker_prefix_len = 0
+            elif kv.mamba_linker_prefix_len:
+                restored = kv.mamba_linker_prefix_len
+                kv.mamba_linker_prefix_len = 0
+                if (
+                    req.skip_radix_cache_insert
+                    or kv.mamba_last_track_seqlen is not None
+                ):
+                    continue
+                assert pool is not None and allocator is not None
+                # Back up the restored state before the first extend overwrites its slot.
+                pos = kv.mamba_next_track_idx
+                cow_sources.append(kv.mamba_pool_idx.unsqueeze(0))
+                cow_destinations.append(kv.mamba_ping_pong_track_buffer[pos : pos + 1])
+                kv_storage_of(pool, allocator).advance(
+                    req,
+                    tracking=TrackingAdvance(
+                        boundary=restored,
+                        last_position=pos,
+                        next_position=(
+                            pos
+                            if get_exec().mamba.enable_mamba_extra_buffer_lazy
+                            else pool.get_mamba_ping_pong_other_idx(pos)
+                        ),
+                    ),
+                )
+                kv.linker_loaded_prefix_len = restored
     cow_sources_tensor = torch.cat(cow_sources) if cow_sources else None
     return PendingStateInit(
         cow_rows=cow_rows,

@@ -122,6 +122,13 @@ MAX_SCHEDULER_RPC_TIMEOUT_S = 2_147_483
 # Mirrors AttentionBackend.supports_ring_rotation; the name-level check
 # runs before backend classes are importable on every platform.
 RING_CAPABLE_ATTENTION_BACKENDS = ("fa", "sage_attn", "aiter")
+_DIT_KV_HEAD_ATTRS = (
+    "num_key_value_heads",
+    "num_kv_heads",
+    "num_query_groups",
+    "n_kv_heads",
+    "kvheads",
+)
 
 
 def _normalize_ltx2_two_stage_device_mode(mode: str | None) -> str | None:
@@ -1188,7 +1195,7 @@ class ServerArgs(DisaggServerArgsMixin):
         mode = self.ltx2_two_stage_device_mode
         env_mode = None
         if mode is None:
-            env_mode = os.getenv("SGLANG_LTX2_TWO_STAGE_DEVICE_MODE")
+            env_mode = envs.SGLANG_LTX2_TWO_STAGE_DEVICE_MODE
             mode = (
                 _normalize_ltx2_two_stage_device_mode(env_mode)
                 if env_mode
@@ -1344,25 +1351,35 @@ class ServerArgs(DisaggServerArgsMixin):
                         for role, backend in sorted(text_encoder_roles.items())
                     ),
                 )
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2BasePipelineConfig,
+        )
         from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
             MiniMaxH3PipelineConfig,
         )
 
-        if (
-            self.backend != Backend.DIFFUSERS
-            and isinstance(self.pipeline_config, MiniMaxH3PipelineConfig)
-            and self.attention_backend in ("laser_attn", "ascend_sparse_attn")
-            and "text_encoder" not in self.component_attention_backends
-            and "text_encoder" not in self.component_attention_backend_roles
-        ):
-            # Laser and Ascend sparse attention target the H3 transformer. Keep the
-            # Qwen3-VL text encoder on SDPA to preserve its causal mask semantics.
-            logger.info(
-                "Automatically set torch_sdpa backend for the MiniMax H3 text "
-                "encoder; %s applies to the transformer",
-                self.attention_backend,
-            )
-            self.component_attention_backends["text_encoder"] = "torch_sdpa"
+        sparse_transformer_models = (
+            (MiniMaxH3PipelineConfig, ("laser_attn", "ascend_sparse_attn")),
+            (Magi2BasePipelineConfig, ("ascend_sparse_attn",)),
+        )
+        for pipeline_cls, sparse_backends in sparse_transformer_models:
+            if (
+                self.backend != Backend.DIFFUSERS
+                and isinstance(self.pipeline_config, pipeline_cls)
+                and self.attention_backend in sparse_backends
+                and "text_encoder" not in self.component_attention_backends
+                and "text_encoder" not in self.component_attention_backend_roles
+            ):
+                # Sparse attention targets the transformer. Keep the text
+                # encoder on SDPA to preserve its causal mask semantics.
+                logger.info(
+                    "Automatically set torch_sdpa backend for the %s text "
+                    "encoder; %s applies to the transformer",
+                    pipeline_cls.__name__,
+                    self.attention_backend,
+                )
+                self.component_attention_backends["text_encoder"] = "torch_sdpa"
+                break
 
         if self.ring_degree > 1:
             if (
@@ -1779,8 +1796,26 @@ class ServerArgs(DisaggServerArgsMixin):
             # CPU platform reuse num_gpus to represent num cpu numa nodes as devices
             self.num_gpus = self.tp_size
 
-        if self.hsdp_shard_dim is None:
-            self.hsdp_shard_dim = self.num_gpus
+        hsdp_replicate_explicit = self.is_arg_explicitly_set("hsdp_replicate_dim")
+        hsdp_shard_explicit = self.is_arg_explicitly_set("hsdp_shard_dim")
+        if (
+            self.dp_size > 1
+            and not hsdp_replicate_explicit
+            and not hsdp_shard_explicit
+            and self.num_gpus % self.dp_size == 0
+        ):
+            # Keep FSDP sharding strictly within each DP replica by default.
+            self.hsdp_replicate_dim = self.dp_size
+            self.hsdp_shard_dim = self.num_gpus // self.dp_size
+        elif self.hsdp_shard_dim is None:
+            if (
+                hsdp_replicate_explicit
+                and self.hsdp_replicate_dim > 0
+                and self.num_gpus % self.hsdp_replicate_dim == 0
+            ):
+                self.hsdp_shard_dim = self.num_gpus // self.hsdp_replicate_dim
+            else:
+                self.hsdp_shard_dim = self.num_gpus
 
         # --cfg-parallel-size takes precedence over --enable-cfg-parallel bool.
         if self.cfg_parallel_degree is not None:
@@ -1873,17 +1908,17 @@ class ServerArgs(DisaggServerArgsMixin):
                     "Automatically set kv_gather_degree=sp_degree=2; set "
                     "--ulysses-degree explicitly to keep the Ulysses exchange"
                 )
-            elif self._dit_num_attention_heads() % self.sp_degree:
+            elif (
+                incompatibility := self._ulysses_head_incompatibility_reason()
+            ) is not None:
                 # Ulysses splits attention heads across the SP ranks and fails
                 # at the first all-to-all; K/V gather keeps every head local
                 self.kv_gather_degree = self.sp_degree
                 self.sp_split_auto = True
                 logger.info(
-                    "Automatically set kv_gather_degree=sp_degree=%d: the DiT's "
-                    "%d attention heads do not divide across %d Ulysses ranks",
+                    "Automatically set kv_gather_degree=sp_degree=%d: %s",
                     self.sp_degree,
-                    self._dit_num_attention_heads(),
-                    self.sp_degree,
+                    incompatibility,
                 )
             else:
                 self.ulysses_degree = self.sp_degree
@@ -1923,11 +1958,72 @@ class ServerArgs(DisaggServerArgsMixin):
             # On CPU, the number of GPUs is determined by the TP and SP degrees.
             self.num_gpus = self.tp_size * self.sp_degree
 
+    def _dit_arch_config(self):
+        dit_config = getattr(self.pipeline_config, "dit_config", None)
+        return getattr(dit_config, "arch_config", None)
+
     def _dit_num_attention_heads(self) -> int:
         """Head count from the DiT arch config, or 0 when the config does not set it."""
-        dit_config = getattr(self.pipeline_config, "dit_config", None)
-        arch_config = getattr(dit_config, "arch_config", None)
+        arch_config = self._dit_arch_config()
         return getattr(arch_config, "num_attention_heads", 0) or 0
+
+    def _dit_num_kv_heads(self) -> int:
+        arch_config = self._dit_arch_config()
+        if arch_config is None:
+            return 0
+        for attr in _DIT_KV_HEAD_ATTRS:
+            value = getattr(arch_config, attr, None)
+            if value:
+                return int(value)
+        return 0
+
+    def _ulysses_head_incompatibility_reason(self) -> str | None:
+        tp_size = self.tp_size
+        sp_degree = self.sp_degree
+        if tp_size < 1 or sp_degree <= 1:
+            return None
+
+        q_heads = self._dit_num_attention_heads()
+        if q_heads > 0:
+            if q_heads % tp_size != 0:
+                return (
+                    f"the DiT's {q_heads} query heads do not divide across "
+                    f"tp_size={tp_size}"
+                )
+            local_q_heads = q_heads // tp_size
+            if local_q_heads % sp_degree != 0:
+                return (
+                    f"the DiT's {local_q_heads} TP-local query heads "
+                    f"({q_heads} / tp_size={tp_size}) do not divide across "
+                    f"{sp_degree} Ulysses ranks"
+                )
+
+        kv_heads = self._dit_num_kv_heads()
+        if kv_heads > 0:
+            # Mirror QKVParallelLinear: replicate KV heads when tp_size >= kv_heads
+            # (1 local KV head per TP rank), otherwise shard them across TP.
+            if tp_size >= kv_heads:
+                if tp_size % kv_heads != 0:
+                    return (
+                        f"tp_size={tp_size} is not divisible by the DiT's "
+                        f"{kv_heads} KV heads"
+                    )
+                local_kv_heads = 1
+            else:
+                if kv_heads % tp_size != 0:
+                    return (
+                        f"the DiT's {kv_heads} KV heads do not divide across "
+                        f"tp_size={tp_size}"
+                    )
+                local_kv_heads = kv_heads // tp_size
+            if local_kv_heads % sp_degree != 0:
+                return (
+                    f"the DiT's {local_kv_heads} TP-local KV heads "
+                    f"({kv_heads} total, tp_size={tp_size}) do not divide across "
+                    f"{sp_degree} Ulysses ranks"
+                )
+
+        return None
 
     def _model_default_uses_cfg(self) -> bool:
         """
@@ -4584,7 +4680,8 @@ class ServerArgs(DisaggServerArgsMixin):
             )
 
         if (
-            self.hsdp_replicate_dim > self.num_gpus
+            self.hsdp_replicate_dim < 1
+            or self.hsdp_replicate_dim > self.num_gpus
             or self.num_gpus % self.hsdp_replicate_dim != 0
         ):
             raise ValueError(
@@ -4592,20 +4689,50 @@ class ServerArgs(DisaggServerArgsMixin):
             )
 
         if (
-            self.hsdp_shard_dim > self.num_gpus
+            self.hsdp_shard_dim < 1
+            or self.hsdp_shard_dim > self.num_gpus
             or self.num_gpus % self.hsdp_shard_dim != 0
         ):
             raise ValueError(
                 f"num_gpus ({self.num_gpus}) must be >= and divisible by hsdp_shard_dim ({self.hsdp_shard_dim})"
             )
 
+        if self.dp_size < 1:
+            raise ValueError("--dp-size must be a natural number")
+
         if self.num_gpus % self.dp_size != 0:
             raise ValueError(
                 f"num_gpus ({self.num_gpus}) must be divisible by dp_size ({self.dp_size})"
             )
 
-        if self.dp_size < 1:
-            raise ValueError("--dp-size must be a natural number")
+        if self.use_fsdp_inference and self.tp_size > 1:
+            if self.is_arg_explicitly_set("use_fsdp_inference"):
+                raise ValueError(
+                    "--use-fsdp-inference cannot be combined with --tp-size > 1 "
+                    "yet because the flat HSDP mesh would span tensor-parallel "
+                    "shards; disable --use-fsdp-inference or set --tp-size 1."
+                )
+            logger.warning(
+                "--tp-size=%d is set, automatically disabling use_fsdp_inference "
+                "because the flat HSDP mesh would span tensor-parallel shards.",
+                self.tp_size,
+            )
+            self.use_fsdp_inference = False
+
+        if self.use_fsdp_inference:
+            if self.hsdp_replicate_dim * self.hsdp_shard_dim != self.num_gpus:
+                raise ValueError(
+                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) * "
+                    f"hsdp_shard_dim ({self.hsdp_shard_dim}) must equal "
+                    f"num_gpus ({self.num_gpus}) when --use-fsdp-inference is enabled"
+                )
+            if self.hsdp_replicate_dim % self.dp_size != 0:
+                raise ValueError(
+                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) must be "
+                    f"divisible by dp_size ({self.dp_size}) when "
+                    "--use-fsdp-inference is enabled so FSDP does not shard "
+                    "across data-parallel replicas"
+                )
 
         if self.dp_size > 1 and self.disagg_role != RoleType.MONOLITHIC:
             raise ValueError(

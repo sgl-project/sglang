@@ -729,7 +729,7 @@ def get_quant_config_from_safetensors_metadata(
     if quant_config_str:
         try:
             quant_config_dict = json.loads(quant_config_str)
-        except Exception:
+        except (json.JSONDecodeError, TypeError):
             quant_config_dict = None
 
     if quant_config_dict is None:
@@ -738,7 +738,7 @@ def get_quant_config_from_safetensors_metadata(
             return None
         try:
             quant_config_dict = json.loads(quant_config_str)
-        except Exception:
+        except (json.JSONDecodeError, TypeError):
             return None
 
     if not quant_config_dict:
@@ -766,7 +766,12 @@ def get_quant_config_from_safetensors_metadata(
         config = quant_cls.from_config(quant_config_dict)
         logger.debug(f"Get quantization config from safetensors file: {file_path}")
         return config
-    except Exception as _e:
+    except Exception:
+        logger.debug(
+            "Failed to build quantization config from safetensors file %s",
+            file_path,
+            exc_info=True,
+        )
         return None
 
 

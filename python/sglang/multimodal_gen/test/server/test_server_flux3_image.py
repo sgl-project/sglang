@@ -49,7 +49,7 @@ def case():
     os.environ.get("SGLANG_TEST_FLUX3_IMAGE") != "1",
     reason="requires access to the full FLUX.3 image checkpoint",
 )
-def test_grouped_requests_multi_output_and_repeat(diffusion_server):
+def test_grouped_requests_multi_output_and_repeat(diffusion_server):  # noqa: F811
     url = f"http://localhost:{diffusion_server.port}/v1/images"
     reference = io.BytesIO()
     Image.new("RGB", (512, 512), "red").save(reference, format="PNG")

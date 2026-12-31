@@ -343,6 +343,7 @@ class StateStorage:
             req.kv.mamba_prev_track_seqlen = None
             req.kv.mamba_cow_src_index = None
             req.kv.mamba_needs_clear = False
+            req.kv.mamba_linker_prefix_len = 0
 
     def clear(self) -> None:
         self.slots.clear()

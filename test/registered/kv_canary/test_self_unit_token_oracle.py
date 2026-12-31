@@ -63,6 +63,54 @@ class TestTokenOracleManager(CustomTestCase):
             torch.equal(expected_inputs.positions[:8], forward_batch.positions)
         )
 
+    def test_padded_prefill_needs_no_request_ids(self):
+        manager = TokenOracleManager(oracle=HashOracle(vocab_size=32000))
+        rows = torch.arange(16, dtype=torch.int32, device=self.device)
+        expected = ExpectedInputs.allocate(capacity=5, device=self.device)
+        for mode, live in (
+            (ForwardMode.EXTEND, 4),
+            (ForwardMode.EXTEND, 0),
+            (ForwardMode.MIXED, 4),
+        ):
+            with self.subTest(mode=mode, live=live):
+                batch = SimpleNamespace(
+                    forward_mode=mode,
+                    global_num_token_non_padded_cpu=live,
+                    extend_num_tokens=8,
+                    input_ids=rows + 100,
+                    positions=rows,
+                )
+                expected.tokens.fill_(-1)
+                expected.positions.fill_(-1)
+                manager.fill_expected_inputs(
+                    forward_batch=batch, expected_inputs_out=expected
+                )
+                for result, source in (
+                    (expected.tokens, batch.input_ids),
+                    (expected.positions, batch.positions),
+                ):
+                    self.assertTrue(torch.equal(result[:live], source[:live]))
+                    self.assertTrue((result[live:] == -1).all().item())
+
+    def test_fill_expected_inputs_preserves_target_verify_shape_rule(self) -> None:
+        """TARGET_VERIFY retains per-request draft width validation."""
+        manager = TokenOracleManager(oracle=HashOracle(vocab_size=32000))
+        expected_inputs = ExpectedInputs.allocate(capacity=8, device=self.device)
+        bad_verify = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=SimpleNamespace(draft_token_num=4),
+            global_num_token_non_padded_cpu=4,
+            rids_int=torch.tensor([3, 7], dtype=torch.int64, device=self.device),
+            bootstrap_room_ids_int=None,
+            input_ids=torch.arange(6, dtype=torch.int64, device=self.device),
+            positions=torch.arange(6, dtype=torch.int64, device=self.device),
+        )
+        with self.assertRaisesRegex(RuntimeError, "sum\\(lens\\)=8 != num_tokens=6"):
+            manager.fill_expected_inputs(
+                forward_batch=bad_verify,
+                expected_inputs_out=expected_inputs,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
