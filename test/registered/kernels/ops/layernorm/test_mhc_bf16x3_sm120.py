@@ -226,9 +226,7 @@ def test_sm120_uses_reduced_partial_traffic_tiles(monkeypatch):
 
             return run
 
-    monkeypatch.setattr(
-        kernels_mhc, "_hc_mix_stats_bf16x3_kernel", SpyKernel()
-    )
+    monkeypatch.setattr(kernels_mhc, "_hc_mix_stats_bf16x3_kernel", SpyKernel())
     rows = 4096
     x = torch.zeros(rows, K, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(MIX, K, device="cuda", dtype=torch.float32) * 0.01
