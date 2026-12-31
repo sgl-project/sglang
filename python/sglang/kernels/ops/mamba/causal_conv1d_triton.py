@@ -1079,7 +1079,9 @@ def _qwen38_gdn_new_state(x_seq, stride_x_token, seqlen, p, s0, s1, s2):
     sequence, or the old state's position seqlen + p before the sequence."""
     src = seqlen - 3 + p
     old = tl.where(seqlen + p == 0, s0, tl.where(seqlen + p == 1, s1, s2))
-    from_x = tl.load(x_seq + src * stride_x_token, mask=src >= 0, other=0.0)
+    # 64-bit: src * a 16384-element row stride passes 2^31 at token 131072.
+    x_ptrs = x_seq + src.to(tl.int64) * stride_x_token
+    from_x = tl.load(x_ptrs, mask=src >= 0, other=0.0)
     return tl.where(src >= 0, from_x, old)
 
 
