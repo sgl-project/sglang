@@ -9,12 +9,17 @@ decode up to ``K // top_k`` requests. Both finish through the same contract.
 
 from __future__ import annotations
 
+import time
 from typing import Optional
 
 import torch
 
-from sglang.srt.layers.moe.paged_experts import runners
+from sglang.srt.layers.moe.paged_experts import runners, telemetry
 from sglang.srt.layers.moe.paged_experts.precopy import join, maybe_log
+from sglang.srt.layers.moe.paged_experts.prior import (
+    dump_prior_path,
+    get_prior_recorder,
+)
 from sglang.srt.layers.moe.paged_experts.residency import (
     DeviceResidency,
     LRUPolicy,
@@ -42,6 +47,7 @@ class EagerExecutor:
         num_experts: int,
         routed_scaling_factor: float,
         device_residency: Optional[DeviceResidency] = None,
+        layer_id: Optional[int] = None,
     ):
         self.base_method = base_method
         self.store = store
@@ -53,6 +59,13 @@ class EagerExecutor:
         self.device_residency = device_residency
         # Fused host copy: the MoE kernel reads the device residency's count.
         self.fused_host_copy = False
+        self.layer_id = layer_id
+        # Host-side telemetry counters (no extra sync unless timing is opted in).
+        self.stat_steps = 0
+        self.stat_routed = 0
+        self.stat_hits = 0
+        self.stat_misses = 0
+        self.stat_transfer_ms = 0.0
 
     def run(self, layer, dispatch_output):
         r = self.device_residency
@@ -72,6 +85,7 @@ class EagerExecutor:
         out = self._run(layer, dispatch_output)
         if r is not None:
             r.store_from(self.policy)
+        telemetry.maybe_write_stats_file()
         return out
 
     def _run(self, layer, dispatch_output):
@@ -89,13 +103,23 @@ class EagerExecutor:
         counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
         r = self.device_residency
         routed = counts.tolist() if r is None else r.load_into(self.policy, counts)
+        if dump_prior_path() and self.layer_id is not None:
+            get_prior_recorder().record(self.layer_id, routed, self.num_experts)
         distinct = [e for e in range(self.num_experts) if routed[e]]
+        pre_resident = set(self.policy.resident.keys())
+        step_routed = sum(routed[e] for e in distinct)
+        step_hits = sum(routed[e] for e in distinct if e in pre_resident)
         with self.store.host_planned():
             waves = plan_waves(
                 policy=self.policy,
                 distinct=distinct,
                 in_host_rows=self.store.in_host_rows(),
             )
+            step_misses = sum(len(w.loads) for w in waves)
+            self.stat_steps += 1
+            self.stat_routed += step_routed
+            self.stat_hits += step_hits
+            self.stat_misses += step_misses
             merged = self._run_waves(layer, dispatch_output, waves, routed, topk_ids)
         return StandardCombineInput(
             hidden_states=self.contract.finish(
@@ -118,8 +142,17 @@ class EagerExecutor:
         if is_pin_memory_available(topk_ids.device):
             to_slot = to_slot.pin_memory()
         to_slot = to_slot.to(topk_ids.device, non_blocking=True)
+        do_timing = telemetry.timing_enabled()
+        dev_mod = torch.get_device_module(topk_ids.device) if do_timing else None
         for w, wave in enumerate(waves):
-            self.store.page_in(layer=layer, loads=wave.loads)
+            if do_timing and wave.loads:
+                dev_mod.current_stream().synchronize()
+                t0 = time.perf_counter()
+                self.store.page_in(layer=layer, loads=wave.loads)
+                dev_mod.current_stream().synchronize()
+                self.stat_transfer_ms += (time.perf_counter() - t0) * 1000.0
+            else:
+                self.store.page_in(layer=layer, loads=wave.loads)
             slots = to_slot[w][topk_ids]
             if len(waves) == 1 and not self._bounded(layer, dispatch_output, slots):
                 # Only padding is outside the wave.
@@ -169,11 +202,13 @@ class DeviceExecutor:
         self.residency = residency
         self.contract = contract
         self.routed_scaling_factor = routed_scaling_factor
-        # The next MoE layer's pre-copy, launched after this layer's gather; set by
-        # ``precopy.install``.
+        # The next MoE layer's pre-copy (1-hop, and optional 2-hop), launched after this layer's
+        # gather; set by ``precopy.install``.
         self.precopy_next = None
+        self.precopy_next_2hop = None
         # Fused host copy: the MoE kernel pages the experts in as it computes.
         self.fused_host_copy = False
+        self.stat_transfer_ms = 0.0
 
     def run(self, layer, dispatch_output):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
@@ -184,6 +219,12 @@ class DeviceExecutor:
         topk_ids, topk_weights = topk_output.topk_ids, topk_output.topk_weights
         run_ids = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
         run_w = torch.empty(topk_ids.shape, dtype=torch.float32, device=topk_ids.device)
+        capturing = is_device_stream_capturing(topk_ids.device)
+        do_timing = telemetry.timing_enabled() and not capturing
+        if do_timing:
+            dev_mod = torch.get_device_module(topk_ids.device)
+            dev_mod.current_stream().synchronize()
+            t0 = time.perf_counter()
         self.store.decide_and_gather(
             r,
             topk_ids.flatten().to(torch.int32).contiguous(),
@@ -192,16 +233,22 @@ class DeviceExecutor:
             run_w.view(-1),
             host_ids=self.fused_host_copy,
         )
-        if not self.fused_host_copy and not is_device_stream_capturing(topk_ids.device):
+        if do_timing:
+            dev_mod.current_stream().synchronize()
+            self.stat_transfer_ms += (time.perf_counter() - t0) * 1000.0
+        if not self.fused_host_copy and not capturing:
             # Not a graph replay: page in what the gather left on disk before the GEMM.
             self.store.resolve_pending()
-        pre = self.precopy_next
         if (
-            pre is not None
-            and dispatch_output.hidden_states.shape[0] > 0
+            dispatch_output.hidden_states.shape[0] > 0
             and not is_in_breakable_cuda_graph()
         ):
-            pre.launch(dispatch_output.hidden_states)
+            pre = self.precopy_next
+            if pre is not None:
+                pre.launch(dispatch_output.hidden_states)
+            pre2 = self.precopy_next_2hop
+            if pre2 is not None:
+                pre2.launch(dispatch_output.hidden_states)
         # Every routed expert is now resident, or will be when the MoE kernel has run; padding
         # got slot 0 and weight 0.
         wave_output = dispatch_output._replace(

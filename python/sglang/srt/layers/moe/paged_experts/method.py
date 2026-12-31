@@ -10,7 +10,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.configs.load_config import LoadFormat
-from sglang.srt.layers.moe.paged_experts import expert_cache, precopy
+from sglang.srt.layers.moe.paged_experts import expert_cache, precopy, telemetry
 from sglang.srt.layers.moe.paged_experts.disk_tier import (
     TieredExpertStore,
     fill_file,
@@ -25,7 +25,13 @@ from sglang.srt.layers.moe.paged_experts.formats import (
     format_for,
     supported_formats,
 )
-from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency, LRUPolicy
+from sglang.srt.layers.moe.paged_experts.prior import load_prior_experts
+from sglang.srt.layers.moe.paged_experts.residency import (
+    DeviceResidency,
+    FrequencyProtectedLRUPolicy,
+    LRUPolicy,
+    use_frequency_protection,
+)
 from sglang.srt.layers.moe.paged_experts.runners import (
     contract_for,
     runner_config,
@@ -341,9 +347,27 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         self.base_method.create_moe_runner(layer=layer, moe_runner_config=config)
         self.runner = runner_of(self.base_method, layer)
 
+    def _initial_experts(self, layer, num_resident: int):
+        return load_prior_experts(
+            getattr(layer, "layer_id", None), self.num_experts, num_resident
+        )
+
+    def _seed_gpu_slots(self, layer, experts) -> None:
+        """Copy ``experts`` from host store into GPU slots 0..K-1 (used for prior seeding)."""
+        if self.tiered:
+            return
+        idx = torch.tensor(list(experts), dtype=torch.long)
+        for name, host in self.store.host.items():
+            if not host.numel():
+                continue
+            param = getattr(layer, name)
+            param.data.copy_(host.index_select(0, idx), non_blocking=False)
+
     def _place(self, layer, num_resident: int, slab, offset: int) -> int:
-        """Point the slot tables at ``slab`` from ``offset`` and fill them with experts
-        0..K-1 from the host store (as the post-load step leaves them)."""
+        """Point the slot tables at ``slab`` from ``offset`` and fill them with the initial
+        experts (prior-seeded when configured, else ``0..K-1``) from the host store."""
+        initial = self._initial_experts(layer, num_resident)
+        idx = torch.tensor(initial, dtype=torch.long) if initial is not None else None
         for name, host in self.store.host.items():
             param = getattr(layer, name)
             nbytes = num_resident * _row_bytes(host)
@@ -352,7 +376,10 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
                 (num_resident, *host.shape[1:]), host.stride()
             )
             if not self.tiered:
-                param.data.copy_(host[:num_resident])
+                if idx is not None and host.numel():
+                    param.data.copy_(host.index_select(0, idx))
+                else:
+                    param.data.copy_(host[:num_resident])
             offset += -(-nbytes // _ALIGN) * _ALIGN
         if self.tiered:  # the host rows hold other experts: read 0..K-1 from the file
             self.store.fill_slots(layer, num_resident)
@@ -360,11 +387,29 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
 
     def _build(self, layer):
         """The executors and the device residency, for the final K."""
-        self.policy = LRUPolicy(self.num_resident)
+        initial = self._initial_experts(layer, self.num_resident)
+        prior_seeded = initial is not None and not self.tiered
+        if prior_seeded and not self.auto_size:
+            self._seed_gpu_slots(layer, initial)
+        use_freq = use_frequency_protection()
+        if use_freq:
+            self.policy = FrequencyProtectedLRUPolicy(
+                self.num_resident,
+                initial_experts=initial if prior_seeded else None,
+                prior_seeded=prior_seeded,
+            )
+        else:
+            self.policy = LRUPolicy(
+                self.num_resident,
+                initial_experts=initial if prior_seeded else None,
+            )
         residency = DeviceResidency(
             num_experts=self.num_experts,
             num_slots=self.num_resident,
             device=getattr(layer, next(iter(self.store.host))).device,
+            initial_experts=initial if prior_seeded else None,
+            use_freq=use_freq,
+            prior_seeded=prior_seeded,
         )
         try:
             self._fuse_host_copy(layer=layer, residency=residency)
@@ -397,8 +442,10 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             num_experts=self.num_experts,
             routed_scaling_factor=self.routed_scaling_factor,
             device_residency=residency,
+            layer_id=getattr(layer, "layer_id", None),
         )
         self.executor.fused_host_copy = fused_host_copy
+        telemetry.register_layer(self)
 
     def _fuse_host_copy(self, layer, residency) -> None:
         """Put the extra arguments of the layer's MoE kernel launches on its runner config, so that

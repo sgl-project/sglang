@@ -1,26 +1,31 @@
-"""Pre-copy of the next MoE layer's predicted experts.
+"""Pre-copy of the next MoE layer's (1-hop or 2-hop) predicted experts.
 
 A decode step pages a layer's missing experts in only after the layer has routed, so every page-in
 sits on the critical path. With pre-copy, after a layer's gather a side stream applies the next MoE
 layer's router to this layer's input (one GEMV), and ``paged_experts_precopy_plan`` gives the next
 layer's best predicted experts that are in none of its slots (margin over the (top_k + 1)-th above
-``MARGIN``, at most ``MAX_COPIES``) that layer's least recently used slots outside the prediction,
-moving its device residency as its decide would; the gather copies them from the pinned store at a
-narrow grid (``copy_blocks``), beside this layer's compute. The next layer joins the
-side stream before it routes (``join``), so its decide sees the copied experts as resident. A right
-prediction takes a page-in off the critical path; a wrong one costs its copy and its victim slot.
+``MARGIN``, at most ``MAX_COPIES``) that layer's least recently used (or frequency-protected) slots
+outside the prediction, moving its device residency as its decide would; the gather copies them from
+the pinned store at a narrow grid (``copy_blocks``), beside this layer's compute. The next layer
+joins the side stream before it routes (``join``), so its decide sees the copied experts as resident.
+A right prediction takes a page-in off the critical path; a wrong one costs its copy and its victim
+slot.
 
-Installed for every pair of consecutive paged MoE layers whose second one routes by plain softmax
-top-k on a single-stream residual (the routers it was measured on: Qwen3-Next, Qwen3-30B;
-hyper-connection layers with ``hc_count > 1`` and other routers are skipped and logged).
-Runs in full CUDA-graph decode captures and eager steps; not inside breakable (prefill) graphs, whose
-segments could split the fork from its join. Only on CUDA-like devices, whose graphs run a side
-stream's kernels beside the main stream's.
+Opt-in extensions (default off to preserve baseline behavior on every backend):
+- ``SGLANG_PAGED_EXPERTS_PRECOPY=1``: enable pre-copy on Ascend NPU (via Triton-Ascend
+  ``npu_paged_experts_precopy_plan`` + ``NpuExpertStore.gather``).
+- ``SGLANG_PAGED_EXPERTS_PREFETCH_HOPS=2``: enable 2-hop lookahead (``L -> L+1`` and
+  ``L -> L+2``) to overlap PCIe/MemFabric DMA across two full decoder layers.
+- ``SGLANG_PAGED_EXPERTS_PRECOPY_ALLOW_HC=1``: allow pre-copy into hyper-connection layers
+  (``hc_count > 1``, e.g., Qwen4) where the contracted FFN input still predicts the next router.
+- ``SGLANG_PAGED_EXPERTS_PRECOPY_MAX_COPIES`` / ``SGLANG_PAGED_EXPERTS_PRECOPY_BLOCKS``:
+  override per-layer copy budget and side-stream grid width.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import List, Optional
 
@@ -32,6 +37,7 @@ from sglang.srt.utils.device import (
     get_device_core_count,
     is_cuda_alike,
     is_device_stream_capturing,
+    is_npu,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,11 +46,52 @@ logger = logging.getLogger(__name__)
 # blocks (about half the SMs) overlaps a Marlin layer's compute at -1.6 % of its bandwidth; 256
 # blocks slow the layer 1.7-2x.
 MARGIN, MAX_COPIES, MAX_BLOCKS = 0.0, 3, 32
+_NPU_DEFAULT_PRECOPY_BLOCKS = 24
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _npu_precopy_enabled() -> bool:
+    return (
+        os.environ.get("SGLANG_PAGED_EXPERTS_PRECOPY", "0").strip() == "1"
+        or _env_int("SGLANG_PAGED_EXPERTS_PREFETCH_HOPS", 0) >= 1
+    )
+
+
+def _allow_hc_precopy() -> bool:
+    return os.environ.get("SGLANG_PAGED_EXPERTS_PRECOPY_ALLOW_HC", "0").strip() == "1"
+
+
+def _prefetch_hops() -> int:
+    return max(1, min(2, _env_int("SGLANG_PAGED_EXPERTS_PREFETCH_HOPS", 1)))
 
 
 def copy_blocks(core_count: int) -> int:
     """The pre-copy's grid: half the device's SMs, at most ``MAX_BLOCKS``, so the copy beside a
     layer's compute takes no larger share of a smaller GPU than of the one it was measured on."""
+    override = _env_int("SGLANG_PAGED_EXPERTS_PRECOPY_BLOCKS", 0)
+    if override > 0:
+        return override
+    if is_npu():
+        return _NPU_DEFAULT_PRECOPY_BLOCKS
     return max(1, min(MAX_BLOCKS, core_count // 2))
 
 
@@ -53,7 +100,7 @@ _LOG = {"next": 0.0}
 
 
 class Precopy:
-    """Pre-copy into one layer (the target), launched by the layer before it (``launch``). Every
+    """Pre-copy into one layer (the target), launched by a preceding layer (``launch``). Every
     buffer is made here, outside any capture (a tensor made in a capture re-runs its init with
     every replay)."""
 
@@ -96,6 +143,17 @@ class Precopy:
         self.last = torch.full((k,), -1, **i32)
         self.last_stamp = torch.zeros(1, **i32)
         self.counts = torch.zeros(4, **i32)
+        # Pre-allocated NPU Triton scratch buffers (graph-capturable, zero per-step alloc).
+        self._npu_scratch = (
+            (
+                torch.empty(e, dtype=torch.float32, device=device),
+                torch.empty(top_k + 1, dtype=torch.int32, device=device),
+                torch.empty(top_k + 1, dtype=torch.float32, device=device),
+                torch.empty(k, dtype=torch.int32, device=device),
+            )
+            if device.type == "npu"
+            else None
+        )
         # Inputs a captured side stream reads: kept as long as the graphs (the caching allocator
         # tracks a block's uses on its own stream only).
         self.keep: List[torch.Tensor] = []
@@ -112,6 +170,11 @@ class Precopy:
         dev = torch.get_device_module(self.weight.device)
         main = dev.current_stream()
         self.stream.wait_stream(main)
+        # If an earlier hop already queued a pre-copy into this same target layer,
+        # wait for it on the side stream so residency mutations never race.
+        prev_join = getattr(r, "precopy_join", None)
+        if prev_join is not None:
+            self.stream.wait_event(prev_join)
         with device_stream_context(self.stream):
             x = hidden_states[:1]
             if x.dtype != self.weight.dtype:
@@ -119,22 +182,47 @@ class Precopy:
             torch.mm(x, self.weight.t(), out=self.router_out)
             if self.router_out is not self.logits:
                 self.logits.copy_(self.router_out)
-            paged_experts_precopy_plan(
-                self.logits[0],
-                self.top_k,
-                self.margin,
-                self.max_copies,
-                r.step,
-                r.slot_expert,
-                r.expert_slot,
-                r.slot_lastuse,
-                self.src,
-                self.dst,
-                self.count,
-                self.last,
-                self.last_stamp,
-                self.counts,
-            )
+            if self.weight.device.type == "npu":
+                from sglang.kernels.ops.moe.paged_experts_npu import (
+                    npu_paged_experts_precopy_plan,
+                )
+
+                npu_paged_experts_precopy_plan(
+                    self.logits[0],
+                    self.top_k,
+                    self.margin,
+                    self.max_copies,
+                    r.step,
+                    r.slot_expert,
+                    r.expert_slot,
+                    r.slot_lastuse,
+                    self.src,
+                    self.dst,
+                    self.count,
+                    self.last,
+                    self.last_stamp,
+                    self.counts,
+                    slot_freq=getattr(r, "slot_freq", None),
+                    use_freq=bool(getattr(r, "use_freq", False)),
+                    scratch=self._npu_scratch,
+                )
+            else:
+                paged_experts_precopy_plan(
+                    self.logits[0],
+                    self.top_k,
+                    self.margin,
+                    self.max_copies,
+                    r.step,
+                    r.slot_expert,
+                    r.expert_slot,
+                    r.slot_lastuse,
+                    self.src,
+                    self.dst,
+                    self.count,
+                    self.last,
+                    self.last_stamp,
+                    self.counts,
+                )
             if self.side_sleep:
                 dev._sleep(self.side_sleep)
             self.store.gather(
@@ -199,18 +287,43 @@ def _routing_ok(moe) -> Optional[str]:
 
 def _copies_ahead(store) -> bool:
     """Whether pre-copy may call this store's ``gather`` beside compute: the host store's own
-    copy (each planned expert from the pinned store into its slot, nothing else). A store that
-    replaces ``gather``, e.g. one that also plans reads of its own, is skipped until it supports
-    being copied into ahead."""
+    copy or a backend store that explicitly opts in (``supports_precopy = True``)."""
     from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
 
-    return type(store).gather is HostExpertStore.gather
+    return type(store).gather is HostExpertStore.gather or bool(
+        getattr(store, "supports_precopy", False)
+    )
+
+
+def _check_target_compat(nxt, nxt_method, hc_count, allow_hc: bool):
+    why = _routing_ok(nxt)
+    if why is None and isinstance(hc_count, int) and hc_count > 1 and not allow_hc:
+        why = "a hyper-connection residual"
+    if why is None and not _copies_ahead(nxt_method.device_executor.store):
+        why = "a store that plans its own copies"
+    weight = nxt.gate.weight
+    experts = nxt_method.device_executor.residency.expert_slot.numel()
+    # Each layer's own routing width (some models set it per layer).
+    top_k = int(nxt.topk.topk_config.top_k or 0) if why is None else 0
+    if why is None and weight.dtype not in (torch.bfloat16, torch.float16):
+        why = f"a {weight.dtype} router"
+    if why is None and weight.shape[0] != experts:
+        why = "a router width other than the expert count (redundant experts)"
+    if why is None and experts > 1024:
+        why = f"{experts} experts (at most 1024)"
+    if why is None and not 1 <= top_k <= min(32, experts - 1):
+        why = f"top-{top_k} routing (1 to 32)"
+    if why is None and nxt_method.num_resident <= top_k:
+        why = "no slot beyond the routed ones"
+    if why is None and nxt_method.num_resident >= experts:
+        why = "every expert resident"
+    return why, weight, top_k
 
 
 def install(model) -> int:
     """Before the decode graphs are captured (the executors are final): link each paged MoE layer
-    with a device executor to the next one whose routing the plan can predict; return how many
-    pre-copies there are."""
+    with a device executor to the next one (and optionally +2 hop) whose routing the plan can
+    predict; return how many pre-copies there are."""
     from sglang.srt.layers.moe.paged_experts.method import PagedExpertsMoEMethod
 
     layers = getattr(getattr(model, "model", None), "layers", None) or []
@@ -232,42 +345,59 @@ def install(model) -> int:
     if len(moes) < 2:
         return 0
     if not is_cuda_alike():
-        # Measured on a B60: in an XPU graph a side stream's kernels run after the main
-        # stream's, so a copy ahead is a copy on the critical path (decode 10-14 % slower).
-        logger.info("Paged experts: no pre-copy (it runs on CUDA-like devices only)")
-        return 0
+        if not (is_npu() and _npu_precopy_enabled()):
+            # Measured on a B60: in an XPU graph a side stream's kernels run after the main
+            # stream's, so a copy ahead is a copy on the critical path (decode 10-14 % slower).
+            logger.info("Paged experts: no pre-copy (it runs on CUDA-like devices only)")
+            return 0
+
+    allow_hc = _allow_hc_precopy()
+    hops = _prefetch_hops()
+    max_copies = max(1, _env_int("SGLANG_PAGED_EXPERTS_PRECOPY_MAX_COPIES", MAX_COPIES))
+    margin = _env_float("SGLANG_PAGED_EXPERTS_PRECOPY_MARGIN", MARGIN)
     stream = None
     skipped = {}
-    for (_, method, _), (nxt, nxt_method, hc_count) in zip(moes, moes[1:]):
-        why = _routing_ok(nxt)
-        if why is None and isinstance(hc_count, int) and hc_count > 1:
-            why = "a hyper-connection residual"
-        if why is None and not _copies_ahead(nxt_method.device_executor.store):
-            why = "a store that plans its own copies"
-        weight = nxt.gate.weight
-        experts = nxt_method.device_executor.residency.expert_slot.numel()
-        # Each layer's own routing width (some models set it per layer).
-        top_k = int(nxt.topk.topk_config.top_k or 0) if why is None else 0
-        if why is None and weight.dtype not in (torch.bfloat16, torch.float16):
-            why = f"a {weight.dtype} router"
-        if why is None and weight.shape[0] != experts:
-            why = "a router width other than the expert count (redundant experts)"
-        if why is None and experts > 1024:
-            why = f"{experts} experts (at most 1024)"
-        if why is None and not 1 <= top_k <= min(32, experts - 1):
-            why = f"top-{top_k} routing (1 to 32)"
-        if why is None and nxt_method.num_resident <= top_k:
-            why = "no slot beyond the routed ones"
-        if why is None and nxt_method.num_resident >= experts:
-            why = "every expert resident"
+    hop2_count = 0
+
+    for idx in range(len(moes) - 1):
+        _, method, _ = moes[idx]
+        nxt, nxt_method, hc_count = moes[idx + 1]
+        why, weight, top_k = _check_target_compat(nxt, nxt_method, hc_count, allow_hc)
         if why is not None:
             skipped[why] = skipped.get(why, 0) + 1
             continue
         if stream is None:
             stream = create_device_stream(weight.device)
-        pre = Precopy(nxt_method, weight.data, top_k, stream)
+        pre = Precopy(
+            nxt_method,
+            weight.data,
+            top_k,
+            stream,
+            margin=margin,
+            max_copies=max_copies,
+        )
         method.device_executor.precopy_next = pre
         precopies.append(pre)
+
+        # Optional 2-hop lookahead (L -> L+2) to widen the DMA overlap window across two layers.
+        if hops >= 2 and idx + 2 < len(moes):
+            nxt2, nxt2_method, hc_count2 = moes[idx + 2]
+            why2, weight2, top_k2 = _check_target_compat(
+                nxt2, nxt2_method, hc_count2, allow_hc
+            )
+            if why2 is None:
+                pre2 = Precopy(
+                    nxt2_method,
+                    weight2.data,
+                    top_k2,
+                    stream,
+                    margin=margin,
+                    max_copies=max_copies,
+                )
+                method.device_executor.precopy_next_2hop = pre2
+                precopies.append(pre2)
+                hop2_count += 1
+
     if skipped:
         logger.info(
             "Paged experts: no pre-copy into %s",
@@ -275,7 +405,7 @@ def install(model) -> int:
         )
     if not precopies:
         return 0
-    # cuBLAS sets up its workspace for a stream on the first GEMM there: do it before any capture.
+    # Warm up the GEMM workspace on the side stream before any graph capture.
     with device_stream_context(stream):
         p = precopies[0]
         x = torch.zeros(
@@ -283,9 +413,18 @@ def install(model) -> int:
         )
         torch.mm(x, p.weight.t(), out=p.router_out)
     stream.synchronize()
-    logger.info(
-        "Paged experts: pre-copy of predicted experts into %d of %d MoE layers",
-        len(precopies),
-        len(moes),
-    )
+    if hop2_count:
+        logger.info(
+            "Paged experts: 2-hop pre-copy of predicted experts installed (%d 1-hop + %d 2-hop links across %d MoE layers, max_copies=%d)",
+            len(precopies) - hop2_count,
+            hop2_count,
+            len(moes),
+            max_copies,
+        )
+    else:
+        logger.info(
+            "Paged experts: pre-copy of predicted experts into %d of %d MoE layers",
+            len(precopies),
+            len(moes),
+        )
     return len(precopies)

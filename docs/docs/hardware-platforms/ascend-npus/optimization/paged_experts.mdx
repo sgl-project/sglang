@@ -90,5 +90,23 @@ The ACL path requires `sgl-kernel-npu` with `register_acl_host_memory` and
 pool has initialized, SGLang reports the error. It only selects the fallback
 during initialization.
 
+## Optional Ascend performance extensions
+
+The Ascend paged-experts backend exposes opt-in extensions built directly on top
+of `--enable-paged-experts` (all disabled by default to preserve baseline
+behavior):
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `SGLANG_PAGED_EXPERTS_EVICTION_POLICY` | `lru` | Set to `tinylfu` to enable frequency-protected LRU victim selection (with periodic decay) on both eager host waves and device ACLGraph kernels. |
+| `SGLANG_PAGED_EXPERTS_PRIOR_PATH` | unset | Path to a JSON file mapping layer IDs to ranked hot expert IDs for warm slot seeding at startup (replaces `0..K-1` cold init). |
+| `SGLANG_PAGED_EXPERTS_DUMP_PRIOR_PATH` | unset | Dump observed per-layer routing frequencies to JSON at exit to generate an offline prior file. |
+| `SGLANG_PAGED_EXPERTS_PRECOPY` | `0` | Set to `1` to enable side-stream pre-copy of predicted next-layer experts on Ascend (`npu_paged_experts_precopy_plan`). |
+| `SGLANG_PAGED_EXPERTS_PREFETCH_HOPS` | `1` | Set to `2` to enable 2-hop lookahead (`L -> L+1, L+2`) for wider DMA-compute overlap. |
+| `SGLANG_PAGED_EXPERTS_PRECOPY_ALLOW_HC` | `0` | Set to `1` to allow pre-copy into hyper-connection MoE layers (e.g., Qwen4). |
+| `SGLANG_NPU_WAIT_ADMISSION` | `0` | Set to `1` to throttle prefill admission when Mamba state occupancy or paged-experts sliding-window miss rate exceeds threshold (`SGLANG_NPU_WAIT_MAMBA_RATIO`, `SGLANG_NPU_WAIT_MISS_THR`). |
+| `SGLANG_NPU_PLE_HBM_CACHE` | `0` | Set to `1` to enable a lossless, ACLGraph-capturable 65K HBM hot-row cache in front of Qwen4 UVA PLE lookups. |
+| `SGLANG_PAGED_EXPERTS_STATS_FILE` | unset | Periodically write JSON telemetry (`hit_rate`, `miss_rate`, `h2d_bytes`, `exposed_transfer_ms`, `precopy`) for attribution benchmarks. |
+
 For the shared slot and eviction algorithms, see
 [How Paged Experts works](/docs/advanced_features/paged_experts#how-it-works).
