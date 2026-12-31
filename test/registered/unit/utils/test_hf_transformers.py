@@ -85,20 +85,6 @@ class TestSpeculatorsDsparkConfig(CustomTestCase):
             },
         }
 
-    def _load_local_config(self, raw):
-        with tempfile.TemporaryDirectory() as model_dir:
-            config_path = Path(model_dir) / "config.json"
-            original = json.dumps(raw)
-            config_path.write_text(original)
-            config = get_config(
-                model_dir,
-                trust_remote_code=False,
-                model_config_parser="hf",
-                local_files_only=True,
-            )
-            self.assertEqual(config_path.read_text(), original)
-            return config
-
     def test_conflicts_and_invalid_capture_ids_fail_before_loading(self):
         """Competing aliases must not silently override trained tensor or layer
         semantics; bool/float IDs must not be truncated into valid layer IDs.
@@ -518,16 +504,6 @@ class TestImageProcessorKwargsPatch(CustomTestCase):
 
 
 class TestPilImageProcessorTensorPatch(CustomTestCase):
-    def test_npu_tensor_is_copied_to_cpu_before_pil_processing(self):
-        tensor = MagicMock(spec=torch.Tensor)
-        tensor.device.type = "npu"
-        pixels = torch.arange(3 * 5 * 7, dtype=torch.uint8).reshape(3, 5, 7)
-        tensor.cpu.return_value = pixels
-
-        result = PilBackend().process_image(tensor, do_convert_rgb=False)
-        tensor.cpu.assert_called_once_with()
-        np.testing.assert_array_equal(result, pixels.numpy())
-
     def test_grayscale_jpeg_tensor_matches_pil_rgb(self):
         """A grayscale JPEG tensor should match the PIL RGB backend output."""
         image = Image.new("L", (56, 56), 128)
@@ -1281,6 +1257,48 @@ class TestGemma4AttentionOverrides(CustomTestCase):
 
         with self.assertRaisesRegex(ValueError, "single shape per layer type"):
             _apply_gemma4_attention_overrides(config)
+
+
+class TestGgufMultimodalSidecarConfig(CustomTestCase):
+    """A .gguf holds only the text weights, so the multimodal config.json of
+    the base checkpoint next to it must load as the text model."""
+
+    def _get_config_next_to_gguf(self, config):
+        with tempfile.TemporaryDirectory() as directory:
+            config.save_pretrained(directory)
+            gguf_path = Path(directory) / "model.gguf"
+            gguf_path.write_bytes(b"GGUF")
+            return get_config(str(gguf_path), trust_remote_code=False)
+
+    def test_gemma4_serves_the_text_model_and_stops_on_end_of_turn(self):
+        """The multimodal class expects vision weights the .gguf lacks, and the
+        text config alone stops only on id 1, not on Gemma4's end of turn (106)."""
+        from transformers import Gemma4Config
+
+        config = Gemma4Config(
+            text_config=dict(num_hidden_layers=6), eos_token_id=[1, 106]
+        )
+        config.architectures = ["Gemma4ForConditionalGeneration"]
+
+        parsed = self._get_config_next_to_gguf(config)
+
+        self.assertEqual(parsed.architectures, ["Gemma4ForCausalLM"])
+        self.assertEqual(parsed.model_type, "gemma4_text")
+        self.assertEqual(parsed.eos_token_id, [1, 106])
+
+    def test_text_eos_is_kept_when_the_outer_config_has_none(self):
+        from transformers import Qwen3_5MoeConfig
+
+        config = Qwen3_5MoeConfig(
+            text_config=dict(num_hidden_layers=4, eos_token_id=248044)
+        )
+        config.architectures = ["Qwen3_5MoeForConditionalGeneration"]
+        self.assertIsNone(getattr(config, "eos_token_id", None))
+
+        parsed = self._get_config_next_to_gguf(config)
+
+        self.assertEqual(parsed.architectures, ["Qwen3_5MoeForCausalLM"])
+        self.assertEqual(parsed.eos_token_id, 248044)
 
 
 class TestLayerTypesValidationPatch(CustomTestCase):

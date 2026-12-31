@@ -28,7 +28,7 @@ PAD_SLOT_ID = -1
 CAUSAL_CONV1D_FWD_BLOCK_M = 16
 
 
-@triton.jit(do_not_specialize=["num_cache_lines"])
+@triton.jit(do_not_specialize=["total_tokens", "num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
     # Pointers to matrices
     x_ptr,  # (dim, cu_seqlen) holding `batch` of actual sequences + padded sequences
@@ -130,7 +130,34 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         conv_state_batch_coord = idx_seq
     if USE_PAD_SLOT:  # noqa
         if conv_state_batch_coord == pad_slot_id:
-            # not processing as this is not the actual sequence
+            # not processing as this is not the actual sequence, but its output
+            # rows belong to the caller's `out` buffer and must not stay
+            # uninitialized: zero them instead.
+            for idx_token in tl.static_range(BLOCK_M):
+                if idx_token < segment_len:
+                    output_token = (sequence_start_index + token_offset + idx_token).to(
+                        tl.int64
+                    )
+                    if OUTPUT_SPLIT_SIZE:
+                        o_ptrs = (
+                            o_ptr
+                            + (idx_feats // OUTPUT_SPLIT_SIZE).to(tl.int64)
+                            * total_tokens
+                            * OUTPUT_SPLIT_SIZE
+                            + output_token * OUTPUT_SPLIT_SIZE
+                            + (idx_feats % OUTPUT_SPLIT_SIZE).to(tl.int64)
+                        )
+                    else:
+                        o_ptrs = (
+                            o_ptr
+                            + output_token * stride_o_token
+                            + idx_feats.to(tl.int64) * stride_o_dim
+                        )
+                    tl.store(
+                        o_ptrs,
+                        tl.zeros((BLOCK_N,), dtype=o_ptr.dtype.element_ty),
+                        mask=idx_feats < dim,
+                    )
             return
     conv_states_base = (
         conv_states_ptr
@@ -624,7 +651,9 @@ def _causal_conv1d_fn_triton(
     elif out.dim() == 2:
         stride_o_seq = 0
         stride_o_dim = out.stride(0)
-        stride_o_token = out.stride(1)
+        # empty_like keeps the pitch of x for a single token and packs the rest;
+        # a kernel is compiled per pitch.
+        stride_o_token = out.stride(1) if cu_seqlen > 1 else dim
     else:
         stride_o_seq = out.stride(0)
         stride_o_dim = out.stride(1)
@@ -1022,7 +1051,35 @@ def _causal_conv1d_update_kernel(
         conv_state_batch_coord = idx_seq
     if USE_PAD_SLOT:  # noqa
         if conv_state_batch_coord == pad_slot_id:
-            # not processing as this is not the actual sequence
+            # not processing as this is not the actual sequence, but its output
+            # rows belong to the caller's `out` buffer and must not stay
+            # uninitialized: zero them instead. conv_state/conv_window stay
+            # untouched for padded slots.
+            zeros = tl.zeros((BLOCK_N,), dtype=o_ptr.dtype.element_ty)
+            for idx_token in tl.static_range(seqlen):
+                o_ptrs = (
+                    o_ptr
+                    + idx_seq.to(tl.int64) * stride_o_seq
+                    + idx_token * stride_o_token
+                    + idx_feats.to(tl.int64) * stride_o_dim
+                )
+                tl.store(o_ptrs, zeros, mask=idx_feats < dim)
+            if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
+                if tl.program_id(1) == 0:
+                    idx_tokens = tl.arange(0, NP2_SEQLEN)
+                    retrieve_parent_token_ptrs = (
+                        retrieve_parent_token_ptr
+                        + idx_seq.to(tl.int64) * stride_retrieve_parent_token_seq
+                        + idx_tokens.to(tl.int64) * stride_retrieve_parent_token_token
+                    )
+                    tl.store(
+                        retrieve_parent_token_ptrs,
+                        tl.zeros(
+                            (NP2_SEQLEN,),
+                            dtype=retrieve_parent_token_ptr.dtype.element_ty,
+                        ),
+                        mask=idx_tokens < seqlen,
+                    )
             return
 
     if IS_SPEC_DECODING:
