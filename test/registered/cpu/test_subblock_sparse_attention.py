@@ -156,6 +156,21 @@ class TestSubBlockSparseAttentionDispatch(CustomTestCase):
 
         self.assertIs(runner, _sm100_sparse_attention)
 
+    def test_dispatches_sm103(self):
+        device = torch.device("cuda:0")
+        with patch("torch.cuda.get_device_capability", return_value=(10, 3)):
+            runner = _get_subblock_sparse_attention_runner(device)
+
+        self.assertIs(runner, _sm100_sparse_attention)
+
+    def test_rejects_sage_fp8_on_sm103(self):
+        device = torch.device("cuda:0")
+        with (
+            patch("torch.cuda.get_device_capability", return_value=(10, 3)),
+            self.assertRaisesRegex(RuntimeError, "does not support SubBlock"),
+        ):
+            _get_subblock_sparse_attention_runner(device, "sage_fp8")
+
     def test_dispatches_sm90_sage_fp8_independently_from_bf16(self):
         device = torch.device("cuda:0")
         with patch("torch.cuda.get_device_capability", return_value=(9, 0)):
@@ -329,12 +344,31 @@ class TestSubBlockSparseAttentionDispatch(CustomTestCase):
         self.assertIs(kwargs["q2k_block_nums"], block_counts)
         self.assertEqual(kwargs["softmax_scale"], 0.125)
 
+    def test_platform_resolver_loads_sm100_dependency_for_sm103(self):
+        capability = Mock(major=10, minor=3)
+        capability.as_version_str.return_value = "10.3"
+        platform = Mock()
+        platform.get_device_capability.return_value = capability
+
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.attention.backends."
+            "subblock_sparse.load_bsa_attn_blk64_fwd"
+        ) as load_sm100:
+            resolved = _SubBlockSparseAttentionBackendResolver.resolve(platform)
+
+        self.assertEqual(
+            resolved,
+            "sglang.multimodal_gen.runtime.layers.attention.backends."
+            "subblock_sparse_attn.SubBlockSparseAttentionBackend",
+        )
+        load_sm100.assert_called_once_with()
+
     def test_rejects_unsupported_compute_capability(self):
         device = torch.device("cuda:0")
-        with patch("torch.cuda.get_device_capability", return_value=(10, 3)):
+        with patch("torch.cuda.get_device_capability", return_value=(8, 9)):
             with self.assertRaisesRegex(
                 RuntimeError,
-                "supports compute capability 9.0, 10.0, or 12.0;.*10.3 device",
+                "supports compute capability 9.0, 10.0, 10.3, or 12.0;.*8.9 device",
             ):
                 _get_subblock_sparse_attention_runner(device)
 

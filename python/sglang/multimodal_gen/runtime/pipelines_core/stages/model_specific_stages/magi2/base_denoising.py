@@ -746,6 +746,12 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             and getattr(transformer, "_sglang_asym_cache_controller", None) is None
         ):
             return False
+        from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+            has_active_lora_delta,
+        )
+
+        if any(has_active_lora_delta(m) for m in transformer.modules()):
+            return False
         # Blackwell SM10x grouped BF16 MoE calls counts.tolist() for small-expert
         # cuBLAS correction, which cannot be captured inside a CUDA graph.
         # On multi-GPU ROCm with active SDMA pipelining, keep the pipelined SDMA

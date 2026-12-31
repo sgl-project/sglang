@@ -2058,7 +2058,11 @@ def _use_fp8_block_gemv(
         and weight_scale.shape
         == ((weight.shape[0] + 127) // 128, weight.shape[1] // 128)
         and use_hopper_fp8_block_gemv(
-            input_2d.shape[0], weight.shape[0], weight.shape[1], block_size
+            input_2d.shape[0],
+            weight.shape[0],
+            weight.shape[1],
+            block_size,
+            device=input_2d.device,
         )
     )
 
@@ -2111,7 +2115,7 @@ def can_use_fused_kda_output_quant(
     ):
         return False
     return _fp8_block_gemv_enabled() and use_hopper_fp8_block_gemv(
-        m, n, k, quant_method.weight_block_size
+        m, n, k, quant_method.weight_block_size, device=weight.device
     )
 
 
@@ -2788,6 +2792,7 @@ def triton_w8a8_block_fp8_linear(
 
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
+    platform = get_platform()
     if (
         weight_bf16 is not None
         and input_scale is None
@@ -2801,6 +2806,22 @@ def triton_w8a8_block_fp8_linear(
         output = torch.nn.functional.linear(
             dequant_group_fp8_to_bf16(q_input, x_scale), weight_bf16
         )
+    elif (
+        platform.is_cuda
+        and output_dtype == torch.bfloat16
+        and not act_scale_ue8m0
+        and get_fp8_gemm_runner_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and use_hopper_fp8_block_gemv(
+            q_input.shape[0],
+            weight.shape[0],
+            weight.shape[1],
+            block_size,
+            device=q_input.device,
+        )
+        and platform.device_capability == (8, 9)
+    ):
+        output = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)
     else:
         output = w8a8_block_fp8_matmul_triton(
             q_input,

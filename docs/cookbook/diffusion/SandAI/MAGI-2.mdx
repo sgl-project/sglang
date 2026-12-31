@@ -178,7 +178,7 @@ On four H200s, the default SP4 took 511 s for a 10-second 720p clip, versus 527 
 
 ### Multi-node scaling (Ring × Ulysses)
 
-Cross-node `Ring × Ulysses` parallelism requires [PR #62745](https://github.com/sgl-project/sglang/pull/62745). Use it to cut 720p denoising latency across multiple nodes or fit 20-second and longer BF16 clips in GPU HBM without host offloading. In the [command builder](#1-quick-start), choose **Official BF16**, 4 or 8 datacenter GPUs per node (B300, B200, H200, MI355X, or MI350X), and increase **Nodes**.
+Cross-node `Ring × Ulysses` parallelism ([PR #62745](https://github.com/sgl-project/sglang/pull/62745)) cuts 720p denoising latency across multiple nodes or fits 20-second and longer BF16 clips in GPU HBM without host offloading. In the [command builder](#1-quick-start), choose **Official BF16**, 4 or 8 datacenter GPUs per node (B300, B200, H200, MI355X, or MI350X), and increase **Nodes**.
 
 - **Intra-node Ulysses and MoE EP:** Each host runs one Ulysses and Expert Parallelism group (`ep_size = ulysses_degree <= 8`, matching `gpus_per_node` = 4 or 8) dividing the 8 KV heads and 16 MoE heads. MoE All-to-All and weight loading stay strictly intra-node with zero cross-node MoE exchange.
 - **Inter-node GQA KV Ring:** Set `--ring-degree` to `--nnodes` so `--num-gpus = nnodes × gpus_per_node = ulysses_degree × ring_degree`. Double-buffered P2P Ring transfers only local GQA KV heads (8× smaller than Q) across nodes and combines chunks with a fused Triton FP32 online-softmax merge kernel and learned attention sinks.
@@ -189,7 +189,7 @@ Run the same command on every node with `NODE_RANK=0` on the head node, `NODE_RA
 
 <Tabs>
 <Tab title="2 × 8 MI355X (U8×R2)">
-For Balanced FP8 experts with per-chunk Modality-Split MXFP8 video attention, add `SGLANG_MAGI2_BASE_TIER=fp8_mxfp8attn` and request `quality="high"`.
+For Balanced FP8 experts with per-chunk Modality-Split MXFP8 video attention, add `SGLANG_MAGI2_BASE_TIER=fp8_mxfp8attn` and request `quality="high"`. For Fast A8W4 experts (lowest VRAM, ~61–76 GiB/GPU), add `SGLANG_MAGI2_BASE_TIER=mxfp4_fast` and request `quality="high"`.
 
 ```bash Run on both nodes (NODE_RANK=0 on head, 1 on worker)
 SGLANG_USE_AITER=1 \
@@ -229,7 +229,7 @@ For BF16 dense on `2 × 4` B300/B200 (or `2 × 8` H200), unset the FP8 variables
 </Tab>
 </Tabs>
 
-See [Multi-node scaling measurements](#multi-node-scaling-2-x-8-mi355x) for 1-node versus 2-node 720p scaling, exact-input parity, and the 2-node HTTP `/v1/videos` check.
+See [Multi-node scaling measurements](#multi-node-scaling-2-x-8-mi355x) for 1-node versus 2-node 720p scaling, exact-input parity, and 2-node HTTP `/v1/videos` end-to-end benchmarks.
 
 ### NVFP4 experts on Blackwell
 
@@ -968,11 +968,35 @@ These offline runs measure steady-state **per-step DiT denoising latency** (not 
   </tbody>
 </table>
 
-#### End-to-end 2-node HTTP serving check (`2 × 8` MI355X)
+#### End-to-end 2-node HTTP serving (`2 × 8` MI355X)
 
-- **Server:** `sglang serve --nnodes 2 --num-gpus 16 --ulysses-degree 8 --ring-degree 2 --encoder-parallel fold` in BF16 lossless (`SGLANG_USE_AITER=1`, `SGLANG_ROCM_MHA_V4=1`, all 40 DiT layers resident, Cache-DiT off).
-- **Intra-node Qwen3.5-27B TP:** Node 0 loaded tensor-parallel `TP=8` Qwen3.5-27B (`8.76 GiB` model size per rank); Node 1 loaded only the CPU vision peer (`0.00 GiB` VRAM, `0.00 GiB` pinned host memory).
-- **Request (`POST /v1/videos`, 5 s · 540p · 25 fps, seed 42):** Completed in **24.57 s** inference time (**27.02 s** HTTP wall time) at **147.5 GiB** peak VRAM per GPU. `ffprobe` verified the returned MP4 (`896 × 512` H.264 video, 126 frames, 44.1 kHz 2-channel AAC audio).
+Measured on `sgl-project/sglang` `main @ 6d268728` (including [PR #62745](https://github.com/sgl-project/sglang/pull/62745) and [PR #63420](https://github.com/sgl-project/sglang/pull/63420)) across two 8× MI355X nodes connected by RoCE RDMA (`SGLANG_USE_AITER=1`, `SGLANG_ROCM_MHA_V4=1`, `sglang serve --nnodes 2 --num-gpus 16 --ulysses-degree 8 --ring-degree 2 --encoder-parallel fold`, all 40 DiT layers resident, 16 Euler steps, seed 42, official `sand-ai/MAGI-2` weights). Server startup completed in **141.0 s** (BF16 dense), **120.0 s** (FP8 dense), and **117.0 s** (A8W4); with `--encoder-parallel fold`, Node 0 loaded tensor-parallel `TP=8` Qwen3.5-27B (`8.76 GiB` per rank) while Node 1 kept only the CPU vision peer (`0.00 GiB` Qwen LLM VRAM).
+
+All 16/16 `POST /v1/videos` requests completed end to end with valid H.264 video and 44.1 kHz stereo AAC audio MP4s:
+
+<table>
+  <thead><tr><th>Profile</th><th>Clip</th><th>Cache-DiT</th><th>Inference (s)</th><th>Peak VRAM (GiB/GPU)</th><th>10s 720p post-mux PSNR ↑ / PCM cos ↑</th></tr></thead>
+  <tbody>
+    <tr><td>BF16 dense (<code>lossless</code>)</td><td>2s · 720p · 25 fps</td><td>Off</td><td>27.28</td><td>150.15</td><td>—</td></tr>
+    <tr><td>BF16 dense (<code>lossless</code>)</td><td>10s · 540p · 12.5 fps</td><td>Off</td><td>10.78</td><td>147.70</td><td>—</td></tr>
+    <tr><td>BF16 dense (<code>lossless</code>)</td><td>10s · 720p · 25 fps</td><td>Off</td><td>74.92</td><td>155.50</td><td>Reference</td></tr>
+    <tr><td>BF16 dense (<code>lossless</code>)</td><td>20s · 720p · 25 fps</td><td>Off</td><td>248.26</td><td>157.85</td><td>—</td></tr>
+    <tr><td>BF16 dense (<code>lossless</code>)</td><td>30s · 720p · 25 fps</td><td>Off</td><td>524.86</td><td>162.75</td><td>—</td></tr>
+    <tr><td>FP8 dense (<code>fp8_mxfp8attn</code>)</td><td>2s · 720p · 25 fps</td><td>Off</td><td>18.72</td><td>204.05</td><td>—</td></tr>
+    <tr><td>FP8 dense (<code>fp8_mxfp8attn</code>)</td><td>10s · 540p · 12.5 fps</td><td>Off</td><td>9.39</td><td>201.58</td><td>—</td></tr>
+    <tr><td>FP8 dense (<code>fp8_mxfp8attn</code>)</td><td>10s · 540p · 12.5 fps</td><td>W8-S5</td><td>5.23</td><td>205.88</td><td>—</td></tr>
+    <tr><td>FP8 dense (<code>fp8_mxfp8attn</code>)</td><td>10s · 720p · 25 fps</td><td>Off</td><td>48.12</td><td>213.08</td><td>22.65 dB / 0.9931</td></tr>
+    <tr><td>FP8 dense (<code>fp8_mxfp8attn</code>)</td><td>10s · 720p · 25 fps</td><td>W8-S5</td><td>35.41</td><td>216.12</td><td>22.74 dB / 0.9894</td></tr>
+    <tr><td>FP8 dense (<code>fp8_mxfp8attn</code>)</td><td>20s · 720p · 25 fps</td><td>Off</td><td>160.99</td><td>211.79</td><td>—</td></tr>
+    <tr><td>A8W4 (<code>mxfp4_fast</code>)</td><td>2s · 720p · 25 fps</td><td>Off</td><td>18.07</td><td>64.26</td><td>—</td></tr>
+    <tr><td>A8W4 (<code>mxfp4_fast</code>)</td><td>10s · 540p · 12.5 fps</td><td>W8-S5</td><td>6.78</td><td>61.35</td><td>—</td></tr>
+    <tr><td>A8W4 (<code>mxfp4_fast</code>)</td><td>10s · 720p · 25 fps</td><td>Off</td><td>41.34</td><td>69.51</td><td>21.44 dB / 0.9490</td></tr>
+    <tr><td>A8W4 (<code>mxfp4_fast</code>)</td><td>10s · 720p · 25 fps</td><td>W8-S5</td><td>29.02</td><td>75.84</td><td>21.64 dB / 0.9483</td></tr>
+    <tr><td>A8W4 (<code>mxfp4_fast</code>)</td><td>30s · 720p · 25 fps</td><td>Off</td><td>284.66</td><td>73.67</td><td>—</td></tr>
+  </tbody>
+</table>
+
+- **Measurement notes:** `Inference (s)` is the server-reported inference duration per HTTP request; `Peak VRAM` is peak per-GPU allocated memory. Quality metrics on `10s · 720p` (250 frames) compare decoded post-mux MP4 video and stereo PCM audio against the `2 × 8` MI355X BF16 lossless MP4 (`10s · 720p`, Cache-DiT off), so values include H.264/AAC compression and are not directly comparable to the pre-mux single-node table above. Under `ring_degree > 1`, `W8-S5` runs modality-split TaylorSeer (`audio_never_skip` omitted).
 
 #### NVIDIA multi-node status
 
