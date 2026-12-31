@@ -1,7 +1,6 @@
 export const config = {
   modelName: "Ling-3.1-flash",
   supportedHardware: ["h20-3e", "h200", "h800", "h100", "b200", "gb300", "mi300x", "mi325x", "mi350x", "mi355x"],
-  groupHardware: false,
   variants: [{ id: "default", label: "Ling-3.1-flash" }],
   quantizations: [{ id: "fp8", label: "FP8" }],
   strategies: [{ id: "low-latency", label: "Low-Latency" }, { id: "high-throughput", label: "High-Throughput" }],

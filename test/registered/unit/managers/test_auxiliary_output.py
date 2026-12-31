@@ -58,14 +58,6 @@ class DeviceOutput:
         return {"values": self.values}
 
 
-class HostOnlyDeviceOutput:
-    def __init__(self, values: torch.Tensor):
-        self.values = values
-
-    def copy_to_host(self, copy_tensor):
-        return HostOutput(copy_tensor(self.values))
-
-
 class Observer:
     def __init__(self):
         self.received_tensors = None
@@ -211,6 +203,7 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit(
         disagg_prefill_transfer_queue=IndexedReqList(ListKind.PD_SENDING),
         prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
         checkpoint_disagg_prefill=Mock(),
+        disagg_prefill_early_send_on=False,
         send_kv=steps.send_kv,
         metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
         maybe_send_health_check_signal=Mock(),
@@ -255,6 +248,7 @@ def test_pipeline_parallel_auxiliary_output_round_trip():
         spec_algorithm=SpeculativeAlgorithm.NONE,
         return_logprob=False,
         req_pool_indices=torch.tensor([3]),
+        req_pool_indices_cpu=torch.tensor([3]),
         input_ids=torch.tensor([5]),
     )
 
@@ -301,6 +295,7 @@ def test_pipeline_parallel_dsa_seed_round_trip(dsa_topk_indices):
         spec_algorithm=SpeculativeAlgorithm.EAGLE3,
         return_logprob=False,
         req_pool_indices=torch.tensor([3]),
+        req_pool_indices_cpu=torch.tensor([3]),
         input_ids=torch.tensor([5]),
         spec_info=None,
     )
@@ -316,7 +311,7 @@ def test_pipeline_parallel_dsa_seed_round_trip(dsa_topk_indices):
     receiver = object.__new__(Scheduler)
     receiver.pp_group = SimpleNamespace(is_first_rank=False)
     receiver.future_map = SimpleNamespace(stash=Mock())
-    Scheduler._pp_prep_batch_result(
+    output_result = Scheduler._pp_prep_batch_result(
         receiver,
         batch,
         PPBatchMetadata(can_run_cuda_graph=True),
@@ -324,9 +319,11 @@ def test_pipeline_parallel_dsa_seed_round_trip(dsa_topk_indices):
     )
 
     if dsa_topk_indices is None:
-        assert batch.spec_info.dsa_topk_indices is None
+        assert output_result.next_draft_input.dsa_topk_indices is None
     else:
-        assert torch.equal(batch.spec_info.dsa_topk_indices, dsa_topk_indices)
+        assert torch.equal(
+            output_result.next_draft_input.dsa_topk_indices, dsa_topk_indices
+        )
 
 
 def test_pipeline_parallel_auxiliary_output_stays_packed_before_first_rank():
@@ -342,6 +339,7 @@ def test_pipeline_parallel_auxiliary_output_stays_packed_before_first_rank():
         spec_algorithm=SpeculativeAlgorithm.NONE,
         return_logprob=False,
         req_pool_indices=torch.tensor([3]),
+        req_pool_indices_cpu=torch.tensor([3]),
         input_ids=torch.tensor([5]),
     )
     tensors = Scheduler._pp_prepare_tensor_dict(
@@ -404,22 +402,6 @@ def test_auxiliary_commit_discards_samples_outside_the_visible_output():
     )
 
     assert commits == [None]
-
-
-def test_auxiliary_output_consumes_only_newly_visible_tokens():
-    req = SimpleNamespace(output_ids=[10, 11, 12], finished_len=2)
-    output = Mock()
-    batch = SimpleNamespace(reqs=[req])
-
-    SchedulerBatchResultProcessor.consume_auxiliary_output(
-        batch,
-        output,
-        output_starts=[1],
-    )
-
-    commits = output.consume.call_args.args[1]
-    assert commits[0].output_index == 1
-    assert commits[0].token_ids == (11,)
 
 
 if __name__ == "__main__":

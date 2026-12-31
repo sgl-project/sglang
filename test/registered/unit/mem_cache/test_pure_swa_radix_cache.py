@@ -107,6 +107,7 @@ class TestPureSWARadixCache(CustomTestCase):
             last_node=cache.root_node,
             lock=None,
             priority=0,
+            bidir_prefix_len=-1,
             kv=ReqKvInfo(
                 req_pool_idx=0,
                 window_evict_floor=4,
@@ -142,6 +143,7 @@ class TestDisabledPureSWARadixCache(CustomTestCase):
             last_node=match.last_device_node,
             lock=cache.lock(match.last_device_node),
             priority=0,
+            bidir_prefix_len=-1,
             kv=ReqKvInfo(
                 req_pool_idx=0,
                 cache_protected_len=2,

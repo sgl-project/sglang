@@ -1,12 +1,15 @@
 """Unit tests for DeepSeekV32Detector DSML streaming — no server, no model loading."""
 
+import json
 import unittest
 from unittest.mock import patch
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.function_call.deepseekv4_detector import DeepSeekV4Detector
 from sglang.srt.function_call.deepseekv32_detector import DeepSeekV32Detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(2, "base-a-test-cpu")
 
@@ -241,20 +244,23 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
 
         self.assertEqual((normal, calls), ("", []))
 
-    def test_closed_invoke_rejects_nonstandard_json_constant(self):
-        text = _wrapped(_invoke("get_weather", '{"city": NaN}'))
+    def test_nonfinite_json_numbers(self):
+        for value in ("NaN", "1e999", "-1e999"):
+            with self.subTest(value=value):
+                text = _wrapped(_invoke("get_weather", f'{{"city": {value}}}'))
+                result = DeepSeekV32Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(result.calls, [])
+                self.assertEqual(self._feed([text]), ("", []))
 
-        normal, calls = self._feed([text])
-
-        self.assertEqual((normal, calls), ("", []))
-
-    def test_nonstandard_xml_constant_falls_back_to_string(self):
-        text = _wrapped(_invoke("get_weather", _param("city", "false", "NaN")))
-
-        _, calls = self._feed([text])
-
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].parameters, '{"city": "NaN"}')
+    def test_nonfinite_xml_numbers_fall_back_to_strings(self):
+        for value in ("NaN", "1e999", "-1e999"):
+            with self.subTest(value=value):
+                text = _wrapped(_invoke("get_weather", _param("city", "false", value)))
+                result = DeepSeekV32Detector().detect_and_parse(text, self.tools)
+                _, streamed = self._feed([text])
+                for calls in (result.calls, streamed):
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(json.loads(calls[0].parameters), {"city": value})
 
     def test_malformed_first_invoke_does_not_create_flush_state(self):
         detector = DeepSeekV32Detector()
@@ -338,6 +344,40 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
             [("get_weather", '{"city": "NY"}')],
         )
 
+    def test_recursion_error_drops_only_the_failed_invoke(self):
+        deep = "[" * 100_000 + "]" * 100_000
+        valid = _invoke("get_weather", '{"city": "NY"}')
+        for fmt, bad in (
+            ("json", '{"city": ' + deep + "}"),
+            ("xml", _param("city", "false", deep)),
+        ):
+            with self.subTest(fmt=fmt):
+                text = _wrapped(_invoke("get_weather", bad) + valid)
+                result = DeepSeekV32Detector().detect_and_parse(text, self.tools)
+                _, streamed = self._feed([text])
+                for calls in (result.calls, streamed):
+                    self.assertEqual([c.parameters for c in calls], ['{"city": "NY"}'])
+
+    def test_lone_surrogate_drops_only_the_failed_invoke(self):
+        for bad in (
+            r'{"city":"\ud800"}',
+            '{"city":"\ud800"}',
+            _param("city", "false", r'"\ud800"'),
+        ):
+            with self.subTest(bad=bad):
+                text = _wrapped(
+                    _invoke("get_weather", bad)
+                    + _invoke("get_weather", r'{"city":"\ud83d\ude00"}')
+                )
+                result = DeepSeekV32Detector().detect_and_parse(text, self.tools)
+                _, streamed = self._feed([text])
+                self.assertEqual([c.tool_index for c in streamed], [0])
+                for calls in (result.calls, streamed):
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(
+                        json.loads(calls[0].parameters), {"city": "\U0001f600"}
+                    )
+
     def test_non_streaming_drops_unclosed_invoke_in_closed_wrapper(self):
         text = (
             f"<{DSML}function_calls>\n"
@@ -416,6 +456,53 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
         self.assertEqual(first.normal_text, "Checking.")
         self.assertEqual(first.calls, [])
         self.assertEqual(second.normal_text, " tail")
+
+
+class TestDeepSeekV32StringArguments(CustomTestCase):
+    """DSML string arguments retain indentation and trailing newlines."""
+
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="write_file",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                        },
+                    },
+                ),
+            )
+        ]
+        self.content = "  def f():\n    return 1\n"
+
+    def _output(self, detector):
+        params = "\n".join(
+            (_param("path", "true", "f.py"), _param("content", "true", self.content))
+        )
+        return f"{detector.bot_token}\n{_invoke('write_file', params)}\n{detector.eot_token}"
+
+    def test_string_values_keep_whitespace(self):
+        for detector_cls in (DeepSeekV32Detector, DeepSeekV4Detector):
+            with self.subTest(detector=detector_cls.__name__):
+                output = self._output(detector_cls())
+                calls = detector_cls().detect_and_parse(output, self.tools).calls
+                self.assertEqual(
+                    json.loads(calls[0].parameters),
+                    {"path": "f.py", "content": self.content},
+                )
+
+                detector = detector_cls()
+                arguments = ""
+                for char in output:
+                    result = detector.parse_streaming_increment(char, self.tools)
+                    arguments += "".join(c.parameters or "" for c in result.calls)
+                self.assertEqual(
+                    json.loads(arguments), {"path": "f.py", "content": self.content}
+                )
 
 
 if __name__ == "__main__":

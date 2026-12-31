@@ -1,4 +1,6 @@
-"""Fused SwiGLU and blockwise FP8 quantization for MoE down projections with 128 < K < 256.
+"""Fused SwiGLU and blockwise FP8 quantization for MoE down projections.
+
+Two-group path (128 < K < 256)
 
 input:   [M, 2 * K] BF16/FP16, gate followed by up
 output:  [M, K] FP8, keeping the logical width
@@ -13,6 +15,8 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
+
+from sglang.kernels.numerics import silu_approx_f32
 
 _FP8_MAX = 448.0
 _MIN_ABSMAX = 1e-10
@@ -182,3 +186,37 @@ def silu_and_mul_block_quant_two_group(
         )
 
     return output, scales
+
+
+@triton.jit
+def _silu_and_mul_quant_320(x, q, scales, rows, GROUPS: tl.constexpr):
+    group = tl.program_id(0) * GROUPS + tl.arange(0, GROUPS)
+    col = tl.arange(0, 128)
+    k = (group % 3)[:, None] * 128 + col[None, :]
+    valid = group < 3 * rows
+    mask = valid[:, None] & (k < 320)
+    ptr = x + (group // 3)[:, None] * 640 + k
+    gate = tl.load(ptr, mask, 0.0).to(tl.float32)
+    up = tl.load(ptr + 320, mask, 0.0).to(tl.float32)
+    # Preserve the BF16 intermediate rounding before reducing each FP8 group.
+    v = (silu_approx_f32(gate) * up).to(tl.bfloat16).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(v), 1), 1e-10)
+    tl.store(scales + group, amax * (1.0 / 448.0), valid)
+    # Match the CUDA group quantizer's fast division (448.0f / amax).
+    mult = tl.inline_asm_elementwise(
+        "div.approx.ftz.f32 $0, 0f43E00000, $1;",
+        constraints="=f,f",
+        args=[amax],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    tl.store(q + group[:, None] * 128 + col[None, :], v * mult[:, None], valid[:, None])
+
+
+def silu_and_mul_quant_320(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    rows = x.shape[0]
+    q = torch.empty((rows, 384), device=x.device, dtype=torch.float8_e4m3fn)
+    scales = torch.empty((rows, 3), device=x.device, dtype=torch.float32)
+    _silu_and_mul_quant_320[(triton.cdiv(rows * 3, 8),)](x, q, scales, rows, 8)
+    return q, scales
