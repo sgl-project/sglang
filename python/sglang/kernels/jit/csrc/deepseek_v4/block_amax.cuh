@@ -134,8 +134,8 @@ struct BlockAmaxKernel {
     if (rows == 0) return 1;
     const uint32_t resident_ctas = host::init_once(device_id, [device_id] {
       int sms = 0, ctas_per_sm = 0;
-      host::RuntimeDeviceCheck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_id));
-      host::RuntimeDeviceCheck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+      CHECK_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_id));
+      CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
           &ctas_per_sm, amax8_varlen_kernel<kPDL, InT, OutT>, C::kBlockSize, 0));
       return static_cast<uint32_t>(sms * ctas_per_sm);
     });
@@ -179,6 +179,7 @@ struct BlockAmaxKernel {
         .topk = topk,
     };
     const auto rows = static_cast<uint32_t>(B.unwrap());
+    if (rows == 0 || max_keys == 0) return;
     const auto chunks = static_cast<uint32_t>(div_ceil(max_keys, static_cast<int64_t>(C::kKeysPerCTA)));
     const auto grid = dim3(rows, std::min(chunks, max_grid_y(device_.unwrap().device_id, rows)));
     LaunchKernel(grid, C::kBlockSize, device_.unwrap())
