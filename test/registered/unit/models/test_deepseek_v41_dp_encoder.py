@@ -39,7 +39,7 @@ class _Model:
         self.image_start, self.image_end, self.image_newline = torch.randn(3, HIDDEN)
         self.encoded = []
 
-    def vision(self, patches, n_h, n_w):
+    def vision(self, patches, n_h, n_w, inputs=None):
         self.encoded.append((n_h, n_w))
         return self.proj(patches)
 

@@ -428,7 +428,7 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
             vit_graph_runner = None
             _encode_image = DeepseekV4ForCausalLM._encode_image
 
-            def vision(self, patches, h, w):
+            def vision(self, patches, h, w, inputs=None):
                 seen_patches.append(patches.cpu())
                 return patches
 
