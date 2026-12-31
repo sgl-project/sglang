@@ -127,6 +127,40 @@ def _cache_payload(cache) -> torch.Tensor | None:
     return cache if isinstance(cache, torch.Tensor) else None
 
 
+def _split_native_spatial_padding(
+    conv: nn.Module,
+) -> tuple[tuple[int, ...], tuple[int, int, int]] | None:
+    """Split symmetric spatial zero-padding out of ``conv._padding`` for CUDA.
+
+    Returns ``(temporal_padding, (0, pad_h, pad_w))`` when the decoder's
+    quality gate is enabled and the spatial padding can be passed directly to
+    ``F.conv3d``. Keeping ``(H, W)`` unpadded preserves spatial alignment so
+    cuDNN selects shared-memory TF32 Conv3d engines instead of falling back to
+    ``wo_smem`` kernels on misaligned ``(H + 2, W + 2)`` inputs (3.5x faster
+    on Blackwell SM120), while ``quality="exact"`` keeps the gate off and stays
+    bitwise identical.
+    """
+    gate = getattr(conv, "_sgl_gate", None)
+    if (
+        gate is None
+        or not gate.enabled
+        or torch.version.hip is not None
+        or type(conv) is not WanCausalConv3d
+    ):
+        return None
+    p = conv._padding
+    if (
+        len(p) == 6
+        and p[0] == p[1]
+        and p[2] == p[3]
+        and (p[0] > 0 or p[2] > 0)
+        and conv.padding == (0, 0, 0)
+        and conv.padding_mode == "zeros"
+    ):
+        return (0, 0, 0, 0, p[4], p[5]), (0, p[2], p[0])
+    return None
+
+
 def _fused_conv_cache_supported(conv: nn.Module, x: torch.Tensor) -> bool:
     return (
         cat_pad_channels_last_3d is not None
@@ -185,13 +219,21 @@ def _run_cached_causal_conv(
                 if pair is not None:
                     out, cache_list[idx] = pair
                     return conv._apply_bias_residual(out, residual, skip_bias)
+        # When the quality gate is active on NVIDIA CUDA, delegate symmetric
+        # spatial zero-padding to cuDNN's native F.conv3d(padding=(0, ph, pw))
+        # so inputs keep aligned (H, W) dimensions and avoid unaligned wo_smem
+        # TF32 fallback engines while also skipping spatial border zero-fills.
+        split = _split_native_spatial_padding(conv)
+        pad_arg, spatial_padding = split if split is not None else (conv._padding, None)
         # The same kernel pass emits the conv input and the compact
         # next-chunk cache (so the conv-input buffer is freed after the conv
         # instead of being pinned until the next chunk).
-        pair = cat_pad_channels_last_3d(x, payload, conv._padding, keep_cache_t=CACHE_T)
+        pair = cat_pad_channels_last_3d(x, payload, pad_arg, keep_cache_t=CACHE_T)
         if pair is not None:
             inp, cache_list[idx] = pair
-            return conv._conv_with_epilogue(inp, residual, skip_bias)
+            return conv._conv_with_epilogue(
+                inp, residual, skip_bias, spatial_padding=spatial_padding
+            )
     # Original aten path (bit-identical bookkeeping).
     cache_x = x[:, :, -CACHE_T:, :, :].clone()
     if cache_x.shape[2] < 2 and payload is not None:
@@ -373,7 +415,23 @@ class WanCausalConv3d(nn.Conv3d):
             return weight._winograd_weights
         return None
 
-    def _conv_forward(self, x, weight, bias):
+    def _conv_forward(
+        self,
+        x,
+        weight,
+        bias,
+        spatial_padding: tuple[int, int, int] | None = None,
+    ):
+        if spatial_padding is not None:
+            return F.conv3d(
+                x,
+                weight,
+                bias,
+                self.stride,
+                spatial_padding,
+                self.dilation,
+                self.groups,
+            )
         if bias is None and not torch.compiler.is_compiling():
             cache = self._winograd_cache()
             if cache is not None:
@@ -392,7 +450,13 @@ class WanCausalConv3d(nn.Conv3d):
             out = out.add_(bias.to(out.dtype).view(1, -1, 1, 1, 1))
         return out if residual is None else out + residual
 
-    def _conv_with_epilogue(self, inp, residual=None, skip_bias=False):
+    def _conv_with_epilogue(
+        self,
+        inp,
+        residual=None,
+        skip_bias=False,
+        spatial_padding: tuple[int, int, int] | None = None,
+    ):
         """Convolution plus its bias epilogue.
 
         PyTorch's cuDNN conv adds the bias as a separate broadcast ``add_``
@@ -408,17 +472,26 @@ class WanCausalConv3d(nn.Conv3d):
         """
         bias = self.bias
         if skip_bias or bias is None:
-            out = self._conv_forward(inp, self.weight, None if skip_bias else bias)
+            out = self._conv_forward(
+                inp,
+                self.weight,
+                None if skip_bias else bias,
+                spatial_padding=spatial_padding,
+            )
             return out if residual is None else out + residual
         if (
             conv_bias_epilogue is not None
             and not torch.compiler.is_compiling()
             and inp.is_cuda
         ):
-            out = self._conv_forward(inp, self.weight, None)
+            out = self._conv_forward(
+                inp, self.weight, None, spatial_padding=spatial_padding
+            )
             return self._apply_bias_residual(out, residual, skip_bias)
         else:
-            out = self._conv_forward(inp, self.weight, bias)
+            out = self._conv_forward(
+                inp, self.weight, bias, spatial_padding=spatial_padding
+            )
         return out if residual is None else out + residual
 
     def forward(self, x, cache_x=None, *, residual=None, skip_bias=False):
@@ -431,6 +504,21 @@ class WanCausalConv3d(nn.Conv3d):
                 or (cache_x.device == x.device and cache_x.dtype == x.dtype)
             )
         ):
+            split = (
+                _split_native_spatial_padding(self)
+                if self._winograd_cache() is None
+                else None
+            )
+            if split is not None:
+                t_pad, spatial_padding = split
+                if any(t_pad) or cache_x is not None:
+                    inp = cat_pad_channels_last_3d(x, cache_x, t_pad)
+                else:
+                    inp = x.contiguous(memory_format=torch.channels_last_3d)
+                if inp is not None:
+                    return self._conv_with_epilogue(
+                        inp, residual, skip_bias, spatial_padding=spatial_padding
+                    )
             inp = cat_pad_channels_last_3d(x, cache_x, padding)
             if inp is not None:
                 return self._conv_with_epilogue(inp, residual, skip_bias)
@@ -1864,7 +1952,6 @@ class AutoencoderKLWan(ParallelTiledVAE):
         return (lambda name: not name.startswith(skipped)) if skipped else None
 
     def clear_cache(self) -> None:
-
         def _count_conv3d(model) -> int:
             count = 0
             for m in model.modules():
@@ -2069,9 +2156,144 @@ class AutoencoderKLWan(ParallelTiledVAE):
         enc = torch.cat([first_frame, enc], dim=2)
         return enc
 
+    def _decode_causal_spatial_tiled(
+        self, z: torch.Tensor, on_frames=None
+    ) -> torch.Tensor:
+        """Spatial-tiled causal decode bounding per-tile feature cache memory."""
+        (
+            tile_latent_min_h,
+            tile_latent_min_w,
+            tile_latent_stride_h,
+            tile_latent_stride_w,
+        ) = self._spatial_tile_geometry()
+        blend_h = self.tile_sample_min_height - self.tile_sample_stride_height
+        blend_w = self.tile_sample_min_width - self.tile_sample_stride_width
+        _, _, iter_, height, width = z.shape
+
+        x = self.post_quant_conv(z)
+        rows = []
+        with disable_spatial_parallel_decode():
+            for row_start in range(0, height, tile_latent_stride_h):
+                row = []
+                for col_start in range(0, width, tile_latent_stride_w):
+                    tile_x = x[
+                        :,
+                        :,
+                        :,
+                        row_start : row_start + tile_latent_min_h,
+                        col_start : col_start + tile_latent_min_w,
+                    ]
+                    with self._fresh_feature_cache():
+                        with forward_context(
+                            feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
+                        ):
+                            tile_chunks = []
+                            for i in range(iter_):
+                                feat_idx.set(0)
+                                first_chunk.set(i == 0)
+                                tile_chunks.append(
+                                    self.decoder(tile_x[:, :, i : i + 1, :, :])
+                                )
+                            tile_out = (
+                                torch.cat(tile_chunks, 2)
+                                if len(tile_chunks) > 1
+                                else tile_chunks[0]
+                            )
+                    if self.config.patch_size is not None:
+                        tile_out = unpatchify(
+                            tile_out, patch_size=self.config.patch_size
+                        )
+                    row.append(tile_out)
+                rows.append(row)
+
+        out = self._merge_spatial_tiles(
+            rows,
+            blend_h,
+            blend_w,
+            self.tile_sample_stride_height,
+            self.tile_sample_stride_width,
+        )
+        out = out.float()
+        out.clamp_(min=-1.0, max=1.0)
+        if on_frames is not None:
+            t_frames = out.shape[2]
+            step = self.temporal_compression_ratio
+            on_frames(out[:, :, :1])
+            for start in range(1, t_frames, step):
+                on_frames(out[:, :, start : start + step])
+        return out
+
+    def _decode_temporal_tiled_with_callback(
+        self, z: torch.Tensor, on_frames=None
+    ) -> torch.Tensor:
+        """Temporal-tiled decode that emits each finalized chunk to ``on_frames``."""
+        _, _, num_frames, _, _ = z.shape
+        tile_latent_min_h = (
+            self.tile_sample_min_height // self.spatial_compression_ratio
+        )
+        tile_latent_min_w = self.tile_sample_min_width // self.spatial_compression_ratio
+        tile_latent_min_num_frames = (
+            self.tile_sample_min_num_frames // self.temporal_compression_ratio
+        )
+        tile_latent_stride_num_frames = (
+            self.tile_sample_stride_num_frames // self.temporal_compression_ratio
+        )
+        num_sample_frames = (num_frames - 1) * self.temporal_compression_ratio + 1
+        start_frame_idx = self.temporal_compression_ratio - 1
+        blend_num_frames = self.blend_num_frames * 2
+
+        result_slices = []
+        emitted = 0
+        prev_decoded = None
+        for idx, start in enumerate(
+            range(0, num_frames, tile_latent_stride_num_frames)
+        ):
+            tile = z[:, :, start : start + tile_latent_min_num_frames + 1, :, :]
+            if self.use_tiling and (
+                tile.shape[-1] > tile_latent_min_w or tile.shape[-2] > tile_latent_min_h
+            ):
+                decoded = self.spatial_tiled_decode(tile)
+            else:
+                decoded = self._decode(tile)
+            if idx > 0:
+                decoded = decoded[:, :, 1:, :, :]
+                decoded = self.blend_t(prev_decoded, decoded, blend_num_frames)
+                finalized = decoded[:, :, : self.tile_sample_stride_num_frames, :, :]
+            else:
+                finalized = decoded[
+                    :, :, : self.tile_sample_stride_num_frames + 1, :, :
+                ]
+            prev_decoded = decoded
+            if idx == 0:
+                finalized = finalized[:, :, start_frame_idx:, :, :]
+            remaining = num_sample_frames - emitted
+            if remaining <= 0:
+                break
+            if finalized.shape[2] > remaining:
+                finalized = finalized[:, :, :remaining, :, :]
+            result_slices.append(finalized)
+            emitted += finalized.shape[2]
+            if on_frames is not None:
+                on_frames(finalized)
+        return (
+            torch.cat(result_slices, dim=2)
+            if len(result_slices) > 1
+            else result_slices[0]
+        )
+
     def decode(self, z: torch.Tensor, on_frames=None) -> torch.Tensor:
         """``on_frames`` receives every returned frame once, in order, as soon as it is final."""
         if self.use_feature_cache:
+            (
+                tile_latent_min_h,
+                tile_latent_min_w,
+                _,
+                _,
+            ) = self._spatial_tile_geometry()
+            if self.use_tiling and (
+                z.shape[-2] > tile_latent_min_h or z.shape[-1] > tile_latent_min_w
+            ):
+                return self._decode_causal_spatial_tiled(z, on_frames=on_frames)
             with self._fresh_feature_cache():
                 iter_ = z.shape[2]
                 x = self.post_quant_conv(z)
@@ -2105,8 +2327,24 @@ class AutoencoderKLWan(ParallelTiledVAE):
                 out = out.float()
                 out.clamp_(min=-1.0, max=1.0)
         else:
+            tile_latent_min_num_frames = (
+                self.tile_sample_min_num_frames // self.temporal_compression_ratio
+            )
+            if (
+                on_frames is not None
+                and self.use_tiling
+                and self.use_temporal_tiling
+                and not (
+                    self.parallel_decode_mode == "tiled"
+                    and self.use_parallel_tiling
+                    and get_sp_world_size() > 1
+                )
+                and not self._should_use_spatial_parallel_decode(z)
+                and z.shape[2] > tile_latent_min_num_frames
+            ):
+                return self._decode_temporal_tiled_with_callback(z, on_frames=on_frames)
             out = ParallelTiledVAE.decode(self, z)
-            # tiled and whole-clip decodes only finish frames at the end
+            # whole-clip decodes only finish frames at the end
             if on_frames is not None:
                 on_frames(out)
 
@@ -2134,8 +2372,12 @@ class AutoencoderKLWan(ParallelTiledVAE):
         return out
 
     def tiled_decode(self, z: torch.Tensor) -> torch.Tensor:
-        self.blend_num_frames *= 2
-        dec = ParallelTiledVAE.tiled_decode(self, z)
+        orig_blend = self.blend_num_frames
+        self.blend_num_frames = orig_blend * 2
+        try:
+            dec = ParallelTiledVAE.tiled_decode(self, z)
+        finally:
+            self.blend_num_frames = orig_blend
         start_frame_idx = self.temporal_compression_ratio - 1
         dec = dec[:, :, start_frame_idx:]
         return dec

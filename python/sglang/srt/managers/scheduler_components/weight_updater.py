@@ -31,6 +31,7 @@ from sglang.srt.distributed.communication_op import (
     control_request_all_gather_object,
     control_request_barrier,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
@@ -135,7 +136,7 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
 @dataclass(kw_only=True, slots=True)
 class SchedulerWeightUpdaterManager:
     tp_worker: Any
-    draft_worker: Any
+    spec_worker: Any
     memory_saver_adapter: Any
     flush_cache: Callable[..., bool]
     is_fully_idle: Callable[..., bool]
@@ -183,13 +184,13 @@ class SchedulerWeightUpdaterManager:
             )
         return success, message
 
+    @mark_stage(Stage.WEIGHTS)
     def _refresh_draft_weight_copies(self) -> None:
         """Let the draft re-copy weights it derived from the model (a DFlash2
         draft's hot lm_head rows). Runs on the stage that hosts the draft after
         any update path that may have written weights, failed ones included."""
-        refresh = getattr(self.draft_worker, "refresh_weight_copies", None)
-        if refresh is not None:
-            refresh()
+        if self.spec_worker is not None:
+            self.spec_worker.refresh_weight_copies()
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
@@ -204,15 +205,19 @@ class SchedulerWeightUpdaterManager:
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
-            for role, runner in self._select_runners():
-                success, message = runner.weight_updater.update_weights_from_disk(
-                    recv_req.model_path,
-                    recv_req.load_format,
-                    recapture_cuda_graph=recv_req.recapture_cuda_graph,
-                )
-                if not success:
-                    break
-                target_updated |= role == "target"
+            try:
+                for role, runner in self._select_runners():
+                    success, message = runner.weight_updater.update_weights_from_disk(
+                        recv_req.model_path,
+                        recv_req.load_format,
+                        recapture_cuda_graph=recv_req.recapture_cuda_graph,
+                    )
+                    if not success:
+                        break
+                    target_updated |= role == "target"
+            finally:
+                if recv_req.recapture_cuda_graph:
+                    self.scheduler.emit_graph_memory_usage()
             self._refresh_draft_weight_copies()
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
@@ -245,8 +250,8 @@ class SchedulerWeightUpdaterManager:
         runners: List[Tuple[str, Any]] = []
         if "target" in roles:
             runners += self.tp_worker.weight_update_runners()
-        if "draft" in roles and self.draft_worker is not None:
-            runners += self.draft_worker.weight_update_runners()
+        if "draft" in roles and self.spec_worker is not None:
+            runners += self.spec_worker.weight_update_runners()
         return runners
 
     def _derived_copy_write_error(
@@ -277,10 +282,12 @@ class SchedulerWeightUpdaterManager:
         return None
 
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
-        if "draft" in _parse_runner_selector(selector):
-            error = getattr(self.draft_worker, "_draft_weight_update_error", None)
-            if error is not None:
-                return error
+        if (
+            "draft" in _parse_runner_selector(selector)
+            and self.spec_worker is not None
+            and self.spec_worker.draft_weight_update_error is not None
+        ):
+            return self.spec_worker.draft_weight_update_error
         # Validate every selected runner before the first restore or write.
         # Shared modules carry their dependent model's constraints as well.
         for _, runner in self._select_runners(selector):
@@ -476,6 +483,7 @@ class SchedulerWeightUpdaterManager:
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
         )
 
+    @mark_stage(Stage.WEIGHTS)
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
         """Receive weights through a platform transport, then load them as update_weights_from_distributed does."""
         if self._session is None:
@@ -697,15 +705,25 @@ class SchedulerWeightUpdaterManager:
         if _is_later_dp_replica():
             return
         url = params["url"]
+        draft_runner = None
+        draft_url = None
+        if self.spec_worker is not None:
+            draft_runners = self.spec_worker.weight_update_runners()
+            if len(draft_runners) > 1:
+                raise ValueError(
+                    f"save_remote_model supports at most one draft runner, "
+                    f"got {len(draft_runners)}: {[role for role, _ in draft_runners]}"
+                )
+            if draft_runners:
+                draft_url = params.get("draft_url", None)
+                assert draft_url is not None, (
+                    "draft_url must be provided when draft model is enabled"
+                )
+                _, draft_runner = draft_runners[0]
 
         self.tp_worker.model_runner.weight_exporter.save_remote_model(url)
-
-        if self.draft_worker is not None:
-            draft_url = params.get("draft_url", None)
-            assert draft_url is not None, (
-                "draft_url must be provided when draft model is enabled"
-            )
-            self.draft_worker.model_runner.weight_exporter.save_remote_model(draft_url)
+        if draft_runner is not None:
+            draft_runner.weight_exporter.save_remote_model(draft_url)
 
     def save_sharded_model(self, params):
         if _is_later_dp_replica():

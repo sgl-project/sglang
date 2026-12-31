@@ -12,6 +12,8 @@ from unittest.mock import MagicMock, patch
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
+    _layer_groups,
+    _parse_layer_group,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
@@ -26,6 +28,8 @@ SLICE = 10
 
 
 class FakePool:
+    packed = True
+
     def __init__(self, skip_layers=()):
         self.skip_layers = set(skip_layers)
 
@@ -49,6 +53,7 @@ class FakeStore:
         self.lock = threading.Lock()
         self.ranges = []
         self.calls = []
+        self.call_widths = []
         self.events = []
 
     def batch_get_session_start(self, keys):
@@ -62,6 +67,8 @@ class FakeStore:
         time.sleep(self.delay(keys))
         with self.lock:
             self.calls.append(list(keys))
+            if sizes:
+                self.call_widths.append(len(sizes[0]))
             for key, key_ptrs, key_sizes, key_offsets in zip(
                 keys, ptrs, sizes, offsets
             ):
@@ -149,6 +156,46 @@ class TestGroupedLoad(CustomTestCase):
         # Groups of two layers carry two ranges per key; keys split over two threads.
         self.assertTrue(all(len(call) <= 2 for call in store.calls))
         self.assertEqual(linker.layer_done_counter.order, [0, 1, 2, 3, 4])
+
+    def test_staged_groups_repeat_and_publish_in_order(self):
+        store = FakeStore()
+        linker = make_linker(
+            store,
+            num_layers=11,
+            layer_group=_parse_layer_group([2, 4]),
+            threads=1,
+            pools={PoolName.KV: FakePool()},
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        keys = ["k0", "k1", "k2"]
+        index = load(linker, [[transfer(PoolName.KV, keys)]])
+        self.assertTrue(linker.layer_done_counter.finish(index))
+        self.assertEqual(store.call_widths, [2, 4, 4, 1])
+        self.assertEqual(linker.layer_done_counter.order, list(range(11)))
+        expected = [
+            (key, (row, layer), layer * SLICE)
+            for row, key in enumerate(keys)
+            for layer in range(11)
+        ]
+        self.assertCountEqual(store.ranges, expected)
+
+    def test_layer_group_config(self):
+        self.assertEqual(_parse_layer_group("8"), 8)
+        self.assertEqual(_parse_layer_group(0), 1)
+        self.assertEqual(
+            [
+                len(g)
+                for g in _layer_groups(
+                    num_layers=10,
+                    layer_group=_parse_layer_group([1, 4]),
+                )
+            ],
+            [1, 4, 4, 1],
+        )
+        for widths in ([], [0], [1, -1], [1.5], [True], ["8"]):
+            with self.subTest(widths=widths):
+                with self.assertRaisesRegex(ValueError, "linker_load_layer_group"):
+                    _parse_layer_group(widths)
 
     def test_layers_complete_in_order_when_later_groups_finish_first(self):
         store = FakeStore(delay=lambda keys: 0.05 if keys == ["k0"] else 0)

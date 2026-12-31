@@ -6,23 +6,28 @@ from safetensors.torch import load_file, save_file
 
 import sglang.multimodal_gen.runtime.models.encoders.qwen3 as qwen3
 import sglang.srt.layers.activation as srt_activation
-from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
+from sglang.multimodal_gen.configs.models.encoders.qwen3 import (
+    Qwen3TextArchConfig,
+    Qwen3TextConfig,
+)
 from sglang.multimodal_gen.runtime.models.encoders.qwen3 import Qwen3ForCausalLM
 from sglang.multimodal_gen.runtime.post_training.weights_updater import WeightsUpdater
 from sglang.srt.layers.activation import SiluAndMul
 
 
 def _refit_encoder():
-    model = Qwen3ForCausalLM.__new__(Qwen3ForCausalLM)
-    torch.nn.Module.__init__(model)
-    model.config = Qwen3TextConfig()
-    model.quant_config = None
-    group = SimpleNamespace(world_size=1, rank_in_group=0)
-    model.bind_encoder_tp_group(group)
-    model.block = torch.nn.Module()
-    model.block.qkv_proj = qwen3.QKVParallelLinear(2, 2, 1, bias=False, tp_group=group)
-    model.norm = torch.nn.LayerNorm(2, bias=False)
-    return model
+    arch = Qwen3TextArchConfig(
+        vocab_size=64,
+        hidden_size=8,
+        intermediate_size=12,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=2,
+        max_position_embeddings=16,
+    )
+    arch.rope_parameters = {"rope_type": "default", "rope_theta": 1e6}
+    return Qwen3ForCausalLM(Qwen3TextConfig(arch_config=arch))
 
 
 def _write_checkpoint(root, weights):
@@ -34,21 +39,28 @@ def _write_checkpoint(root, weights):
 
 
 @pytest.fixture
-def disk_refit(tmp_path):
+def disk_refit(tmp_path, single_process_model_parallel):
+    model = _refit_encoder()
+
     def weights(seed):
         gen = torch.Generator().manual_seed(seed)
-        return {
-            "model.norm.weight": torch.randn(2, generator=gen),
-            **{
-                f"model.block.{part}_proj.weight": torch.randn(2, 2, generator=gen)
-                for part in "qkv"
-            },
+        state = {
+            f"model.{name}": torch.randn(param.shape, generator=gen)
+            for name, param in model.named_parameters()
         }
+        qkv = state.pop("model.layers.0.self_attn.qkv_proj.weight")
+        attn = model.layers[0].self_attn
+        shards = qkv.split([attn.q_size, attn.kv_size, attn.kv_size])
+        for part, shard in zip("qkv", shards):
+            state[f"model.layers.0.self_attn.{part}_proj.weight"] = shard
+        gate, up = state.pop("model.layers.0.mlp.gate_up_proj.weight").chunk(2)
+        state["model.layers.0.mlp.gate_proj.weight"] = gate
+        state["model.layers.0.mlp.up_proj.weight"] = up
+        return state
 
     a, b = tmp_path / "a", tmp_path / "b"
     _write_checkpoint(a, weights(1))
     _write_checkpoint(b, weights(2))
-    model = _refit_encoder()
     modules = {"text_encoder": model}
     updater = WeightsUpdater(
         SimpleNamespace(modules=modules, get_module=modules.get, model_path=str(a))
@@ -66,6 +78,7 @@ def _assert_matches_cold(model, checkpoint):
 
 
 def test_disk_refit_matches_qwen3_cold_load(disk_refit, tmp_path):
+    """Disk updates must reproduce cold loads for split and packed QKV."""
     model, updater, a, b = disk_refit
     for checkpoint in (a, b, a):
         success, message = updater.update_weights_from_disk(
@@ -87,11 +100,19 @@ def test_disk_refit_matches_qwen3_cold_load(disk_refit, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "failure", ["missing_parameter", "missing_shard", "wrong_shape", "corrupt_file"]
+    "failure",
+    [
+        "missing_parameter",
+        "missing_shard",
+        "missing_gate",
+        "wrong_shape",
+        "corrupt_file",
+    ],
 )
 def test_failed_qwen3_disk_refit_restores_last_checkpoint(
     disk_refit, tmp_path, failure
 ):
+    """Rejected updates must leave all parameters at their last good values."""
     model, updater, _, b = disk_refit
     success, message = updater.update_weights_from_disk(
         str(b), target_modules=["text_encoder"]
@@ -105,7 +126,9 @@ def test_failed_qwen3_disk_refit_restores_last_checkpoint(
     if failure == "missing_parameter":
         del weights["model.norm.weight"]
     elif failure == "missing_shard":
-        del weights["model.block.k_proj.weight"]
+        del weights["model.layers.0.self_attn.k_proj.weight"]
+    elif failure == "missing_gate":
+        del weights["model.layers.0.mlp.gate_proj.weight"]
     elif failure == "wrong_shape":
         weights["model.norm.weight"] = torch.zeros(3)
     path = _write_checkpoint(bad, weights)

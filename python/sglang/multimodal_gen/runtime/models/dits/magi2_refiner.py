@@ -27,7 +27,11 @@ from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2RefinerConfig,
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_block
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+    validate_magi2_non_expert_lora_layers,
+)
+from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -42,6 +46,9 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     pad_rows_to_multiple,
     shard_packed_rows,
     swiglu7_interleaved,
+)
+from sglang.multimodal_gen.runtime.models.dits.magi2_triton_ops import (
+    fused_attn_head_gate,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
@@ -71,7 +78,7 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
     _fsdp_shard_conditions = [is_block]
     _compile_conditions = [is_block]
-    param_names_mapping: dict = {}
+    param_names_mapping: dict = {r"^block\.layers\.": r"blocks."}
     layer_names = ["blocks"]
     _fsdp_mixed_dtype_params = True
     # flex_attention drives the grid mask; this only picks the dense fallback.
@@ -100,6 +107,10 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.post_adapter = Magi2PostAdapter(arch)
 
         self.__post_init__()
+
+    def validate_lora_layers(self, layer_names: list[str]) -> None:
+        validate_magi2_non_expert_lora_layers(layer_names)
+        super().validate_lora_layers(layer_names)
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         """The rope projection is memoized per coords tensor."""
@@ -264,7 +275,8 @@ class Magi2RefinerAttention(nn.Module):
             q, k = fused_qk
 
         out = self.attention(q, k, v, grid=grid)
-        out = out * torch.sigmoid(gate).unsqueeze(-1)
+        gated = fused_attn_head_gate(out, gate) if request_allows("lossless") else None
+        out = gated if gated is not None else out * torch.sigmoid(gate).unsqueeze(-1)
         return self.linear_proj(out.reshape(tokens, q_width), modality_ids)
 
 
@@ -685,7 +697,7 @@ class Magi2BlockGridAttention(nn.Module):
         from sglang.multimodal_gen.runtime.distributed.parallel_state import (
             get_ulysses_parallel_world_size,
         )
-        from sglang.multimodal_gen.runtime.layers.usp import (
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
             _usp_input_all_to_all,
             _usp_output_all_to_all,
         )
