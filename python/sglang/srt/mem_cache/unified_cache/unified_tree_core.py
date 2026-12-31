@@ -477,6 +477,9 @@ class _InsertWalkState(msgspec.Struct):
     priority: int
     result: InsertResult
     total_prefix_length: int = 0
+    # Units of `key` the walk has consumed: the walk reads `key` from here, so a
+    # long key is not copied once per walked node.
+    key_offset: int = 0
     is_new_leaf: bool = False
     target_node: Optional[UnifiedTreeNode] = None
     overlap_node: Optional[UnifiedTreeNode] = None
@@ -1329,7 +1332,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         key = params.key
         value = params.value
         key, value = key.maybe_to_bigram_view(self.is_eagle, value)
-        key = key.page_aligned(self.page_size)
+        if len(key) % self.page_size:
+            key = key.page_aligned(self.page_size)
         if value is not None:
             value = value[: len(key)]
         else:
@@ -1376,7 +1380,50 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 adopted_ranges={} if params.track_adopted_ranges else None,
             ),
         )
+        if params.walk_start is not None:
+            self._start_walk_at(self._ongoing_insert_walk_state, params.walk_start)
         return self._advance_insert()
+
+    def _start_walk_at(self, state: _InsertWalkState, node_id: NodeId) -> None:
+        """Start the walk at a node the inserting request holds locked instead of
+        at the root. Below prev_prefix_len the walk only refreshes the nodes, so this
+        keeps their priority and hit counts and skips the key match, which reads the
+        whole prefix (slow for long prefixes). A hint that does not qualify is
+        ignored."""
+        if (
+            self.is_eagle
+            or self.enable_hicache
+            or self.enable_external_cache_linker
+            or state.params.rotation_base is not None
+        ):
+            return
+        node = self.node_by_id(node_id)
+        path = []
+        while node is not None and node is not self.root_node:
+            path.append(node)
+            node = node.parent
+        if node is None or not path or any(n.evicted for n in path):
+            return
+        depth = sum(len(n.key) for n in path)
+        if (
+            depth > state.params.prev_prefix_len
+            or depth > len(state.key)
+            or depth % self.page_size
+        ):
+            return
+        start = path[0]
+        if start.key.match_at(state.key, depth - len(start.key)) != len(start.key):
+            return
+        end = depth
+        for n in path:
+            n.priority = max(n.priority, state.priority)
+            if end > state.params.inserted_len:
+                n.hit_count += 1  # as _inc_hit_count_and_check without backups
+            end -= len(n.key)
+        state.node = start
+        state.total_prefix_length = depth
+        state.key_offset = depth
+        state.value = state.value[depth:]
 
     def _rotation_conflict(
         self, key: RadixKey, rotation_base: int
@@ -1408,15 +1455,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """
         node = self.root_node
         total_prefix_length = 0
-        while len(key) > 0:
-            child_key = key.child_key(self.page_size)
+        while total_prefix_length < len(key):
+            child_key = key.child_key_at(total_prefix_length, self.page_size)
             if child_key not in node.children:
                 break
             child = node.children[child_key]
-            prefix_len = child.key.match(key, page_size=self.page_size)
+            prefix_len = child.key.match_at(
+                key, total_prefix_length, page_size=self.page_size
+            )
             node = child
             total_prefix_length += prefix_len
-            key = key[prefix_len:]
             if prefix_len < len(child.key):
                 # The walk would split here; the fragment inherits this base.
                 break
@@ -1476,8 +1524,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _insert_walk_step(self, state: _InsertWalkState) -> None:
         """Process one walked node, appending its barrier actions to the state."""
-        key = state.key
-        child_key = key.child_key(self.page_size) if len(key) else None
+        key, offset = state.key, state.key_offset
+        child_key = (
+            key.child_key_at(offset, self.page_size) if offset < len(key) else None
+        )
         if child_key not in state.node.children:
             state.phase = _InsertPhase.COMMIT
             return
@@ -1486,7 +1536,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Under joint_lru an access to only the prefix keeps the suffix's recency.
         suffix_time = node.last_access_time if self.joint_lru is not None else None
         self._touch_node(node)
-        prefix_len = node.key.match(key, page_size=self.page_size)
+        prefix_len = node.key.match_at(key, offset, page_size=self.page_size)
         if prefix_len < len(node.key):
             suffix = node
             node, action = self._split_node(node.key, node, prefix_len)
@@ -1590,7 +1640,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             state.pending_actions.append(self._insert_backup_action(state, node))
         state.node = node
         state.total_prefix_length += prefix_len
-        state.key = state.key[prefix_len:]
+        state.key_offset += prefix_len
         state.value = state.value[prefix_len:]
         state.overlap_node = None
         state.overlap_prefix_len = 0
@@ -1602,15 +1652,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # value alone; auxiliary components (SWA, Mamba) may legitimately hold
         # only a tombstone for this span (e.g. the whole leaf is outside the SWA
         # window). Materialize it anyway so the Full KV stays cacheable.
-        if len(state.key):
+        if state.key_offset < len(state.key):
+            key = state.key[state.key_offset :] if state.key_offset else state.key
             state.result.record_adopted_range(
                 BASE_COMPONENT_TYPE,
                 state.total_prefix_length,
-                state.total_prefix_length + len(state.key),
+                state.total_prefix_length + len(key),
             )
             state.target_node = self._add_new_node(
                 state.node,
-                state.key,
+                key,
                 state.value,
                 priority=state.priority,
                 session_id=state.params.session_id,

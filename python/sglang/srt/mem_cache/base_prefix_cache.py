@@ -165,6 +165,9 @@ class InsertParams:
     # values belong to (stamped onto new tree nodes; None when sharding is
     # off). See UnifiedTreeNode.rotation_base.
     rotation_base: Optional[int] = None
+    # A node on the key's path that the inserting request holds locked, within
+    # prev_prefix_len: the walk may start there instead of at the root.
+    walk_start: Optional[Any] = None
 
     def get_evicted_seqlen(self, component_type: ComponentType) -> int:
         return self.component_evicted_seqlens.get(component_type, 0)
