@@ -364,6 +364,7 @@ class MiniMaxH3DenoiseBranch:
         token_tags: torch.Tensor,
         device: torch.device,
         video_query_indices: torch.Tensor | None = None,
+        include_condition_rows: bool = False,
     ) -> None:
         seq_len = int(packed["seq_len"])
         self.seq_len = seq_len
@@ -409,7 +410,13 @@ class MiniMaxH3DenoiseBranch:
         self.audio_target_seq_idx_host = self.audio_pos[self.audio_update_mask]
         self.audio_ref_seq_idx_host = self.audio_pos[~self.audio_update_mask]
         self.img_cond_seq_idx = self.img_pos_dev[~self.update_mask_dev]
-        self.img_target_seq_idx = self.img_pos_dev[self.update_mask_dev]
+        img_target_pos = self.img_pos[self.update_mask]
+        self.img_target_seq_idx = img_target_pos.to(device)
+        # Image editing masks reference rows after gathering; video only returns targets.
+        if include_condition_rows:
+            infer_out_pos, infer_out_pos_dev = self.img_pos, self.img_pos_dev
+        else:
+            infer_out_pos, infer_out_pos_dev = img_target_pos, self.img_target_seq_idx
         self.audio_target_seq_idx = self.audio_pos_dev[self.audio_update_mask_dev]
         self.audio_ref_seq_idx = self.audio_pos_dev[~self.audio_update_mask_dev]
         self.cond_row_idx = torch.nonzero(~self.update_mask_dev).view(-1)
@@ -478,12 +485,12 @@ class MiniMaxH3DenoiseBranch:
             .to(device),
             "update_mask": self.update_mask_dev,
             "block_token_tags": self.block_token_tags,
-            "skip_mask_out_condition": True,
+            "skip_mask_out_condition": not include_condition_rows,
             "prompt_embeds": text_embeddings.to(device),
             "img_pos_info": {"position_ids": self.img_pos_dev},
             "audio_pos_info": {"position_ids": self.audio_pos_dev},
             "text_pos_info": {"position_ids": text_pos_dev},
-            "img_pos_for_infer_output_info": {"position_ids": self.img_target_seq_idx},
+            "img_pos_for_infer_output_info": {"position_ids": infer_out_pos_dev},
             "local_embedding_layout": _build_local_embedding_layout(
                 seq_len=seq_len,
                 text_pos=text_pos,
@@ -495,7 +502,7 @@ class MiniMaxH3DenoiseBranch:
             ),
             "local_logits_layout": _build_local_logits_layout(
                 seq_len=seq_len,
-                infer_out_pos=self.img_pos[self.update_mask],
+                infer_out_pos=infer_out_pos,
                 audio_pos=self.audio_pos,
                 world_size=sp_world_size,
                 rank=sp_rank,
@@ -1032,6 +1039,7 @@ def minimax_h3_image_denoise_loop(
         text_embeddings=positive.text_embeddings,
         token_tags=positive.token_tags,
         device=device,
+        include_condition_rows=n_cond > 0,
     )
     if prepare_branch is not None:
         prepare_branch(branch)
@@ -1096,8 +1104,6 @@ def minimax_h3_image_denoise_loop(
         # The image loop forwards and returns every image row, references
         # included; the video helper forwards target rows only.
         kwargs["x"][0].index_copy_(0, branch.img_pos_dev, video_rows)
-        kwargs["img_pos_for_infer_output_info"] = {"position_ids": branch.img_pos_dev}
-        kwargs["skip_mask_out_condition"] = n_cond == 0
         metadata = positive.attn_metadata
         if metadata is not None:
             metadata.current_timestep = step
