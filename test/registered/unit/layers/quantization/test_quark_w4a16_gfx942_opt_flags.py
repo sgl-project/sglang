@@ -2,10 +2,11 @@
 
 The table only changes which tiles triton_kernels picks, so the existing W4A16
 tests (8 experts, hidden 512) never reach it. These tests pin the lookup for the
-two MiniMax-M3.1-Flash and two GLM-5.4 shapes, check which constraints each GEMM
+two MiniMax-M3.1-Flash and three GLM-5.4 shapes, check which constraints each GEMM
 call sees, check that a caller's own triton_kernels flags or constraints take
 precedence, and on gfx942 compare tuned and default outputs across MiniMax's
-512 / 513 token cutoff, where the tile size changes, and on GLM-5.4's largest prefills.
+512 / 513 token cutoff, where the tile size changes, and there and on the largest
+prefills for GLM-5.4.
 """
 
 import sys
@@ -49,7 +50,7 @@ SHAPES = {
     "tp4": (NUM_EXPERTS, HIDDEN, TP4_INTERMEDIATE),
 }
 # GLM-5.4 MXFP4: 256 routed experts, hidden 6144, intermediate 2048 split over TP.
-GLM54_SHAPES = {f"glm54_tp{tp}": (256, 6144, 2048 // tp) for tp in (4, 8)}
+GLM54_SHAPES = {f"glm54_tp{tp}": (256, 6144, 2048 // tp) for tp in (2, 4, 8)}
 TABLE_SHAPES = {**SHAPES, **GLM54_SHAPES}
 GEMMS = ("w13", "w2")
 
@@ -474,14 +475,14 @@ class TestGfx942TunedTilesOnDevice(unittest.TestCase):
                     else:
                         self.assertNotEqual(tuned_spy.tiles[0][2], 256)
 
-    def test_glm54_matches_default_on_large_prefills(self):
+    def test_glm54_matches_default(self):
         # A wrong w2 tile failed in about a third of the runs at 65536 tokens.
         for shape, (num_experts, _, intermediate) in GLM54_SHAPES.items():
             scheme, layer = _build_layer(
                 num_experts, intermediate, MoeRunnerConfig(activation="silu", top_k=8)
             )
             table = scheme._w4a16_tile_table
-            for num_tokens, runs in ((12288, 8), (65536, 16)):
+            for num_tokens, runs in ((512, 1), (513, 1), (12288, 8), (65536, 16)):
                 for seed in range(runs):
                     dispatch_output = _dispatch(
                         num_tokens, HIDDEN, num_experts, seed=seed, top_k=8
