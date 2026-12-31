@@ -73,13 +73,11 @@ class LightX2VFp8LinearMethod(Fp8LinearMethod):
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         if is_fp8_fnuz() and layer.weight.dtype == torch.float8_e4m3fn:
-            weight, weight_scale, input_scale = normalize_e4m3fn_to_e4m3fnuz(
-                layer.weight.data, layer.weight_scale.data, layer.input_scale
+            weight, weight_scale, _ = normalize_e4m3fn_to_e4m3fnuz(
+                layer.weight.data, layer.weight_scale.data
             )
             layer.weight.data = weight
             layer.weight_scale.data = weight_scale
-            if input_scale is not None:
-                layer.input_scale.data = input_scale
         super().process_weights_after_loading(layer)
 
 
