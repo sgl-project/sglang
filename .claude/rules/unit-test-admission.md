@@ -79,6 +79,11 @@ These patterns do not qualify, even when the code they touch is hard to reach:
   Use `maybe_stub_sgl_kernel()` only for transitive `sgl_kernel` imports on
   genuine CPU-agnostic contracts; test hardware paths on their real hardware
   suite or E2E.
+- **Hand-written fake doubles mimicking production state transitions.** Do not
+  hand-copy production lifecycle transitions or mutate private attributes (for
+  example stubbing a leader/coordinator and poking `_num_live_groups` or
+  internal queues) just to assert a thin dispatch wrapper. Construct the real
+  object or cover the lifecycle through an integration or E2E test.
 - **`mp.spawn` / `get_context("spawn")` in `register_cpu_ci` tests.** Spawning
   fresh Python interpreters re-imports `torch` and `sglang` in every rank and
   dominates CPU CI runtime. Use `fork_ranks` or `get_context("fork")` with
@@ -153,7 +158,9 @@ If none of the four admitted categories fits, drop the case. Do not rationalize
 it as protecting against some future diff or as silent-failure bookkeeping.
 
 Each additional case in a file must guard a distinct failure mode: one strong
-case beats several weak ones.
+case beats several weak ones. Keep admitted cases compact by reusing existing
+helpers and minimal inputs rather than repeating boilerplate setups or testing
+redundant parameter variants.
 
 New cases join an existing file in the same subsystem by default. Create a new
 file only when it needs a different fixture, dependency, owner, or CI contract;

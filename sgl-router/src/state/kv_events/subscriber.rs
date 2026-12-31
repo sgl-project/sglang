@@ -31,10 +31,10 @@
 //!
 //! Each call to [`KvEventSubscriberRegistry::add_worker`] takes an
 //! [`EventConfig`] describing where the worker publishes:
-//! `tcp://{cfg.host}:{cfg.port_base + dp_rank}` per rank in
+//! `tcp://{cfg.host_for_rank(dp_rank)}:{cfg.port_base + dp_rank}` per rank in
 //! `0..cfg.dp_size`. The host comes from the worker's `/server_info`
-//! introspection in production (so wildcard bind hosts resolve to the
-//! address the router can reach) or from the worker URL as a fallback.
+//! introspection in production (per-rank `dp_rank_hosts` on multi-node
+//! deployments, or wildcard substitution from the worker URL on single-node).
 //!
 //! # Reconnect
 //!
@@ -211,7 +211,7 @@ impl KvEventSubscriberRegistry {
     }
 
     /// Open one SUB connection per `dp_rank` in `0..cfg.dp_size`,
-    /// connecting to `tcp://{cfg.host}:{cfg.port_base + dp_rank}`. Spawns
+    /// connecting to `tcp://{cfg.host_for_rank(dp_rank)}:{cfg.port_base + dp_rank}`. Spawns
     /// background tasks. Idempotent: a second `add_worker` for the same
     /// `(worker_url, dp_rank)` pair is a no-op.
     ///
@@ -893,6 +893,7 @@ mod tests {
                 dp_size,
                 is_bigram: false,
                 rank_endpoints: None,
+                dp_rank_hosts: Vec::new(),
             }
         }
 
@@ -1901,6 +1902,104 @@ mod tests {
         }
         assert_eq!(kinds, [5, 9, -1, 2, 0]);
         assert_eq!(tally.replays(ReplayOutcome::Failed), 0);
+    }
+
+    /// Multi-node `dp_rank_hosts` dials each DP rank's distinct host for both KV and load streams.
+    #[tokio::test]
+    async fn multinode_dp_rank_hosts_delivers_kv_and_load_from_distinct_hosts() {
+        async fn bind_two_host_pair() -> (PubSocket, PubSocket, u16, String) {
+            for second_host in ["127.0.0.2", "[::1]"] {
+                for _ in 0..32 {
+                    let (pub0, p0) = helpers::make_pub_bound().await;
+                    let Some(p1) = p0.checked_add(1) else {
+                        continue;
+                    };
+                    let mut pub1 = PubSocket::new();
+                    if pub1
+                        .bind(&format!("tcp://{second_host}:{p1}"))
+                        .await
+                        .is_ok()
+                    {
+                        return (pub0, pub1, p0, second_host.to_string());
+                    }
+                }
+            }
+            panic!("could not bind a distinct secondary loopback address (127.0.0.2 or [::1])");
+        }
+
+        let (mut kv_pub0, mut kv_pub1, kv_base, rank1_host) = bind_two_host_pair().await;
+        let (mut load_pub0, mut load_pub1, load_base, load_rank1_host) = bind_two_host_pair().await;
+        assert_eq!(
+            rank1_host, load_rank1_host,
+            "secondary loopback address should be consistent across binds"
+        );
+
+        let (tx, mut rx) = mpsc::channel::<WorkerEvent>(16);
+        let kv_reg = KvEventSubscriberRegistry::new(tx.clone());
+        let load_reg = KvEventSubscriberRegistry::with_kind(tx, SubKind::Load);
+
+        let worker_url = "http://127.0.0.1:30000";
+        let mut cfg = helpers::cfg_for(worker_url, kv_base, 2);
+        cfg.load_port_base = Some(load_base);
+        cfg.load_topic = Some("load".into());
+        cfg.dp_rank_hosts = vec!["127.0.0.1".into(), rank1_host];
+
+        kv_reg.add_worker(worker_url, &cfg).await;
+        load_reg.add_worker(worker_url, &cfg).await;
+        helpers::settle().await;
+
+        kv_pub0
+            .send(helpers::build_multipart(
+                10,
+                helpers::encode_all_blocks_cleared_batch(1.0, Some(0)),
+            ))
+            .await
+            .unwrap();
+        kv_pub1
+            .send(helpers::build_multipart(
+                20,
+                helpers::encode_all_blocks_cleared_batch(2.0, Some(1)),
+            ))
+            .await
+            .unwrap();
+        load_pub0
+            .send(helpers::build_multipart_with_topic(
+                b"load",
+                1,
+                helpers::encode_load_stat(4, 0, 100, 1000, 0),
+            ))
+            .await
+            .unwrap();
+        load_pub1
+            .send(helpers::build_multipart_with_topic(
+                b"load",
+                2,
+                helpers::encode_load_stat(9, 1, 200, 1000, 1),
+            ))
+            .await
+            .unwrap();
+
+        let mut kv_seqs = HashMap::new();
+        let mut load_running = HashMap::new();
+        for _ in 0..4 {
+            let ev = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("timed out waiting for multi-host event")
+                .expect("channel closed");
+            match ev {
+                WorkerEvent::Batch { worker, seq, .. } => {
+                    kv_seqs.insert(worker.dp_rank, seq);
+                }
+                WorkerEvent::Load { worker, load } => {
+                    load_running.insert(worker.dp_rank, load.num_running_reqs);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(kv_seqs.get(&0), Some(&10));
+        assert_eq!(kv_seqs.get(&1), Some(&20));
+        assert_eq!(load_running.get(&0), Some(&4));
+        assert_eq!(load_running.get(&1), Some(&9));
     }
 
     /// With `rank_endpoints`, each DP rank's KV and load SUB sockets dial

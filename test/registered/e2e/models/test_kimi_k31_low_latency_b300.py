@@ -4,7 +4,7 @@ and runs 72 running requests."""
 
 import unittest
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import declare_models, register_cuda_ci
 from sglang.test.kits.eval_accuracy_kit import MMMUProMixin
 from sglang.test.kits.spec_decoding_kit import SpecDecodingMixin
 from sglang.test.test_utils import (
@@ -16,6 +16,9 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=1908, stage="extra-b", runner_config="8-gpu-b300")
+# mmmu_pro_load_preset_from_model_id names moonshotai/Kimi-K3 only for the
+# sgl-eval preset; skip prefetching legacy K3 weights on B300 CI runners.
+declare_models(skip_models=["moonshotai/Kimi-K3"])
 
 MODEL_PATH = "moonshotai/Kimi-K3.1-Pro"
 DFLASH_DRAFT_MODEL = "RadixArk/Kimi-K3.1-Dflash2-Preview"
