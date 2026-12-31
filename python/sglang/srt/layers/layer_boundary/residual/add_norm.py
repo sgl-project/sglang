@@ -22,6 +22,14 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
+from sglang.kernels.fused_op import get_fused_op_backend
+from sglang.kernels.ops.communication.fused_all_reduce.push import (
+    all_reduce_residual_norm_fp8_group_quant_ue8m0,
+)
+from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+    CustomAllReduceV2,
+)
+from sglang.srt.layers.communication.ar_fusion import get_cluster_size
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.flashinfer_comm_fusion import (
     is_flashinfer_allreduce_unavailable,
@@ -41,7 +49,15 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_observability,
+    get_parallel,
+    get_platform,
+)
 from sglang.srt.utils import (
     get_device_sm,
     is_cuda,
@@ -382,26 +398,6 @@ def sync_fused_ar_fp8_hook_eligibility(
     import torch.distributed as dist
 
     from sglang.srt.debug_utils.dumper import dumper
-    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
-        CustomAllReduceV2,
-    )
-    from sglang.srt.runtime_context import get_parallel
-
-    if tp_group is None:
-        try:
-            parallel = get_parallel()
-            tp_group = parallel.tp_group
-            if attn_tp_group is None:
-                attn_tp_group = parallel.attn_tp_group
-        except Exception:
-            tp_group = None
-    elif attn_tp_group is None:
-        try:
-            parallel = get_parallel()
-            if parallel.tp_group is tp_group:
-                attn_tp_group = parallel.attn_tp_group
-        except Exception:
-            pass
 
     def _group_config_allows_custom_ar(g) -> bool:
         return (
@@ -465,6 +461,7 @@ def sync_fused_ar_fp8_hook_eligibility(
         dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=sync_group.cpu_group)
 
     comm_vote = torch.empty(2, dtype=torch.int32)
+    any_group_ready = False
     for g in candidate_groups:
         has_comm = int(_has_active_push_comm(g))
         comm_vote[0] = has_comm
@@ -473,6 +470,7 @@ def sync_fused_ar_fp8_hook_eligibility(
         any_has = bool(comm_vote[0].item())
         any_missing = bool(comm_vote[1].item())
         group_comm_ready = any_has and not any_missing
+        any_group_ready = any_group_ready or group_comm_ready
         g._fused_ar_fp8_comm = g.ca_comm if group_comm_ready else None
         if _is_sm100_or_sm103_supported and not group_comm_ready:
             logger.warning(
@@ -490,8 +488,9 @@ def sync_fused_ar_fp8_hook_eligibility(
         norm._fused_ar_fp8_disabled_by_hooks = any_global or bool(
             flags[norm_offset + idx].item()
         )
-    for idx, layer in enumerate(w8a16_layers):
-        layer.small_m_w8a16 = not bool(flags[w8a16_offset + idx].item())
+    if any_group_ready:
+        for idx, layer in enumerate(w8a16_layers):
+            layer.small_m_w8a16 = not bool(flags[w8a16_offset + idx].item())
 
 
 def try_fused_allreduce_residual_norm_cuda_fp8_group(
@@ -516,7 +515,6 @@ def try_fused_allreduce_residual_norm_cuda_fp8_group(
         or post_residual_addition is not None
         or residual is None
         or group is None
-        or partial.ndim != 2
     ):
         return None
 
@@ -532,22 +530,6 @@ def try_fused_allreduce_residual_norm_cuda_fp8_group(
     ca_comm = group.__dict__.get("_fused_ar_fp8_comm", _UNSET)
     if ca_comm is _UNSET:
         ca_comm = group.ca_comm
-    if ca_comm is None:
-        return None
-
-    from sglang.kernels.fused_op import get_fused_op_backend
-    from sglang.kernels.ops.communication.fused_all_reduce.push import (
-        all_reduce_residual_norm_fp8_group_quant_ue8m0,
-    )
-    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
-        CustomAllReduceV2,
-    )
-    from sglang.srt.layers.communication.ar_fusion import get_cluster_size
-    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
-        is_in_breakable_cuda_graph,
-    )
-    from sglang.srt.runtime_context import get_observability
-
     if (
         not isinstance(ca_comm, CustomAllReduceV2)
         or ca_comm.disabled
@@ -587,14 +569,8 @@ def try_fused_allreduce_residual_norm_cuda_fp8_group(
         or flashinfer_ar_fusion_applies(num_tokens)
         or exec_ctx.comm.flashinfer_allreduce_fusion_backend == "cutedsl"
         or partial.dtype != torch.bfloat16
-        or not partial.is_cuda
         or norm.weight.dtype != torch.bfloat16
-        or norm.weight.device != partial.device
-        or norm.weight.ndim != 1
-        or norm.weight.shape[0] != hidden_size
         or residual.dtype != torch.bfloat16
-        or residual.device != partial.device
-        or residual.shape != partial.shape
     ):
         return None
 

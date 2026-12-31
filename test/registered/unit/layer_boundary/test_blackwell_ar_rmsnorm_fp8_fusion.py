@@ -107,25 +107,17 @@ class TestBlackwellFusedARNormFP8Invariants(unittest.TestCase):
                 "flashinfer_ar_fusion_applies",
                 return_value=flashinfer_applies,
             ),
-            mock.patch(
-                "sglang.srt.runtime_context.get_observability", return_value=fake_obs
-            ),
-            mock.patch(
-                "sglang.kernels.fused_op.get_fused_op_backend", return_value=None
-            ),
-            mock.patch(
-                "sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.is_in_breakable_cuda_graph",
+            mock.patch.object(add_norm, "get_observability", return_value=fake_obs),
+            mock.patch.object(add_norm, "get_fused_op_backend", return_value=None),
+            mock.patch.object(
+                add_norm,
+                "is_in_breakable_cuda_graph",
                 return_value=False,
             ),
-            mock.patch(
-                "sglang.kernels.ops.communication.fused_all_reduce.push.all_reduce_residual_norm_fp8_group_quant_ue8m0",
-                side_effect=fake_kernel,
-            ),
             mock.patch.object(
-                torch.Tensor,
-                "is_cuda",
-                new_callable=mock.PropertyMock,
-                return_value=True,
+                add_norm,
+                "all_reduce_residual_norm_fp8_group_quant_ue8m0",
+                side_effect=fake_kernel,
             ),
         ):
             res = try_fused_allreduce_residual_norm_cuda_fp8_group(
@@ -399,14 +391,19 @@ class TestBlackwellFusedARNormFP8Invariants(unittest.TestCase):
         self.assertTrue(m1.layer1._fused_ar_fp8_disabled_by_hooks)
 
         # Single-worker IPCManager setup failure (ca_comm=None on rank 1): both ranks enter
-        # the group collective together, clear the cached approved comm, and log the fallback.
+        # the group collective together, clear the cached approved comm, leave small_m_w8a16
+        # untouched when no group is ready, and log the fallback.
         m0.layer1._fused_ar_fp8_disabled_by_hooks = False
         m1.layer1._fused_ar_fp8_disabled_by_hooks = False
+        m0.proj.small_m_w8a16 = True
+        m1.proj.small_m_w8a16 = False
         with self.assertLogs(add_norm.logger, level="WARNING") as cm:
             n_groups, tp_r0, tp_r1 = _sync_two_ranks(m0, m1, ca_r1=False)
         self.assertGreater(n_groups, 0)
         self.assertIsNone(tp_r0._fused_ar_fp8_comm)
         self.assertIsNone(tp_r1._fused_ar_fp8_comm)
+        self.assertTrue(m0.proj.small_m_w8a16)
+        self.assertFalse(m1.proj.small_m_w8a16)
         self.assertTrue(
             any("tp:0" in msg and "ranks=[0, 1]" in msg for msg in cm.output)
         )

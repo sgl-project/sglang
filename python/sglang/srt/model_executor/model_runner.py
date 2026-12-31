@@ -1797,7 +1797,10 @@ class ModelRunner:
                 sync_fused_ar_fp8_hook_eligibility,
             )
 
-            sync_fused_ar_fp8_hook_eligibility(self.model, get_parallel().tp_group)
+            parallel = get_parallel()
+            sync_fused_ar_fp8_hook_eligibility(
+                self.model, parallel.tp_group, parallel.attn_tp_group
+            )
 
     def _finish_model_load(
         self, *, tic_total: float, before_avail_memory: float
