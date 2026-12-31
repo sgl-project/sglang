@@ -77,6 +77,9 @@ def should_scale_in_topk(top_k: int) -> bool:
 def _validate_runtime_config(
     config: MoeRunnerConfig, parallel: ParallelContext
 ) -> None:
+    from sglang.srt.hardware_backend.npu.quantization.fp4_moe_methods import (
+        NPUW4A8MXFP4FusedMoEMethod,
+    )
     from sglang.srt.runtime_context import get_model
 
     execution = get_exec()
@@ -104,6 +107,14 @@ def _validate_runtime_config(
     # The NPU EPLB migrator cannot move DeepGEMM's packed expert weights.
     if execution.moe.enable_eplb:
         raise ValueError("DeepGEMM requires fixed expert placement. Disable EPLB.")
+
+    # Online W4A8 uses the same GMM kernels but skips the DeepGEMM packing step.
+    method = config.layer.quant_method
+    if not isinstance(method, NPUW4A8MXFP4FusedMoEMethod):
+        raise ValueError(
+            "DeepGEMM MegaMoE requires the DeepSeek V4 MXFP4 checkpoint loader, "
+            f"got {type(method).__name__}. Check --quantization and fused_op_provider."
+        )
 
     if (
         config.activation != "silu"
@@ -165,13 +176,13 @@ class DeepGemmMegaMoE:
     """Per-layer packed weights with a workspace shared across MoE layers."""
 
     def __init__(self, config: MoeRunnerConfig, capacity: int):
+        parallel = get_parallel()
+        _validate_runtime_config(config, parallel)
+
         from sgl_kernel_npu.operators.moe import (
             deepgemm_mega_moe,
             get_deepgemm_mega_moe_capabilities,
         )
-
-        parallel = get_parallel()
-        _validate_runtime_config(config, parallel)
 
         self._mega_moe = deepgemm_mega_moe
         caps = get_deepgemm_mega_moe_capabilities()
