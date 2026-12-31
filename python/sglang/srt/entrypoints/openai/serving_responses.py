@@ -562,6 +562,17 @@ def _web_tool_item_events(
     )
 
 
+async def _prepend(first: Any, rest: AsyncIterator[Any]) -> AsyncGenerator[Any, None]:
+    yield first
+    async for item in rest:
+        yield item
+
+
+async def _raise_on_pull(error: Exception) -> AsyncGenerator[Any, None]:
+    raise error
+    yield
+
+
 class OpenAIServingResponses(OpenAIServingChat):
     """Handler for /v1/responses requests"""
 
@@ -1037,6 +1048,19 @@ class OpenAIServingResponses(OpenAIServingChat):
                 return response
 
             if request.stream:
+                # The engine validates the request on the first pull. Pull it here,
+                # while the answer can still be an HTTP 400: both stream generators
+                # send events before they reach the engine.
+                try:
+                    first_result = await anext(result_generator)
+                except ValueError as e:
+                    return self.create_error_response(str(e))
+                except Exception as e:
+                    # Not a rejected request: the stream reports it as a failed response.
+                    result_generator = _raise_on_pull(e)
+                else:
+                    result_generator = _prepend(first_result, result_generator)
+
                 if self.use_harmony:
                     return self.responses_stream_generator(
                         request,

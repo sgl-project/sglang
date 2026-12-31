@@ -762,8 +762,13 @@ class TestNativeToolLoading(CustomTestCase):
         def respond(output, **fields):
             engine.outputs.append(output)
             request = ResponsesRequest(model="dummy", **fields)
-            response = asyncio.run(serving.create_responses(request))
-            return asyncio.run(_sse_payloads(response)) if request.stream else response
+
+            async def answer():
+                # One loop, as in the server: a loop that closes ends the stream.
+                response = await serving.create_responses(request)
+                return await _sse_payloads(response) if request.stream else response
+
+            return asyncio.run(answer())
 
         return respond, engine, serving
 

@@ -1687,6 +1687,75 @@ def test_completion_preserves_cancelled_response(response_serving, stream):
     assert serving.msg_store[request.request_id] == ["original"]
 
 
+@pytest.mark.parametrize("harmony", [False, True])
+def test_stream_rejected_by_the_engine_is_an_http_400(response_serving, harmony):
+    """Validation, such as the context length check, runs on the first engine pull,
+    after both stream generators have sent their opening events."""
+    serving = response_serving(harmony=harmony)
+
+    async def generate(*args, **kwargs):
+        raise ValueError("Requested token count exceeds the context length")
+        yield
+
+    serving.tokenizer_manager.generate_request = generate
+    request = ResponsesRequest(model="x", input="hi", stream=True)
+    result = asyncio.run(serving.create_responses(request))
+
+    assert isinstance(result, ORJSONResponse)
+    assert result.status_code == 400
+    error = meteorjson.loads(result.body)["error"]
+    assert error["type"] == "invalid_request_error"
+    assert "context length" in error["message"]
+
+
+def test_stream_failing_before_its_first_chunk_reports_the_failure(response_serving):
+    """Only a rejected request is the client's error: an image that fails to load
+    raises a RuntimeError, which the stream reports with its message."""
+    serving = response_serving()
+
+    async def generate(*args, **kwargs):
+        raise RuntimeError("Error while loading data")
+        yield
+
+    serving.tokenizer_manager.generate_request = generate
+    request = ResponsesRequest(model="x", input="hi", stream=True)
+
+    async def run():
+        stream = await serving.create_responses(request)
+        return [event async for event in stream]
+
+    failed = event_payloads(asyncio.run(run()))[-1]
+    assert failed["type"] == "response.failed"
+    assert failed["response"]["error"]["code"] == "server_error"
+    assert "Error while loading data" in failed["response"]["error"]["message"]
+
+
+def test_stream_with_tools_opens_on_the_first_engine_chunk(response_serving):
+    """Text of a request with tools is held back until the turn ends, so waiting for
+    a stream event past the opening ones would hold the whole response."""
+    serving = response_serving()
+    opened = asyncio.Event()
+
+    async def generate(*args, **kwargs):
+        yield engine_chunk("ok")
+        await opened.wait()
+        raise ValueError("failed after the first chunk")
+
+    serving.tokenizer_manager.generate_request = generate
+    tool = {"type": "function", "name": "get_time", "parameters": {"type": "object"}}
+    request = ResponsesRequest(model="x", input="hi", stream=True, tools=[tool])
+
+    async def run():
+        stream = await asyncio.wait_for(serving.create_responses(request), timeout=5)
+        opened.set()
+        return [event async for event in stream]
+
+    payloads = event_payloads(asyncio.run(run()))
+    text = [p["delta"] for p in payloads if p["type"] == "response.output_text.delta"]
+    assert text == ["ok"]
+    assert payloads[-1]["type"] == "response.failed"
+
+
 def _harmony_turn_ids(message):
     # The parser starts inside the prompt's open assistant header.
     return get_encoding().render_conversation(Conversation.from_messages([message]))[2:]
