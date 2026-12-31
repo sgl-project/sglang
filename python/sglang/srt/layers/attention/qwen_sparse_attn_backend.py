@@ -69,9 +69,11 @@ from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
+    get_device_sm,
     is_gfx95_supported,
     is_hip,
     is_npu,
+    is_sm80_supported,
     is_sm90_supported,
     is_sm100_supported,
     is_sm120,
@@ -328,6 +330,43 @@ def _has_insufficient_smem_for_fa4_sm80(device_index: Optional[int]) -> bool:
     return 0 < shared_mem < _FA4_SM80_MIN_SMEM_BYTES
 
 
+# Fixed split count for CUDA SM8x deterministic decode: keeps every row's
+# reduction order batch-invariant without collapsing small batches to one CTA.
+_DETERMINISTIC_SPLITK_DECODE_SPLITS = 16
+
+
+@lru_cache(maxsize=8)
+def _device_sm(device_index: Optional[int]) -> int:
+    return get_device_sm(device_index)
+
+
+def _use_triton_splitk_decode(
+    q: torch.Tensor,
+    k_buffer: torch.Tensor,
+    kv_scales,
+    topk_indices: torch.Tensor,
+) -> bool:
+    if is_hip():
+        return True
+    if not is_sm80_supported():
+        return False
+    if (
+        kv_scales is not None
+        or q.dtype not in (torch.bfloat16, torch.float16)
+        or k_buffer.dim() != 3
+        or q.shape[0] != topk_indices.shape[0]
+    ):
+        return False
+    # Triton has no native float8_e4m3fn support below SM89 (A100/SM86).
+    return k_buffer.dtype != torch.float8_e4m3fn or _device_sm(q.device.index) >= 89
+
+
+def _splitk_decode_num_splits() -> Optional[int]:
+    if not is_hip() and is_batch_invariant_mode_enabled():
+        return _DETERMINISTIC_SPLITK_DECODE_SPLITS
+    return None
+
+
 def _use_triton_packed_decode(device: torch.device) -> bool:
     """Use Triton packed decode on HIP and SM < 9.0 CuTe fallbacks under 128 KiB."""
     if is_hip():
@@ -470,7 +509,8 @@ class QSAPoolView(msgspec.Struct, frozen=True):
 
 class QwenSparseAttnBackend(AttentionBackend):
     """QSA backend using trtllm-gen decode (SM100/SM120), FA3 paged decode over the
-    pool (SM90, bf16 KV), and a packed FA2/FA4 fallback."""
+    pool (SM90, bf16 KV), Triton split-K paged decode (SM8x/HIP), and a packed
+    FA2/FA4 fallback."""
 
     # Every seq_lens_cpu read here has a device fallback (one readback);
     # the graphed decode path never reads it, so opting out is safe.
@@ -2874,7 +2914,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             if metadata.row_req_pool_indices is not None
             else forward_batch.req_pool_indices
         )
-        if is_hip():
+        if _use_triton_splitk_decode(q, k_buffer, kv_scales, topk_indices):
+            logger.info_once(
+                "QSA sparse decode runs on Triton split-K paged decode over the KV pool"
+            )
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,
@@ -2884,6 +2927,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 metadata.sequence_lengths,
                 layer.scaling,
+                num_splits=_splitk_decode_num_splits(),
             )
             return output.reshape(q.shape[0], -1)
 
