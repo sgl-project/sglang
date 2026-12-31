@@ -8,10 +8,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from transformers import Qwen3MoeConfig
 
 from sglang.srt import runtime_context
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.models.qwen3_moe import Qwen3MoeForCausalLM
 from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneration
 from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
@@ -257,6 +259,39 @@ class TestFusedMoEWeightLoaderStacked(CustomTestCase):
                 layer.w13_weight.weight_loader(
                     layer.w13_weight, stack, "w13_weight", "w13", None
                 )
+
+    def test_qwen3_moe_stacked_experts(self):
+        """Load both Transformers expert tensors in gate-up order without transposing."""
+        config = Qwen3MoeConfig(
+            vocab_size=512,
+            num_hidden_layers=1,
+            hidden_size=H,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            moe_intermediate_size=I,
+            num_experts=E,
+            num_experts_per_tok=TOPK,
+        )
+        with self._runtime(MoeRunnerBackend.TRITON):
+            model = Qwen3MoeForCausalLM(config).bfloat16()
+            experts = model.model.layers[0].mlp.experts
+            gate_up = torch.randn(E, 2 * I, H, dtype=torch.bfloat16)
+            down = torch.randn(E, H, I, dtype=torch.bfloat16)
+            prefix = "model.layers.0.mlp.experts."
+            model.load_weights(
+                [(prefix + "gate_up_proj", gate_up), (prefix + "down_proj", down)]
+            )
+            for name, param, weight, truncated in (
+                ("gate_up_proj", experts.w13_weight, gate_up, gate_up[:-1]),
+                ("down_proj", experts.w2_weight, down, down[:, :, :-1]),
+            ):
+                with self.subTest(name=name):
+                    torch.testing.assert_close(param, weight, atol=0, rtol=0)
+                with (
+                    self.subTest(truncated=name),
+                    self.assertRaisesRegex(ValueError, name),
+                ):
+                    model.load_weights([(prefix + name, truncated)])
 
     def test_qwen3_expert_layout_is_per_weight(self):
         checkpoint = {k: v.bfloat16() for k, v in _dense_checkpoint().items()}
