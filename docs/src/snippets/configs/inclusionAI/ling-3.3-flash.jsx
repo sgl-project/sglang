@@ -9,15 +9,6 @@ export const config = {
         { id: "mxfp4", label: "MXFP4" },
       ],
     },
-    {
-      id: "gpus", title: "GPUs",
-      showWhen: (s) => s.hw === "b300" && s.quant === "mxfp4",
-      options: [
-        { id: "auto", label: "Auto", showWhen: (s) => s.quant === "fp8" },
-        { id: "2", label: "2 GPUs (TP2)", showWhen: (s) => s.quant === "mxfp4" && ["gb300", "b300"].includes(s.hw) },
-        { id: "4", label: "4 GPUs (TP4)", showWhen: (s) => s.quant === "mxfp4" && s.hw !== "gb300" },
-      ],
-    },
   ],
   overlayDims: [
     {
@@ -225,12 +216,10 @@ sgl-eval run gsm8k \\
     },
     { hw: "gb300", quant: "mxfp4", tp: 2, verified: false },
     { hw: "b300", quant: "mxfp4", tp: 2, verified: true },
-    { hw: "b300", quant: "mxfp4", tp: 4, verified: true },
     { hw: "b200", quant: "mxfp4", tp: 4, verified: false },
     { hw: "h200", quant: "mxfp4", tp: 4, verified: false },
   ].map(({ hw, quant, tp, ...cell }) => ({
-    // Keep fixed FP8 layouts distinct so changing hardware preserves precision.
-    match: { hw, quant, gpus: quant === "fp8" ? "auto" : String(tp) },
+    match: { hw, quant },
     nnodes: 1, env: [],
     ...cell,
     flags: [

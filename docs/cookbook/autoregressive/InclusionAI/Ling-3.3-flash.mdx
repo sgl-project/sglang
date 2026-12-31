@@ -57,7 +57,7 @@ To reserve a subset of a larger host, replace `--gpus all` with `--gpus '"device
 
 </Accordion>
 
-Select your GPU and **Precision**. For B300 with MXFP4, choose **2 GPUs** for tensor parallelism (TP) of 2 or **4 GPUs** for TP4 and more KV cache capacity.
+Select your hardware, **Precision** and **Spec Decode**. On B300, MXFP4 defaults to two GPUs with tensor parallelism (TP) of 2. To use four B300 GPUs, set **TP** to **4** in the [Playground](#playground).
 
 - **Spec Decode → Off** loads only the target. Start here to leave more memory for the KV cache.
 - **Spec Decode → DSpark** adds the draft model. With FP8 on four GB300 GPUs, it raised output throughput from 124.9 to 201.7 tokens/s for one request with 1,024 input tokens.
@@ -70,7 +70,7 @@ import { benchmarks } from "/src/snippets/configs/inclusionAI/ling-3.3-flash-ben
 
 ## Playground
 
-The Playground inherits your hardware, precision, GPU count and decoding mode. Adjust attention parallelism, expert placement, parsers, HiCache or prefill and decode workers, then review the command diff. Changing the Deployment selection resets these overrides. The verification badge covers only the original Deployment commands. Treat Playground changes as unverified.
+The Playground inherits your hardware, precision and decoding mode. Adjust attention parallelism, expert placement, parsers, HiCache or prefill and decode workers, then review the command diff. Changing the Deployment selection resets these overrides. The verification badge covers only the original Deployment commands. Treat Playground changes as unverified.
 
 import { Playground } from "/src/snippets/_playground.jsx";
 
@@ -269,7 +269,27 @@ The `lmsysorg/sglang:ling-3.3-flash` image uses `nightly-dev-20261231-53c6433b` 
   </tbody>
 </table>
 
-DSpark increased output throughput in 14 of 16 matched comparisons. At 1K input tokens and 32 clients, standard decoding was faster on both layouts. These short sweeps sampled 64 travel prompts, repeated or truncated them to the specified input length and generated 512 tokens per request with EOS ignored. Each point used one warmup request followed by a cache flush. The Deployment card reports median (P50) TTFT and TPOT.
+DSpark increased output throughput in 14 of 16 matched comparisons. At 1K input tokens and 32 clients, standard decoding was faster on both layouts. These short sweeps sampled 64 travel prompts, repeated or truncated them to the specified input length and generated 512 tokens per request with EOS ignored. Each point used one warmup request followed by a cache flush.
+
+<Accordion title="Latency on 4× B300 (TP4)">
+
+Each cell shows median time to first token (TTFT) and median time per output token (TPOT), both in milliseconds. The Deployment card shows the TP2 results.
+
+<table style={{width: "100%", textAlign: "right"}}>
+  <thead><tr><th>Input</th><th>Clients</th><th>Standard TTFT / TPOT</th><th>DSpark TTFT / TPOT</th></tr></thead>
+  <tbody>
+    <tr><td>1K</td><td>1</td><td>266.428 / 8.4139</td><td>244.268 / 3.1109</td></tr>
+    <tr><td>1K</td><td>8</td><td>580.558 / 10.1143</td><td>499.825 / 7.1915</td></tr>
+    <tr><td>1K</td><td>16</td><td>780.269 / 12.2597</td><td>669.463 / 9.4189</td></tr>
+    <tr><td>1K</td><td>32</td><td>918.312 / 14.2718</td><td>836.638 / 13.7165</td></tr>
+    <tr><td>8K</td><td>1</td><td>491.992 / 8.4712</td><td>306.648 / 3.0885</td></tr>
+    <tr><td>8K</td><td>4</td><td>877.944 / 9.3800</td><td>474.665 / 5.5149</td></tr>
+    <tr><td>32K</td><td>1</td><td>928.858 / 8.4908</td><td>955.091 / 2.2356</td></tr>
+    <tr><td>32K</td><td>4</td><td>2620.504 / 11.1937</td><td>2615.267 / 4.7192</td></tr>
+  </tbody>
+</table>
+
+</Accordion>
 
 **Functional checks.** All four configurations passed thinking on and off, streaming, tool use and image recognition checks. Both standard runs retrieved the requested value from uncached 16K and 32K inputs.
 
