@@ -17,11 +17,19 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils.device import is_gfx942_supported, is_gfx1250_supported
+from sglang.srt.utils.device import (
+    is_gfx942_supported,
+    is_gfx1250_supported,
+    is_hip,
+)
 
 # gfx942/MI300/MI325 stores e4m3fnuz (bias 8);
 # gfx950/MI350 and CUDA store OCP e4m3fn (bias 7).
 _KV_FP8_TY = tl.float8e4b8 if is_gfx942_supported() else tl.float8e4nv
+
+# HIP loads the 64 rope values as bf16 (they sit at an even byte offset); other
+# platforms load them as two strided byte loads.
+_ROPE_BF16_LOAD = tl.constexpr(is_hip())
 
 # On gfx1250 with h_q <= 16 (DSV4.1-Flash at TP4 / TP8), the non-split-K
 # kernels use a fixed config and skip autotuning. BLOCK_N 32 with
@@ -222,11 +230,15 @@ def _process_kv_block_aggressive(
     nope_uint8_6 = tl.load(
         tile_base + 6 * TILE_SIZE + offs_tile[None, :], mask=valid_2d, other=0
     )
-    # The 64 rope values are bf16 at an even byte offset: load them as bf16, not as two strided byte loads.
-    rope_ptrs = (tile_base + D_NOPE).to(tl.pointer_type(tl.bfloat16)) + offs_tile[
-        None, :
-    ]
-    kv_7 = tl.load(rope_ptrs, mask=valid_2d, other=0.0)
+    if _ROPE_BF16_LOAD:
+        rope_ptrs = (tile_base + D_NOPE).to(tl.pointer_type(tl.bfloat16)) + offs_tile[
+            None, :
+        ]
+        kv_7 = tl.load(rope_ptrs, mask=valid_2d, other=0.0)
+    else:
+        rope_ptrs = tile_base + D_NOPE + offs_tile[None, :] * 2
+        rope_lo = tl.load(rope_ptrs, mask=valid_2d, other=0).to(tl.uint16)
+        rope_hi = tl.load(rope_ptrs + 1, mask=valid_2d, other=0).to(tl.uint16)
 
     scale_bf16_0 = tl.math.exp2(scale_uint8_0.to(tl.float32) - 127.0).to(tl.bfloat16)
     scale_bf16_1 = tl.math.exp2(scale_uint8_1.to(tl.float32) - 127.0).to(tl.bfloat16)
@@ -273,6 +285,8 @@ def _process_kv_block_aggressive(
     kv_6 = tl.where(valid_2d, kv_6, 0.0)
     qk += tl.dot(q_6, tl.trans(kv_6)).to(tl.float32)
 
+    if not _ROPE_BF16_LOAD:
+        kv_7 = (rope_lo | (rope_hi << 8)).to(tl.bfloat16, bitcast=True)
     kv_7 = tl.where(valid_2d, kv_7, 0.0)
     qk += tl.dot(q_7, tl.trans(kv_7)).to(tl.float32)
 
