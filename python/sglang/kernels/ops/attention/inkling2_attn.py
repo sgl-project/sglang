@@ -3,6 +3,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 from sglang.srt.utils import is_hip
 
@@ -207,15 +208,15 @@ def rel_bias_partials(
     verify,
     k_scale=None,
     v_scale=None,
+    batch_invariant=False,
 ):
     """Split-KV partials of paged attention with the compact relative bias, for
     combine_gate_sink; verify: several queries per sequence (MTP verify).
     k/v_scale: the UE8M0 scales of an MXFP8 cache (SM90 and SM120 kernel only)."""
-    from sglang.srt.runtime_context import get_platform
-    from sglang.srt.utils import get_device_core_count
+    arch = current_arch()
 
     # The SM100 kernel needs tcgen05, which SM90 and SM120 lack.
-    if not (get_platform().is_sm90 or get_platform().is_sm120):
+    if not (arch.is_sm(9) or arch.is_sm(12)):
         assert k_scale is None, "the SM100 bias decode reads a 16-bit cache"
         from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_sm100_bias_decode import (
             paged_rel_bias_decode,
@@ -232,13 +233,9 @@ def rel_bias_partials(
             out,
             window_size_left=window_size_left,
             reduce=False,
-            num_sms=(
-                get_device_core_count(q.device.index)
-                if verify and window_size_left is None
-                else None
-            ),
+            num_sms=(arch.num_sms if verify and window_size_left is None else None),
         )
-    if get_platform().is_sm120 and verify:
+    if arch.is_sm(12) and verify:
         from sglang.kernels.ops.attention.inkling2_rel_verify_mxfp8_sm120 import (
             can_use_rel_verify_mxfp8_sm120,
             rel_verify_mxfp8_partials_sm120,
@@ -247,13 +244,13 @@ def rel_bias_partials(
         if can_use_rel_verify_mxfp8_sm120(
             q,
             k_cache,
-            v_cache,
             page_table,
             seqused_k,
             rel_bias,
             window_size_left=window_size_left,
             k_scale=k_scale,
             v_scale=v_scale,
+            batch_invariant=batch_invariant,
         ):
             return rel_verify_mxfp8_partials_sm120(
                 q,

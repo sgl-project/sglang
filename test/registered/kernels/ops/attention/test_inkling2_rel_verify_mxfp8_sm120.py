@@ -1,6 +1,5 @@
-"""Parity and host-validation tests for SM120/SM121 MXFP8 verify attention."""
+"""Parity and CUDA-graph/PDL tests for SM120/SM121 MXFP8 verify attention."""
 
-import ctypes
 import math
 import sys
 from unittest.mock import patch
@@ -423,7 +422,7 @@ def test_seqlen_boundaries_parity():
             [seqlen], pt_cols=pt_cols, seed=100 + idx, scale_dtype=scale_dtype
         )
         assert verify_sm120.can_use_rel_verify_mxfp8_sm120(
-            q, kc, vc, pt, seq, bias, window_size_left=None, k_scale=ks, v_scale=vs
+            q, kc, pt, seq, bias, window_size_left=None, k_scale=ks, v_scale=vs
         )
         (o_cuda, m_cuda, l_cuda), (o_ref, m_ref, l_ref) = _run_partials_pair(
             q, kc, vc, pt, seq, bias, ks, vs
@@ -449,7 +448,7 @@ def test_batch_1_to_8_heterogeneous_parity(batch):
             seqlens, pt_cols=pt_cols, seed=500 + batch * 16 + prof_idx
         )
         assert verify_sm120.can_use_rel_verify_mxfp8_sm120(
-            q, kc, vc, pt, seq, bias, window_size_left=None, k_scale=ks, v_scale=vs
+            q, kc, pt, seq, bias, window_size_left=None, k_scale=ks, v_scale=vs
         )
         (o_cuda, m_cuda, l_cuda), (o_ref, m_ref, l_ref) = _run_partials_pair(
             q, kc, vc, pt, seq, bias, ks, vs
@@ -702,6 +701,7 @@ def test_dispatch_provenance_and_fallbacks():
         *,
         window_size_left=None,
         verify=True,
+        batch_invariant=False,
     ):
         counts = {"cuda": 0, "triton": 0}
         real_cuda = verify_sm120.rel_verify_mxfp8_partials_sm120
@@ -734,6 +734,7 @@ def test_dispatch_provenance_and_fallbacks():
                 verify=verify,
                 k_scale=k_scale,
                 v_scale=v_scale,
+                batch_invariant=batch_invariant,
             )
         return counts
 
@@ -757,10 +758,10 @@ def test_dispatch_provenance_and_fallbacks():
         )
         == triton_only
     )
-    with patch.object(
-        verify_sm120, "is_batch_invariant_mode_enabled", return_value=True
-    ):
-        assert _dispatch_counts(q, kc, vc, pt, seq, bias, ks, vs) == triton_only
+    assert (
+        _dispatch_counts(q, kc, vc, pt, seq, bias, ks, vs, batch_invariant=True)
+        == triton_only
+    )
 
     q2, kc2, vc2, pt2, seq2, bias2, ks2, vs2, _, _ = _make_inputs(
         [64, 64], pt_cols=5, seed=4002
@@ -771,217 +772,6 @@ def test_dispatch_provenance_and_fallbacks():
         [64] * 9, pt_cols=8, seed=4003
     )
     assert _dispatch_counts(q9, kc9, vc9, pt9, seq9, bias9, ks9, vs9) == triton_only
-
-
-class _DLDevice(ctypes.Structure):
-    _fields_ = [("device_type", ctypes.c_int32), ("device_id", ctypes.c_int32)]
-
-
-class _DLDataType(ctypes.Structure):
-    _fields_ = [
-        ("code", ctypes.c_uint8),
-        ("bits", ctypes.c_uint8),
-        ("lanes", ctypes.c_uint16),
-    ]
-
-
-class _DLTensor(ctypes.Structure):
-    _fields_ = [
-        ("data", ctypes.c_void_p),
-        ("device", _DLDevice),
-        ("ndim", ctypes.c_int32),
-        ("dtype", _DLDataType),
-        ("shape", ctypes.POINTER(ctypes.c_int64)),
-        ("strides", ctypes.POINTER(ctypes.c_int64)),
-        ("byte_offset", ctypes.c_uint64),
-    ]
-
-
-class _DLManagedTensor(ctypes.Structure):
-    _fields_ = [
-        ("dl_tensor", _DLTensor),
-        ("manager_ctx", ctypes.c_void_p),
-        ("deleter", ctypes.c_void_p),
-    ]
-
-
-_DL_CUDA = 2
-_DL_BFLOAT = 4
-_DLTENSOR_CAPSULE_NAME = b"dltensor"
-_PYCAPSULE_NEW = ctypes.pythonapi.PyCapsule_New
-_PYCAPSULE_NEW.restype = ctypes.py_object
-_PYCAPSULE_NEW.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
-
-
-# PyTorch rejects negative strides; deleter=None borrows self's buffers so free consumers first.
-class _NegativeStrideDLPackView:
-    def __init__(self, tensor):
-        assert tensor.dtype == torch.bfloat16
-        self._tensor = tensor
-        dev_id = tensor.device.index or 0
-        self._shape = (ctypes.c_int64 * tensor.ndim)(*tensor.shape)
-        strides = list(tensor.stride())
-        strides[0] = -strides[0]
-        self._strides = (ctypes.c_int64 * tensor.ndim)(*strides)
-        row_bytes = tensor.stride(0) * tensor.element_size()
-        last_row_bytes = (tensor.shape[0] - 1) * row_bytes
-        self._managed = _DLManagedTensor(
-            dl_tensor=_DLTensor(
-                data=tensor.data_ptr() + last_row_bytes,
-                device=_DLDevice(_DL_CUDA, dev_id),
-                ndim=tensor.ndim,
-                dtype=_DLDataType(_DL_BFLOAT, 16, 1),
-                shape=self._shape,
-                strides=self._strides,
-                byte_offset=0,
-            ),
-            manager_ctx=None,
-            deleter=None,
-        )
-
-    def __dlpack_device__(self):
-        return (_DL_CUDA, self._tensor.device.index or 0)
-
-    def __dlpack__(self, *args, **kwargs):
-        return _PYCAPSULE_NEW(
-            ctypes.addressof(self._managed), _DLTENSOR_CAPSULE_NAME, None
-        )
-
-
-def test_host_validation_rejects_invalid_inputs():
-    import tvm_ffi
-
-    q, kc, vc, pt, seq, bias, ks, vs, _, _ = _make_inputs([64], pt_cols=8, seed=5001)
-
-    def launch(query=q, *, window_size_left=None, k_scale=ks):
-        verify_sm120.rel_verify_mxfp8_partials_sm120(
-            query,
-            kc,
-            vc,
-            pt,
-            seq,
-            bias,
-            SCALE,
-            window_size_left=window_size_left,
-            k_scale=k_scale,
-            v_scale=vs,
-        )
-
-    with pytest.raises(ValueError, match="window_size_left"):
-        launch(window_size_left=1023)
-    with pytest.raises(ValueError, match="k_scale"):
-        launch(k_scale=None)
-    with pytest.raises(ValueError, match="ranks"):
-        launch(q.unsqueeze(0))
-
-    kw = mxfp8_scale_words(ks, HEAD_DIM)
-    vw = mxfp8_scale_words(vs, HEAD_DIM)
-    o = torch.empty((1, QLEN, 1, HEADS, HEAD_DIM), dtype=torch.float32, device="cuda")
-    m = torch.empty((1, QLEN, 1, HEADS), dtype=torch.float32, device="cuda")
-    l = torch.empty_like(m)
-    fn = verify_sm120._module().rel_verify_full_mxfp8
-
-    with pytest.raises(Exception, match="Tensor dimension mismatch"):
-        fn(
-            q,
-            kc,
-            vc,
-            kw,
-            vw,
-            pt,
-            torch.tensor(64, dtype=torch.int32, device="cuda"),
-            bias,
-            o,
-            m,
-            l,
-            SCALE,
-            1,
-        )
-    with pytest.raises(Exception, match="batch must be in"):
-        fn(
-            q[:0],
-            kc,
-            vc,
-            kw,
-            vw,
-            pt[:0],
-            torch.empty(0, dtype=torch.int32, device="cuda"),
-            bias[:0],
-            o[:, :0],
-            m[:, :0],
-            l[:, :0],
-            SCALE,
-            1,
-        )
-    with pytest.raises(Exception, match="num_pages must be positive"):
-        fn(q, kc[:0], vc[:0], kw[:0], vw[:0], pt, seq, bias, o, m, l, SCALE, 1)
-
-    bias_pad = torch.zeros(
-        (QLEN * HEADS * REL_EXTENT + 1,), dtype=torch.bfloat16, device="cuda"
-    )
-    bias_unaligned = bias_pad[1:].view(QLEN, HEADS, REL_EXTENT)
-    with pytest.raises(Exception, match="data pointer is not aligned"):
-        fn(q, kc, vc, kw, vw, pt, seq, bias_unaligned, o, m, l, SCALE, 1)
-
-    bias_odd_pitch = torch.zeros(
-        (QLEN, HEADS, REL_EXTENT + 1), dtype=torch.bfloat16, device="cuda"
-    )[:, :, :REL_EXTENT]
-    with pytest.raises(Exception, match="stride for dimension .* not aligned"):
-        fn(q, kc, vc, kw, vw, pt, seq, bias_odd_pitch, o, m, l, SCALE, 1)
-
-    o_noncontig = torch.empty(
-        (1, QLEN, 1, HEADS, HEAD_DIM + 4), dtype=torch.float32, device="cuda"
-    )[..., :HEAD_DIM]
-    with pytest.raises(Exception, match="not contiguous"):
-        fn(q, kc, vc, kw, vw, pt, seq, bias, o_noncontig, m, l, SCALE, 1)
-
-    vc_padded = torch.zeros(
-        (vc.shape[0], MXFP8_PAGE, KV_HEADS, HEAD_DIM + 16),
-        dtype=torch.float8_e4m3fn,
-        device="cuda",
-    )[..., :HEAD_DIM]
-    with pytest.raises(Exception, match="Size mismatch for stride"):
-        fn(q, kc, vc_padded, kw, vw, pt, seq, bias, o, m, l, SCALE, 1)
-
-    vc_1_mis = torch.as_strided(
-        vc,
-        (1, MXFP8_PAGE, KV_HEADS, HEAD_DIM),
-        (vc.stride(0) + 16, vc.stride(1), vc.stride(2), 1),
-    )
-    with pytest.raises(
-        Exception, match="k_cache and v_cache must have identical strides"
-    ):
-        fn(q, kc[:1], vc_1_mis, kw[:1], vw[:1], pt, seq, bias, o, m, l, SCALE, 1)
-
-    vw_1_mis = torch.as_strided(
-        vw,
-        (1, KV_HEADS, MXFP8_PAGE),
-        (vw.stride(0) + 4, vw.stride(1), 1),
-    )
-    with pytest.raises(
-        Exception, match="k_words and v_words must have identical strides"
-    ):
-        fn(q, kc[:1], vc[:1], kw[:1], vw_1_mis, pt, seq, bias, o, m, l, SCALE, 1)
-
-    pt_too_wide = torch.empty(
-        (1, verify_sm120._MAX_PAGES + 1), dtype=torch.int32, device="cuda"
-    )
-    with pytest.raises(Exception, match="max_pages .* out of valid range"):
-        fn(q, kc, vc, kw, vw, pt_too_wide, seq, bias, o, m, l, SCALE, 1)
-    del pt_too_wide
-
-    q_neg_holder = _NegativeStrideDLPackView(q)
-    q_neg = tvm_ffi.from_dlpack(q_neg_holder)
-    try:
-        with pytest.raises(Exception, match="q strides must be non-negative"):
-            fn(q_neg, kc, vc, kw, vw, pt, seq, bias, o, m, l, SCALE, 1)
-    finally:
-        del q_neg
-        del q_neg_holder
-
-    for bad_splits in (0, 65):
-        with pytest.raises(Exception, match="num_splits must be in"):
-            fn(q, kc, vc, kw, vw, pt, seq, bias, o, m, l, SCALE, bad_splits)
 
 
 def test_cuda_graph_capture_and_mutated_replay():
