@@ -161,6 +161,9 @@ class TestDraftMetadataGlueNpu(CustomTestCase):
         valid_from = torch.tensor([0, 4, 65, 0, 65], dtype=torch.int32, device="npu")
         fused_backend = _DraftGlueParityBackend(valid_from=valid_from)
         ref_backend = _DraftGlueParityBackend(valid_from=valid_from)
+        self.assertTrue(
+            fused_backend.supports_padded_metadata_preparation_under_graph()
+        )
         glue = MetadataGlueGraph("npu:0", strict=True)
         fb = _make_fb()
 

@@ -4060,6 +4060,9 @@ class DeepseekV4AscendAttnBackend(
                 device=device,
             )
 
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        return True
+
     def glue_draft_metadata(self) -> str:
         """Accept draft metadata glue-graph capture for arch35 V4.1 static DSpark."""
         for bad, why in (
