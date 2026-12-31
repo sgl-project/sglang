@@ -588,8 +588,9 @@ struct PerTokenGroupQuant8bitV2Kernel {
     if (is_column_major) {
       if (scale_ue8m0) {
 #if SGL_ARCH_BLACKWELL_OR_GREATER
-        if constexpr (GROUP_SIZE == 128 && (std::is_same_v<T, bf16_t> || std::is_same_v<T, fp16_t>) &&
-                      std::is_same_v<DST_DTYPE, fp8_e4m3_t>) {
+        if constexpr (
+            GROUP_SIZE == 128 && (std::is_same_v<T, bf16_t> || std::is_same_v<T, fp16_t>) &&
+            std::is_same_v<DST_DTYPE, fp8_e4m3_t>) {
           constexpr uint32_t kSm100Threads = 256u;
           constexpr uint32_t kSm100GroupsPerBlock = kSm100Threads / 8u;
           constexpr uint32_t kSm100MaxBlocks = 2368u;
