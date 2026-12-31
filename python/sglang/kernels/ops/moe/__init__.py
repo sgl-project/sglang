@@ -246,6 +246,7 @@ for _op in (
     "moe.mask_topk_ids_to_int64",
     "moe.hash_topk",
     "moe.mega_moe_pre_dispatch",
+    "moe.silu_and_mul_masked_post_quant",
 ):
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="dsv4")
 del _op
@@ -260,12 +261,6 @@ register_op(
     KernelBackend.JIT,
     spec.CUDA_SM100_PLUS,
     target="sglang.kernels.ops.moe.megamoe_route_stage:route_and_stage_nvfp4",
-)
-register_op(
-    "moe.silu_and_mul_masked_post_quant",
-    KernelBackend.JIT,
-    spec.CUDA_OR_HIP,
-    module="dsv4",
 )
 # DeepSeek-V4 aiter MegaMoE router front on gfx950 (AMDGPU inline asm).
 for _fn in ("dsv4_mega_route_quant", "dsv4_mega_hash_route_quant"):
