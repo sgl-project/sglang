@@ -36,13 +36,20 @@ impl AbortOnDrop {
             if let Some(auth) = headers.get(AUTHORIZATION) {
                 request = request.header(AUTHORIZATION, auth);
             }
-            let mut attributes =
-                crate::server::spans::http_client_attributes(worker_url, "/abort_request");
-            attributes.push(KeyValue::new(attr::WORKER_URL, worker_url.to_owned()));
-            attributes.push(KeyValue::new(attr::REQUEST_RID, rid.to_owned()));
+            // Captured only when the abort span can exist: every request
+            // arms this guard and almost every one disarms it.
+            let (parent, attributes) = if crate::server::spans::abort_stage_enabled() {
+                let mut attributes =
+                    crate::server::spans::http_client_attributes(worker_url, "/abort_request");
+                attributes.push(KeyValue::new(attr::WORKER_URL, worker_url.to_owned()));
+                attributes.push(KeyValue::new(attr::REQUEST_RID, rid.to_owned()));
+                (tracing::Span::current(), attributes)
+            } else {
+                (tracing::Span::none(), Vec::new())
+            };
             Pending {
                 request,
-                parent: tracing::Span::current(),
+                parent,
                 attributes,
             }
         }))

@@ -7,7 +7,8 @@
 //!
 //! Every span here is an ordinary `tracing` span. A span is created only when
 //! the configured [`TraceLevel`] reaches the span's level, so with export
-//! off nothing is created and the log output is unchanged.
+//! off nothing is created; the access log then carries `-` for its trace and
+//! span id fields, which it always has.
 
 use crate::config::TraceLevel;
 use axum::body::{Body, Bytes, HttpBody};
@@ -238,6 +239,12 @@ pub(crate) use stage_span;
 /// Whether spans are exported at all.
 pub(crate) fn exporting() -> bool {
     level() > 0
+}
+
+/// Whether an [`abort_span`] would exist: its stage is level 2. Callers that
+/// capture state for one ahead of time skip the capture below that level.
+pub(crate) fn abort_stage_enabled() -> bool {
+    level() >= 2
 }
 
 /// The formats a [`convert_span`] names. The router routes

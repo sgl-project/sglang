@@ -449,6 +449,16 @@ impl Proxy {
     /// `req` with the caller's allow-listed headers, under the trace context of
     /// the span the request is sent in.
     fn forwarded_headers(mut req: RequestBuilder, headers: &HeaderMap) -> RequestBuilder {
+        // With tracing off there is no context to inject: keep the direct,
+        // allocation-free pass the router always had.
+        if !crate::server::spans::exporting() {
+            for (name, value) in headers {
+                if should_forward_request_header(name) {
+                    req = req.header(name, value);
+                }
+            }
+            return req;
+        }
         let mut forwarded = HeaderMap::new();
         for (name, value) in headers {
             if should_forward_request_header(name) {

@@ -312,25 +312,32 @@ struct Pending {
 impl AbortOnDrop {
     fn new(client: &SglangServiceClient<Channel>, worker: &Worker, rid: Option<&str>) -> Self {
         Self(rid.filter(|rid| !rid.is_empty()).map(|rid| {
-            let endpoint = worker
-                .grpc_port()
-                .map(|port| format!("http://{}:{port}", worker.bootstrap_host()));
-            let mut attributes = crate::server::spans::grpc_client_attributes(
-                "sglang.api.v1.SglangService/Abort",
-                endpoint.as_deref(),
-            );
-            attributes.push(opentelemetry::KeyValue::new(
-                attr::WORKER_URL,
-                worker.url.clone(),
-            ));
-            attributes.push(opentelemetry::KeyValue::new(
-                attr::REQUEST_RID,
-                rid.to_owned(),
-            ));
+            // Captured only when the abort span can exist: every request
+            // arms this guard and almost every one disarms it.
+            let (parent, attributes) = if crate::server::spans::abort_stage_enabled() {
+                let endpoint = worker
+                    .grpc_port()
+                    .map(|port| format!("http://{}:{port}", worker.bootstrap_host()));
+                let mut attributes = crate::server::spans::grpc_client_attributes(
+                    "sglang.api.v1.SglangService/Abort",
+                    endpoint.as_deref(),
+                );
+                attributes.push(opentelemetry::KeyValue::new(
+                    attr::WORKER_URL,
+                    worker.url.clone(),
+                ));
+                attributes.push(opentelemetry::KeyValue::new(
+                    attr::REQUEST_RID,
+                    rid.to_owned(),
+                ));
+                (tracing::Span::current(), attributes)
+            } else {
+                (tracing::Span::none(), Vec::new())
+            };
             Pending {
                 client: client.clone(),
                 rid: rid.to_owned(),
-                parent: tracing::Span::current(),
+                parent,
                 attributes,
             }
         }))

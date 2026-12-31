@@ -164,8 +164,9 @@ the stream finished — `sgl_router_stream_outcome_total` carries that.
 ## Distributed tracing
 
 The router exports OpenTelemetry spans to a collector over OTLP gRPC or OTLP
-HTTP. Export is off by default; nothing is created, sent or logged until it
-is enabled.
+HTTP. Export is off by default; no span is created or sent until it is
+enabled. The access log always carries `trace_id` and `span_id` fields, which
+are `-` while tracing is off.
 
 ```bash
 sgl-router \
@@ -195,7 +196,7 @@ sgl-router \
 | `--otlp-traces-endpoint` | Collector endpoint. An `http://` URL sends the spans in clear text; an `https://` URL over TLS (see [Limits](#limits)). The endpoint is used as it is, so over `http/protobuf` pass the full path, such as `http://otel-collector:4318/v1/traces`. Unset, the exporter reads `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT`, then `http://localhost:4317` over gRPC and `http://localhost:4318/v1/traces` over HTTP. |
 | `--otlp-traces-protocol` | Transport: `grpc` (default) or `http/protobuf`. Unset, it comes from `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, then `OTEL_EXPORTER_OTLP_PROTOCOL`. |
 | `--trace-sampler-ratio` | Fraction of requests whose spans are exported, `0.0` to `1.0`. A request that arrives with a sampled `traceparent` is always exported. Unset, the sampler comes from `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`. |
-| `--trace-level` | How much of a request's handling is traced, `0` to `3`; see [Trace level](#trace-level). Unset, it comes from `SGLANG_TRACE_LEVEL` and defaults to `3`; a blank value is taken as unset. |
+| `--trace-level` | How much of a request's handling is traced, `0` to `3`; see [Trace level](#trace-level). Unset, it comes from `SGLANG_TRACE_LEVEL` and defaults to `3`; a blank or invalid value there is taken as unset, as the engine takes it, so a shared environment never stops the router. |
 
 `OTEL_SERVICE_NAME` names the service (default `sgl-router`) and
 `OTEL_RESOURCE_ATTRIBUTES` adds resource attributes.
@@ -219,7 +220,7 @@ These environment variables are read when `--enable-trace` is passed:
 |---|---|
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector endpoint, unless `--otlp-traces-endpoint` is passed. |
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_PROTOCOL` | Transport, unless `--otlp-traces-protocol` is passed: `grpc` or `http/protobuf`. |
-| `SGLANG_TRACE_LEVEL` | Trace level, unless `--trace-level` is passed. A blank value is taken as unset. |
+| `SGLANG_TRACE_LEVEL` | Trace level, unless `--trace-level` is passed. A blank or invalid value is taken as unset. |
 | `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_HEADERS` | Headers sent with every export, for collector authentication. |
 | `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_TIMEOUT` | Deadline of one export, in milliseconds; ten seconds by default. |
 | `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, `OTEL_BSP_EXPORT_TIMEOUT`, `OTEL_BSP_MAX_CONCURRENT_EXPORTS` | Batching: how many spans wait in memory, how often they are sent, and how long one export may take. |

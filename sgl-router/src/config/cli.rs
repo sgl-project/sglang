@@ -289,8 +289,10 @@ pub struct ServerArgs {
     /// nothing; 1 the request and its calls to the workers; 2 the routing stages
     /// as well, which are preparing the request, selecting the workers, looking
     /// up the cached prefix and aborting a request; 3 the conversions between
-    /// API formats as well. Unset or blank, the level defaults to 3.
-    #[arg(long, env = TraceLevel::ENV, value_parser = parse_trace_level)]
+    /// API formats as well. Unset, the level comes from `SGLANG_TRACE_LEVEL`
+    /// (blank or invalid values are taken as unset, as the engine takes them)
+    /// and then defaults to 3.
+    #[arg(long, value_parser = parse_trace_level)]
     pub trace_level: Option<TraceLevel>,
 
     /// Transport for exported spans. Unset, it comes from
@@ -301,12 +303,30 @@ pub struct ServerArgs {
 }
 
 fn parse_trace_level(raw: &str) -> Result<TraceLevel, String> {
-    // A blank `SGLANG_TRACE_LEVEL` names no level, as an unset one does.
-    if raw.trim().is_empty() {
-        return Ok(TraceLevel::DEFAULT);
-    }
     TraceLevel::parse(raw)
         .ok_or_else(|| format!("invalid trace level '{raw}': expected 0, 1, 2 or 3"))
+}
+
+/// `SGLANG_TRACE_LEVEL`, read as the engine reads it: a blank or invalid
+/// value is taken as unset, so an environment the engine tolerates never
+/// stops the router from starting. `--trace-level` stays strict, because a
+/// flag is typed on purpose.
+fn trace_level_from_env() -> Option<TraceLevel> {
+    env_trace_level(std::env::var(TraceLevel::ENV).ok()?)
+}
+
+fn env_trace_level(raw: String) -> Option<TraceLevel> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let level = TraceLevel::parse(&raw);
+    if level.is_none() {
+        eprintln!(
+            "warning: ignoring {}='{raw}': expected 0, 1, 2 or 3",
+            TraceLevel::ENV
+        );
+    }
+    level
 }
 
 impl ServerArgs {
@@ -315,7 +335,7 @@ impl ServerArgs {
             enable_trace: self.enable_trace,
             otlp_traces_endpoint: self.otlp_traces_endpoint.clone(),
             trace_sampler_ratio: self.trace_sampler_ratio,
-            trace_level: self.trace_level,
+            trace_level: self.trace_level.or_else(trace_level_from_env),
             otlp_traces_protocol: self.otlp_traces_protocol,
         }
     }
@@ -1442,15 +1462,18 @@ mod tests {
     };
 
     #[test]
-    fn a_blank_trace_level_is_taken_as_unset() {
-        assert_eq!(parse_trace_level("").unwrap(), TraceLevel::DEFAULT);
-        assert_eq!(parse_trace_level("  ").unwrap(), TraceLevel::DEFAULT);
+    fn a_blank_or_invalid_trace_level_env_is_taken_as_unset() {
+        for raw in ["", "  ", "bogus", "4"] {
+            assert_eq!(env_trace_level(raw.into()), None, "{raw:?}");
+        }
+        assert_eq!(env_trace_level("2".into()), Some(TraceLevel::Stages));
     }
 
     #[test]
-    fn an_invalid_trace_level_is_still_rejected() {
+    fn an_invalid_trace_level_flag_is_still_rejected() {
         assert!(parse_trace_level("bogus").is_err());
         assert!(parse_trace_level("4").is_err());
+        assert!(parse_trace_level("").is_err());
     }
 
     #[test]

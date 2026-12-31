@@ -37,9 +37,18 @@ impl Telemetry {
     pub fn init(default_level: &str, format: LogFormat, trace: &TraceConfig) -> Result<Self> {
         let filter =
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+        let level = if trace.enable_trace {
+            trace.trace_level.unwrap_or_default()
+        } else {
+            TraceLevel::Off
+        };
+        // At level 0 no span can exist, so no exporter, batch thread or
+        // provider is built either; a bad ratio is still refused.
         let provider = if trace.enable_trace {
             crate::config::validate_trace_sampler_ratio(trace.trace_sampler_ratio)?;
-            Some(build_provider(trace)?)
+            (level != TraceLevel::Off)
+                .then(|| build_provider(trace))
+                .transpose()?
         } else {
             None
         };
@@ -48,11 +57,7 @@ impl Telemetry {
             LogFormat::Json => install(log.json().with_filter(filter), provider.as_ref()),
             LogFormat::Text => install(log.with_filter(filter), provider.as_ref()),
         };
-        crate::server::spans::set_level(if trace.enable_trace {
-            trace.trace_level.unwrap_or_default()
-        } else {
-            TraceLevel::Off
-        });
+        crate::server::spans::set_level(level);
         if let Err(e) = install_result {
             tracing::debug!(
                 default_level = %default_level,
