@@ -1,17 +1,134 @@
 # SPDX-License-Identifier: Apache-2.0
 """A warm output and a different resolution must keep separate NVENC sessions."""
 
+import gc
 import importlib.util
+import io
 import os
 import tempfile
 import threading
 import unittest
+import weakref
+from contextlib import ExitStack, contextmanager
+from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.test.test_utils import CustomTestCase
+
+
+@lru_cache(maxsize=4)
+def _minimal_h264_headers(width: int = 16, height: int = 16, fps: int = 24) -> bytes:
+    import av
+    import numpy as np
+
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="h264") as container:
+        stream = container.add_stream("libx264", rate=fps)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuv420p"
+        frame = av.VideoFrame.from_ndarray(
+            np.zeros((height, width, 3), dtype=np.uint8), format="rgb24"
+        )
+        for packet in stream.encode(frame):
+            container.mux(packet)
+        for packet in stream.encode(None):
+            container.mux(packet)
+    return buf.getvalue()
+
+
+class _FakeNvencStream:
+    def synchronize(self) -> None:
+        pass
+
+
+def _make_fake_nvenc_session(
+    headers: bytes, *, width: int = 16, height: int = 16, fps: int = 24
+) -> SimpleNamespace:
+    class _FakeMuxer:
+        def SetUniformPtsIncrement(self, inc: int) -> None:
+            pass
+
+        def MuxVideoPacket(self, *args, **kwargs) -> None:
+            pass
+
+        def Finalize(self) -> None:
+            pass
+
+    class _FakeNvc:
+        def GetMediaFormat(self, path: str) -> str:
+            return "mp4"
+
+        def FFmpegMuxer(self, **kwargs) -> _FakeMuxer:
+            return _FakeMuxer()
+
+    return SimpleNamespace(
+        key=(0, width, height, fps, 25),
+        nvc=_FakeNvc(),
+        stream=_FakeNvencStream(),
+        encoder=SimpleNamespace(GetSequenceParams=lambda: headers),
+        frame_count=0,
+    )
+
+
+@contextmanager
+def patch_cpu_nvenc_cuda():
+    """Yield the active test device, patching CUDA event/stream hooks only on CPU."""
+    if torch.cuda.is_available():
+        yield torch.device("cuda", 0)
+        return
+    with (
+        mock.patch.object(
+            torch.cuda,
+            "Event",
+            side_effect=lambda: SimpleNamespace(record=lambda _stream: None),
+        ),
+        mock.patch.object(
+            torch.cuda,
+            "current_stream",
+            return_value=_FakeNvencStream(),
+        ),
+    ):
+        yield torch.device("cpu")
+
+
+def create_test_nvenc_encoder(
+    path: str | Path,
+    *,
+    max_queued_frames: int,
+    width: int = 16,
+    height: int = 16,
+    fps: int = 24,
+):
+    """Construct a real NvencVideoEncoder backed by a fake NVENC session."""
+    from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
+        NvencVideoEncoder,
+    )
+
+    session = _make_fake_nvenc_session(
+        _minimal_h264_headers(width=width, height=height, fps=fps),
+        width=width,
+        height=height,
+        fps=fps,
+    )
+    if torch.cuda.is_available():
+        return NvencVideoEncoder(
+            str(path),
+            session,
+            cache_hit=False,
+            max_queued_frames=max_queued_frames,
+        )
+    with mock.patch.object(torch, "device", return_value=torch.device("cpu")):
+        return NvencVideoEncoder(
+            str(path),
+            session,
+            cache_hit=False,
+            max_queued_frames=max_queued_frames,
+        )
 
 
 class TestNvencAvailability(CustomTestCase):
@@ -64,6 +181,176 @@ class TestNvencAvailability(CustomTestCase):
                 self.assertFalse(nvenc.supports_nvenc(torch.device("cuda:1")))
                 self.assertFalse(nvenc.supports_nvenc(torch.device("cuda:2")))
                 self.assertTrue(nvenc.supports_nvenc(torch.device("cuda:3")))
+
+
+class TestNvencAbortSerialization(CustomTestCase):
+    """Concurrent and post-abort write/close calls must never overlap NVENC teardown."""
+
+    def test_write_and_close_during_abort_do_not_overlap_worker(self):
+        """write()/close() during NVENC abort must fail closed instead of running inline."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "abort_race.mp4")
+            path.write_bytes(b"partial")
+            with patch_cpu_nvenc_cuda() as device:
+                encoder = create_test_nvenc_encoder(path, max_queued_frames=4)
+                worker_entered = threading.Event()
+                release_worker = threading.Event()
+                shutdown_entered = threading.Event()
+                guard = threading.Lock()
+                active = 0
+                max_active = 0
+                write_calls = 0
+
+                def tracked_write_frames(frames, ready=None):
+                    nonlocal active, max_active, write_calls
+                    with guard:
+                        active += 1
+                        write_calls += 1
+                        max_active = max(max_active, active)
+                        is_first = write_calls == 1
+                    try:
+                        if is_first:
+                            worker_entered.set()
+                            if not release_worker.wait(5.0):
+                                raise TimeoutError("NVENC worker was not released")
+                    finally:
+                        with guard:
+                            active -= 1
+
+                encoder._write_frames = tracked_write_frames
+                orig_shutdown = encoder._executor.shutdown
+
+                def tracked_shutdown(*args, **kwargs):
+                    shutdown_entered.set()
+                    return orig_shutdown(*args, **kwargs)
+
+                with mock.patch.object(
+                    encoder._executor, "shutdown", side_effect=tracked_shutdown
+                ):
+                    encoder.write(torch.zeros((3, 1, 16, 16), device=device))
+                    self.assertTrue(worker_entered.wait(5.0))
+
+                    abort_thread = threading.Thread(target=encoder.abort)
+                    abort_thread.start()
+                    try:
+                        self.assertTrue(shutdown_entered.wait(5.0))
+                        with self.assertRaisesRegex(RuntimeError, "closed"):
+                            encoder.write(torch.ones((3, 1, 16, 16), device=device))
+                        with self.assertRaisesRegex(RuntimeError, "closed"):
+                            encoder.close()
+                    finally:
+                        release_worker.set()
+                        abort_thread.join(5.0)
+
+                    self.assertFalse(abort_thread.is_alive())
+                    with self.assertRaisesRegex(RuntimeError, "closed"):
+                        encoder.write(torch.ones((3, 1, 16, 16), device=device))
+
+            self.assertEqual(write_calls, 1)
+            self.assertEqual(max_active, 1)
+            self.assertIsNone(encoder._session)
+            self.assertIsNone(encoder._muxer)
+            self.assertFalse(path.exists())
+
+    def test_backpressured_write_wakes_and_releases_chunks_without_gc_on_abort(self):
+        """Worker abort failure waking a backpressured write() must not pin chunks or encoder."""
+        was_gc_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory, "backpressure_abort.mp4")
+                path.write_bytes(b"partial")
+                with patch_cpu_nvenc_cuda() as device, ExitStack() as stack:
+                    encoder = create_test_nvenc_encoder(path, max_queued_frames=1)
+                    encoder_ref = weakref.ref(encoder)
+                    worker_entered = threading.Event()
+                    release_worker = threading.Event()
+                    shutdown_entered = threading.Event()
+                    await_entered = threading.Event()
+                    write_calls = 0
+
+                    def held_write_frames(frames, ready=None):
+                        nonlocal write_calls
+                        write_calls += 1
+                        worker_entered.set()
+                        if not release_worker.wait(5.0):
+                            raise TimeoutError("NVENC worker was not released")
+                        raise RuntimeError("NVENC video encoder is closed")
+
+                    orig_shutdown = encoder._executor.shutdown
+
+                    def tracked_shutdown(*args, _orig=orig_shutdown, **kwargs):
+                        shutdown_entered.set()
+                        return _orig(*args, **kwargs)
+
+                    orig_await = encoder._await_future
+
+                    def tracked_await(future, _orig=orig_await):
+                        await_entered.set()
+                        return _orig(future)
+
+                    encoder._write_frames = held_write_frames
+                    encoder._await_future = tracked_await
+                    stack.enter_context(
+                        mock.patch.object(
+                            encoder._executor,
+                            "shutdown",
+                            side_effect=tracked_shutdown,
+                        )
+                    )
+                    del orig_shutdown, orig_await, tracked_shutdown, tracked_await
+                    del held_write_frames
+
+                    c1 = torch.zeros((3, 1, 16, 16), device=device)
+                    c1_ref = weakref.ref(c1)
+                    encoder.write(c1)
+                    del c1
+                    self.assertTrue(worker_entered.wait(5.0))
+
+                    writer_errors: list[BaseException] = []
+                    c2_refs: list[weakref.ReferenceType[torch.Tensor]] = []
+
+                    def submit_second(target_encoder) -> None:
+                        c2 = torch.ones((3, 1, 16, 16), device=device)
+                        c2_refs.append(weakref.ref(c2))
+                        try:
+                            target_encoder.write(c2)
+                        except BaseException as exc:
+                            writer_errors.append(exc)
+                        finally:
+                            del c2
+
+                    writer_thread = threading.Thread(
+                        target=submit_second, args=(encoder,)
+                    )
+                    writer_thread.start()
+                    self.assertTrue(await_entered.wait(5.0))
+
+                    abort_thread = threading.Thread(target=encoder.abort)
+                    abort_thread.start()
+                    try:
+                        self.assertTrue(shutdown_entered.wait(5.0))
+                    finally:
+                        release_worker.set()
+                        writer_thread.join(5.0)
+                        abort_thread.join(5.0)
+
+                    self.assertFalse(writer_thread.is_alive())
+                    self.assertFalse(abort_thread.is_alive())
+                    self.assertEqual(len(writer_errors), 1)
+                    self.assertIsInstance(writer_errors[0], RuntimeError)
+                    self.assertEqual(write_calls, 1)
+
+                    writer_errors.clear()
+                    del writer_thread, abort_thread
+                    del encoder._write_frames, encoder._await_future, encoder
+                    self.assertIsNone(c1_ref())
+                    self.assertIsNone(c2_refs[0]())
+                    self.assertIsNone(encoder_ref())
+                self.assertFalse(path.exists())
+        finally:
+            if was_gc_enabled:
+                gc.enable()
 
 
 @unittest.skipUnless(
