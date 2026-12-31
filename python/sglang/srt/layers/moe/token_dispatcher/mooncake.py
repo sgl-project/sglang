@@ -34,7 +34,6 @@ from sglang.srt.runtime_context import (
     get_resources,
     should_use_elastic_mooncake_ep,
 )
-from sglang.srt.utils import get_int_env_var
 from sglang.srt.utils.device import is_device_stream_capturing
 
 logger = logging.getLogger(__name__)
@@ -462,8 +461,8 @@ class _MooncakeEPDispatcherImpl:
         self.deepep_mode = deepep_mode
 
         self.params_bytes = 2
-        self.num_max_dispatch_tokens_per_rank = get_int_env_var(
-            "SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", 128
+        self.num_max_dispatch_tokens_per_rank = (
+            envs.SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         )
         # Mooncake EP dispatch uses FINISHED_SUM_TAG=1024
         # and the logic requires num-tokens-sent-from-one-rank-to-another-rank less than it

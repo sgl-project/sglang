@@ -79,7 +79,6 @@ pub(crate) fn text_part(part: &Value) -> bool {
 
 /// Extract the text of an assistant `thinking` or `reasoning` content part
 /// (`protocol.py::ChatCompletionMessageContentThinkingPart`).
-#[cfg(feature = "render")]
 pub(crate) fn thinking_part_text(part: &Value) -> Option<&str> {
     if !matches!(part["type"].as_str(), Some("thinking" | "reasoning")) {
         return None;
@@ -93,9 +92,13 @@ pub(crate) fn thinking_part_text(part: &Value) -> Option<&str> {
 
 /// An assistant `thinking` or `reasoning` content part
 /// (`protocol.py::ChatCompletionMessageContentThinkingPart`).
-#[cfg(feature = "render")]
 pub(crate) fn thinking_part(part: &Value) -> bool {
     thinking_part_text(part).is_some()
+}
+
+/// Text, `tool_reference`, or (for assistant turns) `thinking`/`reasoning` content part.
+pub(crate) fn text_or_assistant_thinking_part(part: &Value, is_assistant: bool) -> bool {
+    text_part(part) || (is_assistant && thinking_part(part))
 }
 
 /// `ToolCall` and the assistant history validator in `ChatCompletionMessageGenericParam`.

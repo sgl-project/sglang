@@ -10,11 +10,8 @@ from transformers import Exaone4Config
 from sglang.srt.model_executor.model_runner_components import load_model_utils
 from sglang.srt.models.exaone4 import Exaone4ForCausalLM
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
-from sglang.srt.runtime_context import get_parallel, reset_context
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.parallel_groups import parallel_scope, publish
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.parallel_groups import ModelContextTestCase, parallel_scope
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -58,24 +55,7 @@ def _glm5_next_without_kv_scale_loader():
     return model
 
 
-class _ContextTestCase(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        reset_context()
-        self.addCleanup(reset_context)
-        # CPU CI does not enable the CPU engine; keep RoPE on the native path.
-        self.enterContext(
-            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True)
-        )
-        publish(ServerArgs(model_path="dummy", device="cuda", tp_size=1), role="test")
-        get_parallel().override_permanently(
-            pp_group=SimpleNamespace(
-                is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
-            )
-        )
-
-
-class TestExaone4GetWeightsByName(_ContextTestCase):
+class TestExaone4GetWeightsByName(ModelContextTestCase):
     def test_tp_replicated_kv_heads_return_the_local_rows(self):
         # LogitsProcessor reads the TP group's cpu_group to chunk input logprobs.
         with parallel_scope(
@@ -119,7 +99,7 @@ class TestExaone4GetWeightsByName(_ContextTestCase):
                 self.assertEqual(got, rows.to(torch.float32).numpy().tolist())
 
 
-class TestExaone4QkNormEpsilon(_ContextTestCase):
+class TestExaone4QkNormEpsilon(ModelContextTestCase):
     def test_qk_norm_uses_the_config_epsilon(self):
         """The query/key norms use `rms_norm_eps` like the other norms of the
         layer, not the RMSNorm default."""
@@ -128,7 +108,7 @@ class TestExaone4QkNormEpsilon(_ContextTestCase):
         self.assertEqual(attn.k_norm.variance_epsilon, 1e-3)
 
 
-class TestKvScaleFileRefused(_ContextTestCase):
+class TestKvScaleFileRefused(ModelContextTestCase):
     def test_models_without_a_kv_scale_loader_refuse_the_scale_file(self):
         """An FP8 KV cache with --quantization-param-path on a model that
         cannot read the file stops with the unsupported-model error; it neither
