@@ -1,7 +1,10 @@
 {
   "parser": "muse",
   "inputs": [
-    {"chunks": [" to=self <|message|>甲<|eom|>", "<|start|>assistant to=user<|message|>乙<|eot|>"]},
+    {
+      "chunks": [" to=self <|message|>甲<|eom|>", "<|start|>assistant to=user<|message|>乙<|eot|>"],
+      "force_nonempty_content": true
+    },
     {
       "chunks": [
         " to=commentary<|message|>wait<|eom|>", "<|start|>assistant to=self ",
@@ -11,11 +14,12 @@
     {
       "chunks": [" to=se", "lf<|mes", "sage|>R<|e", "om|><|start|>assist", "ant to=user<|message|>blue"]
     },
-    {"chunks": [" to=self<|message|>Reason", "ing about"]},
+    {"chunks": [" to=self<|message|>Reason", "ing about"], "force_nonempty_content": true},
     {"chunks": [" to=user<|message|>Use <|start|>assistant to=self<|message|> as text<|eot|>"]},
     {
       "chunks": [" to=functions.get_weather<|message|><atem:function_calls></atem:function_calls><|eom|>"]
-    }
+    },
+    {"chunks": [" to=self<|message|>Reason", "ing<|eom|>"], "force_nonempty_content": true}
   ],
   "cases": [
     {
@@ -28,7 +32,23 @@
     {
       "input": 0,
       "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 0,
+      "force": true,
       "stream": false,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
       "steps": [["甲", ""], ["", "乙"], ["", ""]],
       "unary": ["甲", "乙"]
     },
@@ -42,7 +62,23 @@
     {
       "input": 0,
       "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 0,
+      "force": false,
       "stream": false,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
       "steps": [["甲", ""], ["", "乙"], ["", ""]],
       "unary": ["甲", "乙"]
     },
@@ -112,9 +148,25 @@
     {
       "input": 3,
       "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["Reason", ""], ["ing about", ""], ["", "Reasoning about"]],
+      "unary": ["", "Reasoning about"]
+    },
+    {
+      "input": 3,
+      "force": true,
       "stream": false,
       "steps": [["", ""], ["", ""], ["Reasoning about", ""]],
       "unary": ["Reasoning about", ""]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", ""], ["", "Reasoning about"]],
+      "unary": ["", "Reasoning about"]
     },
     {
       "input": 3,
@@ -126,11 +178,27 @@
     {
       "input": 3,
       "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["Reason", ""], ["ing about", ""], ["", "Reasoning about"]],
+      "unary": ["", "Reasoning about"]
+    },
+    {
+      "input": 3,
+      "force": false,
       "stream": false,
       "steps": [["", ""], ["", ""], ["Reasoning about", ""]],
       "unary": ["Reasoning about", ""]
     },
     {
+      "input": 3,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", ""], ["", "Reasoning about"]],
+      "unary": ["", "Reasoning about"]
+    },
+    {
       "input": 4,
       "force": true,
       "stream": true,
@@ -209,6 +277,66 @@
         ["", ""]
       ],
       "unary": ["", " to=functions.get_weather<|message|><atem:function_calls></atem:function_calls><|eom|>"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": true,
+      "steps": [["Reason", ""], ["ing", ""], ["", ""]],
+      "unary": ["Reasoning", ""]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["Reason", ""], ["ing", ""], ["", "Reasoning"]],
+      "unary": ["", "Reasoning"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["Reasoning", ""], ["", ""]],
+      "unary": ["Reasoning", ""]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["Reasoning", ""], ["", "Reasoning"]],
+      "unary": ["", "Reasoning"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": true,
+      "steps": [["Reason", ""], ["ing", ""], ["", ""]],
+      "unary": ["Reasoning", ""]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["Reason", ""], ["ing", ""], ["", "Reasoning"]],
+      "unary": ["", "Reasoning"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["Reasoning", ""], ["", ""]],
+      "unary": ["Reasoning", ""]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["Reasoning", ""], ["", "Reasoning"]],
+      "unary": ["", "Reasoning"]
     }
   ]
 }
