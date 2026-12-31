@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import (
@@ -764,13 +765,19 @@ def scaled_mm_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_SCALE_A: tl.constexpr,
     BLOCK_SIZE_SCALE_B: tl.constexpr,
+    M_FIRST: tl.constexpr = False,
+    EVEN_KN: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
 
-    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-
-    pid_m = pid // num_pid_n
-    pid_n = pid % num_pid_n
+    if M_FIRST:
+        num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
+        pid_m = pid % num_pid_m
+        pid_n = pid // num_pid_m
+    else:
+        num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+        pid_m = pid // num_pid_n
+        pid_n = pid % num_pid_n
 
     accumulator_dtype = ACCUMULATOR_DTYPE
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=accumulator_dtype)
@@ -812,12 +819,16 @@ def scaled_mm_kernel(
     scale_b_ptrs = scale_b_ptr + offsets_scale_bn
 
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
-        masks_k = offsets_k < K
-        masks_a = masks_am[:, None] & masks_k[None, :]
-        a = tl.load(a_ptrs, mask=masks_a, other=0.0)
+        if EVEN_KN:
+            a = tl.load(a_ptrs, mask=masks_am[:, None], other=0.0)
+            b = tl.load(b_ptrs)
+        else:
+            masks_k = offsets_k < K
+            masks_a = masks_am[:, None] & masks_k[None, :]
+            a = tl.load(a_ptrs, mask=masks_a, other=0.0)
 
-        masks_b = masks_k[:, None] & masks_bn[None, :]
-        b = tl.load(b_ptrs, mask=masks_b, other=0.0)
+            masks_b = masks_k[:, None] & masks_bn[None, :]
+            b = tl.load(b_ptrs, mask=masks_b, other=0.0)
 
         # Accumulate results.
         accumulator = tl.dot(a, b, accumulator, out_dtype=accumulator_dtype)
@@ -895,13 +906,7 @@ def triton_scaled_mm(
     assert is_weak_contiguous(input)
     assert is_weak_contiguous(weight)
 
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
-    )
-
     result = torch.empty((M, N), dtype=out_dtype, device=input.device)
-
-    has_scalar = lambda x: x.shape[0] == 1 and x.shape[1] == 1
 
     if use_heuristic:
         is_small_N = N < 8192
@@ -917,8 +922,9 @@ def triton_scaled_mm(
         block_size_m, block_size_n, block_size_k = tile_shape
     # else: use the block_size_{m,n,k} the caller passed (e.g. a tuned config).
 
-    block_size_sa = 1 if has_scalar(scale_a) else block_size_m
-    block_size_sb = 1 if has_scalar(scale_b) else block_size_n
+    num_blocks = triton.cdiv(M, block_size_m) * triton.cdiv(N, block_size_n)
+    block_size_sa = 1 if scale_a.shape[0] == 1 else block_size_m
+    block_size_sb = 1 if scale_b.shape[0] == 1 else block_size_n
 
     accumulator_dtype = tl.float32 if input.is_floating_point() else tl.int32
 
@@ -931,9 +937,36 @@ def triton_scaled_mm(
     if num_stages is not None:
         launch_kwargs["num_stages"] = num_stages
 
+    # For short, wide projections on SM120, keep neighboring programs on
+    # the same weight tile instead of streaming the full matrix per M tile.
+    m_first = False
+    even_kn = False
+    if (
+        not use_heuristic
+        and block_size_m <= 64
+        and block_size_m < M <= 4 * block_size_m
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.stride(0) == 1
+    ):
+        arch = current_arch()
+        m_first = (
+            arch.is_sm(12, 0)
+            and weight.numel() > arch.l2_cache_bytes
+            and N >= block_size_n * arch.num_sms
+        )
+        # This launch configuration fits four CTAs per SM on SM120.
+        # Specialize the loads only when the grid fits in one wave.
+        tile = (block_size_m, block_size_n, block_size_k, num_warps, num_stages)
+        if m_first and tile == (32, 64, 128, 4, 3):
+            even_kn = (
+                K % block_size_k == 0
+                and N % block_size_n == 0
+                and num_blocks <= 4 * arch.num_sms
+            )
+
     # A = input, B = weight, C = result
     # A = M x K, B = K x N, C = M x N
-    scaled_mm_kernel[grid](
+    scaled_mm_kernel[(num_blocks,)](
         input,
         weight,
         scale_a,
@@ -955,6 +988,8 @@ def triton_scaled_mm(
         BLOCK_SIZE_K=block_size_k,
         BLOCK_SIZE_SCALE_A=block_size_sa,
         BLOCK_SIZE_SCALE_B=block_size_sb,
+        M_FIRST=m_first,
+        EVEN_KN=even_kn,
         **launch_kwargs,
     )
 
