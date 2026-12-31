@@ -25,7 +25,6 @@ class MpsPlatform(Platform):
     dispatch_key: str = "MPS"
 
     @classmethod
-    @lru_cache(maxsize=1)
     def is_amp_supported(cls) -> bool:
         return False
 
