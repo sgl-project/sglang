@@ -7,7 +7,6 @@ _is_cuda = is_cuda()
 
 if _is_cuda:
     from sglang.kernels.ops.attention.concat_mla import concat_mla_absorb_q
-    from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_q_fp8_heads
 
 
 # When num_kv_heads=1, we have tensors with degenerate strides,
@@ -46,6 +45,8 @@ def mla_quantize_and_rope_for_fp8(
     is_neox: bool,
     kv_lora_rank: int,
     qk_rope_head_dim: int,
+    *,
+    pack_kv: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     import flashinfer.rope
 
@@ -71,6 +72,9 @@ def mla_quantize_and_rope_for_fp8(
             is_neox: Whether to use NeoX-style RoPE (interleaved) or GPT-style (half rotation)
             kv_lora_rank: Dimension of the no-position-encoding component
             qk_rope_head_dim: Dimension of the RoPE component
+            pack_kv: Allocate k_nope_out and k_rope_out as adjacent slices of one
+                contiguous [..., kv_lora_rank + qk_rope_head_dim] FP8 buffer so CP
+                all-gather can view them without a torch.cat copy.
 
         Returns:
             tuple: (merged_q_out, k_nope_out, k_rope_out) quantized to FP8
@@ -90,9 +94,16 @@ def mla_quantize_and_rope_for_fp8(
         dtype=attn_dtype,
     )
 
-    # Key outputs maintain original shapes but with FP8 dtype
-    k_rope_out = k_rope.new_empty(k_rope.shape, dtype=attn_dtype)
-    k_nope_out = k_nope.new_empty(k_nope.shape, dtype=attn_dtype)
+    if pack_kv and k_nope.shape[:-1] == k_rope.shape[:-1]:
+        kv_out = k_nope.new_empty(
+            *k_nope.shape[:-1], kv_lora_rank + qk_rope_head_dim, dtype=attn_dtype
+        )
+        k_nope_out = kv_out[..., :kv_lora_rank]
+        k_rope_out = kv_out[..., kv_lora_rank:]
+    else:
+        # Key outputs maintain original shapes but with FP8 dtype
+        k_rope_out = k_rope.new_empty(k_rope.shape, dtype=attn_dtype)
+        k_nope_out = k_nope.new_empty(k_nope.shape, dtype=attn_dtype)
 
     # Apply RoPE and quantize all components in a single fused kernel call
     # This kernel handles:
@@ -131,6 +142,18 @@ def mla_quantize_for_fp8_no_rope(
     qk_rope_head_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     attn_dtype = torch.float8_e4m3fn
+    if _is_cuda:
+        from sglang.kernels.ops.attention.mla_fp8_cast import (
+            mla_cast_fp8,
+            mla_cast_fp8_supported,
+        )
+
+        if (
+            q_nope.shape[-1] == kv_lora_rank
+            and q_rope.shape[-1] == qk_rope_head_dim
+            and mla_cast_fp8_supported(q_nope, q_rope, k_nope, k_rope)
+        ):
+            return mla_cast_fp8(q_nope, q_rope, k_nope, k_rope)
     q_len, num_heads = q_rope.shape[:2]
     q_out = q_rope.new_empty(
         q_len,
@@ -138,23 +161,8 @@ def mla_quantize_for_fp8_no_rope(
         kv_lora_rank + qk_rope_head_dim,
         dtype=attn_dtype,
     )
-    # The kernel uses tl.arange for each nonempty width, which must be a power of two.
-    if (
-        _is_cuda
-        and q_nope.dtype == q_rope.dtype == torch.bfloat16
-        and q_nope.shape == (q_len, num_heads, kv_lora_rank)
-        and q_rope.shape == (q_len, num_heads, qk_rope_head_dim)
-        and q_nope.stride(-1) == 1
-        and kv_lora_rank.bit_count() == 1
-        and (
-            qk_rope_head_dim == 0
-            or (q_rope.stride(-1) == 1 and qk_rope_head_dim.bit_count() == 1)
-        )
-    ):
-        concat_and_cast_q_fp8_heads(q_out, q_nope, q_rope)
-    else:
-        q_out[..., :kv_lora_rank] = q_nope.to(attn_dtype)
-        q_out[..., kv_lora_rank:] = q_rope.to(attn_dtype)
+    q_out[..., :kv_lora_rank].copy_(q_nope)
+    q_out[..., kv_lora_rank:].copy_(q_rope)
     return q_out, k_nope.to(attn_dtype), k_rope.to(attn_dtype)
 
 

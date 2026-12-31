@@ -100,43 +100,6 @@ inline void cvt_int4_to_int8_vnni4(
   vb1 = _mm512_packs_epi16(r1_lo, r1_hi);
 }
 
-template <bool is_sym>
-inline void unpack_int4_to_int8(
-    int8_t* __restrict__ Btmp,
-    const uint8_t* __restrict__ packed_B,
-    const int8_t* __restrict__ Bmeta,
-    int64_t K,
-    int64_t group_size) {
-  static_assert(BLOCK_N == 32);
-  constexpr int64_t kMetaBytes = is_sym ? kInt4GroupMetaSymBytes : kInt4GroupMetaAsymBytes;
-  const __m512i mask_0f = _mm512_set1_epi8(0x0F);
-  const __m512i vzero = _mm512_setzero_si512();
-  __m512i vz0 = is_sym ? _mm512_set1_epi8(8) : vzero;
-  __m512i vz1 = vz0;
-  const int64_t num_groups = K / group_size;
-  const int64_t k4_per_group = group_size >> 2;
-
-  for (int64_t g = 0; g < num_groups; ++g) {
-    __m512i vm0_lo, vm0_hi, vm1_lo, vm1_hi;
-    load_int4_group_params_vnni4<is_sym>(Bmeta + g * kMetaBytes, vz0, vz1, vm0_lo, vm0_hi, vm1_lo, vm1_hi);
-
-    const uint8_t* b_group = packed_B + g * k4_per_group * 64;
-    int8_t* dst_group = Btmp + g * k4_per_group * 128;
-    const bool prefetch_next = (g + 1 < num_groups);
-
-    for (int64_t sub = 0; sub < k4_per_group; ++sub) {
-      __m512i packed = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(b_group + sub * 64));
-      if (prefetch_next) {
-        _mm_prefetch(reinterpret_cast<const char*>(b_group + (sub + k4_per_group) * 64), _MM_HINT_T0);
-      }
-      __m512i vb0, vb1;
-      cvt_int4_to_int8_vnni4(packed, vz0, vz1, vm0_lo, vm0_hi, vm1_lo, vm1_hi, mask_0f, vzero, vb0, vb1);
-      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_group + sub * 128 + 0), vb0);
-      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_group + sub * 128 + 64), vb1);
-    }
-  }
-}
-
 template <typename out_t>
 inline void store_int4_w4a8_C_row(out_t* __restrict__ C, __m512 r0, __m512 r1) {
   if constexpr (std::is_same_v<out_t, float>) {
@@ -623,6 +586,58 @@ void int4_scaled_mm_kernel_impl(
 
 }  // anonymous namespace
 
+template <bool is_sym>
+void unpack_int4_to_int8(
+    int8_t* __restrict__ Btmp,
+    const uint8_t* __restrict__ packed_B,
+    const int8_t* __restrict__ Bmeta,
+    int64_t K,
+    int64_t group_size) {
+#if defined(CPU_CAPABILITY_AVX512)
+  static_assert(BLOCK_N == 32);
+  constexpr int64_t kMetaBytes = is_sym ? kInt4GroupMetaSymBytes : kInt4GroupMetaAsymBytes;
+  const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+  const __m512i vzero = _mm512_setzero_si512();
+  __m512i vz0 = is_sym ? _mm512_set1_epi8(8) : vzero;
+  __m512i vz1 = vz0;
+  const int64_t num_groups = K / group_size;
+  const int64_t k4_per_group = group_size >> 2;
+
+  for (int64_t g = 0; g < num_groups; ++g) {
+    __m512i vm0_lo, vm0_hi, vm1_lo, vm1_hi;
+    load_int4_group_params_vnni4<is_sym>(Bmeta + g * kMetaBytes, vz0, vz1, vm0_lo, vm0_hi, vm1_lo, vm1_hi);
+
+    const uint8_t* b_group = packed_B + g * k4_per_group * 64;
+    int8_t* dst_group = Btmp + g * k4_per_group * 128;
+    const bool prefetch_next = (g + 1 < num_groups);
+
+    for (int64_t sub = 0; sub < k4_per_group; ++sub) {
+      __m512i packed = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(b_group + sub * 64));
+      if (prefetch_next) {
+        _mm_prefetch(reinterpret_cast<const char*>(b_group + (sub + k4_per_group) * 64), _MM_HINT_T0);
+      }
+      __m512i vb0, vb1;
+      cvt_int4_to_int8_vnni4(packed, vz0, vz1, vm0_lo, vm0_hi, vm1_lo, vm1_hi, mask_0f, vzero, vb0, vb1);
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_group + sub * 128 + 0), vb0);
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_group + sub * 128 + 64), vb1);
+    }
+  }
+#else
+  TORCH_CHECK(false, "unpack_int4_to_int8: scalar path not implemented!");
+#endif
+}
+
+#define INSTANTIATE_UNPACK_INT4_TO_INT8_TEMPLATE(IS_SYM) \
+  template void unpack_int4_to_int8<IS_SYM>(             \
+      int8_t* __restrict__ Btmp,                         \
+      const uint8_t* __restrict__ packed_B,              \
+      const int8_t* __restrict__ Bmeta,                  \
+      int64_t K,                                         \
+      int64_t group_size)
+
+INSTANTIATE_UNPACK_INT4_TO_INT8_TEMPLATE(false);
+INSTANTIATE_UNPACK_INT4_TO_INT8_TEMPLATE(true);
+
 template <typename out_t, bool has_bias, bool is_sym>
 void tinygemm_kernel_int4_w4a8(
     const uint8_t* __restrict__ A,
@@ -655,7 +670,13 @@ void tinygemm_kernel_int4_w4a8(
     if (do_unpack) {
       unpack_int4_to_int8<is_sym>(Btmp, B, Bmeta, K, group_size);
     }
-    alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
+    alignas(64) float Ctmp_buf[BLOCK_M * BLOCK_N];
+    float* Ctmp = Ctmp_buf;
+    if constexpr (std::is_same_v<out_t, float>) {
+      if (ldc == BLOCK_N && (reinterpret_cast<uintptr_t>(C) & 63) == 0) {
+        Ctmp = C;
+      }
+    }
     for (int64_t kb = 0; kb < KB; ++kb) {
       const int64_t k0 = kb * kInt4W4A8KBlock;
       const int64_t kb_size = std::min(kInt4W4A8KBlock, K - k0);
