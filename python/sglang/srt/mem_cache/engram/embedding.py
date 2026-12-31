@@ -25,33 +25,36 @@ class HiCacheVocabParallelEmbedding(VocabParallelEmbedding):
         bounds = kwargs.pop("engram_head_bounds", None)
         namespace = kwargs.pop("engram_namespace", None)
         remote = _parse_config(config.hi_engram_config).get("backend") == "deepep_rdma"
-        with torch.device("meta" if remote else "cpu"):
+        # Resolve the quant method on meta first so an unsupported quantized
+        # table fails without allocating its (potentially huge) weights.
+        with torch.device("meta"):
             super().__init__(*args, **kwargs)
+        if not isinstance(self.quant_method, UnquantizedEmbeddingMethod):
+            raise ValueError("HiCache Engram requires an uncompressed row tensor")
         rows = create_storage(
             config.hi_engram_config,
             head_bounds=bounds,
             namespace=namespace,
             row_bytes=self.embedding_dim * self.weight.element_size(),
         )
-        if not isinstance(self.quant_method, UnquantizedEmbeddingMethod):
-            raise ValueError("HiCache Engram requires an uncompressed row tensor")
         # This method has no post-load work. Avoid the loader staging the CPU
         # table to CUDA for quantization postprocessing.
         self.quant_method = None
         self._remote = remote
         self._rows = rows
         self._rows_initialized = False
+        old_weight = self.weight
+        shape = (
+            (rows.row_end - rows.row_start, self.embedding_dim)
+            if remote
+            else old_weight.shape
+        )
+        self.weight = torch.nn.Parameter(
+            torch.empty(shape, dtype=old_weight.dtype, device="cpu"),
+            requires_grad=old_weight.requires_grad,
+        )
+        self.weight.__dict__.update(old_weight.__dict__)
         if remote:
-            old_weight = self.weight
-            self.weight = torch.nn.Parameter(
-                torch.empty(
-                    (rows.row_end - rows.row_start, self.embedding_dim),
-                    dtype=old_weight.dtype,
-                    device="cpu",
-                ),
-                requires_grad=False,
-            )
-            self.weight.__dict__.update(old_weight.__dict__)
             self.storage_row_start, self.storage_row_end = rows.row_start, rows.row_end
 
     def weight_loader(self, param, loaded_weight):
