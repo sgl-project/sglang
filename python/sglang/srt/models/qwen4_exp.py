@@ -20,7 +20,11 @@ from safetensors.torch import load_file
 from torch import nn
 from transformers.utils import cached_file
 
-from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.elementwise.elementwise import (
+    fused_sigmoid_mul,
+    per_token_fp8_gate_output,
+    take_per_token_fp8,
+)
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from sglang.srt.configs.model_config import load_joint_head_config
 from sglang.srt.configs.qwen4_exp import (
@@ -36,6 +40,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
@@ -85,6 +90,10 @@ from sglang.srt.layers.ple_host_table import (
     make_ple_file_rss_trimmer,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_utils import (
+    apply_per_token_fp8_linear,
+    per_token_fp8_linear_applies,
+)
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedEmbeddingMethod,
@@ -131,11 +140,14 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_parallel,
+    get_stream,
     linear_attn_parallel_group,
 )
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
+    is_gfx1250_supported,
+    is_hip,
     is_npu,
     logger,
 )
@@ -143,6 +155,7 @@ from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_is_gfx1250 = is_hip() and is_gfx1250_supported()
 _use_aiter = use_aiter()
 
 if _is_npu:
@@ -195,6 +208,8 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         hidden_states=hidden_states,
         positions=positions,
         forward_batch=forward_batch,
+        # gfx1250: the packed prefill selection may be written into the bridge.
+        out=output if _is_gfx1250 else None,
     )
     if output is None:
         # Separate buffers cost up to buckets * max_tokens * block_topk * 4B * QSA
@@ -202,8 +217,20 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         # shared. Graphs captured on a smaller bridge keep writing and reading it.
         output = topk.new_empty((hidden_states.shape[0], topk.shape[1]))
         layer._qsa_prefill_topk_bridges.insert(0, output)
+    rows = topk.shape[0]
+    if (
+        topk.data_ptr() == output.data_ptr()
+        and topk.dtype == output.dtype
+        and topk.dim() == output.dim() == 2
+        and topk.shape[1] == output.shape[1]
+        and topk.stride() == output.stride()
+        and rows <= output.shape[0]
+    ):
+        # Selected in place: only the rows past the selection are cleared.
+        output[rows:].fill_(0)
+        return
     output.fill_(0)
-    output[: topk.shape[0]].copy_(topk)
+    output[:rows].copy_(topk)
 
 
 def _get_ple_forward_mode(forward_batch: ForwardBatch) -> ForwardMode:
@@ -336,6 +363,8 @@ def _prepare_ple_batch(
     tokens = input_ids[:processed_tokens]
     positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
     packed_query_start_loc = None
+    # Every row holds tokens_per_seq tokens, known without reading the lengths.
+    full_rows = False
 
     if mode.is_target_verify():
         assert forward_batch.spec_info is not None
@@ -348,10 +377,13 @@ def _prepare_ple_batch(
         sequence_count = processed_tokens // tokens_per_seq
         # Eager verify rows can be shorter than the row stride;
         # ignore the synthetic one-token lengths from DP attention's verify-as-EXTEND.
+        full_rows = not (
+            forward_batch.forward_mode.is_target_verify()
+            and forward_batch.extend_seq_lens is not None
+        )
         lengths = (
             forward_batch.extend_seq_lens[:sequence_count].long()
-            if forward_batch.forward_mode.is_target_verify()
-            and forward_batch.extend_seq_lens is not None
+            if not full_rows
             else torch.full(
                 (sequence_count,),
                 tokens_per_seq,
@@ -414,15 +446,20 @@ def _prepare_ple_batch(
         valid_rows = state_indices.ne(0)
         valid_tokens = valid_rows
     else:
-        valid_rows = lengths.ne(0) & state_indices.ne(0)
+        valid_rows = state_indices.ne(0)
+        if not full_rows:
+            valid_rows = lengths.ne(0) & valid_rows
         if out_cache_loc is not None and mode.is_target_verify():
             valid_rows = valid_rows & out_cache_loc[:processed_tokens].reshape(
                 sequence_count, tokens_per_seq
             ).ne(0).any(dim=1)
         state_indices = torch.where(valid_rows, state_indices, 0)
-        valid_tokens = (
-            token_offsets < lengths.index_select(0, req_indices)
-        ) & valid_rows.index_select(0, req_indices)
+        if full_rows:
+            valid_tokens = valid_rows[:, None].expand(-1, tokens_per_seq).reshape(-1)
+        else:
+            valid_tokens = (
+                token_offsets < lengths.index_select(0, req_indices)
+            ) & valid_rows.index_select(0, req_indices)
 
     intermediate_state_indices = None
     if mode.is_target_verify() and pp_spec_stable_rows_enabled():
@@ -439,6 +476,11 @@ def _prepare_ple_batch(
             # One token per decode row:
             # this view is the padded tensor the general path would materialize.
             padded = tokens.unsqueeze(1)
+        elif full_rows:
+            # Row-major and without gaps: the tokens already are the padded tensor.
+            padded = torch.where(
+                valid_tokens, tokens, tokens.new_full((), ngram_eos_token_id)
+            ).view(sequence_count, tokens_per_seq)
         else:
             padded = tokens.new_full(
                 (sequence_count, tokens_per_seq), ngram_eos_token_id
@@ -629,7 +671,7 @@ def _use_qwen4_varlen_prefill(
     dilation: int,
 ) -> bool:
     if (
-        not is_cuda()
+        not (is_cuda() or is_gfx1250_supported())
         or mode
         not in (
             ForwardMode.EXTEND,
@@ -2178,6 +2220,18 @@ class Qwen4ExpLinearDecoderLayer(
         return self._run_ffn_stage(hidden_states, forward_batch)
 
 
+def _takes_fp8_gate_output(
+    o_proj: nn.Module, *, num_tokens: int, forward_batch: ForwardBatch
+) -> bool:
+    """Whether o_proj takes the FP8 copy that the attention backend's gate kernel attaches
+    to its output. RadixAttention returns the output of a padded extend in another tensor,
+    which does not carry the copy, and on gfx1250 the gated BF16 output is then missing."""
+    return (
+        per_token_fp8_linear_applies(o_proj)
+        and padded_extend_real_tokens(num_tokens, forward_batch) is None
+    )
+
+
 class Qwen4ExpAttentionDecoderLayer(
     Qwen4ExpLayerExtensionMixin, Qwen3_5AttentionDecoderLayer
 ):
@@ -2210,6 +2264,11 @@ class Qwen4ExpAttentionDecoderLayer(
         )
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []
+        # Side stream of the decode-graph indexer overlap. ROCm builds the model
+        # without an alt stream; on gfx1250 the indexer gets one of its own.
+        self._qsa_indexer_stream = alt_stream
+        if self.is_qsa and alt_stream is None and _is_gfx1250:
+            self._qsa_indexer_stream = get_stream("qsa_indexer")
         if self.is_qsa:
             self.indexer = build_qsa_indexer(
                 config=config,
@@ -2257,14 +2316,23 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
+        from sglang.srt.layers.attention.qsa.sparse_attn import (
+            qsa_mtp_capture,
+            qsa_mtp_fused_enabled,
+            qsa_mtp_lookup,
+            qsa_token_rows,
+        )
 
         sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
         should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
         if should_reuse is not None and should_reuse(forward_batch):
             # MTP decode steps reuse the draft-extend's target-aligned
             # selection; the indexer never runs inside the decode graph.
+            if qsa_mtp_fused_enabled():
+                return qsa_mtp_lookup(sparse_backend, forward_batch, self.layer_id)
             return sparse_backend.lookup_mtp_sparse_indices(
                 forward_batch, self.layer_id
             )
@@ -2281,6 +2349,9 @@ class Qwen4ExpAttentionDecoderLayer(
                 if positions.ndim == 2
                 else forward_batch.positions
             )
+        if out is not None:
+            # The packed prefill selection may land in these rows in place.
+            indexer_kwargs["out"] = out
         topk_indices = self.indexer(
             hidden_states,
             positions,
@@ -2292,9 +2363,22 @@ class Qwen4ExpAttentionDecoderLayer(
             sparse_backend, "should_capture_mtp_sparse_indices", None
         )
         if should_capture is not None and should_capture(forward_batch):
-            sparse_backend.capture_mtp_sparse_indices(
-                topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
-            )
+            if not (
+                qsa_mtp_fused_enabled()
+                and qsa_mtp_capture(
+                    sparse_backend,
+                    topk_indices,
+                    forward_batch,
+                    self.layer_id,
+                    indexer_metadata,
+                )
+            ):
+                sparse_backend.capture_mtp_sparse_indices(
+                    qsa_token_rows(topk_indices, indexer_metadata.sequence_lengths),
+                    forward_batch,
+                    self.layer_id,
+                    metadata=indexer_metadata,
+                )
         return topk_indices
 
     def self_attention(
@@ -2304,10 +2388,11 @@ class Qwen4ExpAttentionDecoderLayer(
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         idle_qsa = self.is_qsa and _get_ple_forward_mode(forward_batch).is_idle()
+        indexer_stream = self._qsa_indexer_stream
         overlap_indexer = (
             self.is_qsa
             and not idle_qsa
-            and self.alt_stream is not None
+            and indexer_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
             and not is_in_breakable_cuda_graph()
@@ -2318,7 +2403,14 @@ class Qwen4ExpAttentionDecoderLayer(
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.
             current_stream = torch.cuda.current_stream()
-            self.alt_stream.wait_stream(current_stream)
+            indexer_stream.wait_stream(current_stream)
+        # A HIP graph starts a forked branch sooner when it is captured first.
+        indexer_first = overlap_indexer and self.alt_stream is None
+        if indexer_first:
+            with torch.cuda.stream(indexer_stream):
+                topk_indices = self._compute_qsa_topk_indices(
+                    hidden_states, positions, forward_batch
+                )
 
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
@@ -2343,13 +2435,14 @@ class Qwen4ExpAttentionDecoderLayer(
                 v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
-            with torch.cuda.stream(self.alt_stream):
-                topk_indices = self._compute_qsa_topk_indices(
-                    hidden_states, positions, forward_batch
-                )
-            current_stream.wait_stream(self.alt_stream)
-            # Allocated on alt_stream, consumed by attention on the current
-            # stream; tell the caching allocator before alt_stream is reused.
+            if not indexer_first:
+                with torch.cuda.stream(indexer_stream):
+                    topk_indices = self._compute_qsa_topk_indices(
+                        hidden_states, positions, forward_batch
+                    )
+            current_stream.wait_stream(indexer_stream)
+            # Allocated on the side stream, consumed by attention on the current
+            # stream; tell the caching allocator before the side stream is reused.
             topk_indices.record_stream(current_stream)
             attention_kwargs["topk_indices"] = topk_indices
         elif self.is_qsa:
@@ -2363,15 +2456,40 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
+        # A prefill graph replays the attention as an eager break. On gfx1250 the gate then
+        # stays in the graph, where its FP8 output reaches o_proj without the BF16 one.
+        gate_in_graph = (
+            _is_gfx1250
+            and is_in_breakable_cuda_graph()
+            and per_token_fp8_linear_applies(self.o_proj)
+        )
         if (
             gate is not None
             and "topk_indices" in attention_kwargs
             and not _is_npu
             and q.is_cuda
+            and not gate_in_graph
         ):
             attention_kwargs["output_gate"] = gate
             gate = None
-        attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
+        # When the attention backend applies the gate and o_proj takes per-token FP8, its
+        # gate kernel also writes the FP8 copy of the gated output for o_proj to take.
+        fp8_gate_output = "output_gate" in attention_kwargs and _takes_fp8_gate_output(
+            self.o_proj, num_tokens=q.shape[0], forward_batch=forward_batch
+        )
+        with per_token_fp8_gate_output() if fp8_gate_output else nullcontext():
+            attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
+        if fp8_gate_output:
+            fp8 = take_per_token_fp8(attn_output)
+            if fp8 is not None:
+                return apply_per_token_fp8_linear(
+                    *fp8, self.o_proj, output_dtype=attn_output.dtype
+                )
+        if gate is not None and gate_in_graph:
+            fp8 = fused_sigmoid_mul(attn_output, gate, quant=True)
+            return apply_per_token_fp8_linear(
+                *fp8, self.o_proj, output_dtype=attn_output.dtype
+            )
         if gate is not None:
             # The NPU compatibility layer can also report is_cuda.
             if _is_npu:
