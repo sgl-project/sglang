@@ -10,6 +10,19 @@
 #include <cfloat>
 #include <cstdint>
 #ifdef USE_ROCM
+// Physical wavefront width of the build target: 64 on CDNA, 32 on RDNA. The
+// ROCm select path is written on physical waves, not on the logical-32
+// device::kWarpThreads, so it needs the real width. hipcc's host and device
+// passes disagree on __AMDGCN_WAVEFRONT_SIZE__ for an RDNA target (the host
+// pass reports 64), so the loader passes the value and the device pass checks
+// it; see get_rocm_wave_size() in ops/attention/minimax_decode_topk.py.
+#ifndef SGL_MINIMAX_WAVE_SIZE
+#define SGL_MINIMAX_WAVE_SIZE 64
+#endif
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE__)
+static_assert(
+    SGL_MINIMAX_WAVE_SIZE == __AMDGCN_WAVEFRONT_SIZE__, "SGL_MINIMAX_WAVE_SIZE must be the target's wavefront size");
+#endif
 static constexpr unsigned long long kWarpSyncMask = 0xFFFFFFFFFFFFFFFFull;
 #else
 #include <math_constants.h>
@@ -53,10 +66,13 @@ struct TopKTraitImpl {
   static constexpr uint32_t kRadixSize = 1 << kRadixBits;
   static constexpr float kNegInf = -std::numeric_limits<float>::infinity();
 #ifdef USE_ROCM
-  static constexpr uint32_t kWaveSize = 64;  // physical wave64, not the logical-32 kWarpThreads
+  static constexpr uint32_t kWaveSize = SGL_MINIMAX_WAVE_SIZE;  // physical wave, not the logical-32 kWarpThreads
+  static_assert(kWaveSize == 32 || kWaveSize == 64);
   static constexpr uint32_t kNumWaves = kCTASize / kWaveSize;
-  static constexpr uint32_t kRocmBins = 2048;  // refine rounds (11-bit); round 1 may use 256
-  static constexpr uint32_t kRocmCap = 128;    // max candidates for the bitonic-sort finish
+  static constexpr uint32_t kRocmBins = 2048;          // refine rounds (11-bit); round 1 may use 256
+  static constexpr uint32_t kRocmCap = 2 * kWaveSize;  // max candidates for the bitonic-sort finish
+  // The finish emits every survivor from one wave's two registers.
+  static_assert(kRocmCap >= kMaxTopK);
 #endif
 
   struct Smem {
@@ -189,8 +205,8 @@ struct TopKTraitImpl {
     __syncthreads();
   }
 
-  // Stage the <= kRocmCap survivors to LDS; wave 0 bitonic-sorts all 128
-  // slots (element e = lane + 64*r held as v0/v1, descending, sentinel-0
+  // Stage the <= kRocmCap survivors to LDS; wave 0 bitonic-sorts all kRocmCap
+  // slots (element e = lane + kWaveSize*r held as v0/v1, descending, sentinel-0
   // padded) and emits the first topk_remain elements in parallel.
   template <uint32_t kSlots>
   SGL_DEVICE static void rocm_sort_finish(
@@ -224,7 +240,7 @@ struct TopKTraitImpl {
         for (uint32_t j = kWaveSize; j >= 1; j >>= 1) {
           if (j >= kk) continue;
           // element e is in a descending run iff (e & kk) == 0 (final pass kk=128: all descending)
-          if (j == kWaveSize) {  // stride-64 exchange pairs v0 (e=lane) with v1 (e=lane+64)
+          if (j == kWaveSize) {  // the widest exchange pairs v0 (e=lane) with v1 (e=lane+kWaveSize)
             const bool desc = ((lane & kk) == 0) || kk == 2 * kWaveSize;
             const uint64_t hi = v0 > v1 ? v0 : v1;
             const uint64_t lo = v0 > v1 ? v1 : v0;
@@ -243,9 +259,15 @@ struct TopKTraitImpl {
           }
         }
       }
-      // descending order: e-th largest at e = lane (r = 0); topk_remain <= 64
+      // descending order: the e-th largest is at e = lane + kWaveSize*r, and
+      // topk_remain <= kMaxTopK <= kRocmCap, so r = 1 is needed when a wave is
+      // narrower than kMaxTopK.
       const uint32_t base = topk - topk_remain;
       if (lane < topk_remain) topk_out[base + lane] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(v0));
+      if constexpr (kWaveSize < kMaxTopK) {
+        if (lane + kWaveSize < topk_remain)
+          topk_out[base + lane + kWaveSize] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(v1));
+      }
     }
   }
 
@@ -649,17 +671,22 @@ __global__ void minimax_decode_topk_block_kernel(
   // w ranks targets {w, w + kNumWarps, ...} via ballot+popc, lane 0 emits.
   static_assert(TopKTrait::kMaxTopK <= 2 * device::kWarpThreads);
 #ifdef USE_ROCM
-  // One 64-lane ballot covers topk <= kMaxTopK = 64; physical waves (not
-  // logical-32 warps) stride the targets.
-  static_assert(TopKTrait::kMaxTopK <= 64);
+  // Physical waves (not logical-32 warps) stride the targets; one ballot covers
+  // kWaveSize of the topk elements, so a wave narrower than kMaxTopK takes two.
   {
-    const uint32_t wave = tx / 64u;
-    const uint32_t lane64 = tx % 64u;
-    const int32_t tie = (lane64 < static_cast<uint32_t>(topk)) ? s_topk[lane64] : INT32_MAX;
-    for (uint32_t t = wave; t < static_cast<uint32_t>(topk); t += TopKTrait::kCTASize / 64u) {
+    constexpr uint32_t kWave = TopKTrait::kWaveSize;
+    static_assert(TopKTrait::kMaxTopK <= 2 * kWave);
+    const uint32_t wave = tx / kWave;
+    const uint32_t lane = tx % kWave;
+    const int32_t tie_0 = (lane < static_cast<uint32_t>(topk)) ? s_topk[lane] : INT32_MAX;
+    for (uint32_t t = wave; t < static_cast<uint32_t>(topk); t += TopKTrait::kCTASize / kWave) {
       const int32_t target = s_topk[t];
-      const auto rank = __popcll(__ballot(tie < target));
-      if (lane64 == 0) out[rank] = target;
+      auto rank = __popcll(__ballot(tie_0 < target));
+      if constexpr (kWave < TopKTrait::kMaxTopK) {
+        const int32_t tie_1 = (lane + kWave < static_cast<uint32_t>(topk)) ? s_topk[lane + kWave] : INT32_MAX;
+        rank += __popcll(__ballot(tie_1 < target));
+      }
+      if (lane == 0) out[rank] = target;
     }
   }
 #else
