@@ -2502,7 +2502,17 @@ class KVCacheConfigurator:
         return enable_page_major
 
     def _resolve_kv_pool_class(self, *, kind: KVPoolKind, default: type) -> type:
-        pool_cls = current_platform.get_kv_pool_cls(kind=kind)
+        # Native MLU MHA stores HND pages. A Triton draft on a native DSA
+        # target reads token-major rows in its own pool.
+        if (
+            kind == "mha"
+            and self.is_draft_worker
+            and get_platform().is_mlu
+            and get_spec().speculative_draft_attention_backend == "triton"
+        ):
+            pool_cls = None
+        else:
+            pool_cls = current_platform.get_kv_pool_cls(kind=kind)
         if pool_cls is None:
             if registered_kv_cache_storage_dtype(self.kv_cache_dtype_str) is None:
                 return default
@@ -3177,6 +3187,23 @@ class KVCacheConfigurator:
         sparse_cfg = get_unlimited_ocr_v2_sparse_config(self.model_config.hf_config)
         num_layers = int(self.model_config.num_hidden_layers)
         sparse_layer_ids = list(range(num_layers))
+        if sizing_helpers._is_npu:
+            # DASH maps one sparse block to one KV page, which is exactly the
+            # NPU paged pool's layout, and its write path goes through
+            # torch_npu._npu_reshape_and_cache.
+            from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+                NPUMHATokenToKOnlyPool,
+                NPUMHATokenToKVPool,
+            )
+
+            main_pool_cls, index_k_pool_cls = (
+                NPUMHATokenToKVPool,
+                NPUMHATokenToKOnlyPool,
+            )
+        else:
+            from sglang.srt.mem_cache.memory_pool import MHATokenToKOnlyPool
+
+            main_pool_cls, index_k_pool_cls = MHATokenToKVPool, MHATokenToKOnlyPool
         return UnlimitedOCRV2KVPool(
             size=max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -3194,6 +3221,8 @@ class KVCacheConfigurator:
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
             end_layer=self.layer_info.end_layer,
+            main_pool_cls=main_pool_cls,
+            index_k_pool_cls=index_k_pool_cls,
         )
 
     def _build_hybrid_linear_kv_pool(
@@ -3332,6 +3361,7 @@ class KVCacheConfigurator:
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
         from sglang.srt.configs.nemotron_shortcut import (
+            sdsa_index_dtype,
             sdsa_index_head_dim,
             uses_sparse_mqa,
         )
@@ -3349,6 +3379,9 @@ class KVCacheConfigurator:
 
             pool_class = SdsaTokenToKVPool
             extra_args["sdsa_index_head_dim"] = sdsa_head_dim
+            extra_args["sdsa_index_dtype"] = sdsa_index_dtype(
+                self.model_config.hf_config
+            )
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
@@ -3598,6 +3631,7 @@ class KVCacheConfigurator:
         if token_to_kv_pool_allocator is None:
             if sizing_helpers._is_npu and (
                 get_exec().kernel.attention_backend == "ascend"
+                or is_unlimited_ocr_v2(self.model_config.hf_config)
                 or is_compressed_kv_model
                 or self.hybrid_gdn_config is not None
             ):
