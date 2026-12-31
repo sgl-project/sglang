@@ -453,6 +453,33 @@ def get_w8a8_block_fp8_configs(
     return None
 
 
+def _get_default_w8a8_block_fp8_config(M: int, block_size: List[int]) -> Dict[str, int]:
+    """Config for shapes without a tuned config file."""
+    if _is_cuda and M <= 64 and block_size[0] == block_size[1] == 128:
+        # Decode-sized M is weight-bandwidth bound. A 64x128 tile launches only
+        # N / 128 CTAs and computes mostly padding rows, so use a tile no taller
+        # than M and narrower N tiles. BLOCK_SIZE_M stays >= M so the weight is
+        # read once. BLOCK_SIZE_K is unchanged, so each output element is
+        # accumulated in the same order as with the 64x128 tile.
+        return {
+            "BLOCK_SIZE_M": max(16, triton.next_power_of_2(M)),
+            "BLOCK_SIZE_N": 64 if M <= 2 else 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 4,
+        }
+    # Block-wise quant: BLOCK_SIZE_K must be divisible by block_size[1]
+    return {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": block_size[0],
+        "BLOCK_SIZE_K": block_size[1],
+        "GROUP_SIZE_M": 32,
+        "num_warps": 4,
+        "num_stages": 3,
+    }
+
+
 @functools.lru_cache
 def get_w8a8_channelwise_fp8_configs(N: int, K: int) -> Optional[Dict[int, Any]]:
     """
@@ -649,16 +676,7 @@ def w8a8_block_fp8_matmul_triton(
                 if key not in ("SPLIT_K", "SWAP_AB")
             }
     else:
-        # Default config
-        # Block-wise quant: BLOCK_SIZE_K must be divisible by block_size[1]
-        config = {
-            "BLOCK_SIZE_M": 64,
-            "BLOCK_SIZE_N": block_size[0],
-            "BLOCK_SIZE_K": block_size[1],
-            "GROUP_SIZE_M": 32,
-            "num_warps": 4,
-            "num_stages": 3,
-        }
+        config = _get_default_w8a8_block_fp8_config(M=M, block_size=block_size)
 
     # Split-K accumulates K in SPLIT_K separate fp32 partials, so its results
     # do not match the single-accumulator kernels bit-for-bit.
