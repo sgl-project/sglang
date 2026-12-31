@@ -2040,24 +2040,14 @@ class SchedulerPPMixin:
             # PP rank 0 also relays into output_tokens_buf so the next iter's
             # resolve_forward_inputs finds these tokens for the decode portion
             # of mixed-chunk batches (which gather via mix_running_indices).
+            payload = (
+                RelayPayload.from_draft_input(next_draft_input)
+                if next_draft_input is not None
+                else RelayPayload(bonus_tokens=next_token_ids)
+            )
             self.future_map.stash(
                 batch.req_pool_indices,
-                RelayPayload(
-                    bonus_tokens=next_token_ids,
-                    topk_p=(
-                        None if next_draft_input is None else next_draft_input.topk_p
-                    ),
-                    topk_index=(
-                        None
-                        if next_draft_input is None
-                        else next_draft_input.topk_index
-                    ),
-                    hidden_states=(
-                        None
-                        if next_draft_input is None
-                        else next_draft_input.hidden_states
-                    ),
-                ),
+                payload,
                 indices_cpu=batch.req_pool_indices_cpu,
             )
         batch.input_ids = None
