@@ -44,6 +44,7 @@ from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_clamp,
     silu_and_mul_contig_post_quant,
 )
+from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
@@ -385,6 +386,7 @@ class DeepseekV2MLP(nn.Module):
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
+        self._fused_clamp_bpreshuffle_gfx942 = False
         self._enable_silu_fp8_down_fusion = enable_silu_fp8_down_fusion
 
     @cached_property
@@ -558,7 +560,9 @@ class DeepseekV2MLP(nn.Module):
                 from aiter import dtypes
 
                 _emit_bpre = emit_transposed_bpreshuffle_scale(
-                    gate_up.shape[0], on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95
+                    gate_up.shape[0],
+                    on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95,
+                    bpreshuffled_gfx942=self._fused_clamp_bpreshuffle_gfx942,
                 )
                 x_fp8, x_scale = fused_clamp_act_mul(
                     gate_up,
@@ -658,7 +662,7 @@ class MoEGate(nn.Module):
                 torch.empty(config.n_routed_experts, dtype=torch.float32),
                 requires_grad=False,
             )
-        if _is_cpu and _is_cpu_amx_available:
+        if _is_cpu and _is_cpu_amx_available and self.weight.dtype != torch.float32:
             self.quant_method = PackWeightMethod(weight_names=["weight"])
         self.tiny_router_gemm_max_tokens = tiny_router_gemm_max_tokens(
             num_experts=config.n_routed_experts,
@@ -676,16 +680,20 @@ class MoEGate(nn.Module):
         gemm_output_zero_allocator: BumpAllocator = None,
         forward_batch: ForwardBatch = None,
     ):
+        if _is_cpu and _is_cpu_amx_available:
+            if self.weight.dtype == torch.float32:
+                return linear_bf16_fp32(hidden_states, self.weight)
+            if use_intel_amx_backend(self):
+                return torch.ops.sgl_kernel.weight_packed_linear(
+                    hidden_states,
+                    self.weight,
+                    None,  # bias
+                    True,  # is_vnni
+                    torch.float32,
+                )
+
         if self.weight.dtype == torch.float32:
             return F.linear(hidden_states.float(), self.weight)
-
-        if use_intel_amx_backend(self):
-            return torch.ops.sgl_kernel.weight_packed_linear(
-                hidden_states,
-                self.weight,
-                None,  # bias
-                True,  # is_vnni
-            )
 
         if get_exec().deterministic.enable_deterministic_inference:
             if _is_cuda or _is_hip:
@@ -703,9 +711,6 @@ class MoEGate(nn.Module):
         elif not _is_cuda:
             logits = F.linear(hidden_states, self.weight, None)
         else:
-            # cuBLAS bf16 x bf16 -> fp32 GEMM (torch.mm's out_dtype kwarg is CUDA-only)
-            from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
-
             logits = linear_bf16_fp32(hidden_states, self.weight)
 
         return logits
@@ -1318,6 +1323,14 @@ class DeepseekV2MoE(nn.Module):
                     leave_output_sum=leave_output_sum,
                 )
         else:
+            if _is_npu and self.moe_a2a_backend.is_ascend_ops():
+                from sglang.srt.hardware_backend.npu.moe.mega_moe_shared import (
+                    try_mega_moe_forward,
+                )
+
+                output = try_mega_moe_forward(self, hidden_states, forward_batch)
+                if output is not None:
+                    return output
             return self.forward_deepep(
                 hidden_states, forward_batch, input_ids_global=input_ids_global
             )
