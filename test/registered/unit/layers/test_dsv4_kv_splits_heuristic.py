@@ -19,9 +19,9 @@ from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.paged_decode import ( 
     _kv_splits_heuristic,
     _prev_pow2,
 )
-from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
+from sglang.test.ci.ci_register import register_amd_ci  # noqa: E402
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_amd_ci(est_time=2, stage="base-b", runner_config="1-gpu-small-amd")
 
 # MI355X. Passed explicitly so the tests are device-independent and run on CPU.
 NUM_CU = 256

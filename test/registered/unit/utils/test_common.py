@@ -17,18 +17,17 @@ from sglang.srt.utils.device import (
     async_h2d_tensor,
     is_cuda,
     is_gfx95_supported,
+    is_gfx115_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
 )
 from sglang.test.ci.ci_register import (
     register_amd_ci,
-    register_cpu_ci,
     register_cuda_ci,
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -275,12 +274,38 @@ class TestHipProbes(CustomTestCase):
     """These probes run at import time; a ROCm build with no visible GPU
     (CPU-only workers, routers) must get False instead of a CUDA init error."""
 
-    PROBES = (is_hip, is_gfx95_supported, is_gfx942_supported, is_gfx1250_supported)
+    PROBES = (
+        is_hip,
+        is_gfx95_supported,
+        is_gfx115_supported,
+        is_gfx942_supported,
+        is_gfx1250_supported,
+    )
 
     def setUp(self):
         for probe in self.PROBES:
             probe.cache_clear()
             self.addCleanup(probe.cache_clear)
+
+    def test_arch_families(self):
+        with (
+            mock.patch.object(torch.version, "hip", "7.2.0"),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_properties") as props,
+        ):
+            for arch, expected in (
+                ("gfx942:sramecc+:xnack-", is_gfx942_supported),
+                ("gfx950:sramecc+:xnack-", is_gfx95_supported),
+                ("gfx1150", is_gfx115_supported),
+                ("gfx1151", is_gfx115_supported),
+                ("gfx1250", is_gfx1250_supported),
+                ("gfx1100", None),
+            ):
+                props.return_value.gcnArchName = arch
+                for probe in self.PROBES[1:]:
+                    probe.cache_clear()
+                    with self.subTest(arch=arch, probe=probe.__name__):
+                        self.assertEqual(probe(), probe is expected)
 
     def test_returns_false_without_querying_the_device(self):
         def boom(device):
