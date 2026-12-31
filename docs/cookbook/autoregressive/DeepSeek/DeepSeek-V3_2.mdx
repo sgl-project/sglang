@@ -73,7 +73,7 @@ import { config } from "/src/snippets/configs/deepseek-ai/deepseek-v32.jsx";
 - **HiSparse (experimental):** Reduces per-request GPU memory during long-context decode by offloading KV data to CPU pinned memory. Requires PD disaggregation mode (decode instance only). See [HiSparse Guide](../../../docs/advanced_features/hisparse_guide).
 - **NVFP4 on Blackwell:** Specify `--quantization modelopt_fp4` and `--moe-runner-backend flashinfer_trtllm` (recommended) / `flashinfer_cutlass` / `flashinfer_cutedsl`. Full example:
   ```bash
-  python -m sglang.launch_server --model nvidia/DeepSeek-V3.2-NVFP4 --tp 4 \
+  sglang serve --model nvidia/DeepSeek-V3.2-NVFP4 --tp 4 \
     --quantization modelopt_fp4 --moe-runner-backend flashinfer_trtllm \
     --tool-call-parser deepseekv32 --reasoning-parser deepseek-v3
   ```
@@ -255,7 +255,7 @@ DeepSeek-V3.2 and DeepSeek-V3.2-Exp support tool calling capabilities. But they 
 **Note:** DeepSeek-V3.2-Speciale does **NOT** support tool calling. Launch it with reasoning parser only:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3.2-Speciale \
   --trust-remote-code \
   --tp-size 8 --attn-dp-size 8 \
@@ -442,7 +442,7 @@ SGLang implements Multi-Token Prediction (MTP) for DeepSeek V3.2 based on [EAGLE
 **With DP Attention:**
 
 ```bash Command
-python -m sglang.launch_server --model deepseek-ai/DeepSeek-V3.2-Exp --tp 8 --attn-dp-size 8 \
+sglang serve --model deepseek-ai/DeepSeek-V3.2-Exp --tp 8 --attn-dp-size 8 \
   --speculative-algorithm EAGLE \
   --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4
 ```
@@ -450,7 +450,7 @@ python -m sglang.launch_server --model deepseek-ai/DeepSeek-V3.2-Exp --tp 8 --at
 **With Pure TP:**
 
 ```bash Command
-python -m sglang.launch_server --model deepseek-ai/DeepSeek-V3.2-Exp --tp 8 \
+sglang serve --model deepseek-ai/DeepSeek-V3.2-Exp --tp 8 \
   --speculative-algorithm EAGLE \
   --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4
 ```
@@ -472,7 +472,7 @@ Prefill-Decode (PD) disaggregation separates prefill and decode stages onto diff
 **Prefill command:**
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3.2-Exp \
   --disaggregation-mode prefill \
   --host $LOCAL_IP \
@@ -488,7 +488,7 @@ python -m sglang.launch_server \
 **Decode command:**
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3.2-Exp \
   --disaggregation-mode decode \
   --host $LOCAL_IP \
@@ -525,7 +525,7 @@ Zigzag prefill CP (`--cp-strategy zigzag`) is temporarily unavailable for DeepSe
 
 ```bash Command
 # Interleave — FusedMoE + CP8
-python -m sglang.launch_server --model deepseek-ai/DeepSeek-V3.2-Exp \
+sglang serve --model deepseek-ai/DeepSeek-V3.2-Exp \
   --tp 8 --enable-prefill-cp --attn-cp-size 8 \
   --cp-strategy interleave --max-running-requests 32
 ```

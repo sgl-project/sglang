@@ -80,20 +80,68 @@ class TestCudaVmmFeatureTransport(unittest.TestCase):
         self.assertTrue(failed.released)
         self.assertTrue(remaining.released)
 
-    def test_abandoned_packed_proxy_releases_shared_owner(self):
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmPackedTensorTransportProxy,
+    def test_from_processor_output_with_mm_buffer_preserves_deferred_cuda_ipc_proxy(
+        self,
+    ):
+        from sglang.srt.managers.req_types import (
+            MultimodalDataItem,
+            MultimodalInputs,
+            MultimodalProcessorOutput,
+        )
+        from sglang.srt.multimodal.modality import Modality
+        from sglang.srt.multimodal.transport.cuda_ipc import (
+            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+            CudaIpcTensorTransportProxy,
+        )
+        from sglang.srt.utils import envs
+
+        class DeferredProxy(CudaIpcTensorTransportProxy):
+            def __init__(self):
+                self.reconstructed = False
+
+            def reconstruct_on_target_device(self, _device, consumer_count=1):
+                self.reconstructed = True
+                return torch.ones(2)
+
+        deferred_proxy = DeferredProxy()
+        deferred_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=deferred_proxy,
+            model_specific_data={DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: True},
+        )
+        deferred_item.set_identity(b"\x11" * 32)
+        self.assertTrue(deferred_item.can_defer_cuda_ipc_feature_reconstruction())
+
+        cpu_feature = torch.arange(4, dtype=torch.float32)
+        cached_hit_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            hash=22,
+            pad_value=22,
+            feature=cpu_feature,
+        )
+        output = MultimodalProcessorOutput(
+            input_ids=[1, 2], mm_items=[cached_hit_item, deferred_item]
         )
 
-        owner = MagicMock()
-        proxy = object.__new__(CudaVmmPackedTensorTransportProxy)
-        proxy._packed_owner = owner
-        proxy._consumer_acknowledged = False
+        with (
+            envs.SGLANG_MM_BUFFER_SIZE_MB.override(64),
+            patch(
+                "sglang.srt.managers.mm_utils.is_feature_buffer_initialized",
+                return_value=True,
+            ),
+            patch("sglang.srt.managers.mm_utils.reset_buffer_offset"),
+            patch(
+                "sglang.srt.managers.mm_utils.try_add_to_buffer",
+                side_effect=lambda t: t,
+            ),
+        ):
+            mm_inputs = MultimodalInputs.from_processor_output(output)
 
-        proxy.release_without_reconstruction(consumer_count=2)
-
-        owner.acknowledge_consumption.assert_called_once_with(2)
-        self.assertTrue(proxy._consumer_acknowledged)
+        self.assertFalse(deferred_proxy.reconstructed)
+        self.assertIs(mm_inputs.mm_items[1].feature, deferred_proxy)
+        self.assertIsInstance(mm_inputs.mm_items[0].feature, torch.Tensor)
+        self.assertEqual(mm_inputs.mm_items[0].feature.device.type, "cpu")
+        self.assertTrue(torch.equal(mm_inputs.mm_items[0].feature, cpu_feature))
 
     def test_partial_pool_release_can_be_retried(self):
         from sglang.srt.multimodal.transport import cuda_vmm as vmm
@@ -323,47 +371,8 @@ class TestCudaVmmFeatureTransport(unittest.TestCase):
         pool.shutdown.assert_called_once_with()
         self.assertIs(transport.pool, pool)
 
-    def test_failed_pool_shutdown_remains_retryable(self):
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-
-        transport = object.__new__(CudaVmmFeatureTransport)
-        pool = MagicMock()
-        pool.shutdown.side_effect = [RuntimeError("shutdown failed"), None]
-        transport.pool = pool
-        transport._publisher_executor = None
-
-        with self.assertRaisesRegex(RuntimeError, "shutdown failed"):
-            transport.shutdown()
-        self.assertIs(transport.pool, pool)
-
-        transport.shutdown()
-        self.assertIs(transport.pool, pool)
-
 
 class TestSchedulerMmTransportBoundary(CustomTestCase):
-    def _publish(self, **fields):
-        from sglang.srt.runtime_context import get_context
-
-        override = get_context().override_server_args(**fields)
-        override.install()
-        self.addCleanup(override.restore)
-
-    @staticmethod
-    def _prepare_scheduler(scheduler):
-        scheduler.model_config = SimpleNamespace(requires_mm_token_modalities=False)
-        scheduler.scheduler_stage_metrics = None
-        scheduler.session_controller = SimpleNamespace(maybe_reap=MagicMock())
-        scheduler._request_dispatcher = MagicMock(return_value=None)
-        scheduler.flush_wrapper = SimpleNamespace(
-            check_pending=MagicMock(return_value=False)
-        )
-        scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
-        scheduler.kv_release_gate = None
-        scheduler.external_corpus_manager = None
-        scheduler.enable_unified_cache_external_linker = False
-
     @staticmethod
     def _materialize_with_rank_errors(local_exception=None, remote_error=None):
         from sglang.srt.managers import scheduler as scheduler_module

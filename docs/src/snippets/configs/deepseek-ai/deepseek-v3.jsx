@@ -93,7 +93,7 @@ export const config = (() => {
     const modelPath = quantization === 'fp4' ? 'nvidia/DeepSeek-V3-0324-NVFP4' : 'deepseek-ai/DeepSeek-V3';
     const isXeon = hardware === 'xeon';
 
-    let cmd = 'python3 -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model-path ${modelPath}`;
 
     if (strategyArray.includes('tp')) cmd += isXeon ? ' \\\n  --tp 6' : ' \\\n  --tp 8';
