@@ -6,7 +6,6 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, Optional, Sequence, Tuple
 
 import msgspec
-import torch
 
 from sglang.srt.mem_cache.allocation import ensure_mamba_capacity
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
@@ -27,7 +26,6 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils import ceil_align
 
@@ -467,12 +465,8 @@ class DecodePreallocator:
         if page_size == 1:
             return fill_len - prefix_len
 
-        num_new_pages = get_num_new_pages(
-            seq_lens=torch.tensor([fill_len], dtype=torch.int64),
-            prefix_lens=torch.tensor([prefix_len], dtype=torch.int64),
-            page_size=page_size,
-        )
-        return num_new_pages * page_size
+        # A partial prefix page can also hold the first tokens of the suffix.
+        return ceil_align(fill_len, page_size) - ceil_align(prefix_len, page_size)
 
     def _admission_tokens(
         self,

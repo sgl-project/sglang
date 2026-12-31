@@ -1392,18 +1392,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _update_handshake_waiters(
         self,
-        rids_to_check: Optional[List[str]] = None,
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
-    ) -> None:
-        if not self.queue:
-            return
-
+    ) -> Optional[List[DecodeRequest]]:
         # Receiver polling observes asynchronous failures while KV allocation
         # is blocked.
+        selected = None
         if self.pp_size > 1:
+            if not pp_good_rids and not pp_bad_rids:
+                return []
+            # FIFO can reuse the matched entries. Priority queues still need
+            # to sort all entries before processing failures and admissions.
+            if not self.scheduler.enable_priority_scheduling:
+                selected = []
             polls = poll_and_all_reduce_pp(
-                (req.rid for req in self.queue),
+                (d.req.rid for d in self.queue.items()),
                 KVPoll.WaitingForInput,
                 pp_good_rids,
                 pp_bad_rids,
@@ -1417,14 +1420,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req, poll in zip(self.queue.items(), polls):
             if poll is None:
                 continue
-            if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
-                continue
+            if selected is not None:
+                selected.append(decode_req)
 
             if poll == KVPoll.Bootstrapping:
                 pass
             elif poll == KVPoll.WaitingForInput:
-                decode_req.waiting_for_input = True
-                decode_req.req.time_stats.set_bootstrap_done_time()
+                if not decode_req.waiting_for_input:
+                    decode_req.waiting_for_input = True
+                    decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
                 is_propagated = False
@@ -1447,6 +1451,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
+        return selected
 
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]
@@ -1612,6 +1617,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req, prefill_dp_rank in resolved:
             self._init_receiver(decode_req, prefill_dp_rank)
 
+    def _running_loras(self) -> set[Optional[str]]:
+        running_batches = (
+            self.scheduler.running_mbs
+            if self.pp_size > 1
+            else (self.scheduler.running_batch,)
+        )
+        # Include finished requests; GPU work may still use their adapters.
+        running_loras = {req.lora_id for batch in running_batches for req in batch.reqs}
+        running_loras.update(req.lora_id for req in self.transfer_queue.queue)
+        running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
+        return running_loras
+
     def move_preallocated(
         self,
         dst: ReqList,
@@ -1625,29 +1642,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             raise ValueError("PP consensus is required when pp_size > 1")
 
         self._resolve_pending_reqs()
-        self._update_handshake_waiters(None, pp_good_rids, pp_bad_rids)
-        rids_to_check = set(pp_good_rids) | set(pp_bad_rids) if is_pp_mode else None
         if not self.queue:
-            # Nothing to preallocate: skip the capacity budgets below.
             return [], []
+        selected = self._update_handshake_waiters(pp_good_rids, pp_bad_rids)
 
         failed_reqs = []
         preallocated_reqs = []
-        indices_to_remove = set()
-        scan = _ReceiveScan(self)
 
-        # Sort by priority before any index-based bookkeeping so that both the
-        # abort-scan loop and the preallocation loop operate on the same order.
-        queue = list(self.queue.items())
+        rids_to_check = None
         if self.scheduler.enable_priority_scheduling:
+            queue = list(self.queue.items())
             priority_sign = (
                 1 if self.scheduler.schedule_low_priority_values_first else -1
             )
             queue.sort(key=lambda r: r.req.priority * priority_sign)
             self.queue.reorder(queue)
+            if is_pp_mode:
+                rids_to_check = set(pp_good_rids) | set(pp_bad_rids)
+        elif is_pp_mode:
+            assert selected is not None
+            queue = selected
+        else:
+            queue = self.queue.items()
 
-        # First, remove all failed requests from the queue
-        for i, decode_req in enumerate(queue):
+        # Check every failure even if the first ready receiver will block.
+        # Keep the eligible receivers in queue order for the admission pass.
+        ready = []
+        for decode_req in queue:
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
             if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
@@ -1658,45 +1679,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.kv_receiver.clear()
                 decode_req.kv_receiver = None
                 failed_reqs.append(decode_req)
-                indices_to_remove.add(i)
+            elif decode_req.waiting_for_input:
+                ready.append(decode_req)
 
-        # Waiting requests already have their device buffers.
-        limit = self.preallocator.device_limit()
-        if limit is not None:
-            scan.remaining = max(0, limit - len(self.transfer_queue.queue))
-
-        if self.scheduler.enable_lora:
-            running_batches = (
-                self.scheduler.running_mbs
-                if is_pp_mode
-                else (self.scheduler.running_batch,)
-            )
-            # Include finished requests; GPU work may still use their adapters.
-            running_loras = {
-                req.lora_id for batch in running_batches for req in batch.reqs
-            }
-            running_loras.update(req.lora_id for req in self.transfer_queue.queue)
-            running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
-
-        # Then, preallocate the remaining requests if possible
+        scan = None
+        running_loras = None
         self.host_pool_blocked = False
-        for i, decode_req in enumerate(queue):
-            if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
-                continue
-
-            if i in indices_to_remove:
-                continue
-
-            if not decode_req.waiting_for_input:
-                continue
-
+        for decode_req in ready:
             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
                 break
 
-            if self.scheduler.enable_lora and not self.scheduler.can_schedule_lora_req(
-                decode_req.req, running_loras
-            ):
-                continue
+            if self.scheduler.enable_lora:
+                if running_loras is None:
+                    running_loras = self._running_loras()
+                if not self.scheduler.can_schedule_lora_req(
+                    decode_req.req, running_loras
+                ):
+                    continue
 
             if (
                 get_disagg().disaggregation_decode_host_receive_threshold < 1
@@ -1710,13 +1709,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.host_pool_blocked = True
                     break
                 preallocated_reqs.append(decode_req)
-                indices_to_remove.add(i)
-                if self.scheduler.enable_lora:
+                if running_loras is not None:
                     running_loras.add(decode_req.req.lora_id)
                 continue
 
             if self.req_to_token_pool.available_size() <= 0:
                 break
+
+            # Only device candidates need the running batch and pending
+            # restore credits. A blocked handshake may be polled many times.
+            if scan is None:
+                scan = _ReceiveScan(self)
+                limit = self.preallocator.device_limit()
+                if limit is not None:
+                    scan.remaining = max(0, limit - len(self.transfer_queue.queue))
 
             use_decode_radix_cache = (
                 get_disagg().disaggregation_decode_enable_radix_cache
@@ -1755,7 +1761,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.kv_receiver.clear()
                 decode_req.kv_receiver = None
                 failed_reqs.append(decode_req)
-                indices_to_remove.add(i)
                 continue
 
             if self.scheduler.enable_decode_hicache:
@@ -1831,8 +1836,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
             scan.device_count += 1
             preallocated_reqs.append(decode_req)
-            indices_to_remove.add(i)
-            if self.scheduler.enable_lora:
+            if running_loras is not None:
                 running_loras.add(decode_req.req.lora_id)
 
         for decode_req in failed_reqs:
