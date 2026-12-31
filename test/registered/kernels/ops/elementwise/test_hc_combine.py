@@ -137,6 +137,26 @@ def test_hc_combine_3d_input():
     torch.testing.assert_close(out, expected, **_TOLERANCES[dtype])
 
 
+@pytest.mark.parametrize("num_tokens", [1, 9, 32, 33])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_hc_combine_hidden_2048(dtype, num_tokens):
+    inputs = _make_inputs(num_tokens, dtype, hs=2048)
+    expected = _reference_hc_combine(
+        *inputs, HC_COUNT, 2048, compute_dtype=torch.float64
+    ).to(dtype)
+    result = hc_combine(*inputs, HC_COUNT, 2048)
+    torch.testing.assert_close(result, expected, **_TOLERANCES[dtype])
+
+    out = torch.full_like(inputs[1], float("nan"))
+    actual = hc_combine(*inputs, HC_COUNT, 2048, out=out)
+    assert actual.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(actual, result, rtol=0, atol=0)
+
+    # Every gate needs the entire normalized row before any branch overwrites it.
+    aliased = hc_combine(*inputs, HC_COUNT, 2048, out=inputs[2])
+    torch.testing.assert_close(aliased, result, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     import sys
 

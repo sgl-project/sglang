@@ -399,19 +399,14 @@ class TestLinearStatePoolPadding(CustomTestCase):
 
     def test_gdn_backend_lazy_cutedsl_import_and_hicache_event_capture(self):
         """gdn_backend keeps gdn_cutedsl lazy and hooks into HiCache graph events."""
-        import ast
-        from pathlib import Path
-
         from sglang.srt.layers.attention.linear import gdn_backend as gdn_backend_mod
         from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
         from sglang.srt.model_executor.runner_backend.utils import (
             _needs_hicache_event_capture,
         )
 
-        tree = ast.parse(Path(gdn_backend_mod.__file__).read_text())
-        for node in tree.body:
-            if isinstance(node, ast.ImportFrom) and node.module:
-                self.assertNotIn("gdn_cutedsl", node.module)
+        self.assertNotIn("gdn_cutedsl", vars(gdn_backend_mod))
+        self.assertNotIn("CuteDSLGDNKernel", vars(gdn_backend_mod))
 
         class _FakeGDN(GDNAttnBackend):
             def __init__(self):
