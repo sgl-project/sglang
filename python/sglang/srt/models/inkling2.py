@@ -723,7 +723,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
             self.visual = Inkling2VisionEncoder(
                 config.vision_config, config.text_config.hidden_size
             )
-        self.dp_vision_encode = (
+        self.use_data_parallel = (
             self.visual is not None
             and get_mm().mm_enable_dp_encoder
             and get_parallel().attn_tp_group.world_size > 1
@@ -757,7 +757,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
         num_patches = int(grids.prod(dim=1).sum())
         group = get_parallel().attn_tp_group
         param = next(self.visual.parameters())
-        if self.dp_vision_encode:
+        if self.use_data_parallel:
             return _encode_images_data_parallel(
                 visual=self.visual,
                 items=items,

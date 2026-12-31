@@ -282,9 +282,9 @@ def test_batched_colliding_hashes_with_different_lengths_are_not_deduplicated():
     encoder.assert_called_once()
 
 
-@pytest.mark.parametrize("dp_vision_encode", [True, False])
+@pytest.mark.parametrize("use_data_parallel", [True, False])
 def test_hip_batches_only_a_data_parallel_inkling2_encoder(
-    monkeypatch, dp_vision_encode
+    monkeypatch, use_data_parallel
 ):
     """On HIP the cross-request batch reaches Inkling2 only when its encoder is data-parallel."""
     monkeypatch.setattr(mm_schedule, "_is_hip", True)
@@ -294,7 +294,7 @@ def test_hip_batches_only_a_data_parallel_inkling2_encoder(
 
     class Inkling2ForConditionalGeneration:
         def __init__(self):
-            self.dp_vision_encode = dp_vision_encode
+            self.use_data_parallel = use_data_parallel
 
         def get_image_feature(self, batch):
             calls.append(batch)
@@ -310,7 +310,7 @@ def test_hip_batches_only_a_data_parallel_inkling2_encoder(
         torch.zeros(2 * TOTAL_LEN, dtype=torch.long),
     )
     torch.testing.assert_close(embedding, _encoder_tensor(items), rtol=0, atol=0)
-    assert calls == ([items] if dp_vision_encode else [[item] for item in items])
+    assert calls == ([items] if use_data_parallel else [[item] for item in items])
 
 
 @pytest.mark.parametrize("per_request", [False, True])

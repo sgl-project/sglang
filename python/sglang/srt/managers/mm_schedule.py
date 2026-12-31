@@ -297,7 +297,7 @@ def _encoder_batches_on_hip(data_embedding_func: DataEmbeddingFunc) -> bool:
     return (
         owner.__class__.__name__
         in {"Inkling2ForConditionalGeneration", "Inkling2LoopForConditionalGeneration"}
-        and owner.dp_vision_encode
+        and owner.use_data_parallel
     )
 
 

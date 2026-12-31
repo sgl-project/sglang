@@ -18,9 +18,12 @@ from sglang.srt.configs.inkling2 import Inkling2ModelConfig
 from sglang.srt.layers import logits_processor as logits_module
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
+from sglang.srt.managers import mm_schedule
+from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.models import inkling2 as inkling2_model
+from sglang.srt.models import inkling2_vision
 from sglang.srt.models.inkling2 import (
     Inkling2ForConditionalGeneration,
     Inkling2LogitsProcessor,
@@ -34,9 +37,16 @@ from sglang.srt.models.inkling_common.inkling2_attn import (
 )
 from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_io import ImageData
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.parser.inkling_renderer import render_inkling_messages
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
-from sglang.srt.runtime_context import SpawnRanks, override_platform, reset_context
+from sglang.srt.runtime_context import (
+    SpawnRanks,
+    get_context,
+    get_parallel,
+    override_platform,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.device import is_host_cpu_arm64
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -559,10 +569,11 @@ class _GatherGroup:
 
     def __init__(self, rank, world_size, gathered):
         self.rank_in_group, self.world_size, self.gathered = rank, world_size, gathered
-        self.local = None
+        self.local, self.gathers = None, 0
 
     def all_gather_into_tensor(self, output, input_):
         self.local = input_.clone()
+        self.gathers += 1
         if self.gathered is not None:
             output.copy_(self.gathered)
 
@@ -623,6 +634,68 @@ def test_data_parallel_image_encode_matches_per_image_encode(encoder, world_size
             assert torch.equal(
                 encode(_GatherGroup(rank, world_size, gathered)), expected
             )
+
+
+class _ImageRecordingVision(nn.Module):
+    """Stands in for the vision tower; records the images it encodes by pixel value."""
+
+    def __init__(self, config, text_hidden_size):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(1))
+        self.hidden_size, self.encoded = text_hidden_size, []
+
+    def forward(self, pixels, grid):
+        self.encoded.append(int(pixels[0, 0]))
+        return pixels.new_zeros(len(pixels), self.hidden_size)
+
+
+def test_data_parallel_encoder_gets_an_above_cap_image_batch_whole(monkeypatch):
+    """Two 4K images in one prefill chunk are one data-parallel encode, one per rank."""
+    monkeypatch.setattr(mm_schedule, "_is_hip", True)
+    monkeypatch.setattr(inkling2_vision, "Inkling2VisionEncoder", _ImageRecordingVision)
+    monkeypatch.setattr(inkling2_model, "Inkling2CausalLLM", lambda *args: nn.Module())
+    config = SimpleNamespace(
+        vision_config={}, text_config=SimpleNamespace(num_layer_steps=1, hidden_size=4)
+    )
+    # 3,840 x 2,160 is a 54 x 96 grid: the planner estimates 41,472 patches for two.
+    items = [
+        MultimodalDataItem(
+            modality=Modality.IMAGE,
+            hash=i + 1,
+            feature=torch.full((5184, 1), float(i)),
+            model_specific_data={"vision_grid_thw": torch.tensor([[1, 54, 96]])},
+            offsets=[(i * 5184, (i + 1) * 5184 - 1)],
+        )
+        for i in range(2)
+    ]
+    encoded, gathers = [], []
+    for rank in range(2):
+        group = _GatherGroup(rank, world_size=2, gathered=None)
+        mm_schedule.init_mm_embedding_cache(1 << 30)
+        with (
+            get_context().override_server_args(
+                tp_size=2, mm_enable_dp_encoder=True, enable_multimodal=True
+            ),
+            get_parallel().override(
+                attn_tp_rank=rank,
+                attn_tp_group=group,
+                pp_group=SimpleNamespace(world_size=1),
+            ),
+        ):
+            model = Inkling2ForConditionalGeneration(config)
+            mm_schedule._get_chunked_prefill_embedding(
+                model.get_image_feature,
+                items,
+                [0, len(items)],
+                [0],
+                [8192],
+                [[item.offsets[0] for item in items]],
+                torch.zeros(8192, dtype=torch.long),
+            )
+        encoded.append(model.visual.encoded)
+        gathers.append(group.gathers)
+    assert encoded == [[0], [1]]
+    assert gathers == [1, 1]
 
 
 def _processor():
