@@ -2547,7 +2547,8 @@ def _lm_head_uses_mm_out_dtype(
     hidden_states: torch.Tensor, weight: torch.Tensor
 ) -> bool:
     return (
-        hidden_states.is_cuda
+        not (_is_npu or _is_cpu)
+        and hidden_states.is_cuda
         and hidden_states.dtype == weight.dtype
         and hidden_states.dtype in (torch.float16, torch.bfloat16)
     )
