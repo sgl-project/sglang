@@ -9,6 +9,7 @@ frame per field. Backend-specific legacy frames live in each backend's own
 from __future__ import annotations
 
 import logging
+import struct
 from typing import Callable, Dict, List, Optional, Type
 
 import msgspec
@@ -16,6 +17,7 @@ import msgspec
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AuxData,
     Bootstrap,
     ChunkReady,
     StagingReq,
@@ -27,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 ABORT_TAG = b"ABORT"
 ABORT_ACK_TAG = b"ABORT_ACK"
+AUX_DATA_TAG = b"AUX_DATA"
 BOOTSTRAP_TAG = b"BOOTSTRAP"
 CHUNK_READY_TAG = b"CHUNK_READY"
 STAGING_REQ_TAG = b"STAGING_REQ"
@@ -229,6 +232,20 @@ def _encode_watermark(body: Watermark) -> List[bytes]:
         _ascii(body.round),
         _ascii(body.tail),
         body.session_id.encode("ascii"),
+    ]
+
+
+# ======== AUX_DATA ========
+
+
+def encode_aux_data(aux: AuxData) -> List[bytes]:
+    return [
+        AUX_DATA_TAG,
+        _ascii(aux.room),
+        _ascii(aux.buffer_index),
+        _ascii(aux.aux_index),
+        struct.pack(">I", len(aux.data)),
+        aux.data,
     ]
 
 
