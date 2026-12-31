@@ -42,6 +42,15 @@ therefore runs the tests it edits, and a newly added test runs without waiting
 for the coverage baseline. An empty recommendation with changed test files is
 precision for those files, not skip_all.
 
+Suites outside the bucketing
+----------------------------
+``--always-full-suites`` names suites this workflow runs in full outside the
+bucketing (e.g. ``extra-a-test-npu``, the CPU job that always runs its whole
+suite). A recommended or changed file registered there is reported as run in
+full by that suite instead of "not run by this workflow". Such a file never
+creates a bucket and never changes the precision decision: the suite runs
+whether or not the recommendation mentions it.
+
 Decision model (precision vs full)
 ----------------------------------
 Precision mode has the highest priority: when --precision-mode is not 'true',
@@ -86,8 +95,9 @@ the skip-all rule below — "the baseline cannot judge this suite" is not the
 same as "no test is affected".
 
 When --github-summary points at $GITHUB_STEP_SUMMARY, a markdown section is
-appended with the recommended test cases, counts, per-suite buckets, and the
-files that matched no suite pool (not run by the bucketed a3 suites).
+appended with the recommended test cases, counts, per-suite buckets, the files
+handled by a non-bucketed always-full suite, and the files that matched no
+suite pool (not run by this workflow).
 --report-file writes the same section to a plain file (e.g. for artifact
 upload, so the report is downloadable from the run page).
 
@@ -97,6 +107,7 @@ Usage:
         --changed-files pr_changed_files.txt \
         --suites extra-b-test-1-npu-a3,extra-c-acc-test-2-npu-a3 \
         --key-path-suites extra-b-test-1-npu-a3 \
+        --always-full-suites extra-a-test-npu \
         --diffusion-suites multimodal-gen-test-1-npu-a3:1-npu,multimodal-gen-test-4-npu-a3:2-npu \
         --case-map test_case_map.json \
         --precision-mode true \
@@ -184,13 +195,23 @@ def needs_full_run(path: str) -> bool:
     return path.strip().replace("\\", "/").removeprefix("./") in _FULL_RUN_PATHS
 
 
-def collect_npu_suite_pools(suites: set) -> dict:
-    """Enumerate both blocks' registered NPU tests with one registry parse.
+def collect_npu_suite_pools(
+    suites: set, always_full_suites: set = frozenset()
+) -> tuple:
+    """Enumerate registered NPU tests with one registry parse.
 
-    Returns ``{(suite, nightly): set(repo-relative file)}``. Parsing the
-    registry once here (instead of one ``list_tests.py`` subprocess per suite
-    per block) is what lets the key-path and extra blocks be bucketed in a
-    single invocation.
+    Returns ``(pools, full_pool)``.
+
+    ``pools`` is ``{(suite, nightly): set(repo-relative file)}`` for the
+    bucketed suites. Parsing the registry once here (instead of one
+    ``list_tests.py`` subprocess per suite per block) is what lets the key-path
+    and extra blocks be bucketed in a single invocation.
+
+    ``full_pool`` maps each per-commit file of an ``--always-full-suites``
+    suite to the suite(s) owning it. Those suites run in full outside the
+    bucketing (e.g. the extra-a CPU job), so their files are reported separately
+    instead of as "not run by this workflow". Only per-commit registrations are
+    collected: the jobs invoke ``run_suite.py`` without ``--nightly``.
     """
     sys.path.insert(0, str(REPO_ROOT / "python" / "sglang" / "test" / "ci"))
     from ci_register import HWBackend, collect_tests  # noqa: E402
@@ -205,13 +226,16 @@ def collect_npu_suite_pools(suites: set) -> dict:
         if os.path.basename(f) not in ("conftest.py", "__init__.py")
     ]
     pools = {(suite, nightly): set() for suite in suites for nightly in (False, True)}
+    full_pool = {}
     for test in collect_tests(files):
         if test.backend != HWBackend.NPU or test.disabled is not None:
             continue
         suite = test.effective_suite
         if suite in suites:
             pools[(suite, test.nightly)].add(normalize_rel(test.filename))
-    return pools
+        elif suite in always_full_suites and not test.nightly:
+            full_pool.setdefault(normalize_rel(test.filename), set()).add(suite)
+    return pools, full_pool
 
 
 @dataclass
@@ -433,19 +457,23 @@ def write_github_summary(
     full_run_paths: list | None = None,
     unknown_recommended: list | None = None,
     changed_tests: list | None = None,
+    always_full_tests: list | None = None,
 ) -> None:
     """Append one markdown section covering both blocks to every target file:
 
     $GITHUB_STEP_SUMMARY and/or a plain report file. A single table (with a
     Block column) and single details blocks avoid duplicating the recommendation
     per block.
+
+    ``always_full_tests`` is ``[(file, [suite, ...])]`` for recommended or
+    changed files owned by a suite this workflow runs in full outside the
+    bucketing; they are reported separately from the files no suite runs at all.
     """
     full_run_paths = full_run_paths or []
     unknown_recommended = unknown_recommended or []
     changed_tests = changed_tests or []
+    always_full_tests = always_full_tests or []
     lines = []
-    lines.append("### NPU coverage recommendation")
-    lines.append("")
     if decision:
         lines.append(f"**Decision**: `{decision}` — {decision_reason}")
         lines.append("")
@@ -453,12 +481,19 @@ def write_github_summary(
         lines.append(
             "Precision mode **on** — each block runs only its recommended subset."
         )
-    elif skip_all_suites and not any(block["force_full"] for block in blocks):
-        lines.append("**All suites skipped**: the changes recommend no test.")
     elif skip_all_suites:
-        lines.append(
-            "**All regular suites skipped**; safety-gated diffusion suites run in full."
-        )
+        still_running = []
+        if always_full_tests:
+            still_running.append("non-bucketed")
+        if any(block["force_full"] for block in blocks):
+            still_running.append("safety-gated diffusion")
+        if still_running:
+            lines.append(
+                "**All bucketed suites skipped**: no test is recommended; the "
+                f"{' and '.join(still_running)} suites run in full."
+            )
+        else:
+            lines.append("**All suites skipped**: the changes recommend no test.")
     else:
         lines.append("Precision mode **off** — both blocks run in full.")
     lines.append("")
@@ -480,6 +515,12 @@ def write_github_summary(
         f"({len(recommended)} unique files); "
         f"not run by this workflow: {len(unknown_recommended)}."
     )
+    if always_full_tests:
+        lines.append("")
+        lines.append(
+            "Files run in full by a non-bucketed suite (recommended or "
+            f"changed): **{len(always_full_tests)}**."
+        )
     if changed_tests:
         lines.append("")
         lines.append(
@@ -494,7 +535,7 @@ def write_github_summary(
             pool = block["pool_sizes"][suite]
             if suite in block["force_full"]:
                 action = "run full suite (safety gate)"
-            elif not precision_mode:
+            elif not precision_mode and not skip_all_suites:
                 action = "run full suite"
             elif not files and not pool:
                 action = "skipped (suite registers no test)"
@@ -531,6 +572,23 @@ def write_github_summary(
         lines.extend(changed_tests)
         lines.append("```")
         lines.append("</details>")
+    if always_full_tests:
+        lines.append("")
+        lines.append(
+            f"<details><summary>Run in full by a non-bucketed suite "
+            f"({len(always_full_tests)})</summary>"
+        )
+        lines.append("")
+        lines.append("```")
+        for rel, suites in always_full_tests:
+            lines.append(f"{rel}  [{', '.join(suites)}]")
+        lines.append("```")
+        lines.append("")
+        lines.append(
+            "Recommended or changed files registered in a suite this workflow "
+            "always runs in full, so the recommendation does not narrow it."
+        )
+        lines.append("</details>")
     if unknown_recommended:
         lines.append("")
         lines.append(
@@ -542,7 +600,7 @@ def write_github_summary(
         lines.append("```")
         lines.append("")
         lines.append(
-            "Recommended but not registered in any PR suite "
+            "Recommended but not registered in any suite of this workflow "
             "(it may belong to another pipeline or be a deleted file)."
         )
         lines.append("</details>")
@@ -608,7 +666,18 @@ def main():
         "--suites",
         type=str,
         required=True,
-        help="Comma-separated suite names to bucket (e.g. extra-a-test-npu,extra-b-test-1-npu-a3)",
+        help="Comma-separated suite names to bucket "
+        "(e.g. extra-b-test-1-npu-a3,extra-c-acc-test-2-npu-a3)",
+    )
+    parser.add_argument(
+        "--always-full-suites",
+        type=str,
+        default="",
+        help="Comma-separated suites this workflow runs in full outside the "
+        "bucketing (e.g. extra-a-test-npu, the CPU job). A recommended or "
+        "changed file registered there is reported as run in full by that "
+        "suite instead of 'not run by this workflow'; it creates no bucket and "
+        "does not change the decision. Must be disjoint from --suites.",
     )
     parser.add_argument(
         "--diffusion-suites",
@@ -701,6 +770,15 @@ def main():
             "--key-path-suites must be a subset of --suites; not in --suites: "
             f"{unknown_key_path}"
         )
+    always_full_suites = [
+        s.strip() for s in args.always_full_suites.split(",") if s.strip()
+    ]
+    overlapping_full = sorted(set(always_full_suites) & set(suites))
+    if overlapping_full:
+        parser.error(
+            "--always-full-suites must be disjoint from --suites (a suite is "
+            f"either bucketed or always-full): {overlapping_full}"
+        )
     diffusion_suites = {}
     for item in args.diffusion_suites.split(","):
         item = item.strip()
@@ -710,7 +788,22 @@ def main():
         if not sep or not job or not suite:
             parser.error(f"--diffusion-suites entry must be job:suite, got {item!r}")
         diffusion_suites[job] = suite
-    pools = collect_npu_suite_pools(set(suites))
+    pools, always_full_pool = collect_npu_suite_pools(
+        set(suites), set(always_full_suites)
+    )
+    # A typo in --always-full-suites would silently downgrade its files back to
+    # "not run by this workflow"; warn like the per-suite empty-pool check does.
+    enumerated_full_suites = {
+        suite
+        for suites_of_file in always_full_pool.values()
+        for suite in suites_of_file
+    }
+    for suite in always_full_suites:
+        if suite not in enumerated_full_suites:
+            print(
+                f"::warning::Always-full suite {suite}: enumerated 0 registered "
+                "per-commit test files — check the suite name"
+            )
     # A PR that edits a registered test must run it even when the coverage
     # selector does not recommend it (a test-only change, or a newly added test
     # the baseline cannot map yet). Add every changed test file to its block's
@@ -874,11 +967,27 @@ def main():
     total_count = sum(len(b) for b in key_buckets.values()) + sum(
         len(b) for b in extra_buckets.values()
     )
-    # Recommendations no suite here contains: extra-a / CPU / nightly tests run
-    # by other pipelines, or a deleted file. None of them can be run by this
-    # workflow, and a full run would not run them either, so this is reported
-    # but never escalates to a full run.
-    unknown_recommended = sorted(recommended - all_pool)
+    # Recommended or changed files registered in a suite this workflow runs in
+    # full outside the bucketing (extra-a): they do run, just not through a
+    # bucket. Files already in a bucketed pool are left to the bucket report so
+    # the same file is never listed twice.
+    always_full_tests = [
+        (rel, sorted(always_full_pool[rel]))
+        for rel in sorted(
+            ((recommended | changed_test_files) & set(always_full_pool)) - all_pool
+        )
+    ]
+    if always_full_tests:
+        print(
+            "::notice::Test(s) run in full by a non-bucketed suite "
+            f"({', '.join(always_full_suites)}): "
+            + ", ".join(rel for rel, _ in always_full_tests)
+        )
+    # Recommendations no suite here contains: CPU / nightly tests run by other
+    # pipelines, or a deleted file. None of them can be run by this workflow,
+    # and a full run would not run them either, so this is reported but never
+    # escalates to a full run.
+    unknown_recommended = sorted(recommended - all_pool - set(always_full_pool))
     if unknown_recommended:
         print(
             "::notice::Recommended test(s) not run by any suite in this "
@@ -886,7 +995,14 @@ def main():
         )
 
     if skip_all_suites and not force_full_extra:
-        print("::notice::No test recommended — skipping all suites.")
+        if always_full_tests:
+            print(
+                "::notice::No test recommended — skipping all bucketed suites; "
+                f"{len(always_full_tests)} file(s) run in full by a "
+                "non-bucketed suite."
+            )
+        else:
+            print("::notice::No test recommended — skipping all suites.")
     precision_mode = decision == "precision"
     print(
         f"total_count={total_count} decision={decision} precision_mode={precision_mode}"
@@ -968,6 +1084,7 @@ def main():
             full_run_paths=full_run_paths,
             unknown_recommended=unknown_recommended,
             changed_tests=changed_in_pools,
+            always_full_tests=always_full_tests,
         )
 
 

@@ -1,0 +1,122 @@
+---
+title: MAGI-2 optimization
+description: Tune MAGI-2 (480B) quality gates, expert precision, Sol attention, Cache-DiT, fast loading, and memory placement across NVIDIA and AMD GPUs.
+---
+
+Use the [MAGI-2 cookbook](/cookbook/diffusion/SandAI/MAGI-2) to assemble the checkpoint and copy hardware-specific launch commands. Use this guide to isolate optimizations, interpret quality metrics without falling into the BF16-PSNR trap, and locate the live implementation. It covers the 480B single-stage `Magi2BasePipeline`; the 114B Preview and Refiner pipeline uses a separate loader and sampling loop.
+
+## Establish a reference
+
+1. Record the SGLang commit, checkpoint revision, `transformers` version (pin `5.17.0` for exact Qwen3.5-27B parity with the native implementation), GPU count, and placement. Keep the prompt, reference order, seed, frame count, and audio settings fixed.
+2. Start with BF16 dense attention and caching disabled. Use `quality="exact"` for bit-exact parity checks against SandAI's reference implementation. Use `quality="lossless"` for the fused BF16 baseline (same math, faster kernels and modality-grouped multi-ref packing). Note that on a 480B top-8 sparse MoE over 16 Euler steps, 1-ULP rounding shifts can flip occasional expert selections.
+3. Verify a 2-second clip for frame count and stereo audio first. For steady-state timing, warm up and repeat a 10-second 720p/25 fps (250 frames, 16 steps) clip, plus at least one **speaking portrait** and one **multi-reference** case before accepting a change.
+4. **Do not judge `quality="high"` by PSNR against BF16 dense alone.** Because MAGI-2 runs 16 unguided (`guidance_scale=1`) Euler steps over a 480B sparse MoE and 227k+ packed tokens, sparse attention, quantization, or caching can shift trajectories into different valid realizations with lower pixel PSNR against BF16 dense without necessarily degrading visual or audio quality. Always pair objective metrics with side-by-side human viewing and speech listening (onset, dialogue timing, lip-sync, tail continuity, and reference identity).
+5. Change one setting per A/B comparison. If a tier changes both experts and linear projections or attention format, report the combined effect explicitly.
+
+## Choose a first experiment
+
+- **Attention dominates.** Measure Steps 0–1 separately from Steps 2–15. Keep expert precision fixed when comparing attention backends.
+- **Experts dominate or BF16 weights do not fit.** Switch `SGLANG_MAGI2_BASE_TIER`, restart, and report resident weight memory separately from peak activation memory.
+- **Full denoising steps still dominate after quantization.** Toggle per-request `enable_cache_dit` (`magi2_s5` / `magi2_s4` / `magi2_s6`) on the same running server and verify speech onset and ending.
+- **Long clips or heavy references OOM.** Log output and reference token counts. Check the asymmetric audio KV budget and VAE decode peaks separately. See [long clips and references](#long-clips-and-references) for placement options.
+
+## Attention and expert precision
+
+Set `SGLANG_MAGI2_BASE_TIER` before launching the server; the loader streams and converts weights block by block at startup. Send `quality="high"` for approximate tiers.
+
+### B300 (SM103, 4× EP4)
+
+Use `SGLANG_MAGI2_BASE_TIER=fp8_experts_fast` and `SGLANG_MAGI2_SM103_EP_OVERLAP=1` on four B300s (EP4, resident `40/40`, 2-CTA Blackwell Gluon `tcgen05` FP8 MoE).
+
+*Note:* `Magi2BaseTierSpec.validate` restricts Blackwell `grouped_fp8` (`fp8_experts` / `fp8_experts_fast`) to `EP=4` (4 GPUs). On 8× B300, run BF16 dense `40/40` resident (`~146 GiB/GPU`).
+
+### B200 (SM100, 4× EP4)
+
+B200 supports the 2-CTA `tcgen05` BF16 MoE kernels and `SGLANG_MAGI2_BASE_TIER=fp8_experts_fast` with `SGLANG_MAGI2_SM103_EP_OVERLAP=1`.
+
+Because `40/40` resident FP8 uses ~143 GiB/GPU out of 192 GB, validate 2-second and 10-second T2VA/I2VA clips before extending to heavy multi-reference sequences. On 8× B200, run BF16 dense with strided layerwise offload (`32/40` resident).
+
+### H200 (SM90, 4× or 8×)
+
+Use `SGLANG_MAGI2_BASE_TIER=fp8_experts_sm90` on four or eight H200s (requires Triton with Hopper Gluon support; pairs with the CUDA fast reader for layerwise offload on 4× H200, and optional `SGLANG_MAGI2_SM90_EP_OVERLAP=1` on 8× H200).
+
+### MI355X and MI350X (CDNA4 gfx950, 4× or 8×)
+
+Set `SGLANG_USE_AITER=1` and select `--attention-backend aiter`. Both quantized profiles require `dit=resident` and use modality-split MXFP8/BF16 attention. The memory examples below refer to MI355X.
+
+**Balanced** (`fp8_mxfp8attn`) keeps attention in BF16 for steps 0–3 and for layers 0 and 39 throughout sampling. The MoE split, merge and shared expert projections stay in BF16.
+
+**Fast** (`mxfp4_fast`) uses A8W4 routed experts, FP8 dense projections in the MoE and MXFP8 video attention from the first step. Layers 0, 1, 38 and 39 retain BF16 attention. Audio and text use W4A16 expert computation with temporary dequantization buffers.
+
+#### AMD expert memory
+
+Balanced keeps a second copy of the experts in BF16 for audio and text when the loader estimates sufficient headroom. With eight MI355Xs this copy adds 108 GiB per GPU alongside the FP8 weights. With four MI355Xs the loader releases the BF16 copy and uses W8A16 for those tokens. The decision depends on device capacity and the local expert shard size.
+
+Fast packs 32 weights into 16 bytes plus one scale byte. Across 36 MoE blocks, the routed expert weights and scales alone occupy about **28.7 GiB per GPU on eight GPUs** or **57.4 GiB on four**. Replicated weights, activations and temporary buffers add to this figure. See [measured peak allocation](/cookbook/diffusion/SandAI/MAGI-2#text-to-video-with-audio) for the complete pipeline.
+
+#### Optional AMD sparse attention
+
+Leave `SGLANG_MAGI2_SOL_ATTN_BETA` unset for Balanced and Fast. For a faster option on eight MI355Xs, set it to `0.5` with `fp8_mxfp8attn` and `magi2_s7`, as in the [cookbook recipe](/cookbook/diffusion/SandAI/MAGI-2#sol-mi355x). That tier keeps the first four steps dense. The AITER sparse path requires at least 1,024 KV tokens and has format-dependent lookup table limits. CUDA Sol’s short-input and video-reference fallback rules do not apply. Applying `beta=1.0` at every step can produce visible speckles and distorted speech. Do not combine sparse attention with Fast, which has no early dense steps.
+
+## Sol attention on CUDA
+
+Use the [NVIDIA Sol recipe](/cookbook/diffusion/SandAI/MAGI-2#try-sol-on-nvidia-gpus) with `quality="high"`. The MAGI-2 adapter chunks query heads within each KV group, protects 64-token blocks containing text, audio or image anchors, and applies learned sinks using FP32 LSE. The initial dense steps and the Cache-DiT skip schedule are separate controls.
+
+For an offline comparison, reset `Magi2BaseDiT.sol_attn_stats` before each request and inspect `as_dict()` afterwards. Record `sparse_calls`, `dense_calls` and `fallback_reasons`. Keep the FP8 tier, residency and cache schedule fixed when switching between FA and Sol. CUDA `tau` and the AMD AITER setting `SGLANG_MAGI2_SOL_ATTN_BETA` are independent.
+
+## Cache-DiT
+
+Set `"enable_cache_dit": true` in `/v1/videos`. Select a 16-step schedule either **per request** via `"cache_dit_params": {"scm_preset": "<name>"}` (no server restart) or globally via `SGLANG_CACHE_DIT_SCM_PRESET` (clear custom compute/cache bins first). Step indices start at zero:
+
+| Preset | Skipped video steps (out of 16) | Asymmetric audio (`audio_never_skip`) | When to use |
+| --- | --- | --- | --- |
+| `magi2_s3` | `7, 10, 13` (3) | On by default | Set `"audio_never_skip": false` in `cache_dit_params` to avoid the asymmetric video KV cache. |
+| `magi2_s4` (`W9-S4`) | `9, 11, 13, 14` (4) | On (`16/16` audio) | Dialogue and speech-heavy clips. |
+| `magi2_w8_s4` | `8, 10, 12, 14` (4) | On (`16/16` audio) | Non-consecutive 4-skip alternative. |
+| **`magi2_s5` (`W8-S5`, default)** | **`8, 10, 11, 13, 14` (5)** | **On (`16/16` audio)** | **Default production schedule** (protects Steps 0–7 phoneme-onset window). |
+| `magi2_s6` (`fast`) | `6, 8, 10, 11, 13, 14` (6) | On (`16/16` audio) | Faster throughput for ambient / non-dialogue clips. |
+| `magi2_s7` (`magi2_ultra`) | `5, 7, 9, 10, 11, 13, 14` (7) | On (`16/16` audio) | Used by the [Sol recipe for 8× MI355X](/cookbook/diffusion/SandAI/MAGI-2#sol-mi355x). Skips early steps 5 and 7, so check speech and motion. |
+
+The asymmetric controller computes audio and text attention against cached post-RoPE video keys and values. Expert precision still follows the selected tier. With the default two leading and two trailing blocks excluded, 36 blocks cache video KV.
+
+For a single 720p text request at 25 fps, BF16 KV uses about **2.0 / 3.9 GiB per rank** at 5 / 10 seconds on eight GPUs, or **4.0 / 7.8 GiB** on four. Estimate bytes per rank as `36 × video tokens × 2 × (8 / SP) × 128 × 2` for keys and values, eight KV heads split across SP ranks, head dimension 128 and two bytes per element. Reference tokens can increase the total.
+
+Look for `Attached Magi2AsymCacheController` in the worker log. If the memory guard fires, the `MAGI-2 asymmetric Cache-DiT KV budget` warning reports the selected mode. By default the controller disables asymmetric caching when the buffer cannot fit. Set `SGLANG_MAGI2_ASYM_KV_OFFLOAD=fallback` to use CPU memory in that case or `always` to keep the cache on the CPU.
+
+## Fast loading, conditioning cache, and resident BCG
+
+- **Streaming fast loader.** The defaults enable GPU streaming (`SGLANG_MAGI2_FAST_LOAD=1`) and parallel Linux `preadv` reads (`SGLANG_MAGI2_CPU_PARALLEL_LOAD=1`). `SGLANG_MAGI2_LOAD_DIRECT_IO=auto` uses `O_DIRECT` for cold reads and buffered I/O for warm reads. Override it with `always` or `never`. `SGLANG_MAGI2_LOAD_THREADS=0` selects 8 threads for `EP >= 4` and 16 otherwise. Double-buffered prefetch overlaps storage reads with quantization. Eligible linear layers use fused exact-floor FP8 quantization. The loader converts routed MXFP4 experts in chunks with temporary FP32 buffers.
+- **Reference caching.** On a single node, `lossless` and `high` can distribute independent cache misses across ranks. The CPU cache stores reference latents for reuse. `--disable-conditioning-cache` disables reuse but still allows parallel encoding. Measure the first request separately from repeats.
+- **Resident graphs.** `prepare_step_plan()` precomputes modality metadata, RoPE and text projections. `Magi2EulerScheduler.precompute_dts()` prepares Euler deltas. Full-graph replay requires `--enable-breakable-cuda-graph`, resident weights and a non-exact request without Cache-DiT, rollout or Blackwell grouped BF16 MoE. On multi-GPU ROCm, an active SDMA pipeline takes priority over graph capture. Verify replay in the logs before attributing a speedup to graphs.
+
+## Long clips and references
+
+1. Count output and reference tokens separately. Hold resolution and frame rate fixed when comparing memory usage.
+2. For BF16 or Hopper FP8, [reduce resident DiT blocks](/cookbook/diffusion/SandAI/MAGI-2#fit-longer-clips) if weights compete with activations. Blackwell FP8 and both AMD quantized profiles require all 40 layers resident.
+3. Probe Steps 0–2, full VAE decode, and a second consecutive request. Log highest per-rank allocated/reserved VRAM, minimum free HBM, and peak host RAM.
+
+## Measurements
+
+See the [Reference, Balanced and Fast profiles](/cookbook/diffusion/SandAI/MAGI-2#text-to-video-with-audio) for speed, memory and similarity on each platform.
+
+## Find the implementation
+
+Paths below are relative to `python/sglang/multimodal_gen/`:
+
+- Checkpoint recognition — `registry.py` (`_is_magi2_base_model`).
+- Quality gates — `configs/sample/sampling_params.py` (`QUALITY_LEVELS`, `quality_allows`) and `runtime/managers/forward_context.py` (`request_allows`).
+- Tiers, validation, StepPlan & BCG — `runtime/models/dits/magi2_base.py` (`Magi2BaseTierSpec.validate`, `_MAGI2_BASE_TIERS`, `apply_tier_to_block`, `prepare_step_plan`, `bcg_step_phase`).
+- Fast streaming loader & Triton FP8 quant — `runtime/loader/component_loaders/magi2_loader.py` and `runtime/models/dits/magi2_layers.py` (`quantize_rowwise_fp8`).
+- MXFP4 W4A16 non-video bypass — `runtime/models/dits/magi2_moe.py` and `../kernels/ops/diffusion/gemm/magi2_moe_gfx950.py`.
+- Denoising, multi-ref packing & Cache-DiT presets — `runtime/pipelines_core/stages/model_specific_stages/magi2/base_denoising.py` (`_MAGI2_BASE_16STEP_PRESETS`, `_can_use_bcg`).
+- Asymmetric audio caching — `runtime/cache/magi2_cache.py` (`_Magi2AsymCacheController`). Shared buffer cleanup stays in `runtime/cache/cache_dit_integration.py`.
+
+Run the checkpoint, packed forward, reference input, head grouping and MoE checks from the repository root.
+
+```bash
+python -m pytest -q -rs \
+  python/sglang/multimodal_gen/test/unit/test_magi2_base.py \
+  python/sglang/multimodal_gen/test/unit/test_magi2_moe_kernels.py
+```
+
+For profiling traces, see [Profiling](/docs/sglang-diffusion/profiling).

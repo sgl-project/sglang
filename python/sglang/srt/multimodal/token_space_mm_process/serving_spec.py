@@ -16,14 +16,23 @@ class TokenSpaceServingSpec:
     models: tuple[str, ...] = ()
     # Media IO threads when neither --mm-io-worker-num nor SGLANG_IO_WORKERS is set.
     auto_mm_io_worker_num: int = 4
-    # Whether locally computed image positions preserve text-prefix cache sharing.
-    supports_causal_image_positions: bool = False
+    # Whether appending media leaves earlier model inputs and positions unchanged.
+    supports_causal_image_positions: bool = True
+    # Modalities whose locally derived positions support causal media KV reuse.
+    causal_media_prefix_modalities: frozenset = frozenset()
     # Device every medium of a video request preprocesses and decodes on, unless
     # mm_process_config sets video_preprocessing_device; None keeps the defaults.
     video_preprocessing_device: Optional[str] = None
+    # Set only where every served vision tower casts pixel values to the model
+    # dtype before any arithmetic, as BaseMultimodalProcessor's flag of that name.
+    pixel_values_in_model_dtype: bool = False
 
     def __init__(self, hf_config):
         self.hf_config = hf_config
+
+    def normalize_chat_messages(self, processor, messages, template_kwargs):
+        """Return native prompt order for media extraction, or defer to the template."""
+        return None
 
     def build_mm_tokens(self, processor):
         """The prompt's media markers that request validation reads, or None.
