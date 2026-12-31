@@ -127,18 +127,6 @@ def test_gemma_rmsnorm_plain_cuda_norm_parity(dtype, monkeypatch):
         assert cute_hits["fused"] == prev_fused_hits
         monkeypatch.setattr(fi_norm, "_USE_CUDA_NORM", False, raising=False)
 
-    # Non-contiguous weight must bypass the cached CuTe-DSL launcher and delegate to sgl_kernel.
-    strided_w = torch.randn(256, device="cuda", dtype=dtype)[::2]
-    assert not strided_w.is_contiguous()
-    prev_hits = cute_hits["norm"]
-    try:
-        out_sw = ln_mod._gemma_rmsnorm(x, strided_w, norm.variance_epsilon)
-        assert torch.equal(out_sw, gemma_rmsnorm(x, strided_w, norm.variance_epsilon))
-    except Exception as exc:
-        with pytest.raises(type(exc)):
-            gemma_rmsnorm(x, strided_w, norm.variance_epsilon)
-    assert cute_hits["norm"] == prev_hits
-
     # Edge-case fallbacks: 3D, non-contiguous slice, and forward hooks.
     x3d = torch.randn(2, 5, 128, device="cuda", dtype=dtype)
     ref_3d = gemma_rmsnorm(

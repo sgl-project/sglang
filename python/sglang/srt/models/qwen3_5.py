@@ -2080,8 +2080,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             parallel = get_parallel()
             exec_cfg = get_exec()
             cached = (
-                _is_cuda
-                and type(self) is Qwen3_5ForCausalLM
+                type(self) is Qwen3_5ForCausalLM
                 and not self._has_quant_config
                 and self.flashinfer_mnnvl_cutedsl_fusion is None
                 and _qwen3_5_is_dense(self.config)
@@ -2105,7 +2104,6 @@ class Qwen3_5ForCausalLM(nn.Module):
                     and type(self.layers[i].mlp) is Qwen2MoeMLP
                     and type(self.layers[i].input_layernorm) is GemmaRMSNorm
                     and type(self.layers[i].post_attention_layernorm) is GemmaRMSNorm
-                    and "forward" not in self.layers[i].__dict__
                     for i in range(self.start_layer, self.end_layer)
                 )
             )

@@ -221,49 +221,23 @@ if _is_cuda:
         return launch
 
     def _gemma_fused_add_rmsnorm(x, residual, weight, eps):
-        if x.is_cuda:
-            index = x.device.index
-            launch = _fast_gemma_fused_add_rmsnorm_by_device.get(index, _UNSET)
-            if launch is _UNSET:
-                launch = _resolve_fast_gemma_fused_add_rmsnorm(x.device)
-                _fast_gemma_fused_add_rmsnorm_by_device[index] = launch
-            if (
-                launch is not None
-                and x.dtype in _JIT_RMSNORM_DTYPES
-                and residual.device == x.device
-                and weight.device == x.device
-                and x.dim() == 2
-                and residual.dim() == 2
-                and residual.dtype == x.dtype
-                and weight.dtype == x.dtype
-                and x.numel() > 0
-                and x.is_contiguous()
-                and residual.is_contiguous()
-                and weight.is_contiguous()
-                and not torch.compiler.is_compiling()
-            ):
-                return launch(x, residual, weight, eps)
+        index = x.device.index
+        launch = _fast_gemma_fused_add_rmsnorm_by_device.get(index, _UNSET)
+        if launch is _UNSET:
+            launch = _resolve_fast_gemma_fused_add_rmsnorm(x.device)
+            _fast_gemma_fused_add_rmsnorm_by_device[index] = launch
+        if launch is not None and x.numel() > 0 and not torch.compiler.is_compiling():
+            return launch(x, residual, weight, eps)
         return gemma_fused_add_rmsnorm(x, residual, weight, eps)
 
     def _gemma_rmsnorm(x, weight, eps):
-        if x.is_cuda:
-            index = x.device.index
-            launch = _fast_gemma_rmsnorm_by_device.get(index, _UNSET)
-            if launch is _UNSET:
-                launch = _resolve_fast_gemma_rmsnorm(x.device)
-                _fast_gemma_rmsnorm_by_device[index] = launch
-            if (
-                launch is not None
-                and x.dtype in _JIT_RMSNORM_DTYPES
-                and weight.device == x.device
-                and x.dim() == 2
-                and weight.dtype == x.dtype
-                and x.numel() > 0
-                and x.is_contiguous()
-                and weight.is_contiguous()
-                and not torch.compiler.is_compiling()
-            ):
-                return launch(x, weight, eps)
+        index = x.device.index
+        launch = _fast_gemma_rmsnorm_by_device.get(index, _UNSET)
+        if launch is _UNSET:
+            launch = _resolve_fast_gemma_rmsnorm(x.device)
+            _fast_gemma_rmsnorm_by_device[index] = launch
+        if launch is not None and x.numel() > 0 and not torch.compiler.is_compiling():
+            return launch(x, weight, eps)
         return gemma_rmsnorm(x, weight, eps)
 
 else:
