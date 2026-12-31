@@ -46,6 +46,29 @@ mark_step_done() {
 # Functions
 # ---------------------------------------------------------------------------
 
+bootstrap_uv() {
+    # A stale uv only knows the managed Python builds released before it.
+    python3 -m pip install --upgrade pip uv
+    # Put that uv ahead of any older copy on PATH (runner image, standalone installer).
+    UV_BIN_DIR="$(dirname "$(python3 -c 'import uv; print(uv.find_uv_bin())')")"
+    export PATH="${UV_BIN_DIR}:${PATH}"
+    if [ -n "${GITHUB_PATH:-}" ]; then
+        mkdir -p "$(dirname "$GITHUB_PATH")" 2>/dev/null || true
+        echo "$UV_BIN_DIR" >> "$GITHUB_PATH" || true
+    fi
+    uv --version
+
+    # Managed builds ship Python.h, which Triton's runtime launcher compiles against.
+    # The download comes from github.com, which some pools reach slowly enough to time
+    # out this step, so keep the installed build unless it predates os.memfd_create
+    # (python-build-standalone before 20260718). --upgrade repoints uv's minor-version
+    # link at the latest patch; a kept venv follows it.
+    CI_PYTHON_BIN="$(uv python find "$CI_PYTHON_VER" --system --python-preference only-managed 2>/dev/null || true)"
+    if [ -z "$CI_PYTHON_BIN" ] || ! "$CI_PYTHON_BIN" -c 'import os; os.memfd_create' 2>/dev/null; then
+        uv python install --upgrade "$CI_PYTHON_VER" --python-preference only-managed
+    fi
+}
+
 configure_environment() {
     # CU_VERSION controls PyTorch index URL, FlashInfer JIT cache index, and
     # the sglang wheel index. Only CUDA 13 lanes exist; PyTorch 2.15 publishes
@@ -71,29 +94,14 @@ configure_environment() {
     USE_VENV="${USE_VENV:-0}"
     echo "USE_VENV=${USE_VENV}"
 
-    # A stale uv only knows the managed Python builds released before it.
-    python3 -m pip install --upgrade pip uv
-    # Put that uv ahead of any older copy on PATH (runner image, standalone installer).
-    UV_BIN_DIR="$(dirname "$(python3 -c 'import uv; print(uv.find_uv_bin())')")"
-    export PATH="${UV_BIN_DIR}:${PATH}"
-    if [ -n "${GITHUB_PATH:-}" ]; then
-        mkdir -p "$(dirname "$GITHUB_PATH")" 2>/dev/null || true
-        echo "$UV_BIN_DIR" >> "$GITHUB_PATH" || true
-    fi
-    uv --version
-
     # Every job installs into a uv-managed venv, whatever Python the runner image ships.
     # Keep in sync with the python-version matrix in _pr-test-rust-ext-build.yml.
     CI_PYTHON_VER="3.12"
 
-    # Managed builds ship Python.h, which Triton's runtime launcher compiles against.
-    # The download comes from github.com, which some pools reach slowly enough to time
-    # out this step, so keep the installed build unless it predates os.memfd_create
-    # (python-build-standalone before 20260718). --upgrade repoints uv's minor-version
-    # link at the latest patch; a kept venv follows it.
-    CI_PYTHON_BIN="$(uv python find "$CI_PYTHON_VER" --system --python-preference only-managed 2>/dev/null || true)"
-    if [ -z "$CI_PYTHON_BIN" ] || ! "$CI_PYTHON_BIN" -c 'import os; os.memfd_create' 2>/dev/null; then
-        uv python install --upgrade "$CI_PYTHON_VER" --python-preference only-managed
+    if [ "${SGLANG_CI_EPHEMERAL:-0}" = 1 ] && ephemeral_image_matches; then
+        REUSE_IMAGE=1
+    else
+        bootstrap_uv
     fi
 
     UV_VENV_COMPLETE_MARKER=""
@@ -142,6 +150,36 @@ configure_environment() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
+# A host whose GPU driver has wedged makes nvidia-smi block forever, sometimes
+# unkillably, and the job then dies at the step timeout with no clue why
+# (#58029, #60109). Poll it against a deadline instead of waiting on it, and
+# fail fast with a message that names the runner. Prints nothing when
+# nvidia-smi is absent, and ignores its exit status, as the callers expect.
+# Call it inside $(...): it turns off xtrace for the shell it runs in.
+query_nvidia_smi() {
+    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    local limit=${NVIDIA_SMI_TIMEOUT_S:-60} out pid waited=0
+    out=$(mktemp)
+    # Redirect to a file, not a pipe: a caller's $(...) would otherwise wait
+    # for a hung nvidia-smi to close its stdout.
+    nvidia-smi "$@" >"$out" 2>/dev/null &
+    pid=$!
+    { set +x; } 2>/dev/null
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$((limit * 10))" ]; then
+            kill -9 "$pid" 2>/dev/null || true
+            rm -f "$out"
+            echo "::error::Unhealthy runner ${RUNNER_NAME:-$(hostname)}: 'nvidia-smi $*' did not respond within ${limit}s. The GPU driver on this host is likely wedged; ask the CI admins to drain it." >&2
+            return 1
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    wait "$pid" || true
+    cat "$out"
+    rm -f "$out"
+}
+
 detect_host() {
     ARCH=$(uname -m)
     echo "Detected architecture: ${ARCH}"
@@ -151,15 +189,15 @@ detect_host() {
         echo "IS_BLACKWELL=${IS_BLACKWELL} (manually set via environment)"
     else
         IS_BLACKWELL=0
-        if command -v nvidia-smi >/dev/null 2>&1; then
-            while IFS= read -r cap; do
-                major="${cap%%.*}"
-                if [ "${major:-0}" -ge 10 ] 2>/dev/null; then
-                    IS_BLACKWELL=1
-                    break
-                fi
-            done <<< "$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null || true)"
-        fi
+        local caps
+        caps=$(query_nvidia_smi --query-gpu=compute_cap --format=csv,noheader)
+        while IFS= read -r cap; do
+            major="${cap%%.*}"
+            if [ "${major:-0}" -ge 10 ] 2>/dev/null; then
+                IS_BLACKWELL=1
+                break
+            fi
+        done <<< "$caps"
         echo "IS_BLACKWELL=${IS_BLACKWELL} (auto-detected via nvidia-smi)"
     fi
 
@@ -283,13 +321,9 @@ install_gdrcopy() {
         case "$INSTALL_GDRCOPY" in 1 | true | yes) install=1 ;; esac
         echo "INSTALL_GDRCOPY=${INSTALL_GDRCOPY} (manually set via environment)"
     else
-        local gpu_count=0
-        if command -v nvidia-smi >/dev/null 2>&1; then
-            gpu_count=$(
-                (nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || true) |
-                    awk 'NF {count++} END {print count + 0}'
-            )
-        fi
+        local gpus gpu_count
+        gpus=$(query_nvidia_smi --query-gpu=name --format=csv,noheader)
+        gpu_count=$(awk 'NF {count++} END {print count + 0}' <<< "$gpus")
         echo "${gpu_count}-GPU runner"
         if [ "${gpu_count}" -ge 4 ]; then
             install=1
@@ -475,15 +509,19 @@ release_cargo_cache_lock() {
     fi
 }
 
-setup_pip_toolchain() {
-    # The bootstrap upgrade hit system pip; this upgrades the venv's own.
-    python3 -m pip install --upgrade pip
-
+configure_uv_pip() {
     export UV_LINK_MODE=copy
     PIP_CMD="uv pip"
     PIP_INSTALL_SUFFIX="--index-strategy unsafe-best-match"
     PIP_UNINSTALL_CMD="uv pip uninstall"
     PIP_UNINSTALL_SUFFIX=""
+}
+
+setup_pip_toolchain() {
+    # The bootstrap upgrade hit system pip; this upgrades the venv's own.
+    python3 -m pip install --upgrade pip
+
+    configure_uv_pip
 
     # Remove both the legacy source distribution and the SGLang wheel before
     # resolving the pyproject pin. They own the same deep_ep module files, so
@@ -508,6 +546,8 @@ remove_stale_cuda12_nvidia_wheels() {
     for spec in "${INSTALLED_NVIDIA_WHEELS[@]}"; do
         package_name="${spec%%==*}"
         case "$package_name" in
+            # nvidia-cutlass-dsl[cu13] requires both runtimes in separate cu12/ and cu13/ directories.
+            nvidia-cutlass-dsl-libs-cu12) continue ;;
             *-cu12) STALE_CUDA12_NVIDIA_WHEELS+=("$package_name") ;;
             *) NVIDIA_WHEELS_TO_RESTORE+=("$spec") ;;
         esac
@@ -682,7 +722,7 @@ require_prebuilt_rust_exts() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
-install_sglang() {
+install_checkout() {
     EXTRAS="dev,runai,tracing"
     if [ -n "$OPTIONAL_DEPS" ]; then
         EXTRAS="dev,runai,tracing,${OPTIONAL_DEPS}"
@@ -700,7 +740,11 @@ install_sglang() {
     # The extra index keeps the cu134 torch build in scope for pip, which
     # ignores the pyproject's [tool.uv.sources] entry for torch.
     UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX \
-        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}"
+        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}" "$@"
+}
+
+install_sglang() {
+    install_checkout
 
     # Defensive: some runners ended up with nvidia-cusparselt-cu13 metadata
     # present but libcusparseLt.so.0 missing on disk, breaking any torch import.
@@ -843,6 +887,24 @@ stabilize_flashinfer_jit_paths() {
         return
     fi
 
+    FI_DATA=$(python3 -c "import flashinfer, os; print(os.path.join(os.path.dirname(flashinfer.__file__), 'data'))")
+    TVM_INC=$(python3 -c "import tvm_ffi, os; print(os.path.join(os.path.dirname(tvm_ffi.__file__), 'include'))")
+
+    # Jobs on one host can run different FlashInfer or tvm-ffi versions at once
+    # (e.g. a bump PR next to main), so each pair of versions gets its own
+    # directory. It is built in a staging directory and published with an
+    # atomic rename; once published, files are only ever added to it, since
+    # other jobs may be compiling against it.
+    FI_VERSION="${FLASHINFER_PYTHON_REQUIRED}"
+    TVM_FFI_VERSION=$(python3 -c "from importlib.metadata import version; print(version('apache-tvm-ffi'))")
+    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src-${FI_VERSION}-tvm-ffi-${TVM_FFI_VERSION}"
+
+    # Runner containers share CI_CACHE_DIR: one job at a time cleans, checks,
+    # repairs, publishes and prunes the shared FlashInfer directories.
+    mkdir -p "${CI_CACHE_DIR}/sglang-ci" "${CI_CACHE_DIR}/flashinfer"
+    exec 7>"${CI_CACHE_DIR}/sglang-ci/flashinfer-stable-src.lock"
+    flock --exclusive 7
+
     # Clear stale cached_ops (keep valid compiled kernels)
     if [ -d "${CI_CACHE_DIR}/flashinfer" ]; then
         STALE_COUNT=0
@@ -859,63 +921,60 @@ stabilize_flashinfer_jit_paths() {
     fi
 
     # Copy source files to stable path and symlink venv copies there
-    FI_DATA=$(python3 -c "import flashinfer, os; print(os.path.join(os.path.dirname(flashinfer.__file__), 'data'))")
-    TVM_INC=$(python3 -c "import tvm_ffi, os; print(os.path.join(os.path.dirname(tvm_ffi.__file__), 'include'))")
-
-    # Jobs on one host can run different FlashInfer or tvm-ffi versions at once
-    # (e.g. a bump PR next to main), so each pair of versions gets its own
-    # directory. It is built in a staging directory and published with an
-    # atomic rename, and is never rewritten in place while other jobs may be
-    # compiling against it.
-    FI_VERSION="${FLASHINFER_PYTHON_REQUIRED}"
-    TVM_FFI_VERSION=$(python3 -c "from importlib.metadata import version; print(version('apache-tvm-ffi'))")
-    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src-${FI_VERSION}-tvm-ffi-${TVM_FFI_VERSION}"
-    STABLE_CACHE_STATE=ok
     if [ ! -e "$STABLE_FI_DIR" ]; then
-        STABLE_CACHE_STATE=missing
-    elif [ ! -d "$STABLE_FI_DIR/tvm-ffi-include" ]; then
-        STABLE_CACHE_STATE=incomplete
-    else
-        # A same-version cache can still be incomplete (e.g. a runner lost a
-        # packaged file); accepting it would delete the freshly installed
-        # tree below and replace it with the broken cache. Require every
-        # file of the fresh install to exist in the cache, otherwise fall
-        # through and rebuild the cache from the fresh install.
-        while IFS= read -r rel_file; do
-            if [ ! -e "$STABLE_FI_DIR/flashinfer-data/$rel_file" ]; then
-                echo "Stable flashinfer source cache is missing packaged file: $rel_file"
-                STABLE_CACHE_STATE=incomplete
-                break
-            fi
-        done < <(cd "$FI_DATA" && find . \( -type f -o -type l \) | sed 's|^\./||')
-    fi
-    if [ "$STABLE_CACHE_STATE" != "ok" ]; then
-        mkdir -p "${CI_CACHE_DIR}/flashinfer"
         STAGING_DIR=$(mktemp -d "${STABLE_FI_DIR}.tmp.XXXXXX")
         cp -a "$FI_DATA" "$STAGING_DIR/flashinfer-data"
         cp -a "$TVM_INC" "$STAGING_DIR/tvm-ffi-include"
-        if [ "$STABLE_CACHE_STATE" = "incomplete" ]; then
-            # Move the broken copy aside so the rename below can replace it.
-            mv -T "$STABLE_FI_DIR" "${STAGING_DIR}.old" || true
-        fi
         if mv -T "$STAGING_DIR" "$STABLE_FI_DIR"; then
             echo "Published flashinfer source files to stable path: $STABLE_FI_DIR"
         elif [ -d "$STABLE_FI_DIR/flashinfer-data" ]; then
+            # Reached only when a job on an older copy of this script (no lock)
+            # published at the same time.
             echo "Another job published $STABLE_FI_DIR first; using its copy"
             rm -rf "$STAGING_DIR"
         else
             echo "Failed to publish $STABLE_FI_DIR" >&2
             exit 1
         fi
-        rm -rf "${STAGING_DIR}.old"
     else
-        echo "Stable flashinfer source path up to date: $STABLE_FI_DIR"
+        # repair missing files in both trees without replacing any active reader's files
+        local source_dir cache_dir rel_file dst repaired=0
+        for source_dir in "$FI_DATA" "$TVM_INC"; do
+            if [ "$source_dir" = "$FI_DATA" ]; then
+                cache_dir="$STABLE_FI_DIR/flashinfer-data"
+            else
+                cache_dir="$STABLE_FI_DIR/tvm-ffi-include"
+            fi
+            if [ ! -d "$cache_dir" ]; then
+                STAGING_DIR=$(mktemp -d "${STABLE_FI_DIR}.tmp.XXXXXX")
+                cp -a "$source_dir/." "$STAGING_DIR"
+                mv -T "$STAGING_DIR" "$cache_dir"
+                repaired=1
+                continue
+            fi
+            while IFS= read -r -d '' rel_file; do
+                dst="$cache_dir/$rel_file"
+                if [ ! -e "$dst" ]; then
+                    mkdir -p "$(dirname "$dst")"
+                    cp -a "$source_dir/$rel_file" "$dst.tmp.$$"
+                    mv -f "$dst.tmp.$$" "$dst"
+                    repaired=1
+                fi
+            done < <(cd "$source_dir" && find . \( -type f -o -type l \) -print0)
+        done
+        if [ "$repaired" = 1 ]; then
+            echo "Restored missing flashinfer source files in stable path: $STABLE_FI_DIR"
+        else
+            echo "Stable flashinfer source path up to date: $STABLE_FI_DIR"
+        fi
     fi
 
     # Each copy is about 0.5 GB: mark this version as used, and drop versions
     # (and staging leftovers of killed jobs) that no job has used in 3 days.
     touch "$STABLE_FI_DIR"
     find "${CI_CACHE_DIR}/flashinfer" -maxdepth 1 -name '_stable_src-*' -mmin +4320 -exec rm -rf {} + || true
+    flock --unlock 7
+    exec 7>&-
 
     rm -rf "$FI_DATA"
     ln -s "$STABLE_FI_DIR/flashinfer-data" "$FI_DATA"
@@ -1012,11 +1071,11 @@ install_msa() {
         touch "${msa_dir}/.complete"
     fi
     $PIP_CMD install --no-deps -e "$msa_dir" $PIP_INSTALL_SUFFIX
-    if [ -f "${msa_dir}/integrations/sglang/pyproject.toml" ]; then
-        $PIP_CMD install --no-deps -e "${msa_dir}/integrations/sglang" $PIP_INSTALL_SUFFIX
-    fi
     flock --unlock 8
     exec 8>&-
+    # MSA no longer ships an SGLang plugin. Blackwell runners keep their venv across
+    # jobs, so remove the one an older MSA_COMMIT installed.
+    $PIP_UNINSTALL_CMD sglang-msa-mono $PIP_UNINSTALL_SUFFIX || true
     python3 -c "import inference, msa_v1; print(f'MSA {inference.__file__}')"
 
     mark_step_done "${FUNCNAME[0]}"
@@ -1147,8 +1206,20 @@ main() {
     if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
         python3 "${SCRIPT_DIR}/rootless_runtime_contract.py" environment
     fi
-    configure_environment "$@"
+    if [ "${SGLANG_CI_EPHEMERAL:-0}" = 1 ]; then
+        source "${SCRIPT_DIR}/ci_install_ephemeral.sh"
+    fi
+    REUSE_IMAGE=0
     detect_host
+    configure_environment "$@"
+    if [ "$REUSE_IMAGE" = 1 ]; then
+        require_prebuilt_rust_exts
+        if [ "${SGLANG_BUILD_RUST_EXTS:-}" = none ]; then
+            install_ephemeral_checkout
+            touch "$UV_VENV_COMPLETE_MARKER"
+            return
+        fi
+    fi
     if [ "${SGLANG_CI_ROOTLESS:-0}" != "1" ]; then
         kill_existing_processes
         cleanup_stale_shm

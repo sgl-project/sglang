@@ -530,6 +530,8 @@ fn completion_choice(
         });
     (
         Choice {
+            prompt_token_ids: None,
+            token_ids: None,
             text,
             index: u32::try_from(index).unwrap_or(u32::MAX),
             logprobs: want_logprobs
@@ -635,6 +637,7 @@ pub(super) fn completion_event_stream(
         while let Some((index, event)) = events.next().await {
             let output = match event {
                 CoreEvent::Delta(output) | CoreEvent::Finished(output) => output,
+                CoreEvent::PrefillStarted => continue,
                 CoreEvent::Failed(error) => {
                     yield error_payload(error.http_status(), error.to_string()).to_string();
                     continue;
@@ -906,6 +909,8 @@ mod tests {
             CreateCompletionResponse {
                 id: "cmpl-test".into(),
                 choices: vec![Choice {
+                    prompt_token_ids: None,
+                    token_ids: None,
                     text: "x".into(),
                     index: 0,
                     logprobs: Some(logprobs),
