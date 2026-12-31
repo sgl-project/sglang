@@ -3,20 +3,20 @@
 // Multi-step speculative HiSparse cache-management kernels.
 // DSv4 cache transfer remains in hisparse.cuh.
 
+#include <sgl_kernel/once.h>    // host::init_once
 #include <sgl_kernel/tensor.h>  // TensorMatcher and symbolic tensor validation
-#include <sgl_kernel/utils.h>   // RuntimeCheck and host utilities
+#include <sgl_kernel/utils.h>   // CHECK_HOST and host utilities
 
-#include <sgl_kernel/utils.cuh>  // LaunchKernel and PDL helpers
+#include <sgl_kernel/runtime.cuh>  // get_device_accessible_ptr
+#include <sgl_kernel/utils.cuh>    // LaunchKernel and PDL helpers
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/optional.h>
 
+#include <algorithm>
 #include <stddef.h>
 #include <stdint.h>
-#ifndef USE_ROCM
-#include <atomic>
-#include <mutex>
-#endif
 
 namespace sglang {
 
@@ -1437,49 +1437,28 @@ struct SpecCommitOverlap {
   cudaStream_t stream = nullptr;
   cudaEvent_t ready = nullptr;
   cudaEvent_t done = nullptr;
-  std::atomic<bool> initialized{false};
 };
 
 inline SpecCommitOverlap* spec_commit_overlap(int device) {
-  static SpecCommitOverlap slots[16];
-  static std::mutex init_mutex;
-  if (device < 0 || device >= 16) {
-    return nullptr;
-  }
-  SpecCommitOverlap* slot = &slots[device];
-  if (slot->initialized.load(std::memory_order_acquire)) {
+  return &host::init_once(device, [] {
+    SpecCommitOverlap slot{};
+    auto cleanup = [&]() {
+      if (slot.done != nullptr) cudaEventDestroy(slot.done);
+      if (slot.ready != nullptr) cudaEventDestroy(slot.ready);
+      if (slot.stream != nullptr) cudaStreamDestroy(slot.stream);
+    };
+    auto create_checked = [&](cudaError_t err) {
+      if (err != cudaSuccess) {
+        cleanup();
+        CHECK_CUDA(err);
+      }
+    };
+    // Supported runtimes bind the execution thread to the tensor's GPU.
+    create_checked(cudaStreamCreateWithFlags(&slot.stream, cudaStreamNonBlocking));
+    create_checked(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming));
+    create_checked(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming));
     return slot;
-  }
-  std::lock_guard<std::mutex> lock(init_mutex);
-  if (slot->initialized.load(std::memory_order_relaxed)) {
-    return slot;
-  }
-  int prev_device = -1;
-  const bool switched = (cudaGetDevice(&prev_device) == cudaSuccess && prev_device != device);
-  if (switched && cudaSetDevice(device) != cudaSuccess) {
-    return nullptr;
-  }
-  cudaStream_t s = nullptr;
-  cudaEvent_t r = nullptr;
-  cudaEvent_t d = nullptr;
-  const bool ok = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess &&
-                  cudaEventCreateWithFlags(&r, cudaEventDisableTiming) == cudaSuccess &&
-                  cudaEventCreateWithFlags(&d, cudaEventDisableTiming) == cudaSuccess;
-  if (!ok) {
-    if (d != nullptr) cudaEventDestroy(d);
-    if (r != nullptr) cudaEventDestroy(r);
-    if (s != nullptr) cudaStreamDestroy(s);
-    if (switched) cudaSetDevice(prev_device);
-    return nullptr;
-  }
-  if (switched) {
-    cudaSetDevice(prev_device);
-  }
-  slot->stream = s;
-  slot->ready = r;
-  slot->done = d;
-  slot->initialized.store(true, std::memory_order_release);
-  return slot;
+  });
 }
 #endif
 
@@ -1504,7 +1483,7 @@ void load_cache_to_device_buffer_spec(
     tvm::ffi::TensorView device_buffer_tokens,
     tvm::ffi::TensorView host_cache_locs,
     tvm::ffi::TensorView device_buffer_locs,
-    tvm::ffi::TensorView host_cache_k,
+    tvm::ffi::Optional<tvm::ffi::TensorView> host_cache_k,
     tvm::ffi::TensorView device_buffer_k,
     tvm::ffi::TensorView top_k_device_locs,
     tvm::ffi::TensorView req_pool_indices,
@@ -1515,84 +1494,229 @@ void load_cache_to_device_buffer_spec(
     tvm::ffi::TensorView scratch_state,
     tvm::ffi::TensorView num_real_reqs,
     int64_t page_size,
-    tvm::ffi::TensorView miss_src_out,
-    tvm::ffi::TensorView miss_dst_out,
-    tvm::ffi::TensorView miss_count_out,
-    tvm::ffi::TensorView device_locs,
-    tvm::ffi::TensorView host_binding,
+    tvm::ffi::Optional<tvm::ffi::TensorView> miss_src_out,
+    tvm::ffi::Optional<tvm::ffi::TensorView> miss_dst_out,
+    tvm::ffi::Optional<tvm::ffi::TensorView> miss_count_out,
+    tvm::ffi::Optional<tvm::ffi::TensorView> device_locs,
+    tvm::ffi::Optional<tvm::ffi::TensorView> host_binding,
     tvm::ffi::TensorView copy_workspace) {
   using namespace host;
 
-  static_assert(NUM_STEPS >= 1 && NUM_STEPS <= 8, "HiSparse speculative swap requires 1-8 steps.");
+  static_assert(
+      (NUM_STEPS >= 2 && NUM_STEPS <= 8) || (NUM_STEPS == 1 && PassThroughDeviceLocs),
+      "HiSparse speculative swap requires 2-8 steps, or 1 step with PassThroughDeviceLocs.");
   static_assert(NUM_TOP_K >= 1024, "HiSparse speculative swap requires top_k >= 1024.");
   static_assert(NUM_STEPS * NUM_TOP_K <= 16384, "HiSparse speculative swap supports at most 16384 occurrences.");
   static_assert(
       WORKSPACE_CAPACITY >= NUM_STEPS * NUM_TOP_K && WORKSPACE_CAPACITY <= 16384,
       "HiSparse speculative metadata must cover every occurrence and fit the compact hash index.");
+  static_assert(
+      ITEM_SIZE_BYTES > 0 && ITEM_SIZE_BYTES % 8 == 0,
+      "HiSparse speculative swap requires positive 8-byte-aligned item_size_bytes.");
+#ifndef USE_ROCM
+  static_assert(
+      ITEM_SIZE_BYTES == 8 || ITEM_SIZE_BYTES % 16 == 0,
+      "CUDA HiSparse speculative swap requires 8-byte or 16-byte-multiple item_size_bytes.");
+#endif
 
-  const auto* device_locs_ptr = PassThroughDeviceLocs ? static_cast<const int32_t*>(device_locs.data_ptr()) : nullptr;
-  const int64_t device_locs_stride = PassThroughDeviceLocs ? device_locs.strides()[0] : 0;
-  const auto* host_binding_ptr = LateBoundHostBase ? static_cast<const int64_t*>(host_binding.data_ptr()) : nullptr;
-  const int64_t bs = top_k_tokens.shape()[0];
   constexpr int64_t total_occurrences = NUM_STEPS * NUM_TOP_K;
-  RuntimeCheck(top_k_tokens.ndim() == 3, "speculative top_k_tokens must have shape [batch, steps, top_k].");
-  RuntimeCheck(top_k_device_locs.ndim() == 3, "speculative output must have shape [batch, steps, top_k].");
-  RuntimeCheck(top_k_tokens.shape()[1] == NUM_STEPS, "top_k_tokens step dimension mismatch.");
-  RuntimeCheck(top_k_tokens.shape()[2] == NUM_TOP_K, "top_k_tokens top-k dimension mismatch.");
-  RuntimeCheck(
-      cache_index.ndim() == 3 && cache_index.shape()[1] == 2,
-      "speculative cache_index must have shape [num_requests, 2, hash_size].");
-  const int64_t ring_hash_size = cache_index.shape()[2];
-  RuntimeCheck(
-      ring_hash_size > 0 && (ring_hash_size & (ring_hash_size - 1)) == 0, "ring hash capacity must be a power of two.");
-  RuntimeCheck(
-      scratch_locs.ndim() == 2 && scratch_locs.shape()[1] > 0,
-      "speculative scratch_locs must have shape [num_requests, scratch_capacity].");
-  const int64_t num_request_slots = scratch_locs.shape()[0];
-  RuntimeCheck(
-      cache_index.shape()[0] >= num_request_slots,
-      "speculative cache_index request capacity is smaller than scratch_locs.");
-  RuntimeCheck(
-      cache_policy.ndim() == 2 && cache_policy.shape()[0] >= num_request_slots + 1 &&
-          cache_policy.shape()[1] >= HOT_BUFFER_SIZE,
-      "speculative cache_policy must contain one CLOCK control row and one reference-epoch row per request.");
-  RuntimeCheck(
-      scratch_state.ndim() == 2 && scratch_state.shape()[0] >= num_request_slots + 1 &&
-          scratch_state.shape()[1] >= 4 * num_request_slots && scratch_state.shape()[1] >= 5 * WORKSPACE_CAPACITY,
-      "speculative scratch_state must contain one counter row and one miss-metadata row per request.");
-  RuntimeCheck(scratch_state.strides()[0] % 2 == 0, "speculative scratch metadata stride must be 64-bit aligned.");
+  constexpr uintptr_t kItemAlign = (ITEM_SIZE_BYTES % 16 == 0) ? 16u : 8u;
 
-  const int64_t host_stride = host_cache_locs.shape()[1];
-  RuntimeCheck(
-      host_stride <= PackedRingEntry<HOT_BUFFER_SIZE>::TOKEN_CAPACITY,
-      "speculative packed ring metadata supports sequence lengths up to ",
-      PackedRingEntry<HOT_BUFFER_SIZE>::TOKEN_CAPACITY,
-      ", got ",
-      host_stride);
-  const int64_t buffer_stride_0 = device_buffer_tokens.strides()[0];
-  const int64_t top_k_tokens_stride = top_k_tokens.strides()[0];
-  const int64_t top_k_device_locs_stride = top_k_device_locs.strides()[0];
-  const int64_t cache_index_stride_0 = cache_index.strides()[0];
-  const int64_t cache_index_stride_1 = cache_index.strides()[1];
-  const int64_t cache_policy_stride_0 = cache_policy.strides()[0];
-  const int64_t scratch_stride_0 = scratch_locs.strides()[0];
-  const int64_t scratch_state_stride_0 = scratch_state.strides()[0];
-  int64_t* const miss_src_ptr = RecordMissPlan ? static_cast<int64_t*>(miss_src_out.data_ptr()) : nullptr;
-  int32_t* const miss_dst_ptr = RecordMissPlan ? static_cast<int32_t*>(miss_dst_out.data_ptr()) : nullptr;
-  int32_t* const miss_count_ptr = RecordMissPlan ? static_cast<int32_t*>(miss_count_out.data_ptr()) : nullptr;
-  const int64_t plan_stride = RecordMissPlan ? miss_src_out.strides()[0] : 0;
-  if constexpr (RecordMissPlan) {
-    RuntimeCheck(
-        miss_src_out.ndim() == 2 && miss_src_out.shape()[0] >= bs && miss_src_out.shape()[1] >= total_occurrences,
-        "speculative miss_src must have shape [batch, >= steps * top_k].");
-    RuntimeCheck(
-        miss_dst_out.ndim() == 2 && miss_dst_out.shape()[0] >= bs && miss_dst_out.shape()[1] >= total_occurrences,
-        "speculative miss_dst must have shape [batch, >= steps * top_k].");
-    RuntimeCheck(
-        miss_count_out.ndim() == 1 && miss_count_out.shape()[0] >= bs,
-        "speculative miss_count must have shape [batch].");
-    RuntimeCheck(miss_dst_out.strides()[0] == plan_stride, "speculative miss_src/miss_dst row strides differ.");
+  auto cuda_device = SymbolicDevice{};
+  cuda_device.set_options<kDLGPU>();
+
+  auto bs_sym = SymbolicSize{"batch_size"};
+  TensorMatcher({bs_sym, NUM_STEPS, NUM_TOP_K})  //
+      .with_strides({-1, NUM_TOP_K, 1})
+      .with_dtype<int32_t>()
+      .with_device(cuda_device)
+      .verify(top_k_tokens);
+  TensorMatcher({bs_sym, NUM_STEPS, NUM_TOP_K})  //
+      .with_strides({-1, NUM_TOP_K, 1})
+      .with_dtype<int32_t>()
+      .with_device(cuda_device)
+      .verify(top_k_device_locs);
+  const auto bs = bs_sym.unwrap();
+  const auto top_k_tokens_stride = top_k_tokens.stride(0);
+  const auto top_k_device_locs_stride = top_k_device_locs.stride(0);
+
+  TensorMatcher({bs_sym})  //
+      .with_dtype<int64_t>()
+      .with_device(cuda_device)
+      .verify(req_pool_indices);
+  TensorMatcher({bs * NUM_STEPS})  //
+      .with_dtype<int32_t>()
+      .with_device(cuda_device)
+      .verify(seq_lens);
+  TensorMatcher({1})  //
+      .with_dtype<int32_t>()
+      .with_device(cuda_device)
+      .verify(num_real_reqs);
+
+  TensorMatcher({-1, -1})  //
+      .with_dtype<int32_t>()
+      .with_device(cuda_device)
+      .verify(scratch_locs);
+  const auto num_request_slots = scratch_locs.size(0);
+  const auto scratch_capacity = scratch_locs.size(1);
+  CHECK_HOST(num_request_slots > 0 && scratch_capacity > 0) << num_request_slots << ' ' << scratch_capacity;
+
+  auto buf_reqs = SymbolicSize{"device_buffer_reqs"};
+  auto buf_cols = SymbolicSize{"device_buffer_cols"};
+  auto buffer_stride_0_sym = SymbolicSize{"buffer_stride_0"};
+  TensorMatcher({buf_reqs, buf_cols})  //
+      .with_strides({buffer_stride_0_sym, 1})
+      .with_dtype<int32_t>()
+      .with_device(cuda_device)
+      .verify(device_buffer_tokens)
+      .verify(device_buffer_locs);
+  const auto buffer_stride_0 = buffer_stride_0_sym.unwrap();
+  CHECK_HOST(page_size >= 0) << page_size;
+  CHECK_HOST(buf_reqs.unwrap() >= num_request_slots) << buf_reqs.unwrap() << ' ' << num_request_slots;
+  CHECK_HOST(buf_cols.unwrap() >= HOT_BUFFER_SIZE + page_size) << buf_cols.unwrap() << ' ' << page_size;
+  if constexpr (!PassThroughDeviceLocs) {
+    if (page_size == 4) {
+      CHECK_HOST(HOT_BUFFER_SIZE % 4 == 0) << HOT_BUFFER_SIZE;
+      TensorMatcher({-1, -1})  //
+          .with_strides({-1, 1})
+          .ensure_alignment(16)
+          .verify(device_buffer_tokens);
+    }
   }
+
+  auto host_reqs = SymbolicSize{"host_cache_locs_reqs"};
+  auto host_stride_sym = SymbolicSize{"host_stride"};
+  TensorMatcher({host_reqs, host_stride_sym})  //
+      .with_dtype<int64_t>()
+      .with_device(cuda_device)
+      .verify(host_cache_locs);
+  const auto host_stride = host_stride_sym.unwrap();
+  CHECK_HOST(host_reqs.unwrap() >= num_request_slots) << host_reqs.unwrap() << ' ' << num_request_slots;
+  CHECK_HOST(host_stride <= PackedRingEntry<HOT_BUFFER_SIZE>::TOKEN_CAPACITY) << host_stride;
+
+  TensorMatcher({-1, 2, -1})  //
+      .with_strides({-1, -1, 1})
+      .with_dtype<int64_t>()
+      .with_device(cuda_device)
+      .verify(cache_index);
+  const auto ring_hash_size = cache_index.size(2);
+  const auto cache_index_stride_0 = cache_index.stride(0);
+  const auto cache_index_stride_1 = cache_index.stride(1);
+  CHECK_HOST(cache_index.size(0) >= num_request_slots) << cache_index.size(0) << ' ' << num_request_slots;
+  CHECK_HOST(ring_hash_size > 0 && is_pow2<uint64_t>(ring_hash_size)) << ring_hash_size;
+
+  TensorMatcher({-1, -1})  //
+      .with_strides({-1, 1})
+      .with_dtype<int32_t>()
+      .with_device(cuda_device)
+      .verify(cache_policy);
+  const auto cache_policy_stride_0 = cache_policy.stride(0);
+  CHECK_HOST(cache_policy.size(0) >= num_request_slots + 1) << cache_policy.size(0) << ' ' << num_request_slots;
+  CHECK_HOST(cache_policy.size(1) >= std::max<int64_t>(HOT_BUFFER_SIZE, num_request_slots)) << cache_policy.size(1);
+
+  TensorMatcher({-1, -1})  //
+      .with_strides({-1, 1})
+      .with_dtype<int32_t>()
+      .with_device(cuda_device)
+      .ensure_alignment(8)
+      .verify(scratch_state);
+  const auto scratch_state_stride_0 = scratch_state.stride(0);
+  const auto min_scratch_cols = std::max<int64_t>(4 * num_request_slots, 5 * WORKSPACE_CAPACITY);
+  CHECK_HOST(scratch_state.size(0) >= num_request_slots + 1) << scratch_state.size(0) << ' ' << num_request_slots;
+  CHECK_HOST(scratch_state.size(1) >= min_scratch_cols) << scratch_state.size(1) << ' ' << min_scratch_cols;
+
+  const auto device = cuda_device.unwrap();
+
+  auto validate_kv_rows = [](const tvm::ffi::TensorView& kv, const char* name) {
+    CHECK_HOST(kv.ndim() >= 1 && kv.is_contiguous()) << name;
+    auto row_bytes = static_cast<int64_t>(dtype_bytes(kv.dtype()));
+    for (int i = 1; i < kv.ndim(); ++i)
+      row_bytes *= kv.size(i);
+    CHECK_HOST(row_bytes == ITEM_SIZE_BYTES) << name << ' ' << row_bytes;
+    CHECK_HOST(reinterpret_cast<uintptr_t>(kv.data_ptr()) % kItemAlign == 0) << name;
+  };
+
+  CHECK_HOST(device_buffer_k.device() == device);
+  validate_kv_rows(device_buffer_k, "device_buffer");
+
+  const void* host_cache_k_ptr = nullptr;
+  const int64_t* host_binding_ptr = nullptr;
+  if constexpr (LateBoundHostBase) {
+    CHECK_HOST(host_binding.has_value());
+    const auto view = host_binding.value();
+    TensorMatcher({2})  //
+        .with_dtype<int64_t>()
+        .with_device(cuda_device)
+        .verify(view);
+    host_binding_ptr = static_cast<const int64_t*>(view.data_ptr());
+  } else {
+    CHECK_HOST(host_cache_k.has_value());
+    const auto view = host_cache_k.value();
+    const auto host_dev = view.device().device_type;
+    CHECK_HOST(host_dev == kDLCPU || host_dev == kDLGPUHost) << host_dev;
+    validate_kv_rows(view, "host_cache");
+    host_cache_k_ptr = runtime::get_device_accessible_ptr(view);
+  }
+
+  const int32_t* device_locs_ptr = nullptr;
+  int64_t device_locs_stride = 0;
+  if constexpr (PassThroughDeviceLocs) {
+    CHECK_HOST(device_locs.has_value());
+    const auto view = device_locs.value();
+    TensorMatcher({host_reqs, host_stride_sym})  //
+        .with_strides({-1, 1})
+        .with_dtype<int32_t>()
+        .with_device(cuda_device)
+        .verify(view);
+    device_locs_ptr = static_cast<const int32_t*>(view.data_ptr());
+    device_locs_stride = view.stride(0);
+  }
+
+  int64_t* miss_src_ptr = nullptr;
+  int32_t* miss_dst_ptr = nullptr;
+  int32_t* miss_count_ptr = nullptr;
+  int64_t plan_stride = 0;
+  if constexpr (RecordMissPlan) {
+    CHECK_HOST(miss_src_out.has_value() && miss_dst_out.has_value() && miss_count_out.has_value());
+    const auto src = miss_src_out.value();
+    const auto dst = miss_dst_out.value();
+    const auto cnt = miss_count_out.value();
+    auto plan_stride_sym = SymbolicSize{"plan_stride"};
+    TensorMatcher({-1, -1})  //
+        .with_strides({plan_stride_sym, 1})
+        .with_dtype<int64_t>()
+        .with_device(cuda_device)
+        .verify(src);
+    TensorMatcher({-1, -1})  //
+        .with_strides({plan_stride_sym, 1})
+        .with_dtype<int32_t>()
+        .with_device(cuda_device)
+        .verify(dst);
+    TensorMatcher({-1})  //
+        .with_dtype<int32_t>()
+        .with_device(cuda_device)
+        .verify(cnt);
+    plan_stride = plan_stride_sym.unwrap();
+    CHECK_HOST(src.size(0) >= bs && src.size(1) >= total_occurrences) << src.size(0) << ' ' << src.size(1);
+    CHECK_HOST(dst.size(0) >= bs && dst.size(1) >= total_occurrences) << dst.size(0) << ' ' << dst.size(1);
+    CHECK_HOST(cnt.size(0) >= bs) << cnt.size(0) << ' ' << bs;
+    miss_src_ptr = static_cast<int64_t*>(src.data_ptr());
+    miss_dst_ptr = static_cast<int32_t*>(dst.data_ptr());
+    miss_count_ptr = static_cast<int32_t*>(cnt.data_ptr());
+  } else {
+    CHECK_HOST(!miss_src_out.has_value() && !miss_dst_out.has_value() && !miss_count_out.has_value());
+  }
+
+  const auto copy_layout = spec_copy_layout(bs, WORKSPACE_CAPACITY);
+  const auto copy_bytes_need = static_cast<int64_t>(copy_layout.bytes);
+  TensorMatcher({-1})  //
+      .with_dtype<uint8_t>()
+      .with_device(cuda_device)
+      .ensure_alignment(16)
+      .verify(copy_workspace);
+  CHECK_HOST(copy_workspace.size(0) >= copy_bytes_need) << copy_workspace.size(0) << ' ' << copy_bytes_need;
+
+  if (bs == 0) return;
 
   // Preserve the device kernels' independent restrict-qualified views while
   // exposing only four packed tensors through FFI. Row 0 is the control
@@ -1612,22 +1736,10 @@ void load_cache_to_device_buffer_spec(
       static_cast<int32_t*>(scratch_locs.data_ptr()),
       scratch_state_ptr + scratch_state_stride_0,
       scratch_state_ptr,
-      scratch_stride_0,
+      scratch_capacity,
       scratch_state_stride_0,
       num_request_slots};
-  auto cuda_device = SymbolicDevice{};
-  cuda_device.set_options<kDLGPU>();
-  TensorMatcher({bs}).with_dtype<int64_t>().with_device(cuda_device).verify(req_pool_indices);
-  TensorMatcher({bs * NUM_STEPS}).with_dtype<int32_t>().with_device(cuda_device).verify(seq_lens);
-  const auto device = cuda_device.unwrap();
 
-  const SpecCopyLayout copy_layout = spec_copy_layout(bs, WORKSPACE_CAPACITY);
-  RuntimeCheck(
-      copy_workspace.ndim() == 1 && copy_workspace.shape()[0] >= static_cast<int64_t>(copy_layout.bytes) &&
-          copy_workspace.strides()[0] == 1,
-      "speculative copy workspace must be a contiguous uint8 buffer of at least ",
-      copy_layout.bytes,
-      " bytes.");
   auto* copy_bytes = static_cast<uint8_t*>(copy_workspace.data_ptr());
   auto* raw_src = reinterpret_cast<int64_t*>(copy_bytes + copy_layout.raw_src);
   auto* raw_dst = reinterpret_cast<int32_t*>(copy_bytes + copy_layout.raw_dst);
@@ -1637,17 +1749,11 @@ void load_cache_to_device_buffer_spec(
   auto* req_copy_count = reinterpret_cast<int32_t*>(copy_bytes + copy_layout.req_count);
   auto* global_min = reinterpret_cast<uint64_t*>(copy_bytes + copy_layout.global_min);
   auto* global_max = global_min + 1;
+  const auto copy_buckets = spec_copy_buckets(static_cast<int>(bs));
+  const auto copy_smem = spec_copy_smem_bytes(copy_buckets, static_cast<int>(bs));
+  CHECK_HOST(copy_smem <= 48 * 1024) << copy_smem << ' ' << bs;
   const auto stream = LaunchKernel::resolve_device(device);
   LaunchKernel(dim3(1), 1, stream)(spec_init_copy_span, reinterpret_cast<unsigned long long*>(global_min));
-  const int copy_buckets = spec_copy_buckets(static_cast<int>(bs));
-  const int copy_smem = spec_copy_smem_bytes(copy_buckets, static_cast<int>(bs));
-  RuntimeCheck(
-      copy_smem <= 48 * 1024,
-      "speculative copy shared memory (",
-      copy_smem,
-      " bytes) exceeds 48 KiB for batch size ",
-      bs,
-      ".");
   constexpr int hash_mask = CompactHashPosition<WORKSPACE_CAPACITY>::MASK;
   LaunchKernel(dim3(static_cast<uint32_t>(bs)), kSpecProbeThreads, stream)(
       load_cache_to_device_buffer_spec_gather_kernel<
@@ -1664,7 +1770,7 @@ void load_cache_to_device_buffer_spec(
       static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
       static_cast<const int64_t*>(host_cache_locs.data_ptr()),
       static_cast<int32_t*>(device_buffer_locs.data_ptr()),
-      host_cache_k.data_ptr(),
+      host_cache_k_ptr,
       device_buffer_k.data_ptr(),
       static_cast<int32_t*>(top_k_device_locs.data_ptr()),
       static_cast<const int64_t*>(req_pool_indices.data_ptr()),
@@ -1706,7 +1812,7 @@ void load_cache_to_device_buffer_spec(
   auto commit_stream = stream;
 #ifndef USE_ROCM
   cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-  cudaStreamGetCaptureInfo(stream, &capture_status, nullptr);
+  CHECK_CUDA(cudaStreamGetCaptureInfo(stream, &capture_status, nullptr));
   SpecCommitOverlap* overlap =
       capture_status == cudaStreamCaptureStatusNone ? spec_commit_overlap(device.device_id) : nullptr;
   if (overlap != nullptr) {
@@ -1718,7 +1824,7 @@ void load_cache_to_device_buffer_spec(
   if constexpr (ITEM_SIZE_BYTES % 16 == 0) {
     LaunchKernel(dim3(kSpecCopyCtas), kSpecCopyThreads, stream, static_cast<size_t>(copy_smem))(
         spec_bucketed_copy<true>,
-        host_cache_k.data_ptr(),
+        host_cache_k_ptr,
         host_binding_ptr,
         device_buffer_k.data_ptr(),
         sorted_src,
@@ -1731,7 +1837,7 @@ void load_cache_to_device_buffer_spec(
   } else {
     LaunchKernel(dim3(kSpecCopyCtas), kSpecCopyThreads, stream, static_cast<size_t>(copy_smem))(
         spec_bucketed_copy<false>,
-        host_cache_k.data_ptr(),
+        host_cache_k_ptr,
         host_binding_ptr,
         device_buffer_k.data_ptr(),
         sorted_src,
@@ -1759,7 +1865,7 @@ void load_cache_to_device_buffer_spec(
       static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
       static_cast<int32_t*>(device_buffer_locs.data_ptr()),
       static_cast<const int64_t*>(host_cache_locs.data_ptr()),
-      host_cache_k.data_ptr(),
+      host_cache_k_ptr,
       device_buffer_k.data_ptr(),
       static_cast<const int64_t*>(req_pool_indices.data_ptr()),
       static_cast<const int32_t*>(seq_lens.data_ptr()),
