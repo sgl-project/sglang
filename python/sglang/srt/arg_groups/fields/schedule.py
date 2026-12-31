@@ -95,7 +95,7 @@ class Schedule(msgspec.Struct):
     ] = 0
     prefill_decode_interval_adaptive: A[
         bool,
-        "Scale --prefill-decode-interval down by remaining chunked-prefill chunks and waiting queue depth when DP attention is off.",
+        "Shorten the decode interval as remaining prefill chunks and queued requests increase. The interval stays fixed with data-parallel attention or --prefill-delayer-mode coalesce.",
     ] = False
     enable_dynamic_chunking: A[
         bool,
