@@ -131,6 +131,12 @@ class PenaltyStatePool:
         self.kinds = np.empty(0, dtype=np.int32)
         self.pending_params: Dict[int, _RequestParams] = {}
         self.pending_init: Dict[int, List[int]] = {}
+        self.bitset_words = (vocab_size + 31) // 32
+        self.bitset_mode = _is_cuda and torch.device(device).type == "cuda"
+        self._needs_unpack = False
+        self._bitset = torch.empty(
+            (0, self.bitset_words), dtype=torch.int32, device=device
+        )
         self.tables = self._empty_tables()
 
     def _empty_tables(self) -> PenaltyTables:
@@ -144,6 +150,23 @@ class PenaltyStatePool:
             stop_token_ids=empty(1, dtype=torch.int64),
         )
 
+    def ensure_int32_counts(self) -> None:
+        """Existing rows only need presence. New frequency rows start with dense counts."""
+        if not self.bitset_mode and not self._needs_unpack:
+            return
+        self.bitset_mode = False
+        if self._bitset.shape[0] > 0:
+            from sglang.kernels.ops.sampling.penalty_replay import (
+                unpack_penalty_bitset,
+            )
+
+            counts = unpack_penalty_bitset(self._bitset, self.vocab_size)
+            self.tables = self.tables._replace(counts=counts)
+        self._bitset = torch.empty(
+            (0, self.bitset_words), dtype=torch.int32, device=self.device
+        )
+        self._needs_unpack = False
+
     def alloc(self, reqs: Sequence) -> None:
         for req in reqs:
             if req.penalty_index is not None:
@@ -151,6 +174,9 @@ class PenaltyStatePool:
             kinds = _penalty_kinds(req.sampling_params)
             if not kinds:
                 continue
+            if self.bitset_mode and (kinds & (_FREQUENCY | _MIN_NEW_TOKENS)):
+                self.bitset_mode = False
+                self._needs_unpack = self._bitset.shape[0] > 0
             if self.free_indices:
                 index = self.free_indices.pop()
             else:
@@ -196,9 +222,16 @@ class PenaltyStatePool:
             self.num_indices = 0
             self.free_indices.clear()
             self.kinds = np.empty(0, dtype=np.int32)
+            self.bitset_mode = _is_cuda and torch.device(self.device).type == "cuda"
+            self._needs_unpack = False
+            self._bitset = torch.empty(
+                (0, self.bitset_words), dtype=torch.int32, device=self.device
+            )
             self.tables = self._empty_tables()
 
     def _flush(self) -> None:
+        if self._needs_unpack:
+            self.ensure_int32_counts()
         capacity, stop_width = self.tables.stop_token_ids.shape
         if capacity < self.num_indices:
             new_capacity = max(self.num_indices, 2 * capacity)
@@ -209,8 +242,13 @@ class PenaltyStatePool:
             tables = self.tables
             params = _default_params(new_capacity, self.device)
             params[:, :capacity] = tables.params
+            if self.bitset_mode:
+                self._bitset = grown(self._bitset, 0)
+                counts = tables.counts
+            else:
+                counts = grown(tables.counts, 0)
             self.tables = PenaltyTables(
-                counts=grown(tables.counts, 0),
+                counts=counts,
                 lens=grown(tables.lens, 0),
                 params=params,
                 stop_token_ids=grown(tables.stop_token_ids, self.vocab_size),
@@ -284,14 +322,36 @@ class PenaltyStatePool:
             tables.params.index_copy_(1, param_indices, values)
             tables.stop_token_ids[param_indices] = stop_token_ids.view(len(params), -1)
         if histories:
-            tables.counts.index_fill_(0, history_indices, 0)
+            if self.bitset_mode:
+                self._bitset.index_fill_(0, history_indices, 0)
+            else:
+                tables.counts.index_fill_(0, history_indices, 0)
             tables.lens.index_copy_(0, history_indices, lens.to(torch.int32))
         if num_replays:
-            tables.counts.index_put_(
-                (replay_indices, replay_tokens),
-                torch.ones(len(replay_indices), dtype=torch.int32, device=self.device),
-                accumulate=True,
-            )
+            if self.bitset_mode:
+                from sglang.kernels.ops.sampling.penalty_replay import (
+                    set_penalty_bitset_bits,
+                )
+
+                set_penalty_bitset_bits(
+                    self._bitset, replay_indices, replay_tokens, self.vocab_size
+                )
+            elif _is_cuda and tables.counts.is_cuda:
+                from sglang.kernels.ops.sampling.penalty_replay import (
+                    replay_penalty_counts_flat,
+                )
+
+                replay_penalty_counts_flat(
+                    tables.counts, replay_indices, replay_tokens, self.vocab_size
+                )
+            else:
+                tables.counts.index_put_(
+                    (replay_indices, replay_tokens),
+                    torch.ones(
+                        len(replay_indices), dtype=torch.int32, device=self.device
+                    ),
+                    accumulate=True,
+                )
 
     def live_tables(self) -> Optional[PenaltyTables]:
         """The tables with queued writes applied, or None when no index is live."""
@@ -316,6 +376,24 @@ class PenaltyStatePool:
         tables = self.live_tables()
         if tables is None:
             return
+        if self.bitset_mode:
+            if _is_cuda and token_ids.is_cuda:
+                from sglang.kernels.ops.sampling.penalty_replay import (
+                    accumulate_penalty_bitset,
+                )
+
+                accumulate_penalty_bitset(
+                    self._bitset,
+                    tables.lens,
+                    rows,
+                    indices,
+                    token_ids,
+                    accept_mask,
+                    self.vocab_size,
+                )
+                return
+            self.ensure_int32_counts()
+            tables = self.tables
         if _is_cuda and token_ids.is_cuda:
             from sglang.kernels.ops.sampling.penalty_counts import (
                 accumulate_penalty_counts,
@@ -432,6 +510,32 @@ class PenaltyRows(msgspec.Struct, eq=False):
         return self._logit_penalties
 
     def apply(self, logits: torch.Tensor) -> None:
+        if (
+            _is_cuda
+            and logits.is_cuda
+            and self.pool.bitset_mode
+            and not (self.kinds & (_FREQUENCY | _MIN_NEW_TOKENS))
+            and logits.ndim == 2
+            and logits.stride(1) == 1
+        ):
+            tables = self.pool.live_tables()
+            if tables is None:
+                return
+            if self.pool.bitset_mode:
+                from sglang.kernels.ops.sampling.penalty_replay import (
+                    apply_bitset_penalties,
+                )
+
+                params = self._params(tables)
+                apply_bitset_penalties(
+                    logits,
+                    self.rows,
+                    self.penalty_indices,
+                    self.pool._bitset,
+                    params.presence,
+                    params.repetition,
+                )
+                return
         additive, scaling = self.logit_penalties()
         if additive is not None:
             logits.add_(additive)
@@ -445,6 +549,9 @@ class PenaltyRows(msgspec.Struct, eq=False):
         if tables is None:
             # Every request of the step has exited.
             return None, None
+        if self.pool.bitset_mode:
+            self.pool.ensure_int32_counts()
+            tables = self.pool.tables
         params = self._params(tables).gather(self.penalty_indices)
         additive, scaling = _compute_logit_penalties(
             tables.counts[self.penalty_indices],
@@ -484,6 +591,9 @@ class PenaltyRows(msgspec.Struct, eq=False):
         if tables is None:
             # Every request of the step has exited.
             return
+        if self.pool.bitset_mode:
+            self.pool.ensure_int32_counts()
+            tables = self.pool.tables
         params = self._params(tables)
         if _has_verify_kernel and logits.is_cuda:
             from sglang.kernels.ops.sampling.verify_penalties import (
