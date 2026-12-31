@@ -1,3 +1,5 @@
+"""Update plan types and planner interface."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -12,7 +14,7 @@ from .records import StageRecord
 from .source_tree import SourceTree
 
 
-class Diagnostic(msgspec.Struct, frozen=True):
+class Diagnostic(msgspec.Struct, frozen=True, kw_only=True):
     code: str
     category: Literal["REWRITE", "RESTART", "REFRESH", "INVALID"]
     path: str
@@ -83,7 +85,6 @@ def plan(
     source_tree: SourceTree | None = None,
     kernels: Sequence[KernelFamily] = (),
     expected_processes: Sequence[ProcessIdentity] = (),
-    *,
     base_digest: str | None = None,
     capability_epoch: str | None = None,
     weight_changed: bool = False,

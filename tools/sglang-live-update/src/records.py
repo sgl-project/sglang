@@ -53,8 +53,13 @@ def load_records(paths: Sequence[str | Path]) -> list[StageRecord]:
     and propagate decoding errors so invalid evidence cannot disappear.
     """
     files: set[Path] = set()
-    for path in map(Path, paths):
-        files.update(path.glob("record-*.json") if path.is_dir() else [path])
+    for raw_path in paths:
+        path = Path(raw_path)
+        if path.is_dir():
+            files.update(path.glob("record-*.json"))
+        else:
+            files.add(path)
     return [
-        msgspec.json.decode(p.read_bytes(), type=StageRecord) for p in sorted(files)
+        msgspec.json.decode(path.read_bytes(), type=StageRecord)
+        for path in sorted(files)
     ]

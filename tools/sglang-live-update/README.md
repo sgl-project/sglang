@@ -7,7 +7,6 @@ The second needs a probe during a workload.
 ## Layout
 
 - [src/](src/) contains the Python package.
-- [tests/test_live_update.py](tests/test_live_update.py) covers the tool interfaces.
 - [rules/](rules/) is reserved for future agent guidance.
 
 ## Preview an edit
@@ -83,11 +82,9 @@ The engine owns lifecycle markers, resource definitions, HTTP types and the
 scheduling loop. The tool defines [RankScheduler](src/scheduler.py) for
 coordinating updates across ranks. A preview never calls the rank adapter.
 
-With a compatible SGLang checkout installed, run these commands from the
-repository root. The editable install maps `src/` to the Python package
-`sglang_live_update`.
+With a compatible SGLang checkout installed, install the package in editable
+mode from the repository root (mapping `src/` to `sglang_live_update`):
 
 ```bash
 python -m pip install -e tools/sglang-live-update
-python -m pytest -q tools/sglang-live-update/tests
 ```

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+from typing import Any
 
 import msgspec
 
@@ -74,6 +75,6 @@ class LiveUpdateReply(msgspec.Struct, frozen=True, kw_only=True):
     tree_digest: str = ""
     plan: Plan | None = None
     status: LiveUpdateStatus | None = None
-    capabilities: dict | None = None
+    capabilities: dict[str, Any] | None = None
     graph_action: str = ""
     seconds: dict[str, float] = {}

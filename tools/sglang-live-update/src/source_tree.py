@@ -32,7 +32,9 @@ class SourceTree(Protocol):
         ...
 
     def verify_changes(
-        self, changes: Mapping[str, FileChange], *, pinned: bool = False
+        self,
+        changes: Mapping[str, FileChange],
+        pinned: bool = False,
     ) -> None:
         """Check a staged or pinned edit against its active source.
 

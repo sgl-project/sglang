@@ -35,8 +35,8 @@ class Monitor(Protocol):
         """Seal and flush startup evidence. Return False if coverage is incomplete."""
         ...
 
-    def capture_scope(self, stage: Stage = ...) -> AbstractContextManager[None]:
-        """Record a rebuild under the given stage, defaulting to graph capture.
+    def capture_scope(self, stage: Stage | None = None) -> AbstractContextManager[None]:
+        """Record a rebuild under the given stage, defaulting to graph capture when None.
 
         Keep enclosing resource owners visible to nested calls and restore the
         previous scope even if the rebuild raises.
@@ -44,7 +44,9 @@ class Monitor(Protocol):
         ...
 
     def watch_edits(
-        self, changes: Iterable[EditWatch], *, restore: bool = False
+        self,
+        changes: Iterable[EditWatch],
+        restore: bool = False,
     ) -> tuple[EditWatch, ...]:
         """Watch the first call to previously unobserved code after warmup.
 
