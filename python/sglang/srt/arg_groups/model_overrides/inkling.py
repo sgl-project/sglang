@@ -45,6 +45,8 @@ _EPLB_REJECTED = (
     "eplb_min_rebalancing_utilization_threshold",
     "ep_dispatch_algorithm",
     "expert_distribution_recorder_mode",
+    # Balancedness reporting runs the generic recorder, which needs expert-location metadata the model does not have.
+    "expert_balancedness_report_mode",
 )
 
 

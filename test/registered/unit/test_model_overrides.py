@@ -823,6 +823,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 eplb_min_rebalancing_utilization_threshold=1.0,
                 ep_dispatch_algorithm=None,
                 expert_distribution_recorder_mode=None,
+                expert_balancedness_report_mode="off",
                 chunked_prefill_size=16384,
                 disaggregation_mode="null",
             )
@@ -848,6 +849,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             ("eplb_min_rebalancing_utilization_threshold", 0.5),
             ("ep_dispatch_algorithm", "static"),
             ("expert_distribution_recorder_mode", "stat"),
+            ("expert_balancedness_report_mode", "server_log"),
+            ("expert_balancedness_report_mode", "prometheus"),
+            ("expert_balancedness_report_mode", "both"),
             ("moe_a2a_backend", "mori"),
         ):
             with (
