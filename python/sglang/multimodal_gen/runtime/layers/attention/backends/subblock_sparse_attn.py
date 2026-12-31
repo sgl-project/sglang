@@ -54,6 +54,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse imp
     load_bsa_attn_blk64_fwd,
     load_bsa_attn_sm120_blk64_fwd,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.metadata import (
+    _cached_block_sizes,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -124,34 +127,11 @@ def _dit_layer_index(prefix: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-@functools.lru_cache(maxsize=8)
-def _block_sizes_cache_entry(
-    seq_len: int, device: torch.device
-) -> tuple[torch.Tensor, torch.cuda.Event | None]:
-    """Per-block real token counts; identical for every layer and step.
-
-    Rebuilding it per call costs an arange plus a clamp launch on the critical
-    path for a tensor that only depends on the sequence length.
-    """
-    sizes = SubBlockRouter.block_sizes(seq_len, device)
-    if torch.device(device).type != "cuda":
-        return sizes, None
-    return sizes, torch.cuda.current_stream(device).record_event()
-
-
-def _cached_block_sizes(seq_len: int, device: torch.device) -> torch.Tensor:
-    # A captured stream cannot wait on the eager producer event. The graph
-    # must also own the sizes tensor independently of cache eviction.
+def _block_sizes(seq_len: int, device: torch.device) -> torch.Tensor:
+    # A captured graph must own the tensor and cannot wait on an eager event.
     if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         return SubBlockRouter.block_sizes(seq_len, device)
-    sizes, ready = _block_sizes_cache_entry(seq_len, device)
-    if ready is not None:
-        stream = torch.cuda.current_stream(device)
-        # A cache hit may run on a different head-group stream from the producer.
-        stream.wait_event(ready)
-        # Eviction must not recycle the storage while another stream is reading it.
-        sizes.record_stream(stream)
-    return sizes
+    return _cached_block_sizes(seq_len, device)
 
 
 @functools.lru_cache(maxsize=1)
@@ -258,7 +238,7 @@ def _sm100_sparse_attention(
         v,
         q2k_block_index,
         topk,
-        block_sizes=_cached_block_sizes(key_length, k.device),
+        block_sizes=_block_sizes(key_length, k.device),
         q2k_block_nums=block_counts,
         softmax_scale=softmax_scale,
     )
@@ -301,7 +281,7 @@ def _sm120_sage_fp8_sparse_attention(
         *quantized,
         q2k_block_index.contiguous(),
         topk,
-        block_sizes=_cached_block_sizes(k.shape[1], k.device),
+        block_sizes=_block_sizes(k.shape[1], k.device),
         q2k_block_nums=(
             block_counts.contiguous() if block_counts is not None else None
         ),
@@ -334,7 +314,7 @@ def _sm120_sparse_attention(
         v,
         q2k_block_index,
         topk,
-        block_sizes=_cached_block_sizes(k.shape[1], k.device),
+        block_sizes=_block_sizes(k.shape[1], k.device),
         q2k_block_nums=block_counts,
         softmax_scale=softmax_scale,
     )
@@ -442,21 +422,23 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
     compute_mode: str
     quantize_before_a2a: bool = False
     dense_compute_mode: str = "auto"
+    prepared_backend: str = "nccl"
 
     @classmethod
     def from_server_args(cls) -> SubBlockSparseSchedule:
         from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 
         config = get_global_server_args().attention_backend_config or {}
+        prepared_backend = config.get("prepared_backend", "nccl")
         compute_mode = str(config.get("compute_mode", DEFAULT_COMPUTE_MODE))
         dense_compute_mode = config.get("dense_compute_mode", "auto")
-        if dense_compute_mode not in ("auto", "bf16", "sage_fp8"):
+        if dense_compute_mode not in ("auto", "bf16", "sage_fp8", "cake"):
             raise ValueError(
-                "subblock dense_compute_mode must be 'auto', 'bf16' or 'sage_fp8'"
+                "subblock dense_compute_mode must be 'auto', 'bf16', 'sage_fp8' or 'cake'"
             )
-        if dense_compute_mode == "sage_fp8" and compute_mode != "sage_fp8":
+        if dense_compute_mode in ("sage_fp8", "cake") and compute_mode != "sage_fp8":
             raise ValueError(
-                "subblock dense_compute_mode='sage_fp8' requires compute_mode='sage_fp8'"
+                f"subblock dense_compute_mode={dense_compute_mode!r} requires compute_mode='sage_fp8'"
             )
         quantize_before_a2a = config.get("quantize_before_a2a", False)
         if type(quantize_before_a2a) is not bool:
@@ -464,6 +446,10 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
         if quantize_before_a2a and compute_mode != "sage_fp8":
             raise ValueError(
                 "subblock quantize_before_a2a requires compute_mode='sage_fp8'"
+            )
+        if dense_compute_mode == "cake" and not quantize_before_a2a:
+            raise ValueError(
+                f"dense_compute_mode={dense_compute_mode} requires prepared Sage QKV"
             )
         # Use 16-token pooling cells for both K128 (SM90) and K64 (SM120).
         default_n_k = (
@@ -483,6 +469,7 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
             compute_mode=compute_mode,
             quantize_before_a2a=quantize_before_a2a,
             dense_compute_mode=dense_compute_mode,
+            prepared_backend=prepared_backend,
         )
         if not 0.0 <= schedule.sparsity < 1.0:
             raise ValueError(
@@ -595,6 +582,7 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
                 prefix=f"{self.prefix}.dense",
                 packed_trailing_padding=True,
                 quantize_before_a2a=self.schedule.quantize_before_a2a,
+                prepared_backend=self.schedule.prepared_backend,
             )
         from sglang.multimodal_gen.runtime.layers.attention.selector import (
             get_attn_backend,
