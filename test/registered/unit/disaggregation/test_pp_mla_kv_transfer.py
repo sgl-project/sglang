@@ -8,6 +8,7 @@ from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.nixl_utils import nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -57,16 +58,27 @@ class _StubKVManager:
         )
 
 
-def _peer(*, n_dst: int, dst_kv_layer_ids: list = (), item_len: int = ITEM_LEN):
-    return SimpleNamespace(
-        dst_kv_layer_ids=list(dst_kv_layer_ids),
-        dst_kv_item_lens=[item_len] * n_dst,
+def _peer(*, n_dst: int, kv_layer_ids: list = (), item_len: int = ITEM_LEN):
+    return nixl_peer_layout(
+        kv_layer_ids=list(kv_layer_ids),
+        kv_item_lens=[item_len] * n_dst,
     )
 
 
-def _resolve(manager, peer, n_src, n_dst):
+def _resolve(manager, layout, n_src, n_dst):
     return NixlKVManager._build_transfer_dst_indices(
-        manager, peer_info=peer, n_src=n_src, n_dst=n_dst
+        manager, layout=layout, n_src=n_src, n_dst=n_dst
+    )
+
+
+def _resolve_stage(start, num, n_dst, *, peer_options=None, **source_options):
+    return _resolve(
+        _StubKVManager(
+            pp_size=4, prefill_start_layer=start, n_src=num, **source_options
+        ),
+        _peer(n_dst=n_dst, **(peer_options or {})),
+        num,
+        n_dst,
     )
 
 
@@ -80,12 +92,7 @@ class TestPpPrefillToUnpipelinedDecode(CustomTestCase):
         covered = []
         for start, num in _pp_layer_split(NUM_LAYERS, 4):
             with self.subTest(start_layer=start):
-                indices = _resolve(
-                    _StubKVManager(pp_size=4, prefill_start_layer=start, n_src=num),
-                    _peer(n_dst=NUM_LAYERS),
-                    num,
-                    NUM_LAYERS,
-                )
+                indices = _resolve_stage(start, num, NUM_LAYERS)
                 self.assertEqual(indices, list(range(start, start + num)))
                 covered += indices
         self.assertEqual(sorted(covered), list(range(NUM_LAYERS)))
@@ -95,12 +102,7 @@ class TestPpPrefillToUnpipelinedDecode(CustomTestCase):
         """Decode-only speculative decoding appends draft buffers after the
         target's, so the span must stay inside the target layer range."""
         start, num = _pp_layer_split(NUM_LAYERS, 4)[3]
-        indices = _resolve(
-            _StubKVManager(pp_size=4, prefill_start_layer=start, n_src=num),
-            _peer(n_dst=NUM_LAYERS + 1),
-            num,
-            NUM_LAYERS + 1,
-        )
+        indices = _resolve_stage(start, num, NUM_LAYERS + 1)
         self.assertEqual(indices, list(range(start, start + num)))
         self.assertNotIn(NUM_LAYERS, indices)
 
@@ -109,11 +111,8 @@ class TestPpPrefillToUnpipelinedDecode(CustomTestCase):
         KV geometry, which must fail loudly instead of corrupting the pool."""
         start, num = _pp_layer_split(NUM_LAYERS, 4)[3]
         with self.assertRaisesRegex(RuntimeError, "geometry differs"):
-            _resolve(
-                _StubKVManager(pp_size=4, prefill_start_layer=start, n_src=num),
-                _peer(n_dst=NUM_LAYERS, item_len=ITEM_LEN + 80),
-                num,
-                NUM_LAYERS,
+            _resolve_stage(
+                start, num, NUM_LAYERS, peer_options={"item_len": ITEM_LEN + 80}
             )
 
 
@@ -123,23 +122,15 @@ class TestExistingPairingIsUnchanged(CustomTestCase):
     def test_one_sided_layer_ids_are_rejected(self):
         start, num = _pp_layer_split(NUM_LAYERS, 4)[2]
         with self.assertRaisesRegex(RuntimeError, "both PD peers or neither"):
-            _resolve(
-                _StubKVManager(
-                    pp_size=4,
-                    prefill_start_layer=start,
-                    n_src=num,
-                    kv_layer_ids=range(start, start + num),
-                ),
-                _peer(n_dst=NUM_LAYERS),
-                num,
-                NUM_LAYERS,
+            _resolve_stage(
+                start, num, NUM_LAYERS, kv_layer_ids=range(start, start + num)
             )
         with self.assertRaisesRegex(RuntimeError, "both PD peers or neither"):
-            _resolve(
-                _StubKVManager(pp_size=4, prefill_start_layer=start, n_src=num),
-                _peer(n_dst=NUM_LAYERS, dst_kv_layer_ids=range(NUM_LAYERS)),
+            _resolve_stage(
+                start,
                 num,
                 NUM_LAYERS,
+                peer_options={"kv_layer_ids": range(NUM_LAYERS)},
             )
 
     def test_heterogeneous_non_plain_mla_requires_layer_ids(self):
@@ -157,17 +148,7 @@ class TestExistingPairingIsUnchanged(CustomTestCase):
                 with self.assertRaisesRegex(
                     RuntimeError, "PP-heterogeneous transfer requires layer ids"
                 ):
-                    _resolve(
-                        _StubKVManager(
-                            pp_size=4,
-                            prefill_start_layer=start,
-                            n_src=num,
-                            **kwargs,
-                        ),
-                        _peer(n_dst=n_dst),
-                        num,
-                        n_dst,
-                    )
+                    _resolve_stage(start, num, n_dst, **kwargs)
 
 
 class TestMatchedPpWithDraftRegions(CustomTestCase):
@@ -183,12 +164,7 @@ class TestMatchedPpWithDraftRegions(CustomTestCase):
                 with self.assertRaisesRegex(
                     RuntimeError, "PP-heterogeneous transfer requires layer ids"
                 ):
-                    _resolve(
-                        _StubKVManager(pp_size=4, prefill_start_layer=start, n_src=num),
-                        _peer(n_dst=num + 1),
-                        num,
-                        num + 1,
-                    )
+                    _resolve_stage(start, num, num + 1)
 
 
 class TestPointerAndIndexViewsAgree(CustomTestCase):

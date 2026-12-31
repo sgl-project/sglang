@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_NUM_TILES = 12
 NUM_VIDEO_TILES = 1
-DESIRED_FPS = 2  # TODO: allow desired fps/num frames to be configurable
+DESIRED_FPS = 2
 MAX_FRAMES = 128
 
 
@@ -212,6 +212,10 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
         self.video_target_num_patches, self.video_maintain_aspect_ratio = (
             _resolve_video_sizing(hf_config=hf_config, hf_processor=self._processor)
         )
+        desired_fps = getattr(hf_config, "desired_fps", None)
+        max_frames = getattr(hf_config, "max_frames", None)
+        self.desired_fps = DESIRED_FPS if desired_fps is None else desired_fps
+        self.max_frames = MAX_FRAMES if max_frames is None else max_frames
 
         self.max_model_len = get_model().context_length or 8192
 
@@ -260,9 +264,14 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
         return f"Frame {frame_index + 1} sampled at {timestamp:.2f} seconds: {self.PLACEHOLDER}{self.IMG_CONTEXT_TOKEN * num_tokens}{self.IMG_END_TOKEN}"
 
     @staticmethod
-    def parse_video(video) -> tuple[np.ndarray, list[float]]:
+    def parse_video(
+        video,
+        *,
+        desired_fps: int = DESIRED_FPS,
+        max_frames: int = MAX_FRAMES,
+    ) -> tuple[np.ndarray, list[float]]:
         frames = sample_video_frames(
-            video, desired_fps=DESIRED_FPS, max_frames=MAX_FRAMES
+            video, desired_fps=desired_fps, max_frames=max_frames
         )
         video_array = video.get_frames_at(frames)
         avg_fps = video.avg_fps
@@ -364,7 +373,12 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
             ),
         )
 
-        videos = [self.parse_video(video) for video in base_output.videos]
+        videos = [
+            self.parse_video(
+                video, desired_fps=self.desired_fps, max_frames=self.max_frames
+            )
+            for video in base_output.videos
+        ]
 
         T = self.video_temporal_patch_size
 
@@ -563,14 +577,19 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
         audio_items: list[MultimodalDataItem] = []
         if all_audios and self.audio_extractor is not None:
             extractor = self.audio_extractor
-            for audio in all_audios:
-                num_tokens = extractor.audio_token_count(len(audio))
-                rendered = self.render_audio(num_tokens=num_tokens)
-                renders.setdefault(self.mm_tokens.audio_token_id, []).append(rendered)
+            rendered_audios = [
+                self.render_audio(num_tokens=extractor.audio_token_count(len(audio)))
+                for audio in all_audios
+            ]
+            renders[self.mm_tokens.audio_token_id] = rendered_audios
+            if token_ids is None:
                 if self.AUDIO_CONTEXT_TOKEN in prompt:
-                    prompt = prompt.replace(self.AUDIO_CONTEXT_TOKEN, rendered, 1)
+                    prompt = _splice_rendered(
+                        prompt, self.AUDIO_CONTEXT_TOKEN, rendered_audios
+                    )
                 else:
-                    prompt = prompt + rendered
+                    # Audio extracted from video may have no explicit placeholder.
+                    prompt += "".join(rendered_audios)
 
             extracted = extractor(
                 all_audios,

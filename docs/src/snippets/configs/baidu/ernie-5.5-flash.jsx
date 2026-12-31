@@ -23,7 +23,7 @@ export const config = {
     ] },
     { id: "nodes", title: "Nodes", options: [
       { id: "single",  label: "Single Node" },
-      { id: "multi-2", label: "Multi-Nodes" },
+      { id: "multi-2", label: "Multi-Node" },
     ] },
   ],
 

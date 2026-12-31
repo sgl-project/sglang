@@ -14,7 +14,7 @@ import sys
 import tempfile
 from dataclasses import field
 from enum import Enum
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 import addict
 import yaml
@@ -31,6 +31,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
 )
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.quantization.qvg_kv import QVGKVQuantArgs
+from sglang.multimodal_gen.configs.sample.lora import parse_lora_paths
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
@@ -38,23 +39,18 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     NunchakuConfig,
 )
 from sglang.multimodal_gen.runtime.loader.utils import BYTES_PER_GB
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
-    COMPONENT_OFFLOAD,
-    LAYERWISE_OFFLOAD,
-    RESIDENT,
-    SNAPSHOT_OFFLOAD,
-    normalize_component_residency,
-    resolve_component_residency_mode,
-    resolve_diffusers_pipeline_offload,
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    is_explicit_weight_file_reference,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
     LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
     LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
     LAYERWISE_OFFLOAD_VAE_GROUP,
-    RESIDENCY_LIFETIME_FORWARD,
+    RESIDENCY_LIFETIME_ALIASES,
     RESIDENCY_LIFETIME_PERMANENT,
+    RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_LIFETIMES,
     RESIDENCY_POLICIES,
     RESIDENCY_POLICY_LEADING,
@@ -68,8 +64,22 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     normalize_cpu_offload_components,
     normalize_layerwise_offload_components,
 )
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+    COMPONENT_RESIDENCY_MODES,
+    LAYERWISE_OFFLOAD,
+    RESIDENT,
+    SNAPSHOT_OFFLOAD,
+    normalize_component_residency,
+    resolve_component_residency_mode,
+    resolve_diffusers_pipeline_offload,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     parse_request_time_limits,
+)
+from sglang.multimodal_gen.runtime.observability.logging import (
+    _sanitize_for_logging,
+    configure_logger,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -88,21 +98,19 @@ from sglang.multimodal_gen.runtime.utils.common import (
     is_port_available,
     normalize_gpu_ids,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    _sanitize_for_logging,
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
-from sglang.multimodal_gen.runtime.weights.source import (
-    is_explicit_weight_file_reference,
-)
 from sglang.srt.environ import envs as srt_envs
 from sglang.srt.environ import validate_env_values
 from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.utils.network import is_valid_ipv6_address
 
 logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+        HostPinBudget,
+    )
 
 LTX2_TWO_STAGE_DEVICE_MODES = ("original", "resident")
 LTX2_TWO_STAGE_DEVICE_MODE_CHOICES = LTX2_TWO_STAGE_DEVICE_MODES
@@ -114,6 +122,13 @@ MAX_SCHEDULER_RPC_TIMEOUT_S = 2_147_483
 # Mirrors AttentionBackend.supports_ring_rotation; the name-level check
 # runs before backend classes are importable on every platform.
 RING_CAPABLE_ATTENTION_BACKENDS = ("fa", "sage_attn", "aiter")
+_DIT_KV_HEAD_ATTRS = (
+    "num_key_value_heads",
+    "num_kv_heads",
+    "num_query_groups",
+    "n_kv_heads",
+    "kvheads",
+)
 
 
 def _normalize_ltx2_two_stage_device_mode(mode: str | None) -> str | None:
@@ -261,6 +276,8 @@ class ServerArgs(DisaggServerArgsMixin):
     # served model name exposed via /v1/models and generation responses
     served_model_name: str | None = None
 
+    action_session_gpu_budget_mib: int | None = None
+
     # Model backend (sglang native or diffusers)
     backend: Backend = Backend.AUTO
 
@@ -357,6 +374,13 @@ class ServerArgs(DisaggServerArgsMixin):
     lora_alpha: int | None = None  # Override training alpha when metadata omits it
     lora_merge_mode: str = "auto"
     lora_weight_name: str | None = None
+    # Adapters requests may select by name (NAME=PATH); loaded on first use.
+    lora_paths: list[str] | None = None
+    # Let requests load LoRA paths nobody registered (trusted clients only).
+    allow_request_lora_paths: bool = False
+    # LoRA adapters held in device memory at once; the least recently used
+    # request adapter is evicted to load another.
+    max_device_loras: int = 8
 
     # Component path overrides (key = model_index.json component name, value = path)
     component_paths: dict[str, str] = field(default_factory=dict)
@@ -384,6 +408,10 @@ class ServerArgs(DisaggServerArgsMixin):
     minimax_h3_adaln_cache_path: str | None = None
     # None lets the model choose; False explicitly keeps resident projections.
     minimax_h3_adaln_online: bool | None = None
+    # True only when pipeline config auto-enabled minimax_h3_adaln_online from
+    # None, allowing incompatible checkpoints to fall back cleanly to resident
+    # AdaLN while explicit --minimax-h3-adaln-online true stays fail-closed.
+    minimax_h3_adaln_online_auto: bool = field(default=False, init=False, repr=False)
     # None chooses 2 for image releases, otherwise MINIMAX_H3_ADALN_MAX_PLAN_WIDTH.
     minimax_h3_adaln_plan_width: int | None = None
     # Pinned-host cache for built AdaLN plans (decimal GB, 0 disables). Plans
@@ -422,7 +450,7 @@ class ServerArgs(DisaggServerArgsMixin):
     dit_layerwise_residency_policy: str = RESIDENCY_POLICY_LEADING
     # How long they stay: while the DiT runs for a request, or for the life of
     # the server.
-    dit_layerwise_residency_lifetime: str = RESIDENCY_LIFETIME_FORWARD
+    dit_layerwise_residency_lifetime: str = RESIDENCY_LIFETIME_STAGE
     # Per-component overrides of the four knobs above; an entry wins for that
     # component.
     layerwise_prefetch_size: dict[str, float] | str | None = field(default_factory=dict)
@@ -443,8 +471,20 @@ class ServerArgs(DisaggServerArgsMixin):
     pin_cpu_memory: bool = True
     ltx2_two_stage_device_mode: str | None = None
     _explicit_arg_names: set[str] = field(default_factory=set, repr=False)
-    _required_resident_components: set[str] = field(
-        default_factory=set, init=False, repr=False
+    # component name -> feature that requires it resident; the first owner wins
+    _required_resident_components: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    # runtime placement chosen by auto residency, kept apart from the
+    # configured placement so it can be undone without touching CLI choices
+    _auto_residency_modes: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    # startup placement chosen by ServerArgsAutoTuner when a component should
+    # use a specific strategy (such as snapshot-offload) without shadowing
+    # explicit user flags or mutating auto_residency_modes.
+    _default_residency_modes: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False
     )
     _fsdp_disabled_components: set[str] = field(
         default_factory=set, init=False, repr=False
@@ -502,6 +542,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # warmup and automatic residency planning. Execution remains bounded by
     # warmup_steps and the server warmup frame/area caps.
     warmup_sampling_params: dict[str, Any] | str | None = None
+    bcg_extra_warmup_sampling_params: list[dict[str, Any]] | None = None
 
     disable_autocast: bool | None = None
 
@@ -523,7 +564,7 @@ class ServerArgs(DisaggServerArgsMixin):
     host: str | None = "127.0.0.1"
     port: int | None = 30000
     http_graceful_shutdown_timeout: int | None = None
-    # Request watchdog (runtime/managers/request_watchdog.py): SECONDS or TASK=SECONDS
+    # Request watchdog (runtime/managers/scheduler_components/request_watchdog.py): SECONDS or TASK=SECONDS
     # entries; a request executing longer turns /health unhealthy. Unset: off.
     request_time_limit: list[str] | None = None
     enable_metrics: bool = False
@@ -555,6 +596,8 @@ class ServerArgs(DisaggServerArgsMixin):
 
     # Client-supplied media URL policy, as in the LLM server; the default size
     # limit is larger because requests carry videos.
+    allowed_local_media_paths: list[str] | None = None
+    allow_local_media_files: bool = True
     allowed_media_domains: list[str] = field(default_factory=list)
     allow_private_media_hosts: bool = False
     media_url_max_file_size_mb: int = 512
@@ -691,6 +734,11 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _validate_parameters(self):
         """check consistency and raise errors for invalid configs"""
+        if self.action_session_gpu_budget_mib is not None and (
+            type(self.action_session_gpu_budget_mib) is not int
+            or self.action_session_gpu_budget_mib < 1
+        ):
+            raise ValueError("action_session_gpu_budget_mib must be positive")
         validate_env_values()
         self._validate_scheduler_rpc_timeout()
         timeout = self.http_graceful_shutdown_timeout
@@ -709,13 +757,27 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_direct_gpu_weight_loading()
         if self.lora_alpha is not None and self.lora_alpha <= 0:
             raise ValueError("lora_alpha must be a positive integer")
+        self._validate_request_lora()
         self._validate_parallelism()
         self._validate_cfg_parallel()
         self._validate_batching()
         self._validate_breakable_cuda_graph()
-        self._validate_minimax_h3_adaln()
         parse_request_time_limits(self.request_time_limit)
         self.pipeline_config.validate_server_args(self)
+        self._validate_minimax_h3_adaln()
+        self._validate_light_decoder()
+
+    def _validate_light_decoder(self) -> None:
+        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+            validate_light_decoder_config,
+        )
+
+        if (
+            self.pipeline_config.light_decoder_path
+            and self.backend == Backend.DIFFUSERS
+        ):
+            raise ValueError("Light decoders require the native SGLang backend")
+        validate_light_decoder_config(self.pipeline_config)
 
     def _validate_minimax_h3_adaln(self) -> None:
         # Warn, not raise: config-file and from_kwargs construction mark every
@@ -755,6 +817,25 @@ class ServerArgs(DisaggServerArgsMixin):
             return DEFAULT_BCG_TEXT_BUCKETS
         buckets = sorted({int(b) for b in raw if int(b) > 0})
         return tuple(buckets) or DEFAULT_BCG_TEXT_BUCKETS
+
+    def _validate_request_lora(self):
+        if self.max_device_loras < 1:
+            raise ValueError("--max-device-loras must be at least 1")
+        if self.lora_paths and self.enable_torch_compile:
+            raise ValueError(
+                "--lora-paths cannot be combined with --enable-torch-compile: "
+                "request LoRA adapters recompile the DiT and change the output "
+                "of requests without LoRA. Serve them eager or with "
+                "--enable-breakable-cuda-graph."
+            )
+        registry = parse_lora_paths(self.lora_paths)
+        if len(registry) > self.max_device_loras:
+            logger.info(
+                "%d adapters registered with --lora-paths and --max-device-loras "
+                "is %d; the least recently used ones are reloaded on demand.",
+                len(registry),
+                self.max_device_loras,
+            )
 
     def _validate_breakable_cuda_graph(self):
         if not self.enable_breakable_cuda_graph:
@@ -812,7 +893,7 @@ class ServerArgs(DisaggServerArgsMixin):
     def _bcg_default_warmup_num_frames(self):
         """Best-effort preview of the warmup frame count BCG will capture."""
         try:
-            from sglang.multimodal_gen.runtime.warmup_request_builder import (
+            from sglang.multimodal_gen.runtime.warmup.request_builder import (
                 _resolve_warmup_num_frames,
                 get_model_sampling_defaults,
             )
@@ -854,7 +935,13 @@ class ServerArgs(DisaggServerArgsMixin):
             )
         # ComfyUI requests carry the sampler's tensors, which a synthetic warmup
         # cannot build; the ComfyUI step stage captures on its first real step.
-        if not self.warmup_resolutions and not self.comfyui_mode:
+        # Pipelines that capture on repeated shapes at serve time need no
+        # warmup resolution.
+        if (
+            not self.warmup_resolutions
+            and not self.comfyui_mode
+            and not getattr(self.pipeline_config, "bcg_captures_on_repeat", False)
+        ):
             self._default_bcg_warmup_resolution()
 
     def _breakable_cuda_graph_default(self) -> bool:
@@ -916,7 +1003,7 @@ class ServerArgs(DisaggServerArgsMixin):
         warmup resolution so --enable-breakable-cuda-graph works standalone;
         requests at any other resolution fall back to eager.
         """
-        from sglang.multimodal_gen.runtime.warmup_request_builder import (
+        from sglang.multimodal_gen.runtime.warmup.request_builder import (
             _resolve_default_warmup_resolution,
             get_model_sampling_defaults,
         )
@@ -1108,7 +1195,7 @@ class ServerArgs(DisaggServerArgsMixin):
         mode = self.ltx2_two_stage_device_mode
         env_mode = None
         if mode is None:
-            env_mode = os.getenv("SGLANG_LTX2_TWO_STAGE_DEVICE_MODE")
+            env_mode = envs.SGLANG_LTX2_TWO_STAGE_DEVICE_MODE
             mode = (
                 _normalize_ltx2_two_stage_device_mode(env_mode)
                 if env_mode
@@ -1264,25 +1351,35 @@ class ServerArgs(DisaggServerArgsMixin):
                         for role, backend in sorted(text_encoder_roles.items())
                     ),
                 )
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2BasePipelineConfig,
+        )
         from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
             MiniMaxH3PipelineConfig,
         )
 
-        if (
-            self.backend != Backend.DIFFUSERS
-            and isinstance(self.pipeline_config, MiniMaxH3PipelineConfig)
-            and self.attention_backend in ("laser_attn", "ascend_sparse_attn")
-            and "text_encoder" not in self.component_attention_backends
-            and "text_encoder" not in self.component_attention_backend_roles
-        ):
-            # Laser and Ascend sparse attention target the H3 transformer. Keep the
-            # Qwen3-VL text encoder on SDPA to preserve its causal mask semantics.
-            logger.info(
-                "Automatically set torch_sdpa backend for the MiniMax H3 text "
-                "encoder; %s applies to the transformer",
-                self.attention_backend,
-            )
-            self.component_attention_backends["text_encoder"] = "torch_sdpa"
+        sparse_transformer_models = (
+            (MiniMaxH3PipelineConfig, ("laser_attn", "ascend_sparse_attn")),
+            (Magi2BasePipelineConfig, ("ascend_sparse_attn",)),
+        )
+        for pipeline_cls, sparse_backends in sparse_transformer_models:
+            if (
+                self.backend != Backend.DIFFUSERS
+                and isinstance(self.pipeline_config, pipeline_cls)
+                and self.attention_backend in sparse_backends
+                and "text_encoder" not in self.component_attention_backends
+                and "text_encoder" not in self.component_attention_backend_roles
+            ):
+                # Sparse attention targets the transformer. Keep the text
+                # encoder on SDPA to preserve its causal mask semantics.
+                logger.info(
+                    "Automatically set torch_sdpa backend for the %s text "
+                    "encoder; %s applies to the transformer",
+                    pipeline_cls.__name__,
+                    self.attention_backend,
+                )
+                self.component_attention_backends["text_encoder"] = "torch_sdpa"
+                break
 
         if self.ring_degree > 1:
             if (
@@ -1407,15 +1504,33 @@ class ServerArgs(DisaggServerArgsMixin):
             _pick(
                 lifetime_map,
                 self.dit_layerwise_residency_lifetime,
-                RESIDENCY_LIFETIME_FORWARD,
+                RESIDENCY_LIFETIME_STAGE,
             )
         )
+        if lifetime in RESIDENCY_LIFETIME_ALIASES:
+            logger.warning_once(
+                "Residency lifetime %r is now called %r; the old name still works.",
+                lifetime,
+                RESIDENCY_LIFETIME_ALIASES[lifetime],
+            )
+            lifetime = RESIDENCY_LIFETIME_ALIASES[lifetime]
         if lifetime not in RESIDENCY_LIFETIMES:
             raise ValueError(
                 f"unknown residency lifetime {lifetime!r} for component "
                 f"{component_name!r}, expected one of {RESIDENCY_LIFETIMES}"
             )
         return prefetch, resident, policy, lifetime
+
+    def is_layerwise_residency_policy_explicit(
+        self, component_name: str, *, dit_group: bool
+    ) -> bool:
+        """Whether auto placement must keep this component's residency policy."""
+        policy_map = self._parse_component_value_map(
+            self.layerwise_residency_policy, option="--layerwise-residency-policy"
+        )
+        return component_name in policy_map or (
+            dit_group and self.is_arg_explicitly_set("dit_layerwise_residency_policy")
+        )
 
     @staticmethod
     def _parse_component_attention_backend_map(
@@ -1592,6 +1707,23 @@ class ServerArgs(DisaggServerArgsMixin):
         if self.warmup_mode is None:
             self.warmup_mode = "off"
 
+        if self.bcg_extra_warmup_sampling_params:
+            if not (
+                self.enable_breakable_cuda_graph
+                and self.warmup_mode == "server"
+                and self.warmup_resolutions
+            ):
+                raise ValueError(
+                    "--bcg-extra-warmup-sampling-params requires server BCG warmup "
+                    "with --warmup-resolutions"
+                )
+            if not all(
+                isinstance(case, dict) for case in self.bcg_extra_warmup_sampling_params
+            ):
+                raise ValueError(
+                    "--bcg-extra-warmup-sampling-params expects JSON objects"
+                )
+
     @staticmethod
     def _require_port(port: int, name: str) -> None:
         """Raise if *port* is occupied (used under ``--strict-ports``)."""
@@ -1664,8 +1796,26 @@ class ServerArgs(DisaggServerArgsMixin):
             # CPU platform reuse num_gpus to represent num cpu numa nodes as devices
             self.num_gpus = self.tp_size
 
-        if self.hsdp_shard_dim is None:
-            self.hsdp_shard_dim = self.num_gpus
+        hsdp_replicate_explicit = self.is_arg_explicitly_set("hsdp_replicate_dim")
+        hsdp_shard_explicit = self.is_arg_explicitly_set("hsdp_shard_dim")
+        if (
+            self.dp_size > 1
+            and not hsdp_replicate_explicit
+            and not hsdp_shard_explicit
+            and self.num_gpus % self.dp_size == 0
+        ):
+            # Keep FSDP sharding strictly within each DP replica by default.
+            self.hsdp_replicate_dim = self.dp_size
+            self.hsdp_shard_dim = self.num_gpus // self.dp_size
+        elif self.hsdp_shard_dim is None:
+            if (
+                hsdp_replicate_explicit
+                and self.hsdp_replicate_dim > 0
+                and self.num_gpus % self.hsdp_replicate_dim == 0
+            ):
+                self.hsdp_shard_dim = self.num_gpus // self.hsdp_replicate_dim
+            else:
+                self.hsdp_shard_dim = self.num_gpus
 
         # --cfg-parallel-size takes precedence over --enable-cfg-parallel bool.
         if self.cfg_parallel_degree is not None:
@@ -1758,17 +1908,17 @@ class ServerArgs(DisaggServerArgsMixin):
                     "Automatically set kv_gather_degree=sp_degree=2; set "
                     "--ulysses-degree explicitly to keep the Ulysses exchange"
                 )
-            elif self._dit_num_attention_heads() % self.sp_degree:
+            elif (
+                incompatibility := self._ulysses_head_incompatibility_reason()
+            ) is not None:
                 # Ulysses splits attention heads across the SP ranks and fails
                 # at the first all-to-all; K/V gather keeps every head local
                 self.kv_gather_degree = self.sp_degree
                 self.sp_split_auto = True
                 logger.info(
-                    "Automatically set kv_gather_degree=sp_degree=%d: the DiT's "
-                    "%d attention heads do not divide across %d Ulysses ranks",
+                    "Automatically set kv_gather_degree=sp_degree=%d: %s",
                     self.sp_degree,
-                    self._dit_num_attention_heads(),
-                    self.sp_degree,
+                    incompatibility,
                 )
             else:
                 self.ulysses_degree = self.sp_degree
@@ -1808,11 +1958,72 @@ class ServerArgs(DisaggServerArgsMixin):
             # On CPU, the number of GPUs is determined by the TP and SP degrees.
             self.num_gpus = self.tp_size * self.sp_degree
 
+    def _dit_arch_config(self):
+        dit_config = getattr(self.pipeline_config, "dit_config", None)
+        return getattr(dit_config, "arch_config", None)
+
     def _dit_num_attention_heads(self) -> int:
         """Head count from the DiT arch config, or 0 when the config does not set it."""
-        dit_config = getattr(self.pipeline_config, "dit_config", None)
-        arch_config = getattr(dit_config, "arch_config", None)
+        arch_config = self._dit_arch_config()
         return getattr(arch_config, "num_attention_heads", 0) or 0
+
+    def _dit_num_kv_heads(self) -> int:
+        arch_config = self._dit_arch_config()
+        if arch_config is None:
+            return 0
+        for attr in _DIT_KV_HEAD_ATTRS:
+            value = getattr(arch_config, attr, None)
+            if value:
+                return int(value)
+        return 0
+
+    def _ulysses_head_incompatibility_reason(self) -> str | None:
+        tp_size = self.tp_size
+        sp_degree = self.sp_degree
+        if tp_size < 1 or sp_degree <= 1:
+            return None
+
+        q_heads = self._dit_num_attention_heads()
+        if q_heads > 0:
+            if q_heads % tp_size != 0:
+                return (
+                    f"the DiT's {q_heads} query heads do not divide across "
+                    f"tp_size={tp_size}"
+                )
+            local_q_heads = q_heads // tp_size
+            if local_q_heads % sp_degree != 0:
+                return (
+                    f"the DiT's {local_q_heads} TP-local query heads "
+                    f"({q_heads} / tp_size={tp_size}) do not divide across "
+                    f"{sp_degree} Ulysses ranks"
+                )
+
+        kv_heads = self._dit_num_kv_heads()
+        if kv_heads > 0:
+            # Mirror QKVParallelLinear: replicate KV heads when tp_size >= kv_heads
+            # (1 local KV head per TP rank), otherwise shard them across TP.
+            if tp_size >= kv_heads:
+                if tp_size % kv_heads != 0:
+                    return (
+                        f"tp_size={tp_size} is not divisible by the DiT's "
+                        f"{kv_heads} KV heads"
+                    )
+                local_kv_heads = 1
+            else:
+                if kv_heads % tp_size != 0:
+                    return (
+                        f"the DiT's {kv_heads} KV heads do not divide across "
+                        f"tp_size={tp_size}"
+                    )
+                local_kv_heads = kv_heads // tp_size
+            if local_kv_heads % sp_degree != 0:
+                return (
+                    f"the DiT's {local_kv_heads} TP-local KV heads "
+                    f"({kv_heads} total, tp_size={tp_size}) do not divide across "
+                    f"{sp_degree} Ulysses ranks"
+                )
+
+        return None
 
     def _model_default_uses_cfg(self) -> bool:
         """
@@ -1823,7 +2034,9 @@ class ServerArgs(DisaggServerArgsMixin):
         """
         from sglang.multimodal_gen.registry import get_model_info
 
-        model_info = get_model_info(self.model_path, self.backend, self.model_id)
+        model_info = get_model_info(
+            self.model_path, self.backend, self.model_id, revision=self.revision
+        )
         if model_info is None:
             return False
         default_params = model_info.sampling_param_cls()
@@ -1925,10 +2138,25 @@ class ServerArgs(DisaggServerArgsMixin):
             return RESIDENT
         if component_name in self._required_resident_components:
             return RESIDENT
+        auto_mode = self.auto_residency_mode(component_name)
+        if auto_mode is not None:
+            return auto_mode
+        return self.configured_residency_mode(component_name)
+
+    def configured_residency_mode(self, component_name: str) -> str:
+        """Placement from user options and startup defaults, ignoring runtime overrides."""
+        if current_platform.is_cpu():
+            return RESIDENT
 
         explicit_mode = self.explicit_residency_mode(component_name)
         if explicit_mode is not None:
             return explicit_mode
+
+        default_mode = self.__dict__.get("_default_residency_modes", {}).get(
+            component_name
+        )
+        if default_mode is not None:
+            return default_mode
 
         component_names = normalize_layerwise_offload_components(
             self.layerwise_offload_components
@@ -1961,6 +2189,48 @@ class ServerArgs(DisaggServerArgsMixin):
             return COMPONENT_OFFLOAD if self.vae_cpu_offload else RESIDENT
         return RESIDENT
 
+    def component_residency_requirement(self, component_name: str) -> str | None:
+        """The feature that requires this component resident, if any."""
+        return self._required_resident_components.get(component_name)
+
+    def auto_residency_mode(self, component_name: str) -> str | None:
+        return self.__dict__.get("_auto_residency_modes", {}).get(component_name)
+
+    def set_auto_residency_mode(self, component_name: str, mode: str) -> None:
+        if mode not in (RESIDENT, COMPONENT_OFFLOAD, LAYERWISE_OFFLOAD):
+            raise ValueError(f"invalid auto residency mode {mode!r}")
+        owner = self._required_resident_components.get(component_name)
+        if owner is not None and mode != RESIDENT:
+            raise ValueError(
+                f"cannot set {component_name!r} to {mode!r}; "
+                f"{owner} requires it resident"
+            )
+        self.__dict__.setdefault("_auto_residency_modes", {})[component_name] = mode
+
+    def clear_auto_residency_mode(self, component_name: str) -> None:
+        self.__dict__.get("_auto_residency_modes", {}).pop(component_name, None)
+
+    def set_default_residency_mode(self, component_name: str, mode: str) -> None:
+        if mode not in COMPONENT_RESIDENCY_MODES:
+            raise ValueError(f"invalid default residency mode {mode!r}")
+        self.__dict__.setdefault("_default_residency_modes", {})[component_name] = mode
+
+    def host_pin_budget(self) -> "HostPinBudget":
+        """This worker's HostPin ledger, shared by every pinned-host spender.
+
+        Kept out of the dataclass fields so serialization and logging of
+        ServerArgs stay unchanged.
+        """
+        from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+            HostPinBudget,
+        )
+
+        budget = self.__dict__.get("_host_pin_budget")
+        if budget is None:
+            budget = HostPinBudget(node_local_ranks=self.node_local_gpu_worker_count)
+            self.__dict__["_host_pin_budget"] = budget
+        return budget
+
     def should_cpu_offload_component(self, component_name: str) -> bool:
         return self.residency_mode(component_name) in (
             COMPONENT_OFFLOAD,
@@ -1983,7 +2253,7 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"{feature_name} requires {component_name!r} to be resident; "
                 f"got {configured_mode!r} from an explicit residency option"
             )
-        self._required_resident_components.add(component_name)
+        self._required_resident_components.setdefault(component_name, feature_name)
 
     def should_use_fsdp_for_component(self, component_name: str) -> bool:
         return bool(
@@ -2290,6 +2560,12 @@ class ServerArgs(DisaggServerArgsMixin):
 
     @staticmethod
     def add_cli_args(parser: FlexibleArgumentParser) -> FlexibleArgumentParser:
+        parser.add_argument(
+            "--action-session-gpu-budget-mib",
+            type=int,
+            default=None,
+            help="Per-worker budget in MiB for retained action session tensors.",
+        )
         # Model and path configuration
         parser.add_argument(
             "--model-path",
@@ -2814,6 +3090,20 @@ class ServerArgs(DisaggServerArgsMixin):
                 "bounded execution caps."
             ),
         )
+        parser.add_argument(
+            "--bcg-extra-warmup-sampling-params",
+            action="extend",
+            type=json.loads,
+            nargs="+",
+            default=ServerArgs.bcg_extra_warmup_sampling_params,
+            metavar="JSON",
+            help=(
+                "Additional independent sampling-parameter objects to warm at each "
+                "explicit --warmup-resolutions size after the primary BCG warmup. "
+                "Each starts from the model defaults, for example "
+                """'{"quality":"lossless","num_outputs_per_prompt":2}' '{"quality":"high"}'."""
+            ),
+        )
         # component residency and legacy offload controls
         parser.add_argument(
             "--component-residency",
@@ -2899,7 +3189,7 @@ class ServerArgs(DisaggServerArgsMixin):
             "once per request rather than once per step, so this trades VRAM for "
             "lower denoise latency when memory is available. How long they stay on "
             "the GPU is --dit-layerwise-residency-lifetime: released when the "
-            "request finishes by default, or kept for the life of the server.",
+            "denoise stage finishes by default, or kept for the life of the server.",
         )
         parser.add_argument(
             "--layerwise-prefetch-size",
@@ -2941,8 +3231,8 @@ class ServerArgs(DisaggServerArgsMixin):
             default=None,
             help="Per-component override of --dit-layerwise-residency-lifetime, as "
             "component=value entries, e.g. --layerwise-residency-lifetime "
-            "transformer=permanent,video_vae=forward. 'forward' releases a "
-            "component's resident layers when it finishes running for a request; "
+            "transformer=permanent,video_vae=stage. 'stage' releases a "
+            "component's resident layers when its stage finishes for a request; "
             "'permanent' places them on the GPU at load time and never releases "
             "them.",
         )
@@ -2963,16 +3253,17 @@ class ServerArgs(DisaggServerArgsMixin):
         parser.add_argument(
             "--dit-layerwise-residency-lifetime",
             type=str,
-            choices=RESIDENCY_LIFETIMES,
+            choices=(*RESIDENCY_LIFETIMES, *RESIDENCY_LIFETIME_ALIASES),
+            metavar="{" + ",".join(RESIDENCY_LIFETIMES) + "}",
             default=ServerArgs.dit_layerwise_residency_lifetime,
             help="How long the DiT layers kept by --dit-layerwise-resident-layers "
-            "stay on the GPU. 'forward' (default): placed when the DiT starts its "
+            "stay on the GPU. 'stage' (default): placed when the DiT starts its "
             "denoise steps for a request and released when they finish, so they "
             "are transferred once per request and keep a copy in host memory. "
             "'permanent': placed at load time, no host copy, never released -- "
             "one transfer for the life of the server. Choose 'permanent' when the "
             "resident layers of every component fit on the GPU together; with "
-            "'forward' only the running component holds its set, so the peak is "
+            "'stage' only the running component holds its set, so the peak is "
             "the largest set rather than their sum.",
         )
 
@@ -3096,7 +3387,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 "auto-detected from the checkpoint config or safetensors metadata when "
                 "possible. Use this flag to override auto-detection. "
                 "Online (post-load) quantization from a BF16/FP16 checkpoint "
-                "is supported for 'fp8', 'mxfp4', 'convrot_int8' (ConvRot INT8 "
+                "is supported for 'fp8', 'mxfp4', 'mxfp6', 'a6w4', 'convrot_int8' "
+                "(ConvRot INT8 "
                 "W8A8; runs on SGLang's JIT-compiled fused ops on CC 9.0, 10.0, "
                 "12.0 and 12.1, else on comfy_kitchen; see "
                 "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND) and 'nvfp4' (NVFP4 W4A4, "
@@ -3105,7 +3397,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 "Other methods "
                 "('modelopt', 'modelopt_fp8', 'modelopt_fp4', 'mxfp8', "
                 "'mxfp4_npu', 'modelslim') require a pre-quantized checkpoint. "
-                "Note: 'mxfp4' targets ROCm + MI350+ (gfx95x); "
+                "Note: 'mxfp4', 'mxfp6' and 'a6w4' (MXFP6 activations by MXFP4 "
+                "weights) target ROCm + MI350+ (gfx95x); "
                 "'mxfp4_npu' / 'mxfp8' target Ascend NPU (Ascend 950 series for mxfp4_npu)."
             ),
         )
@@ -3116,8 +3409,8 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.quantization_ignored_layers,
             help=(
                 "Layer name patterns to keep unquantized during online quantization "
-                "(fp8/mxfp4/convrot_int8/nvfp4). Each pattern is matched against the "
-                "layer prefix. "
+                "(fp8/mxfp4/mxfp6/a6w4/convrot_int8/nvfp4). Each pattern is matched "
+                "against the layer prefix. "
                 "Example: --quantization-ignored-layers img_mod txt_mod to_out"
             ),
         )
@@ -3297,6 +3590,17 @@ class ServerArgs(DisaggServerArgsMixin):
             help='Directory path to save uploaded input images/videos. Set to "" to disable persistent saving.',
         )
         parser.add_argument(
+            "--allowed-local-media-paths",
+            nargs="*",
+            help="Allow client media files only under these directories or at these exact paths. An empty list denies all client files.",
+        )
+        parser.add_argument(
+            "--allow-local-media-files",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help="Allow local media named by clients, subject to the local path allowlist.",
+        )
+        parser.add_argument(
             "--allowed-media-domains",
             type=str,
             nargs="*",
@@ -3381,6 +3685,38 @@ class ServerArgs(DisaggServerArgsMixin):
             type=str,
             default=ServerArgs.lora_weight_name,
             help="Specific safetensors filename to load from a multi-file LoRA repo",
+        )
+        parser.add_argument(
+            "--lora-paths",
+            type=str,
+            nargs="*",
+            default=ServerArgs.lora_paths,
+            help=(
+                "LoRA adapters requests can select in their lora field, as "
+                "NAME=PATH (local file or HF hub id) or PATH. Each loads on first "
+                "use."
+            ),
+        )
+        parser.add_argument(
+            "--allow-request-lora-paths",
+            action=StoreBoolean,
+            default=ServerArgs.allow_request_lora_paths,
+            help=(
+                "Let a request's lora field load any local path or HF hub id, "
+                "not only the adapters registered with --lora-paths or loaded by "
+                "the server. Loading an adapter otherwise takes the admin key, so "
+                "enable this only for trusted clients."
+            ),
+        )
+        parser.add_argument(
+            "--max-device-loras",
+            type=int,
+            default=ServerArgs.max_device_loras,
+            help=(
+                "Maximum LoRA adapters kept in device memory. Loading another "
+                "evicts the least recently used request adapter; the server's own "
+                "adapters (--lora-path, /v1/set_lora) and the active one stay."
+            ),
         )
         # Add pipeline configuration arguments
         PipelineConfig.add_cli_args(parser)
@@ -3556,14 +3892,9 @@ class ServerArgs(DisaggServerArgsMixin):
     def scheduler_endpoint_for(self, replica: int) -> str:
         """Ingress endpoint of one DP replica's driver rank.
 
-        The scheduler ingress is an unauthenticated pickle-RPC endpoint
-        (``managers/scheduler.py`` ``recv_reqs`` deserializes client bytes
-        with ``pickle.loads``), so it must never be derived from the public
-        ``--host``: binding it to ``0.0.0.0`` would expose unsafe
-        deserialization to the network (CVE-2026-3059 family). Wildcard hosts
-        are pinned to loopback; IPv6 hosts also use IPv4 loopback for internal
-        ZMQ compatibility. Explicit non-wildcard IPv4 hosts and hostnames
-        (used for intentional cross-machine deployments) are honored.
+        The scheduler RPC socket carries privileged control messages. Keep it
+        on loopback for wildcard and IPv6 public hosts. Explicit concrete IPv4
+        hosts and hostnames support intentional multi-host deployments.
         """
         scheduler_host = self.host
         if (
@@ -3640,6 +3971,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 and alias_suffix is not None
                 and key_part.startswith("--")
                 and key_part.endswith(alias_suffix)
+                # The retired sampling flag must not become a component path.
+                and key_part != "--moba-config-path"
             ):
                 component = key_part[2 : -len(alias_suffix)].replace("-", "_")
 
@@ -4203,6 +4536,15 @@ class ServerArgs(DisaggServerArgsMixin):
                     "so there is no resident set to place."
                 )
 
+        if self.dit_layerwise_residency_lifetime in RESIDENCY_LIFETIME_ALIASES:
+            renamed = RESIDENCY_LIFETIME_ALIASES[self.dit_layerwise_residency_lifetime]
+            logger.warning(
+                "--dit-layerwise-residency-lifetime %r is now called %r; the old "
+                "name still works.",
+                self.dit_layerwise_residency_lifetime,
+                renamed,
+            )
+            self.dit_layerwise_residency_lifetime = renamed
         if self.dit_layerwise_residency_lifetime not in RESIDENCY_LIFETIMES:
             raise ValueError(
                 f"Invalid --dit-layerwise-residency-lifetime "
@@ -4269,8 +4611,8 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _validate_direct_gpu_weight_loading(self) -> None:
         if self.direct_gpu_weight_loading:
-            if not current_platform.is_cuda():
-                raise ValueError("--direct-gpu-weight-loading requires CUDA")
+            if not (current_platform.is_cuda() or current_platform.is_rocm()):
+                raise ValueError("--direct-gpu-weight-loading requires CUDA or ROCm")
             if (
                 self.should_cpu_offload_component("transformer")
                 or self.residency_mode("transformer") == LAYERWISE_OFFLOAD
@@ -4289,8 +4631,10 @@ class ServerArgs(DisaggServerArgsMixin):
         for component_name, enabled in self.component_direct_gpu_weight_loading.items():
             if not enabled:
                 continue
-            if not current_platform.is_cuda():
-                raise ValueError("--component-direct-gpu-weight-loading requires CUDA")
+            if not (current_platform.is_cuda() or current_platform.is_rocm()):
+                raise ValueError(
+                    "--component-direct-gpu-weight-loading requires CUDA or ROCm"
+                )
             if self.should_start_component_on_cpu(component_name):
                 raise ValueError(
                     "--component-direct-gpu-weight-loading requires "
@@ -4336,7 +4680,8 @@ class ServerArgs(DisaggServerArgsMixin):
             )
 
         if (
-            self.hsdp_replicate_dim > self.num_gpus
+            self.hsdp_replicate_dim < 1
+            or self.hsdp_replicate_dim > self.num_gpus
             or self.num_gpus % self.hsdp_replicate_dim != 0
         ):
             raise ValueError(
@@ -4344,20 +4689,50 @@ class ServerArgs(DisaggServerArgsMixin):
             )
 
         if (
-            self.hsdp_shard_dim > self.num_gpus
+            self.hsdp_shard_dim < 1
+            or self.hsdp_shard_dim > self.num_gpus
             or self.num_gpus % self.hsdp_shard_dim != 0
         ):
             raise ValueError(
                 f"num_gpus ({self.num_gpus}) must be >= and divisible by hsdp_shard_dim ({self.hsdp_shard_dim})"
             )
 
+        if self.dp_size < 1:
+            raise ValueError("--dp-size must be a natural number")
+
         if self.num_gpus % self.dp_size != 0:
             raise ValueError(
                 f"num_gpus ({self.num_gpus}) must be divisible by dp_size ({self.dp_size})"
             )
 
-        if self.dp_size < 1:
-            raise ValueError("--dp-size must be a natural number")
+        if self.use_fsdp_inference and self.tp_size > 1:
+            if self.is_arg_explicitly_set("use_fsdp_inference"):
+                raise ValueError(
+                    "--use-fsdp-inference cannot be combined with --tp-size > 1 "
+                    "yet because the flat HSDP mesh would span tensor-parallel "
+                    "shards; disable --use-fsdp-inference or set --tp-size 1."
+                )
+            logger.warning(
+                "--tp-size=%d is set, automatically disabling use_fsdp_inference "
+                "because the flat HSDP mesh would span tensor-parallel shards.",
+                self.tp_size,
+            )
+            self.use_fsdp_inference = False
+
+        if self.use_fsdp_inference:
+            if self.hsdp_replicate_dim * self.hsdp_shard_dim != self.num_gpus:
+                raise ValueError(
+                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) * "
+                    f"hsdp_shard_dim ({self.hsdp_shard_dim}) must equal "
+                    f"num_gpus ({self.num_gpus}) when --use-fsdp-inference is enabled"
+                )
+            if self.hsdp_replicate_dim % self.dp_size != 0:
+                raise ValueError(
+                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) must be "
+                    f"divisible by dp_size ({self.dp_size}) when "
+                    "--use-fsdp-inference is enabled so FSDP does not shard "
+                    "across data-parallel replicas"
+                )
 
         if self.dp_size > 1 and self.disagg_role != RoleType.MONOLITHIC:
             raise ValueError(
@@ -4469,10 +4844,19 @@ def set_global_server_args(server_args: ServerArgs):
 
 def configure_media_url_policy(server_args: ServerArgs) -> None:
     """Apply the client media URL policy to this process's media loaders."""
+    if not isinstance(server_args.allow_local_media_files, bool):
+        raise ValueError("allow_local_media_files must be a boolean")
+    paths = server_args.allowed_local_media_paths
+    if paths is not None and (
+        not isinstance(paths, list) or not all(isinstance(path, str) for path in paths)
+    ):
+        raise ValueError("allowed_local_media_paths must be a list of paths")
     configure_media_url_security(
         server_args.allowed_media_domains,
         server_args.media_url_max_file_size_mb,
         server_args.media_url_timeout,
+        allow_local_files=server_args.allow_local_media_files,
+        allowed_local_media_paths=server_args.allowed_local_media_paths,
         allow_private_media_hosts=server_args.allow_private_media_hosts,
     )
 

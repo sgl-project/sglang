@@ -217,6 +217,7 @@ def _fake_layer(
         weight_scale_inv=torch.rand(rows // block[0], k // block[1], device=device)
         * 0.01
         + 1e-3,
+        small_m_w8a16=False,  # set by process_weights_after_loading (SM10x kernel only)
     )
     attn = types.SimpleNamespace(qkv_proj=proj, q_size=q_size, kv_size=kv_size)
     return types.SimpleNamespace(self_attn=attn)

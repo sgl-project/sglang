@@ -3,7 +3,10 @@ title: Beam 1.0
 description: "Deploy Reflection Beam 1.0 with SGLang on B300, GB300, H200, and RTX PRO 6000: NVFP4, FP8, and BF16 recipes for low latency and high throughput."
 tag: NEW
 modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 

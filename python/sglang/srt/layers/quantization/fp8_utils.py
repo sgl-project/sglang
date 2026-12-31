@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import inspect
 import logging
 import re
+from contextlib import contextmanager
 from enum import Enum
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.kernels.ops.gemm.blackwell_fp8_block_gemv import (
+    blackwell_fp8_block_gemv,
+    use_blackwell_fp8_block_gemv,
+)
 from sglang.kernels.ops.gemm.fp8_kernel import (
     get_w8a8_channelwise_fp8_config,
     triton_scaled_mm,
@@ -32,6 +38,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_quant_fp8,
     static_quant_fp8,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers import deep_gemm_wrapper, offloader
@@ -49,7 +56,6 @@ from sglang.srt.utils import (
     get_device_capability,
     get_device_name,
     get_device_sm,
-    get_hip_version,
     is_cuda,
     is_flashinfer_available,
     is_gfx95_supported,
@@ -60,6 +66,11 @@ from sglang.srt.utils import (
     is_npu,
     is_sail,
     is_xpu,
+)
+from sglang.srt.utils.aiter import (
+    use_aiter,
+    use_aiter_bpreshuffle_gfx95,
+    use_aiter_gfx95,
 )
 from sglang.srt.utils.common import torch_release
 from sglang.srt.utils.custom_op import register_custom_op
@@ -81,18 +92,23 @@ _is_gfx1250_supported = is_gfx1250_supported()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_sail = is_sail()
+_sail_channelwise_fp8_linear = None
+if _is_sail:
+    from sglang.srt.hardware_backend.sail.quantization.fp8 import (
+        try_channelwise_fp8_linear as _sail_channelwise_fp8_linear,
+    )
 
 # gfx1250 (RDNA4) cannot compile the AITER CK quant/GEMM kernels, and even when
 # CK builds it lacks the MFMA/WMMA instructions those kernels rely on. Force the
 # pure-triton block-fp8 path on gfx1250.
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip and not _is_gfx1250_supported
-_use_aiter_gfx95 = _use_aiter and _is_gfx95_supported
-_use_aiter_gfx942 = _use_aiter and is_gfx942_supported()
+_use_aiter_ck = use_aiter() and not _is_gfx1250_supported
+_use_aiter_gfx95 = use_aiter_gfx95()
+_use_aiter_gfx942 = _use_aiter_ck and is_gfx942_supported()
 # Conservative, not a tuned crossover: ptpc beat block-fp8 up to M=512 on
 # MiniMax-M3 TP4 gfx950 shapes, but lost past M=64 on narrow ones (K=768).
 MXFP8_DENSE_PTPC_DECODE_MAX_M = 128
 # ROCm 7.0 hipcc miscompiles gemm_a8w8_blockscale_bpreshuffle on gfx95 (#23319).
-_use_aiter_bpreshuffle_gfx95 = _use_aiter_gfx95 and get_hip_version() >= (7, 2, 0)
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 # gfx95 + ROCm < 7.2: bpreshuffle CK is disabled (above), and the non-bpreshuffle
 # fallback ck_gemm_a8w8_blockscale returns NaN above a per-shape M for some shapes
 # (measured NaN onset: (2560,4096)@M>=4096, (4096,1024)@M>=8192 at TP8; at TP4 the
@@ -312,7 +328,9 @@ def view_aiter_fused_rms_transposed_fp8_scale_tuple(
     return (value[0], view_aiter_fused_rms_transposed_fp8_scale(value[1]), *value[2:])
 
 
-def emit_transposed_bpreshuffle_scale(m: int, *, on_bpreshuffle_gfx95: bool) -> bool:
+def emit_transposed_bpreshuffle_scale(
+    m: int, *, on_bpreshuffle_gfx95: bool, bpreshuffled_gfx942: bool = False
+) -> bool:
     """Whether a producer should emit its fp8 scale already transposed.
 
     Producer sites choose between two equivalent gfx95 bpreshuffle scale layouts:
@@ -322,9 +340,11 @@ def emit_transposed_bpreshuffle_scale(m: int, *, on_bpreshuffle_gfx95: bool) -> 
     zero-copy path is only taken on gfx95 bpreshuffle and only for M(tokens) >= 2:
     at M == 1 the ``[1, G]`` and ``[G, 1]`` byte orders coincide, so the transposed
     emit buys nothing and the materialize path is used. Centralizes the gate shared
-    by the gfx95 bpreshuffle producer sites.
+    by the gfx95 bpreshuffle producer sites. ``bpreshuffled_gfx942`` opts in a
+    producer whose consumer runs the gfx942 preshuffled CK GEMM, which reads the
+    same layout.
     """
-    return on_bpreshuffle_gfx95 and m >= 2
+    return (on_bpreshuffle_gfx95 or bpreshuffled_gfx942) and m >= 2
 
 
 def use_aiter_triton_gemm_w8a8_tuned_gfx950(n: int, k: int) -> bool:
@@ -355,7 +375,7 @@ def aiter_block_fp8_preshuffles(n: int, k: int) -> bool:
     )
 
 
-if _use_aiter:
+if _use_aiter_ck:
     import aiter
     from aiter import gemm_a8w8_blockscale as ck_gemm_a8w8_blockscale
     from aiter import (
@@ -376,7 +396,7 @@ if _use_aiter:
     )
 
 _use_aiter_mxfp8_gfx1250 = False
-if envs.SGLANG_USE_AITER.get() and _is_hip and _is_gfx1250_supported:
+if use_aiter() and _is_gfx1250_supported:
     try:
         from aiter import dtypes as aiter_dtypes
         from aiter.ops.gemm_op_a8w8 import (
@@ -605,6 +625,29 @@ def flashinfer_per_tensor_fp8_supported() -> bool:
 if flashinfer_per_tensor_fp8_supported():
     from flashinfer import bmm_fp8 as _raw_flashinfer_bmm_fp8
 
+    @lru_cache(maxsize=1)
+    def _get_flashinfer_bmm_fp8_direct():
+        # Bypass FlashInfer's per-call autotuner/validator (~180us) when untuned.
+        # "bias" marks FlashInfer >= 0.7.8's 8-arg bmm_fp8_run_with_descriptor ABI.
+        try:
+            if "bias" not in inspect.signature(_raw_flashinfer_bmm_fp8).parameters:
+                return None
+            from flashinfer.autotuner import AutoTuner
+            from flashinfer.gemm.gemm_base import (
+                DEFAULT_WORKSPACE_SIZE,
+                gen_gemm_module,
+            )
+            from flashinfer.utils import _get_stream_cache_buf
+
+            return (
+                AutoTuner.get()._has_tune_data,
+                gen_gemm_module().build_and_load().bmm_fp8_run_with_descriptor,
+                _get_stream_cache_buf,
+                DEFAULT_WORKSPACE_SIZE,
+            )
+        except (ImportError, AttributeError):
+            return None
+
     @register_custom_op(
         op_name="flashinfer_bmm_fp8",
         mutates_args=[],
@@ -620,6 +663,52 @@ if flashinfer_per_tensor_fp8_supported():
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
         m, n = q_input.shape[0], weight.shape[1]
+        if get_platform().is_sm120:
+            k = q_input.shape[1]
+            # Both FlashInfer cublasLt entries hardcode ld=K and assume tight
+            # row-major [M, K] input, tight column-major [K, N] weight, and
+            # scalar CUDA fp32 scales.
+            if (
+                not q_input.is_cuda
+                or not weight.is_cuda
+                or not q_input.is_contiguous()
+                or (k > 1 and weight.stride(0) != 1)
+                or (n > 1 and weight.stride(1) != k)
+            ):
+                raise ValueError(
+                    "flashinfer_bmm_fp8 requires contiguous CUDA [M, K] input and "
+                    f"tight column-major [K, N] weight, got strides "
+                    f"{tuple(q_input.stride())} and {tuple(weight.stride())}."
+                )
+            if (
+                x_scale.numel() != 1
+                or weight_scale.numel() != 1
+                or not x_scale.is_cuda
+                or not weight_scale.is_cuda
+                or x_scale.dtype != torch.float32
+                or weight_scale.dtype != torch.float32
+            ):
+                raise ValueError(
+                    "flashinfer_bmm_fp8 requires single-element CUDA float32 scales."
+                )
+            if m == 0:
+                return q_input.new_empty((0, n), dtype=out_dtype)
+            direct = _get_flashinfer_bmm_fp8_direct()
+            if direct is not None and not direct[0]("fp8_gemm"):
+                _, run_desc, get_ws, ws_bytes = direct
+                out = q_input.new_empty((1, m, n), dtype=out_dtype)
+                ws = get_ws("bmm_fp8_workspace", ws_bytes, q_input.device)
+                run_desc(
+                    q_input.unsqueeze(0),
+                    weight.unsqueeze(0),
+                    out,
+                    x_scale,
+                    weight_scale,
+                    ws,
+                    None,
+                    None,
+                )
+                return out.view(m, n)
         return _raw_flashinfer_bmm_fp8(
             q_input.unsqueeze(0),
             weight.unsqueeze(0),
@@ -635,6 +724,7 @@ def _fake_flashinfer_mxfp8_quantize(
     _is_sf_swizzled_layout: bool = True,
     alignment: int = 32,
     backend: str = "cute-dsl",
+    batch_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     m = input.numel() // input.shape[-1]
     k_aligned = ((input.shape[-1] + alignment - 1) // alignment) * alignment
@@ -671,7 +761,7 @@ if get_platform().is_blackwell and is_flashinfer_available():
 
         major, minor = get_device_capability()
         # SM120/121: CUTLASS only.
-        # SM100/103: TRTLLM only.
+        # SM100/103: TRTLLM, see _trtllm_block_fp8_prefers_cutlass for CUTLASS.
         if major >= 12:
             return "cutlass"
         return "trtllm"
@@ -681,7 +771,7 @@ if get_platform().is_blackwell and is_flashinfer_available():
     @register_custom_op(
         op_name="flashinfer_gemm_fp8_nt_groupwise",
         mutates_args=[],
-        fake_impl=lambda q_input, weight, x_scale, weight_scale, out_dtype: (
+        fake_impl=lambda q_input, weight, x_scale, weight_scale, out_dtype, backend: (
             q_input.new_empty((q_input.shape[0], weight.shape[0]), dtype=out_dtype)
         ),
     )
@@ -691,8 +781,8 @@ if get_platform().is_blackwell and is_flashinfer_available():
         x_scale: torch.Tensor,
         weight_scale: torch.Tensor,
         out_dtype: torch.dtype,
+        backend: str,
     ) -> torch.Tensor:
-        backend = _get_flashinfer_groupwise_backend()
         if backend == "cutlass":
             # FlashInfer CUTLASS groupwise kernel requires contiguous scale tensors
             x_scale = x_scale.contiguous()
@@ -727,23 +817,28 @@ if get_platform().is_blackwell and is_flashinfer_available():
         is_sf_swizzled_layout: bool = True,
         alignment: int = 32,
         backend: str = "cute-dsl",
+        batch_invariant: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """FlashInfer's MXFP8 quantizer. ``batch_invariant`` runs its batch-invariant
+        kernel in place of ``backend``; pass ``use_flashinfer_bi_quantizers(input.device)``."""
         return _raw_flashinfer_mxfp8_quantize(
             input,
             is_sf_swizzled_layout=is_sf_swizzled_layout,
             alignment=alignment,
-            backend=backend,
+            # FlashInfer's batch-invariant kernel takes the "auto" backend only.
+            backend="auto" if batch_invariant else backend,
             sf_swizzle_layout=(
                 SfLayout.layout_128x4
                 if is_sf_swizzled_layout
                 else SfLayout.layout_linear
             ),
+            batch_invariant=batch_invariant,
         )
 
     @register_custom_op(
         op_name="flashinfer_mm_mxfp8",
         mutates_args=[],
-        fake_impl=lambda q_input, weight_t, x_scale_u8, weight_scale_t, out_dtype, use_8x4_sf_layout=False, backend="auto": (
+        fake_impl=lambda q_input, weight_t, x_scale_u8, weight_scale_t, out_dtype, use_8x4_sf_layout=False, backend="auto", batch_invariant=False: (
             q_input.new_empty((q_input.shape[0], weight_t.shape[1]), dtype=out_dtype)
         ),
     )
@@ -755,7 +850,21 @@ if get_platform().is_blackwell and is_flashinfer_available():
         out_dtype: torch.dtype,
         use_8x4_sf_layout: bool = False,
         backend: str = "auto",
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
+        if batch_invariant:
+            # FlashInfer's batch-invariant MXFP8 kernel replaces the backends and
+            # the autotuner; the dispatch cache only memoizes cute-dsl checks.
+            return _raw_flashinfer_mm_mxfp8(
+                q_input,
+                weight_t,
+                x_scale_u8,
+                weight_scale_t,
+                out_dtype=out_dtype,
+                use_8x4_sf_layout=use_8x4_sf_layout,
+                backend=backend,
+                batch_invariant=True,
+            )
         return _flashinfer_mm_mxfp8_impl(
             q_input,
             weight_t,
@@ -801,12 +910,7 @@ def _h20_swapab_opt_out() -> bool:
         batch_invariant_or_deterministic,
     )
 
-    try:
-        return batch_invariant_or_deterministic()
-    except ValueError:
-        # No runtime context: a standalone FP8 linear (diffusion, unit construction)
-        # has no server to have enabled deterministic inference either.
-        return False
+    return batch_invariant_or_deterministic()
 
 
 def _is_h20() -> bool:
@@ -867,7 +971,11 @@ def dispatch_w8a8_block_fp8_linear(
         # Auto mode: Select based purely on hardware/backend availability
         linear = _dispatch_auto_backend(act_scale_ue8m0=act_scale_ue8m0)
     # Preserve the unwrapped callable when no activation policy needs binding.
-    if act_scale_ue8m0 and linear is deepgemm_w8a8_block_fp8_linear_with_fallback:
+    # Triton's group-128 UE8M0 path uses the CUDA JIT quantizer.
+    if act_scale_ue8m0 and (
+        linear is deepgemm_w8a8_block_fp8_linear_with_fallback
+        or (_is_cuda and linear is triton_w8a8_block_fp8_linear)
+    ):
         return partial(linear, act_scale_ue8m0=True)
     return linear
 
@@ -931,6 +1039,11 @@ def can_use_xpu_fp8_moe(
     use_mxfp8: bool = False,
 ) -> bool:
     """Check FP8 layouts and runner options supported by native XPU MoE."""
+    if _is_xpu:
+        from sgl_kernel import is_xe3_arch
+
+        if is_xe3_arch():
+            return False
     valid_block = (
         weight_block_size in (None, [1, 32])
         if use_mxfp8
@@ -946,10 +1059,33 @@ def can_use_xpu_fp8_moe(
         and config.num_local_experts is not None
         and config.num_experts != config.num_local_experts
     )
+    # The kernel takes a SwiGLU clamp only with the GPT-OSS alpha. Its alpha-free
+    # clamp op (silu_and_mul_clamp) clamps before SiLU, while gemm1_clamp_limit
+    # alone (BailingMoeV3, Step-3.5) clamps after it, as the triton runner does.
+    supported_clamp = config.gemm1_clamp_limit is None or config.gemm1_alpha is not None
+    hidden_size = config.hidden_size
+    intermediate_size = config.intermediate_size_per_partition
+    supported_shape = hidden_size is None or intermediate_size is None
+    if not supported_shape:
+        w13_n = intermediate_size * 2 if config.is_gated else intermediate_size
+        supported_shape = (
+            w13_n % 64 == 0 and hidden_size % 64 == 0 and intermediate_size % 32 == 0
+        )
+        if weight_block_size is not None and not use_mxfp8:
+            block_n, block_k = weight_block_size
+            supported_shape = (
+                supported_shape
+                and intermediate_size % block_n == 0
+                and intermediate_size % block_k == 0
+                and hidden_size % block_n == 0
+                and hidden_size % block_k == 0
+            )
     return (
         config.params_dtype == torch.bfloat16
         and valid_block
+        and supported_shape
         and supported_act
+        and supported_clamp
         and not config.apply_router_weight_on_input
         and not config.no_combine
         and not is_ep
@@ -1107,21 +1243,37 @@ def can_serve_block_fp8_as_mxfp8(
     return not resolve_block_fp8_mxfp8_backend().is_unsupported()
 
 
-def _b12x_or_cutlass_mxfp8_linear(input, weight, *args, **kwargs):
+def _uses_b12x_for_block_fp8_mxfp8(backend: Mxfp8DenseGemmBackend) -> bool:
+    return (
+        backend.is_flashinfer_cutlass()
+        and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
+    )
+
+
+def block_fp8_mxfp8_k_alignment(backend: Mxfp8DenseGemmBackend) -> int:
+    """Minimum K alignment for serving a 32-wide-K ue8m0 block-fp8 linear via MXFP8.
+
+    On SM12x, FlashInfer's b12x kernel requires K % 128 == 0; falling back to
+    CUTLASS MXFP8 for K % 128 != 0 is 2-3x slower than keeping the layer on the
+    Triton block-FP8 kernel.
+    """
+    return 128 if _uses_b12x_for_block_fp8_mxfp8(backend) else 32
+
+
+def _b12x_or_cutlass_mxfp8_linear(
+    input, weight, *args, pin_tactic: bool = True, **kwargs
+):
     # SM12x: b12x has small-M tiles and beats CUTLASS at every M, but needs
     # K % 128 == 0.
     backend = "b12x" if weight.shape[1] % 128 == 0 else "cutlass"
     return flashinfer_mxfp8_blockscaled_linear(
-        input, weight, *args, backend=backend, pin_tactic=True, **kwargs
+        input, weight, *args, backend=backend, pin_tactic=pin_tactic, **kwargs
     )
 
 
 def dispatch_block_fp8_mxfp8_linear(backend: Mxfp8DenseGemmBackend) -> Callable:
     """The MXFP8 linear for a block-fp8 weight served as MXFP8."""
-    if (
-        backend.is_flashinfer_cutlass()
-        and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
-    ):
+    if _uses_b12x_for_block_fp8_mxfp8(backend):
         return _b12x_or_cutlass_mxfp8_linear
     if backend.is_flashinfer_cutlass():
         return partial(
@@ -1203,6 +1355,12 @@ def dispatch_w8a8_mxfp8_linear() -> Callable:
     elif backend.is_flashinfer_trtllm():
         return partial(flashinfer_mxfp8_blockscaled_linear, backend="trtllm")
     elif backend.is_flashinfer_cutlass():
+        if (
+            not get_fp8_gemm_runner_backend().is_flashinfer_cutlass()
+            and "_raw_flashinfer_mm_mxfp8" in globals()
+            and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
+        ):
+            return partial(_b12x_or_cutlass_mxfp8_linear, pin_tactic=False)
         return partial(flashinfer_mxfp8_blockscaled_linear, backend="cutlass")
     elif backend.is_flashinfer_cutedsl():
         return partial(flashinfer_mxfp8_blockscaled_linear, backend="cute-dsl")
@@ -1407,7 +1565,7 @@ def _dispatch_explicit_backend(backend: Fp8GemmRunnerBackend) -> Callable:
         return cutlass_w8a8_block_fp8_linear_with_fallback
 
     elif backend.is_aiter():
-        if not _use_aiter:
+        if not _use_aiter_ck:
             raise RuntimeError(
                 "AITER backend requested via --fp8-gemm-backend=aiter, "
                 "but AITER is not available. AITER requires AMD GPUs with "
@@ -1518,13 +1676,13 @@ def _dispatch_auto_backend(act_scale_ue8m0: bool = False) -> Callable:
         return flashinfer_gemm_w8a8_block_fp8_linear_with_fallback
     elif get_platform().is_sm120:
         return cutlass_w8a8_block_fp8_linear_with_fallback
-    elif _use_aiter and _deterministic_inference_enabled():
+    elif _use_aiter_ck and _deterministic_inference_enabled():
         # AITER switches kernels and split-K settings with the number of tokens and
         # can differ run to run; the Triton GEMM uses one tile configuration per
         # weight shape and no split-K. Other layouts (32x32 UE8M0 on the MXFP8
         # routes) keep their own dispatch.
         return triton_w8a8_block_fp8_linear
-    elif _use_aiter:
+    elif _use_aiter_ck:
         return aiter_w8a8_block_fp8_linear
     elif _use_aiter_mxfp8_gfx1250:
         return aiter_mxfp8_gfx1250_block_fp8_linear
@@ -1572,6 +1730,14 @@ def get_fp8_gemm_runner_backend() -> Fp8GemmRunnerBackend:
     return FP8_GEMM_RUNNER_BACKEND
 
 
+def _trtllm_block_fp8_prefers_cutlass(m: int, n: int, k: int) -> bool:
+    """Whether a block-FP8 GEMM routed to FlashInfer's TRT-LLM groupwise kernel
+    should run its CUTLASS groupwise kernel instead (same FP32 scales): TRT-LLM
+    has no tactic for K % 256 != 0, and above m * n = 2^20 CUTLASS was never
+    slower on B200. K < 256 stays on the caller's Triton fallback."""
+    return k >= 256 and (k % 256 != 0 or m * n > (1 << 20))
+
+
 def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -1580,34 +1746,83 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
     input_scale: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    assert input_scale is None
-
     input_2d = input.view(-1, input.shape[-1])
     backend = _get_flashinfer_groupwise_backend()
+    # A pre-quantized input is the fp8 per-token-group q and its fp32
+    # (m, k // block_k) scales, row- or column-major, and gives bf16 like the
+    # other backends that accept one.
+    out_dtype = torch.bfloat16 if input_scale is not None else input_2d.dtype
+    if (
+        backend == "trtllm"
+        and out_dtype == torch.bfloat16
+        and weight.shape[0] % block_size[0] == 0
+        and _trtllm_block_fp8_prefers_cutlass(
+            input_2d.shape[0], weight.shape[0], input_2d.shape[1]
+        )
+    ):
+        # Decided per call, so each CUDA graph batch size gets its own kernel.
+        backend = "cutlass"
     # Fall back to triton for non-supported formats.
     # TODO: Check if flashinfer supports other output dtypes besides bf16.
     if backend == "trtllm" and (
-        input_2d.shape[1] < 256 or input_2d.dtype != torch.bfloat16
+        input_2d.shape[1] % 256 != 0 or out_dtype != torch.bfloat16
     ):
         return triton_w8a8_block_fp8_linear(
-            input, weight, block_size, weight_scale, input_scale, bias
+            input,
+            weight,
+            block_size,
+            weight_scale,
+            # Triton reads its scales row-major.
+            None if input_scale is None else input_scale.contiguous(),
+            bias,
         )
 
     output_shape = [*input.shape[:-1], weight.shape[0]]
+    num_tokens = input_2d.shape[0]
+    # FlashInfer runs CUTLASS M <= 32 on a small-batch kernel that takes any M;
+    # the SM100 kernel above it rejects M % 4 != 0 (e.g. M = 1025).
+    row_alignment = 4 if num_tokens > 32 else 1
 
     # TRTLLM uses the existing SGLang column-major scale layout.
-    # CUTLASS with scale_major_mode="MN" expects (k//block_k, m), so we normalize below.
-    q_input, x_scale = sglang_per_token_group_quant_fp8(
-        input_2d, block_size[1], column_major_scales=(backend == "trtllm")
-    )
+    # CUTLASS with scale_major_mode="MN" expects (k//block_k, m).
+    if input_scale is None:
+        if backend == "cutlass":
+            # Column-major scales: the transpose is the (k//block_k, m) layout.
+            q_input, x_scale = sglang_per_token_group_quant_fp8_row_padded(
+                input_2d, block_size[1], row_alignment=row_alignment
+            )
+            x_scale = x_scale.t()
+        else:
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d, block_size[1], column_major_scales=True
+            )
+    else:
+        assert input.dtype == torch.float8_e4m3fn, (
+            f"pre-quantized input must be float8_e4m3fn, got {input.dtype}"
+        )
+        expected = (num_tokens, input_2d.shape[1] // block_size[1])
+        assert input_scale.shape == expected, (
+            f"pre-quantized input scales must be {expected}, "
+            f"got {tuple(input_scale.shape)}"
+        )
+        if backend == "trtllm":
+            q_input = input_2d
+            x_scale = input_scale.t().contiguous().t()
+        else:
+            # One copy, straight into the (k // block_k, m) layout CUTLASS reads.
+            q_input, x_scale = input_2d, input_scale.t()
+            row_pad = ceil_align(num_tokens, row_alignment) - num_tokens
+            if row_pad:
+                q_input = torch.nn.functional.pad(q_input, (0, 0, 0, row_pad))
+                x_scale = torch.nn.functional.pad(x_scale, (0, row_pad), value=1.0)
+            else:
+                x_scale = x_scale.contiguous()
     if backend == "cutlass":
         block_n, block_k = block_size
-        m, k = input_2d.shape
+        m, k = q_input.shape
         n = weight.shape[0]
         expected_x_scale_shape = (k // block_k, m)
         expected_weight_scale_shape = (k // block_k, n // block_n)
-        if x_scale.shape == (m, k // block_k):
-            x_scale = x_scale.transpose(-1, -2).contiguous()
         if weight_scale.shape == (n // block_n, k // block_k):
             weight_scale = weight_scale.transpose(-1, -2).contiguous()
         assert x_scale.shape == expected_x_scale_shape, (
@@ -1638,13 +1853,14 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
         weight,
         x_scale,
         weight_scale,
-        out_dtype=input_2d.dtype,
+        out_dtype=out_dtype,
+        backend=backend,
     )
 
     if bias is not None:
         output += bias
 
-    return output.to(dtype=input_2d.dtype).view(*output_shape)
+    return output[:num_tokens].to(dtype=out_dtype).view(*output_shape)
 
 
 def flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback(
@@ -1811,6 +2027,25 @@ def _fp8_block_gemv_enabled() -> bool:
     return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
 
 
+def _use_blackwell_fp8_block_gemv(
+    m: int,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    block_size: List[int],
+) -> bool:
+    n, k = weight.shape
+    return (
+        use_blackwell_fp8_block_gemv(m, n, k, block_size)
+        and get_fp8_gemm_runner_backend().is_auto()
+        and not _deterministic_inference_enabled()
+        and not is_batch_invariant_mode_enabled()
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.is_contiguous()
+        and weight_scale.dtype == torch.int32
+        and weight_scale.shape == (n, ceil_div(k // 128, 4))
+    )
+
+
 def _use_fp8_block_gemv(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -1937,7 +2172,7 @@ def _deepgemm_packed_input_valid(input, weight, input_scale, weight_scale) -> bo
         and k == weight.shape[1]
         and input.device == weight.device == input_scale.device == weight_scale.device
         and input_scale.shape == (m, packed_groups)
-        and input_scale.stride() == (1, padded_m)
+        and (m == 0 or input_scale.stride() == (1, padded_m))
         and input.data_ptr() % 16 == 0
         and input_scale.data_ptr() % 16 == 0
     )
@@ -2062,15 +2297,29 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
         # Pre-quantized activations retain their group size and scale format.
         # DeepGEMM aligns fp32 scale storage for TMA when needed.
         input_2d = input.view(-1, input.shape[-1])
-        result = w8a8_block_fp8_matmul_deepgemm(
-            input_2d,
-            weight,
-            input_scale,
-            weight_scale,
-            block_size,
-            output_dtype=output_dtype,
-            output=gemm_out,
-        )
+        if input_2d.shape[0] == 0:
+            result = torch.empty(
+                (*input.shape[:-1], weight.shape[0]),
+                dtype=output_dtype,
+                device=input.device,
+            )
+            return _finish(result)
+        if input_scale.dtype == torch.int32 and _use_blackwell_fp8_block_gemv(
+            input_2d.shape[0], weight, weight_scale, block_size
+        ):
+            result = blackwell_fp8_block_gemv(
+                input_2d, input_scale, weight, weight_scale, out=gemm_out
+            )
+        else:
+            result = w8a8_block_fp8_matmul_deepgemm(
+                input_2d,
+                weight,
+                input_scale,
+                weight_scale,
+                block_size,
+                output_dtype=output_dtype,
+                output=gemm_out,
+            )
         if bias is not None:
             result += bias
         if direct:
@@ -2199,6 +2448,30 @@ def fp8_input_quant_format(weight: torch.Tensor, num_tokens: int) -> str:
     return "fp8" if _use_aiter_bpreshuffle_gfx95 else ""
 
 
+# Scoped replacement of the gfx950 bpreshuffle block-fp8 GEMM below, armed for one
+# DeepSeek-V4 attention block by layers/attention/dsv4/hip_attn_block.py; returns None
+# for every GEMM it does not take. Module state: set only by bpreshuffle_gemm_override's
+# try/finally on the forward thread, so it is None for any call outside that block.
+_bpreshuffle_gemm_override: Optional[Callable[..., Optional[torch.Tensor]]] = None
+# (weight, rows) -> True for a GEMM the armed override takes; a load-bound
+# _attn_proj_gemm on that weight steps aside so the override sees it.
+_bpreshuffle_gemm_claims: Optional[Callable[[torch.Tensor, int], bool]] = None
+
+
+@contextmanager
+def bpreshuffle_gemm_override(
+    fn: Callable[..., Optional[torch.Tensor]],
+    claims: Callable[[torch.Tensor, int], bool],
+):
+    global _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims
+    prev = (_bpreshuffle_gemm_override, _bpreshuffle_gemm_claims)
+    _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims = fn, claims
+    try:
+        yield
+    finally:
+        _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims = prev
+
+
 def aiter_w8a8_block_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -2266,6 +2539,23 @@ def aiter_w8a8_block_fp8_linear(
             output += bias
         return output.to(dtype=out_dtype).view(*output_shape)
 
+    # A per-shape gfx950 GEMM bound to this weight at load (DeepSeek-V4 attention
+    # projections, deepseek_v4_attn_proj_gfx950); None outside its tuned rows keeps the chain below.
+    proj_gemm = getattr(weight, "_attn_proj_gemm", None)
+    if (
+        proj_gemm is not None
+        and _use_aiter_bpreshuffle_gfx95
+        and input_scale is None
+        and bias is None
+        and not (
+            _bpreshuffle_gemm_claims is not None
+            and _bpreshuffle_gemm_claims(weight, input_2d.shape[0])
+        )
+    ):
+        out = proj_gemm(input_2d, weight, weight_scale)
+        if out is not None:
+            return out.view(*output_shape)
+
     n, k = weight.shape
     # gfx942: Fp8LinearMethod passes bpreshuffled for a weight it preshuffled at load.
     use_bp_gemm = _use_aiter_bpreshuffle_gfx95 or bpreshuffled
@@ -2292,6 +2582,22 @@ def aiter_w8a8_block_fp8_linear(
         use_triton = not envs.SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK.get()
     else:
         use_triton = True
+
+    # decode-sized M on gfx942: the same fusion as the gfx950 block above,
+    # with the bits of the quant + CK bpreshuffle GEMM below,
+    # so it stands in only where that pair would run
+    if (
+        _use_aiter_gfx942
+        and bpreshuffled
+        and not use_triton
+        and input_scale is None
+        and bias is None
+    ):
+        from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx942 as smallm
+
+        out = smallm.try_smallm_fp8_bs_linear(input_2d, weight, weight_scale)
+        if out is not None:
+            return out.view(*output_shape)
 
     # if input_scale not None, input is quanted
     if input_scale is not None:
@@ -2329,13 +2635,23 @@ def aiter_w8a8_block_fp8_linear(
     else:
         gemm_a8w8_blockscale_op = ck_gemm_a8w8_blockscale
 
-    output = gemm_a8w8_blockscale_op(
-        q_input,
-        weight,
-        x_scale,
-        weight_scale,
-        dtype=output_dtype,
-    )
+    output = None
+    if (
+        _bpreshuffle_gemm_override is not None
+        and _use_aiter_bpreshuffle_gfx95
+        and not use_triton
+    ):
+        output = _bpreshuffle_gemm_override(
+            q_input, weight, x_scale, weight_scale, output_dtype
+        )
+    if output is None:
+        output = gemm_a8w8_blockscale_op(
+            q_input,
+            weight,
+            x_scale,
+            weight_scale,
+            dtype=output_dtype,
+        )
 
     if bias is not None:
         output += bias
@@ -2535,6 +2851,30 @@ _SM107_CUDNN_MXFP8_NK = ((5120, 8192), (25600, 6144))
 _SM107_CUDNN_MXFP8_MIN_M = 8192
 
 
+@lru_cache(maxsize=None)
+def _log_mxfp8_device_fallback(device: torch.device) -> None:
+    logger.info(
+        "Deterministic MXFP8 linear on %s: FlashInfer's batch-invariant kernels are "
+        "unavailable or opted out; running the pinned-tactic path",
+        device,
+    )
+
+
+def _mxfp8_linear_batch_invariant(
+    output_dtype: torch.dtype, backend: str, device_ok: bool
+) -> bool:
+    """Whether the dense MXFP8 GEMM runs FlashInfer's batch-invariant kernel: the
+    deterministic mode on this device (``device_ok``, evaluated once per call) and
+    one of FlashInfer's 128x4-scale backends; `trtllm` keeps its own path. The
+    batch-invariant GEMM returns bf16 / fp16 only, so an fp32 output keeps the
+    previous GEMM. Never reads a shape or M."""
+    return (
+        device_ok
+        and backend in ("cutlass", "cute-dsl")
+        and output_dtype in (torch.bfloat16, torch.float16)
+    )
+
+
 @lru_cache(maxsize=1)
 def _cudnn_mxfp8_reuses_graphs() -> bool:
     # Without override-shape support cuDNN builds a new graph for every distinct M.
@@ -2556,8 +2896,12 @@ def flashinfer_mxfp8_blockscaled_linear(
     """MXFP8 dense linear via FlashInfer mm_mxfp8. `weight_scale` must be the layout
     the backend expects, prepared at load time.
 
-    pin_tactic skips autotuning: tactics tuned per M bucket change the fp32
-    reduction order, breaking row-wise batch invariance.
+    Under the deterministic mode the activation quantizer and the GEMM run
+    FlashInfer's batch-invariant kernels (`use_flashinfer_bi_quantizers`): a row's
+    bits do not depend on M or on tuning. pin_tactic covers the calls outside it
+    (the `trtllm` backend, fp32 output, the opt-out): it skips autotuning, since
+    tactics tuned per M bucket change the fp32 reduction order, breaking row-wise
+    batch invariance.
     """
     input_2d = input.view(-1, input.shape[-1])
     output_shape = [*input.shape[:-1], weight.shape[0]]
@@ -2571,22 +2915,35 @@ def flashinfer_mxfp8_blockscaled_linear(
     if weight.dtype != torch.float8_e4m3fn:
         raise TypeError("MXFP8 weight must be FP8 E4M3.")
 
-    if input_scale is None:
-        q_input, x_scale_u8 = flashinfer_mxfp8_quantize(
-            input_2d, is_sf_swizzled_layout=True, alignment=32
-        )
-    else:
-        q_input = input_2d
-        x_scale_u8 = input_scale
-
     if output_dtype is None:
         if input_2d.dtype in (torch.float16, torch.bfloat16, torch.float32):
             output_dtype = input_2d.dtype
         else:
             output_dtype = torch.bfloat16
 
+    # Deferred import, as in _h20_swapab_opt_out.
+    from sglang.srt.layers.quantization import batch_invariant_quant as bi
+
+    mode_on = bi.batch_invariant_or_deterministic()
+    device_ok = mode_on and bi.flashinfer_bi_quant_device_ok(input_2d.device)
+    if mode_on and not device_ok:
+        _log_mxfp8_device_fallback(input_2d.device)
+    if input_scale is None:
+        q_input, x_scale_u8 = flashinfer_mxfp8_quantize(
+            input_2d,
+            is_sf_swizzled_layout=True,
+            alignment=32,
+            batch_invariant=device_ok,
+        )
+    else:
+        q_input = input_2d
+        x_scale_u8 = input_scale
+
+    batch_invariant = _mxfp8_linear_batch_invariant(output_dtype, backend, device_ok)
+
     if (
         backend == "cute-dsl"
+        and not batch_invariant
         and input_2d.shape[0] >= _SM107_CUDNN_MXFP8_MIN_M
         and (weight.shape[0], k) in _SM107_CUDNN_MXFP8_NK
         and get_platform().device_sm == 107
@@ -2599,7 +2956,11 @@ def flashinfer_mxfp8_blockscaled_linear(
     else:
         weight_scale_t = weight_scale.t() if weight_scale.ndim == 2 else weight_scale
 
-    if pin_tactic:
+    if batch_invariant:
+        # FlashInfer's batch-invariant GEMM replaces the backends and the tuner.
+        backend = "auto"
+
+    if pin_tactic and not batch_invariant:
         from flashinfer.autotuner import autotune
 
         with autotune(False, skip_ops={"mxfp8_gemm"}):
@@ -2621,6 +2982,7 @@ def flashinfer_mxfp8_blockscaled_linear(
             out_dtype=output_dtype,
             use_8x4_sf_layout=False,
             backend=backend,
+            batch_invariant=batch_invariant,
         )
 
     if bias is not None:
@@ -2821,11 +3183,15 @@ def requant_weight_ue8m0_inplace(weight, weight_scale_inv, weight_block_size):
     assert isinstance(weight, torch.nn.Parameter)
     assert isinstance(weight_scale_inv, torch.nn.Parameter)
 
+    same_device = weight.device == weight_scale_inv.device
+    src_w = weight.data if same_device else weight.to(weight_scale_inv.device)
+    src_s = weight_scale_inv.data if same_device else weight_scale_inv.data.clone()
     new_weight, new_weight_scale_inv = requant_weight_ue8m0(
-        weight.to(weight_scale_inv.device), weight_scale_inv, weight_block_size
+        src_w, src_s, weight_block_size, inplace=True
     )
 
-    offloader.update_param(weight, new_weight)
+    if not same_device or new_weight.data_ptr() != weight.data.data_ptr():
+        offloader.update_param(weight, new_weight)
     weight_scale_inv.data = new_weight_scale_inv
 
 
@@ -2878,12 +3244,11 @@ def requant_weight_ue8m0(
     weight: torch.Tensor,
     weight_scale_inv: torch.Tensor,
     weight_block_size: List[int],
+    inplace: bool = False,
 ):
-    # 3D+ weights stack multiple experts (e.g. MoE); requant each group separately.
-    # 2D weights are a single matrix and fall through to the direct path below.
     if weight.dim() > 2:
         return _requant_weight_ue8m0_grouped(
-            weight, weight_scale_inv, weight_block_size
+            weight, weight_scale_inv, weight_block_size, inplace=inplace
         )
 
     *_, n, k = weight.shape
@@ -2911,18 +3276,25 @@ def _requant_weight_ue8m0_grouped(
     weight: torch.Tensor,
     weight_scale_inv: torch.Tensor,
     weight_block_size: List[int],
+    inplace: bool = False,
 ):
     *group_dims, n, k = weight.shape
     w_groups = weight.reshape(-1, n, k)
     s_groups = weight_scale_inv.reshape(-1, *weight_scale_inv.shape[-2:])
     num_groups = w_groups.shape[0]
 
-    out_w = None
-    out_s = None
-    for g in range(num_groups):
+    step = (
+        1
+        if n % weight_block_size[0]
+        else max(1, min(32, (64 << 20) // max(n * k * 14, 1)))
+    )
+    out_w = w_groups if inplace else None
+    out_s = s_groups if inplace else None
+    for start in range(0, num_groups, step):
+        stop = min(start + step, num_groups)
         weight_dequant = block_quant_dequant(
-            w_groups[g],
-            s_groups[g],
+            w_groups[start:stop],
+            s_groups[start:stop],
             weight_block_size,
             torch.bfloat16,
         )
@@ -2932,13 +3304,13 @@ def _requant_weight_ue8m0_grouped(
         )
         if out_w is None:
             out_w = torch.empty(
-                (num_groups, *w_g.shape), dtype=w_g.dtype, device=w_g.device
+                (num_groups, *w_g.shape[1:]), dtype=w_g.dtype, device=w_g.device
             )
             out_s = torch.empty(
-                (num_groups, *s_g.shape), dtype=s_g.dtype, device=s_g.device
+                (num_groups, *s_g.shape[1:]), dtype=s_g.dtype, device=s_g.device
             )
-        out_w[g] = w_g
-        out_s[g] = s_g
+        out_w[start:stop].copy_(w_g)
+        out_s[start:stop].copy_(s_g)
 
     out_w = out_w.view(*group_dims, n, k)
     out_s = out_s.view(*group_dims, *out_s.shape[-2:])
@@ -3037,6 +3409,58 @@ def _get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl(
     return aligned_x.squeeze(0) if remove_dim else aligned_x
 
 
+def unpack_deepgemm_ue8m0_scale(packed: torch.Tensor, k_groups: int) -> torch.Tensor:
+    flat = packed.reshape(-1).contiguous()
+    if packed.dtype == torch.int32:
+        raw = flat.view(torch.uint8).view(*packed.shape[:-1], packed.shape[-1] * 4)
+        return raw[..., :k_groups].clone()
+    if packed.dtype == torch.float32:
+        raw = flat.view(torch.int32).view(packed.shape)
+        return (raw >> 23).to(torch.uint8)[..., :k_groups].clone()
+    raise ValueError(f"Unsupported DeepGEMM UE8M0 scale dtype: {packed.dtype}")
+
+
+def stage_deepgemm_ue8m0_scale(layer, scale_name, orig_shape):
+    scale, attr = getattr(layer, scale_name), f"_packed_{scale_name}_buf"
+    if scale.data.dtype != torch.uint8 or tuple(scale.data.shape) != orig_shape:
+        if (packed := getattr(layer, attr, None)) is None:
+            packed = scale.data
+            setattr(layer, attr, packed)
+        scale.data = unpack_deepgemm_ue8m0_scale(packed, orig_shape[-1])
+
+
+def revert_deepgemm_ue8m0_scales(layer) -> None:
+    for p in ("w13", "w2"):
+        for suf in ("scale", "scale_inv"):
+            sn = f"{p}_weight_{suf}"
+            if (packed := getattr(layer, f"_packed_{sn}_buf", None)) is not None:
+                getattr(layer, sn).data = packed
+                setattr(layer, f"_packed_{sn}_buf", None)
+                w = getattr(layer, f"{p}_weight", None) if suf == "scale" else None
+                if w is not None and w.data.dtype == torch.uint8:
+                    w.data = w.data.view(torch.int8)
+
+
+def repack_deepgemm_ue8m0_scale(layer, scale_name: str, transform_fn) -> torch.Tensor:
+    scale, attr = getattr(layer, scale_name), f"_packed_{scale_name}_buf"
+    packed = getattr(layer, attr, None)
+    if scale.data.dtype != torch.uint8:
+        res = scale.data
+    elif packed is not None and torch.equal(
+        scale.data, unpack_deepgemm_ue8m0_scale(packed, scale.data.shape[-1])
+    ):
+        res = packed
+    else:
+        t = transform_fn(scale.data)
+        p, meta = packed, (t.shape, t.dtype, t.device)
+        same = p is not None and (p.shape, p.dtype, p.device) == meta
+        res = p.copy_(t) if same else t
+    scale.data = res
+    if packed is not None:
+        setattr(layer, attr, None)
+    return res
+
+
 def inverse_transform_scale_ue8m0(sf_packed, mn):
     sf_fp32 = _inverse_transform_scale_ue8m0_impl(sf_packed)
     # Can call consistency check every time since this is only called on startup
@@ -3093,6 +3517,14 @@ def per_block_cast_to_fp8(
     assert x.dim() == 2
     m, n = x.shape
     block_m, block_n = block_size
+    if m % block_m == 0 and n % block_n == 0 and x.is_contiguous():
+        x_view = x.view(-1, block_m, n // block_n, block_n)
+        x_amax = x_view.abs().float().amax(dim=(1, 3), keepdim=True).clamp(1e-4)
+        sf = ceil_to_ue8m0(x_amax / 448.0)
+        return (
+            (x_view * (1.0 / sf)).to(torch.float8_e4m3fn).view(m, n),
+            sf.view(x_view.size(0), x_view.size(2)),
+        )
     x_padded = torch.zeros(
         (ceil_align(m, block_m), ceil_align(n, block_n)),
         dtype=x.dtype,
@@ -3179,7 +3611,39 @@ def use_aiter_bpreshuffle_gemm(output_size: int) -> bool:
     # is not a multiple of 64 raises "This GEMM is not supported!". Measured on
     # gfx950 for M=16384/N=32/K=4096, torch._scaled_mm rowwise runs that shape in
     # 14us against 90us for the cktile instance that does accept it.
-    return _use_aiter and output_size % 64 == 0
+    return _use_aiter_ck and output_size % 64 == 0
+
+
+def _triton_scaled_mm_deterministic(
+    qinput: torch.Tensor,
+    weight: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fixed K-reduction and N-tiling FP8 GEMM for batch-invariant outputs."""
+    qinput_2d = qinput.view(-1, qinput.shape[-1])
+    if not qinput_2d.is_contiguous():
+        qinput_2d = qinput_2d.contiguous()
+    # Keep K reduction and N tiling fixed so prefill, decode, and cache hits
+    # agree across arbitrary batch sizes and orderings. Only the row tile varies.
+    m = qinput_2d.shape[0]
+    block_m = 16 if m <= 16 else 32 if m < 128 else 128
+    return triton_scaled_mm(
+        qinput_2d,
+        weight,
+        x_scale,
+        weight_scale,
+        output_dtype,
+        bias,
+        block_size_m=block_m,
+        block_size_n=64,
+        block_size_k=128,
+        use_heuristic=False,
+        num_warps=4,
+        num_stages=3,
+    )
 
 
 def apply_fp8_linear_deterministic(
@@ -3193,24 +3657,13 @@ def apply_fp8_linear_deterministic(
     output_shape = [*input.shape[:-1], weight.shape[1]]
     input_2d = input.reshape(-1, input.shape[-1]).contiguous()
     qinput, x_scale = static_quant_fp8(input_2d, input_scale, repeat_scale=False)
-    # Keep K reduction and N tiling fixed so prefill and cache hits agree.
-    # Only the row tile varies, avoiding wasted decode work and small tiles
-    # on long prefills without changing each row's reduction.
-    m = input_2d.shape[0]
-    block_m = 16 if m <= 16 else 32 if m < 128 else 128
-    output = triton_scaled_mm(
-        qinput,
-        weight,
-        x_scale,
-        weight_scale,
-        input.dtype,
-        bias,
-        block_size_m=block_m,
-        block_size_n=64,
-        block_size_k=128,
-        use_heuristic=False,
-        num_warps=4,
-        num_stages=3,
+    output = _triton_scaled_mm_deterministic(
+        qinput=qinput,
+        weight=weight,
+        x_scale=x_scale,
+        weight_scale=weight_scale,
+        output_dtype=input.dtype,
+        bias=bias,
     )
     return output.view(*output_shape)
 
@@ -3228,8 +3681,9 @@ def apply_fp8_linear_bmm_flashinfer(
     bias: Optional[torch.Tensor] = None,
     *,
     pre_quant_output_dtype: Optional[torch.dtype] = None,
+    use_torch_scaled_mm: bool = False,
 ) -> torch.Tensor:
-    """Per-tensor static FP8 linear via FlashInfer BMM.
+    """Per-tensor static FP8 linear, using FlashInfer BMM by default.
 
     An E4M3 input is already quantized with ``input_scale`` by its producer.  Match
     :func:`apply_fp8_linear`'s generic prequantized-input contract: do not quantize
@@ -3249,22 +3703,32 @@ def apply_fp8_linear_bmm_flashinfer(
     else:
         qinput, x_scale = static_quant_fp8(input_2d, input_scale, repeat_scale=False)
         output_dtype = input.dtype
-    if bias is not None and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS:
-        # bmm_fp8 takes no bias; torch._scaled_mm runs the same cuBLASLt GEMM
-        # and adds the bias in its epilogue instead of in a separate kernel.
+    if _is_cuda and is_batch_invariant_mode_enabled():
+        output = _triton_scaled_mm_deterministic(
+            qinput=qinput,
+            weight=weight,
+            x_scale=x_scale,
+            weight_scale=weight_scale,
+            output_dtype=output_dtype,
+            bias=bias,
+        )
+        return output.view(*output_shape)
+    fuse_bias = bias is not None and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS
+    if use_torch_scaled_mm or fuse_bias:
+        # Fuse bias for large batches to avoid a separate add.
         output = torch._scaled_mm(
             qinput,
             weight,
             out_dtype=output_dtype,
             scale_a=x_scale,
             scale_b=weight_scale,
-            bias=bias,
+            bias=bias if fuse_bias else None,
             use_fast_accum=True,  # bmm_fp8 sets cuBLASLt fast accumulation too
         )
     else:
         output = flashinfer_bmm_fp8(qinput, weight, x_scale, weight_scale, output_dtype)
-        if bias is not None:
-            output = output + bias
+    if bias is not None and not fuse_bias:
+        output = output + bias
     return output.view(*output_shape)
 
 
@@ -3401,28 +3865,35 @@ def apply_fp8_linear(
                     qinput, x_scale = per_token_group_quant_fp8(
                         input_2d, group_size=input_2d.shape[1]
                     )
-    # SAIL: use DeepGEMM for channelwise fp8 (no bias support)
+    if _is_cuda and is_batch_invariant_mode_enabled():
+        output = _triton_scaled_mm_deterministic(
+            qinput=qinput,
+            weight=weight,
+            x_scale=x_scale,
+            weight_scale=weight_scale,
+            output_dtype=output_dtype,
+            bias=bias,
+        )
+        return _process_scaled_mm_output(output, input_2d.shape, output_shape)
+
     if (
-        _is_sail
+        _sail_channelwise_fp8_linear is not None
         and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
         and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
-        and get_device_sm() >= 89
-        and weight_scale.numel() == weight.shape[1]
-        and bias is None
     ):
-        out = torch.empty(
-            output_shape,
-            dtype=torch.bfloat16,
-            device=qinput.device,
-        )
-        gemm_nt_f8f8bf16(
+        out = _sail_channelwise_fp8_linear(
             qinput,
             x_scale,
-            weight.t(),
+            weight,
             weight_scale,
-            out,
+            bias,
+            input_2d.shape[0],
+            output_shape,
+            output_dtype,
+            gemm=gemm_nt_f8f8bf16,
         )
-        return out.view(*output_shape).to(output_dtype)
+        if out is not None:
+            return out
 
     if channelwise_cutlass:
         # A tuned config exists only for shapes where tuned Triton beat the
@@ -3490,7 +3961,7 @@ def apply_fp8_linear(
         and not per_tensor_activations
         and (
             (USE_ROWWISE_TORCH_SCALED_MM and rowwise_scale_layout_supported)
-            or _use_aiter
+            or _use_aiter_ck
         )
     ):
         # into this sector means use dynamic per-token-per-channel quant

@@ -185,8 +185,9 @@ class DSparkMiniMaxAttention(MiniMaxM3Attention):
         return k_by_head.view_as(k)
 
     def apply_k_rope(self, positions: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-        # Use a minimal dummy query (1 head) to avoid doing full-Q work.
-        dummy_q = k.new_empty((k.shape[0], self.head_dim))
+        # Match K's shape so num_q_heads == num_kv_heads (required under TP>1),
+        # as DFlash.apply_k_rope does.
+        dummy_q = k.new_empty(k.shape)
         _, k = self.rotary_emb(positions, dummy_q, k)
         return k
 
@@ -230,6 +231,8 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
         self.embed_tokens = None
         self.candidate_selector = None
         self.block_size = config.block_size
+        # Skips DFlashDraftModel.__init__, so set what the decode graph reads.
+        self.input_embeds_hidden_size = config.hidden_size
         self.num_context_features = len(config.dflash_config["target_layer_ids"])
         norm = GemmaRMSNorm if config.use_gemma_norm else RMSNorm
         # None: the last layer completes its sum and the final norm runs after it.
@@ -294,8 +297,12 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
             next_token_logits=None, hidden_states=hidden_states
         )
 
+    @property
+    def target_hidden_width(self) -> int:
+        return int(self.fc.input_size)
+
     def project_target_hidden(self, target_hidden):
-        if target_hidden.shape[-1] != self.fc.input_size:
+        if target_hidden.shape[-1] != self.target_hidden_width:
             raise ValueError(
                 "DSpark target hidden features do not match checkpoint projection"
             )
@@ -586,8 +593,12 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
             stacked_weight._ptpc_scale = torch.cat(ptpc_scale_rows)
         return {
             "method": self.layers[0].self_attn.qkv_proj.quant_method,
+            # Fp8LinearMethod.apply reads the per-layer small-M W8A16 flag
+            # (#45862); that kernel is SM10x only, so the stand-in is never eligible.
             "projection": SimpleNamespace(
-                weight=stacked_weight, weight_scale_inv=torch.cat(scale_rows)
+                weight=stacked_weight,
+                weight_scale_inv=torch.cat(scale_rows),
+                small_m_w8a16=False,
             ),
             "widths": widths,
             # The per-layer path ropes with HIP's bf16 rotary_embedding kernel.
