@@ -21,7 +21,7 @@ from sglang.srt.mem_cache.pool_host._kvcacheio import (
     unavailable_stub,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import ceil_div, is_cuda, is_hip, is_npu, is_xpu
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -291,7 +291,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.page_size = slot_page_size
         self.size = num_host_pages * slot_page_size
         self.layout = layout
-        self.size_per_token = item_bytes
+        self.size_per_token = self.get_size_per_token()
         self.start_layer = 0
         self.end_layer = self.layer_num
         self.lock = threading.RLock()
@@ -481,10 +481,10 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         return host_indices.numel() > 0
 
     def get_size_per_token(self):
-        return self.item_bytes
+        return ceil_div(self.layer_num * self.item_bytes, self.slot_page_size)
 
     def get_ksize_per_token(self):
-        return self.item_bytes
+        return self.get_size_per_token()
 
     def init_kv_buffer(self):
         return self.kv_buffer
@@ -898,7 +898,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
         self.device_page_views = []
         self.gpu_device = device
         self._bind_state_buffers()
-        self.size_per_token = self.state_page_bytes
+        self.size_per_token = self.get_size_per_token()
 
         if layout == "layer_first":
             mapping_lengths = [num_host_pages * self.state_page_bytes] * self.layer_num
@@ -1060,10 +1060,10 @@ class DeepSeekV4StateHostPool(HostKVCache):
         return layer_buffer.view(dtype).view(shape)
 
     def get_size_per_token(self):
-        return self.state_page_bytes
+        return ceil_div(self.layer_num * self.state_page_bytes, self.swa_page_size)
 
     def get_ksize_per_token(self):
-        return self.state_page_bytes
+        return self.get_size_per_token()
 
     def init_kv_buffer(self):
         return self.kv_buffer

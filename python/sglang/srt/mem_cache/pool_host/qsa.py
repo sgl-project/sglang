@@ -34,10 +34,3 @@ class QSAIndexerPoolHost(DeepSeekV4PagedHostPool):
             allocator_type=allocator_type,
             page_aligned_only=True,
         )
-        self.size_per_token = self.get_size_per_token()
-
-    def get_size_per_token(self):
-        return self.layer_num * self.item_bytes // self.slot_page_size
-
-    def get_ksize_per_token(self):
-        return self.get_size_per_token()
