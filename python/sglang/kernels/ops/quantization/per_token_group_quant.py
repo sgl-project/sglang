@@ -116,6 +116,7 @@ def _per_token_group_quant_custom_op(
     num_tokens_post_padded: Optional[torch.Tensor] = None,
     num_valid_tokens: int = 0,
     silu_and_mul_mode: str = "legacy",
+    swiglu_limit: float = 0.0,
 ) -> None:
     if (
         scale_ue8m0
@@ -179,7 +180,7 @@ def _per_token_group_quant_custom_op(
             num_valid_tokens,
         )
     else:
-        module.per_token_group_quant(input, output_q, output_s)
+        module.per_token_group_quant(input, output_q, output_s, float(swiglu_limit))
 
 
 def _allocate_outputs(
@@ -240,6 +241,7 @@ def per_token_group_quant(
     num_tokens_post_padded: Optional[torch.Tensor] = None,
     num_valid_tokens: int = 0,
     silu_and_mul_mode: Literal["legacy", "dense"] = "legacy",
+    swiglu_limit: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-token-group quantization. Returns ``(output_q, output_s)``.
 
@@ -312,5 +314,6 @@ def per_token_group_quant(
         num_tokens_post_padded=num_tokens_post_padded,
         num_valid_tokens=num_valid_tokens,
         silu_and_mul_mode=silu_and_mul_mode,
+        swiglu_limit=swiglu_limit,
     )
     return output_q, output_s
