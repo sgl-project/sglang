@@ -1468,19 +1468,11 @@ class _Attention(nn.Module):
                 and (valid - (eff_nv_span[1] - eff_nv_span[0])) >= 256
             )
             if fmt == "mxfp8" and has_nonvideo and not splittable_mxfp8:
-                if not getattr(self, "_warned_unsplit_mxfp8", False):
-                    self._warned_unsplit_mxfp8 = True
-                    logger.warning(
-                        "MAGI-2 block %d: falling back from MXFP8 to BF16 attention "
-                        "because non-video tokens are present without a splittable "
-                        "contiguous span (video_prefix_len=%d, nonvideo_span=%s, valid=%d). "
-                        "Use modality-grouped packing [V | A | T] or a contiguous "
-                        "non-video span to enable Modality-Split MXFP8 attention.",
-                        self.layer_idx,
-                        video_prefix_len,
-                        nonvideo_span,
-                        valid,
-                    )
+                logger.warning_once(
+                    "MAGI-2: falling back from MXFP8 to BF16 attention. "
+                    "Mixed inputs need at least 256 video tokens and a contiguous "
+                    "non-video span after a video prefix. Use [V | A | T] packing."
+                )
                 return "bf16"
             return fmt
         # Lossless requests never permit quantized attention formats, but may
