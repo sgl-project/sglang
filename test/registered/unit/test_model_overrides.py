@@ -3391,6 +3391,79 @@ class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
                 self.assertNotIn("moe_runner_backend", overrides)
 
 
+class TestDeepseekV41Mxfp8DenseBackend(CustomTestCase):
+    def _overrides(
+        self,
+        arch,
+        *,
+        fp8_gemm_runner_backend="auto",
+        model_type="deepseek_v41",
+        weight_block_size=(32, 32),
+        scale_fmt="ue8m0",
+        flashinfer_available=True,
+    ):
+        from sglang.srt.arg_groups.model_overrides import deepseek_v4 as dsv4_mod
+
+        server_args = SimpleNamespace(
+            device="cpu" if arch == "cpu" else "cuda",
+            swa_full_tokens_ratio=0.5,
+            fp8_gemm_runner_backend=fp8_gemm_runner_backend,
+            moe_a2a_backend="none",
+            moe_runner_backend="triton",
+        )
+        hf_config = SimpleNamespace(
+            architectures=["DeepseekV4ForCausalLM"],
+            model_type=model_type,
+            quantization_config={
+                "quant_method": "fp8",
+                "weight_block_size": list(weight_block_size),
+                "scale_fmt": scale_fmt,
+            },
+        )
+        with (
+            patch.object(
+                dsv4_mod, "is_flashinfer_available", return_value=flashinfer_available
+            ),
+            override_platform(
+                is_cuda=arch not in ("hip", "cpu"),
+                is_hip=arch == "hip",
+                is_sm90=arch == "sm90",
+                is_sm100=arch in ("sm100", "sm103"),
+                is_sm110=arch == "sm110",
+                is_sm120=arch in ("sm120", "sm121"),
+            ),
+        ):
+            return dsv4_mod._deepseek_v4_overrides(server_args, hf_config)
+
+    def test_mxfp8_dense_backend_by_architecture(self):
+        for arch, expected in (
+            ("sm100", "flashinfer_cutedsl"),
+            ("sm103", "flashinfer_cutedsl"),
+            ("sm120", "flashinfer_cutlass"),
+            ("sm121", "flashinfer_cutlass"),
+            ("sm90", None),
+            ("sm110", None),
+            ("hip", None),
+            ("cpu", None),
+        ):
+            with self.subTest(arch=arch):
+                overrides = self._overrides(arch)
+                self.assertEqual(overrides.get("fp8_gemm_runner_backend"), expected)
+
+    def test_explicit_backend_and_non_matching_quant_are_not_overridden(self):
+        for kwargs in (
+            {"fp8_gemm_runner_backend": "triton"},
+            {"fp8_gemm_runner_backend": "cutlass"},
+            {"model_type": "deepseek_v4"},
+            {"weight_block_size": (128, 128)},
+            {"scale_fmt": None},
+            {"flashinfer_available": False},
+        ):
+            with self.subTest(**kwargs):
+                overrides = self._overrides("sm120", **kwargs)
+                self.assertNotIn("fp8_gemm_runner_backend", overrides)
+
+
 class TestErgoServingBundle(CustomTestCase):
     def test_defaults_and_explicit_overrides(self):
         from sglang.srt.server_args import ServerArgs

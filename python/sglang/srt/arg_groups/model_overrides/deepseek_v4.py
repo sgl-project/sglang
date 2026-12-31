@@ -33,22 +33,28 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
     model_arch = hf_config.architectures[0]
     overrides: Dict[str, Any] = {"attention_backend": "dsv4"}
 
-    # MXFP8 serves this checkpoint's 32-wide ue8m0 blocks on SM100/SM103;
-    # explicit backend choices, including Triton, take precedence.
+    # MXFP8 serves this checkpoint's 32-wide ue8m0 blocks on SM100/SM103
+    # (CuTe-DSL) and SM12x (FlashInfer CUTLASS / b12x, with unaligned-K
+    # layers staying on Triton via block_fp8_mxfp8_k_alignment); explicit
+    # backend choices, including Triton, take precedence.
     quant = getattr(hf_config, "quantization_config", None) or {}
+    platform = get_platform()
     if (
         getattr(hf_config, "model_type", None) == "deepseek_v41"
         and cfg.device == "cuda"
-        and not get_platform().is_hip
-        and get_platform().is_sm100
+        and not platform.is_hip
+        and (platform.is_sm100 or platform.is_sm120)
         and cfg.fp8_gemm_runner_backend == "auto"
         and quant.get("quant_method") == "fp8"
         and quant.get("weight_block_size") == [32, 32]
         and quant.get("scale_fmt") == "ue8m0"
         and is_flashinfer_available()
     ):
-        overrides["fp8_gemm_runner_backend"] = "flashinfer_cutedsl"
-        logger.info("Use flashinfer_cutedsl for DeepSeek-V4.1 MXFP8 dense GEMMs.")
+        fp8_backend = (
+            "flashinfer_cutedsl" if platform.is_sm100 else "flashinfer_cutlass"
+        )
+        overrides["fp8_gemm_runner_backend"] = fp8_backend
+        logger.info("Use %s for DeepSeek-V4.1 MXFP8 dense GEMMs.", fp8_backend)
 
     # Left unset, the pool configurator sizes the SWA pool from the request cap.
     if (
