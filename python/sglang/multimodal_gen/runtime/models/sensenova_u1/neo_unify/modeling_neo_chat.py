@@ -11,6 +11,8 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 from transformers.utils import logging
 
+from sglang.multimodal_gen.runtime.platforms import current_platform
+
 from .configuration_neo_chat import NEOChatConfig, NEOMoELLMConfig
 from .conversation import get_conv_template
 from .generation_graph import generation_graph
@@ -23,6 +25,7 @@ from .modeling_neo_vit import NEOVisionModel
 from .modeling_qwen3 import (
     Qwen3ForCausalLM,
     create_block_causal_mask,
+    effective_attn_backend,
     npu_fia_available,
 )
 from .modeling_qwen3_moe import Qwen3MoeForCausalLM
@@ -55,8 +58,8 @@ def prepare_flash_kv_cache(
     prefix_lengths: Optional[torch.Tensor] = None,
 ):
     """
-    Preallocate the full KV buffer for [prefix + current]. CUDA/SDPA use
-    [B, S, H, D], while NPU FIA keeps the source [B, H, S, D] layout.
+    Preallocate the full KV buffer for [prefix + current]. FlashAttention uses
+    [B, S, H, D], while NPU FIA and NVIDIA CUDA SDPA keep [B, H, S, D].
 
     This is done once before denoising loop.
     """
@@ -100,6 +103,11 @@ def prepare_flash_kv_cache(
         use_npu_fia = (
             past_k.device.type == "npu" and lengths is not None and npu_fia_available()
         )
+        use_cuda_bnsd_sdpa = (
+            past_k.device.type == "cuda"
+            and current_platform.is_cuda()
+            and effective_attn_backend() == "sdpa"
+        )
         if use_npu_fia:
             k_cache = torch.empty(
                 (batch_size, past_k.shape[1], total_len, past_k.shape[3]),
@@ -119,6 +127,26 @@ def prepare_flash_kv_cache(
             layer.flash_kv_padding_size = torch.zeros(
                 1, dtype=torch.int64, device=past_k.device
             )
+            layer.flash_cache_layout = "BNSD"
+        elif use_cuda_bnsd_sdpa:
+            k_cache = torch.empty(
+                (batch_size, past_k.shape[1], total_len, past_k.shape[3]),
+                device=past_k.device,
+                dtype=past_k.dtype,
+            )
+            v_cache = torch.empty(
+                (batch_size, past_v.shape[1], total_len, past_v.shape[3]),
+                device=past_v.device,
+                dtype=past_v.dtype,
+            )
+            k_cache[:, :, :prefix_len].copy_(past_k)
+            v_cache[:, :, :prefix_len].copy_(past_v)
+            layer.flash_actual_seq_lengths_kv = (
+                None
+                if lengths is None
+                else [length + current_len for length in lengths]
+            )
+            layer.flash_kv_padding_size = None
             layer.flash_cache_layout = "BNSD"
         else:
             past_k_flash = past_k.transpose(1, 2).contiguous()
