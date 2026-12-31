@@ -4,6 +4,24 @@ from sgl_kernel_npu.operators import rope as npu_rope_ops
 NPU_ROTARY_MUL_MAX_NUM_HEADS = 1000
 NPU_ROTARY_MUL_MAX_HEAD_SIZE = 896
 
+_ROPE_NPU_MODULE = None
+_ROPE_NPU_IMPORT_ATTEMPTED = False
+
+
+def _get_rope_npu_module():
+    global _ROPE_NPU_MODULE, _ROPE_NPU_IMPORT_ATTEMPTED
+    if not _ROPE_NPU_IMPORT_ATTEMPTED:
+        _ROPE_NPU_IMPORT_ATTEMPTED = True
+        try:
+            from sglang.kernels.ops.diffusion.rope import (
+                rotary_npu_triton as _rope_npu_mod,
+            )
+
+            _ROPE_NPU_MODULE = _rope_npu_mod
+        except ImportError:
+            _ROPE_NPU_MODULE = None
+    return _ROPE_NPU_MODULE
+
 
 # TODO: remove this when triton ascend bug is fixed
 def fuse_scale_shift_native(
@@ -16,10 +34,25 @@ def fuse_scale_shift_native(
     return x * (1 + scale) + shift
 
 
-# TODO: remove this when triton ascend bug is fixed
 def apply_rotary_embedding_native(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, interleaved: bool = False
 ) -> torch.Tensor:
+    use_npu_rotary_mul = (
+        not interleaved
+        and x.dim() == 3
+        and cos.dim() == 2
+        and x.shape[1] < NPU_ROTARY_MUL_MAX_NUM_HEADS
+        and x.shape[2] < NPU_ROTARY_MUL_MAX_HEAD_SIZE
+    )
+    if not use_npu_rotary_mul:
+        rope_npu = _get_rope_npu_module()
+        if rope_npu is not None and rope_npu.can_use_rotary_embedding_npu(
+            x, cos, sin, interleaved=interleaved
+        ):
+            return rope_npu.apply_rotary_embedding_npu(
+                x, cos, sin, interleaved=interleaved
+            )
+
     if interleaved and cos.shape[-1] == x.shape[-1]:
         cos = cos[..., ::2]
         sin = sin[..., ::2]

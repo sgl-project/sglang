@@ -239,6 +239,8 @@ _EXPORTS: dict[str, str] = {
     "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
+    "apply_rotary_embedding_npu": "rope.rotary_npu_triton",
+    "can_use_rotary_embedding_npu": "rope.rotary_npu_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
@@ -630,6 +632,11 @@ for _op, _symbol in (
 ):
     _register(_symbol, KernelBackend.JIT, op=_op)
 _register("fused_complex_rope", KernelBackend.TRITON, op="complex_rope")
+_register(
+    "apply_rotary_embedding_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+)
 _register("hunyuan_qkv_rope_pack", KernelBackend.TRITON)
 _register("cosmos3_lidar_qknorm_rope_pad", KernelBackend.TRITON)
 _register("joint_qkv_cat", KernelBackend.TRITON)
