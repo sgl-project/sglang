@@ -119,6 +119,10 @@ def _linear_bf16_fp32_cublas(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         and _supports_bf16_fp32_output(torch.__version__, torch.version.hip)
     ):
         return torch.mm(x, y.t(), out_dtype=torch.float32)
+    # XPU's mm takes bf16 or fp16 with fp32 output at full speed; the upcast below
+    # is ~50x slower there, and fp16 models reach this helper via MoEGate.
+    if x.is_xpu and x.dtype == y.dtype and x.dtype in (torch.bfloat16, torch.float16):
+        return torch.mm(x, y.t(), out_dtype=torch.float32)
     return torch.mm(x.float(), y.float().t())
 
 
