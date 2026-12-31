@@ -130,6 +130,12 @@ class TestCustomAllReduceV2GraphPullClip(CustomTestCase):
         self.assertEqual(comm._max_pull_size, 32 * MB)
         self.assertEqual(comm.config.graph.two_shot_pull_threshold, 128 * MB)
 
+        x = torch.empty(54 * MB // 2, dtype=torch.bfloat16)
+        comm._in_capture = True
+        with patch.object(comm, "_can_use_graph", return_value=True):
+            self.assertFalse(comm.should_custom_ar(x))
+            self.assertTrue(comm.should_custom_ar(x, allow_inplace=True))
+
         for options in (
             {"same_node": False},
             {"is_hip": True},

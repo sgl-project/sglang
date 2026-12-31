@@ -680,7 +680,9 @@ class CustomAllReduceV2:
             and torch.cuda.is_current_stream_capturing()
         )
 
-    def should_custom_ar(self, inp: torch.Tensor) -> bool:
+    def should_custom_ar(
+        self, inp: torch.Tensor, *, allow_inplace: bool = False
+    ) -> bool:
         """Check if the input tensor is suitable for custom all-reduce."""
         if self.disabled:
             return False
@@ -696,9 +698,16 @@ class CustomAllReduceV2:
             return inp_size <= self.max_size
         if not self._zero_copy_inputs():
             return self._eager_plan(inp_size, inp.dtype) is not None
+        choice = choose_algo(self.config, inp_size, can_use_graph=self._can_use_graph())
+        if choice is None:
+            return False
+        # Two-shot graph pull reduces into the caller's registered input.
+        # Only extend its range for callers that explicitly allow mutation.
         return (
-            choose_algo(self.config, inp_size, can_use_graph=self._can_use_graph())
-            is not None
+            allow_inplace
+            or inp_size <= self._max_pull_size
+            or not choice.use_graph
+            or choice.algo != AllReduceAlgo.TWO_SHOT_PULL
         )
 
     def _eager_plan(self, nbytes: int, dtype: torch.dtype):
@@ -828,6 +837,9 @@ class CustomAllReduceV2:
             return self._hier.all_reduce(input)
         if use_ring:
             return self._ring.all_reduce(input)
+        # Keep every rank on the same collective even if only one needs a copy.
+        if use_graph and (not input.is_contiguous() or input.data_ptr() % 16):
+            input = input.clone(memory_format=torch.contiguous_format)
         graph_row = self._allocate_graph_row(input, nbytes) if use_graph else None
         return custom_all_reduce(
             self.obj,

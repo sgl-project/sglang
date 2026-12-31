@@ -278,7 +278,7 @@ class CustomAllreduce:
             offsets = [d[1] for d in all_data]  # type: ignore
             ops.register_graph_buffers(self._ptr, handles, offsets)
 
-    def should_custom_ar(self, inp: torch.Tensor):
+    def should_custom_ar(self, inp: torch.Tensor, *, allow_inplace: bool = False):
         if self.disabled:
             return False
         if inp.dtype not in self._SUPPORTED_DTYPES:

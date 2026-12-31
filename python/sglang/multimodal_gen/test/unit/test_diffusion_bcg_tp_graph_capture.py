@@ -124,7 +124,7 @@ class TestBCGTPGraphCapture(CustomTestCase):
 
         result = GroupCoordinator.all_reduce(group, input_)
 
-        custom_ar.should_custom_ar.assert_called_once_with(input_)
+        custom_ar.should_custom_ar.assert_called_once_with(input_, allow_inplace=True)
         custom_ar.custom_all_reduce.assert_called_once_with(input_)
         self.assertIs(result, output)
 

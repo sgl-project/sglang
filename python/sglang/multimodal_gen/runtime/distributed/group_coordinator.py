@@ -456,7 +456,7 @@ class GroupCoordinator:
                 and op is torch.distributed.ReduceOp.SUM
                 and not input_.is_cpu
                 and not custom_ar.disabled
-                and custom_ar.should_custom_ar(input_)
+                and custom_ar.should_custom_ar(input_, allow_inplace=True)
             ):
                 output = custom_ar.custom_all_reduce(input_)
                 if output is not None:
