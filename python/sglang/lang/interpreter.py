@@ -251,23 +251,6 @@ _INCREMENTAL_STREAMING_META_INFO_KEYS = (
 )
 
 
-def _merge_stream_meta_info(
-    pending_meta_info: dict[str, Any] | None,
-    meta_info: dict[str, Any],
-) -> dict[str, Any]:
-    if pending_meta_info is None:
-        return meta_info
-
-    merged_meta_info = dict(meta_info)
-    for key in _INCREMENTAL_STREAMING_META_INFO_KEYS:
-        if key not in meta_info and key not in pending_meta_info:
-            continue
-        merged_meta_info[key] = list(pending_meta_info.get(key, [])) + list(
-            meta_info.get(key, [])
-        )
-    return merged_meta_info
-
-
 class StreamExecutor:
     """A stream executor that executes SGL expressions in a background thread."""
 
@@ -315,6 +298,10 @@ class StreamExecutor:
         self.num_api_spec_tokens = num_api_spec_tokens
         self.speculated_text = ""
 
+        if stream:
+            self._stream_condition = threading.Condition()
+            self._stream_logprobs = {}
+
         # Worker thread
         self.use_thread = use_thread
         if self.use_thread:
@@ -328,13 +315,44 @@ class StreamExecutor:
             )
             self.worker.start()
 
-        # For streaming
-        if stream:
-            self.stream_text_event = threading.Event()
-            self.stream_var_event = {}
-        else:
-            self.stream_text_event = None
-            self.stream_var_event = None
+    def _notify_stream(self):
+        if self.stream:
+            with self._stream_condition:
+                self._stream_condition.notify_all()
+
+    def _stream_chunks(self, var_name, return_meta_data=False):
+        prev = 0
+        offsets = {}
+        while True:
+            with self._stream_condition:
+                if var_name is None:
+                    finished = self.is_finished
+                    text = self.text_
+                else:
+                    done = self.variable_event.get(var_name)
+                    finished = self.is_finished or (done is not None and done.is_set())
+                    text = self.variables.get(var_name) if done is not None else None
+
+                # Check for unread text before treating completion as EOF.
+                if finished and text is None:
+                    break
+                if not isinstance(text, str) or len(text) <= prev:
+                    if finished:
+                        return
+                    self._stream_condition.wait()
+                    continue
+
+                out = text[prev:]
+                prev = len(text)
+                if var_name is not None and return_meta_data:
+                    meta_info = dict(self.meta_info.get(var_name) or {})
+                    for key, values in self._stream_logprobs.get(var_name, {}).items():
+                        meta_info[key] = values[offsets.get(key, 0) :]
+                        offsets[key] = len(values)
+                    out = out, meta_info
+            yield out
+
+        yield ""  # Preserve the result for a variable that was never produced.
 
     def submit(self, expr: SglExpr):
         self._init_var_event(expr)
@@ -343,6 +361,7 @@ class StreamExecutor:
             self.queue.put(expr)
         else:
             self._execute(expr)
+            self._notify_stream()
 
     def sync(self):
         if self.use_thread:
@@ -414,6 +433,9 @@ class StreamExecutor:
         if self.use_thread:
             if self.worker.is_alive():
                 self.queue.put(None)
+        elif self.stream:
+            self.is_finished = True
+            self._notify_stream()
         self.backend.end_program(self)
 
     def _thread_worker_func(self):
@@ -432,8 +454,7 @@ class StreamExecutor:
                 error = e
                 break
             self.queue.task_done()
-            if self.stream_text_event:
-                self.stream_text_event.set()
+            self._notify_stream()
 
         # Clean the queue and events
         if error is not None:
@@ -445,15 +466,10 @@ class StreamExecutor:
                 pass
             for name in self.variable_event:
                 self.variable_event[name].set()
-            if self.stream_var_event:
-                for name in self.stream_var_event:
-                    self.stream_var_event[name].set()
             self.error_ = error
 
-        if self.stream_text_event:
-            self.stream_text_event.set()
-
         self.is_finished = True
+        self._notify_stream()
 
     def _execute(self, other):
         if isinstance(other, str):
@@ -629,17 +645,29 @@ class StreamExecutor:
             )
 
             self.variables[name] = ""
-            self.stream_var_event[name].set()
-
+            self._stream_logprobs[name] = {}
             for comp, meta_info in generator:
-                self.text_ += comp
-                self.variables[name] += comp
-                self.meta_info[name] = meta_info
-                self.stream_var_event[name].set()
-                self.stream_text_event.set()
+                with self._stream_condition:
+                    self.text_ += comp
+                    self.variables[name] += comp
+                    self.meta_info[name] = meta_info
+                    if sampling_params.return_logprob:
+                        self._record_stream_logprobs(name, meta_info)
+                    self._stream_condition.notify_all()
 
             self.variable_event[name].set()
-            self.stream_var_event[name].set()
+            self._notify_stream()
+
+    def _record_stream_logprobs(self, name, meta_info):
+        total = meta_info.get("output_token_logprobs_length")
+        for key in _INCREMENTAL_STREAMING_META_INFO_KEYS:
+            rows = meta_info.get(key)
+            if rows is not None:
+                history = self._stream_logprobs[name].setdefault(key, [])
+                # Cumulative frames include the rows we have already recorded.
+                if len(rows) == total:
+                    rows = rows[len(history) :]
+                history.extend(rows)
 
     def _execute_select(self, expr: SglSelect):
         choices_decision = self.backend.select(
@@ -647,11 +675,10 @@ class StreamExecutor:
         )
         if expr.name is not None:
             name = expr.name
-            self.variables[name] = choices_decision.decision
             self.meta_info[name] = choices_decision.meta_info
+            self.variables[name] = choices_decision.decision
             self.variable_event[name].set()
-            if self.stream_var_event:
-                self.stream_var_event[name].set()
+            self._notify_stream()
         self.text_ += choices_decision.decision
 
     def _execute_variable(self, expr: SglVariable):
@@ -787,8 +814,6 @@ class StreamExecutor:
             expr, (SglGen, SglSelect, SglVarScopeBegin, SglSeparateReasoning)
         ):
             self.variable_event[expr.name] = threading.Event()
-            if self.stream:
-                self.stream_var_event[expr.name] = threading.Event()
         elif isinstance(expr, SglExprList):
             for e in expr.expr_list:
                 self._init_var_event(e)
@@ -914,99 +939,23 @@ class ProgramState:
 
     def text_iter(self, var_name: Optional[str] = None):
         if self.stream_executor.stream:
-            prev = 0
-            if var_name is None:
-                event = self.stream_executor.stream_text_event
-                while True:
-                    event.wait()
-                    event.clear()
-                    out = str(self.stream_executor.text_[prev:])
-                    prev += len(out)
-                    if out:
-                        yield out
-                    if self.stream_executor.is_finished:
-                        break
-            else:
-                event = None
-                while not event:
-                    if var_name in self.stream_executor.stream_var_event:
-                        event = self.stream_executor.stream_var_event[var_name]
-                    if self.stream_executor.is_finished:
-                        yield ""
-                        return
-
-                while True:
-                    event.wait()
-                    event.clear()
-                    out = str(self.stream_executor.variables[var_name][prev:])
-                    prev += len(out)
-                    if out:
-                        yield out
-                    if self.stream_executor.variable_event[var_name].is_set():
-                        break
+            yield from self.stream_executor._stream_chunks(var_name)
+        elif var_name is None:
+            yield self.text()
         else:
-            if var_name is None:
-                yield self.text()
-            else:
-                yield self.get_var(var_name)
+            yield self.get_var(var_name)
 
     async def text_async_iter(
         self, var_name: Optional[str] = None, return_meta_data: bool = False
     ):
-        loop = asyncio.get_running_loop()
-
         if self.stream_executor.stream:
-            prev = 0
-            if var_name is None:
-                event = self.stream_executor.stream_text_event
-                while True:
-                    await loop.run_in_executor(None, event.wait)
-                    event.clear()
-                    out = str(self.stream_executor.text_[prev:])
-                    prev += len(out)
-                    if out:
-                        yield out
-                    if self.stream_executor.is_finished:
-                        break
-            else:
-                event = None
-                pending_meta_info = None
-                while not event:
-                    if var_name in self.stream_executor.stream_var_event:
-                        event = self.stream_executor.stream_var_event[var_name]
-                    if self.stream_executor.is_finished:
-                        yield ""
-                        return
-
-                while True:
-                    await loop.run_in_executor(None, event.wait)
-                    event.clear()
-                    out = str(self.stream_executor.variables[var_name][prev:])
-                    meta_info = self.stream_executor.meta_info.get(var_name)
-                    prev += len(out)
-                    if out:
-                        if return_meta_data:
-                            assert meta_info is not None
-                            merged_meta_info = _merge_stream_meta_info(
-                                pending_meta_info,
-                                meta_info,
-                            )
-                            pending_meta_info = None
-                            yield out, merged_meta_info
-                        else:
-                            yield out
-                    elif return_meta_data and meta_info is not None:
-                        pending_meta_info = _merge_stream_meta_info(
-                            pending_meta_info,
-                            meta_info,
-                        )
-                    if self.stream_executor.variable_event[var_name].is_set():
-                        break
+            chunks = self.stream_executor._stream_chunks(var_name, return_meta_data)
+            while (chunk := await asyncio.to_thread(next, chunks, None)) is not None:
+                yield chunk
+        elif var_name is None:
+            yield self.text()
         else:
-            if var_name is None:
-                yield self.text()
-            else:
-                yield self.get_var(var_name)
+            yield self.get_var(var_name)
 
     def get_var(self, name):
         return self.stream_executor.get_var(name)

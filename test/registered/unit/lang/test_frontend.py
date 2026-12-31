@@ -1,5 +1,6 @@
 """Regression tests for the sglang.lang frontend, run against stub backends."""
 
+import asyncio
 import contextlib
 import copy
 import json
@@ -19,6 +20,7 @@ import httpx
 import sglang as sgl
 from sglang.lang.backend import openai as openai_backend
 from sglang.lang.backend.anthropic import Anthropic
+from sglang.lang.backend.base_backend import BaseBackend
 from sglang.lang.backend.runtime_endpoint import Runtime, RuntimeEndpoint
 from sglang.lang.interpreter import StreamExecutor
 from sglang.lang.ir import SglSamplingParams
@@ -27,6 +29,44 @@ from sglang.test.test_utils import CustomTestCase
 from sglang.utils import http_request
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+
+
+class TestStreamIterators(CustomTestCase):
+    def test_consumer_pauses_until_generation_finishes(self):
+        """Paused and late readers receive all text and its token logprobs once."""
+        resume = threading.Event()
+
+        class Backend(BaseBackend):
+            def generate_stream(self, s, sampling_params):
+                yield "one", {"output_token_logprobs": [-0.1]}
+                if not resume.wait(timeout=5):
+                    raise TimeoutError("consumer did not read the first chunk")
+                yield "", {"output_token_logprobs": [-0.2]}
+                yield " two", {"output_token_logprobs": [-0.3], "completion_tokens": 3}
+
+        @sgl.function
+        def program(s):
+            s += sgl.gen("answer", return_logprob=True)
+
+        state = program.run(backend=Backend(), stream=True)
+        chunks = state.text_iter()
+        first = next(chunks)
+        resume.set()
+        state.stream_executor.worker.join(timeout=5)
+        self.assertFalse(state.stream_executor.worker.is_alive())
+
+        async def read_answer():
+            return [
+                part
+                async for part in state.text_async_iter("answer", return_meta_data=True)
+            ]
+
+        self.assertEqual(first, "one")
+        self.assertEqual(list(chunks), [" two"])
+        [(text, meta)] = asyncio.run(read_answer())
+        self.assertEqual(text, "one two")
+        self.assertEqual(meta["completion_tokens"], 3)
+        self.assertEqual(meta["output_token_logprobs"], [-0.1, -0.2, -0.3])
 
 
 class _SglangServerHandler(BaseHTTPRequestHandler):
