@@ -185,6 +185,12 @@ repos:
         language: system
         files: ^(python/sglang/(srt|kernels)/.*\.py|scripts/lint/check_srt_utils_imports\.py)$
         pass_filenames: false
+      - id: check-vocab-embedding-quant-prefix
+        name: require prefix when VocabParallelEmbedding or ParallelLMHead takes quant_config
+        entry: python3 scripts/lint/check_vocab_embedding_quant_prefix.py
+        language: system
+        files: ^(python/sglang/srt/models/.*\.py|scripts/lint/check_vocab_embedding_quant_prefix\.py)$
+        pass_filenames: false
       - id: rustfmt-sgl-router
         name: rustfmt sgl-router
         entry: bash -c 'cd sgl-router && cargo fmt --all -- --check'

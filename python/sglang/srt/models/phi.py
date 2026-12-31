@@ -250,6 +250,7 @@ class PhiForCausalLM(nn.Module):
             config.hidden_size,
             bias=True,
             quant_config=quant_config,
+            prefix=add_prefix("lm_head", prefix),
         )
         self.logits_processor = LogitsProcessor(config)
 

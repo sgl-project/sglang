@@ -893,6 +893,7 @@ class BailingMoELinearForCausalLM(nn.Module):
                     config.hidden_size,
                     params_dtype=None if config.tie_word_embeddings else torch.float32,
                     quant_config=None if config.tie_word_embeddings else quant_config,
+                    prefix=add_prefix("lm_head", prefix),
                     use_attn_tp_group=get_parallel().enable_dp_lm_head,
                 )
             )

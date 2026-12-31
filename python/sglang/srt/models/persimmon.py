@@ -270,6 +270,7 @@ class PersimmonForCausalLM(nn.Module):
             config.hidden_size,
             bias=False,
             quant_config=quant_config,
+            prefix=add_prefix("lm_head", prefix),
         )
         self.logits_processor = LogitsProcessor(config)
 
