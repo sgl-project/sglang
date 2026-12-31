@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.test.runner.pytest_runner import (
     _estimate_failed_test_time,
     _extract_short_test_summary,
@@ -223,7 +223,7 @@ def test_performance_failure_survives_real_pytest_runner(tmp_path):
             """
             import pytest
             from types import SimpleNamespace
-            from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
+            from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
             from sglang.multimodal_gen.test.server import test_server_common as common
             from sglang.multimodal_gen.test.test_utils import wait_for_req_perf_record
             from sglang.multimodal_gen.test.server.testcase_configs import (

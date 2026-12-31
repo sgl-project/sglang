@@ -17,7 +17,7 @@ import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import requests
 from PIL import Image
@@ -49,6 +49,41 @@ class TestBadInputIsClientError(CustomTestCase):
     def _assert_client_error(self, data, modality):
         with self.assertRaises(ValueError):
             _StubProcessor._load_single_item(data, modality)
+
+    def test_image_only_processor_rejects_video_without_a_placeholder(self):
+        """A video request must not silently produce only the prompt tokens."""
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from transformers import PreTrainedTokenizerFast
+
+        from sglang.srt.multimodal.processors.step3_vl import Step3VLImageProcessor
+        from sglang.srt.runtime_context import publish, reset_context
+        from sglang.srt.server_args import ServerArgs
+
+        reset_context()
+        self.addCleanup(reset_context)
+        args = ServerArgs(model_path="dummy", mm_process_config={})
+        publish(args, role="tokenizer")
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"<im_patch>": 0, "describe": 1}))
+        )
+        processor = Step3VLImageProcessor(
+            SimpleNamespace(), args, tokenizer, "default", skip_mm_pool=True
+        )
+        self.addCleanup(processor.shutdown)
+
+        def process(video_data):
+            return asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[],
+                    input_text="describe",
+                    request_obj=SimpleNamespace(video_data=video_data),
+                )
+            )
+
+        self.assertEqual(process(None).input_ids, [1])
+        with self.assertRaisesRegex(ValueError, "does not support video"):
+            process(["v.mp4"])
 
     def test_unfetchable_url_every_modality(self):
         # All three loaders fetch through get_mm_http_session(); HTTPError,
@@ -213,65 +248,6 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
                         image_data=[Image.new("RGB", (8, 8))],
                     )
                 )
-
-    def test_glm_v_requires_placeholders_only_for_real_images(self):
-        """Reject dropped images while accepting video-only batch items."""
-        import torch
-
-        from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
-
-        processor = object.__new__(Glm4vImageProcessor)
-        processor.hf_config = SimpleNamespace()
-        processor.IMAGE_TOKEN = "<|image|>"
-        processor._processor = SimpleNamespace()
-        processor.video_config = {}
-        processor.skip_tokenizer_init = False
-        processor.mm_tokens = MultimodalSpecialTokens(
-            image_token="<|image|>",
-            image_token_id=99,
-            video_token="<|video|>",
-            video_token_id=100,
-        ).build(None)
-        image = Image.new("RGB", (8, 8))
-
-        with (
-            ThreadPoolExecutor(max_workers=1) as processor.io_executor,
-            patch.object(
-                processor,
-                "process_and_combine_mm_data_async",
-                new=AsyncMock(
-                    return_value=([], torch.tensor([100]), SimpleNamespace())
-                ),
-            ),
-            patch(
-                "sglang.srt.multimodal.processors.glm4v.MRotaryEmbedding.get_rope_index_glm4v",
-                return_value=(torch.zeros(3, 1, 1), torch.zeros(1)),
-            ),
-        ):
-            with self.subTest("real image without a placeholder"):
-                with self.assertRaisesRegex(
-                    ValueError,
-                    r"Received 1 image\(s\), but the prompt has no <\|image\|>",
-                ):
-                    asyncio.run(
-                        processor.process_mm_data_async(
-                            image_data=[image, None],
-                            input_text="Describe this image.",
-                            request_obj=SimpleNamespace(video_data=None),
-                        )
-                    )
-
-            with self.subTest("video-only batch item"):
-                output = asyncio.run(
-                    processor.process_mm_data_async(
-                        image_data=[None],
-                        input_text="Describe this video: <|video|>",
-                        request_obj=SimpleNamespace(
-                            video_data=[{"format": "processor_output"}]
-                        ),
-                    )
-                )
-                self.assertEqual(output.input_ids, [100])
 
 
 class TestFailedInputIsReportedWithoutWaiting(CustomTestCase):

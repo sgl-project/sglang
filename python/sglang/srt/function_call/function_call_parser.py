@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Typ
 
 from sglang.srt.arg_groups.choices import removed_choice_message
 from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionRequest,
     LegacyStructuralTagResponseFormat,
     StructuralTagResponseFormat,
     StructuresResponseFormat,
@@ -592,6 +593,24 @@ class FunctionCallParser:
             or self.tool_strict_level >= ToolStrictLevel.FUNCTION
         )
 
+    def validate_tool_call_prefill(
+        self, request: ChatCompletionRequest, *, output_constrained: bool = False
+    ) -> None:
+        if (
+            self.constrains_auto_tool_choice()
+            or output_constrained
+            or request.regex
+            or request.ebnf
+            or (
+                request.response_format is not None
+                and request.response_format.type != "text"
+            )
+        ):
+            raise ValueError(
+                "Cannot continue a prefilled tool call with strict tools or an "
+                "output grammar: decoding starts inside the arguments."
+            )
+
     def uses_full_assistant_constraint(self) -> bool:
         """Whether this parser generates a full-assistant EBNF constraint."""
         return (
@@ -708,6 +727,8 @@ class FunctionCallParser:
                 )
                 return ("json_schema", json_schema)
         except Exception as e:
+            if self.detector.requires_native_tool_constraint:
+                raise
             logger.error(f"Error getting structure constraint: {e}")
             return None
 
@@ -751,7 +772,6 @@ class FunctionCallParser:
         try:
             from xgrammar import Grammar, StructuralTag
             from xgrammar.structural_tag import (
-                AnyTextFormat,
                 ConstStringFormat,
                 GrammarFormat,
                 JSONSchemaFormat,
@@ -893,17 +913,8 @@ class FunctionCallParser:
                 elements=[SequenceFormat(elements=[ws, answer_format]), tool_fmt]
             )
             if thinking_mode:
-                # Only reachable when reasoning_parser is unset and the prompt
-                # opens inline reasoning (currently Qwen4, which closes with </think>).
                 combined = SequenceFormat(
-                    elements=[
-                        TagFormat(
-                            begin="",
-                            content=AnyTextFormat(excludes=["<think>", "</think>"]),
-                            end="</think>",
-                        ),
-                        combined,
-                    ]
+                    elements=[self.detector.get_inline_reasoning_format(), combined]
                 )
             return ("structural_tag", StructuralTag(format=combined))
         except Exception as e:
