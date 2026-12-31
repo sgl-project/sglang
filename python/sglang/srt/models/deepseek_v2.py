@@ -44,6 +44,7 @@ from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_clamp,
     silu_and_mul_contig_post_quant,
 )
+from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
@@ -661,7 +662,7 @@ class MoEGate(nn.Module):
                 torch.empty(config.n_routed_experts, dtype=torch.float32),
                 requires_grad=False,
             )
-        if _is_cpu and _is_cpu_amx_available:
+        if _is_cpu and _is_cpu_amx_available and self.weight.dtype != torch.float32:
             self.quant_method = PackWeightMethod(weight_names=["weight"])
         self.tiny_router_gemm_max_tokens = tiny_router_gemm_max_tokens(
             num_experts=config.n_routed_experts,
@@ -679,16 +680,20 @@ class MoEGate(nn.Module):
         gemm_output_zero_allocator: BumpAllocator = None,
         forward_batch: ForwardBatch = None,
     ):
+        if _is_cpu and _is_cpu_amx_available:
+            if self.weight.dtype == torch.float32:
+                return linear_bf16_fp32(hidden_states, self.weight)
+            if use_intel_amx_backend(self):
+                return torch.ops.sgl_kernel.weight_packed_linear(
+                    hidden_states,
+                    self.weight,
+                    None,  # bias
+                    True,  # is_vnni
+                    torch.float32,
+                )
+
         if self.weight.dtype == torch.float32:
             return F.linear(hidden_states.float(), self.weight)
-
-        if use_intel_amx_backend(self):
-            return torch.ops.sgl_kernel.weight_packed_linear(
-                hidden_states,
-                self.weight,
-                None,  # bias
-                True,  # is_vnni
-            )
 
         if get_exec().deterministic.enable_deterministic_inference:
             if _is_cuda or _is_hip:
@@ -716,9 +721,6 @@ class MoEGate(nn.Module):
         elif not _is_cuda:
             logits = F.linear(hidden_states, self.weight, None)
         else:
-            # cuBLAS bf16 x bf16 -> fp32 GEMM (torch.mm's out_dtype kwarg is CUDA-only)
-            from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
-
             logits = linear_bf16_fp32(hidden_states, self.weight)
 
         return logits

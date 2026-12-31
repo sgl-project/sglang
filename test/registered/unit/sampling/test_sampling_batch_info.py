@@ -143,7 +143,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
             return torch.tensor([0])
 
         pipeline = SamplingPipeline(
-            sampler=sampler,
+            sampler=SimpleNamespace(forward=sampler),
             watermark=SimpleNamespace(bind_sample=lambda forward_batch: Watermark()),
         )
         forward_batch = SimpleNamespace(
@@ -308,7 +308,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
             top_ps=torch.tensor([0.75, 0.5]), min_ps=torch.tensor([0.25, 0.125])
         )
         pipeline = SamplingPipeline(
-            sampler=sampler,
+            sampler=SimpleNamespace(forward=sampler),
             watermark=SimpleNamespace(bind_sample=lambda forward_batch: Watermark()),
         )
         pipeline.sample(
