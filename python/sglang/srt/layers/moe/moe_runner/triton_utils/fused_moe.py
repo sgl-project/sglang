@@ -540,12 +540,14 @@ def _prepare_fused_moe_run(
     per_channel_quant: bool,
     block_shape: Optional[List[int]],
     w2_block_shape: Optional[List[int]] = None,
+    has_zp: Optional[bool] = None,
     paged_expert_info: Optional[torch.Tensor] = None,
 ):
     """Resolve config, down_config, TMA flag, and aligned expert routing ids.
 
     Shared by ``fused_experts_impl`` and ``pre_permute_standard_to_triton`` so
-    both paths compute alignment from the same source.
+    both paths compute alignment from the same source. ``has_zp``: whether
+    either GEMM's weights have zero points (None: unknown).
     """
     padded_size = padding_size
     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
@@ -574,6 +576,8 @@ def _prepare_fused_moe_run(
         block_shape=block_shape,
         per_channel_quant=per_channel_quant,
         return_down_config=True,
+        has_zp=has_zp,
+        device_index=hidden_states.device.index,
     )
     # Copy config to avoid mutating the lru_cached dict returned by
     # get_moe_configs; we pop USE_TMA below.
@@ -1387,6 +1391,7 @@ def fused_experts_impl(
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
         w2_block_shape=w2_block_shape,
+        has_zp=w1_zp is not None or w2_zp is not None,
         paged_expert_info=paged_expert_info,
     )
 

@@ -1410,6 +1410,9 @@ class Envs:
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
+    # gfx950 GLM-5.3 prefill sparse attention reads the KV pool through a window below
+    # 2 GiB so Triton keeps its buffer-op lowering (kernels/ops/attention/dsa/triton_sparse_mla)
+    SGLANG_ROCM_SPARSE_MLA_KV_WINDOW = EnvBool(True)
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
     # any other value keeps the unfused KDA decode.
     SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND = EnvStr("gfx950")
@@ -1743,6 +1746,10 @@ class Envs:
     # gfx950 MLA decode stage-1: pick the launch geometry and split count per batch.
     # Reorders the fp32 accumulation, so off by default.
     SGLANG_MLA_DECODE_TUNE = EnvBool(False)
+    # gfx950 BF16 GQA decode with FP fusion, 64 Q / 4 KV heads, width 128,
+    # page size 1, 16 split slots and batch 1/2/3/4/8. Tuned for long prompts.
+    # Also applies to short contexts of this shape, where it can be slower.
+    SGLANG_TRITON_GQA_DECODE_TUNE = EnvBool(False)
     # Native FP8 prefill for exact gfx950 Kimi-K3 zero-prefix and absorbed
     # cached-prefix shapes. Validated at 98% GSM8K accuracy.
     SGLANG_TRITON_FP8_PREFILL_ATTN = EnvBool(True)
@@ -1787,6 +1794,10 @@ class Envs:
     # Consume MXFP4 weights and MMA scales directly; mutually exclusive with the
     # Marlin/VALU mode above.
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
+    # Select FP8 activations for SAIL MegaMoE; mutually exclusive with W4A16.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
+    # Overlap the shared expert with routed experts for eligible Qwen verification batches.
+    SGLANG_SAIL_QWEN_MEGAMOE_OVERLAP = EnvBool(True)
     # Use gather-read for GEMM1 in TP MoE; the physical scatter path stays the default.
     SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")

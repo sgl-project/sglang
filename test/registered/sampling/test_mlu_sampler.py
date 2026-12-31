@@ -113,7 +113,7 @@ class TestMLUSampler(CustomTestCase):
     def test_seeded_min_p_is_batch_invariant(self):
         """Batch size must preserve the sampled token and the min-p support."""
         row = torch.randn(4096, generator=torch.Generator().manual_seed(2)).to("mlu")
-        # The third token is exactly on the FP32 min-p cutoff on MLU590.
+        # The third token is exactly on the FP32 min-p cutoff on MLU.
         min_p = 0.7474013566970825
         for deterministic in (False, True):
             with (
