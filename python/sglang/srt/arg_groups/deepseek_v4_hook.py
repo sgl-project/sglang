@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
+    EngramPlacement,
     EngramPoolConfig,
     EngramReplication,
     cols_per_rank,
@@ -98,18 +99,36 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         config = dataclasses.replace(config, pool=config.pool or EngramPoolConfig())
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
-    if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
-        cfg.attn_dp_size <= 1 or not get_platform().is_cuda
+    if config.lookup == EngramLookup.ALL_GATHER and (
+        not (get_platform().is_hip and is_gfx95_supported())
+        or cfg.tp_size == 1
+        or cfg.attn_dp_size > 1
     ):
         raise ValueError(
-            f"--engram-config: lookup {config.lookup!r} applies to DP attention on CUDA."
+            "--engram-config: lookup 'all_gather' needs ROCm on gfx950, "
+            "--tp-size above 1 and no DP attention."
         )
-    if config.lookup == EngramLookup.ALL_TO_ALL:
+    cp_all_to_all = (
+        config.lookup == EngramLookup.ALL_TO_ALL
+        and cfg.enable_prefill_cp
+        and cfg.tp_size > 1
+        and cfg.attn_dp_size == 1
+        and config.placement == EngramPlacement.CPU
+        and config.replication == EngramReplication.NONE
+    )
+    if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
+        (cfg.attn_dp_size <= 1 and not cp_all_to_all) or not get_platform().is_cuda
+    ):
+        raise ValueError(
+            f"--engram-config: lookup {config.lookup!r} needs DP attention on CUDA "
+            "or, for all_to_all, TP-sized prefill CP with per-rank CPU tables."
+        )
+    if config.lookup in (EngramLookup.ALL_TO_ALL, EngramLookup.ALL_GATHER):
         text_config = model_config_of(server_args).hf_text_config
         columns = text_config.engram_n_heads * (text_config.engram_max_ngram_size - 1)
         if cols_per_rank(columns, cfg.tp_size) is None:
             raise ValueError(
-                f"--engram-config: lookup 'all_to_all' needs the {columns} hash "
+                f"--engram-config: lookup {config.lookup!r} needs the {columns} hash "
                 f"columns to divide over --tp-size {cfg.tp_size}."
             )
     # CUDA host tables open one mapping through /proc within a TP group.
@@ -465,6 +484,29 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "DP attention is supported when "
                 "both servers use the same block size and target/draft KV layout."
             )
+
+    if cfg.enable_decoder_swa_bounded_replay and is_npu() and not _is_npu_arch35():
+        if (
+            cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+            or cfg.enable_prefill_cp
+            or cfg.attn_cp_size != 1
+            or cfg.dcp_size != 1
+            or cfg.enable_mixed_chunk
+            or lora
+            or cfg.disaggregation_mode == "decode"
+        ):
+            raise ValueError(
+                "Ascend decoder SWA bounded replay requires eager prefill without "
+                "CP, mixed chunks or LoRA. Enable it on the prefill server only."
+            )
+        if attn_dp_enabled_of(cfg) and cfg.moe_a2a_backend not in (
+            "none",
+            "ascend_ops",
+        ):
+            raise ValueError(
+                "Ascend decoder SWA replay with DP requires none or ascend_ops"
+            )
+        return
 
     incompatible = (
         (

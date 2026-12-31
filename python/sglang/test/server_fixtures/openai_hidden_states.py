@@ -59,10 +59,8 @@ class BaseTestOpenAIServerWithHiddenStates(ABC):
 
         if use_list_input:
             prompt_arg = [prompt_input, prompt_input]
-            num_choices = len(prompt_arg)
         else:
             prompt_arg = prompt_input
-            num_choices = 1
 
         response = client.completions.create(
             model=self.model,
@@ -87,12 +85,10 @@ class BaseTestOpenAIServerWithHiddenStates(ABC):
         client = openai.Client(api_key=self.api_key, base_url=self.base_url)
         prompt = "The capital of France is"
         prompt_input = prompt
-        num_prompt_tokens = len(self.tokenizer.encode(prompt))
 
         if use_list_input:
             prompt_arg = [prompt_input, prompt_input]
             num_choices = len(prompt_arg)
-            num_prompt_tokens *= 2
         else:
             prompt_arg = prompt_input
             num_choices = 1
@@ -110,7 +106,6 @@ class BaseTestOpenAIServerWithHiddenStates(ABC):
 
         hidden_states_list = []
         for response in generator:
-            usage = response.usage
             for choice in response.choices:
                 if hasattr(choice, "hidden_states"):
                     assert bool(return_hidden_states)
@@ -164,7 +159,6 @@ class BaseTestOpenAIServerWithHiddenStates(ABC):
             extra_body=dict(return_hidden_states=return_hidden_states),
         )
 
-        is_firsts = {}
         hidden_states_list = []
 
         for response in generator:
