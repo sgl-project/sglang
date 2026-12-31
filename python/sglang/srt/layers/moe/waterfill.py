@@ -27,6 +27,7 @@ from sglang.kernels.ops.moe.deepep_waterfill_kernels import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
 
 @torch.compile(dynamic=True)
@@ -85,6 +86,7 @@ class WaterfillBalancer:
         self.layer_id = layer_id
         self.old_experts_per_rank = num_routed_experts // world_size
         self.shared_weight = shared_weight
+        self.emits_local_shared = get_moe_a2a_backend().is_megamoe()
         self._counts_buf: Optional[Tensor] = None
         self.use_static_waterfill = not envs.SGLANG_DISABLE_STATIC_WATERFILL.get()
 
@@ -214,6 +216,16 @@ class WaterfillBalancer:
             return _empty_expanded(topk_ids, topk_weights)
 
         if self._is_low_batch(num_tokens):
+            return expand_topk_with_shared_expert(
+                topk_ids,
+                topk_weights,
+                self.num_routed_experts,
+                self.world_size,
+                self.rank,
+                self.shared_weight,
+            )
+
+        if self.emits_local_shared:
             return expand_topk_with_shared_expert(
                 topk_ids,
                 topk_weights,
