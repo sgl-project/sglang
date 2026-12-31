@@ -15,6 +15,18 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
+def _assert_fp8_close(q: torch.Tensor, ref_q: torch.Tensor) -> None:
+    def ordered_codes(x: torch.Tensor) -> torch.Tensor:
+        assert torch.isfinite(x.float()).all(), "Non-finite FP8 value"
+        # E4M3FN uses sign-magnitude encoding. Map both zeros to the same code.
+        bits = x.view(torch.uint8).to(torch.int16)
+        return torch.where(bits < 128, bits, 128 - bits)
+
+    torch.testing.assert_close(ordered_codes(q), ordered_codes(ref_q), rtol=0, atol=1)
+    byte_match = (q.view(torch.uint8) == ref_q.view(torch.uint8)).float().mean().item()
+    assert byte_match >= 0.9999, f"Expected >=99.99% byte match, got {byte_match:.6f}"
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("z_is_3d", [False, True])
 @pytest.mark.parametrize(
@@ -79,8 +91,7 @@ def test_layernorm_gated_block_fp8_quant(
     assert s.stride() == ref_s.stride()
     assert s.dtype == ref_s.dtype
     assert torch.equal(s, ref_s)
-    byte_match = (q.view(torch.uint8) == ref_q.view(torch.uint8)).float().mean().item()
-    assert byte_match >= 0.9999, f"Expected >=99.99% byte match, got {byte_match:.6f}"
+    _assert_fp8_close(q, ref_q)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -137,8 +148,7 @@ def test_fused_sigmoid_mul_block_fp8_quant(
     assert s.stride() == ref_s.stride()
     assert s.dtype == ref_s.dtype
     assert torch.equal(s, ref_s)
-    byte_match = (q.view(torch.uint8) == ref_q.view(torch.uint8)).float().mean().item()
-    assert byte_match >= 0.9999, f"Expected >=99.99% byte match, got {byte_match:.6f}"
+    _assert_fp8_close(q, ref_q)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
