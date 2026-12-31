@@ -75,6 +75,7 @@ class TestPrecopyInstall(CustomTestCase):
     @contextlib.contextmanager
     def _cpu_stream_patches(self):
         with (
+            patch.object(precopy, "is_cuda_alike", return_value=True),
             patch.object(precopy, "create_device_stream", return_value=_DummyStream()),
             patch.object(
                 precopy,

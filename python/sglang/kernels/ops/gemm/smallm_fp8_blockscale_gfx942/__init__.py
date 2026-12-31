@@ -20,10 +20,11 @@ from sglang.kernels.jit.utils.hipcc import (
 from sglang.srt.environ import envs
 
 _SRC = os.path.join(os.path.dirname(__file__), "smallm_fp8_blockscale_gemm.hip")
-# (N, K) -> (max M, N tiles/block, waves) for one rank's linears: GLM-5.3 at TP8, then
-# MiniMax-M3.1-Flash at TP4. Measured on MI300X: the fastest tiling, and the largest of
-# M = 16, 24, 32, 48, 64 where it is still 1.4x the quant + CK GEMM pair; re-measure
-# when either changes.
+# (N, K) -> (max M, N tiles/block, waves) for one rank's linears: GLM-5.3 at TP8,
+# MiniMax-M3.1-Flash at TP4 and TP8, and Mistral-Large-4 at TP4.
+# Measured on MI300X, the last four rows on MI325X:
+# the fastest tiling, and the largest of M = 16, 24, 32, 48, 64 where it is still 1.4x
+# the quant + CK GEMM pair; re-measure when either changes.
 SHAPES = {
     (2624, 6144): (24, 1, 16),  # fused_qkv_a_proj_with_mqa
     (2048, 2048): (64, 1, 16),  # q_b_proj
@@ -40,6 +41,12 @@ SHAPES = {
     (2304, 6144): (32, 1, 16),  # DSpark draft qkv_proj
     # Mistral-Large-4, one TP4 rank; its o_proj and shared expert are rows above
     (2048, 6144): (24, 1, 16),  # q_proj; from M = 32 AITER's tuned CK row is as fast
+    # MiniMax-M3.1-Flash, one TP8 rank; its fused_qkv_index_proj is the (1536, 6144) row
+    # above, its dense and DSpark draft MLPs the (3072, 6144) and (6144, 1536) ones
+    (1280, 6144): (64, 1, 16),  # DSpark draft qkv_proj
+    (768, 6144): (64, 1, 16),  # shared expert gate_up_proj
+    (6144, 1024): (48, 2, 8),  # o_proj; fastest up to M = 16, 4 tiles from M = 24
+    (6144, 384): (64, 2, 3),  # shared expert down_proj
 }
 _mod = None
 _fns = {}
