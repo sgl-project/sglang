@@ -68,7 +68,7 @@ def _backend(
     swa_pool=False,
     extend_mode="auto",
     gfx1250=False,
-    draft_unified=True,
+    draft_topk=1,
 ):
     pool = SimpleNamespace(
         get_v_head_dim=lambda: 128,
@@ -109,10 +109,11 @@ def _backend(
         is_draft_worker=False,
     )
     with (
-        published_topology(device="cpu", page_size=1),
+        published_topology(
+            device="cpu", page_size=1, speculative_eagle_topk=draft_topk
+        ),
         envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(unified),
         envs.SGLANG_AITER_UNIFIED_EXTEND.override(extend_mode),
-        envs.SGLANG_AITER_UNIFIED_DRAFT_EXTEND.override(draft_unified),
         mock.patch.object(aiter_backend, "is_gfx1250_supported", lambda: gfx1250),
         mock.patch.object(aiter_backend, "_muse_gfx95_like", lambda: False),
     ):
@@ -233,7 +234,7 @@ class TestExtendSwitch(CustomTestCase):
 
     def test_always_flag_still_excludes_draft_extend_v2(self):
         got, _ = _dispatch(
-            _backend(extend_mode="1", draft_unified=False),
+            _backend(extend_mode="1", draft_topk=2),
             _layer(qk_head_dim=128),
             _batch(mode=ForwardMode.DRAFT_EXTEND_V2),
         )

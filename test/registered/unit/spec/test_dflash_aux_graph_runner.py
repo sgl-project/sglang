@@ -6,6 +6,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
+from sglang.srt.model_executor import graph_memory_usage
 from sglang.srt.speculative import dflash_worker_v2 as dw
 from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -104,7 +105,8 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
         worker._batched_small_copy = False
         worker.corrector = None
         worker.block_size = _BLOCK
-        worker.device = torch.device("cpu")
+        worker.device = "cpu"
+        worker.gpu_id = 0
         worker.draft_parallel_layout = None
         worker.draft_model = SimpleNamespace(
             target_hidden_width=_WIDTH,
@@ -137,6 +139,11 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
             ),
             patch.object(
                 dw, "draft_tp_context", lambda layout: contextlib.nullcontext()
+            ),
+            patch.object(
+                graph_memory_usage,
+                "get_available_gpu_memory",
+                return_value=10.0,
             ),
             patch.object(
                 DFlashAuxGraphRunner,

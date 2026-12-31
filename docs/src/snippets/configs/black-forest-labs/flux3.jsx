@@ -6,7 +6,7 @@ const modelOf = (s) => s.variant === "distilled"
   : "black-forest-labs/flux-3-image-klein-base";
 const hardware = [
   { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
-  { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "consumer" },
+  { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "blackwell" },
   { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
 ];
 const hardwareLabels = { rtx5090: "RTX 5090", rtxpro6000: "RTX PRO 6000", h100: "H100", h200: "H200", b200: "B200", b300: "B300", gb200: "GB200", gb300: "GB300", arc_b: "BMG" };
@@ -82,7 +82,7 @@ return {
     {
       id: "variant",
       title: "Model",
-      scope: "serve",
+      scope: "base",
       description:
         "Base and distilled are self-contained repositories. Base uses CFG; distilled is a flow map without CFG.",
       default: "base",

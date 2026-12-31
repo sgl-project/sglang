@@ -1,9 +1,7 @@
 """Tests for Int8CheckpointStore (int8-compressed cached linear-attn states).
 
 CPU tests cover the codec error bound, store/load round-trip, and the active-pool
-copy-on-write helpers. The CUDA test reproduces the validated decode-output error
-(int8 checkpoint loaded once then decoded continues bf16) ~ 0.5%, far below the
-bf16-baseline-relative threshold that GSM8K showed is quality-safe.
+copy-on-write helpers.
 
     python -m pytest test/registered/mem_cache/test_int8_checkpoint_store.py -v
 """
@@ -18,10 +16,8 @@ from sglang.srt.mem_cache.mamba_checkpoint_pool import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-# These are CPU codec / store / pool unit tests (the single CUDA decode-error
-# case self-skips when no GPU is present), so they run on the cheapest CI tier.
-# The int8 GPU decode path is covered end-to-end by
-# test_int8_mamba_checkpoint_e2e (now in the extra stage).
+# CPU codec / store / pool unit tests; the int8 GPU decode path is covered
+# end-to-end by test_int8_mamba_checkpoint_e2e.
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 H, V, K = 32, 128, 128
@@ -100,65 +96,6 @@ class TestInt8CheckpointCodec(unittest.TestCase):
             pool = MambaCheckpointPool(**kw, device="cpu")
             self.assertEqual(est["qdata"] + est["scale"] + est["conv"], est["total"])
             self.assertEqual(est["total"], pool.mem_usage_bytes())
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA + fla kernels")
-class TestInt8CheckpointDecodeError(unittest.TestCase):
-    def test_decode_error_within_bound(self):
-        try:
-            from sglang.kernels.ops.attention.fla.kda import fused_recurrent_kda
-        except (ImportError, ModuleNotFoundError) as e:
-            self.skipTest(f"fla kernels unavailable: {e}")
-
-        dev = "cuda"
-        torch.manual_seed(0)
-
-        def synth(T, s):
-            torch.manual_seed(s)
-            q = torch.randn(1, T, H, K, device=dev, dtype=torch.bfloat16) * 0.5
-            k = torch.randn(1, T, H, K, device=dev, dtype=torch.bfloat16) * 0.5
-            v = (torch.randn(1, T, H, V, device=dev) * 0.5).bfloat16()
-            beta = torch.rand(1, T, H, device=dev, dtype=torch.bfloat16)
-            g = -torch.rand(1, T, H, K, device=dev, dtype=torch.float32) * 0.1 - 0.005
-            return q, k, v, g, beta
-
-        def decode(state, inp):
-            st = state.clone()
-            o, _ = fused_recurrent_kda(
-                q=inp[0],
-                k=inp[1],
-                v=inp[2],
-                g=inp[3],
-                beta=inp[4],
-                scale=K**-0.5,
-                initial_state=st,
-                inplace_final_state=True,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=None,
-            )
-            return o.float()
-
-        S = torch.zeros(1, H, V, K, device=dev, dtype=torch.float32)
-        pre = synth(512, 0)
-        fused_recurrent_kda(
-            q=pre[0],
-            k=pre[1],
-            v=pre[2],
-            g=pre[3],
-            beta=pre[4],
-            scale=K**-0.5,
-            initial_state=S,
-            inplace_final_state=True,
-            use_qk_l2norm_in_kernel=True,
-            cu_seqlens=None,
-        )
-        dec = synth(128, 1)
-        o_ref = decode(S, dec)
-        q, scale = Int8CheckpointStore.quantize(S)  # [1,H,V,K]
-        S_int8 = Int8CheckpointStore.dequantize(q, scale, torch.float32)
-        o_int8 = decode(S_int8, dec)
-        rel = (o_int8 - o_ref).norm() / o_ref.norm()
-        self.assertLess(rel.item(), 1.5e-2, f"int8 decode err {rel} too high")
 
 
 if __name__ == "__main__":
