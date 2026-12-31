@@ -183,8 +183,6 @@ def _worker(rank, world, rendezvous):
                 "SGLANG_SANITIZE_NAN_LOGITS",
                 "SGLANG_ENABLE_NAN_LOGITS_CHECK",
                 "SGLANG_ENABLE_ASYNC_ASSERT",
-                "SGLANG_TRACE_LOGITS_E2E",
-                "SGLANG_TRACE_LOGITS_E2E_SYNC",
             ):
                 stack.enter_context(getattr(envs, name).override(False))
             stack.enter_context(envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(True))

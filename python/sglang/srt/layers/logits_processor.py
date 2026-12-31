@@ -246,18 +246,6 @@ class SamplingMaskOutput:
             self.num_accept_tokens = fn(self.num_accept_tokens)
 
 
-def _trace_e2e_logits(stage: str, **fields) -> None:
-    if not envs.SGLANG_TRACE_LOGITS_E2E.get():
-        return
-    try:
-        parallel = get_parallel()
-        rank = f"dp={parallel.attn_dp_rank} tp={parallel.tp_rank}"
-    except Exception:
-        rank = "rank=unknown"
-    details = " ".join(f"{key}={value}" for key, value in fields.items())
-    print(f"SGLANG_TRACE_LOGITS_E2E {rank} stage={stage} {details}", flush=True)
-
-
 def get_in_autotune_dummy_run() -> bool:
     return _autotune_run_lm_head is not None
 
@@ -1811,27 +1799,10 @@ class LogitsProcessor(nn.Module):
                 embedding_bias=embedding_bias,
                 use_logits_buffer=use_logits_buffer,
             )
-        _trace_e2e_logits(
-            "get_logits_enter",
-            hidden_shape=tuple(hidden_states.shape),
-            dp_gather=self.do_tensor_parallel_all_gather_dp_attn,
-            tp_gather=self.do_tensor_parallel_all_gather,
-        )
         hidden_states, local_hidden_states = self._gather_dp_attn_hidden_states(
             hidden_states, logits_metadata
         )
-        _trace_e2e_logits(
-            "dp_hidden_gather_returned",
-            global_shape=tuple(hidden_states.shape),
-            local_shape=tuple(local_hidden_states.shape),
-        )
 
-        if envs.SGLANG_TRACE_LOGITS_E2E_SYNC.get():
-            _trace_e2e_logits("pre_lm_head_sync_enter")
-            torch.cuda.synchronize()
-            _trace_e2e_logits("pre_lm_head_sync_returned")
-
-        _trace_e2e_logits("lm_head_enter", hidden_shape=tuple(hidden_states.shape))
         lora_batch_layout = (
             LoRABatchLayout.TP_GLOBAL
             if self.do_tensor_parallel_all_gather_dp_attn
@@ -1864,11 +1835,6 @@ class LogitsProcessor(nn.Module):
                 logits = self._compute_lm_head(
                     hidden_states, lm_head, embedding_bias, out=logits_buffer
                 )
-        _trace_e2e_logits("lm_head_returned", logits_shape=tuple(logits.shape))
-        if envs.SGLANG_TRACE_LOGITS_E2E_SYNC.get():
-            _trace_e2e_logits("post_lm_head_sync_enter")
-            torch.cuda.synchronize()
-            _trace_e2e_logits("post_lm_head_sync_returned")
 
         apply_logit_scale(logits, self.logit_scale)
 
@@ -1901,9 +1867,6 @@ class LogitsProcessor(nn.Module):
 
         used_tp_lm_head_all_to_all = False
         if self.do_tensor_parallel_all_gather:
-            _trace_e2e_logits(
-                "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
-            )
             if self.use_attn_tp_group:
                 logits = self._gather_attn_tp_logits(logits)
             elif self._can_use_tp_lm_head_all_to_all(
@@ -1913,19 +1876,10 @@ class LogitsProcessor(nn.Module):
                 used_tp_lm_head_all_to_all = True
             else:
                 logits = self._logits_gatherer(logits)
-            _trace_e2e_logits(
-                "tp_logits_gather_returned", logits_shape=tuple(logits.shape)
-            )
 
         if not used_tp_lm_head_all_to_all:
-            _trace_e2e_logits(
-                "dp_logits_scatter_enter", logits_shape=tuple(logits.shape)
-            )
             logits = self._scatter_dp_attn_logits(
                 logits, local_hidden_states, logits_metadata
-            )
-            _trace_e2e_logits(
-                "dp_logits_scatter_returned", logits_shape=tuple(logits.shape)
             )
 
         if keeps_lm_head_dtype:
@@ -2312,27 +2266,10 @@ class LogitsProcessor(nn.Module):
         self, hidden_states: torch.Tensor, logits_metadata: LogitsMetadata
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.do_tensor_parallel_all_gather_dp_attn:
-            _trace_e2e_logits(
-                "dp_metadata_enter",
-                local_shape=tuple(hidden_states.shape),
-                global_counts_cpu=logits_metadata.global_num_tokens_for_logprob_cpu,
-            )
             logits_metadata.compute_dp_attention_metadata()
-            _trace_e2e_logits(
-                "dp_metadata_returned",
-                buffer_shape=tuple(logits_metadata.gathered_buffer.shape),
-                local_start=logits_metadata.dp_local_start_pos,
-                local_tokens=logits_metadata.dp_local_num_tokens,
-            )
             local_hidden_states = hidden_states
             hidden_states = logits_metadata.gathered_buffer
-            _trace_e2e_logits(
-                "dp_hidden_gather_enter",
-                global_shape=tuple(hidden_states.shape),
-                local_shape=tuple(local_hidden_states.shape),
-            )
             dp_gather_replicate(hidden_states, local_hidden_states, logits_metadata)
-            _trace_e2e_logits("dp_hidden_gather_collective_returned")
             return hidden_states, local_hidden_states
         return hidden_states, hidden_states
 

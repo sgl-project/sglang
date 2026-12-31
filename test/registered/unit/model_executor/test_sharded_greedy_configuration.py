@@ -64,8 +64,6 @@ def _startup_worker(rank, world, rendezvous):
                 envs.SGLANG_SANITIZE_NAN_LOGITS,
                 envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
                 envs.SGLANG_ENABLE_ASYNC_ASSERT,
-                envs.SGLANG_TRACE_LOGITS_E2E,
-                envs.SGLANG_TRACE_LOGITS_E2E_SYNC,
             ):
                 stack.enter_context(flag.override(False))
             for veto_rank, veto in (
