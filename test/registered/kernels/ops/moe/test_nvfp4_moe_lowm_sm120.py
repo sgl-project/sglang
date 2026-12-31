@@ -170,5 +170,31 @@ def test_dispatch_is_qwen_one_request(monkeypatch):
     assert not eligible(4)
 
 
+@pytest.mark.parametrize("tokens", [4, 8])
+@torch.inference_mode()
+def test_nvfp4_moe_lowm_all_dropped_routes(layer, tokens):
+    """When every route is -1 (r.slots == 0), output must be zero with no uninitialized SMEM reads."""
+    (w13, s13, g13, w2, s2, g2), _ = layer
+    gen = torch.Generator(device="cuda").manual_seed(700 + tokens)
+    x = (torch.randn(tokens, H, device="cuda", generator=gen) * 0.5).to(torch.bfloat16)
+    ids = torch.full((tokens, TOPK), -1, dtype=torch.int32, device="cuda")
+    weights = torch.full((tokens, TOPK), 1.0 / TOPK, dtype=torch.float32, device="cuda")
+    out = nvfp4_moe_lowm_sm120(x, ids, weights, w13, s13, g13, w2, s2, g2)
+    assert torch.equal(out, torch.zeros_like(out))
+
+
+def test_fake_fused_marlin_moe_accepts_paged_expert_info():
+    import inspect
+
+    from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
+        _fake_fused_marlin_moe,
+        fused_marlin_moe,
+    )
+
+    assert list(inspect.signature(_fake_fused_marlin_moe).parameters) == list(
+        inspect.signature(fused_marlin_moe).parameters
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
