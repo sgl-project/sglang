@@ -3247,6 +3247,16 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             and is_cuda_sm(9)
             and tp * sp.ulysses_world_size < 8
         )
+        if (
+            layerwise
+            and server_args.pin_cpu_memory
+            and current_platform.is_cuda()
+            and not pack_experts
+            and (tier is None or not tier.quantizes_weights)
+        ):
+            # The layer stores replace the CPU weights one block at a time.
+            # Sample available memory before those weights count against the budget.
+            server_args.host_pin_budget()
         hybrid = None
         if current_platform.is_npu() and layerwise:
             _, count, policy, lifetime = server_args.layerwise_tuning_for(
