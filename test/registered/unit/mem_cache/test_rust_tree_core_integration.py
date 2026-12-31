@@ -274,16 +274,13 @@ def test_resume_from_a_point_the_key_does_not_reach_falls_back_to_a_full_match(
     binding = core._binding
 
     class RecordingBinding:
-        def __getattr__(self, name):
-            real = getattr(binding, name)
-            if name not in ("match_prefix", "match_prefix_resume"):
-                return real
+        def match_prefix(self, *args):
+            calls.append("match_prefix")
+            return binding.match_prefix(*args)
 
-            def record(*args):
-                calls.append(name)
-                return real(*args)
-
-            return record
+        def match_prefix_resume(self, *args):
+            calls.append("match_prefix_resume")
+            return binding.match_prefix_resume(*args)
 
     monkeypatch.setattr(core, "_binding", RecordingBinding())
     # Shorter than the earlier match: the point is past the key's end.
