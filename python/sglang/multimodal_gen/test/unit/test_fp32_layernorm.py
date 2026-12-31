@@ -127,3 +127,46 @@ def test_fp32_layernorm_weight_reload_cpu():
     inputs_fp16 = inputs.to(torch.float16)
     with torch.no_grad():
         torch.testing.assert_close(norm(inputs_fp16), reference(inputs_fp16))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("param_name", ["weight", "bias"])
+def test_fp32_layernorm_shared_buffer_cpu(param_name, dtype):
+    """Deterministic stale-key collision: two torch.frombuffer views over one
+    byte buffer share the same data_ptr and version 0 while being distinct
+    Parameters, so only the Parameter identity check catches the replacement.
+    No allocator address reuse is involved and this test can never skip.
+    """
+    norm = FP32LayerNorm(16, eps=1e-5).to(dtype)
+    inputs = torch.randn(4, 16, dtype=dtype)
+    nbytes = 16 * torch.empty((), dtype=dtype).element_size()
+
+    def reference(x):
+        return F.layer_norm(
+            x.float(),
+            norm.normalized_shape,
+            norm.weight.float(),
+            norm.bias.float(),
+            norm.eps,
+        ).to(x.dtype)
+
+    buf = bytearray(nbytes)
+    torch.frombuffer(buf, dtype=dtype).fill_(1.0)
+    setattr(
+        norm,
+        param_name,
+        nn.Parameter(torch.frombuffer(buf, dtype=dtype), requires_grad=False),
+    )
+    with torch.no_grad():
+        torch.testing.assert_close(norm(inputs), reference(inputs))
+
+    # Mutate the shared bytes through a throwaway view, then install a fresh
+    # view: same (data_ptr, _version, device, dtype) key, new Parameter.
+    torch.frombuffer(buf, dtype=dtype).fill_(5.0)
+    setattr(
+        norm,
+        param_name,
+        nn.Parameter(torch.frombuffer(buf, dtype=dtype), requires_grad=False),
+    )
+    with torch.no_grad():
+        torch.testing.assert_close(norm(inputs), reference(inputs))
