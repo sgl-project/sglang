@@ -17,10 +17,10 @@ use crate::config::{
     CacheAwareConfig, CachePrefixProvider, ChatRoutingKind, CircuitBreakerConfig, Config,
     DecodePolicyKind, DiscoveryBackend, DpRankPolicy, EligibilityConfig, FilterKind, FusedTerm,
     InflightLoadConfig, K8sDiscoveryConfig, K8sDiscoveryMode, KvIndexerEndpointConfig, LogFormat,
-    MmPrefetchConfig, ModelConfig, ObservabilityConfig, PolicyKind, ProxyConfig, ServerConfig,
-    SessionAffinityMode, StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind,
-    TokenizerBackend, TokenizerConfig, DEFAULT_FUSE, DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS,
-    DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
+    MmPrefetchConfig, ModelConfig, ObservabilityConfig, OtlpProtocol, PolicyKind, ProxyConfig,
+    ServerConfig, SessionAffinityMode, StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind,
+    TokenizerBackend, TokenizerConfig, TraceConfig, TraceLevel, DEFAULT_FUSE,
+    DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS, DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
 };
 use crate::policies_reorg::admission::AdmissionLimits;
 use crate::policies_reorg::factory::AffinitySpec;
@@ -203,7 +203,8 @@ pub struct ServerArgs {
     /// PD: at most N requests per prefill DP rank go to decode before their
     /// first token; the rest wait and get their decode DP rank when sent.
     /// Needs prefill engines with --optimistic-prefill-attempts above 0 or
-    /// --disaggregation-decode-allocation-policy set to prefill_complete or prefill_start.
+    /// --disaggregation-decode-allocation-policy set to prefill_complete, prefill_start
+    /// or just_in_time.
     #[arg(long)]
     pub decode_dispatch_limit: Option<NonZeroU32>,
 
@@ -267,6 +268,82 @@ pub struct ServerArgs {
     /// Log output format.
     #[arg(long, value_enum, default_value = "text")]
     pub log_format: LogFormat,
+
+    /// Export the router's request spans to an OpenTelemetry collector over
+    /// OTLP gRPC or OTLP/HTTP, continuing the W3C trace context of inbound
+    /// requests.
+    #[arg(long)]
+    pub enable_trace: bool,
+
+    /// OTLP endpoint for exported spans, e.g. `http://otel-collector:4317` for
+    /// gRPC or `http://otel-collector:4318/v1/traces` for OTLP/HTTP. An
+    /// `https://` endpoint is TLS. Unset, the exporter reads
+    /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT`,
+    /// then defaults to `http://localhost:4317` for gRPC and
+    /// `http://localhost:4318/v1/traces` for OTLP/HTTP.
+    #[arg(long)]
+    pub otlp_traces_endpoint: Option<String>,
+
+    /// Fraction of requests whose spans are exported, from 0.0 to 1.0. A request
+    /// whose inbound trace context was sampled is always exported. Unset, the
+    /// sampler comes from `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`.
+    #[arg(long)]
+    pub trace_sampler_ratio: Option<f64>,
+
+    /// How much of a request's handling is traced, from 0 to 3: 0 traces
+    /// nothing; 1 the request and its calls to the workers; 2 the routing stages
+    /// as well, which are preparing the request, selecting the workers, looking
+    /// up the cached prefix and aborting a request; 3 the conversions between
+    /// API formats as well. Unset, the level comes from `SGLANG_TRACE_LEVEL`
+    /// (blank or invalid values are taken as unset, as the engine takes them)
+    /// and then defaults to 3.
+    #[arg(long, value_parser = parse_trace_level)]
+    pub trace_level: Option<TraceLevel>,
+
+    /// Transport for exported spans. Unset, it comes from
+    /// `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, then
+    /// `OTEL_EXPORTER_OTLP_PROTOCOL`, and defaults to `grpc`.
+    #[arg(long, value_enum)]
+    pub otlp_traces_protocol: Option<OtlpProtocol>,
+}
+
+fn parse_trace_level(raw: &str) -> Result<TraceLevel, String> {
+    TraceLevel::parse(raw)
+        .ok_or_else(|| format!("invalid trace level '{raw}': expected 0, 1, 2 or 3"))
+}
+
+/// `SGLANG_TRACE_LEVEL`, read as the engine reads it: a blank or invalid
+/// value is taken as unset, so an environment the engine tolerates never
+/// stops the router from starting. `--trace-level` stays strict, because a
+/// flag is typed on purpose.
+fn trace_level_from_env() -> Option<TraceLevel> {
+    env_trace_level(std::env::var(TraceLevel::ENV).ok()?)
+}
+
+fn env_trace_level(raw: String) -> Option<TraceLevel> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let level = TraceLevel::parse(&raw);
+    if level.is_none() {
+        eprintln!(
+            "warning: ignoring {}='{raw}': expected 0, 1, 2 or 3",
+            TraceLevel::ENV
+        );
+    }
+    level
+}
+
+impl ServerArgs {
+    pub fn trace_config(&self) -> TraceConfig {
+        TraceConfig {
+            enable_trace: self.enable_trace,
+            otlp_traces_endpoint: self.otlp_traces_endpoint.clone(),
+            trace_sampler_ratio: self.trace_sampler_ratio,
+            trace_level: self.trace_level.or_else(trace_level_from_env),
+            otlp_traces_protocol: self.otlp_traces_protocol,
+        }
+    }
 }
 
 #[derive(clap::Args, Debug)]
@@ -774,6 +851,7 @@ impl Cli {
             .as_deref()
             .map(|key| bearer(key, "--worker-management-api-key"))
             .transpose()?;
+        let trace = self.server.trace_config();
         let config = Config {
             server: ServerConfig {
                 host: self.server.host,
@@ -787,6 +865,7 @@ impl Cli {
                 worker_management_auth,
             },
             observability: ObservabilityConfig {
+                trace,
                 log_level: self.server.log_level,
                 log_format: self.server.log_format,
             },
@@ -1389,6 +1468,21 @@ mod tests {
     };
 
     #[test]
+    fn a_blank_or_invalid_trace_level_env_is_taken_as_unset() {
+        for raw in ["", "  ", "bogus", "4"] {
+            assert_eq!(env_trace_level(raw.into()), None, "{raw:?}");
+        }
+        assert_eq!(env_trace_level("2".into()), Some(TraceLevel::Stages));
+    }
+
+    #[test]
+    fn an_invalid_trace_level_flag_is_still_rejected() {
+        assert!(parse_trace_level("bogus").is_err());
+        assert!(parse_trace_level("4").is_err());
+        assert!(parse_trace_level("").is_err());
+    }
+
+    #[test]
     fn chat_routing_selects_policy_implementation_without_another_config() {
         let base = [
             "router",
@@ -1508,7 +1602,6 @@ mod tests {
             vec!["--policy", "session_aware", "--stable-pair"],
             vec!["--policy", "session_aware", "--affinity-mode", "soft"],
             vec!["--policy", "session_aware", "--pressure-rel-threshold", "2"],
-            vec!["--policy", "cache_aware", "--min-load-choices", "4"],
             vec!["--policy", "cache_aware", "--worker-queue-limit", "3"],
             vec![
                 "--filter",
@@ -2553,6 +2646,82 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(c.observability.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn trace_flags_land_in_the_observability_config() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--enable-trace",
+            "--otlp-traces-endpoint",
+            "http://otel-collector:4317",
+            "--trace-sampler-ratio",
+            "0.25",
+        ]))
+        .unwrap();
+        let trace = &c.observability.trace;
+        assert!(trace.enable_trace);
+        assert_eq!(
+            trace.otlp_traces_endpoint.as_deref(),
+            Some("http://otel-collector:4317")
+        );
+        assert_eq!(trace.trace_sampler_ratio, Some(0.25));
+    }
+
+    #[test]
+    fn trace_level_and_protocol_flags_land_in_the_observability_config() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--trace-level",
+            "1",
+            "--otlp-traces-protocol",
+            "http/protobuf",
+        ]))
+        .unwrap();
+        let trace = &c.observability.trace;
+        assert_eq!(trace.trace_level, Some(TraceLevel::WorkerCalls));
+        assert_eq!(trace.otlp_traces_protocol, Some(OtlpProtocol::HttpProtobuf));
+    }
+
+    #[test]
+    fn trace_level_out_of_range_is_rejected() {
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--trace-level",
+            "4",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--trace-level"), "got: {err}");
+    }
+
+    #[test]
+    fn trace_is_off_unless_enabled() {
+        let c = into_config_owned(with_model(&["--worker-urls", "http://x:30000"])).unwrap();
+        assert_eq!(
+            c.observability.trace,
+            TraceConfig::default(),
+            "nothing may be exported until the operator opts in"
+        );
+    }
+
+    #[test]
+    fn trace_sampler_ratio_must_be_a_fraction() {
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--trace-sampler-ratio",
+            "1.5",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("--trace-sampler-ratio must be between 0.0 and 1.0"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -3767,6 +3936,16 @@ mod tests {
 
     #[test]
     fn min_load_choices_is_plumbed_and_validated() {
+        let reorg = cfg_of("--policy cache_aware --min-load-choices 8").unwrap();
+        assert_eq!(
+            reorg
+                .model
+                .affinity
+                .expect("reorg cache-aware needs affinity config")
+                .min_load_choices,
+            8
+        );
+
         let config = legacy_cfg_of("--policy cache_aware --min-load-choices 5").unwrap();
         assert_eq!(
             config

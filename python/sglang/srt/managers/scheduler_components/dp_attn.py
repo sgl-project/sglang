@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
+from sglang.srt.configs.hybrid_arch import uses_ssm_state
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
@@ -29,7 +30,6 @@ from sglang.srt.managers.scheduler_components.recv_skipper import (
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-from sglang.srt.mem_cache.kv_cache_builder import uses_ssm_state
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -54,6 +54,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.overlap_utils import FutureMap
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
@@ -95,6 +96,9 @@ def exchange_sync_rows(
 
 def _spec_input_cuda_graph_compatible(
     local_batch: Optional[ScheduleBatch],
+    future_map: Optional[FutureMap] = None,
+    *,
+    spec_algorithm: SpeculativeAlgorithm = SpeculativeAlgorithm.NONE,
 ) -> bool:
     """Return the local speculative-draft graph admission bit.
 
@@ -108,6 +112,13 @@ def _spec_input_cuda_graph_compatible(
         or local_batch.forward_mode.is_prebuilt()
     ):
         return True
+    if local_batch.forward_mode.is_decode() and not spec_algorithm.is_none():
+        if future_map is not None:
+            return future_map.is_cuda_graph_compatible(local_batch.req_pool_indices_cpu)
+        assert local_batch.spec_info is not None, (
+            "speculative decode batch without spec_info requires future_map"
+        )
+        return local_batch.spec_info.cuda_graph_compatible
     spec_info = local_batch.spec_info
     return spec_info is None or spec_info.cuda_graph_compatible
 
@@ -186,6 +197,7 @@ class MLPSyncBatchInfo:
     profiler_decode_hold: bool = False
     # A scheduler extension's word for this rank (see DPExtensionWord).
     extension_word: int = 0
+    live_scale_target: Optional[int] = None
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -227,9 +239,10 @@ class MLPSyncBatchInfo:
                 int(self.full_gc_vote),
                 int(self.profiler_decode_hold),
                 self.extension_word,
-                # Read as the last column; new fields go before it.
-                int(departure_pending()),
-            ],
+            ]
+            + ([] if self.live_scale_target is None else [self.live_scale_target])
+            # Departure is always the last column.
+            + [int(departure_pending())],
             device=device,
             dtype=dtype,
         )
@@ -254,8 +267,9 @@ class MLPSyncBatchInfo:
                 0,  # full_gc_vote
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
-                0,  # departure_pending: an absent slot cannot post an mlp_sync.
-            ],
+            ]
+            + ([] if self.live_scale_target is None else [0])
+            + [0],  # departure_pending: an absent slot cannot post an mlp_sync.
             device=device,
             dtype=dtype,
         )
@@ -718,7 +732,7 @@ class DPExtensionWord:
 
 
 class DPShutdownVoteSent:
-    """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
+    """Whether a gather has carried a shutdown vote (the adapter is frozen)."""
 
     __slots__ = ("value",)
 
@@ -772,6 +786,7 @@ def prepare_mlp_sync_batch_raw(
     full_gc_vote: Optional[DPFullGCVote] = None,
     profiler_decode_hold: Optional[DPProfilerDecodeHold] = None,
     extension_word: Optional[DPExtensionWord] = None,
+    future_map: Optional[FutureMap] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -811,7 +826,11 @@ def prepare_mlp_sync_batch_raw(
     can_run_decode_cuda_graph = _local_decode_cuda_graph_vote(
         local_batch=local_batch, disable_cuda_graph=disable_cuda_graph
     )
-    can_run_draft_cuda_graph = _spec_input_cuda_graph_compatible(local_batch)
+    can_run_draft_cuda_graph = _spec_input_cuda_graph_compatible(
+        local_batch,
+        future_map,
+        spec_algorithm=model_runner.spec_algorithm,
+    )
     breakable_prefill = check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
     full_prefill = check_cuda_graph_backend(Phase.PREFILL, Backend.FULL)
     coordinated_prefill = breakable_prefill or full_prefill
@@ -875,6 +894,7 @@ def prepare_mlp_sync_batch_raw(
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
+    live_scale = model_runner.live_scale
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
@@ -900,6 +920,7 @@ def prepare_mlp_sync_batch_raw(
             profiler_decode_hold is not None and profiler_decode_hold.local
         ),
         extension_word=extension_word.local if extension_word is not None else 0,
+        live_scale_target=(live_scale.local_control_target() if live_scale else None),
     )
 
     if num_dp_ranks == 1:
@@ -920,6 +941,10 @@ def prepare_mlp_sync_batch_raw(
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
     if full_gc_vote is not None and metadata_ready:
         full_gc_vote.any = mlp_sync_info.any_full_gc_vote
+    if live_scale is not None:
+        if not metadata_ready:
+            raise RuntimeError("Live scale requires synchronized DP batch metadata")
+        live_scale.observe_control_targets(mlp_sync_info.tp0_info_cpu[:, -2].tolist())
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -1038,6 +1063,7 @@ class SchedulerDPAttnAdapter:
     model_config: ModelConfig
     spec_algorithm: SpeculativeAlgorithm
     get_require_mlp_sync: Callable[[], bool]
+    future_map: Optional[FutureMap] = None
     sync_wait_carry: DPSyncWaitCarry = field(default_factory=DPSyncWaitCarry)
     # Whether this rank honored a ShutdownReq, and what to do when a peer DP
     # rank did (see DPShutdownVote).
@@ -1062,7 +1088,7 @@ class SchedulerDPAttnAdapter:
     # rank's after each gather (see DPExtensionWord).
     get_extension_word: Callable[[Optional[ScheduleBatch]], int] = lambda batch: 0
     on_extension_word: Optional[Callable[[DPExtensionWord], None]] = None
-    # Set once a gather carried this rank's own shutdown vote.
+    # Set once a gather carried any rank's shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
     )
@@ -1122,6 +1148,7 @@ class SchedulerDPAttnAdapter:
             full_gc_vote=full_gc_vote,
             profiler_decode_hold=decode_hold,
             extension_word=extension_word,
+            future_map=self.future_map,
         )
         if extension_word is not None:
             self.on_extension_word(extension_word)
@@ -1131,7 +1158,7 @@ class SchedulerDPAttnAdapter:
             self.on_drain_rows(drain_column.rows)
         if full_gc_vote.any and self.on_full_gc_vote is not None:
             self.on_full_gc_vote()
-        if shutdown_vote.local:
+        if shutdown_vote.any:
             self.shutdown_vote_sent.value = True
         if (
             shutdown_vote.any

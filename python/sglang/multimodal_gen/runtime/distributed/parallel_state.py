@@ -58,6 +58,9 @@ logger = init_logger(__name__)
 _WORLD: GroupCoordinator | None = None
 _TP: GroupCoordinator | None = None
 _SP: SequenceParallelGroupCoordinator | None = None
+# Per-branch TP x SP slice (excludes PP, CFG, and DP) for collectives that must
+# stay consistent across TP and SP shards without crossing CFG/DP/PP boundaries.
+_TP_SP: GroupCoordinator | None = None
 _PP: GroupCoordinator | None = None
 _CFG: GroupCoordinator | None = None
 _DP: GroupCoordinator | None = None
@@ -74,6 +77,7 @@ _VAE_DECODE: GroupCoordinator | None = None
 _CFG_SP: SequenceParallelGroupCoordinator | None = None
 _DIT: ProcessGroup | None = None
 _VAE: ProcessGroup | None = None
+_TP_SP_PARALLEL_AXES = "tp-sp"
 _VAE_DECODE_PARALLEL_AXES = "tp-sp-pp-cfg"
 _REPLICA_PARALLEL_AXES = "tp-sp-pp-cfg"
 _ENCODER_DP_PARALLEL_AXES = "sp-pp-cfg"
@@ -154,6 +158,8 @@ def _sync_srt_tp_group() -> None:
         srt_parallel_state._TP = _TP
     if srt_parallel_state._ATTN_TP is None:
         srt_parallel_state._ATTN_TP = _TP
+    if srt_parallel_state._PP is None and _PP is not None:
+        srt_parallel_state._PP = _PP
     if srt_parallel_state._TP is _TP and srt_parallel_state._MOE_TP is None:
         srt_parallel_state._MOE_TP = _TP
     if (
@@ -175,6 +181,7 @@ def _sync_srt_tp_group() -> None:
             attn_cp_rank=0,
             pp_rank=0,
             moe_ep_rank=0,
+            **({"pp_group": _PP, "pp_size": _PP.world_size} if _PP is not None else {}),
             **derive_parallel_widths(
                 tp_size=_TP.world_size,
                 attn_cp_size=1,
@@ -200,6 +207,8 @@ def _clear_srt_tp_group() -> None:
             get_parallel().override_permanently(world_group=srt_parallel_state._WORLD)
     if srt_parallel_state._TP is _TP:
         srt_parallel_state._TP = None
+    if srt_parallel_state._PP is _PP:
+        srt_parallel_state._PP = None
     if srt_parallel_state._MOE_TP is _TP:
         srt_parallel_state._MOE_TP = None
     if _SRT_MOE_EP is not None:
@@ -223,6 +232,7 @@ def init_parallel_group_coordinator(
         "pipeline",
         "tensor",
         "sequence",
+        "tp_sp",
         "classifier_free_guidance",
         "vae_decode",
         "replica",
@@ -240,6 +250,7 @@ def init_parallel_group_coordinator(
         group_name = {
             "pipeline": "pp_group",
             "tensor": "tp_group",
+            "tp_sp": "tp_sp_group",
             "vae_decode": "vae_decode_group",
             "replica": "replica_group",
             "encoder_data": "encoder_dp_group",
@@ -248,7 +259,7 @@ def init_parallel_group_coordinator(
             group_ranks=group_ranks,
             local_rank=local_rank,
             torch_distributed_backend=backend,
-            use_device_communicator=parallel_mode != "tensor",
+            use_device_communicator=parallel_mode not in ("tensor", "tp_sp"),
             use_srt_custom_allreduce=parallel_mode == "tensor",
             group_name=group_name,
         )
@@ -271,6 +282,11 @@ def _get_encoder_data_parallel_group_ranks(
 def get_tp_group() -> GroupCoordinator:
     assert _TP is not None, "tensor model parallel group is not initialized"
     return _TP
+
+
+def get_tp_sp_group() -> GroupCoordinator:
+    assert _TP_SP is not None, "tp-sp model parallel group is not initialized"
+    return _TP_SP
 
 
 def init_distributed_environment(
@@ -392,14 +408,18 @@ def get_encoder_data_parallel_group() -> GroupCoordinator | None:
 
 def _init_single_rank_model_parallel() -> None:
     """Every parallel axis spans the same worker and borrows the world's groups."""
-    global _DP, _CFG, _PP, _SP, _TP, _REPLICA, _ENCODER_DP, _VAE_DECODE, _DIT
+    global _DP, _CFG, _PP, _SP, _TP, _TP_SP, _REPLICA, _ENCODER_DP, _VAE_DECODE, _DIT
     from .parallel_groups import PROCESS_GROUP
 
     world = get_world_group()
     assert _DP is None, "data parallel group is already initialized"
-    _DP = _CFG = _PP = _TP = _REPLICA = _ENCODER_DP = _VAE_DECODE = world
-    _DIT = PROCESS_GROUP.ULYSSES_PG = PROCESS_GROUP.RING_PG = world.device_group
-    _SP = SequenceParallelGroupCoordinator.over_group(world, world.device_group)
+    _DP = _CFG = _PP = _TP = _TP_SP = _REPLICA = _ENCODER_DP = _VAE_DECODE = world
+    _DIT = PROCESS_GROUP.ULYSSES_PG = PROCESS_GROUP.RING_PG = (
+        PROCESS_GROUP.KV_GATHER_PG
+    ) = world.device_group
+    _SP = SequenceParallelGroupCoordinator.over_group(
+        world, world.device_group, world.device_group
+    )
     _sync_srt_tp_group()
 
 
@@ -410,6 +430,7 @@ def initialize_model_parallel(
     sequence_parallel_degree: Optional[int] = None,
     ulysses_degree: int = 1,
     ring_degree: int = 1,
+    kv_gather_degree: int = 1,
     tensor_parallel_degree: int = 1,
     pipeline_parallel_degree: int = 1,
     vae_parallel_size: int = 0,
@@ -485,7 +506,7 @@ def initialize_model_parallel(
 
     if (
         world_size == dit_parallel_size == 1
-        and ulysses_degree == ring_degree == 1
+        and ulysses_degree == ring_degree == kv_gather_degree == 1
         and vae_parallel_size == 0
     ):
         _init_single_rank_model_parallel()
@@ -539,6 +560,7 @@ def initialize_model_parallel(
         sp_ring_degree=ring_degree,
         rank=get_world_group().rank,
         sp_groups=sp_groups,
+        sp_kv_gather_degree=kv_gather_degree,
     )
 
     _SP = init_parallel_group_coordinator(
@@ -548,12 +570,15 @@ def initialize_model_parallel(
         parallel_mode="sequence",
         ulysses_group=PROCESS_GROUP.ULYSSES_PG,
         ring_group=PROCESS_GROUP.RING_PG,
+        kv_gather_group=PROCESS_GROUP.KV_GATHER_PG,
     )
 
     global _CFG_SP
     assert _CFG_SP is None, "CFG sequence parallel group is already initialized"
     if classifier_free_guidance_degree > 1 and sequence_parallel_degree == 1:
-        _CFG_SP = SequenceParallelGroupCoordinator.over_group(_CFG, _SP.ring_group)
+        _CFG_SP = SequenceParallelGroupCoordinator.over_group(
+            _CFG, _SP.ring_group, _SP.kv_gather_group
+        )
 
     global _TP
     assert _TP is None, "Tensor parallel group is already initialized"
@@ -591,6 +616,27 @@ def initialize_model_parallel(
                 backend=backend,
                 parallel_mode="replica",
             )
+
+    global _TP_SP
+    assert _TP_SP is None, "tp-sp model parallel group is already initialized"
+    if tensor_parallel_degree > 1 and sequence_parallel_degree > 1:
+        if (
+            pipeline_parallel_degree == 1
+            and classifier_free_guidance_degree == 1
+            and vae_parallel_size == 0
+        ):
+            _TP_SP = _REPLICA
+        else:
+            _TP_SP = init_parallel_group_coordinator(
+                group_ranks=rank_generator.get_ranks(_TP_SP_PARALLEL_AXES),
+                local_rank=get_world_group().local_rank,
+                backend=backend,
+                parallel_mode="tp_sp",
+            )
+    elif sequence_parallel_degree > 1:
+        _TP_SP = _SP
+    else:
+        _TP_SP = _TP
 
     global _ENCODER_DP
     assert _ENCODER_DP is None, "encoder data parallel group is already initialized"
@@ -693,6 +739,7 @@ def maybe_init_distributed_environment_and_model_parallel(
     cfg_degree: int = 1,
     ulysses_degree: int = 1,
     ring_degree: int = 1,
+    kv_gather_degree: int = 1,
     dp_size: int = 1,
     distributed_init_method: str | None = "env://",
     dist_timeout: int | None = None,
@@ -737,6 +784,7 @@ def maybe_init_distributed_environment_and_model_parallel(
         tensor_parallel_degree=tp_size,
         ulysses_degree=ulysses_degree,
         ring_degree=ring_degree,
+        kv_gather_degree=kv_gather_degree,
         sequence_parallel_degree=sp_size,
         pipeline_parallel_degree=pp_size,
     )
@@ -872,6 +920,14 @@ def get_ring_parallel_rank() -> int:
     return get_sp_group().ring_rank
 
 
+def get_kv_gather_parallel_world_size() -> int:
+    return get_sp_group().kv_gather_world_size
+
+
+def get_kv_gather_parallel_rank() -> int:
+    return get_sp_group().kv_gather_rank
+
+
 def get_ulysses_ctx() -> tuple[int, int]:
     """(world_size, rank) of the Ulysses group; (1, 0) when uninitialized
     (unit tests / single-process debug paths)."""
@@ -885,6 +941,13 @@ def get_ring_ctx() -> tuple[int, int]:
     if not model_parallel_is_initialized():
         return 1, 0
     return get_ring_parallel_world_size(), get_ring_parallel_rank()
+
+
+def get_kv_gather_ctx() -> tuple[int, int]:
+    """(world_size, rank) of the K/V-gather group; (1, 0) when uninitialized."""
+    if not model_parallel_is_initialized():
+        return 1, 0
+    return get_kv_gather_parallel_world_size(), get_kv_gather_parallel_rank()
 
 
 def get_pp_group() -> GroupCoordinator:
@@ -956,8 +1019,8 @@ def init_vae_group(
 
 def destroy_model_parallel() -> None:
     """Set the groups to none and destroy them."""
-    global _TP, _SP, _DP, _CFG, _PP, _VAE_DECODE, _DIT, _VAE, _REPLICA, _ENCODER_DP
-    global _CFG_SP
+    global _TP, _SP, _TP_SP, _DP, _CFG, _PP, _VAE_DECODE, _DIT, _VAE
+    global _REPLICA, _ENCODER_DP, _CFG_SP
 
     _clear_srt_tp_group()
     # The IPC transport keeps CUDA mappings associated with the current
@@ -972,6 +1035,18 @@ def destroy_model_parallel() -> None:
     IPC_A2A_MULTI.reset()
     import sys
 
+    sdma_mod = sys.modules.get(
+        "sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a"
+    )
+    if sdma_mod is not None:
+        sdma_mod.SDMA_A2A.reset()
+
+    ipc_kv_mod = sys.modules.get(
+        "sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_kv_gather"
+    )
+    if ipc_kv_mod is not None:
+        ipc_kv_mod.IPC_KV_GATHER.reset()
+
     prepared_sage = sys.modules.get(
         "sglang.multimodal_gen.runtime.distributed.device_communicators.sage_ulysses"
     )
@@ -980,12 +1055,15 @@ def destroy_model_parallel() -> None:
 
     if _WORLD is not None and _TP is _WORLD:
         # The standalone topology owns no model-parallel process groups.
-        _SP = _DIT = PROCESS_GROUP.ULYSSES_PG = PROCESS_GROUP.RING_PG = None
+        _SP = _DIT = PROCESS_GROUP.ULYSSES_PG = PROCESS_GROUP.RING_PG = (
+            PROCESS_GROUP.KV_GATHER_PG
+        ) = None
 
     destroyed_groups = []
     for group in (
         _TP,
         _SP,
+        _TP_SP,
         _DP,
         _CFG,
         _PP,
@@ -1002,12 +1080,16 @@ def destroy_model_parallel() -> None:
             group.destroy()
             destroyed_groups.append(group)
 
-    # Ulysses and Ring groups are created separately from the SP coordinator,
-    # so GroupCoordinator.destroy() does not own or release them. Explicitly
-    # destroy them here; otherwise repeated Ulysses/Ring topology switches leak
-    # NCCL communicators and their CUDA memory.
+    # Ulysses, Ring, and K/V-gather groups are created separately from the SP
+    # coordinator, so GroupCoordinator.destroy() does not own or release them.
+    # Explicitly destroy them here; otherwise repeated SP topology switches
+    # leak NCCL communicators and their CUDA memory.
     destroyed_sequence_groups = []
-    for group in (PROCESS_GROUP.ULYSSES_PG, PROCESS_GROUP.RING_PG):
+    for group in (
+        PROCESS_GROUP.ULYSSES_PG,
+        PROCESS_GROUP.RING_PG,
+        PROCESS_GROUP.KV_GATHER_PG,
+    ):
         if (
             group is not None
             and group is not torch.distributed.group.WORLD
@@ -1017,13 +1099,24 @@ def destroy_model_parallel() -> None:
             destroyed_sequence_groups.append(group)
     PROCESS_GROUP.ULYSSES_PG = None
     PROCESS_GROUP.RING_PG = None
+    PROCESS_GROUP.KV_GATHER_PG = None
 
     for group in (_DIT, _VAE):
         if group is not None:
             torch.distributed.destroy_process_group(group)
 
-    _TP, _SP, _DP, _CFG, _PP, _VAE_DECODE, _DIT, _VAE, _REPLICA, _ENCODER_DP = (
-        None,
-    ) * 10
+    (
+        _TP,
+        _SP,
+        _TP_SP,
+        _DP,
+        _CFG,
+        _PP,
+        _VAE_DECODE,
+        _DIT,
+        _VAE,
+        _REPLICA,
+        _ENCODER_DP,
+    ) = (None,) * 11
     # a view over _CFG's communicators, released with it
     _CFG_SP = None

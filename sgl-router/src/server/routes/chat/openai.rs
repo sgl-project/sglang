@@ -156,10 +156,12 @@ impl EngineReply {
         let failed = |status| Self::Failed(ApiError::UpstreamGrpc(status).into_response());
         let outputs = replies.filter_map(|reply| async {
             let output = |item| match item {
-                generate_stream_item::Item::Frame(frame) => Ok(frame),
-                generate_stream_item::Item::Error(error) => Err(error),
+                generate_stream_item::Item::Frame(frame) => Some(Ok(frame)),
+                generate_stream_item::Item::Error(error) => Some(Err(error)),
+                // A notice for routers that dispatch decode; not output.
+                generate_stream_item::Item::PrefillStarted(_) => None,
             };
-            reply.map(|item| item.item.map(output)).transpose()
+            reply.map(|item| item.item.and_then(output)).transpose()
         });
         let mut outputs = outputs.boxed();
         let rejected = status != StatusCode::OK;
