@@ -21,6 +21,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
     BitsAndBytesConfig,
 )
+from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+)
 from sglang.multimodal_gen.runtime.loader import fsdp_load
 from sglang.multimodal_gen.runtime.loader.checkpoints import (
     rank_local as rank_local_checkpoint,
@@ -440,6 +443,19 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
         self.assertFalse(
             fsdp_load._can_assign_tensor_without_copy(tp_param, tensor, tp_param)
         )
+
+    def test_an_embedding_adopts_its_tensor_unless_its_vocabulary_is_padded(self):
+        tp_group = SimpleNamespace(world_size=1, rank_in_group=0)
+        for vocab_size, adopts in ((64, True), (60, False)):
+            embedding = VocabParallelEmbedding(vocab_size, 4, tp_group=tp_group)
+            weight = torch.empty(embedding.weight.shape)
+            with self.subTest(vocab_size=vocab_size):
+                self.assertEqual(
+                    fsdp_load._can_assign_tensor_without_copy(
+                        embedding.weight, weight, embedding.weight
+                    ),
+                    adopts,
+                )
 
     def test_custom_linear_loader_is_not_bypassed(self):
         """Storage adoption must preserve a subclass's checkpoint transformation."""

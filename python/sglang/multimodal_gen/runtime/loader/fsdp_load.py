@@ -47,6 +47,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
     build_bitsandbytes_4bit_quant_states,
     split_bitsandbytes_4bit_state,
 )
+from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+    VocabParallelEmbedding,
+)
 from sglang.multimodal_gen.runtime.loader.checkpoints import (
     rank_local as rank_local_checkpoint,
 )
@@ -131,7 +135,6 @@ def _can_assign_tensor_without_copy(
     full_tensor: torch.Tensor,
     target_param: torch.Tensor,
 ) -> bool:
-    """Return whether a TP=1 linear loader would only copy this tensor."""
     weight_loader = actual_param.__dict__.get("weight_loader")
     if not isinstance(weight_loader, MethodType):
         return False
@@ -143,16 +146,30 @@ def _can_assign_tensor_without_copy(
         MergedColumnParallelLinear.weight_loader,
         QKVParallelLinear.weight_loader,
         RowParallelLinear.weight_loader,
+        VocabParallelEmbedding.weight_loader,
     ):
         return False
 
     owner = weight_loader.__self__
     if not isinstance(
         owner,
-        (ReplicatedLinear, ColumnParallelLinear, RowParallelLinear),
+        (
+            ReplicatedLinear,
+            ColumnParallelLinear,
+            RowParallelLinear,
+            VocabParallelEmbedding,
+        ),
     ):
         return False
-    if not isinstance(owner.quant_method, UnquantizedLinearMethod):
+    if not isinstance(
+        owner.quant_method, (UnquantizedLinearMethod, UnquantizedEmbeddingMethod)
+    ):
+        return False
+    # Rows that pad the vocabulary are not in the checkpoint.
+    if (
+        isinstance(owner, VocabParallelEmbedding)
+        and owner.org_vocab_size != owner.num_embeddings_padded
+    ):
         return False
     if not isinstance(owner, ReplicatedLinear) and owner.tp_size != 1:
         return False
