@@ -9,7 +9,7 @@ CLI args consumed:
   --speed-bench-category    Category filter: low_entropy | mixed | high_entropy
                             (default: all categories).
   --speed-bench-output-len  Fixed number of output tokens per request (default: 512).
-  --num-prompts             Number of requests to sample (capped by available rows).
+  --num-prompts             Number of requests to sample (oversampled if needed).
 """
 
 import json
@@ -94,10 +94,10 @@ class SpeedBenchDataset(BaseDataset):
         if self.num_requests <= len(unique_dataset_rows):
             dataset_rows = random.sample(unique_dataset_rows, self.num_requests)
         else:
-            dataset_rows = unique_dataset_rows * (
-                self.num_requests // len(unique_dataset_rows) + 1
+            repeats, remainder = divmod(self.num_requests, len(unique_dataset_rows))
+            dataset_rows = unique_dataset_rows * repeats + random.sample(
+                unique_dataset_rows, remainder
             )
-            dataset_rows = dataset_rows[: self.num_requests]
             random.shuffle(dataset_rows)
 
         return dataset_rows
