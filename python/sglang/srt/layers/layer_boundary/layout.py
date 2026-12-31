@@ -120,6 +120,12 @@ def batches_are_unpadded() -> bool:
     )
 
 
+# Above this many padded rows a DP group keeps the reduce-scatter and all-gather: the
+# whole-rows path is only taken where MORI's pair combine, or failing that the doubled
+# dispatch it falls back to, costs less than that pair.
+_WHOLE_ROWS_MAX_ROWS = 32
+
+
 def decode_on_attention_rows() -> bool:
     """Whether decode batches take the unpadded batch's path: a MORI EPv2 MoE
     dispatches the attention's whole rows from every attention-TP rank. Its
@@ -143,13 +149,10 @@ def batch_on_attention_rows(forward_batch, padded_rows: Optional[int] = None) ->
         and not forward_batch.is_extend_in_batch
     ):
         return False
-    max_rows = envs.SGLANG_A2A_DECODE_ON_ATTENTION_ROWS_MAX_ROWS.get()
-    if max_rows <= 0:
-        return True
     if padded_rows is None:
         rows = forward_batch.global_num_tokens_cpu
         padded_rows = max(rows) if rows else forward_batch.input_ids.shape[0]
-    return padded_rows <= max_rows
+    return padded_rows <= _WHOLE_ROWS_MAX_ROWS
 
 
 def _prefill_cp_shards_tokens() -> bool:
