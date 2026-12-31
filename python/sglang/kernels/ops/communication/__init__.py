@@ -75,6 +75,7 @@ for _mod, _fn in [
     ("attn_res_collective", "attn_res_fused_pull_rs"),
     ("attn_res_collective", "attn_res_fused_direct_ag"),
     ("attn_res_collective", "attn_res_fused_lamport"),
+    ("attn_res_collective", "attn_res_fused_pull_ar"),
     ("gemm_ag", "gather_add3"),
 ]:
     register_op(f"communication.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module=_mod)

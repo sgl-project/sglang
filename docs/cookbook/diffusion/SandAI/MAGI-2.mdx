@@ -710,7 +710,11 @@ The picker's **First frame + references** example combines both inputs. For I2VA
 }
 ```
 
-Input limits are **50 images, 10 videos, and 10 standalone audio clips** (2–30 s per clip, up to 60 s total per kind).
+A `video_path` alone supplies motion. To include the soundtrack, set `audio_path` to the same file, or use a separate audio file in that group. An audio-only group gets its own slot.
+
+For Python sampling, `reference_groups` accepts the list above or its JSON string. If the [server's media policy](/docs/sglang-diffusion/api/cli#client-media-sources) disallows local paths, send a multipart request to `/v1/videos` with the files in `media_files` and use `upload://ferry.png` in place of `/data/ferry.png` in the JSON-encoded `reference_groups` form field.
+
+Input limits are **50 images, 10 videos, and 10 standalone audio clips** (2–30 s per clip, up to 60 s total per kind). References and output frames share GPU memory, so a request within these limits can still exceed the available memory.
 
 ### Set duration, resolution, and frame rate
 

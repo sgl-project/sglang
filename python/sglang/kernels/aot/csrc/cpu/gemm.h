@@ -744,16 +744,6 @@ enum class FP8ScaleMode {
 };
 
 // fp8 weight-only quantization (block-wise, per-channel, or per-tensor)
-template <FP8ScaleMode scale_mode>
-void unpack_fp8_to_bf16(
-    at::BFloat16* __restrict__ Btmp,
-    const at::Float8_e4m3fn* __restrict__ packed_B,
-    const float* __restrict__ scale,
-    int64_t N,
-    int64_t K,
-    int64_t ldb,
-    int64_t ldb_tmp);
-
 template <typename scalar_t, typename out_t = scalar_t, FP8ScaleMode scale_mode = FP8ScaleMode::BlockWise>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
@@ -794,12 +784,6 @@ void tinygemm_kernel(
     bool do_unpack = true);
 
 // mxfp4 w4a8 int8
-void unpack_mxfp4_to_int8(
-    int8_t* __restrict__ Btmp,
-    const uint8_t* __restrict__ packed_B,
-    const uint8_t* __restrict__ group_shifts,
-    int64_t K);
-
 template <typename out_t, bool has_bias>
 void tinygemm_kernel_mxfp4_w4a8(
     const uint8_t* __restrict__ A,
@@ -821,14 +805,6 @@ void tinygemm_kernel_mxfp4_w4a8(
     bool do_unpack = true);
 
 // int4 w4a8 (K-block=512 scale folding + grouped asymmetric uint8 activation)
-template <bool is_sym>
-void unpack_int4_to_int8(
-    int8_t* __restrict__ Btmp,
-    const uint8_t* __restrict__ packed_B,
-    const int8_t* __restrict__ Bmeta,
-    int64_t K,
-    int64_t group_size);
-
 template <typename out_t, bool has_bias, bool is_sym>
 void tinygemm_kernel_int4_w4a8(
     const uint8_t* __restrict__ A,
