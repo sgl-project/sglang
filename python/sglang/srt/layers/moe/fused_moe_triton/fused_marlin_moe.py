@@ -338,6 +338,7 @@ def _fake_fused_marlin_moe(
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
+    paged_expert_info: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if no_combine:
         return hidden_states.new_empty(
@@ -505,6 +506,8 @@ def fused_marlin_moe(
         and gemm1_alpha is None
         and clamp_limit is None
         and not no_combine
+        and not apply_router_weight_on_input
+        and paged_expert_info is None
         and routed_scaling_factor in (None, 1.0)
     ):
         from sglang.kernels.ops.moe.nvfp4_moe_lowm_sm120 import nvfp4_moe_lowm_sm120
@@ -585,11 +588,20 @@ def fused_marlin_moe(
             topk_ids, block_size_m, return_inactive_prefix_count=True
         )
     else:
+        # Reassigning tokens across M-blocks can change MXFP4 Marlin's
+        # BF16 output even with fixed inputs.
+        prefer_legacy_small_batch = (
+            is_mxfp4_marlin
+            and expert_map is None
+            and global_num_experts + 1 <= 64
+            and topk_ids.numel() < 1024
+        )
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids,
             block_size_m,
             global_num_experts,
             return_inactive_prefix_count=expert_map is None,
+            allow_single_cta=not prefer_legacy_small_batch,
         )
 
     if workspace is None:
@@ -720,7 +732,13 @@ def fused_marlin_moe(
     elif activation == "silu" and not is_gated:
         intermediate_cache2 = F.silu(intermediate_cache1.view(-1, N))
     elif activation == "relu2" and not is_gated:
-        intermediate_cache2 = torch.square(F.relu(intermediate_cache1.view(-1, N)))
+        x = intermediate_cache1.view(-1, N)
+        if clamp_limit is None:
+            intermediate_cache2 = torch.square(F.relu(x))
+        else:
+            from sglang.kernels.ops.moe.shortcut import fused_clamped_relu2
+
+            intermediate_cache2 = fused_clamped_relu2(x, clamp_limit)
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 

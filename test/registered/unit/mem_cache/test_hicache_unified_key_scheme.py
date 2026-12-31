@@ -1,9 +1,10 @@
 import threading
 import unittest
 from dataclasses import replace
+from datetime import timedelta
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, patch, sentinel
 
 import torch
 
@@ -23,11 +24,15 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     PoolName,
 )
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+)
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -87,6 +92,40 @@ class TestUnifiedKeySchemeArgs(CustomTestCase):
         for backend in ("hf3fs", "nixl"):
             with self.subTest(backend=backend), self.assertRaises(NotImplementedError):
                 _resolve(hicache_storage_backend=backend)
+
+    def test_direct_linker_unified_topology(self):
+        linker_args = dict(
+            enable_unified_cache_external_linker=True,
+            enable_hierarchical_cache=False,
+            hicache_storage_backend=None,
+        )
+        for backend in ("mooncake", "mori"):
+            _resolve(
+                **linker_args,
+                unified_cache_external_linker_backend=backend,
+                hicache_storage_head_partition=2,
+            )
+        for fields, message in (
+            (dict(hicache_storage_layer_partition=4), "layer-partition"),
+            (dict(pp_size=2, disaggregation_mode="prefill"), "PP"),
+            (dict(attn_cp_size=2, enable_prefill_cp=True), "attention CP"),
+            (dict(dcp_size=2), "DCP"),
+            (
+                dict(
+                    unified_cache_external_linker_backend="dynamic",
+                    unified_cache_external_linker_config={
+                        "linker": "Example",
+                        "linker_module_path": "example",
+                    },
+                ),
+                "Mooncake or Mori",
+            ),
+        ):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                _resolve(**linker_args, **fields)
 
     def test_unified_refuses_speculative_decoding(self):
         # Draft layers sit on the host pool's layer axis but outside the grid.
@@ -210,7 +249,8 @@ class TestDSV4ControllerUnifiedKeys(CustomTestCase):
 
 
 class TestControllerUnifiedKeys(CustomTestCase):
-    def _controller(self, *, mla=False, grouped=True):
+    @staticmethod
+    def _controller(*, mla=False, grouped=True, cls=HiCacheController):
         device_pool = object.__new__(MLATokenToKVPool) if mla else SimpleNamespace()
         # FP8 variants share a uint8 storage view but require distinct keys.
         device_pool.dtype = torch.float8_e4m3fn
@@ -223,6 +263,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
             start_layer=4,
             end_layer=8,
             layer_num=4,
+            dcp_size=1,
             page_unified_layout=PageUnifiedLayout(
                 page_size=16,
                 layer_num=4,
@@ -233,7 +274,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
                 is_mla=mla,
             ),
         )
-        controller = object.__new__(HiCacheController)
+        controller = object.__new__(cls)
         controller.page_size = 16
         controller.storage_host_pool = host_pool
         if grouped:
@@ -289,6 +330,17 @@ class TestControllerUnifiedKeys(CustomTestCase):
             self._suffixes(self._controller()),
             [f"{namespace_digest(namespace)}_L4-8_H1"],
         )
+
+    def test_single_pool_keys_keep_the_v1_digest(self):
+        namespace = derive_namespace(
+            model_id="org/model",
+            dtype="float8_e4m3fn",
+            page_size=16,
+            rank_replicated=False,
+            total_kv_heads=8,
+            head_group=4,
+        )
+        self.assertEqual(namespace_digest(namespace), "ukv1-3449f8a1cb3afc35")
 
     def test_anchor_mla_pool_has_no_head_coordinate(self):
         namespace = derive_namespace(
@@ -521,17 +573,152 @@ class TestControllerUnifiedKeys(CustomTestCase):
                 self.assertEqual(config.unified_chunk_spans, expected_spans)
 
     def test_incompatible_host_grids_are_rejected(self):
-        for unsupported in ("sidecar", "missing_geometry", "packed_draft"):
+        for unsupported in ("missing_geometry", "packed_draft"):
             with self.subTest(unsupported=unsupported):
                 controller = self._controller()
-                if unsupported == "sidecar":
-                    controller.mem_pool_host.entries.append(SimpleNamespace())
-                elif unsupported == "missing_geometry":
-                    del controller.storage_host_pool.page_unified_layout
+                if unsupported == "missing_geometry":
+                    controller.storage_host_pool.page_unified_layout = None
                 else:
                     controller.storage_host_pool.layer_num += 1
                 with self.assertRaises(NotImplementedError):
                     self._suffixes(controller)
+
+    @classmethod
+    def _hybrid_controller(cls, sidecar_name=PoolName.SWA):
+        controller = cls._controller(cls=HybridCacheController, grouped=False)
+        host = controller.storage_host_pool
+        host.layout = "page_unified"
+        host.page_size = controller.page_size
+        host.storage_format_tag = None
+        host.device = "cpu"
+        host.size = host.logical_size = 256
+        host.can_use_write_back_jit = True
+        controller.mem_pool_host = HostPoolGroup(
+            [
+                PoolEntry(
+                    name=name,
+                    host_pool=pool,
+                    device_pool=controller.mem_pool_device,
+                    layer_mapper=None,
+                    is_primary_index_anchor=name == PoolName.KV,
+                )
+                for name, pool in (
+                    (PoolName.KV, host),
+                    (sidecar_name, SimpleNamespace(**vars(host))),
+                )
+            ]
+        )
+        controller.host_memory_mode = "cache"
+        controller.enable_storage = controller.enable_storage_metrics = False
+        controller.attn_cp_group = controller.pp_group = None
+        controller.pp_prefetch_command_group = None
+        controller.storage_stop_event = threading.Event()
+        controller._stop_storage_threads = MagicMock()
+        controller._start_storage_threads = MagicMock()
+        controller._create_sync_groups = MagicMock(return_value=[])
+        return controller
+
+    def _attach_hybrid(self, controller, backend, *, pp_size=1):
+        memory = SimpleNamespace(
+            hicache_storage_key_scheme="unified",
+            hicache_storage_head_partition=4,
+            hicache_storage_layer_partition=None,
+        )
+        parallel = SimpleNamespace(
+            tp_rank=1,
+            tp_size=2,
+            attn_tp_rank=1,
+            attn_tp_size=2,
+            pp_rank=0,
+            pp_size=pp_size,
+            attn_dcp_rank=0,
+            attn_dcp_size=1,
+        )
+        with (
+            patch(
+                "sglang.srt.managers.cache_controller.get_memory", return_value=memory
+            ),
+            patch(
+                "sglang.srt.managers.cache_controller.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.managers.cache_controller.get_serving",
+                return_value=SimpleNamespace(file_storage_path=None),
+            ),
+            patch(
+                "sglang.srt.managers.cache_controller.is_dp_attention_enabled",
+                return_value=False,
+            ),
+        ):
+            controller.attach_storage_backend(
+                backend,
+                model_name="org/model",
+                host_pools=controller.mem_pool_host.entries,
+            )
+
+    def test_swa_registration_rolls_back_across_dp_replicas_and_can_retry(self):
+        """A failed SWA registration on one DP replica rolls back every world rank
+        so retrying attach can re-enter world-collective sync-group creation."""
+        with TemporaryDirectory(prefix="hicache-swa-dp-") as directory:
+            fork_ranks(
+                _dp_attention_swa_rollback_and_retry,
+                args=(f"{directory}/store",),
+                nprocs=4,
+            )
+
+    def test_swa_registration_reports_the_local_error_before_starting_workers(self):
+        controller = self._hybrid_controller()
+        backend = MagicMock()
+        backend.register_unified_sidecar.side_effect = RuntimeError(
+            "invalid SWA buffer"
+        )
+        with (
+            patch("sglang.srt.managers.cache_controller.ensure_native_hash"),
+            patch(
+                "sglang.srt.mem_cache.storage.StorageBackendFactory.create_backend",
+                return_value=backend,
+            ),
+            self.assertRaisesRegex(RuntimeError, "invalid SWA buffer"),
+        ):
+            self._attach_hybrid(controller, "mooncake")
+        controller._start_storage_threads.assert_not_called()
+        backend.close.assert_called_once()
+        self.assertFalse(controller.enable_storage)
+
+    def test_rejects_invalid_hybrid_plans_before_setup(self):
+        """An unsupported plan must fail before any storage collectives or backend setup."""
+        for backend, invalid, error in (
+            ("file", None, "sidecar pools"),
+            ("mooncake", "pp", "pipeline parallelism"),
+            ("mooncake", "indexer", "SWA sidecar pools only"),
+            ("mooncake", "draft", "packed draft"),
+            ("mooncake", "layout", "page_unified"),
+        ):
+            controller = self._hybrid_controller(
+                PoolName.INDEXER if invalid == "indexer" else PoolName.SWA
+            )
+            controller.storage_config = sentinel.previous_config
+            sidecar = controller.mem_pool_host.entries[-1]
+            if invalid == "draft":
+                sidecar.packed_draft_device_pools = (object(),)
+            elif invalid == "layout":
+                sidecar.host_pool.page_unified_layout = None
+            with (
+                self.subTest(backend=backend, invalid=invalid),
+                patch(
+                    "sglang.srt.managers.cache_controller.ensure_native_hash",
+                    side_effect=RuntimeError("native hash unavailable"),
+                ),
+                self.assertRaisesRegex(NotImplementedError, error),
+            ):
+                self._attach_hybrid(
+                    controller, backend, pp_size=2 if invalid == "pp" else 1
+                )
+            controller._create_sync_groups.assert_not_called()
+            controller._stop_storage_threads.assert_not_called()
+            self.assertIs(controller.storage_config, sentinel.previous_config)
+            self.assertFalse(controller.enable_storage)
 
 
 class TestFileBackendUnifiedKeys(CustomTestCase):
@@ -609,6 +796,152 @@ class TestFileBackendUnifiedKeys(CustomTestCase):
         backend = HiCacheFile.__new__(HiCacheFile)
         with self.assertRaises(ValueError):
             HiCacheFile._init_config_suffix(backend, self._config(["a", "b"]))
+
+
+class _RecordingUnifiedBackend:
+    def __init__(self, *, fail_sidecar: bool = False):
+        self.fail_sidecar = fail_sidecar
+        self.calls = []
+        self.closed = False
+
+    def register_mem_pool_host(self, pool):
+        self.calls.append(("v1", pool))
+
+    def register_unified_sidecar(self, name, suffixes, spans):
+        if self.fail_sidecar:
+            raise RuntimeError("invalid SWA buffer")
+        self.calls.append(("sidecar", name, suffixes, spans))
+
+    def register_mem_host_pool_v2(self, pool, name):
+        self.calls.append(("v2", name, pool))
+
+    def on_host_pools_registered(self):
+        self.calls.append(("registered",))
+
+    def consumes_kv_hints(self) -> bool:
+        return False
+
+    def close(self):
+        self.closed = True
+
+
+def _dp_attention_swa_rollback_and_retry(rank: int, rendezvous: str) -> None:
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        dp_rank, attn_tp_rank = divmod(rank, 2)
+        dp0_group = torch.distributed.new_group([0, 1], backend="gloo")
+        dp1_group = torch.distributed.new_group([2, 3], backend="gloo")
+        attn_tp_group = dp0_group if dp_rank == 0 else dp1_group
+
+        controller = TestControllerUnifiedKeys._hybrid_controller()
+        controller.tp_group = attn_tp_group
+        controller.attn_tp_group = attn_tp_group
+        controller.prefetch_hits_sync_groups = []
+        controller.prefetch_completion_sync_groups = []
+        controller._create_sync_groups = HiCacheController._create_sync_groups.__get__(
+            controller, HybridCacheController
+        )
+
+        memory = SimpleNamespace(
+            hicache_storage_key_scheme="unified",
+            hicache_storage_head_partition=4,
+            hicache_storage_layer_partition=None,
+        )
+        parallel = SimpleNamespace(
+            tp_rank=rank,
+            tp_size=4,
+            attn_tp_rank=attn_tp_rank,
+            attn_tp_size=2,
+            attn_dp_rank=dp_rank,
+            pp_rank=0,
+            pp_size=1,
+            attn_dcp_rank=0,
+            attn_dcp_size=1,
+            world_group=SimpleNamespace(cpu_group=torch.distributed.group.WORLD),
+        )
+        first_backend = _RecordingUnifiedBackend(fail_sidecar=(rank == 2))
+        second_backend = _RecordingUnifiedBackend()
+        controller._start_storage_threads = MagicMock(
+            side_effect=lambda: second_backend.calls.append(("start_workers",))
+        )
+        backends = iter([first_backend, second_backend])
+
+        with (
+            patch(
+                "sglang.srt.managers.cache_controller.get_memory", return_value=memory
+            ),
+            patch(
+                "sglang.srt.managers.cache_controller.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.managers.cache_controller.is_dp_attention_enabled",
+                return_value=True,
+            ),
+            patch("sglang.srt.managers.cache_controller.ensure_native_hash"),
+            patch(
+                "sglang.srt.mem_cache.storage.StorageBackendFactory.create_backend",
+                side_effect=lambda *args: next(backends),
+            ),
+        ):
+            expected_msg = "invalid SWA buffer" if rank == 2 else "another rank"
+            try:
+                controller.attach_storage_backend(
+                    "mooncake",
+                    model_name="org/model",
+                    host_pools=controller.mem_pool_host.entries,
+                )
+            except RuntimeError as exc:
+                assert expected_msg in str(exc), f"rank {rank}: {exc}"
+            else:
+                raise AssertionError(f"rank {rank} unexpectedly succeeded")
+
+            assert not controller.enable_storage
+            assert controller.storage_backend is None
+            assert controller.prefetch_hits_sync_groups == []
+            assert controller.prefetch_completion_sync_groups == []
+            assert first_backend.closed
+            controller._start_storage_threads.assert_not_called()
+
+            # An un-rolled-back DP replica skips attach;
+            # the retrying replica would then deadlock in world-collective group setup.
+            if not controller.enable_storage:
+                controller.attach_storage_backend(
+                    "mooncake",
+                    model_name="org/model",
+                    host_pools=controller.mem_pool_host.entries,
+                )
+
+        assert controller.enable_storage
+        grid = dict(
+            model_id=controller.storage_config.model_name,
+            dtype="float8_e4m3fn",
+            page_size=16,
+            rank_replicated=False,
+            total_kv_heads=8,
+            head_group=4,
+        )
+        full = namespace_digest(derive_namespace(**grid, attention_type="full"))
+        swa = namespace_digest(derive_namespace(**grid, attention_type="swa"))
+        assert full != swa
+        head_tag = f"_L0-4_H{attn_tp_rank}"
+        assert controller.storage_config.unified_suffixes == [f"{full}{head_tag}"]
+        assert second_backend.calls == [
+            ("v1", controller.storage_host_pool),
+            ("v2", PoolName.KV, controller.storage_host_pool),
+            ("sidecar", PoolName.SWA, [f"{swa}{head_tag}"], [(0, 65536)]),
+            ("v2", PoolName.SWA, controller.mem_pool_host.get_pool(PoolName.SWA)),
+            ("registered",),
+            ("start_workers",),
+        ]
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

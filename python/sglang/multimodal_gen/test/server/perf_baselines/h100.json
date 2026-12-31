@@ -480,6 +480,11 @@
             "zimage_image_t2i_multi_lora": {
                 "expected_load_ms": 44914.19
             }
+        },
+        "h100-sfcc-": {
+            "qwen_image_t2i_cache_dit_scm_config_diffusers_1gpu": {
+                "expected_e2e_ms": 1530.8
+            }
         }
     },
     "tolerances": {
@@ -1865,10 +1870,10 @@
             "expected_e2e_ms": 6781.14,
             "expected_avg_denoise_ms": 136.85,
             "expected_median_denoise_ms": 129.34,
-            "load_peak_vram_mb": 43920.0,
-            "runtime_peak_vram_mb": 58834.0,
-            "load_peak_allocated_mb": 43411.0,
-            "runtime_peak_allocated_mb": 56390.0,
+            "load_peak_vram_mb": 46230.0,
+            "runtime_peak_vram_mb": 59278.0,
+            "load_peak_allocated_mb": 43972.42,
+            "runtime_peak_allocated_mb": 56693.37,
             "estimated_full_test_time_s": 100.0
         },
         "wan2_2_ti2v_5b": {
@@ -2329,10 +2334,10 @@
             "expected_e2e_ms": 98831.21,
             "expected_avg_denoise_ms": 1923.51,
             "expected_median_denoise_ms": 1933.7,
-            "load_peak_vram_mb": 35350.0,
-            "runtime_peak_vram_mb": 51230.0,
-            "load_peak_allocated_mb": 34033.0,
-            "runtime_peak_allocated_mb": 44644.0,
+            "load_peak_vram_mb": 40628.0,
+            "runtime_peak_vram_mb": 52606.0,
+            "load_peak_allocated_mb": 39901.19,
+            "runtime_peak_allocated_mb": 48774.35,
             "estimated_full_test_time_s": 180.0
         },
         "wan2_2_t2v_a14b_2gpu": {
@@ -2700,10 +2705,10 @@
             "expected_e2e_ms": 98305.51,
             "expected_avg_denoise_ms": 1913.15,
             "expected_median_denoise_ms": 1922.21,
-            "load_peak_vram_mb": 36266.0,
-            "runtime_peak_vram_mb": 51132.0,
-            "load_peak_allocated_mb": 34407.0,
-            "runtime_peak_allocated_mb": 44992.0,
+            "load_peak_vram_mb": 41254.0,
+            "runtime_peak_vram_mb": 52966.0,
+            "load_peak_allocated_mb": 40375.14,
+            "runtime_peak_allocated_mb": 49118.04,
             "estimated_full_test_time_s": 509.3
         },
         "flux_2_image_t2i_2_gpus": {
@@ -3370,10 +3375,10 @@
             "expected_e2e_ms": 11800.86,
             "expected_avg_denoise_ms": 360.22,
             "expected_median_denoise_ms": 363.37,
-            "load_peak_vram_mb": 1906,
+            "load_peak_vram_mb": 2562.0,
             "runtime_peak_vram_mb": 69546,
             "warmup_peak_vram_mb": 28396,
-            "load_peak_allocated_mb": 1876.14,
+            "load_peak_allocated_mb": 2548.1,
             "runtime_peak_allocated_mb": 48399,
             "estimated_full_test_time_s": 170.0
         },
@@ -3847,6 +3852,15 @@
             "expected_avg_denoise_ms": 0.0,
             "expected_median_denoise_ms": 0.0,
             "estimated_full_test_time_s": 180
+        },
+        "wan22_convrot_int8_i2v": {
+            "expected_load_ms": 167472.76,
+            "stages_ms": {},
+            "denoise_step_ms": {},
+            "expected_e2e_ms": 11639.92,
+            "expected_avg_denoise_ms": 0.0,
+            "expected_median_denoise_ms": 0.0,
+            "estimated_full_test_time_s": 190
         },
         "hunyuanvideo_modelopt_fp8_t2v": {
             "expected_load_ms": 31355.02,
