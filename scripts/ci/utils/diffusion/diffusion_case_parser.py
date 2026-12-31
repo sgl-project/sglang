@@ -27,6 +27,8 @@ CASE_LIST_TO_SUITE = {
     "ONE_GPU_CASES": "1-gpu",
     "ONE_GPU_MODELOPT_FP8_CASES": "1-gpu",
     "ONE_GPU_B200_CASES": "1-gpu-b200",
+    # The B200 GT job uses the same test file on a four-GPU runner.
+    "FOUR_GPU_B200_CASES": "1-gpu-b200",
     "TWO_GPU_CASES": "2-gpu",
 }
 

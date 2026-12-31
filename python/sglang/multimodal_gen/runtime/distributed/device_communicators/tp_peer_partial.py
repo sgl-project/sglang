@@ -35,12 +35,17 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_mult
     _member_devices,
     _StreamMemOps,
 )
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    export_peer_tensor,
+    open_peer_tensor,
+)
 from sglang.multimodal_gen.runtime.layers.linear import (
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.device_errors import is_out_of_memory_error
+from sglang.srt.utils.media_collectives import gather_values
 
 logger = logging.getLogger(__name__)
 
@@ -56,31 +61,21 @@ def _open_peer(t: torch.Tensor | None, group, rank: int) -> torch.Tensor:
     local error is raised only after it: a rank that left early would pair its
     next collective with the peer's exchange.
     """
-    from torch.multiprocessing.reductions import reduce_tensor
 
     handle, error = None, None
     try:
         if t is None:
             raise _Unsupported("this rank has no buffer to export")
-        handle = reduce_tensor(t)
+        handle = export_peer_tensor(t)
     except Exception as e:
         error = e
     handles: list = [None, None]
-    dist.all_gather_object(handles, handle, group=group)
+    gather_values(handles, handle, group=group)
     if error is not None:
         raise error
     if handles[1 - rank] is None:
         raise _Unsupported("the peer rank could not export its buffer")
-    fn, args = handles[1 - rank]
-    dev = torch.cuda.current_device()
-    args = list(args)
-    for i, v in enumerate(args):
-        if isinstance(v, torch.device):
-            args[i] = torch.device(f"cuda:{dev}")
-        elif isinstance(v, int) and i == 6:
-            # rebuild_cuda_tensor positional device index
-            args[i] = dev
-    return fn(*args)
+    return open_peer_tensor(handles[1 - rank])
 
 
 # How long a rank waits for the peer's probe write before giving up on the path.
@@ -127,7 +122,7 @@ def _peer_signal_delivered(memops, group, rank: int) -> bool:
             delivered = True
             break
         time.sleep(0.001)
-    agreed = torch.tensor([int(delivered)], dtype=torch.int32, device="cuda")
+    agreed = torch.tensor([int(delivered)], dtype=torch.int32)
     dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
     # neither rank touches the probe mappings again; keep them alive until both
     # are past the exchange
@@ -171,31 +166,28 @@ class TpPeerPartials:
             query_nvlink_connected,
         )
 
-        group = tp_group.device_group
+        # over the CPU group, so a rank that is out of CUDA memory can still vote
+        group = tp_group.cpu_group
         if dist.get_world_size(group=group) != 2:
             raise _Unsupported("requires a two-rank TP group")
         self.rank = dist.get_rank(group=group)
         dev = torch.cuda.current_device()
         devices = _member_devices(group, dev)
         peer_dev = devices[1 - self.rank]
-        reachable = torch.cuda.can_device_access_peer(dev, peer_dev)
-        memops_error = None
+        error = None
         try:
+            if not torch.cuda.can_device_access_peer(dev, peer_dev):
+                raise _Unsupported("the TP ranks lack peer-to-peer access")
             memops = _StreamMemOps()
-        except _Unsupported as e:
-            memops_error = e
+            self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
+        except Exception as e:
+            error = e
         # agree before the handle exchange: a rank that bailed out here alone
         # would leave the other blocked inside that collective
-        agreed = torch.tensor(
-            [int(reachable and memops_error is None)], dtype=torch.int32, device="cuda"
-        )
+        agreed = torch.tensor([int(error is None)], dtype=torch.int32)
         dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
         if agreed.item() == 0:
-            raise _Unsupported(
-                str(memops_error)
-                if memops_error
-                else "the TP ranks lack peer-to-peer access"
-            )
+            raise error or _Unsupported("the peer rank failed to set up")
         # a kernel dereferencing the peer mapping needs explicit peer access
         ctypes.CDLL("libcudart.so").cudaDeviceEnablePeerAccess(peer_dev, 0)
         if not _peer_signal_delivered(memops, group, self.rank):
@@ -216,13 +208,12 @@ class TpPeerPartials:
                 "TP peer partials topology lookup unavailable (%s); keeping pull mode",
                 e,
             )
-        push = torch.tensor([int(want_push)], dtype=torch.int32, device="cuda")
+        push = torch.tensor([int(want_push)], dtype=torch.int32)
         dist.all_reduce(push, op=dist.ReduceOp.MIN, group=group)
         self.memops = memops
-        self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
         self.peer_flag = _open_peer(self.flag, group, self.rank)
-        self.group = group
-        self.cpu_group = tp_group.cpu_group
+        self.group = tp_group.device_group
+        self.cpu_group = group
         if push.item():
             self.copy_stream = torch.cuda.Stream()
         self.inited = True
@@ -249,8 +240,8 @@ class TpPeerPartials:
             ok = False
         # both ranks must take the same path, or one waits on a publish the
         # other never issues
-        agreed = torch.tensor([int(ok)], dtype=torch.int32, device="cuda")
-        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=tp_group.device_group)
+        agreed = torch.tensor([int(ok)], dtype=torch.int32)
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=tp_group.cpu_group)
         if agreed.item() == 0:
             self.reset()
             self.failed = True

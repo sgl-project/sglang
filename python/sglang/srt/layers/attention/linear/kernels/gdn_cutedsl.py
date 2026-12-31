@@ -120,6 +120,7 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        needs_track_state: bool = False,
         **kwargs,
     ) -> tuple:
         head_k_dim = k.shape[-1]
@@ -145,6 +146,24 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         chunk_indices, chunk_offsets = self._prepare_meta_fn(
             cu_seqlens, total_seq_len, chunk_size=64
         )
+
+        if needs_track_state:
+            # reuse the per-chunk entering states already computed by h_cutedsl
+            # for mamba radix-cache extra_buffer tracking (zero extra kernel work)
+            output, _, h = self._extend_fn(
+                q=q_norm,
+                k=k_norm,
+                v=v_in,
+                g=g_in,
+                beta=beta_in,
+                initial_state=ssm_states,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                initial_state_indices=ssm_cache_indices,
+                return_intermediate_states=True,
+            )
+            return output, None, h
 
         output, _ = self._extend_fn(
             q=q_norm,

@@ -157,7 +157,7 @@ def _qwen3_vl_legacy_videos(video_processor):
         preprocess_qwen3_vl_video_sync,
     )
 
-    async def preprocess_video(video, video_config, retry_on_cpu_after_gpu_oom=False):
+    def preprocess_video_sync(video, video_config, retry_on_cpu_after_gpu_oom=False):
         return preprocess_qwen3_vl_video_sync(
             video,
             image_factor=video_processor.patch_size * video_processor.merge_size,
@@ -170,7 +170,7 @@ def _qwen3_vl_legacy_videos(video_processor):
         )
 
     with (
-        mock.patch.object(qwen_vl, "preprocess_video", preprocess_video),
+        mock.patch.object(qwen_vl, "preprocess_video_sync", preprocess_video_sync),
         mock.patch.object(
             qwen_vl,
             "_get_processor_video_config",
