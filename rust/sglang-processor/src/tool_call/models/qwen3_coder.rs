@@ -274,6 +274,10 @@ impl ToolDetector for Qwen3CoderDetector {
         }
     }
 
+    fn has_incomplete_tool_call(&self) -> bool {
+        self.current_func_name.is_some() && self.current_tool_id >= 0
+    }
+
     /// The base `finish` flushes nothing.
     fn parse_stream(&mut self, text: &str, _flush: bool) -> Parsed {
         self.parse_streaming_increment(text)

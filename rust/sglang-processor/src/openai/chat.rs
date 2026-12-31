@@ -1386,7 +1386,11 @@ impl ChatResponder {
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
                 let mut chunk =
                     self.chunk_json(index, self.delta_without_reasoning(json!({})), None, None);
-                let tool_calls = self.has_tool_calls.contains(&index);
+                let tool_calls = self.has_tool_calls.contains(&index)
+                    && !self
+                        .tool_detectors
+                        .get(&index)
+                        .is_some_and(|detector| detector.has_incomplete_tool_call());
                 chunk["choices"][0]["finish_reason"] = if finish_type == "stop" && tool_calls {
                     "tool_calls".into()
                 } else {
@@ -1883,6 +1887,98 @@ mod tests {
             .collect();
         assert!(created.len() > 1, "{events:?}");
         assert!(created.iter().all(|c| *c == json!(1)), "{created:?}");
+    }
+
+    #[test]
+    fn qwen3_coder_stream_finish_requires_complete_tool_call() {
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+            "tools": [{"type": "function", "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }}],
+        });
+        let settings = OpenAiSettings {
+            tool_call_parser: Some("qwen3_coder".into()),
+            ..Default::default()
+        };
+        let prefix = "<tool_call>\n<function=get_weather>\n<parameter=city>\n";
+        let partial = vec![prefix, "Paris", "\n</"];
+        let mut complete = partial.clone();
+        complete.push("parameter>\n</function>\n</tool_call>");
+        let mut later = complete.clone();
+        later.push("\n");
+        later.extend_from_slice(&partial);
+        let mut finishes = Vec::new();
+        for (pieces, backend_finish, want_args) in [
+            (complete, "stop", vec![r#"{"city": "Paris"}"#]),
+            (partial.clone(), "length", vec![r#"{"city": "Paris"#]),
+            (partial, "stop", vec![r#"{"city": "Paris"#]),
+            (
+                later,
+                "stop",
+                vec![r#"{"city": "Paris"}"#, r#"{"city": "Paris"#],
+            ),
+        ] {
+            let (_, mut responder) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &ChatModel::default(),
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .unwrap();
+            let mut text = String::new();
+            let mut events = Vec::new();
+            let count = pieces.len();
+            for (i, piece) in pieces.into_iter().chain([""]).enumerate() {
+                text.push_str(piece);
+                let finish = if i == count {
+                    json!({"type": backend_finish})
+                } else {
+                    Value::Null
+                };
+                let frame = json!({
+                    "text": text, "output_ids": (0..=i).collect::<Vec<_>>(),
+                    "meta_info": {"id": "r", "prompt_tokens": 5, "completion_tokens": i + 1, "finish_reason": finish}
+                });
+                events.extend(
+                    responder
+                        .stream_data(Ok(serde_json::from_value(frame).unwrap()))
+                        .unwrap(),
+                );
+            }
+            events.extend(responder.stream_end());
+            let mut args = std::collections::BTreeMap::<u64, String>::new();
+            let mut prose = String::new();
+            let mut terminal = Vec::new();
+            for chunk in events
+                .iter()
+                .filter_map(|e| serde_json::from_str::<Value>(e.strip_prefix("data: ")?).ok())
+            {
+                let choice = &chunk["choices"][0];
+                let delta = &choice["delta"];
+                prose.push_str(delta["content"].as_str().unwrap_or_default());
+                if let Some(calls) = delta["tool_calls"].as_array() {
+                    for call in calls {
+                        args.entry(call["index"].as_u64().unwrap())
+                            .or_default()
+                            .push_str(call["function"]["arguments"].as_str().unwrap());
+                    }
+                }
+                if let Some(finish) = choice["finish_reason"].as_str() {
+                    terminal.push(finish.to_owned());
+                }
+            }
+            assert_eq!(args.into_values().collect::<Vec<_>>(), want_args);
+            assert!(prose.trim().is_empty(), "{prose:?}");
+            assert_eq!(terminal.len(), 1);
+            finishes.extend(terminal);
+        }
+        assert_eq!(finishes, ["tool_calls", "length", "stop", "stop"]);
     }
 
     #[test]

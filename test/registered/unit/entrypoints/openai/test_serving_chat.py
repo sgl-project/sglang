@@ -3890,6 +3890,86 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(finish["finish_reason"], "stop")
         self.assertEqual(finish["matched_stop"], "CUSTOM_STOP")
 
+    def test_qwen3_coder_stream_finish_requires_complete_tool_call(self):
+        self.chat.tool_call_parser = "qwen3_coder"
+        request = _user_request(
+            stream=True,
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                        },
+                    },
+                }
+            ],
+        )
+        prefix = "<tool_call>\n<function=get_weather>\n<parameter=city>\n"
+        partial = (prefix, "Paris", "\n</")
+        complete = (*partial, "parameter>\n</function>\n</tool_call>")
+        for pieces, backend_finish, want_finish, want_args in (
+            (complete, "stop", "tool_calls", ['{"city": "Paris"}']),
+            (partial, "length", "length", ['{"city": "Paris']),
+            (partial, "stop", "stop", ['{"city": "Paris']),
+            (
+                (*complete, "\n", *partial),
+                "stop",
+                "stop",
+                ['{"city": "Paris"}', '{"city": "Paris'],
+            ),
+        ):
+            with self.subTest(
+                backend=backend_finish, calls=len(want_args), finish=want_finish
+            ):
+
+                async def generate(pieces=pieces, backend_finish=backend_finish):
+                    text = ""
+                    for i, piece in enumerate((*pieces, "")):
+                        text += piece
+                        yield {
+                            "text": text,
+                            "output_ids": list(range(i + 1)),
+                            "meta_info": {
+                                "id": "qwen3-coder-stream-finish",
+                                "prompt_tokens": 5,
+                                "completion_tokens": i + 1,
+                                "cached_tokens": 0,
+                                "reasoning_tokens": 0,
+                                "finish_reason": {"type": backend_finish}
+                                if i == len(pieces)
+                                else None,
+                            },
+                            "index": 0,
+                        }
+
+                self.tm.generate_request = Mock(return_value=generate())
+                adapted = GenerateReqInput(
+                    text="prompt", sampling_params={}, stream=True
+                )
+                chunks = self._parse_chunks(
+                    self._run_chat_stream(adapted, request.model_copy(deep=True))
+                )
+                args = {}
+                finishes = []
+                prose = ""
+                for chunk in chunks:
+                    for choice in chunk.get("choices", []):
+                        delta = choice["delta"]
+                        prose += delta.get("content") or ""
+                        for call in delta.get("tool_calls", []):
+                            idx = call["index"]
+                            args[idx] = (
+                                args.get(idx, "") + call["function"]["arguments"]
+                            )
+                        if choice["finish_reason"] is not None:
+                            finishes.append(choice["finish_reason"])
+                self.assertEqual(list(args.values()), want_args)
+                self.assertEqual(prose.strip(), "")
+                self.assertEqual(finishes, [want_finish])
+
     def _stream_with_mock_prompt(self, req):
         with patch(
             "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
