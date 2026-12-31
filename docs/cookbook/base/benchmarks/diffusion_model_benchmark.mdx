@@ -113,7 +113,7 @@ python3 -m sglang.multimodal_gen.benchmarks.bench_serving \
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Argument</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Choices</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Choices / Default</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Description</th>
     </tr>
   </thead>
@@ -226,6 +226,6 @@ python3 -m sglang.multimodal_gen.benchmarks.bench_serving \
 
 ## 3. Metrics
 
-- `Request Throughput` (req/s), `Output Throughput` (tok/s)
-- `Latency Mean` (ms): Mean latency per request
+- `Request Throughput` (req/s), `Output Throughput` (outputs/s)
+- `Latency Mean` (s): Mean latency per request
 - `Peak Memory Max` (MB): Maximum GPU memory usage during the benchmark run

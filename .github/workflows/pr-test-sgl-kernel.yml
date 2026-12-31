@@ -121,7 +121,7 @@ jobs:
         run: |
           CUSTOM_BUILD_SGL_KERNEL=${{inputs.sgl_kernel}} bash scripts/ci/cuda/ci_install_dependency.sh
 
-      - name: Run benchmark tests
+      - name: "Run test: sgl-kernel benchmarks"
         timeout-minutes: 45
         run: |
           cd python/sglang/kernels/aot/benchmark
@@ -179,7 +179,7 @@ jobs:
         run: |
           CUSTOM_BUILD_SGL_KERNEL=${{inputs.sgl_kernel}} bash scripts/ci/cuda/ci_install_dependency.sh diffusion
 
-      - name: Run sgl-kernel unit tests on B200
+      - name: "Run test: sgl-kernel B200"
         timeout-minutes: 30
         run: |
           cd python/sglang/kernels/aot
