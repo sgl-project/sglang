@@ -466,7 +466,7 @@ class _PostVerifyGraphs:
                 shrunk = self._max_states < _MAX_POST_VERIFY_STATES
                 print_warning_once(
                     f"{len(self._states)} post-verify graph keys: new ones run eagerly"
-                    + (" (the graph pool outgrew its reserve)" if shrunk else "")
+                    + (" (a capture grew the graph pool)" if shrunk else "")
                 )
                 return None
             state = self._states[key] = SimpleNamespace(
@@ -644,28 +644,33 @@ class _PostVerifyGraphs:
         ):
             self._max_states = _MAX_UNPRESIZED_POST_VERIFY_STATES
             if growth > 0:
-                self._warn_outgrown(slot, growth)
+                self._warn_grown(slot, growth)
         slot.graph, slot.commit_graph = graph, commit_graph
         logger.info(
             "Captured the EAGLE post-verify graphs for batch size %d",
             slot.num_requests,
         )
 
-    def _warn_outgrown(self, slot: SimpleNamespace, growth: int) -> None:
+    def _warn_grown(self, slot: SimpleNamespace, growth: int) -> None:
+        if self._reserved:
+            state = f"has a {self._reserved >> 20} MiB reserve but"
+            advice = " Fewer requests per rank or draft tokens take less memory."
+        else:  # any growth lowers the bound, whatever the batch
+            state, advice = "is not presized and", ""
         logger.warning(
-            "The post-verify graph pool outgrew its %d MiB reserve: the capture of %d "
-            "rows (%d requests x %d tokens), vocab %d, took %d MiB. At most %d graph "
-            "keys are kept now, not %d: batch sizes past them run without CUDA graphs, "
-            "which is slower. Fewer requests per rank or draft tokens take less memory.",
-            self._reserved >> 20,
+            "The post-verify graph pool %s grew by %d MiB in the capture of %d rows (%d "
+            "requests x %d tokens), vocab %d. At most %d graph keys are kept now, not "
+            "%d: batch sizes past them run without CUDA graphs, which is slower.%s",
+            state,
+            growth >> 20,
             slot.num_requests * slot.tokens_per_request,
             slot.num_requests,
             slot.tokens_per_request,
             # 0: sampled on the shards
             slot.sampled_vocab or slot.logits.shape[-1],
-            (self._reserved + growth) >> 20,
             _MAX_UNPRESIZED_POST_VERIFY_STATES,
             _MAX_POST_VERIFY_STATES,
+            advice,
         )
 
 
