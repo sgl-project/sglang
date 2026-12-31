@@ -518,19 +518,19 @@ Sol D4 and D2 keep the first four or two steps dense. S6 and S7 joint skip the m
 Use [GPTQ INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) or [NVFP4 W4A4](https://huggingface.co/mesmertech/MAGI-2-NVFP4). In the [command builder](#1-quick-start), choose **Text** and **5s**. Start with **FA + expert prefetch** and **Cache-DiT Off**. For faster generation on one PRO 6000, [install Sol](#try-sol-on-nvidia-gpus) and select **Sol + expert prefetch** with **S6 joint**.
 
 <table>
-  <thead><tr><th>GPU</th><th>Weights</th><th>Attention</th><th>Cache-DiT</th><th>Time for 5s at 720p</th><th>Peak VRAM (GiB)</th><th>Peak host RAM (GiB)</th></tr></thead>
+  <thead><tr><th>GPU</th><th>Weights</th><th>Attention</th><th>Cache-DiT</th><th>Time for 5s at 720p</th><th>Peak VRAM (GiB)</th><th>Tested host RAM limit (GiB)</th></tr></thead>
   <tbody>
-    <tr><td>RTX 5090 (32 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>33m 31s</td><td>28.45</td><td>90.63 PSS</td></tr>
-    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>FA</td><td>Off</td><td>32m 30s</td><td>29.27</td><td>17.90 PSS</td></tr>
-    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>12m 11s</td><td>29.90</td><td>45.08 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>21m 30s</td><td>69.51</td><td>50.35 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D4</td><td>S6 joint</td><td>13m 36s</td><td>90.69</td><td>90.82 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>8m 11s</td><td>90.51</td><td>49.98 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>NVFP4 W4A4</td><td>FA</td><td>Off</td><td>30m 10s</td><td>60.68</td><td>300.27 RSS</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>32m 30s</td><td>27.75</td><td>32</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>FA</td><td>Off</td><td>32m 30s</td><td>29.27</td><td>16</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>12m 11s</td><td>29.90</td><td>42</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>21m 29s</td><td>68.22</td><td>32 (warm cache)</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D4</td><td>S6 joint</td><td>13m 36s</td><td>90.69</td><td>—</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>8m 11s</td><td>90.51</td><td>—</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>NVFP4 W4A4</td><td>FA</td><td>Off</td><td>30m 10s</td><td>60.68</td><td>—</td></tr>
   </tbody>
 </table>
 
-VRAM uses NVML. Host RAM is peak process memory (PSS apportions shared pages, RSS counts them in full). The 5090 NVFP4 runs used a 59.2 GiB host with local NVMe and different cgroup limits (16 GiB for FA, 42 GiB for S7). PSS includes shared mappings and can exceed the cgroup charge. INT4 runs used cached weights. The INT4 FA timings come from an earlier prefetch build. Allow extra RAM for the file cache or expect slower reads.
+Both GPUs completed 16 steps of **GPTQ INT4 + FA** with a **32 GiB host RAM limit** per job and swap disabled. The RTX 5090 streamed weights from local NVMe. The RTX PRO 6000 used cached weights. Neither test used a PC with 32 GB of physical RAM. **—** means no low-memory test.
 
 Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Use local NVMe if the weights exceed host RAM. These examples generate a 5-second clip with audio.
 
@@ -846,14 +846,14 @@ The [GPTQ example](#gptq-int4-experts) targets 5 seconds at 720p with audio and 
     <tr><td>1 × H200</td><td>1403.61 s</td><td>62.67 / 65.37</td></tr>
     <tr><td>2 × H200</td><td>≈ 12 min</td><td>52.04 / 61.29</td></tr>
     <tr><td>4 × H200</td><td>160.71 s</td><td>104.05 / 111.09</td></tr>
-    <tr><td>1 × RTX 5090, head prefetch</td><td>2010.51 s</td><td>23.70 / 28.45</td></tr>
-    <tr><td>1 × RTX PRO 6000, layer prefetch</td><td>1289.85 s</td><td>66.17 / 69.51</td></tr>
+    <tr><td>1 × RTX 5090, head prefetch</td><td>1950.28 s</td><td>21.87 / 27.75</td></tr>
+    <tr><td>1 × RTX PRO 6000, layer prefetch</td><td>1289.10 s</td><td>64.86 / 68.22</td></tr>
     <tr><td>2 × RTX 5090</td><td>≈ 21 min</td><td>19.14 / 26.24</td></tr>
     <tr><td>4 × RTX 5090</td><td>≈ 14 min</td><td>14.24 / 21.54</td></tr>
   </tbody>
 </table>
 
-The [single-GPU RTX runs](#single-gpu-options) used cached checkpoint files with conditioning caching disabled. The estimates add 14 mean step times to a two-step request. Only the dual-H200 run used automatic placement.
+The [single-GPU RTX runs](#single-gpu-options) used FlashAttention with conditioning caching disabled. The estimates add 14 mean step times to a two-step request. Only the dual-H200 run used automatic placement.
 
 <a id="sol-mi355x-results" />
 
