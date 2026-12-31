@@ -101,13 +101,13 @@ class TestDeepSeekV4FP8WoA(CustomTestCase):
     def test_fused_inverse_rope_quant_matches_production(self):
         torch.manual_seed(42)
         for T in (0, 1, 32, 100, 777, 2047, 8192, 8193):
-            for G in (2, 16):
-                with self.subTest(T=T, G=G):
+            for G, pos_dtype in ((2, torch.int32), (16, torch.int64)):
+                with self.subTest(T=T, G=G, pos_dtype=pos_dtype):
                     D = 4096
                     x = self._strided_tgd(T, G, D, torch.bfloat16, torch.device("cuda"))
                     angles = torch.randn(128, 32, device="cuda")
                     freqs = torch.polar(torch.ones_like(angles), angles)
-                    positions = torch.randint(128, (T,), device="cuda")
+                    positions = torch.randint(128, (T,), device="cuda", dtype=pos_dtype)
                     ref = x.clone()
                     if T:
                         heads = ref.view(T, G * (D // 512), 512)
