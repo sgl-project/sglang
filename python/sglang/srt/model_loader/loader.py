@@ -2264,6 +2264,13 @@ class PreshardedModelLoader(DefaultModelLoader):
             ),
             "structural_signature": self._compute_structural_signature(model_config),
         }
+        placement_file = envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.get()
+        if placement_file is not None and shard_config["ep"] > 1:
+            # Presharded expert rows are stored in the file's slot order,
+            # which the structural signature (names, shapes, dtypes) does not capture.
+            shard_config["inkling2_expert_placement"] = self._file_cache_tag(
+                placement_file
+            )
         if model_config.quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
             # The meta-model signature precedes post-load padding. Include the
             # layout revision even when Triton is selected via a backend fallback.
@@ -2287,13 +2294,6 @@ class PreshardedModelLoader(DefaultModelLoader):
             # distinguish raw canonical scales from in-place swizzled atoms.
             # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
             shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
-        placement_file = envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.get()
-        if placement_file is not None and shard_config["ep"] > 1:
-            # Presharded expert rows are stored in the file's slot order,
-            # which the structural signature (names, shapes, dtypes) does not capture.
-            shard_config["inkling2_expert_placement"] = self._file_cache_tag(
-                placement_file
-            )
         return shard_config
 
     @staticmethod
