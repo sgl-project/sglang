@@ -1,4 +1,4 @@
-"""BF16 MLA with full decode graphs and breakable prefill graphs."""
+"""MLA with full decode graphs and breakable prefill graphs."""
 
 from typing import TYPE_CHECKING
 
@@ -14,6 +14,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 from sglang.srt.hardware_backend.mlu.attention.base_backend import MLUAttentionBackend
 from sglang.srt.hardware_backend.mlu.attention.metadata import ForwardMetadata
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
+from sglang.srt.hardware_backend.mlu.memory_pool import MLUMLATokenToKVPool
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -89,12 +90,13 @@ class MLUMhaChunkKVRunner:
 
 class MLUMLABackend(MLUAttentionBackend):
     metadata_cls = MLAForwardMetadata
+    int8_pool_cls = MLUMLATokenToKVPool
 
     def __init__(self, model_runner: "ModelRunner") -> None:
         super().__init__(model_runner)
         self.req_to_token_pool = model_runner.req_to_token_pool
-        if self.kv_cache_dtype != torch.bfloat16:
-            raise NotImplementedError("MLU MLA requires BF16 KV cache.")
+        if self.kv_cache_dtype not in (torch.bfloat16, torch.int8):
+            raise NotImplementedError("MLU MLA requires a bf16 or int8 kv cache.")
         if get_parallel().attn_dcp_size != 1 or get_parallel().attn_cp_size != 1:
             raise NotImplementedError("MLU MLA does not support context parallelism.")
         self.kv_lora_rank = model_runner.model_config.kv_lora_rank
@@ -105,6 +107,11 @@ class MLUMLABackend(MLUAttentionBackend):
         if not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed(
             include_draft_extend_v2=False
         ):
+            return
+
+        if self.kv_cache_dtype == torch.int8:
+            # Bound MHA one-shot and chunked KV reads by the dequantization workspace.
+            forward_batch.mha_kv_workspace_size = self.dequant_workspace_size
             return
         forward_metadata = self.forward_metadata
         if forward_metadata.is_uncached_prefill:
@@ -198,11 +205,12 @@ class MLUMLABackend(MLUAttentionBackend):
             else q.shape[0]
         )
         if num_prefill_tokens == q.shape[0]:
-            return self._forward_mla_prefill(q, k, layer, return_lse=return_lse)
+            return self._forward_prefill(q, k, None, layer, return_lse=return_lse)
         output = q.new_empty((q.shape[0], layer.tp_q_head_num, layer.v_head_dim))
-        prefill = self._forward_mla_prefill(
+        prefill = self._forward_prefill(
             q[:num_prefill_tokens],
             k,
+            None,
             layer,
             return_lse=return_lse,
             out=output[:num_prefill_tokens],
@@ -218,16 +226,19 @@ class MLUMLABackend(MLUAttentionBackend):
             return output.flatten(1), torch.cat((prefill[1], decode[1]), dim=0)
         return output.flatten(1)
 
-    def _forward_mla_prefill(
+    def _forward_prefill_group(
         self,
         q: torch.Tensor,
         k: torch.Tensor | None,
+        v: torch.Tensor | None,
         layer: "RadixAttention",
-        return_lse: bool = False,
+        forward_metadata: MLAForwardMetadata,
         out: torch.Tensor | None = None,
+        return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        forward_metadata = self.forward_metadata
-        if forward_metadata.is_uncached_prefill:
+        if self.kv_cache_dtype == torch.int8:
+            prefill_k, _ = self._dequantize_prefill_kv(layer, forward_metadata, q.dtype)
+        elif forward_metadata.is_uncached_prefill:
             if k is None:
                 raise NotImplementedError(
                     "MLU MLA prefill without a cached prefix requires explicit K; "
@@ -276,10 +287,14 @@ class MLUMLABackend(MLUAttentionBackend):
         cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
             -1, 1, self.page_size, layer.qk_head_dim
         )
+        k_scale = None
+        if self.kv_cache_dtype == torch.int8:
+            k_scale = self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
         return self._forward_mla_cached_kv_attention(
             q=q,
             layer=layer,
             k_cache=cache,
+            k_scale=k_scale,
             block_tables=forward_metadata.block_tables[start_req:],
             context_lens=forward_metadata.seq_lens[start_req:],
             # Include speculative headroom, including on draft decode steps.
@@ -297,6 +312,7 @@ class MLUMLABackend(MLUAttentionBackend):
         block_tables: torch.Tensor,
         context_lens: torch.Tensor,
         max_context_len: int,
+        k_scale: torch.Tensor | None = None,
         return_lse: bool = False,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -311,8 +327,9 @@ class MLUMLABackend(MLUAttentionBackend):
             out=out,
             block_tables=block_tables,
             context_lens=context_lens,
-            k_cache_quant_scale=None,
+            k_cache_quant_scale=k_scale,
             v_cache_quant_scale=None,
+            kv_cache_quant_bit_size=8 if k_scale is not None else -1,
             alibi_slopes=None,
             max_context_len=max_context_len,
             windows_size_left=-1,

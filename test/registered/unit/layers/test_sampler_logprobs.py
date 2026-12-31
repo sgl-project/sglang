@@ -40,19 +40,40 @@ def _make_sampling_info(
     temperature: float = 1.0,
     is_all_greedy: bool = False,
     sampling_seeds=None,
+    facts: SamplingFacts | None = None,
+    top_k: int = 1024,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
 ):
+    if facts is None:
+        facts = SamplingFacts(all_greedy=is_all_greedy, any_greedy=is_all_greedy)
     return SimpleNamespace(
-        facts=SamplingFacts(all_greedy=is_all_greedy, any_greedy=is_all_greedy),
+        facts=facts,
         is_all_greedy=is_all_greedy,
         temperatures=torch.full((batch_size, 1), temperature, dtype=torch.float32),
-        need_top_p_sampling=False,
-        need_top_k_sampling=False,
-        need_min_p_sampling=False,
+        top_ks=torch.full((batch_size,), top_k, dtype=torch.int32),
+        top_ps=torch.full((batch_size,), top_p, dtype=torch.float32),
+        min_ps=torch.full((batch_size,), min_p, dtype=torch.float32),
+        need_top_p_sampling=facts.need_top_p,
+        need_top_k_sampling=facts.need_top_k,
+        need_min_p_sampling=facts.need_min_p,
         sampling_mask_batch_indices=None,
         sampling_support_logprobs_capture_indices=None,
         grammars=None,
         sampling_seeds=sampling_seeds,
     )
+
+
+def _deterministic_cpu_hash32(
+    seed: torch.Tensor, positions: torch.Tensor, col_indices: torch.Tensor
+) -> torch.Tensor:
+    """Pure-PyTorch deterministic uint32 hash for CPU seeded sampling tests."""
+    h = (
+        seed.to(torch.int64).view(-1, 1) * 0x9E3779B1
+        ^ positions.to(torch.int64).view(-1, 1) * 0x85EBCA77
+        ^ col_indices.to(torch.int64).view(1, -1) * 0xC2B2AE3D
+    )
+    return (h & 0xFFFFFFFF).clamp(min=1)
 
 
 class TestSamplerLogprobs(unittest.TestCase):
@@ -211,6 +232,179 @@ class TestSamplerLogprobs(unittest.TestCase):
                 out.next_token_logprobs, expected_unscaled[torch.arange(3), tokens]
             )
         )
+
+    def test_rl_on_policy_filtered_sampling_skips_unused_log_softmax_bit_exact(self):
+        gen = torch.Generator().manual_seed(23)
+        bs, vocab = 4, 256
+        logits = torch.randn((bs, vocab), generator=gen) * 3.0
+        temp = 0.8
+        expected_bf16 = torch.log_softmax(
+            logits.bfloat16().div(torch.full((bs, 1), temp)).bfloat16(), dim=-1
+        )
+        positions = torch.arange(bs, dtype=torch.int64)
+        seeds = torch.tensor([11, 29, 47, 83], dtype=torch.int64)
+        fake_exec = SimpleNamespace(kernel=SimpleNamespace(sampling_backend="pytorch"))
+        cases = [
+            ("top_k", SamplingFacts(need_top_k=True, max_top_k=16), 16, 1.0, 0.0),
+            ("top_p", SamplingFacts(need_top_p=True), vocab, 0.9, 0.0),
+            ("min_p", SamplingFacts(need_min_p=True), vocab, 1.0, 0.05),
+            (
+                "joint",
+                SamplingFacts(
+                    need_top_k=True, need_top_p=True, need_min_p=True, max_top_k=32
+                ),
+                32,
+                0.9,
+                0.05,
+            ),
+        ]
+        sampler = _make_sampler(enable_deterministic=True, rl_on_policy_target="fsdp")
+
+        with (
+            mock.patch.object(sampler_module, "SGLANG_RETURN_ORIGINAL_LOGPROB", False),
+            mock.patch.object(sampler_module, "get_exec", return_value=fake_exec),
+            mock.patch.object(
+                sampler_module,
+                "multinomial_with_seed",
+                sampler_module.multinomial_with_seed.__wrapped__,
+            ),
+            mock.patch.object(
+                sampler_module, "murmur_hash32", _deterministic_cpu_hash32
+            ),
+        ):
+            for name, facts, top_k, top_p, min_p in cases:
+                for seeded in (True, False):
+                    with self.subTest(scheme=name, seeded=seeded):
+                        info = _make_sampling_info(
+                            bs,
+                            temperature=temp,
+                            facts=facts,
+                            top_k=top_k,
+                            top_p=top_p,
+                            min_p=min_p,
+                            sampling_seeds=seeds if seeded else None,
+                        )
+                        results = {}
+                        for return_lp in (False, True):
+                            out = LogitsProcessorOutput(
+                                next_token_logits=logits.clone()
+                            )
+                            with (
+                                mock.patch.object(
+                                    torch, "log_softmax", wraps=torch.log_softmax
+                                ) as log_sm,
+                                mock.patch.object(
+                                    torch.nn.functional,
+                                    "log_softmax",
+                                    wraps=torch.nn.functional.log_softmax,
+                                ) as f_log_sm,
+                                torch.random.fork_rng(devices=[]),
+                            ):
+                                torch.manual_seed(2026)
+                                tokens = sampler.forward(
+                                    out,
+                                    info,
+                                    return_lp,
+                                    [0] * bs,
+                                    [None] * bs,
+                                    positions,
+                                )
+                            self.assertEqual(log_sm.call_count, int(return_lp))
+                            self.assertEqual(f_log_sm.call_count, 0)
+                            results[return_lp] = (tokens, out)
+
+                        tokens_no_lp, out_no_lp = results[False]
+                        tokens_with_lp, out_with_lp = results[True]
+                        self.assertIsNone(out_no_lp.next_token_logprobs)
+                        self.assertTrue(torch.equal(tokens_no_lp, tokens_with_lp))
+                        self.assertEqual(
+                            out_with_lp.next_token_logprobs.dtype, torch.bfloat16
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                out_with_lp.next_token_logprobs,
+                                expected_bf16[torch.arange(bs), tokens_with_lp],
+                            )
+                        )
+
+    def test_rl_on_policy_simple_and_logprob_override_paths_preserved(self):
+        gen = torch.Generator().manual_seed(31)
+        bs, vocab = 3, 128
+        logits = torch.randn((bs, vocab), generator=gen) * 2.5
+        positions = torch.arange(bs, dtype=torch.int64)
+        seeds = torch.tensor([5, 17, 61], dtype=torch.int64)
+        sampler = _make_sampler(enable_deterministic=True, rl_on_policy_target="fsdp")
+        fake_exec = SimpleNamespace(kernel=SimpleNamespace(sampling_backend="pytorch"))
+
+        with (
+            mock.patch.object(sampler_module, "get_exec", return_value=fake_exec),
+            mock.patch.object(
+                sampler_module,
+                "multinomial_with_seed",
+                sampler_module.multinomial_with_seed.__wrapped__,
+            ),
+            mock.patch.object(
+                sampler_module, "murmur_hash32", _deterministic_cpu_hash32
+            ),
+        ):
+            # Unfiltered RL on-policy sampling still consumes bf16 log_softmax.
+            simple_info = _make_sampling_info(bs, temperature=0.9, sampling_seeds=seeds)
+            simple_tokens = []
+            for return_lp in (False, True):
+                out = LogitsProcessorOutput(next_token_logits=logits.clone())
+                with mock.patch.object(
+                    torch, "log_softmax", wraps=torch.log_softmax
+                ) as log_sm:
+                    simple_tokens.append(
+                        sampler.forward(
+                            out,
+                            simple_info,
+                            return_lp,
+                            [0] * bs,
+                            [None] * bs,
+                            positions,
+                        )
+                    )
+                self.assertEqual(log_sm.call_count, 1)
+            self.assertTrue(torch.equal(*simple_tokens))
+
+            # Filtered RL sampling with logprob_logits skips unused bf16 log_softmax.
+            filtered_info = _make_sampling_info(
+                bs,
+                temperature=0.8,
+                facts=SamplingFacts(need_top_k=True, max_top_k=16),
+                top_k=16,
+                sampling_seeds=seeds,
+            )
+            pre_wm = logits + 0.5
+            expected_target = torch.nn.functional.log_softmax(
+                pre_wm / filtered_info.temperatures, dim=-1
+            ).clamp(min=torch.finfo(pre_wm.dtype).min)
+            out_target = LogitsProcessorOutput(next_token_logits=logits.clone())
+            with (
+                mock.patch.object(
+                    sampler_module, "SGLANG_RETURN_ORIGINAL_LOGPROB", False
+                ),
+                mock.patch.object(
+                    torch, "log_softmax", wraps=torch.log_softmax
+                ) as log_sm,
+            ):
+                tokens_target = sampler.forward(
+                    out_target,
+                    filtered_info,
+                    True,
+                    [0] * bs,
+                    [None] * bs,
+                    positions,
+                    logprob_logits=pre_wm.clone(),
+                )
+            log_sm.assert_not_called()
+            self.assertTrue(
+                torch.equal(
+                    out_target.next_token_logprobs,
+                    expected_target[torch.arange(bs), tokens_target],
+                )
+            )
 
 
 if __name__ == "__main__":
