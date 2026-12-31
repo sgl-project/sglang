@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import triton
+from packaging.version import InvalidVersion, Version
 
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import get_device_name, is_gfx95_supported, is_hip, is_xpu
@@ -116,24 +117,25 @@ def get_moe_configs(
 
     # Discover available triton config dirs on disk and search newest-first.
     configs_root = os.path.join(config_dir, "configs")
-    available_versions = sorted(
-        (
-            d.removeprefix("triton_").replace("_", ".")
-            for d in os.listdir(configs_root)
-            if d.startswith("triton_")
-        ),
-        key=lambda v: tuple(int(x) for x in v.split(".")),
-        reverse=True,
-    )
+    available_versions = []
+    with os.scandir(configs_root) as entries:
+        for entry in entries:
+            if (
+                entry.name == version_dir
+                or not entry.name.startswith("triton_")
+                or not entry.is_dir()
+            ):
+                continue
+            version = entry.name.removeprefix("triton_").replace("_", ".")
+            try:
+                parsed_version = Version(version)
+            except InvalidVersion:
+                continue
+            # Version can normalize suffixes, so keep the actual directory name.
+            available_versions.append((parsed_version, entry.name))
 
-    for try_triton_version in available_versions:
-        if try_triton_version == triton_version:
-            continue
-        try_config_file_path = os.path.join(
-            configs_root,
-            f"triton_{try_triton_version.replace('.', '_')}",
-            json_file_name,
-        )
+    for try_triton_version, directory in sorted(available_versions, reverse=True):
+        try_config_file_path = os.path.join(configs_root, directory, json_file_name)
         if os.path.exists(try_config_file_path):
             with open(try_config_file_path) as f:
                 logger.warning(
@@ -302,6 +304,27 @@ def get_default_config(
     return config
 
 
+@functools.lru_cache
+def _get_down_max_block_m(
+    E: int,
+    N: int,
+    dtype: Optional[str],
+    block_n: int,
+    block_k: int,
+    per_channel_quant: bool,
+) -> int:
+    down_configs = get_moe_configs(
+        E,
+        N,
+        dtype,
+        block_n,
+        block_k,
+        per_channel_quant=per_channel_quant,
+        down_moe=True,
+    )
+    return max(cfg["BLOCK_SIZE_M"] for cfg in down_configs.values())
+
+
 def try_get_optimal_moe_config(
     w1_shape: Tuple[int, ...],
     w2_shape: Tuple[int, ...],
@@ -334,7 +357,7 @@ def try_get_optimal_moe_config(
             max_block_m = down_config["BLOCK_SIZE_M"]
     else:
         # First try to load optimal config from the file
-        E, _, N = w2_shape
+        E, hidden, N = w2_shape
         block_n = block_shape[0] if block_shape else 0
         block_k = block_shape[1] if block_shape else 0
         configs = get_moe_configs(
@@ -347,7 +370,15 @@ def try_get_optimal_moe_config(
             down_moe=False,
         )
 
-        if configs:
+        # The table key omits hidden size. Both swapped tiles assume 4096.
+        incompatible = (
+            E == 513
+            and N == 320
+            and hidden != 4096
+            and configs is not None
+            and any("SWAP_AB" in tile for tile in configs.values())
+        )
+        if configs and not incompatible:
             # If an optimal configuration map has been found, look up the
             # optimal config
             config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
@@ -356,7 +387,7 @@ def try_get_optimal_moe_config(
             config = get_default_config(
                 M, E, N, w1_shape[2], top_k, dtype, is_marlin, block_shape
             )
-        if return_down_config:
+        if return_down_config and not incompatible:
             down_configs = get_moe_configs(
                 E,
                 N,
@@ -367,12 +398,16 @@ def try_get_optimal_moe_config(
                 down_moe=True,
             )
             if down_configs:
-                down_config = down_configs[
-                    min(down_configs.keys(), key=lambda x: abs(x - M))
-                ]
-                down_config = dict(**down_config)
-                max_block_m = max(
-                    [cfg["BLOCK_SIZE_M"] for cfg in down_configs.values()]
+                if down_configs is configs:
+                    # No `_down` table: get_moe_configs returned the cached up
+                    # table, so the down pick is the up pick.
+                    down_config = dict(config)
+                else:
+                    down_config = dict(
+                        down_configs[min(down_configs.keys(), key=lambda x: abs(x - M))]
+                    )
+                max_block_m = _get_down_max_block_m(
+                    E, N, dtype, block_n, block_k, per_channel_quant
                 )
     if return_down_config:
         if (

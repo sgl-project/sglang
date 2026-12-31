@@ -33,8 +33,11 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     wrap_with_lora_layer,
 )
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_lora
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     is_layerwise_offloaded_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
     iter_materialized_weights,
     refresh_layerwise_targets,
 )
@@ -63,7 +66,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.request_adapters import (
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import LORA_MERGE_MODES, ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_lora
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 # to avoid deadlocks when forking
@@ -85,6 +87,29 @@ AUTO_MERGE_MAX_ROUNDING_LOSS = 0.5
 
 def _has_lora_pair(adapter: dict[str, torch.Tensor], name: str) -> bool:
     return name + ".lora_A" in adapter and name + ".lora_B" in adapter
+
+
+def _same_tensor_view(
+    installed: torch.Tensor | None, expected: torch.Tensor | None
+) -> bool:
+    if installed is None or expected is None:
+        return installed is expected
+    installed_data = installed.data
+    expected_data = expected.data
+    if type(installed_data) is not type(expected_data):
+        return False
+    if (
+        installed_data.shape != expected_data.shape
+        or installed_data.dtype != expected_data.dtype
+        or installed_data.device != expected_data.device
+    ):
+        return False
+    if isinstance(expected_data, DTensor):
+        return installed_data is expected_data
+    return (
+        installed_data.stride() == expected_data.stride()
+        and installed_data.data_ptr() == expected_data.data_ptr()
+    )
 
 
 def merge_rounding_loss(lora_layers: dict) -> float | None:
@@ -919,6 +944,24 @@ class LoRAPipeline(ComposedPipelineBase):
             )
         return True
 
+    def _resolve_layer_lora_scale(
+        self,
+        adapter: dict[str, torch.Tensor],
+        nickname: str,
+        layer_name: str,
+    ) -> tuple[int, float | int]:
+        inferred_rank = int(adapter[layer_name + ".lora_A"].shape[-2])
+        alpha_key = layer_name + ".alpha"
+        adapter_lora_alpha = self.loaded_adapter_alphas.get(nickname)
+        if alpha_key in adapter:
+            inferred_alpha: float | int = float(adapter[alpha_key].item())
+        elif adapter_lora_alpha is not None:
+            inferred_alpha = adapter_lora_alpha
+        else:
+            # Distilled LoRAs may omit per-layer alpha; default scale is alpha == rank.
+            inferred_alpha = inferred_rank
+        return inferred_rank, inferred_alpha
+
     def _apply_lora_to_layers(
         self,
         lora_layers: dict[str, BaseLayerWithLoRA],
@@ -969,22 +1012,9 @@ class LoRAPipeline(ComposedPipelineBase):
                 lora_A_name = name + ".lora_A"
                 lora_B_name = name + ".lora_B"
                 if _has_lora_pair(self.lora_adapters[nickname], name):
-                    inferred_rank = int(
-                        self.lora_adapters[nickname][lora_A_name].shape[-2]
+                    inferred_rank, inferred_alpha = self._resolve_layer_lora_scale(
+                        self.lora_adapters[nickname], nickname, name
                     )
-                    alpha_key = name + ".alpha"
-                    adapter_lora_alpha = self.loaded_adapter_alphas.get(nickname)
-                    if alpha_key in self.lora_adapters[nickname]:
-                        inferred_alpha = float(
-                            self.lora_adapters[nickname][alpha_key].item()
-                        )
-                    elif adapter_lora_alpha is not None:
-                        inferred_alpha = adapter_lora_alpha
-                    else:
-                        # Some distilled LoRAs omit per-layer alpha and rely on the
-                        # default LoRA scale of alpha == rank. Falling back to rank
-                        # keeps the effective delta consistent with the official path.
-                        inferred_alpha = inferred_rank
 
                     layer.lora_rank = inferred_rank
                     layer.lora_alpha = inferred_alpha
@@ -1055,25 +1085,62 @@ class LoRAPipeline(ComposedPipelineBase):
                     )
         return adapted_count
 
+    def _layer_matches_single_dynamic_adapter(
+        self,
+        layer: BaseLayerWithLoRA,
+        adapter: dict[str, torch.Tensor],
+        nickname: str,
+        layer_name: str,
+        path: str,
+    ) -> bool:
+        if len(layer.lora_weights_list) != 1:
+            return False
+        (
+            entry_a,
+            entry_b,
+            entry_path,
+            _entry_strength,
+            entry_rank,
+            entry_alpha,
+            entry_offset,
+        ) = layer.lora_weights_list[0]
+        expected_rank, expected_alpha = self._resolve_layer_lora_scale(
+            adapter, nickname, layer_name
+        )
+        expected_offset = adapter.get(layer_name + ".lora_output_offset")
+        return (
+            layer.lora_A is not None
+            and layer.lora_B is not None
+            and entry_a is layer.lora_A
+            and entry_b is layer.lora_B
+            and entry_offset is layer.lora_output_offset
+            and layer.has_lora_output_offset == (expected_offset is not None)
+            and layer.lora_path == path
+            and entry_path == path
+            and layer.lora_rank == expected_rank
+            and entry_rank == expected_rank
+            and layer.lora_alpha == expected_alpha
+            and entry_alpha == expected_alpha
+            and _same_tensor_view(layer.lora_A, adapter[layer_name + ".lora_A"])
+            and _same_tensor_view(layer.lora_B, adapter[layer_name + ".lora_B"])
+            and _same_tensor_view(layer.lora_output_offset, expected_offset)
+        )
+
     def _reactivate_cached_dynamic_lora_layers(
         self,
+        module_name: str,
         lora_layers: dict[str, BaseLayerWithLoRA],
         lora_nicknames: list[str],
         lora_paths: list[str | None],
         strengths: list[float],
     ) -> int | None:
-        """
-        Re-enable a previously applied dynamic LoRA without rebuilding per-layer state.
-
-        Dynamic LoRA keeps adapter tensors on the wrapped layers. When a later stage only
-        disables them and the next stage asks for the same single adapter again, toggling
-        `disable_lora` is enough; the stored A/B tensors, rank, alpha, and strength still
-        describe the requested adapter.
-        """
         if len(lora_nicknames) != 1:
             return None
 
         nickname = lora_nicknames[0]
+        if self.cur_adapter_name.get(module_name) != nickname:
+            return None
+
         strength = strengths[0]
         adapter = self.lora_adapters.get(nickname)
         if adapter is None:
@@ -1088,13 +1155,8 @@ class LoRAPipeline(ComposedPipelineBase):
                 return None
             if not _has_lora_pair(adapter, name):
                 continue
-            if len(layer.lora_weights_list) != 1:
-                return None
-            if (
-                layer.lora_A is None
-                or layer.lora_B is None
-                or layer.lora_path != path
-                or layer.strength != strength
+            if not self._layer_matches_single_dynamic_adapter(
+                layer, adapter, nickname, name, path
             ):
                 return None
             active_count += 1
@@ -1103,7 +1165,10 @@ class LoRAPipeline(ComposedPipelineBase):
             return None
 
         for name, layer in lora_layers.items():
-            layer.disable_lora = not _has_lora_pair(adapter, name)
+            active = _has_lora_pair(adapter, name)
+            if active and layer.strength != strength:
+                layer.set_dynamic_strength(strength)
+            layer.disable_lora = not active
 
         return active_count
 
@@ -1486,6 +1551,7 @@ class LoRAPipeline(ComposedPipelineBase):
                     count = None
                     if not effective_merge_weights and not updated:
                         count = self._reactivate_cached_dynamic_lora_layers(
+                            module_name,
                             lora_layers_dict,
                             tgt_nicknames,
                             tgt_paths,
@@ -1527,7 +1593,7 @@ class LoRAPipeline(ComposedPipelineBase):
                         tgt_strengths.copy(),
                     )
 
-        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
             finish_offload_writeback,
         )
 
@@ -1778,7 +1844,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 logger.info(
                     "LoRA weights merged for %s (strength: %s)", module_name, strength
                 )
-        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
             finish_offload_writeback,
         )
 
@@ -1842,7 +1908,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 self.cur_adapter_strength.pop(module_name, None)
                 self.cur_adapter_config.pop(module_name, None)
             logger.info("LoRA weights unmerged for %s", module_name)
-        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
             finish_offload_writeback,
         )
 

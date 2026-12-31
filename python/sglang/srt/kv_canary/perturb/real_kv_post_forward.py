@@ -13,7 +13,6 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Optional
 
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup
 from sglang.srt.kv_canary.perturb.config import (
     PerturbConfig,
     require_target_group_kind,
@@ -25,6 +24,7 @@ from sglang.srt.kv_canary.perturb.utils import (
     pick_target_group,
     should_run_perturbation,
 )
+from sglang.srt.kv_canary.storage.api import CanaryBand
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -36,7 +36,7 @@ def run(
     *,
     maybe_inaccurate_forward_batch: Optional[ForwardBatch],
     config: PerturbConfig,
-    buffer_groups: tuple[CanaryBufferGroup, ...],
+    bands: tuple[CanaryBand, ...],
     warmup_gate: WarmupGate,
 ) -> None:
     if not should_run_perturbation(
@@ -57,7 +57,7 @@ def run(
         )
         return
     group = pick_target_group(
-        buffer_groups=buffer_groups,
+        bands=bands,
         target_kind=require_target_group_kind(
             target_group_kind=config.target_group_kind,
             perturb_name="real_kv_post_forward",
