@@ -2100,7 +2100,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         seq_len = fill_len
 
         state_types = self.kv_manager.kv_args.state_types
-        non_blocking_metadata = (
+        non_blocking_state_types = set(state_types) <= {
+            StateType.MAMBA,
+            StateType.SWA,
+        }
+        # Under deferred publish, `_publish_stream` is gated behind `entry.allocated`
+        # (which follows an in-flight forward whenever pages were reused). A blocking
+        # `.cpu()` readback on `_publish_stream` stalls the scheduler CPU thread for
+        # the full forward duration; async pinned D2H + `readback_ready` avoids it.
+        deferred_non_blocking = (
+            self._defer_publish
+            and metadata_buffer_preassigned
+            and kv_indices.is_cuda
+            and not self.scheduler.enable_hisparse
+            and non_blocking_state_types
+            and not _is_fake_transfer(decode_req.req)
+        )
+        non_blocking_metadata = deferred_non_blocking or (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and not self.scheduler.enable_hisparse
             and torch.cuda.is_available()
@@ -2274,8 +2290,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         readback_ready = None
         if non_blocking:
             # Hold the rows until readback finishes, then record them by host ids.
-            device_pages = kv_to_page_indices(kv_indices, page_size, on_device=True)
-            page_indices = _stage_payload_to_host(device_pages.int())
+            device_pages = self._transfer_page_indices_on_device(
+                decode_req, kv_indices, page_size
+            )
+            page_indices = _stage_payload_to_host(device_pages)
             state_indices = _stage_payload_to_host(state_indices)
             # Fence both the D2H and the prior forward before exposing reused pages.
             device_module = self.scheduler.device_module
@@ -2533,6 +2551,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> np.ndarray:
         # int32 for ZMQ serialization -- from_zmq reads np.int32.
         return kv_to_page_indices(kv_indices, page_size).astype(np.int32)
+
+    def _transfer_page_indices_on_device(
+        self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int
+    ) -> torch.Tensor | np.ndarray:
+        """Device-side int32 page ids for non-blocking pinned readback, or
+        host page ids when a subclass overrides ``_transfer_page_indices``."""
+        if (
+            type(self)._transfer_page_indices
+            is DecodePreallocQueue._transfer_page_indices
+            and "_transfer_page_indices" not in self.__dict__
+        ):
+            return (kv_indices[::page_size] // page_size).int()
+        return self._transfer_page_indices(decode_req, kv_indices, page_size)
 
     def _reset_window_floors(self, req: Req) -> None:
         for window in (self.draft_kv_ring, self.corrector_context):
