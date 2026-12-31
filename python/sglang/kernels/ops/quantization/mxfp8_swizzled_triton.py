@@ -34,8 +34,15 @@ def _mx_e8m0_from_amax(amax):
     thr = (((e0 + 135) << 23) | 0x600000).to(tl.float32, bitcast=True)
     e = e0 + (amax > thr).to(tl.int32)
     e = tl.maximum(e, -127)
-    inv = ((127 - e) << 23).to(tl.float32, bitcast=True)
-    return e + 127, inv
+    sbyte = e + 127
+    # A zero scale byte quantizes the group to signed zeros, matching the
+    # CUDA JIT kernel and flashinfer (E8M0 scale 0 underflows the payload).
+    inv = tl.where(
+        sbyte == 0,
+        0.0,
+        ((254 - sbyte) << 23).to(tl.float32, bitcast=True),
+    )
+    return sbyte, inv
 
 
 @triton.jit
