@@ -726,6 +726,8 @@ class TestRoutedDraftPool(CustomTestCase):
             prepare_context_hidden_for_kv=lambda layer, hidden: hidden,
             _fused_kv_write_bundle=lambda pool: None,
             _stacked_ctx_kv_params=lambda: None,
+            _stacked_kv_a_weight=None,
+            _stacked_kv_a_width=0,
         )
         for layer, (k, v) in zip(model.layers, values):
             layer.self_attn.context_kv = lambda positions, hidden, k=k, v=v: (k, v)

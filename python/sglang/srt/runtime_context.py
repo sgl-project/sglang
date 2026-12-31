@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
@@ -271,6 +272,7 @@ _WIDTH_AND_GROUP = (
     ("tp_size", "tp_group"),
     ("pp_size", "pp_group"),
     ("attn_tp_size", "attn_tp_group"),
+    ("attn_dp_size", "dp_lane_group"),
     ("attn_cp_size", "attn_cp_group"),
     ("moe_ep_size", "moe_ep_group"),
 )
@@ -546,6 +548,34 @@ def is_control_broadcast_local() -> bool:
     )
 
 
+def is_pure_pd_decode() -> bool:
+    """Whether this worker is a PD decode-only server that cannot switch roles.
+
+    Returns False when runtime context has not been published (e.g. standalone
+    unit tests that instantiate models directly).
+    """
+    try:
+        disagg = get_disagg()
+    except ValueError:
+        return False
+    return disagg.disaggregation_mode == "decode" and not disagg.enable_pd_role_switch
+
+
+def should_skip_vision_tower(config: Any = None) -> bool:
+    """Whether a VLM should skip constructing and loading its vision tower.
+
+    True for ``--language-model-only`` checkpoints and pure PD decode workers
+    (which receive prefilled KV cache and never run vision encoding), while
+    keeping ``--encoder-only`` servers intact.
+    """
+    if config is not None and getattr(config, "encoder_only", False):
+        return False
+    if config is not None and getattr(config, "language_model_only", False):
+        return True
+    # shortcut: positional NCCL remote_instance loading requires matching seed/client parameter layouts (mismatched or pre-digest seeds fail fast via /weights_checker nccl_param_names_digest before build_group; use transfer_engine for cross-role seeding)
+    return is_pure_pd_decode()
+
+
 class _FlagGroupBase(msgspec.Struct):
     """Shared flag-group behavior: typo-safe writes + transactional ``override()``.
 
@@ -609,6 +639,8 @@ class MoeFlags(_FlagGroupBase):
     # Whether the user passed runner_backend.
     runner_backend_explicit: bool = False
     deepep_mode: Any = None
+    mscclpp_mode: Any = None
+    mscclpp_ep_layout: Any = None
     deepep_config: str | None = None
     moe_ascend_ops_config: Any = None
     tbo_enabled: bool | None = None
@@ -692,6 +724,16 @@ class Resources(_FlagGroupBase):
     # Accessors with bespoke semantics (grow-only, per-device keys) manage
     # their entries directly.
     buffers: dict = msgspec.field(default_factory=dict)
+    cpu_video_executor: ThreadPoolExecutor = msgspec.field(
+        default_factory=lambda: ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="sglang-cpu-video"
+        )
+    )
+    cpu_video_admission_executor: ThreadPoolExecutor = msgspec.field(
+        default_factory=lambda: ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="sglang-cpu-video-admission"
+        )
+    )
     # Persistent reusable CUDA events for non-EP DP TBO, keyed by
     # (kind, subbatch) — see dp_attention._tbo_event for why reuse matters.
     tbo_event_pool: dict = msgspec.field(default_factory=dict)
@@ -712,6 +754,12 @@ class Resources(_FlagGroupBase):
     trace_level: Any = None
     # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
     attn_tp_push_comm: Any = None
+    # Persistent-kernel side-stream SM reservations: name -> SM count.
+    # Subsystems register before CUDA graph capture via reserve_side_stream_sms();
+    # side_stream_reserved_sms() caches the sum in side_stream_sm_total on first
+    # read, freezing the registry so late registrations fail loudly.
+    side_stream_sm_reservations: dict[str, int] = msgspec.field(default_factory=dict)
+    side_stream_sm_total: int | None = None
 
 
 class LoRABatchLayout(Enum):
@@ -739,6 +787,8 @@ class ForwardFlags:
         "attn_inputs": None,
         # Set while PrefillCudaGraphRunner.execute replays a prefill graph.
         "prefill_graph_replay": False,
+        # Only set while capturing the paired DSpark target on Ascend.
+        "npu_dspark_graph_pair": None,
         # Sticky across forwards: every ForwardBatch construction writes it;
         # graph runners force False around capture.
         "is_extend_in_batch": False,
@@ -761,6 +811,11 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # Scoped to one Ascend 950 MoE call, from routing through combine.
+        "npu_mega_moe_shared_args": None,
+        # One-shot NPU router contract: TopK emits valid, distinct expert ids on
+        # every row (including zero-weight padded rows). Consumed by ascend_ops.
+        "npu_moe_valid_topk_ids": False,
         # The batch of the current model forward, published by ModelRunner so
         # the EP dispatcher can derive an Ascend allgather row layout lazily.
         "forward_batch": None,
@@ -787,6 +842,8 @@ class ForwardFlags:
             "sp_active",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
+            "npu_mega_moe_shared_args",
+            "npu_moe_valid_topk_ids",
         }
     )
 
@@ -1086,6 +1143,37 @@ class RuntimeContext:
             buf = factory()
             self.resources.buffers[name] = buf
         return buf
+
+    def reserve_side_stream_sms(self, name: str, num_sms: int) -> None:
+        """Register (or overwrite) ``num_sms`` SMs for concurrent side stream ``name``.
+
+        Must be called before the first ``side_stream_reserved_sms()`` read
+        (typically before CUDA graph capture). Passing ``0`` removes any prior
+        reservation for ``name``.
+        """
+        if isinstance(num_sms, bool) or not isinstance(num_sms, int) or num_sms < 0:
+            raise ValueError(
+                f"side-stream SM reservation for {name!r} must be a non-negative "
+                f"int, got {num_sms!r}"
+            )
+        if self.resources.side_stream_sm_total is not None:
+            raise RuntimeError(
+                f"cannot reserve {num_sms} side-stream SMs for {name!r}: "
+                "side-stream SM reservations are already frozen"
+            )
+        if num_sms == 0:
+            self.resources.side_stream_sm_reservations.pop(name, None)
+        else:
+            self.resources.side_stream_sm_reservations[name] = num_sms
+
+    def side_stream_reserved_sms(self) -> int:
+        """Freeze and return the total SMs reserved by concurrent side streams."""
+        resources = self.resources
+        if resources.side_stream_sm_total is None:
+            resources.side_stream_sm_total = sum(
+                resources.side_stream_sm_reservations.values()
+            )
+        return resources.side_stream_sm_total
 
     @property
     def server_args(self) -> ServerArgs:
@@ -1775,6 +1863,14 @@ def get_buffer(name: str, factory: Any) -> Any:
     return _CONTEXT.get_buffer(name, factory)
 
 
+def reserve_side_stream_sms(name: str, num_sms: int) -> None:
+    _CONTEXT.reserve_side_stream_sms(name, num_sms)
+
+
+def side_stream_reserved_sms() -> int:
+    return _CONTEXT.side_stream_reserved_sms()
+
+
 # Named streams that CUDA graph kernels are captured on: the shared capture
 # stream and the model's alt stream.
 _GRAPH_STREAM_NAMES = frozenset({"cuda_graph_capture", "alt"})
@@ -1988,6 +2084,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
 _PLATFORM_VALUES: Dict[str, str] = {
     "device_sm": "get_device_sm",
     "device_capability": "get_device_capability",
+    "xpu_arch": "get_xpu_arch",
 }
 
 
@@ -2190,6 +2287,28 @@ def published_quantization() -> Optional[str]:
     return resolution_result(get_server_args(), "quantization")
 
 
+def is_swa_ratio_caller_supplied() -> bool:
+    """Whether ``swa_full_tokens_ratio`` was set by CLI, ServerArgs, or override."""
+    from sglang.srt.arg_groups.overrides import caller_supplied
+
+    field = "swa_full_tokens_ratio"
+    server_args = _CONTEXT._server_args
+    if server_args is None:
+        return False
+    for _source, fields in reversed(_CONTEXT._overrides_log):
+        if field in fields:
+            return fields[field] is not None
+    for source, declared in reversed(
+        getattr(server_args, "_resolved_overrides", None) or ()
+    ):
+        if source == "override_server_args" and field in declared:
+            return declared[field] is not None
+    raw = getattr(server_args, "_raw_input", None)
+    if raw is not None and field in raw:
+        return caller_supplied(server_args, field)
+    return getattr(server_args, field, None) is not None
+
+
 def reports_expert_balancedness() -> bool:
     """Whether the expert-balancedness report is on at all.
 
@@ -2350,6 +2469,7 @@ def describe_kv_events_publisher(server_args: Any) -> Optional[dict]:
     resolved_range, _reason = resolve_load_pub_range(
         kv_endpoint=cfg.endpoint,
         replay_endpoint=cfg.replay_endpoint,
+        snapshot_endpoint=cfg.snapshot_endpoint,
         dp_size=num_dp_ranks_of(resolved),
         load_publish_endpoint=resolved.load_publish_endpoint,
     )
@@ -2359,4 +2479,7 @@ def describe_kv_events_publisher(server_args: Any) -> Optional[dict]:
     resolved_replay = parse_advertisable_tcp(cfg.replay_endpoint)
     if resolved_replay is not None:
         descriptor["replay_endpoint_port_base"] = resolved_replay[1]
+    resolved_snapshot = parse_advertisable_tcp(cfg.snapshot_endpoint)
+    if resolved_snapshot is not None:
+        descriptor["snapshot_endpoint_port_base"] = resolved_snapshot[1]
     return descriptor

@@ -60,7 +60,7 @@ def cuda_home() -> str:
     the default root is still returned so modules without device code keep
     building on CPU hosts.
 
-    `arch._jit_cuda_version` probes this nvcc to pick the compile target.
+    `arch.jit_cuda_version` probes this nvcc to pick the compile target.
     """
     configured = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
     if configured is not None:

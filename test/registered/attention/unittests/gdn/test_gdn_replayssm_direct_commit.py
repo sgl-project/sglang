@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
     commit_gdn_replayssm_after_verify,
     commit_gdn_replayssm_spec,
+    fold_gdn_replayssm_pending,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -794,6 +795,109 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
                     eager_arm.pool.replayssm_cache_base,
                 )
             )
+
+
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
+class TestGDNReplaySSMPendingFold(CustomTestCase):
+    def test_pending_fold_matches_folding_every_commit(self):
+        """A lazy fp32 ring leaves accepted records out of `temporal`; folding
+        them before a non-verify forward must give the every-commit state."""
+        torch.manual_seed(0)
+        layers, slots, rows, heads, v_heads, dim, spec = 2, 6, 6, 2, 4, 64, 4
+        ring_rows = torch.tensor([1, 3, 4, 5], device="cuda", dtype=torch.int32)
+        # Row 5 has no state slot: it must keep its cursors and write nothing.
+        state_slots = torch.tensor([2, 5, 1, -1], device="cuda", dtype=torch.int64)
+        live = 3
+        h0 = torch.randn(layers, slots, v_heads, dim, dim, device="cuda")
+
+        def arm():
+            state = SimpleNamespace(
+                temporal=h0.clone(),
+                replayssm_d=torch.zeros(
+                    layers, rows, v_heads, RING, dim, device="cuda"
+                ),
+                replayssm_k=torch.zeros(layers, rows, heads, RING, dim, device="cuda"),
+                replayssm_g=torch.zeros(layers, rows, v_heads, RING, device="cuda"),
+                replayssm_rawv=None,
+                replayssm_rawk=None,
+                conv=[torch.zeros(1, slots, 8, 3, device="cuda")],
+                intermediate_conv_window=[
+                    torch.zeros(1, slots, spec, 8, 3, device="cuda")
+                ],
+            )
+            cursors = dict(
+                write_pos=torch.zeros(rows, device="cuda", dtype=torch.int32),
+                cache_base=torch.zeros(rows, device="cuda", dtype=torch.int32),
+                is_flush=torch.zeros(rows, device="cuda", dtype=torch.int8),
+            )
+            return state, cursors
+
+        eager, lazy = arm(), arm()
+        for _ in range(7):
+            accepted = torch.randint(
+                1, spec + 1, (ring_rows.numel(),), device="cuda", dtype=torch.int32
+            )
+            records = [
+                (
+                    torch.randn(layers, v_heads, int(n), dim, device="cuda") * 0.1,
+                    F.normalize(
+                        torch.randn(layers, heads, int(n), dim, device="cuda"), dim=-1
+                    ),
+                    -torch.rand(layers, v_heads, int(n), device="cuda") * 0.2,
+                )
+                for n in accepted.tolist()
+            ]
+            for state, cursors in (eager, lazy):
+                # The verify appends the accepted records after the committed history.
+                for b, (d, k, g) in enumerate(records[:live]):
+                    row = int(ring_rows[b])
+                    start = int(cursors["cache_base"][row] + cursors["write_pos"][row])
+                    for t in range(d.shape[2]):
+                        pos = (start + t) & (RING - 1)
+                        state.replayssm_d[:, row, :, pos] = d[:, :, t]
+                        state.replayssm_k[:, row, :, pos] = k[:, :, t]
+                        state.replayssm_g[:, row, :, pos] = g[:, :, t]
+            for (state, cursors), fold in ((eager, True), (lazy, False)):
+                commit_gdn_replayssm_after_verify(
+                    spec_state=state,
+                    **cursors,
+                    state_batch_indices=state_slots,
+                    replay_indices=ring_rows,
+                    accept_lens=accepted,
+                    last_correct_step_indices=accepted - 1,
+                    fold_every_commit=fold,
+                    max_spec_len=spec,
+                    null_block_id=-1,
+                )
+
+        lazy_state, lazy_cursors = lazy
+        live_rows = ring_rows[:live].long()
+        self.assertTrue(
+            bool((lazy_cursors["write_pos"][live_rows] > 0).any()),
+            "the lazy arm holds no pending history to fold",
+        )
+        before = {name: c.clone() for name, c in lazy_cursors.items()}
+        fold_gdn_replayssm_pending(
+            spec_state=lazy_state,
+            **lazy_cursors,
+            state_batch_indices=state_slots,
+            replay_indices=ring_rows,
+        )
+        live_slots = state_slots[:live]
+        torch.testing.assert_close(
+            lazy_state.temporal[:, live_slots],
+            eager[0].temporal[:, live_slots],
+            rtol=0,
+            atol=2e-4,
+        )
+        self.assertEqual(lazy_cursors["write_pos"][live_rows].tolist(), [0] * live)
+        self.assertEqual(lazy_cursors["is_flush"][live_rows].tolist(), [0] * live)
+        untouched = [s for s in range(slots) if s not in live_slots.tolist()]
+        self.assertTrue(
+            torch.equal(lazy_state.temporal[:, untouched], h0[:, untouched])
+        )
+        for name, cursor in lazy_cursors.items():
+            self.assertEqual(int(cursor[5]), int(before[name][5]), name)
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")

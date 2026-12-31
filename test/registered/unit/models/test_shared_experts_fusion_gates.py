@@ -260,6 +260,145 @@ class TestGlm5NextGate(_FusionGateCase):
         )
         return quant
 
+    def _compressed_tensors(self, *, ignore_shared=True):
+        """A compressed-tensors export shaped like RedHatAI/GLM-5.3-Flash-NVFP4:
+        NVFP4 routed experts, optional BF16 shared experts in `ignore`, and
+        `forget_gate.{f_a_proj,f_b_proj}` ignore entries."""
+        from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsConfig,
+        )
+        from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+
+        ignore = [
+            "model.language_model.layers.0.self_attn.forget_gate.f_a_proj",
+            "model.language_model.layers.0.self_attn.forget_gate.f_b_proj",
+        ]
+        if ignore_shared:
+            ignore.extend(
+                f"model.language_model.layers.3.mlp.shared_experts.{proj}"
+                for proj in ("gate_proj", "up_proj", "down_proj")
+            )
+        quant = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "nvfp4-pack-quantized",
+                "config_groups": {
+                    "group_0": {
+                        "format": "nvfp4-pack-quantized",
+                        "input_activations": {
+                            "dynamic": "local",
+                            "group_size": 16,
+                            "num_bits": 4,
+                            "strategy": "tensor_group",
+                            "symmetric": True,
+                            "type": "float",
+                        },
+                        "output_activations": None,
+                        "targets": [
+                            r"re:.*\.layers\.(?:[3-9]|[1-3][0-9]|4[0-4])\.mlp\.experts\..*(gate|up|down)_proj$"
+                        ],
+                        "weights": {
+                            "dynamic": False,
+                            "group_size": 16,
+                            "num_bits": 4,
+                            "strategy": "tensor_group",
+                            "symmetric": True,
+                            "type": "float",
+                        },
+                    }
+                },
+                "ignore": ignore,
+            }
+        )
+        quant.apply_weight_name_mapper(
+            Glm5NextForConditionalGeneration.hf_to_sglang_mapper
+        )
+        return quant
+
+    def test_cuda_compressed_tensors_mixed_shared_experts_disable_fusion(self):
+        import sglang.srt.models.glm5_next as glm5_next
+
+        self._seed()
+        a2a_backend = SimpleNamespace(is_deepep=lambda: False)
+        with (
+            unittest.mock.patch.object(glm5_next, "_is_cuda", True),
+            unittest.mock.patch.object(glm5_next, "_device_sm", 100),
+            unittest.mock.patch.object(
+                glm5_next, "get_moe_a2a_backend", return_value=a2a_backend
+            ),
+        ):
+            self.assertIn(
+                "higher precision",
+                self._reason(
+                    glm5_next.Glm5NextForConditionalGeneration,
+                    self._config(),
+                    self._compressed_tensors(ignore_shared=True),
+                ),
+            )
+            self.assertIsNone(
+                self._reason(
+                    glm5_next.Glm5NextForConditionalGeneration,
+                    self._config(),
+                    self._compressed_tensors(ignore_shared=False),
+                )
+            )
+
+    def test_mixed_precision_keeps_bf16_shared_experts_out_of_nvfp4_slots(self):
+        """GLM-5.4-NVFP4 quantizes the routed experts only. On one GPU per MoE
+        (pure PP) the gate fused its BF16 shared expert into the packed 4-bit
+        buffers and the load failed on their shape."""
+        import sglang.srt.models.glm5_next as glm5_next
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptMixedPrecisionConfig,
+        )
+
+        self._seed()
+        layer, nvfp4 = "model.language_model.layers.3.mlp", {"quant_algo": "NVFP4"}
+        projs = ("gate_proj", "up_proj", "down_proj")
+        experts = {f"{layer}.experts.0.{proj}": nvfp4 for proj in projs}
+        shared = {f"{layer}.shared_experts.{proj}": nvfp4 for proj in projs}
+
+        def reason(quantized_layers, ignore):
+            quant_config = ModelOptMixedPrecisionConfig.from_config(
+                {
+                    "quant_method": "modelopt_mixed",
+                    "quant_algo": "MIXED_PRECISION",
+                    "group_size": 16,
+                    "quantized_layers": quantized_layers,
+                    "ignore": ignore,
+                }
+            )
+            return self._reason(
+                glm5_next.Glm5NextForConditionalGeneration,
+                self._config(),
+                quant_config,
+            )
+
+        with (
+            self._on_cuda(glm5_next),
+            unittest.mock.patch.object(glm5_next, "_device_sm", 90),
+        ):
+            self.assertIn("higher precision", reason(experts, ["*shared_experts*"]))
+            self.assertIsNone(reason({**experts, **shared}, ["lm_head"]))
+
+    def test_forget_gate_ignore_entries_map_to_linear_attention_projections(self):
+        from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+
+        mapper = Glm5NextForConditionalGeneration.hf_to_sglang_mapper
+        quant = self._compressed_tensors()
+        dummy = torch.nn.Linear(1, 1)
+        for proj in ("f_a_proj", "f_b_proj"):
+            with self.subTest(proj=proj):
+                name = f"model.layers.0.self_attn.{proj}"
+                self.assertIsNone(quant.get_linear_scheme(dummy, name))
+                # The loader maps checkpoint weight names with the same mapper.
+                hf_name = (
+                    f"model.language_model.layers.0.self_attn.forget_gate.{proj}.weight"
+                )
+                self.assertEqual(
+                    list(mapper.apply([(hf_name, None)])), [(f"{name}.weight", None)]
+                )
+
     def test_shared_checkpoint_weights_load_into_appended_expert_288(self):
         """Enabling fusion must not silently drop the separately named shared
         tensors; all three projections must reach the appended physical slot."""
@@ -320,6 +459,55 @@ class TestGlm5NextGate(_FusionGateCase):
             ],
         )
         self.assertEqual([entry[0].item() for entry in loaded], [1, 2, 3])
+
+
+class TestGlm5NextNextNGate(_FusionGateCase):
+    """The NextN draft fuses its shared expert under the target's gate on gfx950
+    and keeps the DeepSeek gate everywhere else."""
+
+    _config = TestGlm5NextGate._config
+
+    def _quant(self):
+        return TestGlm5NextGate._fp8(self, can_fuse_shared_expert=lambda: True)
+
+    def _draft_reason(self, *, gfx950, tp_size=4):
+        import sglang.srt.models.glm5_next as glm5_next
+        import sglang.srt.models.glm5_next_nextn as glm5_next_nextn
+
+        self._seed()
+        config = self._config(architectures=["Glm5NextForConditionalGeneration"])
+        with (
+            unittest.mock.patch.object(glm5_next, "_is_cuda", False),
+            unittest.mock.patch.object(glm5_next, "_use_aiter_gfx95", True),
+            unittest.mock.patch.object(glm5_next_nextn, "_is_gfx95", gfx950),
+        ):
+            return self._reason(
+                glm5_next_nextn.Glm5NextForConditionalGenerationNextN,
+                config,
+                self._quant(),
+                tp_size=tp_size,
+            )
+
+    def test_draft_fuses_on_gfx950_only_where_the_target_does(self):
+        self.assertIsNone(self._draft_reason(gfx950=True, tp_size=4))
+        self.assertIn("TP4 and TP8", self._draft_reason(gfx950=True, tp_size=2))
+
+    def test_draft_keeps_the_deepseek_gate_off_gfx950(self):
+        self.assertIn(
+            "does not support fused shared expert",
+            self._draft_reason(gfx950=False),
+        )
+
+    def test_draft_fusable_count_reads_the_flat_draft_config(self):
+        import sglang.srt.models.glm5_next_nextn as glm5_next_nextn
+
+        draft = glm5_next_nextn.Glm5NextForConditionalGenerationNextN
+        with unittest.mock.patch.object(glm5_next_nextn, "_is_gfx95", True):
+            self.assertEqual(draft.num_fusable_shared_experts(self._config()), 1)
+            wrapped = SimpleNamespace(text_config=self._config())
+            self.assertEqual(draft.num_fusable_shared_experts(wrapped), 1)
+            with self.assertRaises(AssertionError):
+                draft.num_fusable_shared_experts(self._config(n_shared_experts=2))
 
 
 class TestMiniMaxGates(_FusionGateCase):

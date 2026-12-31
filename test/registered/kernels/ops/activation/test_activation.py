@@ -284,6 +284,18 @@ def test_relu2_out_param(dtype: torch.dtype, shape: tuple[int, ...]) -> None:
     torch.testing.assert_close(out, expected, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("fast_math", [True, False])
+def test_relu2_preserves_nan(fast_math: bool) -> None:
+    """ReLU2 must propagate NaN while mapping negative infinity to zero."""
+    x = torch.tensor(
+        [[float("nan"), -float("inf"), -2.0, 0.0, 2.0, float("inf")] + [1.0] * 10],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    expected = F.relu(x).square()
+    torch.testing.assert_close(relu2(x, fast_math=fast_math), expected, equal_nan=True)
+
+
 def test_relu2_negative_inputs_zeroed() -> None:
     """All-negative input must produce an all-zero output."""
     x = -torch.rand((64, 512), dtype=torch.bfloat16, device="cuda") - 1e-3
