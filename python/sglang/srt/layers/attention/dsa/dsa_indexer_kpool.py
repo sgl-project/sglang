@@ -818,9 +818,13 @@ class IndexerKPool(MultiPlatformOp):
                 head_weights = self._project_and_scale_head_gates(x)
             if not apply_rope:
                 query = rotate_activation(query)
+            # x is read and key is allocated on side streams: register the other
+            # users so the allocator does not reuse either block too early.
+            x.record_stream(self.alt_stream)
             with torch.cuda.stream(self.alt_stream):
                 key, _ = self.wk(x)
                 key = self.k_norm(key)
+                key.record_stream(current_stream)
 
                 k_rope, _ = torch.split(
                     key,
@@ -829,8 +833,10 @@ class IndexerKPool(MultiPlatformOp):
                 )
 
             if precompute_compress_gate:
+                x.record_stream(self.compress_gate_stream)
                 with torch.cuda.stream(self.compress_gate_stream):
                     gate_score = F.linear(x, self.index_kpool_compress_gate)
+                gate_score.record_stream(self.alt_stream)
 
             current_stream.wait_stream(self.alt_stream)
         else:
