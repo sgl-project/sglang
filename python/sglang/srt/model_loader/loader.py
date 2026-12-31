@@ -2322,6 +2322,12 @@ class PreshardedModelLoader(DefaultModelLoader):
             backend = resolve_block_fp8_mxfp8_backend()
             if backend.is_gfx95():
                 shard_config["dsv4_mxfp8_layout"] = backend.value
+                if backend.is_gfx95_mxfp8_aiter():
+                    from sglang.kernels.ops.gemm.mxfp8_aiter_gfx95 import (
+                        aiter_preshuffle_enabled,
+                    )
+
+                    shard_config["dsv4_aiter_preshuffle"] = aiter_preshuffle_enabled()
             # Interleaved MegaAttention queries can have the same shape as plain ones.
             if get_exec().kernel.dsv4_attn_backend == "flashmla_mega":
                 shard_config["dsv4_mega_attention"] = (

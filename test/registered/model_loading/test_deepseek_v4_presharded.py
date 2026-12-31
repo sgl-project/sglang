@@ -347,7 +347,10 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
             torch.tensor([1.0, 2.0], dtype=torch.bfloat16),
         )
 
-    def test_v41_layout_key_distinguishes_mega_and_group_slots(self):
+    def test_v41_layout_key_distinguishes_attention_quantization_and_group_slots(self):
+        from sglang.kernels.ops.gemm import mxfp8_aiter_gfx95
+        from sglang.srt.environ import envs
+
         loader = PreshardedModelLoader(LoadConfig())
         config = SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v41"),
@@ -369,15 +372,27 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
             plain = loader._collect_shard_config(config)
             with get_exec().kernel.override(dsv4_attn_backend="flashmla_mega"):
                 self.assertNotEqual(plain, loader._collect_shard_config(config))
-            with mock.patch(
-                "sglang.srt.layers.quantization.fp8_utils.resolve_block_fp8_mxfp8_backend",
-                side_effect=[
-                    Mxfp8DenseGemmBackend.GFX95_MXFP8_NATIVE,
-                    Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER,
-                ],
+            with (
+                mock.patch(
+                    "sglang.srt.layers.quantization.fp8_utils.resolve_block_fp8_mxfp8_backend",
+                    return_value=Mxfp8DenseGemmBackend.GFX95_MXFP8_NATIVE,
+                ) as backend,
+                mock.patch.object(
+                    mxfp8_aiter_gfx95, "_aiter_has_preshuffled_mxfp8"
+                ) as support,
             ):
                 native = loader._collect_shard_config(config)
-                self.assertNotEqual(native, loader._collect_shard_config(config))
+                backend.return_value = Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER
+                support.return_value = True
+                with envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(False):
+                    unshuffled = loader._collect_shard_config(config)
+                self.assertNotEqual(native, unshuffled)
+                with envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(True):
+                    self.assertNotEqual(
+                        unshuffled, loader._collect_shard_config(config)
+                    )
+                    support.return_value = False
+                    self.assertEqual(unshuffled, loader._collect_shard_config(config))
             group = EngramConfig.from_dict(
                 dict(replication="group_shards", group_size=4, group_store="unused")
             )
