@@ -172,4 +172,7 @@ class Magi2BaseArchConfig(DiTArchConfig):
 @dataclass
 class Magi2BaseConfig(DiTConfig):
     arch_config: Magi2BaseArchConfig = field(default_factory=Magi2BaseArchConfig)
+    npu_projection_prefetch: bool = False
+    npu_striped_prefetch: bool = False
+    npu_shared_expert_overlap: bool = False
     torch_compile_mode: str = "default"

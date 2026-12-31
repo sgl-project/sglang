@@ -1910,7 +1910,6 @@ def _load_base_mx(model, path, shard, description, device):
 
     schemes = {
         "W8A8_MXFP8": "mxfp8",
-        "W4A8_MXFP": "w4a8_mxfp",
         "W4A4_MXFP4": "mxfp4_npu",
     }
     files = _read_weight_map(path)
@@ -2029,6 +2028,8 @@ def _load_npu_blocks(
     quantization,
     hybrid_residency,
     num_threads,
+    *,
+    use_striped_prefetch: bool,
 ):
     t0 = time.perf_counter()
     model.pre_adapter.to_empty(device=device)
@@ -2063,6 +2064,8 @@ def _load_npu_blocks(
             len(permanent_blocks),
             total - len(permanent_blocks),
         )
+    if quantizer is not None:
+        quantizer.configure_w4a4_blocks(list(model.config.moe_layers))
     reader = None
     try:
 
@@ -2130,7 +2133,7 @@ def _load_npu_blocks(
             and broadcast_group is not None
             and hasattr(os, "preadv")
             and envs.SGLANG_MAGI2_CPU_PARALLEL_LOAD
-            and envs.SGLANG_MAGI2_STRIPED_PREFETCH
+            and use_striped_prefetch
         )
         if stage_block and (broadcast_group is None or striped_prefetch):
             reader = ThreadPoolExecutor(max_workers=1)
@@ -2293,7 +2296,8 @@ def load_magi2_base_dit(
         raise ValueError(
             "MAGI-2 Base --quantization and SGLANG_MAGI2_BASE_TIER are exclusive"
         )
-    if quantization is None and envs.SGLANG_MAGI2_EXPERT_MXFP4 != "off":
+    expert_mxfp4 = envs.SGLANG_MAGI2_EXPERT_MXFP4.strip().lower() or "off"
+    if expert_mxfp4 != "off" and quantization != "mxfp8":
         raise ValueError("SGLANG_MAGI2_EXPERT_MXFP4 requires --quantization mxfp8")
     quantizer = None
     if quantization is not None:
@@ -2303,7 +2307,9 @@ def load_magi2_base_dit(
 
         if pack_experts:
             raise ValueError("MAGI-2 NPU quantization cannot use packed CUDA experts")
-        quantizer = Magi2NpuQuantizer(quantization, "Magi2BaseDiT", device)
+        quantizer = Magi2NpuQuantizer(
+            quantization, "Magi2BaseDiT", device, policy=expert_mxfp4
+        )
     path = (
         os.path.join(component_path, "base")
         if os.path.isdir(os.path.join(component_path, "base"))
@@ -2315,7 +2321,7 @@ def load_magi2_base_dit(
     if current_platform.is_npu():
         if resolved_tier is not None and resolved_tier.quantizes_weights:
             raise ValueError(
-                "Use --quantization mxfp8, mxfp4_npu or w4a8_mxfp on Ascend 950 instead of a GPU tier."
+                "Use --quantization mxfp8 or mxfp4_npu on Ascend 950 instead of a GPU tier."
             )
         offline = _load_offline_quant_description(component_path)
         if offline is None and path != component_path:
@@ -2330,9 +2336,7 @@ def load_magi2_base_dit(
         num_heads=arch.moe_num_heads,
         num_experts=arch.moe_num_experts,
     )
-    projection_prefetch = (
-        current_platform.is_npu() and envs.SGLANG_MAGI2_PROJECTION_PREFETCH
-    )
+    projection_prefetch = current_platform.is_npu() and config.npu_projection_prefetch
     if projection_prefetch and (
         quantizer is not None
         or resolved_tier is not None
@@ -2510,6 +2514,7 @@ def load_magi2_base_dit(
             quantization,
             hybrid_residency,
             num_threads,
+            use_striped_prefetch=config.npu_striped_prefetch,
         )
     if resolved_tier is not None and resolved_tier.quantizes_weights:
         # Convert a block before reading the next one, including for host offload.
@@ -3152,10 +3157,10 @@ def _magi2_quantization(server_args: ServerArgs, component_name: str) -> str | N
         return None
     if quantization == "mxfp4":
         quantization = "mxfp4_npu"
-    if quantization not in ("mxfp8", "mxfp4_npu", "w4a8_mxfp"):
+    if quantization not in ("mxfp8", "mxfp4_npu"):
         raise ValueError(
             f"MAGI-2 Base supports --quantization mxfp8 or "
-            f"mxfp4_npu or w4a8_mxfp on Ascend; got {quantization!r}"
+            f"mxfp4_npu on Ascend; got {quantization!r}"
         )
     from sglang.multimodal_gen.runtime.platforms import current_platform
 

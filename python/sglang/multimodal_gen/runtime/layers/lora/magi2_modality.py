@@ -277,6 +277,10 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
     def _w8a16_bypass_modalities(self):
         return self.base_layer._w8a16_bypass_modalities
 
+    @property
+    def _npu_quant_scheme(self):
+        return self.base_layer._npu_quant_scheme
+
     def _can_run_fp8(self, x: torch.Tensor) -> bool:
         return self.base_layer._can_run_fp8(x)
 
