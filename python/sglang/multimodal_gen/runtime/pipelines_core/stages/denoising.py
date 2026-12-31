@@ -1186,7 +1186,8 @@ class DenoisingStage(PipelineStage):
                 )
             return
         self._cache_dit_request_overrides = resolve_cache_dit_request_overrides(
-            batch.sampling_params.cache_dit_params
+            batch.sampling_params.cache_dit_params,
+            transformer=self.transformer if requested else None,
         )
         has_separate_cfg = requested and self._cache_dit_has_separate_cfg(batch)
         desired_key = (
@@ -2806,11 +2807,7 @@ class DenoisingStage(PipelineStage):
                 attention_backend_config=server_args.attention_backend_config,
                 ring_degree=server_args.ring_degree,
             )
-        elif self.attn_backend.get_enum() in [
-            AttentionBackendEnum.BLOCK_SPARSE_ATTN,
-            AttentionBackendEnum.RAIN_FUSION_ATTN,
-            AttentionBackendEnum.ASCEND_SPARSE_ATTN,
-        ]:
+        elif self.attn_backend.get_enum() == AttentionBackendEnum.ASCEND_SPARSE_ATTN:
             sparse_config = server_args.attention_backend_config or {}
             raw_latent_shape = batch.raw_latent_shape
             patch_size = server_args.pipeline_config.dit_config.patch_size
@@ -2824,25 +2821,16 @@ class DenoisingStage(PipelineStage):
                 else:
                     patch_size = (patch_size, patch_size, patch_size)
 
-            if self.attn_backend.get_enum() == AttentionBackendEnum.ASCEND_SPARSE_ATTN:
-                metadata_kwargs = dict(sparse_config)
-                metadata_kwargs.update(
-                    current_timestep=i,
-                    num_steps=None if timesteps is None else len(timesteps),
-                    raw_latent_shape=raw_latent_shape,
-                    patch_size=patch_size,
-                )
-                if metadata_kwargs.get("video_spans") is not None:
-                    metadata_kwargs["raw_latent_shape"] = None
-                attn_metadata = self.attn_metadata_builder.build(**metadata_kwargs)
-            else:
-                attn_metadata = self.attn_metadata_builder.build(
-                    current_timestep=i,
-                    skip_first_steps=sparse_config.get("skip_first_steps", 10),
-                    sparsity=sparse_config.get("sparsity", 0.2),
-                    raw_latent_shape=raw_latent_shape,
-                    patch_size=patch_size,
-                )
+            metadata_kwargs = dict(sparse_config)
+            metadata_kwargs.update(
+                current_timestep=i,
+                num_steps=None if timesteps is None else len(timesteps),
+                raw_latent_shape=raw_latent_shape,
+                patch_size=patch_size,
+            )
+            if metadata_kwargs.get("video_spans") is not None:
+                metadata_kwargs["raw_latent_shape"] = None
+            attn_metadata = self.attn_metadata_builder.build(**metadata_kwargs)
         else:
             # attn_metadata can be None for SDPA attention backend
             return None
@@ -2941,7 +2929,9 @@ class DenoisingStage(PipelineStage):
         dropped = sum(len(runner.entries) for runner in self._bcg_runners.values())
         for runner in self._bcg_runners.values():
             runner.reset(disabled_reason=reason)
-        if dropped:
+        if dropped and reason == "scheduler shutdown":
+            logger.debug("[Diffusion BCG] %s: dropped %d graph(s)", reason, dropped)
+        elif dropped:
             logger.warning(
                 "[Diffusion BCG] %s after capture: dropped %d graph(s); "
                 "requests run eager until restart.",

@@ -704,6 +704,24 @@ def _parse_finite_float(value: str) -> float:
     return number
 
 
+def _convert_to_number(value: str) -> Any:
+    """Convert string to appropriate number type (int or float).
+
+    Args:
+        value: String value to convert
+
+    Returns:
+        Converted number or original string if conversion fails
+    """
+    try:
+        if "." in value or "e" in value.lower():
+            return float(value)
+        else:
+            return int(value)
+    except (ValueError, AttributeError):
+        return value
+
+
 def convert_string_union_value(
     value: str, schema: Any, root_schema: Optional[dict] = None
 ) -> Any:

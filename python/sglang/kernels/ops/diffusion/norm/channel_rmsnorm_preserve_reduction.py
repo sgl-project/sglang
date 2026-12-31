@@ -68,7 +68,6 @@ def _fake_channel_rmsnorm(x, weight, scale, propagate_nan=False):
 def channel_rmsnorm_preserve_reduction(
     x: torch.Tensor, weight: torch.Tensor, scale: float, propagate_nan: bool = False
 ) -> torch.Tensor:
-    assert can_use_channel_rmsnorm(x, weight)
     # Keep F.normalize's input dtype, shape and native reduction dispatch.
     norm = x.float().norm(p=2, dim=1, keepdim=True)
     out = torch.empty_like(x)

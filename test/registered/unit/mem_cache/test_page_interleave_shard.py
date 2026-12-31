@@ -54,6 +54,7 @@ and attention coverage lives in ``test_page_sharded_dsa_attention.py``.
 import ctypes
 import gc
 import math
+import os
 import shutil
 import tempfile
 import threading
@@ -114,7 +115,6 @@ from sglang.srt.mem_cache.page_interleave_pool import (
     PageInterleaveKVPoolMixin,
     PageInterleaveMHATokenToKVPool,
     PageInterleaveMLATokenToKVPool,
-    _multicast_gather_supported,
     _symmetric_scratch_layout,
 )
 from sglang.srt.mem_cache.pool_host import PoolEntry
@@ -234,36 +234,6 @@ class TestPageShardScratchSizing(CustomTestCase):
 
 
 class TestZeroSmScratchLayout(CustomTestCase):
-    @contextmanager
-    def _support(self, *, multicast, same_node):
-        with (
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.is_cuda",
-                return_value=True,
-            ),
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.has_multicast_support",
-                return_value=multicast,
-            ) as has_multicast,
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.in_the_same_node_as",
-                return_value=same_node,
-            ) as in_same_node,
-        ):
-            yield has_multicast, in_same_node
-
-    @staticmethod
-    def _supported(cpu_group=None, **kwargs):
-        return _multicast_gather_supported(
-            **{
-                "memory_saver_enabled": False,
-                "custom_mem_pool": None,
-                "shard_group": SimpleNamespace(cpu_group=cpu_group),
-                "device": torch.device("cuda", 3),
-                **kwargs,
-            }
-        )
-
     def test_slot_tensors_are_window_aligned_and_disjoint(self):
         """Both slots share one symmetric buffer: every tensor must start on
         a 4 KiB boundary and no two tensors may overlap."""
@@ -1905,17 +1875,25 @@ class TestShardedStorageAttach(CustomTestCase):
             pool = pool.host_pool
         controller = object.__new__(HiCacheController)
         controller.mem_pool_host = pool
-        if sidecar:
-            controller.mem_pool_host = SimpleNamespace(
-                entries=[
-                    SimpleNamespace(name=PoolName.KV, host_pool=pool),
-                    SimpleNamespace(name=PoolName.INDEXER, host_pool=object()),
-                ]
-            )
         controller.storage_host_pool = pool
         device_pool_type = MLATokenToKVPool if is_mla else MHATokenToKVPool
         controller.mem_pool_device = object.__new__(device_pool_type)
         controller.mem_pool_device.dtype = pool.dtype
+        if sidecar:
+            anchor = SimpleNamespace(
+                name=PoolName.KV,
+                host_pool=pool,
+                device_pool=controller.mem_pool_device,
+                packed_draft_device_pools=(),
+            )
+            controller.mem_pool_host = SimpleNamespace(
+                layout=layout,
+                entries=[
+                    anchor,
+                    SimpleNamespace(name=PoolName.INDEXER, host_pool=object()),
+                ],
+                anchor_entry=anchor,
+            )
         controller.page_size = PS
         controller.host_memory_mode = host_memory_mode
         controller.enable_storage = False
@@ -1937,6 +1915,7 @@ class TestShardedStorageAttach(CustomTestCase):
         cp_rank=0,
         cp_size=1,
         attn_tp_size=2,
+        file_storage_path=None,
     ):
         parallel = SimpleNamespace(
             tp_rank=cp_rank * attn_tp_size + rank,
@@ -1965,13 +1944,52 @@ class TestShardedStorageAttach(CustomTestCase):
                     hicache_storage_layer_partition=1,
                 ),
             ),
+            unittest.mock.patch.object(
+                cache_controller_module,
+                "get_serving",
+                return_value=SimpleNamespace(file_storage_path=file_storage_path),
+            ),
         ):
             controller.attach_storage_backend(
                 storage_backend=storage_backend,
                 prefetch_threshold=PS,
                 model_name="model",
-                storage_backend_extra_config=dict(extra_config or {}),
+                storage_backend_extra_config=extra_config,
             )
+
+    def test_reattach_uses_the_current_file_storage_path(self):
+        """The launch flag reaches a runtime attach without sticking to the caller's config."""
+        env = "SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR"
+        for backend in ("file", "fast_file"):
+            with (
+                self.subTest(backend=backend),
+                tempfile.TemporaryDirectory() as root,
+                unittest.mock.patch.dict(os.environ),
+            ):
+                os.environ.pop(env, None)
+                controller = self._controller(0, layout="page_first", sharded=False)
+                extra_config = {"tp_lcm_size": 4}
+
+                def attached_path(flag, extra_config):
+                    self._attach(
+                        controller,
+                        storage_backend=backend,
+                        key_scheme="rank-suffix",
+                        extra_config=extra_config,
+                        file_storage_path=f"{root}/{flag}",
+                    )
+                    path = controller.storage_backend.file_path
+                    controller.detach_storage_backend()
+                    return path
+
+                for flag in ("first", "second"):
+                    path = attached_path(flag, extra_config)
+                    self.assertTrue(path.startswith(f"{root}/{flag}"), path)
+                self.assertEqual(extra_config, {"tp_lcm_size": 4})
+
+                explicit = {"file_storage_path": f"{root}/explicit"}
+                path = attached_path("flag", explicit)
+                self.assertTrue(path.startswith(f"{root}/explicit"), path)
 
     def test_attach_rejects_unsupported_storage_before_creating_a_backend(self):
         for backend, mode, layout, key_scheme, error, message in (
@@ -2013,7 +2031,7 @@ class TestShardedStorageAttach(CustomTestCase):
                 "layer_first",
                 "unified",
                 NotImplementedError,
-                "single page_unified KV pool",
+                "requires page_unified KV pools",
             ),
         ):
             with (
@@ -2161,15 +2179,16 @@ class TestShardedStorageAttach(CustomTestCase):
         self._check_owner_rotation(is_mla=False)
 
     def test_attach_rejects_sidecars_before_creating_a_backend(self):
-        for backend in ("file", "mooncake"):
+        for backend, error in (
+            ("file", "Unified file storage does not support sidecar pools"),
+            ("mooncake", "SWA sidecar pools only"),
+        ):
             with (
                 self.subTest(backend=backend),
                 unittest.mock.patch.object(
                     StorageBackendFactory, "create_backend"
                 ) as create_backend,
-                self.assertRaisesRegex(
-                    NotImplementedError, "composite and sidecar pools"
-                ),
+                self.assertRaisesRegex(NotImplementedError, error),
             ):
                 self._attach(self._controller(0, sidecar=True), storage_backend=backend)
             create_backend.assert_not_called()
@@ -2193,7 +2212,7 @@ class TestShardedStorageAttach(CustomTestCase):
                 {"layout": "page_first", "is_mla": False},
                 {},
                 NotImplementedError,
-                "single page_unified KV pool",
+                "requires page_unified KV pools",
             ),
         ):
             with (

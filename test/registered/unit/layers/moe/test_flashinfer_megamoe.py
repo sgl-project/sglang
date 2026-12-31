@@ -24,8 +24,6 @@ def _load_megamoe_module(monkeypatch):
         return lambda fn: fn
 
     fake_modules = {
-        "sglang": types.ModuleType("sglang"),
-        "sglang.srt": types.ModuleType("sglang.srt"),
         "sglang.srt.environ": types.ModuleType("sglang.srt.environ"),
         "sglang.srt.layers": types.ModuleType("sglang.srt.layers"),
         "sglang.srt.layers.moe": types.ModuleType("sglang.srt.layers.moe"),

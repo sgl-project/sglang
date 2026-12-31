@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ascend NPU MiniMax sparse attention backend (BNSD Triton + native AscendC/FIA)."""
+"""Ascend NPU MiniMax sparse attention backend (BNSD Triton + native AscendC)."""
 
 from __future__ import annotations
 
@@ -41,26 +41,29 @@ def _native_attn_enabled() -> bool:
     return envs.SGLANG_MINIMAX_NPU_NATIVE_ATTN.get()
 
 
+def _paged_cache(cache: torch.Tensor, page_size: int) -> torch.Tensor:
+    """View NHD slots, FIA [slots, 1, H, D] or paged KV without copying."""
+    if page_size <= 0:
+        raise ValueError(f"Invalid {page_size=}")
+    if cache.dim() == 4 and cache.shape[1] == page_size:
+        return cache
+    slot_major = cache.dim() == 3 or (cache.dim() == 4 and cache.shape[1] == 1)
+    if not slot_major or cache.shape[0] % page_size:
+        raise ValueError(f"Invalid cache shape {cache.shape} for {page_size=}")
+    return cache.view(cache.shape[0] // page_size, page_size, *cache.shape[-2:])
+
+
 def _kv_cache_to_bnsd(
     k_cache: torch.Tensor, v_cache: torch.Tensor, page_size: int
 ) -> Tuple[torch.Tensor, torch.Tensor, int, int, int]:
-    """Reshape NHD slot-major KV caches to BNSD [pages, page_size, heads, dim].
-
-    Already-paged 4D inputs pass through unchanged.
-    """
-    if k_cache.dim() == 4:
-        num_pages, _, num_kv_heads, head_dim = k_cache.shape
-        return k_cache, v_cache, num_pages, num_kv_heads, head_dim
-    num_pages = k_cache.shape[0] // page_size
-    num_kv_heads = k_cache.shape[1]
-    head_dim = k_cache.shape[2]
-    return (
-        k_cache.view(num_pages, page_size, num_kv_heads, head_dim),
-        v_cache.view(num_pages, page_size, num_kv_heads, head_dim),
-        num_pages,
-        num_kv_heads,
-        head_dim,
-    )
+    k = _paged_cache(k_cache, page_size)
+    v = _paged_cache(v_cache, page_size)
+    if k.shape[0] != v.shape[0] or k.shape[2] != v.shape[2]:
+        raise ValueError(
+            f"K and V caches must match in page count and KV heads, got {k.shape} and {v.shape}"
+        )
+    num_pages, _, num_heads, head_dim = k.shape
+    return k, v, num_pages, num_heads, head_dim
 
 
 def _idx_cache_to_bnsd(
@@ -68,23 +71,11 @@ def _idx_cache_to_bnsd(
     idx_v_cache: Optional[torch.Tensor],
     page_size: int,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], int, int]:
-    """Reshape NHD slot-major index caches to BNSD; already-paged 4D passes through."""
-    if idx_k_cache.dim() == 4:
-        return idx_k_cache, idx_v_cache, idx_k_cache.shape[2], idx_k_cache.shape[3]
-    num_pages = idx_k_cache.shape[0] // page_size
-    idx_kv_heads = idx_k_cache.shape[1]
-    idx_dim = idx_k_cache.shape[2]
-    idx_v_bnsd = (
-        None
-        if idx_v_cache is None
-        else idx_v_cache.view(num_pages, page_size, idx_kv_heads, idx_dim)
-    )
-    return (
-        idx_k_cache.view(num_pages, page_size, idx_kv_heads, idx_dim),
-        idx_v_bnsd,
-        idx_kv_heads,
-        idx_dim,
-    )
+    if idx_v_cache is None:
+        k = _paged_cache(idx_k_cache, page_size)
+        return k, None, k.shape[2], k.shape[3]
+    k, v, _, heads, dim = _kv_cache_to_bnsd(idx_k_cache, idx_v_cache, page_size)
+    return k, v, heads, dim
 
 
 class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
@@ -778,22 +769,13 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             device,
         )
 
-        topk1 = self.topk_blocks + 1
-        fia_block_table_ws = torch.empty(
-            (total_q, topk1), dtype=torch.int32, device=device
-        )
-        fia_actual_kvlen_ws = torch.empty((total_q,), dtype=torch.int32, device=device)
-
         return SimpleNamespace(
             per_query_req=per_query_req,
-            per_query_req_i32=per_query_req.to(torch.int32),
             per_query_seq_lens=per_query_seq_lens,
             max_seqlen=max_seqlen,
             max_blocks=max_blocks,
             block_size_q=block_size_q,
             qblock_mappings=qblock_mappings,
-            fia_block_table_ws=fia_block_table_ws,
-            fia_actual_kvlen_ws=fia_actual_kvlen_ws,
         )
 
     def _forward_npu_triton_prefill(
@@ -905,25 +887,6 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             )
         )
         main_ns = main_num_stages if main_bps == 1 else min(main_num_stages, 1)
-
-        # FIA consumes a per-query block table for a single KV head.
-        fia = getattr(attention, "flash_prefill_bnsd_blockq_sparse_fia", None)
-        if num_kv_heads == 1 and fia is not None:
-            return idx_o, fia(
-                q=q,
-                k_cache_bnsd=k_bnsd,
-                v_cache_bnsd=v_bnsd,
-                topk_idx=topk_idx,
-                seq_lens=per_query_seq_lens,
-                per_query_req=meta.per_query_req_i32,
-                req_to_token=self.req_to_token,
-                block_size=page_size,
-                sm_scale=head_dim**-0.5,
-                num_pages=num_pages,
-                max_num_blocks=max_blocks,
-                block_table_out=meta.fia_block_table_ws,
-                actual_kvlen_out=meta.fia_actual_kvlen_ws,
-            )
 
         return idx_o, attention.flash_decode_bnsd_with_gqa_share_sparse(
             q=q,

@@ -169,8 +169,9 @@ jobs:
               - "test/registered/{unit,e2e}/!(diffusion|multimodal)/**/!(*.md)"
               # An extglob negation also rejects names it prefixes, such as multimodal_gen.
               - "test/registered/{unit,e2e}/multimodal?*/**/!(*.md)"
-              # A VLM test dir file no vlm lane runner serves.
+              # VLM test dir files no vlm lane runner serves.
               - "test/registered/unit/multimodal/test_cuda_vmm_transport.py"
+              - "test/registered/vlm/test_qwen3_vl_large_image.py"
               # rust/Cargo.lock also changes for processor-only edits, so it gates the processor
               # filter; `/**/*` keeps the per-crate glob from matching it.
               - "rust/!(Cargo.lock)"
