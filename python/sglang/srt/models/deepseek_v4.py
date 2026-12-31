@@ -5239,7 +5239,7 @@ def _is_mxfp_checkpoint(config: DeepSeekV4Config) -> bool:
 
 def _v41_vision_a2a_supported() -> bool:
     backend = get_moe_a2a_backend()
-    if backend.is_none():
+    if backend.is_none() or (_is_npu and backend.is_ascend_ops()):
         return True
     if not backend.is_megamoe():
         return False
@@ -5319,12 +5319,25 @@ class DeepseekV4ForCausalLM(
                 raise ValueError(
                     "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
                     "MoE A2A requires MegaMoE (CUDA, or aiter MegaMoEv2 on ROCm "
-                    "without CP)"
+                    "without CP) or NPU ascend_ops"
                 )
 
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
-            self.vision = ViT(args)
-            self.aligner = Aligner(args)
+            if _is_npu:
+                from sglang.srt.hardware_backend.npu.dsv4.vision_tower import (
+                    AscendAligner,
+                    AscendViT,
+                )
+
+                self.vision = AscendViT(args)
+                self.aligner = AscendAligner(args)
+                # Upload RGB groups only when the encoder consumes them.
+                self.defer_mm_feature_move = (
+                    envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get()
+                )
+            else:
+                self.vision = ViT(args)
+                self.aligner = Aligner(args)
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
@@ -5444,9 +5457,16 @@ class DeepseekV4ForCausalLM(
     def pad_input_ids(self, input_ids: array, mm_inputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
-    def get_image_feature(self, items):
+    def get_image_feature(self, items, *, vision_forward=None):
         """Return complete spans for the shared MM cache and chunk scheduler."""
         require_vision_tower(self.vision, type(self).__name__)
+        if self.image_start.device.type == "npu":
+            from sglang.srt.hardware_backend.npu.dsv4.vision_inputs import (
+                encode_image_spans,
+            )
+
+            return encode_image_spans(self, items, vision_forward)
+
         # Attention TP ranks see the same items, so all of them enter the all-gather.
         if (
             self.use_data_parallel
@@ -5616,6 +5636,12 @@ class DeepseekV4ForCausalLM(
         ):
             if input_embeds is not None:
                 raise ValueError("Cannot combine input_embeds and image inputs")
+            if input_ids.device.type == "npu":
+                from sglang.srt.hardware_backend.npu.dsv4.vision_inputs import (
+                    prepare_image_embeddings,
+                )
+
+                return prepare_image_embeddings(self, input_ids, forward_batch)
             input_embeds = self._prepare_mm_embeddings(input_ids, forward_batch)
         if getattr(self, "vision", None) is not None and not (
             forward_batch.forward_mode.is_decode_or_idle()

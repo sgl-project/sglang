@@ -262,6 +262,33 @@ class TestTopKRoutingInputs(CustomTestCase):
         torch.testing.assert_close(output.topk_weights[:2, -1], torch.full((2,), 0.125))
         torch.testing.assert_close(output.topk_weights[2:], torch.zeros((2, 2)))
 
+    def test_vision_bias_selects_experts_but_does_not_change_scores(self):
+        router = self._router()
+        moe = SimpleNamespace(
+            topk=router,
+            layer_id=0,
+            config=SimpleNamespace(image_token_id=129264),
+            gate=SimpleNamespace(
+                e_score_correction_bias=torch.tensor([4.0, 0, 0, 0]),
+                e_score_correction_bias_vl=torch.tensor([0.0, 4, 0, 0]),
+            ),
+        )
+        logits = torch.tensor([[-2.0, -1.0, 1.0, 0.0]]).repeat(2, 1)
+        ids = torch.tensor([7, 129264])
+        with (
+            patch("sglang.srt.multimodal.dsv41.vl_routing.is_cuda", return_value=False),
+            patch.object(router, "routing_inputs", return_value=(None, None)),
+        ):
+            out = vision_topk(moe, logits, ids)
+            with self.assertRaisesRegex(ValueError, "one model token ID"):
+                vision_topk(moe, logits, ids[:1])
+        expected = torch.tensor([[0, 2], [1, 2]])
+        self.assertEqual(out.topk_ids.tolist(), expected.tolist())
+        scores = torch.nn.functional.softplus(logits).sqrt().gather(1, expected)
+        torch.testing.assert_close(
+            out.topk_weights, scores / scores.sum(1, keepdim=True)
+        )
+
     def test_draft_without_input_ids_retains_prepared_live_width(self):
         """Deferred draft IDs must not turn a live draft's padding bound into zero."""
         batch = _batch(0)
