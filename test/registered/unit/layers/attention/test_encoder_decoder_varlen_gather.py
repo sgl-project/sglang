@@ -224,5 +224,135 @@ class TestEncoderDecoderForward(unittest.TestCase):
         )
 
 
+def _xpu_backend(
+    *, num_attention_heads, head_dim=64, layer_router=None, tp_size=1, attn_tp_size=1
+):
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            is_encoder_decoder=False,
+            has_attention_sinks=False,
+            hf_text_config=SimpleNamespace(num_attention_heads=num_attention_heads),
+            attention_arch=xpu_backend.AttentionArch.MHA,
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+        ),
+        sliding_window_size=None,
+        device="cpu",
+        req_to_token_pool=SimpleNamespace(
+            req_to_token=torch.zeros(1, 256, dtype=torch.int32), row_width=256
+        ),
+        token_to_kv_pool=SimpleNamespace(
+            layer_router=layer_router or SimpleNamespace(routes_to=lambda kind: False)
+        ),
+        runner_ids=None,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_dtype_str="auto",
+        page_size=128,
+        is_hybrid_swa=False,
+        is_draft_worker=False,
+    )
+    parallel = SimpleNamespace(
+        tp_size=tp_size, attn_tp_size=attn_tp_size, attn_dcp_size=1, attn_dcp_rank=0
+    )
+    with (
+        patch.object(xpu_backend, "get_parallel", return_value=parallel),
+        patch.object(
+            xpu_backend,
+            "get_spec",
+            return_value=SimpleNamespace(
+                speculative_eagle_topk=None, speculative_num_draft_tokens=None
+            ),
+        ),
+        patch.object(
+            xpu_backend,
+            "get_exec",
+            return_value=SimpleNamespace(
+                deterministic=SimpleNamespace(enable_deterministic_inference=False),
+                kernel=SimpleNamespace(enable_xpu_monokernel=False),
+            ),
+        ),
+    ):
+        return XPUAttentionBackend(runner)
+
+
+class TestXpuBackendAttentionTpHeads(unittest.TestCase):
+    def test_local_heads_follow_attention_tp_width(self):
+        for tp_size, attn_tp_size, expected in ((4, 1, 14), (2, 2, 7)):
+            with self.subTest(tp_size=tp_size, attn_tp_size=attn_tp_size):
+                backend = _xpu_backend(
+                    num_attention_heads=14, tp_size=tp_size, attn_tp_size=attn_tp_size
+                )
+                self.assertEqual(backend.num_local_heads, expected)
+
+
+class TestXpuBackendSinkDtype(unittest.TestCase):
+    H, HK, D, PAGE = 4, 2, 64, 128
+
+    def _backend(self):
+        cache = torch.zeros(self.PAGE, self.HK, self.D)
+        backend = _xpu_backend(
+            num_attention_heads=self.H,
+            head_dim=self.D,
+            layer_router=SimpleNamespace(
+                routes_to=lambda kind: False,
+                read=lambda layer_id: SimpleNamespace(kv=lambda: (cache, cache)),
+            ),
+        )
+        backend.forward_metadata = SimpleNamespace(
+            local_attn_metadata=None,
+            page_table=torch.zeros(1, 1, dtype=torch.int32),
+            swa_page_table=None,
+            cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+            cache_seqlens_int32=torch.tensor([8], dtype=torch.int32),
+            max_seq_len_q=1,
+            max_seq_len_k=8,
+        )
+        return backend
+
+    def _layer(self):
+        return SimpleNamespace(
+            layer_id=0,
+            is_cross_attention=False,
+            attn_type=xpu_backend.AttentionType.DECODER,
+            sliding_window_size=None,
+            use_irope=False,
+            tp_q_head_num=self.H,
+            tp_k_head_num=self.HK,
+            tp_v_head_num=self.HK,
+            head_dim=self.D,
+            v_head_dim=self.D,
+            scaling=self.D**-0.5,
+            logit_cap=0.0,
+            k_scale=None,
+            v_scale=None,
+        )
+
+    def _kernel_sinks(self, forward, q_dtype, sinks):
+        forward_batch = SimpleNamespace(
+            batch_size=1,
+            encoder_lens=None,
+            spec_info=None,
+            forward_mode=SimpleNamespace(is_target_verify=lambda: False),
+            _attn_output=None,
+        )
+        q = torch.randn(1, self.H * self.D).to(q_dtype)
+        kernel = MagicMock(return_value=torch.zeros(1, self.H, self.D, dtype=q_dtype))
+        with patch.object(xpu_backend, "flash_attn_with_kvcache", kernel):
+            getattr(self._backend(), forward)(
+                q, None, None, self._layer(), forward_batch, sinks=sinks
+            )
+        kernel.assert_called_once()
+        return kernel.call_args.kwargs["sinks"]
+
+    def test_sinks_reach_the_kernel_in_the_query_dtype(self):
+        sinks = torch.tensor([0.1, -1.7, 2.3, 5.9]).to(torch.bfloat16)
+        for forward in ("forward_extend", "forward_decode"):
+            with self.subTest(forward=forward):
+                passed = self._kernel_sinks(forward, torch.float16, sinks)
+                self.assertEqual(passed.dtype, torch.float16)
+                self.assertTrue(torch.equal(passed, sinks.to(torch.float16)))
+                self.assertIs(self._kernel_sinks(forward, torch.bfloat16, sinks), sinks)
+
+
 if __name__ == "__main__":
     unittest.main()

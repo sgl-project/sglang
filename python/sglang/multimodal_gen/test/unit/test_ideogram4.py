@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -33,6 +33,7 @@ from sglang.multimodal_gen.configs.sample.ideogram import (
     Ideogram4SamplingParams,
 )
 from sglang.multimodal_gen.registry import _get_config_info, get_model_info
+from sglang.multimodal_gen.runtime import server_args as server_args_module
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType, get_module_role
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
@@ -219,6 +220,97 @@ def _fake_server_args(cfg=None):
 
 def _fake_ideogram_pipeline(transformer, unconditional_transformer):
     return FakeIdeogramPipeline(transformer, unconditional_transformer)
+
+
+def _minimal_sdpa_server_args():
+    return SimpleNamespace(
+        attention_backend="torch_sdpa",
+        comfyui_mode=False,
+        kv_gather_degree=1,
+        sp_split_auto=False,
+    )
+
+
+@contextmanager
+def _global_server_args(args=None):
+    prev_args = server_args_module._global_server_args
+    try:
+        set_global_server_args(_fake_server_args() if args is None else args)
+        yield
+    finally:
+        set_global_server_args(prev_args)
+
+
+def _build_meta_ideogram_dit(
+    config=None,
+    *,
+    quant_config=None,
+    tp_group=None,
+    fp8_tp: bool = False,
+    device_capability: DeviceCapability | None = None,
+    server_args=None,
+):
+    with ExitStack() as stack:
+        stack.enter_context(
+            _global_server_args(
+                _minimal_sdpa_server_args() if server_args is None else server_args
+            )
+        )
+        stack.enter_context(
+            patch(
+                "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
+                return_value=1,
+            )
+        )
+        if device_capability is not None:
+            stack.enter_context(
+                patch(
+                    "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config.current_platform.get_device_capability",
+                    return_value=device_capability,
+                )
+            )
+        if tp_group is not None:
+            stack.enter_context(
+                patch(
+                    "sglang.multimodal_gen.runtime.models.dits.ideogram.model_parallel_is_initialized",
+                    return_value=True,
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "sglang.multimodal_gen.runtime.models.dits.ideogram.get_tp_world_size",
+                    return_value=tp_group.world_size,
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "sglang.multimodal_gen.runtime.layers.linear.get_tp_group",
+                    return_value=tp_group,
+                )
+            )
+            if fp8_tp:
+                stack.enter_context(
+                    patch(
+                        "sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8.get_tp_group",
+                        return_value=tp_group,
+                    )
+                )
+        stack.enter_context(torch.device("meta"))
+        kwargs = {} if quant_config is None else {"quant_config": quant_config}
+        return Ideogram4Transformer2DModel(config or Ideogram4DiTConfig(), {}, **kwargs)
+
+
+def _apply_weight_updates(cpu_weights, weights, *, batch_sizes=None):
+    if batch_sizes is not None:
+        batch_sizes.append(len(weights))
+    updated = set()
+    for name, tensor in weights.items():
+        if name in cpu_weights:
+            assert cpu_weights[name].shape == tensor.shape
+            assert cpu_weights[name].dtype == tensor.dtype
+            cpu_weights[name].copy_(tensor)
+            updated.add(name)
+    return updated
 
 
 class TestIdeogram4(unittest.TestCase):
@@ -534,18 +626,7 @@ class TestIdeogram4(unittest.TestCase):
         torch.testing.assert_close(sin.float(), ref_sin)
 
     def test_usp_attention_key_mask_matches_segment_mask_for_valid_tokens(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(
-                SimpleNamespace(
-                    attention_backend="torch_sdpa",
-                    comfyui_mode=False,
-                    kv_gather_degree=1,
-                    sp_split_auto=False,
-                )
-            )
+        with _global_server_args(_minimal_sdpa_server_args()):
             torch.manual_seed(0)
             batch_size, seq_len, num_heads, head_dim = 2, 5, 2, 8
             q = torch.randn(batch_size, seq_len, num_heads, head_dim)
@@ -598,8 +679,6 @@ class TestIdeogram4(unittest.TestCase):
 
             valid = segment_ids > 0
             torch.testing.assert_close(actual[valid], expected[valid])
-        finally:
-            set_global_server_args(prev_args)
 
     def test_ideogram_preset_guidance_order(self):
         turbo = IDEOGRAM4_PRESETS["V4_TURBO_12"]
@@ -736,11 +815,7 @@ class TestIdeogram4(unittest.TestCase):
         )
 
     def test_ideogram_denoiser_does_not_request_dtype_cast(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(_fake_server_args())
+        with _global_server_args():
             transformer = FakeIdeogramTransformer()
             unconditional_transformer = FakeIdeogramTransformer()
             stage = Ideogram4DenoisingStage(
@@ -751,8 +826,6 @@ class TestIdeogram4(unittest.TestCase):
                 ),
             )
             uses = stage.component_uses(_fake_server_args(), "stage")
-        finally:
-            set_global_server_args(prev_args)
         self.assertEqual(
             [use.component_name for use in uses],
             [
@@ -763,11 +836,7 @@ class TestIdeogram4(unittest.TestCase):
         self.assertTrue(all(use.target_dtype is None for use in uses))
 
     def test_ideogram_distilled_denoiser_uses_one_transformer(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(_fake_server_args())
+        with _global_server_args():
             transformer = FakeIdeogramTransformer()
             stage = Ideogram4DenoisingStage(
                 transformer=transformer,
@@ -775,18 +844,12 @@ class TestIdeogram4(unittest.TestCase):
                 pipeline=_fake_ideogram_pipeline(transformer, None),
             )
             uses = stage.component_uses(_fake_server_args(), "stage")
-        finally:
-            set_global_server_args(prev_args)
 
         self.assertEqual([use.component_name for use in uses], ["transformer"])
         self.assertIsNone(stage._dual_transformer_execution_mode())
 
     def test_ideogram_stages_inherit_common_stage_bases(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(_fake_server_args())
+        with _global_server_args():
             text_stage = Ideogram4TextEncodingStage(
                 text_encoder=None, tokenizer=DummyTokenizer()
             )
@@ -794,24 +857,16 @@ class TestIdeogram4(unittest.TestCase):
                 transformer=FakeIdeogramTransformer(),
                 unconditional_transformer=FakeIdeogramTransformer(),
             )
-        finally:
-            set_global_server_args(prev_args)
         self.assertIsInstance(text_stage, TextEncodingStage)
         self.assertIsInstance(denoising_stage, DenoisingStage)
 
     def test_ideogram_text_encoding_dedup_fingerprint_and_extra_copy(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
         cfg = Ideogram4PipelineConfig()
         args = _fake_server_args(cfg)
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(args)
+        with _global_server_args(args):
             stage = Ideogram4TextEncodingStage(
                 text_encoder=None, tokenizer=DummyTokenizer()
             )
-        finally:
-            set_global_server_args(prev_args)
         base = Req(
             sampling_params=Ideogram4SamplingParams(
                 prompt="11 12",
@@ -889,17 +944,11 @@ class TestIdeogram4(unittest.TestCase):
         )
 
     def test_ideogram_text_encoding_verifies_custom_outputs(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
         args = _fake_server_args()
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(args)
+        with _global_server_args(args):
             stage = Ideogram4TextEncodingStage(
                 text_encoder=None, tokenizer=DummyTokenizer()
             )
-        finally:
-            set_global_server_args(prev_args)
 
         batch = Req(
             sampling_params=Ideogram4SamplingParams(
@@ -921,13 +970,9 @@ class TestIdeogram4(unittest.TestCase):
         self.assertTrue(stage.verify_output(batch, args).is_valid())
 
     def test_ideogram_denoising_component_names_from_pipeline_modules(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
         transformer = FakeIdeogramTransformer()
         unconditional_transformer = FakeIdeogramTransformer()
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(_fake_server_args())
+        with _global_server_args():
             stage = Ideogram4DenoisingStage(
                 transformer=transformer,
                 unconditional_transformer=unconditional_transformer,
@@ -936,8 +981,6 @@ class TestIdeogram4(unittest.TestCase):
                 ),
             )
             uses = stage.component_uses(_fake_server_args(), "stage")
-        finally:
-            set_global_server_args(prev_args)
 
         self.assertEqual(
             [use.component_name for use in uses],
@@ -945,8 +988,6 @@ class TestIdeogram4(unittest.TestCase):
         )
 
     def test_ideogram_attention_backend_is_declared_by_runtime_model(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
         config = Ideogram4DiTConfig()
         self.assertEqual(
             Ideogram4Transformer2DModel._supported_attention_backends,
@@ -956,17 +997,7 @@ class TestIdeogram4(unittest.TestCase):
                 AttentionBackendEnum.AMX_ATTN,
             },
         )
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(_fake_server_args())
-            with patch(
-                "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
-                return_value=1,
-            ):
-                with torch.device("meta"):
-                    model = Ideogram4Transformer2DModel(config, {})
-        finally:
-            set_global_server_args(prev_args)
+        model = _build_meta_ideogram_dit(config, server_args=_fake_server_args())
 
         self.assertEqual(
             model.supported_attention_backends,
@@ -978,26 +1009,7 @@ class TestIdeogram4(unittest.TestCase):
         )
 
     def test_ideogram_dit_meta_state_dict_matches_checkpoint_shapes(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(
-                SimpleNamespace(
-                    attention_backend="torch_sdpa",
-                    comfyui_mode=False,
-                    kv_gather_degree=1,
-                    sp_split_auto=False,
-                )
-            )
-            with patch(
-                "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
-                return_value=1,
-            ):
-                with torch.device("meta"):
-                    model = Ideogram4Transformer2DModel(Ideogram4DiTConfig(), {})
-        finally:
-            set_global_server_args(prev_args)
+        model = _build_meta_ideogram_dit(Ideogram4DiTConfig())
         state = model.state_dict()
         self.assertEqual(len(state), 669)
         self.assertEqual(tuple(state["input_proj.weight"].shape), (4608, 128))
@@ -1008,28 +1020,7 @@ class TestIdeogram4(unittest.TestCase):
         self.assertEqual(state["layers.0.attention.qkv.weight"].dtype, FP8_WEIGHT_DTYPE)
 
     def test_distilled_ideogram_dit_uses_unquantized_linears(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(
-                SimpleNamespace(
-                    attention_backend="torch_sdpa",
-                    comfyui_mode=False,
-                    kv_gather_degree=1,
-                    sp_split_auto=False,
-                )
-            )
-            with patch(
-                "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
-                return_value=1,
-            ):
-                with torch.device("meta"):
-                    model = Ideogram4Transformer2DModel(
-                        Ideogram4DistilledDiTConfig(), {}
-                    )
-        finally:
-            set_global_server_args(prev_args)
+        model = _build_meta_ideogram_dit(Ideogram4DistilledDiTConfig())
 
         self.assertIsInstance(model.input_proj.quant_method, UnquantizedLinearMethod)
         self.assertIsInstance(
@@ -1060,43 +1051,10 @@ class TestIdeogram4(unittest.TestCase):
         torch.testing.assert_close(mapped["layers.0.attention.o.weight"], weights[3][1])
 
     def test_distilled_ideogram_dit_uses_tp_unquantized_linears(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
         fake_tp_group = SimpleNamespace(world_size=2, rank_in_group=1)
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(
-                SimpleNamespace(
-                    attention_backend="torch_sdpa",
-                    comfyui_mode=False,
-                    kv_gather_degree=1,
-                    sp_split_auto=False,
-                )
-            )
-            with (
-                patch(
-                    "sglang.multimodal_gen.runtime.models.dits.ideogram.model_parallel_is_initialized",
-                    return_value=True,
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.models.dits.ideogram.get_tp_world_size",
-                    return_value=2,
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.layers.linear.get_tp_group",
-                    return_value=fake_tp_group,
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
-                    return_value=1,
-                ),
-            ):
-                with torch.device("meta"):
-                    model = Ideogram4Transformer2DModel(
-                        Ideogram4DistilledDiTConfig(), {}
-                    )
-        finally:
-            set_global_server_args(prev_args)
+        model = _build_meta_ideogram_dit(
+            Ideogram4DistilledDiTConfig(), tp_group=fake_tp_group
+        )
 
         self.assertIsInstance(model.input_proj, Ideogram4ColumnParallelLinear)
         self.assertIsInstance(
@@ -1111,45 +1069,10 @@ class TestIdeogram4(unittest.TestCase):
         self.assertEqual(tuple(model.layers[0].attention.o.weight.shape), (4608, 2304))
 
     def test_ideogram_dit_uses_tp_fp8_linears_when_tp_is_initialized(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
         fake_tp_group = SimpleNamespace(world_size=2, rank_in_group=1)
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(
-                SimpleNamespace(
-                    attention_backend="torch_sdpa",
-                    comfyui_mode=False,
-                    kv_gather_degree=1,
-                    sp_split_auto=False,
-                )
-            )
-            with (
-                patch(
-                    "sglang.multimodal_gen.runtime.models.dits.ideogram.model_parallel_is_initialized",
-                    return_value=True,
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.models.dits.ideogram.get_tp_world_size",
-                    return_value=2,
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.layers.linear.get_tp_group",
-                    return_value=fake_tp_group,
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8.get_tp_group",
-                    return_value=fake_tp_group,
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
-                    return_value=1,
-                ),
-            ):
-                with torch.device("meta"):
-                    model = Ideogram4Transformer2DModel(Ideogram4DiTConfig(), {})
-        finally:
-            set_global_server_args(prev_args)
+        model = _build_meta_ideogram_dit(
+            Ideogram4DiTConfig(), tp_group=fake_tp_group, fp8_tp=True
+        )
 
         self.assertIsInstance(model.input_proj, WeightOnlyFP8ColumnParallelLinear)
         self.assertEqual(tuple(model.input_proj.weight.shape), (2304, 128))
@@ -1158,8 +1081,6 @@ class TestIdeogram4(unittest.TestCase):
         )
 
     def test_ideogram_dit_nvfp4_quant_config_uses_native_fp4_linears(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
         quant_config = ModelOptFp4Config(
             is_checkpoint_nvfp4_serialized=True,
             group_size=16,
@@ -1172,34 +1093,11 @@ class TestIdeogram4(unittest.TestCase):
                 "final_layer.*",
             ],
         )
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(
-                SimpleNamespace(
-                    attention_backend="torch_sdpa",
-                    comfyui_mode=False,
-                    kv_gather_degree=1,
-                    sp_split_auto=False,
-                )
-            )
-            with (
-                patch(
-                    "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config.current_platform.get_device_capability",
-                    return_value=DeviceCapability(10, 0),
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
-                    return_value=1,
-                ),
-            ):
-                with torch.device("meta"):
-                    model = Ideogram4Transformer2DModel(
-                        Ideogram4DiTConfig(),
-                        {},
-                        quant_config=quant_config,
-                    )
-        finally:
-            set_global_server_args(prev_args)
+        model = _build_meta_ideogram_dit(
+            Ideogram4DiTConfig(),
+            quant_config=quant_config,
+            device_capability=DeviceCapability(10, 0),
+        )
 
         self.assertEqual(model.layers[0].attention.qkv.prefix, "layers.0.attention.qkv")
         self.assertIsInstance(
@@ -1232,53 +1130,17 @@ class TestIdeogram4(unittest.TestCase):
         )
 
     def test_ideogram_dit_tp_nvfp4_uses_megatron_parallel_quant_linears(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
         fake_tp_group = SimpleNamespace(world_size=2, rank_in_group=1)
         quant_config = ModelOptFp4Config(
             is_checkpoint_nvfp4_serialized=True,
             group_size=16,
         )
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(
-                SimpleNamespace(
-                    attention_backend="torch_sdpa",
-                    comfyui_mode=False,
-                    kv_gather_degree=1,
-                    sp_split_auto=False,
-                )
-            )
-            with (
-                patch(
-                    "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config.current_platform.get_device_capability",
-                    return_value=DeviceCapability(10, 0),
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.models.dits.ideogram.model_parallel_is_initialized",
-                    return_value=True,
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.models.dits.ideogram.get_tp_world_size",
-                    return_value=2,
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.layers.linear.get_tp_group",
-                    return_value=fake_tp_group,
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
-                    return_value=1,
-                ),
-            ):
-                with torch.device("meta"):
-                    model = Ideogram4Transformer2DModel(
-                        Ideogram4DiTConfig(),
-                        {},
-                        quant_config=quant_config,
-                    )
-        finally:
-            set_global_server_args(prev_args)
+        model = _build_meta_ideogram_dit(
+            Ideogram4DiTConfig(),
+            quant_config=quant_config,
+            tp_group=fake_tp_group,
+            device_capability=DeviceCapability(10, 0),
+        )
 
         self.assertFalse(model.layers[0].attention.qkv.gather_output)
         self.assertEqual(
@@ -1483,14 +1345,10 @@ class TestIdeogram4(unittest.TestCase):
         self.assertTrue(text_model.call_args.kwargs["replicate_projections"])
 
     def test_denoise_and_decode_shape_check(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
         cfg = Ideogram4PipelineConfig()
         args = _fake_server_args(cfg)
         device = get_local_torch_device()
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(args)
+        with _global_server_args(args):
             transformer = FakeIdeogramTransformer()
             unconditional_transformer = FakeIdeogramTransformer()
             denoise_stage = Ideogram4DenoisingStage(
@@ -1529,20 +1387,14 @@ class TestIdeogram4(unittest.TestCase):
             denoised = denoise_stage.forward(batch, args)
             self.assertEqual(tuple(denoised.latents.shape), (1, 1, 128))
             decoded = decode_stage.forward(denoised, args)
-        finally:
-            set_global_server_args(prev_args)
 
         self.assertEqual(tuple(decoded.output.shape), (1, 3, 2, 2))
 
     def test_ideogram_bcg_padded_positive_output_is_cropped(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
         cfg = Ideogram4PipelineConfig()
         args = _fake_server_args(cfg)
         device = get_local_torch_device()
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(args)
+        with _global_server_args(args):
             transformer = FakeIdeogramTransformer()
             unconditional_transformer = FakeIdeogramTransformer()
             stage = Ideogram4DenoisingStage(
@@ -1662,8 +1514,6 @@ class TestIdeogram4(unittest.TestCase):
                         stage._run_denoising_step(ctx, step, batch, args)
                     self.assertEqual(run.call_count, 1)
                     self.assertIs(run.call_args.args[0], transformer)
-        finally:
-            set_global_server_args(prev_args)
 
         self.assertEqual(tuple(ctx.latents.shape), (1, 2, 128))
         self.assertTrue(
@@ -1671,20 +1521,13 @@ class TestIdeogram4(unittest.TestCase):
         )
 
     def test_text_input_builder_matches_official_layout(self):
-        prev_args = None
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
-        prev_args = server_args_module._global_server_args
-        try:
-            cfg = Ideogram4PipelineConfig()
-            args = SimpleNamespace(pipeline_config=cfg, comfyui_mode=False)
-            set_global_server_args(args)
+        cfg = Ideogram4PipelineConfig()
+        args = SimpleNamespace(pipeline_config=cfg, comfyui_mode=False)
+        with _global_server_args(args):
             stage = Ideogram4TextEncodingStage(
                 text_encoder=None, tokenizer=DummyTokenizer()
             )
             inputs = stage._build_inputs(["11 12 13", "21"], 256, 256, args)
-        finally:
-            set_global_server_args(prev_args)
 
         self.assertEqual(inputs["grid_h"], 16)
         self.assertEqual(inputs["grid_w"], 16)
@@ -1701,20 +1544,14 @@ class TestIdeogram4(unittest.TestCase):
         self.assertEqual(inputs["position_ids"][0, 3, 0].item(), IMAGE_POSITION_OFFSET)
 
     def test_text_input_builder_rejects_unsupported_resolution(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
-
-        prev_args = server_args_module._global_server_args
-        try:
-            cfg = Ideogram4PipelineConfig()
-            args = SimpleNamespace(pipeline_config=cfg, comfyui_mode=False)
-            set_global_server_args(args)
+        cfg = Ideogram4PipelineConfig()
+        args = SimpleNamespace(pipeline_config=cfg, comfyui_mode=False)
+        with _global_server_args(args):
             stage = Ideogram4TextEncodingStage(
                 text_encoder=None, tokenizer=DummyTokenizer()
             )
             with self.assertRaisesRegex(ValueError, "between 256 and 2048"):
                 stage._build_inputs(["11"], 128, 256, args)
-        finally:
-            set_global_server_args(prev_args)
 
 
 class TestIdeogram4RequestSizeAlignment(unittest.TestCase):
@@ -1740,7 +1577,6 @@ class TestIdeogram4RequestSizeAlignment(unittest.TestCase):
         )
 
     def test_http_size_aligns_to_the_patch_grid(self):
-        import sglang.multimodal_gen.runtime.server_args as server_args_module
         from sglang.multimodal_gen.configs.sample.sampling_params import (
             SamplingParams,
         )
@@ -1758,9 +1594,7 @@ class TestIdeogram4RequestSizeAlignment(unittest.TestCase):
             ({"size": "1024x1024"}, (1024, 1024)),
         ]
         args = self._server_args()
-        prev_args = server_args_module._global_server_args
-        try:
-            set_global_server_args(args)
+        with _global_server_args(args):
             stage = Ideogram4TextEncodingStage(
                 text_encoder=None, tokenizer=DummyTokenizer()
             )
@@ -1785,8 +1619,6 @@ class TestIdeogram4RequestSizeAlignment(unittest.TestCase):
                         )
                     self.assertEqual((sampling.width, sampling.height), expected)
                     stage._build_inputs(["11"], sampling.height, sampling.width, args)
-        finally:
-            set_global_server_args(prev_args)
 
     def test_warmup_resolution_aligns_to_the_patch_grid(self):
         from sglang.multimodal_gen.runtime.warmup.request_builder import (
@@ -1919,22 +1751,12 @@ def test_ideogram_text_encoder_runs_weight_only_fp8_projections():
         max_position_embeddings=64,
         pad_token_id=0,
     )
-    import sglang.multimodal_gen.runtime.server_args as server_args_module
-
-    prev_args = server_args_module._global_server_args
-    try:
-        set_global_server_args(
-            SimpleNamespace(
-                attention_backend="torch_sdpa",
-                comfyui_mode=False,
-                kv_gather_degree=1,
-                sp_split_auto=False,
-            )
-        )
-        with patch.dict(os.environ, {W8A8_FP8_GEMM_ENV: "1"}), torch.device("meta"):
-            encoder = IdeogramQwen3VLTextEncoder(config)
-    finally:
-        set_global_server_args(prev_args)
+    with (
+        _global_server_args(_minimal_sdpa_server_args()),
+        patch.dict(os.environ, {W8A8_FP8_GEMM_ENV: "1"}),
+        torch.device("meta"),
+    ):
+        encoder = IdeogramQwen3VLTextEncoder(config)
 
     layer = encoder.language_model.layers[0]
     for fused, names in (
@@ -2009,22 +1831,14 @@ def _tp2_rank1_ideogram_fp8_encoder(*, offloaded: bool = False, compute_dtype=No
     for param in encoder.parameters():
         param.data = torch.empty((1,), dtype=param.dtype)
 
-    def update_cpu_weights(weights):
-        updated = set()
-        for name, tensor in weights.items():
-            if name in cpu_weights:
-                assert cpu_weights[name].shape == tensor.shape
-                assert cpu_weights[name].dtype == tensor.dtype
-                cpu_weights[name].copy_(tensor)
-                updated.add(name)
-        return updated
-
     encoder.layerwise_offload_managers = [
         SimpleNamespace(
             enabled=True,
             get_cpu_weight=cpu_weights.get,
             cpu_weight_is_writable=lambda name: True,
-            update_cpu_weights=update_cpu_weights,
+            update_cpu_weights=lambda weights: _apply_weight_updates(
+                cpu_weights, weights
+            ),
         )
     ]
     return encoder, cpu_weights
@@ -2825,21 +2639,13 @@ def test_offloaded_fp8_skips_promotion_and_syncs_promoted_live_weights():
     _simulate_fp8_promotion(o_proj)
     orig_o_param, orig_o_ptr = o_proj.weight, o_proj.weight.data_ptr()
 
-    def update_cpu_weights(weights):
-        updated = set()
-        for name, tensor in weights.items():
-            if name in cpu_weights:
-                assert cpu_weights[name].shape == tensor.shape
-                assert cpu_weights[name].dtype == tensor.dtype
-                cpu_weights[name].copy_(tensor)
-                updated.add(name)
-        return updated
-
     dit.layerwise_offload_managers = [
         SimpleNamespace(
             enabled=True,
             get_cpu_weight=cpu_weights.get,
-            update_cpu_weights=update_cpu_weights,
+            update_cpu_weights=lambda weights: _apply_weight_updates(
+                cpu_weights, weights
+            ),
         )
     ]
     full_new = _dit_fp8_weights(6, full_width=True)
@@ -2951,23 +2757,13 @@ def test_offloaded_dit_validates_slices_bias_and_streams_single_shards():
             param.data = torch.empty((1,), dtype=param.dtype)
 
     batch_sizes: list[int] = []
-
-    def update_cpu_weights(weights):
-        batch_sizes.append(len(weights))
-        updated = set()
-        for name, tensor in weights.items():
-            if name in cpu_weights:
-                assert cpu_weights[name].shape == tensor.shape
-                assert cpu_weights[name].dtype == tensor.dtype
-                cpu_weights[name].copy_(tensor)
-                updated.add(name)
-        return updated
-
     dit.layerwise_offload_managers = [
         SimpleNamespace(
             enabled=True,
             get_cpu_weight=cpu_weights.get,
-            update_cpu_weights=update_cpu_weights,
+            update_cpu_weights=lambda weights: _apply_weight_updates(
+                cpu_weights, weights, batch_sizes=batch_sizes
+            ),
         )
     ]
 

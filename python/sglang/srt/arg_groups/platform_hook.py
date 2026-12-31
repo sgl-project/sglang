@@ -60,16 +60,12 @@ def handle_mlu_backends(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device != "mlu":
         return
+    if cfg.elastic_ep_backend is not None:
+        raise NotImplementedError("MLU elastic EP is not supported yet.")
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
-    dsa_config = None
     if is_deepseek_dsa(model_config_of(server_args).hf_config):
         import torch
-
-        if cfg.speculative_algorithm is not None:
-            raise NotImplementedError(
-                "MLU DSA does not support speculative decoding yet."
-            )
 
         if model_config_of(server_args).dtype != torch.bfloat16:
             raise NotImplementedError("MLU DSA requires BF16 model dtype.")
@@ -111,7 +107,7 @@ def handle_mlu_backends(server_args: Any):
         if isinstance(dsa_config, Dots3Config):
             raise NotImplementedError("MLU does not support Dots3 with DSA and SWA.")
     handle_mlu_speculative_defaults(server_args)
-    handle_mlu_graph_defaults(server_args, dsa_config=dsa_config)
+    handle_mlu_graph_defaults(server_args)
     if cfg.quantization is not None:
         raise NotImplementedError(
             "MLU inference currently requires unquantized weights."
@@ -130,22 +126,27 @@ def handle_mlu_backends(server_args: Any):
     )
 
 
-def handle_mlu_graph_defaults(server_args: Any, *, dsa_config=None) -> None:
+def handle_mlu_graph_defaults(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     if cfg.speculative_algorithm is None:
-        _apply_mlu_graph_compatibility(server_args, dsa_config=dsa_config)
+        _apply_mlu_graph_compatibility(server_args)
         return
 
-    # Speculative prefill stays eager. Triton also requires eager decode.
-    use_triton = attention_backends_of(cfg) == ("triton", "triton")
+    # Triton requires eager prefill and decode.
+    use_triton = (
+        attention_backends_of(cfg) == ("triton", "triton")
+        or cfg.speculative_draft_attention_backend == "triton"
+    )
+    if not use_triton:
+        return
     graph_config = cfg.cuda_graph_config
-    for phase in Phase.ALL if use_triton else (Phase.PREFILL,):
+    for phase in Phase.ALL:
         graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
     if graph_config != cfg.cuda_graph_config:
         declare_resolution(
             server_args, "handle_mlu_graph_defaults", cuda_graph_config=graph_config
         )
-    if use_triton and not cfg.disable_cuda_graph:
+    if not cfg.disable_cuda_graph:
         declare_resolution(
             server_args, "handle_mlu_graph_defaults", disable_cuda_graph=True
         )
@@ -162,7 +163,7 @@ def handle_mlu_graph_backend_compatibility(server_args: Any) -> None:
     _apply_mlu_graph_compatibility(server_args)
 
 
-def _apply_mlu_graph_compatibility(server_args: Any, *, dsa_config=None) -> None:
+def _apply_mlu_graph_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     graph_config = cfg.cuda_graph_config
     if (
@@ -201,28 +202,12 @@ def _apply_mlu_graph_compatibility(server_args: Any, *, dsa_config=None) -> None
     if graph_enabled and envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
         raise ValueError("MLU graph deduplication is not supported.")
     # Embedding probes also run inside breakable prefill graph segments.
-    disable_graphs = graph_enabled and envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
-    if disable_graphs:
+    if graph_enabled and envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
         logger.warning(
             "SGLANG_ENABLE_ASYNC_ASSERT=1 uses torch._assert_async, which falls "
             "back to CPU on MLU. Disabling decode and prefill graphs and "
             "running eagerly."
         )
-    elif (
-        graph_enabled
-        and getattr(dsa_config, "n_routed_experts", None)
-        and cfg.ep_size == 1
-        and cfg.moe_a2a_backend in (None, "none")
-    ):
-        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-
-        if not hasattr(UnquantizedFusedMoEMethod, "forward_mlu"):
-            logger.warning(
-                "Native MoE routing reads expert counts on the CPU. "
-                "Disabling MLU decode and prefill graphs."
-            )
-            disable_graphs = True
-    if disable_graphs:
         for phase in Phase.ALL:
             graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
         declare_resolution(
@@ -656,6 +641,12 @@ def handle_cpu_backends(server_args: Any):
                 attention_backend=(
                     "torch_native" if is_host_cpu_arm64() else "intel_amx"
                 ),
+            )
+        if cfg.linear_attn_backend == "triton" and not is_host_cpu_arm64():
+            declare_resolution(
+                server_args,
+                "_handle_cpu_backends",
+                linear_attn_backend="intel_amx",
             )
         declare_resolution(
             server_args,
