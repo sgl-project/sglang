@@ -113,6 +113,7 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
     is_npu,
+    is_pin_memory_available,
     is_sm100_supported,
     round_up,
 )
@@ -1723,9 +1724,9 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, list, Optional[torch.cuda.Event]]]:
         device = self.visual.device
         device_index = device.index
-        if device.type == "cuda" and device_index is None:
+        if device.type in ("cuda", "npu") and device_index is None:
             device_index = torch.cuda.current_device()
-        if device.type == "cuda":
+        if device.type in ("cuda", "npu"):
             parallel = get_parallel()
             consumer_count = max(parallel.tp_size, 1)
 
@@ -1736,7 +1737,7 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         for index in indices:
             item = items[index]
             selected_items.append(item)
-            if device.type == "cuda":
+            if device.type in ("cuda", "npu"):
                 proxy = item.feature
                 model_specific_data = getattr(item, "model_specific_data", {})
                 pending_copy = model_specific_data.pop(
@@ -1827,7 +1828,7 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 materialized.shape,
                 dtype=materialized.dtype,
                 device="cpu",
-                pin_memory=torch.cuda.is_available(),
+                pin_memory=is_pin_memory_available(self.visual.device),
             )
             copy_stream = getattr(self, "_mm_feature_copy_stream", None)
             if copy_stream is None:

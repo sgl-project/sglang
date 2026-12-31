@@ -56,7 +56,7 @@ def resolve_receive_feature_gpu_budget_bytes(
     pool_bytes = max(0, int(feature_cache_mb)) << 20
     if transport == "cuda_vmm":
         return pool_bytes
-    if transport == "cuda_ipc":
+    if transport in ("cuda_ipc", "npu_ipc"):
         return min(_CUDA_IPC_RECEIVE_GPU_BUDGET_BYTES, pool_bytes)
     return None
 

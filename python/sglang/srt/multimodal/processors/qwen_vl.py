@@ -102,8 +102,8 @@ class QwenVLImagePreprocessArtifact:
     feature_hash: int
     feature: Optional[torch.Tensor]
     model_specific_data: dict[str, Any]
-    # Host copy of a CUDA feature, made by the preprocessing worker for a
-    # retained input; the request itself keeps the CUDA feature.
+    # Host copy of a device feature, made by the preprocessing worker for a
+    # retained input; the request itself keeps the device feature.
     cache_feature: Optional[torch.Tensor] = None
     # true when a GPU OOM retried this image on CPU; never retain in cache
     cpu_oom_fallback: bool = False
@@ -113,7 +113,7 @@ class QwenVLImagePreprocessArtifact:
         return self.feature is not None
 
     def cache_value(self) -> Optional["QwenVLImagePreprocessArtifact"]:
-        """Keep CPU processor outputs, never retain a CUDA tensor or OOM fallback."""
+        """Keep CPU outputs, never retain a device tensor or OOM fallback."""
         if self.cpu_oom_fallback:
             return None
         if self.feature is None or self.feature.device.type == "cpu":
@@ -1273,9 +1273,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 ),
                 cache_feature=(
                     copy_to_host(feature)
-                    if entry.retain
-                    and not oom_retried
-                    and feature.device.type == "cuda"
+                    if entry.retain and not oom_retried and feature.device.type != "cpu"
                     else None
                 ),
                 cpu_oom_fallback=oom_retried,

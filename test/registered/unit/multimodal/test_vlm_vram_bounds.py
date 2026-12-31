@@ -647,11 +647,12 @@ def _make_tokenized_req(rid: str, mm_inputs) -> TokenizedGenerateReqInput:
 
 
 class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
-    def test_scheduler_enables_budget_for_cuda_ipc_and_cuda_vmm(self):
+    def test_scheduler_enables_budget_for_device_transports(self):
         for transport, cache_mb, expected_budget in [
             ("cuda_ipc", 2048, 1024 << 20),
             ("cuda_ipc", 128, 128 << 20),
             ("cuda_vmm", 2048, 2048 << 20),
+            ("npu_ipc", 2048, 1024 << 20),
             ("cpu", 2048, None),
         ]:
             self.assertEqual(

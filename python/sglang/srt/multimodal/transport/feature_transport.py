@@ -13,6 +13,7 @@ from sglang.srt.managers.req_types import (
     set_mm_item_pad_values,
 )
 from sglang.srt.multimodal.transport.cuda_ipc import (
+    _TRANSPORT_NAME,
     MM_FEATURE_CACHE_SIZE,
     MM_ITEM_MEMORY_POOL_RECYCLE_INTERVAL,
     CudaIpcTensorTransportProxy,
@@ -21,13 +22,14 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 )
 from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
 from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils import envs, logger
 
 
 def keeps_mm_features_on_device(mm_feature_transport: str) -> bool:
     """Whether a feature transport expects processor outputs to stay on GPU."""
-    return mm_feature_transport in ("cuda_ipc", "cuda_vmm")
+    return mm_feature_transport in ("cuda_ipc", "cuda_vmm", "npu_ipc")
 
 
 class MultimodalFeatureTransport:
@@ -41,10 +43,10 @@ class MultimodalFeatureTransport:
     ):
         self.mm_feature_transport = (
             mm_feature_transport
-            if mm_feature_transport in ("cpu", "cuda_ipc", "cuda_vmm")
+            if mm_feature_transport in ("cpu", "cuda_ipc", "cuda_vmm", "npu_ipc")
             else "cpu"
         )
-        self.use_cuda_ipc = self.mm_feature_transport == "cuda_ipc"
+        self.use_cuda_ipc = self.mm_feature_transport in ("cuda_ipc", "npu_ipc")
         self.keep_mm_features_on_device = keeps_mm_features_on_device(
             self.mm_feature_transport
         )
@@ -58,9 +60,9 @@ class MultimodalFeatureTransport:
         self._base_gpu_id = base_gpu_id
         self._cuda_ipc_pool_lock = threading.Lock()
         if self._owns_cuda_ipc_pool:
-            # The reservation covers the pool, not this process's CUDA context;
+            # The reservation covers the pool, not this process's device context;
             # the context is created here, where KV sizing sees it as used memory.
-            _create_cuda_context(base_gpu_id)
+            _create_device_context(base_gpu_id)
 
     def get_cuda_ipc_pool(self) -> Optional[MmItemMemoryPool]:
         """The CUDA IPC pool, allocated by the first call; None without one."""
@@ -141,7 +143,7 @@ class MultimodalFeatureTransport:
 
     def _wrap_tensor_for_cuda_ipc(self, tensor: torch.Tensor):
         """helper function to turn a tensor into a cuda-ipc tensor"""
-        if not tensor.is_cuda:
+        if tensor.device.type not in ("cuda", "npu"):
             return tensor
 
         proxy = self.get_cuda_ipc_pool().wrap_tensor(
@@ -151,10 +153,10 @@ class MultimodalFeatureTransport:
         return proxy if proxy is not None else tensor.cpu()
 
 
-def _create_cuda_context(base_gpu_id: int) -> None:
-    # zeros, not empty: the first kernel loads its image into the context,
-    # about 90 MiB that an allocation alone leaves for after KV sizing (H200).
-    torch.zeros(1, dtype=torch.uint8, device=f"cuda:{base_gpu_id}")
+def _create_device_context(base_gpu_id: int) -> None:
+    # zeros, not empty: the first kernel loads its image into the context, about
+    # 90 MiB on H200 that an allocation alone leaves for after KV sizing.
+    torch.zeros(1, dtype=torch.uint8, device=current_platform.get_device(base_gpu_id))
 
 
 async def move_cuda_ipc_features_to_host(
@@ -208,9 +210,10 @@ def _create_cuda_ipc_pool(base_gpu_id: int) -> MmItemMemoryPool:
     )
     total_pool_size = per_worker_pool_size * worker_num
     logger.info(
-        "CUDA IPC multimodal feature pools reserve %.0f MiB total on "
-        "GPU %d (%.0f MiB per tokenizer worker × %d; configured "
+        "%s multimodal feature pools reserve %.0f MiB total on "
+        "device %d (%.0f MiB per tokenizer worker × %d; configured "
         "budget %.0f MiB).",
+        _TRANSPORT_NAME,
         total_pool_size / (1024 * 1024),
         base_gpu_id,
         per_worker_pool_size / (1024 * 1024),
