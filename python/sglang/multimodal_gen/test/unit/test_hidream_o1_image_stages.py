@@ -37,6 +37,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
     HIDREAM_O1_T_EPS,
     HiDreamO1ImageDenoisingStage,
     _attention_schedule,
+    _maybe_attach_attention_schedule,
     _resolve_single_prompt,
     build_hidream_o1_attention_mask,
     build_hidream_o1_position_ids,
@@ -676,6 +677,37 @@ class TestHiDreamO1MixedAttention(unittest.TestCase):
                     ).transpose(1, 2)
                     actual = _mixed_attention(q, k, v, text_len - 1, 0.25)
                     torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+
+    def test_attention_schedule_enables_on_sm100_and_sm103(self) -> None:
+        mask = torch.ones(1, 1, 4, 4)
+        ids = torch.arange(4)
+        policy = CFGPolicy(
+            branches=[
+                CFGBranch("positive", True, {"input_ids": ids, "attention_mask": mask}),
+            ]
+        )
+        batch = SimpleNamespace(
+            sampling_params=SimpleNamespace(
+                quality="high",
+                attention_backend_override=None,
+                skip_softmax_params=None,
+            ),
+            sigmas=[1.0, 0.5, 0.25],
+        )
+        for cap, expected in (((10, 0), True), ((10, 3), True), ((9, 0), False)):
+            with self.subTest(capability=cap):
+                ctx = SimpleNamespace(
+                    target_dtype=torch.bfloat16,
+                    latents=SimpleNamespace(device=torch.device("cuda", 0)),
+                    cfg_policy=policy,
+                    timesteps=[0, 1, 2],
+                    extra={},
+                )
+                with patch.object(
+                    torch.cuda, "get_device_capability", return_value=cap
+                ):
+                    _maybe_attach_attention_schedule(batch, ctx)
+                self.assertEqual("attention_schedule" in ctx.extra, expected)
 
 
 if __name__ == "__main__":

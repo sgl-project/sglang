@@ -266,6 +266,11 @@ class FourierRotaryEmbedding(nn.Module):
             "cos_sin_cache", self._compute_cos_sin_cache(), persistent=False
         )
         self.update_buffer = False
+        self.register_load_state_dict_post_hook(self._invalidate_cache)
+
+    @staticmethod
+    def _invalidate_cache(module: FourierRotaryEmbedding, _incompatible_keys) -> None:
+        module.update_buffer = False
 
     def _compute_inv_freq(self, base: Union[int, float]) -> torch.Tensor:
         inv_freq = 1.0 / (
