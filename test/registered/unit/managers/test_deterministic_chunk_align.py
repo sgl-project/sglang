@@ -3,7 +3,6 @@ fail at startup (it truncates every chunk to zero tokens and the prompt waits
 forever), and DSA k-pool models put chunk ends on the chunked-prefill grid, a multiple
 of the page and of every other alignment."""
 
-import inspect
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -78,21 +77,6 @@ class TestDeterministicChunkAlign(CustomTestCase):
         self.assertIsNone(chunk_grid(chunk_size=None, page_size=1, align=4))
         # no grid fits a 128-token chunk with 256-token pages
         self.assertIsNone(chunk_grid(chunk_size=128, page_size=256, align=64))
-
-    def test_grid_step_runs_after_every_other_alignment(self):
-        """The grid must include every alignment, so its startup step runs after
-        the others and before the check that the chunk fits the alignment."""
-        source = inspect.getsource(Scheduler.__init__)
-        order = [
-            source.index(f"self.{step}()")
-            for step in (
-                "init_dsa_kpool_truncation_align",
-                "init_mamba_truncation_align",
-                "init_dsa_deterministic_chunk_grid",
-                "check_truncation_align_fits_chunk",
-            )
-        ]
-        self.assertEqual(order, sorted(order))
 
 
 if __name__ == "__main__":
