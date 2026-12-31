@@ -84,14 +84,6 @@ sglang generate --model-path Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
     --save-output
 ```
 
-### MAGI-2 single-stage audio-video generation
-
-MAGI-2 generates video with synchronized audio from text, an initial image,
-or a mix of image, video, and audio references. Follow the
-[MAGI-2 cookbook](https://docs.sglang.io/cookbook/diffusion/SandAI/MAGI-2)
-to assemble the checkpoint, choose a launch command for your GPUs, and send
-a request.
-
 ### Component residency
 
 Use `--component-residency COMPONENT=MODE` to choose one runtime mode for each
