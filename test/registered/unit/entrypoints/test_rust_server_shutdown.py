@@ -801,9 +801,7 @@ def test_wait_for_scheduler_procs_sigterm_during_scan_suppresses_later_nonzero_e
         assert multiprocessing.connection.wait([later_nonzero.sentinel], timeout=10)
         while clean.is_alive() or later_nonzero.is_alive():
             time.sleep(0.01)
-        engine._wait_for_scheduler_procs(
-            [clean, later_nonzero], sigterm_received=flag
-        )
+        engine._wait_for_scheduler_procs([clean, later_nonzero], sigterm_received=flag)
         assert flag.received
     finally:
         for proc in (clean, later_nonzero):

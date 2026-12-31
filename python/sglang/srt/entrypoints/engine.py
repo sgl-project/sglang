@@ -2323,13 +2323,15 @@ def _make_block_until_scheduler_exits(
         watchdog = None
         if prelaunch_dp_schedulers and get_parallel().node_rank > 0:
             ignore_exits = (
-                (lambda code: sigterm_received.received and is_expected_drain_exit(code))
+                (
+                    lambda code: (
+                        sigterm_received.received and is_expected_drain_exit(code)
+                    )
+                )
                 if sigterm_received is not None
                 else None
             )
-            watchdog = SubprocessWatchdog(
-                scheduler_procs, ignore_exits=ignore_exits
-            )
+            watchdog = SubprocessWatchdog(scheduler_procs, ignore_exits=ignore_exits)
         _wait_for_scheduler_procs(
             scheduler_procs,
             sigterm_received=sigterm_received,
@@ -2373,9 +2375,7 @@ def _wait_for_scheduler_procs(
                 # SIGTERM stays latched even if SIGTERM arrives during logging,
                 # and (b) a SIGTERM arriving while logging an earlier clean exit
                 # is visible before observing a later child's exit in this scan.
-                sigterm_now = (
-                    sigterm_received is not None and sigterm_received.received
-                )
+                sigterm_now = sigterm_received is not None and sigterm_received.received
                 code = proc.exitcode
                 logged.add(idx)
                 unreaped_ready.discard(idx)

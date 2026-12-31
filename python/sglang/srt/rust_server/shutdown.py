@@ -179,9 +179,7 @@ class RustServerSigtermDrain:
         graceful_killed: set[int] = set()
         seen_exited: dict[int, Optional[int]] = {}
         latched_failures: dict[int, tuple[Optional[int], Optional[int]]] = {}
-        while alive := self._scan_procs(
-            seen_exited, latched_failures, graceful_killed
-        ):
+        while alive := self._scan_procs(seen_exited, latched_failures, graceful_killed):
             self._poll_notify()
             if self._sigterm_received and not announced:
                 announced = True
@@ -236,9 +234,7 @@ class RustServerSigtermDrain:
                 killed_procs: List[Any] = []
                 for proc in alive:
                     if not proc.is_alive():
-                        self._scan_procs(
-                            seen_exited, latched_failures, graceful_killed
-                        )
+                        self._scan_procs(seen_exited, latched_failures, graceful_killed)
                         continue
                     if self._sigterm_received or clean_gang_shutdown:
                         if proc.pid is not None:
@@ -250,9 +246,7 @@ class RustServerSigtermDrain:
                 # reapable.
                 reap_deadline = time.monotonic() + _REAP_TIMEOUT_SECS
                 while (
-                    unreaped := [
-                        proc.pid for proc in killed_procs if proc.is_alive()
-                    ]
+                    unreaped := [proc.pid for proc in killed_procs if proc.is_alive()]
                 ) and time.monotonic() < reap_deadline:
                     time.sleep(_REAP_POLL_SECS)
                 if unreaped:
