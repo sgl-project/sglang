@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.models.deepseek_v41_vit import (
     ViT,
     _rms_norm,
@@ -204,6 +205,25 @@ def test_graph_runner_restores_stream_when_capture_exit_raises(
         assert streams == ["capture"]
     assert torch.cuda.current_stream() == "caller"
     assert not runner.graphs
+
+
+@pytest.mark.parametrize(("graph_memory_saving", "captures"), [(True, 0), (False, 1)])
+def test_graph_runner_stays_eager_under_graph_memory_saving(
+    fake_cuda_graph, graph_memory_saving, captures
+):
+    # A cuda_graph release cannot reach this runner's captures.
+    encode, calls = fake_cuda_graph
+    with envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.override(graph_memory_saving):
+        runner = DeepseekV41ViTCudaGraphRunner(
+            encode, lambda *_: None, min_hits=1, enable_memory_saver=True
+        )
+    patches = torch.randn(6, 4)
+
+    for _ in range(3):
+        assert torch.equal(runner.run(patches, 2, 3), patches * 2)
+
+    assert calls["capture"] == captures
+    assert len(runner.graphs) == captures
 
 
 def test_graph_runner_full_cache_keeps_other_grids_eager(fake_cuda_graph):

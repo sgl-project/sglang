@@ -5316,7 +5316,9 @@ class DeepseekV4ForCausalLM(
                 and not cuda_graph_fully_disabled()
             ):
                 self.vit_graph_runner = DeepseekV41ViTCudaGraphRunner(
-                    self._encode_image, self.vision.inputs
+                    self._encode_image,
+                    self.vision.inputs,
+                    enable_memory_saver=get_exec().features.enable_memory_saver,
                 )
         self.use_data_parallel = (
             self.vision is not None and get_mm().mm_enable_dp_encoder

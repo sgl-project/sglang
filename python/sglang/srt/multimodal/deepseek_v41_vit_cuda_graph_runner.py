@@ -8,6 +8,8 @@ from typing import Any, Callable, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
 
 # (patches, n_vit_h, n_vit_w) -> LLM span of the image.
@@ -35,6 +37,7 @@ class DeepseekV41ViTCudaGraphRunner:
         *,
         capacity: int = 16,
         min_hits: int = 2,
+        enable_memory_saver: bool = False,
     ) -> None:
         if capacity <= 0:
             raise ValueError(f"capacity must be positive, got {capacity}")
@@ -49,6 +52,13 @@ class DeepseekV41ViTCudaGraphRunner:
         self.seen: OrderedDict[Tuple[int, int], int] = OrderedDict()
         self.failed_keys: set[Tuple[int, int]] = set()
         self._pool: Any = None
+        # These captures are outside the memory saver's tagged regions, so a
+        # cuda_graph release would leave their pool and buffers allocated.
+        self.graph_memory_saving = (
+            enable_memory_saver and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        )
+        if self.graph_memory_saving:
+            logger.info("DeepSeek-V4.1 ViT CUDA graph is off under graph memory saving")
 
     def _record_hit(self, key: Tuple[int, int]) -> int:
         count = self.seen.pop(key, 0) + 1
@@ -59,7 +69,7 @@ class DeepseekV41ViTCudaGraphRunner:
 
     def run(self, patches: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         key = (n_h, n_w)
-        if torch.cuda.is_current_stream_capturing():
+        if self.graph_memory_saving or torch.cuda.is_current_stream_capturing():
             return self.encode(patches, n_h, n_w)
         entry = self.graphs.get(key)
         if entry is None:
