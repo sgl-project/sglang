@@ -218,7 +218,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.ngram_embedding_manager = SimpleNamespace(
             prepare_for_forward=lambda batch, chunked_req: batch
         )
-        self.tree_cache = Mock(spec=["flush_pending_backups", "finish"])
+        self.tree_cache = Mock(
+            spec=["flush_pending_backups", "finish", "drain_host_transfers"]
+        )
         self.batch_result_processor = Mock(
             spec=[
                 "snapshot_auxiliary_output_starts",
