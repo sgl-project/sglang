@@ -112,6 +112,7 @@ def layernorm_sp_enabled() -> bool:
 def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only, and more
     than --layernorm-sp-min-tokens tokens (0, the default, admits every pass).
+    A speculative draft never does: its layers need every row on every rank.
 
     ``num_tokens`` is the pass's token count, before the entry scatter. Every
     in-tree caller passes it, so the entry scatter, the layer-boundary entry and
@@ -126,9 +127,12 @@ def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     ``get_forward().sp_active``: Python writes made inside that region do not
     re-execute on graph replay, so the flag is stale there.
     """
+    from sglang.srt.layers.moe.utils import is_draft_moe_model
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
     if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    if is_draft_moe_model():
         return False
     if num_tokens is None:
         raise ValueError(
