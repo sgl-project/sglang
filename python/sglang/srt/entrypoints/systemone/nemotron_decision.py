@@ -357,11 +357,9 @@ class NemotronDecisionEncoder:
         ids = self.tokenizer.encode(rendered, add_special_tokens=False)
         if check:
             self._check_prompt(ids)
-        if separator and (check or ids.count(self.state_end_token_id) == 1):
+        if check and separator:
             boundary = ids.index(self.state_end_token_id) + 1
-            prefix_ids = ids[:boundary]
-            if check or self.mask_token_id not in prefix_ids:
-                prefix_cache.prefix_ids[prefix] = prefix_ids
+            prefix_cache.prefix_ids[prefix] = ids[:boundary]
         return ids
 
     def _check_prompt(self, ids, *, cached_prefix: bool = False):
