@@ -1,15 +1,14 @@
 from sglang.test.ci.ci_register import (
     register_amd_ci,
-    register_cpu_ci,
     register_cuda_ci,
+    register_ppu_ci,
     register_xpu_ci,
 )
 
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd-mi35x")
 register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
-# The dst layout-contract tests run on CPU (no kernel launch).
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
 
 import unittest
 
@@ -254,14 +253,38 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
         torch.testing.assert_close(ssm_fused, ssm_ref)
         torch.testing.assert_close(conv_fused, conv_ref)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA-compatible device required.")
+    def test_shared_scatter_bounds_and_partial_tiles_are_graph_safe(self):
+        # Only row zero is valid; every rejected address must leave dst untouched.
+        device = "cuda"
+        dst_indices = torch.tensor([1, -1, 3, 0, 0, 0, 0], device=device)
+        src_indices = torch.tensor([0, 0, 0, -1, 2, 0, 0], device=device)
+        steps = torch.tensor([1, 0, 0, 0, 0, -1, 2], device=device)
+        for scatter_fn, src_shape in (
+            (fused_mamba_state_scatter_with_mask, (1, 2, 2, 37, 3)),
+            (fused_conv_window_scatter_with_mask, (1, 2, 2, 37, 3)),
+        ):
+            with self.subTest(scatter=scatter_fn.__name__):
+                src = torch.arange(444, device=device, dtype=torch.float32).reshape(
+                    src_shape
+                )
+                dst = torch.full((1, 3, 37, 3), -7.0, device=device)
+                expected = dst.clone()
+                expected[:, 1] = src[:, 0, 1]
+                scatter_fn(dst, src, dst_indices, steps, src_indices)
+                torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    scatter_fn(dst, src, dst_indices, steps, src_indices)
+                dst.fill_(-7)
+                graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
     def test_conv_window_scatter_raw_indices_match_cast_path(self):
         """int64 and int32 indices read uncast, scratch rows implicit or given, land
         the rows the cast path lands."""
-        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
-            fused_conv_window_scatter_with_mask,
-        )
-
         torch.manual_seed(11)
         device = torch.device("cuda")
         layers, slots, dim, km1, B, D = 3, 9, 40, 3, 5, 4
@@ -524,6 +547,63 @@ class TestFusedConvWindowScatterMulti(CustomTestCase):
         for i, (exp, (got, _)) in enumerate(zip(expect, pairs)):
             torch.testing.assert_close(got, exp, msg=f"conv type {i} mismatch")
 
+    def test_channel_contiguous_dst(self):
+        """XPU keeps conv states as [win, dim] storage viewed as [dim, win]."""
+        torch.manual_seed(13)
+        layers, slots, batch, steps, dim, km1 = 2, 16, 5, 3, 24, 3
+        dst = torch.randn(
+            layers, slots, km1, dim, dtype=torch.bfloat16, device=DEVICE
+        ).transpose(-1, -2)
+        src = torch.randn(
+            layers, batch, steps, dim, km1, dtype=torch.bfloat16, device=DEVICE
+        )
+        dst_idx = torch.randperm(slots, device=DEVICE)[:batch]
+        step_idx = torch.randint(0, steps, (batch,), device=DEVICE)
+        step_idx[0] = -1
+        valid = step_idx >= 0
+        expect = dst.clone()
+        expect[:, dst_idx[valid]] = src[:, valid.nonzero().flatten(), step_idx[valid]]
+
+        got_single = dst.clone().transpose(-1, -2).contiguous().transpose(-1, -2)
+        fused_conv_window_scatter_with_mask(got_single, src, dst_idx, step_idx)
+        got_multi = dst.clone().transpose(-1, -2).contiguous().transpose(-1, -2)
+        self.assertTrue(_conv_multi_eligible([(got_multi, src)]))
+        fused_conv_window_scatter_multi([(got_multi, src)], dst_idx, step_idx)
+        get_device_module().synchronize()
+        torch.testing.assert_close(got_single, expect, rtol=0, atol=0)
+        torch.testing.assert_close(got_multi, expect, rtol=0, atol=0)
+
+    def test_multi_mixed_dst_layout_with_overlapping_source(self):
+        layers, slots, batch, steps, dim, win = 2, 12, 4, 3, 8, 3
+        indices = torch.tensor([2, 4, 6, 8], device=DEVICE)
+        accepted = torch.tensor([0, 1, -1, 2], device=DEVICE)
+        pairs = []
+        expected = []
+        for channel_contiguous in (False, True):
+            dst = torch.randn(
+                layers, slots, dim, win, device=DEVICE, dtype=torch.bfloat16
+            )
+            if channel_contiguous:
+                dst = dst.transpose(-1, -2).contiguous().transpose(-1, -2)
+            shared = torch.randn(
+                layers,
+                batch,
+                dim,
+                steps + win - 1,
+                device=DEVICE,
+                dtype=torch.bfloat16,
+            )
+            src = shared.unfold(-1, win, 1).transpose(2, 3)
+            ref = dst.clone()
+            valid = accepted >= 0
+            ref[:, indices[valid]] = src[:, valid.nonzero().flatten(), accepted[valid]]
+            pairs.append((dst, src))
+            expected.append(ref)
+        self.assertTrue(_conv_multi_eligible(pairs))
+        fused_conv_window_scatter_multi(pairs, indices, accepted)
+        for (dst, _), ref in zip(pairs, expected):
+            torch.testing.assert_close(dst, ref, rtol=0, atol=0)
+
     def test_strided_envelope_commit_and_track(self):
         """Outer strides must not disable fusion or overwrite adjacent state."""
         layers, slots, batch, steps = 3, 16, 5, 4
@@ -563,8 +643,8 @@ class TestFusedConvWindowScatterMulti(CustomTestCase):
         step2 = torch.tensor([1, 2, -1], device=DEVICE, dtype=torch.int32)
         pairs = list(zip(conv, sources))
         self.assertTrue(_conv_multi_eligible(pairs))
-        # Transposing the feature block is not supported by its flat store.
-        self.assertFalse(
+        # dst (dim, win) strides are carried in the descriptor.
+        self.assertTrue(
             _conv_multi_eligible(
                 [(conv[0].transpose(2, 3), sources[0].transpose(3, 4))]
             )

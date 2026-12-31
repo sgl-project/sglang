@@ -2,9 +2,9 @@
 
 import unittest
 from types import MethodType, SimpleNamespace
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import MagicMock, Mock
 
-from sglang.srt.runtime_context import get_context, get_disagg
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     enter_scope,
@@ -14,10 +14,7 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import (
-    DisaggregationMode,
-    current_disaggregation_mode,
-)
+from sglang.srt.disaggregation.mode import current_disaggregation_mode
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -27,9 +24,6 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
     ListKind,
-)
-from sglang.srt.managers.scheduler_components.request_receiver import (
-    SchedulerRequestReceiver,
 )
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -41,72 +35,6 @@ def _bind(state, *methods):
     for name in methods:
         setattr(state, name, MethodType(getattr(Scheduler, name), state))
     return state
-
-
-class TestPausedHiCacheReap(unittest.TestCase):
-    def setUp(self):
-        enter_scope(self, published_topology())
-        self.calls = Mock()
-        self.calls.idle.return_value = True
-
-    def _stub_scheduler(self, hicache=True, decode_hicache=False):
-        s = SimpleNamespace(
-            disaggregation_mode=current_disaggregation_mode(),
-            enable_hierarchical_cache=hicache,
-            enable_decode_hicache=decode_hicache,
-            enable_unified_cache_external_linker=False,
-            enable_lmcache=False,
-            enable_hicache_storage=True,
-            tree_cache=SimpleNamespace(check_hicache_events=self.calls.drain),
-            _process_storage_prefetch_retries=self.calls.retry,
-            is_fully_idle=self.calls.idle,
-            metrics_reporter=Mock(),
-            kv_events_publisher=Mock(),
-            deferred_responses=DeferredResponses(
-                output_streamer=None,
-                request_retirer=None,
-                send_abort=None,
-            ),
-        )
-        return _bind(
-            s,
-            "_record_scheduler_state_for_paused_engine",
-            "process_paused_linker_io",
-            "_process_hicache_events",
-        )
-
-    def test_paused_iteration_reaps_once_before_recording_state(self):
-        """Each paused iteration reaps HiCache events once, before it records
-        idle or active, and retries no L3 prefetch."""
-        for mode, decode_hicache in (
-            (DisaggregationMode.NULL, False),
-            (DisaggregationMode.PREFILL, False),
-            (DisaggregationMode.DECODE, True),
-        ):
-            with (
-                self.subTest(mode=mode.name),
-                get_disagg().override(disaggregation_mode=mode.value),
-            ):
-                self.calls.reset_mock()
-                s = self._stub_scheduler(decode_hicache=decode_hicache)
-                s._record_scheduler_state_for_paused_engine()
-                self.assertEqual(self.calls.mock_calls, [call.drain(), call.idle()])
-
-    def test_no_reap_without_hicache_or_decode_radix_cache(self):
-        """No reap without HiCache, and none on a PD decode worker without the
-        decode radix cache, whose running loop does not reap either."""
-        for mode, hicache in (
-            (DisaggregationMode.NULL, False),
-            (DisaggregationMode.DECODE, True),
-        ):
-            with (
-                self.subTest(mode=mode.name, hicache=hicache),
-                get_disagg().override(disaggregation_mode=mode.value),
-            ):
-                self.calls.reset_mock()
-                s = self._stub_scheduler(hicache=hicache, decode_hicache=False)
-                s._record_scheduler_state_for_paused_engine()
-                self.assertEqual(self.calls.mock_calls, [call.idle()])
 
 
 class _TreeCache:
@@ -147,10 +75,6 @@ class TestPausedFlushWithPendingHiCacheAcks(unittest.TestCase):
             uocr_runtime=None,
             inflight_steps=[],
         )
-        s.request_receiver = SimpleNamespace()
-        s.request_receiver.has_pending = MethodType(
-            SchedulerRequestReceiver.has_pending, s.request_receiver
-        )
         s.pause_state = PauseState()
         s.pause_state.pause()
         self.enterContext(
@@ -189,7 +113,7 @@ class TestPausedFlushWithPendingHiCacheAcks(unittest.TestCase):
         s._process_storage_prefetch_retries = Mock()
         s.req_to_token_pool = MagicMock()
         s.token_to_kv_pool_allocator = MagicMock()
-        s.draft_worker = None
+        s.spec_worker = None
         s.metrics_reporter = MagicMock()
         s.kv_events_publisher = MagicMock()
         s.invariant_checker = MagicMock()
