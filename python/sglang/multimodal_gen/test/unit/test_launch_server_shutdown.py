@@ -2,6 +2,7 @@ import multiprocessing as mp
 import os
 import signal
 import sys
+import threading
 import time
 import unittest
 import warnings
@@ -156,9 +157,10 @@ class TestLaunchServerShutdown(unittest.TestCase):
                 processes.append(process)
                 return process
 
-            preloaded = []
+            preloaded, importers = [], []
 
             def preload():
+                importers.append(threading.current_thread())
                 time.sleep(0.2)
                 if outcome == "preload_error":
                     raise ImportError("no HTTP stack")
@@ -222,6 +224,9 @@ class TestLaunchServerShutdown(unittest.TestCase):
                                 )
                         self.assertIs(type(raised.exception), error)
                         self.assertFalse(any(p.is_alive() for p in processes))
+                    # The import closes its pipe after its last message.
+                    for importer in importers:
+                        importer.join(5)
                     self.assertTrue(all(pipe.closed for pipe in pipes))
             finally:
                 signal.alarm(0)
