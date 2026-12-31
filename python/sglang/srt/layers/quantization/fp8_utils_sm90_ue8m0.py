@@ -3,7 +3,8 @@
 Design invariants:
 1. Preserves callable identity of `deepgemm_w8a8_block_fp8_linear_with_fallback`
    (`getattr(fn, "func", fn) is deepgemm_w8a8_block_fp8_linear_with_fallback`
-   checked by `fp8.py:950-951`) via keyword-only `use_sm90_ue8m0_fi: bool = False`.
+   checked by `Fp8LinearMethod.process_weights_after_loading_block_quant` via
+   `use_deepgemm_runner`) using keyword-only `use_sm90_ue8m0_fi: bool = False`.
 2. Startup capability detection validates NVIDIA CUDA (>= 12.8), Hopper SM90,
    FlashInfer SM90 signature binding, and avoids top-level Triton imports so
    CPU/ROCm/non-Triton hosts never fail on import.

@@ -924,7 +924,9 @@ def _sm90_ue8m0_mod():
 
 
 def _can_dispatch_sm90_ue8m0_fi(device=None) -> bool:
-    if not (_is_cuda and get_platform().is_sm90 and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM):
+    if not (
+        _is_cuda and get_platform().is_sm90 and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+    ):
         return False
     supported, _ = _sm90_ue8m0_mod().probe_flashinfer_sm90_ue8m0_support(device)
     return bool(supported)
@@ -2270,7 +2272,9 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
             output=gemm_out,
             direct_output=direct,
         ):
-            supported, fi_gemm_fn = mod.probe_flashinfer_sm90_ue8m0_support(input_2d.device)
+            supported, fi_gemm_fn = mod.probe_flashinfer_sm90_ue8m0_support(
+                input_2d.device
+            )
             if supported and fi_gemm_fn is not None:
                 result = mod.run_sm90_ue8m0_fi_gemm(
                     input_2d,
