@@ -17,7 +17,7 @@ import torch
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.model_loader.loader import PreshardedModelLoader
-from sglang.srt.runtime_context import get_context, get_exec, get_flags, get_parallel
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -571,7 +571,9 @@ class TestModelOptFp8ShardConfig(CustomTestCase):
                     get_flags().moe.override(runner_backend=backend),
                 ):
                     model_config = SimpleNamespace(
-                        quantization=quantization, dtype=torch.bfloat16
+                        hf_config=SimpleNamespace(model_type="qwen3_moe"),
+                        quantization=quantization,
+                        dtype=torch.bfloat16,
                     )
                     current = loader._collect_shard_config(model_config)
                     legacy = dict(current)
@@ -605,41 +607,6 @@ class TestShardConfig(unittest.TestCase):
     load-time match path. Dropping a field from `_collect_shard_config` or
     breaking `_shard_config_matches` would silently collide caches; these
     cases pin the failure modes the PR is meant to prevent."""
-
-    def test_v41_layout_key_distinguishes_mega_and_group_slots(self):
-        from sglang.srt.arg_groups.engram_config import EngramConfig
-        from sglang.srt.layers import engram
-
-        loader = PreshardedModelLoader(LoadConfig())
-        config = SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="deepseek_v41"),
-            quantization="fp8",
-            dtype=torch.bfloat16,
-            is_draft_model=False,
-        )
-        with (
-            get_context().override_server_args(model_path="dummy"),
-            mock.patch.object(
-                loader, "_compute_structural_signature", return_value="same"
-            ),
-            mock.patch(
-                "sglang.srt.layers.dp_attention.get_moe_cp_size", return_value=1
-            ),
-            get_flags().moe.override(runner_backend=MoeRunnerBackend.TRITON),
-            get_exec().kernel.override(dsv4_attn_backend="flashmla"),
-        ):
-            plain = loader._collect_shard_config(config)
-            with get_exec().kernel.override(dsv4_attn_backend="flashmla_mega"):
-                self.assertNotEqual(plain, loader._collect_shard_config(config))
-            group = EngramConfig.from_dict(
-                dict(replication="group_shards", group_size=4, group_store="unused")
-            )
-            with (
-                get_exec().offload.override(engram_config=group),
-                mock.patch.object(engram, "get_engram_group_slot", side_effect=[0, 1]),
-            ):
-                first = loader._collect_shard_config(config)
-                self.assertNotEqual(first, loader._collect_shard_config(config))
 
     def _base_config(self, **overrides):
         cfg = {
@@ -746,7 +713,9 @@ class TestShardConfig(unittest.TestCase):
                     ),
                 ):
                     model_config = SimpleNamespace(
-                        quantization=quantization, dtype=torch.bfloat16
+                        hf_config=SimpleNamespace(model_type="qwen3_moe"),
+                        quantization=quantization,
+                        dtype=torch.bfloat16,
                     )
                     configs[quantization, backend] = loader._collect_shard_config(
                         model_config

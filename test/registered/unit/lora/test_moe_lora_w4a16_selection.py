@@ -261,7 +261,11 @@ def test_presharded_cache_key_versions_lora_cutedsl_swizzled_scales(monkeypatch)
 
     loader = object.__new__(PreshardedModelLoader)
     monkeypatch.setattr(loader, "_compute_structural_signature", lambda _: "sig")
-    model_cfg = SimpleNamespace(quantization="modelopt_fp4", dtype=torch.bfloat16)
+    model_cfg = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="qwen3_moe"),
+        quantization="modelopt_fp4",
+        dtype=torch.bfloat16,
+    )
     with get_context().override_server_args():
         monkeypatch.setattr(
             moe_utils, "get_moe_runner_backend", lambda: MoeRunnerBackend.LORA_MARLIN

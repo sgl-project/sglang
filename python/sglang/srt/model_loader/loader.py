@@ -2312,10 +2312,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                 get_exec().moe.init_expert_location
             ),
         }
-        if (
-            getattr(getattr(model_config, "hf_config", None), "model_type", None)
-            == "deepseek_v41"
-        ):
+        if model_config.hf_config.model_type == "deepseek_v41":
             # Interleaved MegaAttention queries can have the same shape as plain ones.
             if get_exec().kernel.dsv4_attn_backend == "flashmla_mega":
                 from sglang.srt.layers.quantization.fp8_utils import (
