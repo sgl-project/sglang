@@ -10,11 +10,11 @@ from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
 
 import torch
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    release_unused_pinned_memory,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     is_dit_component_name,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    release_unused_pinned_memory,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     ACTIVATION_EXTRAPOLATION_MARGIN,
@@ -559,17 +559,38 @@ def estimate_candidate_latency_savings_ns(
             if repeatedly_streamed
             else component_stage_duration_ns or request_duration_ns
         )
+        component_maximum_bytes = maximum_h2d_bytes[component_name]
+        maximum_gain_bytes = max(
+            0, component_maximum_bytes - current.h2d_bytes_per_request
+        )
+        maximum_gain_ns = h2d_bandwidth.transfer_ns(maximum_gain_bytes)
+        scale_saturated_gain = (
+            latency_upper_bound_ns > 0
+            and maximum_gain_bytes > 0
+            and maximum_gain_ns > latency_upper_bound_ns
+        )
         for candidate in component_candidates:
-            relative_savings_ns = h2d_bandwidth.transfer_ns(
+            delta_bytes = (
                 candidate.h2d_bytes_per_request - current.h2d_bytes_per_request
             )
-            # A measured stage bounds how much latency a placement can remove,
-            # but not how much an unmeasured mechanism can add. Clipping both
-            # directions made a repeatedly streamed component appear merely neutral
-            # once its transfer time exceeded the whole request; another small
-            # component gain could then select a several-times-slower layout.
-            if relative_savings_ns > 0 and latency_upper_bound_ns > 0:
-                relative_savings_ns = min(relative_savings_ns, latency_upper_bound_ns)
+            if delta_bytes > 0 and scale_saturated_gain:
+                # Preserve strict ordering across the frontier when best-case
+                # transfer savings exceed the wall-time cap; plain min() tied
+                # partial layerwise and resident at the cap.
+                relative_savings_ns = max(
+                    1, (latency_upper_bound_ns * delta_bytes) // maximum_gain_bytes
+                )
+            else:
+                relative_savings_ns = h2d_bandwidth.transfer_ns(delta_bytes)
+                # A measured stage bounds how much latency a placement can remove,
+                # but not how much an unmeasured mechanism can add. Clipping both
+                # directions made a repeatedly streamed component appear merely neutral
+                # once its transfer time exceeded the whole request; another small
+                # component gain could then select a several-times-slower layout.
+                if relative_savings_ns > 0 and latency_upper_bound_ns > 0:
+                    relative_savings_ns = min(
+                        relative_savings_ns, latency_upper_bound_ns
+                    )
             estimates[candidate.option_key()] = relative_savings_ns
 
     for candidate in candidates:

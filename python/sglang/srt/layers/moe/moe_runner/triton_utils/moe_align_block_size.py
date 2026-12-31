@@ -6,7 +6,7 @@ import torch
 import triton
 
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_mlu, is_musa, is_xpu
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -14,6 +14,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
+_is_mlu = is_mlu()
 
 if _is_cuda or _is_hip or _is_xpu or _is_musa:
     from sglang.kernels.ops.moe import moe_align_block_size as sgl_moe_align_block_size
@@ -27,6 +28,9 @@ if _is_cuda:
         SMALL_NUMEL_LIMIT,
         moe_align_small_numel,
     )
+
+if _is_mlu:
+    from sglang.kernels.ops.moe.moe_align_mlu import moe_align_block_size_mlu
 
 # The default CUDA kernel scans its buckets with one block of 1024 threads; the JIT
 # kernel handles up to 8192 buckets.
@@ -117,6 +121,14 @@ def moe_align_block_size(
             )
     # ===== END TO BE REFACTORED ====
 
+    if _is_mlu:
+        return moe_align_block_size_mlu(
+            topk_ids=topk_ids,
+            block_size=block_size,
+            num_experts=num_experts,
+            ignore_invalid_expert=ignore_invalid_expert,
+        )
+
     if topk_ids.numel() < num_experts + 1:
         max_num_tokens_padded = topk_ids.numel() * block_size
     else:
@@ -175,16 +187,7 @@ def moe_align_block_size(
 
     # ===== TO BE REFACTORED ====
     small_batch_no_cumsum = topk_ids.numel() < 1024 and num_experts + 1 <= 64
-    use_jit_align = (
-        return_inactive_prefix_count
-        or pad_expert_ids
-        or use_lora_jit
-        or (
-            _is_cuda
-            and not ignore_invalid_expert
-            and num_experts + 1 > _CUDA_DEFAULT_MAX_BUCKETS
-        )
-    )
+    use_jit_align = _is_cuda or use_lora_jit
     cumsum_buffer = (
         None
         if use_jit_align and small_batch_no_cumsum
@@ -196,7 +199,7 @@ def moe_align_block_size(
         )
 
         jit_moe_align_block_size(
-            topk_ids,
+            topk_ids.contiguous(),
             num_experts + 1,
             block_size,
             sorted_ids,
@@ -206,6 +209,7 @@ def moe_align_block_size(
             True,
             write_inactive_prefix_count=return_inactive_prefix_count,
             pad_expert_ids=pad_expert_ids,
+            ignore_invalid_expert=ignore_invalid_expert,
             # Skip single-CTA when disallowed or when buckets exceed one CTA.
             try_single_cta=(
                 allow_single_cta and num_experts + 1 <= _CUDA_DEFAULT_MAX_BUCKETS

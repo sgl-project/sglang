@@ -10,6 +10,7 @@ top-k.
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 from typing import Any, NamedTuple, Optional
 
 import msgspec
@@ -59,6 +60,22 @@ _MXFP4_WEIGHTS = dict(
     symmetric=True,
     dynamic=False,
 )
+
+
+def flatten_dfly_config_groups(groups: Mapping[str, Any]) -> dict[str, Any]:
+    """Flatten nested compressed-tensors config_groups (e.g. dfly_private_lm_head,
+    dfly_lc_proj nested under draft_fp8_block_dfly)."""
+    flat: dict[str, Any] = {}
+    for name, grp in groups.items():
+        if not isinstance(grp, Mapping):
+            continue
+        nested = {
+            k: v for k, v in grp.items() if isinstance(v, Mapping) and "targets" in v
+        }
+        flat[name] = {k: v for k, v in grp.items() if k not in nested}
+        if nested:
+            flat.update(flatten_dfly_config_groups(nested))
+    return flat
 
 
 class DFlyLayout(NamedTuple):

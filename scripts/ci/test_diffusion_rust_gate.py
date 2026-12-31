@@ -90,6 +90,7 @@ class TestDiffusionRustGate(unittest.TestCase):
         functions = "\n".join(
             re.search(rf"^{name}\(\) \{{\n.*?^\}}", source, re.M | re.S)[0]
             for name in (
+                "bootstrap_uv",
                 "configure_environment",
                 "require_prebuilt_rust_exts",
                 "setup_cargo_cache",
