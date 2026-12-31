@@ -492,6 +492,9 @@ class RotaryEmbedding(BaseFusedOp):
         as the query. The JIT kernel writes it directly for full-head rotary
         and leaves ``query`` untouched; every other path rotates ``query`` and
         casts it into ``q_out``."""
+        if offsets is not None:
+            positions = positions + offsets
+
         # q_out the JIT kernel writes itself
         jit_q_out = None
         if not self.use_fallback_kernel:

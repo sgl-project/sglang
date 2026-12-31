@@ -107,6 +107,8 @@ def kill_process_tree(
     include_parent: bool = True,
     skip_pid: int = None,
     wait_timeout: Optional[float] = 60,
+    *,
+    self_exit_code: int = 1,
 ):
     """Kill the process and all its child processes.
 
@@ -115,8 +117,11 @@ def kill_process_tree(
     returning without waiting leaves the GPU context, the pinned host memory
     and the ports held for seconds; pass `None` only where blocking is
     unacceptable, such as a `__del__`. The `parent_pid == os.getpid()` branch
-    calls `sys.exit(0)` and cannot wait for itself -- use
-    `include_parent=False` if child reap must finish first.
+    sends SIGKILL to itself and, if that does not terminate the process (e.g.
+    Linux container PID 1 ignores self-sent SIGKILL), calls
+    `os._exit(self_exit_code)` directly so failures do not report exit 0 and
+    background-thread callers still terminate the process; it cannot wait for
+    itself -- use `include_parent=False` if child reap must finish first.
     """
     logger.info(
         f"kill_process_tree called: parent_pid={parent_pid}, "
@@ -147,7 +152,10 @@ def kill_process_tree(
         try:
             if parent_pid == os.getpid():
                 itself.kill()
-                sys.exit(0)
+                # Linux container PID 1 ignores self-sent SIGKILL; exit the whole
+                # process directly without flushing stdio (flushing from a SIGQUIT
+                # handler or into a backpressured log pipe can deadlock).
+                os._exit(self_exit_code)
 
             itself.kill()
 
@@ -208,10 +216,14 @@ def available_cpu_count() -> int:
     return count if quota is None else max(1, min(count, math.ceil(quota)))
 
 
+_PROC_CGROUP = "/proc/self/cgroup"
+_PROC_MOUNTINFO = "/proc/self/mountinfo"
+
+
 def _cgroup_cpu_quota(
     *,
-    proc_cgroup: str = "/proc/self/cgroup",
-    mountinfo: str = "/proc/self/mountinfo",
+    proc_cgroup: str = _PROC_CGROUP,
+    mountinfo: str = _PROC_MOUNTINFO,
 ) -> Optional[float]:
     """The CPU quota, in CPUs, set on this process's own cgroup.
 
@@ -221,14 +233,18 @@ def _cgroup_cpu_quota(
     """
     try:
         with open(proc_cgroup) as f:
-            entries = f.read().splitlines()
+            entries = [
+                (controllers, path)
+                for _, controllers, path in (
+                    line.split(":", 2) for line in f.read().splitlines()
+                )
+            ]
         with open(mountinfo) as f:
             mounts = [_parse_mountinfo_line(line) for line in f.read().splitlines()]
     except (OSError, ValueError, IndexError):
         return None
     quotas = []
-    for entry in entries:
-        _, controllers, path = entry.split(":", 2)
+    for controllers, path in entries:
         if controllers == "":
             fstype, controller, read = "cgroup2", None, _read_cgroup2_quota
         elif "cpu" in controllers.split(","):

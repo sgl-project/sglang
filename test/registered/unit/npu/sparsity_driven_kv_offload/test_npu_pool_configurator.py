@@ -12,6 +12,9 @@ from sglang.test.pool_configurator_fixtures import (
     configure_dsa_model as _configure_dsa_model,
 )
 from sglang.test.pool_configurator_fixtures import (
+    make_draft_runner as _make_draft_runner,
+)
+from sglang.test.pool_configurator_fixtures import (
     make_model_runner as _make_model_runner,
 )
 from sglang.test.pool_configurator_fixtures import (
@@ -120,7 +123,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_standalone.return_value = False
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
+        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
 
         with (
             get_context().override_server_args(
@@ -250,7 +253,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.kv_cache_dtype = torch.bfloat16
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
+        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
         with (
             get_context().override_server_args(
                 attention_backend="ascend",
@@ -353,7 +356,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.kv_cache_dtype = torch.bfloat16
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
+        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
 
         cases = (
             # requested, attention-DP, outer DP, PD extras, expected rows
@@ -443,7 +446,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
 
                     mock_sparse_budget.assert_called_once()
 
-    def test_pd_sparse_best_effort_sets_the_running_limit(self):
+    def test_pd_sparse_requests_share_the_token_pool(self):
         self._check_sparse_running_limit("decode", 3)
 
     def test_mixed_sparse_best_effort_sets_the_running_limit(self):
@@ -480,9 +483,15 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.kv_cache_dtype = torch.bfloat16
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
+        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
         mr.config_from_budget.side_effect = lambda budget: (
             KVCacheConfigurator.config_from_budget(mr, budget)
+        )
+        mr._apply_local_token_cap.side_effect = lambda tokens: (
+            KVCacheConfigurator._apply_local_token_cap(mr, tokens)
+        )
+        mr._sync_pp_token_capacity.side_effect = lambda tokens: (
+            KVCacheConfigurator._sync_pp_token_capacity(mr, tokens)
         )
         mr._apply_token_constraints.side_effect = lambda tokens: (
             KVCacheConfigurator._apply_token_constraints(mr, tokens)
@@ -502,7 +511,6 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
             disaggregation_decode_extra_slots=extra_rows,
             page_size=page_size,
             max_running_requests=max_running_requests,
-            num_reserved_decode_tokens=8192,
             speculative_algorithm="EAGLE",
             speculative_num_steps=2,
             speculative_num_draft_tokens=3,
@@ -544,7 +552,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
             )
 
             # The tightest of HBM, complete contexts and the per-rank request limit wins.
-            for available, cap, bs in (
+            mixed_cases = (
                 (2 * request_bytes + fixed_slot_map_bytes - 1, None, 1),
                 (2 * request_bytes + fixed_slot_map_bytes, None, 2),
                 (5 * request_bytes + fixed_slot_map_bytes, 3 * aligned_context_len, 3),
@@ -555,7 +563,16 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 ),
                 (2 * request_bytes + fixed_slot_map_bytes, 5 * aligned_context_len, 2),
                 (5 * request_bytes + fixed_slot_map_bytes, None, 4),
-            ):
+            )
+            # PD keeps four resident slots even with only one window of tokens.
+            pd_available = 6 * request_bytes + fixed_slot_map_bytes
+            pd_cases = (
+                (pd_available, None, 4),
+                (pd_available, aligned_context_len, 4),
+                (pd_available, 10 * aligned_context_len, 4),
+                (pd_available, 3 * aligned_context_len - 1, 4),
+            )
+            for available, cap, bs in pd_cases if mode == "decode" else mixed_cases:
                 with self.subTest(available=available, cap=cap):
                     mr.sparse_kv_budget_plan = None
                     mr._profile_available_bytes.return_value = available
@@ -605,7 +622,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                         plan.resident_buffers["last_prefix"].shape[0], bs + 2
                     )
 
-            for available, cap, error in (
+            mixed_errors = (
                 (
                     5 * request_bytes + fixed_slot_map_bytes,
                     aligned_context_len - 1,
@@ -617,6 +634,10 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                     "one sparse KV resident row",
                 ),
                 (request_bytes + fixed_slot_map_bytes, None, "Not enough memory"),
+            )
+            pd_errors = ((request_bytes, None, "Not enough memory"),)
+            for available, cap, error in (
+                pd_errors if mode == "decode" else mixed_errors
             ):
                 with self.subTest(available=available, cap=cap):
                     mr.sparse_kv_budget_plan = None

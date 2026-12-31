@@ -330,9 +330,7 @@ class Qwen3Attention(nn.Module):
             and self.use_table_qk_norm_rope
             and type(self) is Qwen3Attention
             and type(self.rotary_emb) is RotaryEmbedding
-            and quant_config is None
-            and attn_tp_size == 1
-            and self.head_dim == 128
+            and self.head_dim in (128, 256)
             and current_arch().is_sm(9)
             and attention_backends()[0] in ("fa3", "flashinfer")
             and get_spec().speculative_algorithm is None

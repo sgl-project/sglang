@@ -293,7 +293,7 @@ from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     pyspy_dump_schedulers,
     trigger_cuda_user_coredump,
 )
-from sglang.srt.utils.flatten import is_prompt_column_name
+from sglang.srt.utils.flatten import PACKED_PROMPT_COLUMN_PREFIX, is_prompt_column_name
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (
@@ -498,7 +498,7 @@ class ReqState:
     # sent once at prefill completion, and their cached response fields.
     input_top_logprobs_weights: Optional[np.ndarray] = None
     input_top_logprobs_weights_fields: Optional[Dict[str, Any]] = None
-    input_logprob_columns: Optional[dict[str, list]] = None
+    input_logprob_columns: Optional[dict[str, Any]] = None
 
     # For detokenized logprobs
     input_token_logprobs: List[Any] = dataclasses.field(default_factory=list)
@@ -676,11 +676,24 @@ def _build_top_logprobs_weights_fields(
     return {"input_top_logprobs_weights_flat": weights.reshape(-1).tolist()}
 
 
-def input_logprob_column_fields(columns: dict[str, np.ndarray]) -> dict[str, list]:
-    """Aligned prompt columns: first row -1 for integer columns, null otherwise; log zero is null."""
+def input_logprob_column_fields(columns: dict[str, np.ndarray]) -> dict[str, Any]:
+    """Nested columns pad the first position with -1 for IDs and null for floats.
+    Nested log zero is null. Packed columns omit the padding and carry little-endian bytes."""
     fields = {}
-    for name, array in columns.items():
+    for key, array in columns.items():
+        name = key.removeprefix(PACKED_PROMPT_COLUMN_PREFIX)
         if not is_prompt_column_name(name):
+            continue
+        if name in fields:
+            raise ValueError(f"duplicate prompt column {name}")
+        if key != name:
+            data = np.ascontiguousarray(array, dtype=array.dtype.newbyteorder("<"))
+            fields[name] = {
+                "data_b64": pybase64.b64encode(data).decode("ascii"),
+                "dtype": data.dtype.name,
+                "shape": list(data.shape),
+                "null_prefix": 1,
+            }
             continue
         is_id = np.issubdtype(array.dtype, np.integer)
         first = -1 if is_id else None
@@ -2332,19 +2345,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             input_ids[:] = truncated
 
         input_token_num = len(input_ids) if input_ids is not None else 0
-        input_token_num += self.num_reserved_tokens
         max_new_tokens = obj.sampling_params.get("max_new_tokens")
-        context_max_new_tokens = self.max_req_len - input_token_num
+        context_max_new_tokens = (
+            self.max_req_len - input_token_num - self.num_reserved_tokens
+        )
         if (
             self.validate_total_tokens
             and max_new_tokens is not None
             and max_new_tokens > context_max_new_tokens
         ):
+            reservation = (
+                f" With {self.num_reserved_tokens} tokens reserved for speculative "
+                f"decoding, at most {max(0, context_max_new_tokens)} completion tokens fit."
+                if self.num_reserved_tokens
+                else ""
+            )
             if self.allow_auto_truncate:
                 logger.warning(
                     f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
                     f"exceeds the model's context length ({self.max_req_len} tokens "
-                    "on this server). Truncating max_new_tokens."
+                    f"on this server).{reservation} Truncating max_new_tokens."
                 )
                 obj.sampling_params["max_new_tokens"] = max(0, context_max_new_tokens)
             else:
@@ -2354,8 +2374,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"{get_context_length_sentence(self.max_req_len)} "
                     f"You requested a total of {total_tokens} "
                     f"tokens: {input_token_num} tokens from the input messages and "
-                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
-                    f"of tokens in the input messages or the completion to fit within the limit."
+                    f"{max_new_tokens} tokens for the completion.{reservation} "
+                    "Please reduce the number of tokens in the input messages or "
+                    "the completion to fit within the limit."
                 )
                 raise ValueError(error_msg)
 

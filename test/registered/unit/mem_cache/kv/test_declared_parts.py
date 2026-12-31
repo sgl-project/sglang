@@ -413,7 +413,7 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.environ import envs
         from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
         from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
-            MultiLayerEagleWorkerV2,
+            compute_draft_window_reaches,
         )
 
         for draft_window in (8, 32):
@@ -442,11 +442,7 @@ class TestDeclaredParts(CustomTestCase):
                         )
                         for depth in range(2)
                     ]
-                    worker = object.__new__(MultiLayerEagleWorkerV2)
-                    worker._draft_worker = SimpleNamespace(
-                        draft_runner_list=runners, draft_extend_num_front_tokens=front
-                    )
-                    reaches = worker.draft_window_reaches
+                    reaches = compute_draft_window_reaches(runners, front)
                     self.assertEqual(reaches, {"draft_swa": draft_window + front})
                     storage.bind_window_retention(16, reaches)
                     cache = _radix_cache(storage)
@@ -538,7 +534,9 @@ class TestDeclaredParts(CustomTestCase):
         cfg._unified_plan = None
         cfg._unified_sized = None
         cfg.is_draft_worker = False
-        cfg.spec_aux_config = SimpleNamespace(draft_kv_num_layers=1)
+        cfg.draft_runners = (
+            SimpleNamespace(layer_info=SimpleNamespace(num_effective_layers=1)),
+        )
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         cfg.spec_algorithm = SpeculativeAlgorithm.DSPARK
@@ -586,7 +584,7 @@ class TestDeclaredParts(CustomTestCase):
                 cfg._unified_config_from_budget(1 << 20)
             self.assertIsNone(cfg._unified_plan)
             # No-KV speculation must not be rejected merely for lacking placement.
-            cfg.spec_aux_config.draft_kv_num_layers = 0
+            cfg.draft_runners = ()
             self.assertGreater(
                 cfg._unified_config_from_budget(1 << 20).max_total_num_tokens, 0
             )
