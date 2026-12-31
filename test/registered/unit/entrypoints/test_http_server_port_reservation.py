@@ -12,11 +12,14 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import uvicorn
+from fastapi import FastAPI
 
 from sglang.srt.entrypoints import http_server
+from sglang.srt.runtime_context import create_context, use_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -77,13 +80,13 @@ def _launch(monkeypatch, server_args, during_load, http_server_func):
 
 
 @pytest.fixture
-def uvicorn_log(monkeypatch):
+def uvicorn_errors(monkeypatch):
     # uvicorn.Config re-runs dictConfig, which drops handlers added to its loggers.
     messages = []
     monkeypatch.setattr(
         logging.getLogger("uvicorn.error"),
-        "info",
-        lambda message, *args, **kwargs: messages.append(message % args),
+        "error",
+        lambda message, *args, **kwargs: messages.append(str(message)),
     )
     return messages
 
@@ -153,6 +156,46 @@ def test_busy_port_falls_back_to_the_servers_own_bind(monkeypatch):
             run_http_server,
         )
     assert received["reserved_socket"] is None
+
+
+@pytest.mark.parametrize("reserve_port", [True, False])
+def test_port_conflict_aborts_before_warmup(monkeypatch, uvicorn_errors, reserve_port):
+    """A launch that loses the port must fail before warming up the other server."""
+    monkeypatch.setattr(http_server, "app", FastAPI(lifespan=http_server.lifespan))
+    monkeypatch.setattr(http_server, "_global_state", None)
+    # A regression must not leave the test running a listenerless server.
+    monkeypatch.setattr(uvicorn.Server, "main_loop", AsyncMock())
+    warmed_up = threading.Event()
+
+    with socket.socket() as other:
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        other.bind((HOST, 0))
+        args = ServerArgs(model_path="dummy", host=HOST, port=other.getsockname()[1])
+        reserved = http_server._reserve_http_socket(args) if reserve_port else None
+        try:
+            if reserve_port:
+                assert reserved is not None
+            other.listen()
+            with (
+                use_context(create_context(args, role="tokenizer")),
+                pytest.raises(SystemExit) as exc,
+            ):
+                http_server._setup_and_run_http_server(
+                    args,
+                    tokenizer_manager=MagicMock(),
+                    template_manager=MagicMock(),
+                    port_args=None,
+                    scheduler_infos=[{}],
+                    subprocess_watchdog=None,
+                    execute_warmup_func=lambda _: warmed_up.set(),
+                    reserved_socket=reserved,
+                )
+        finally:
+            _close(reserved)
+
+    assert exc.value.code != 0
+    assert f"[Errno {errno.EADDRINUSE}]" in "\n".join(uvicorn_errors)
+    assert not warmed_up.is_set()
 
 
 def test_uvicorn_serves_on_a_bound_socket_it_did_not_listen_on():

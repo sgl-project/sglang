@@ -337,6 +337,20 @@ async def init_multi_tokenizer() -> ServerArgs:
     return server_args
 
 
+class _WarmupServer(uvicorn.Server):
+    """Start the single-worker warmup only after uvicorn has a listener."""
+
+    async def startup(self, sockets=None):
+        self.reserved_socket = sockets[0] if sockets else None
+        app.starting_server = self
+        try:
+            await super().startup(sockets=sockets)
+        finally:
+            del app.starting_server
+        if self.started and not self.should_exit:
+            self.warmup_thread.start()
+
+
 @asynccontextmanager
 async def lifespan(fast_api_app: FastAPI):
     warmup_thread = None
@@ -499,7 +513,15 @@ async def lifespan(fast_api_app: FastAPI):
             target=_wait_and_warmup,
             kwargs=warmup_thread_kwargs,
         )
-        warmup_thread.start()
+        server = getattr(fast_api_app, "starting_server", None)
+        if server is None:
+            # Embedded apps, Granian and multi-tokenizer workers own their startup.
+            warmup_thread.start()
+        else:
+            if server.reserved_socket is not None:
+                # uvloop can swallow EADDRINUSE on a pre-bound socket.
+                server.reserved_socket.listen(server.config.backlog)
+            server.warmup_thread = warmup_thread
 
         # Start the HTTP server
         yield
@@ -515,7 +537,7 @@ async def lifespan(fast_api_app: FastAPI):
             await asyncio.to_thread(
                 _global_state.tokenizer_manager.finish_token_map_record
             )
-        if warmup_thread is not None:
+        if warmup_thread is not None and warmup_thread.ident is not None:
             warmup_thread.join()
         if metrics_renderer is not None:
             await metrics_renderer.aclose()
@@ -3442,7 +3464,7 @@ def _setup_and_run_http_server(
 
                 from sglang.srt.entrypoints.ssl_utils import SSLCertRefresher
 
-                server = uvicorn.Server(config)
+                server = _WarmupServer(config)
                 tokenizer_manager.set_server_stop_hook(
                     lambda: setattr(server, "should_exit", True)
                 )
@@ -3468,7 +3490,7 @@ def _setup_and_run_http_server(
             else:
                 # Default case, one tokenizer process.
                 # A Server rather than uvicorn.run(), so shutdown can ask it to stop.
-                server = uvicorn.Server(
+                server = _WarmupServer(
                     uvicorn.Config(
                         app,
                         host=get_serving().host,
