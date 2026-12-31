@@ -2230,7 +2230,9 @@ def test_eplb_counts_sequence_parallel_prefill_steps(
     p = _placement_stub(monkeypatch)
     p.started = True
     batch = SimpleNamespace(
-        forward_mode=ForwardMode.EXTEND, input_ids=torch.empty(real)
+        forward_mode=ForwardMode.EXTEND,
+        input_ids=torch.empty(tokens),
+        global_num_token_non_padded_cpu=real,
     )
     p.on_forward_end(batch)
     assert p.tokens == int(total.sum()) // EPLB_TOPK
