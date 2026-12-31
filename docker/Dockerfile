@@ -2,7 +2,10 @@
 
 ARG ENABLE_SGL_NVIDIA_MEGA=1
 
-ARG CUDA_VERSION=13.0.3
+# MSA has no versioned release yet; pin a commit with the multi-head q8kv4 indexer,
+# strided cache views, and the SM107 decode indexer and NVFP4 dequant.
+ARG MSA_COMMIT=6cf16657b22e7bf9fdaf9e8f6dc9b07b09027a6b
+ARG CUDA_VERSION=13.4.1
 ARG UV_VERSION=latest
 ARG PYTHON_VERSION=3.12
 # AWS EFA userspace (libfabric, aws-ofi-nccl), see scripts/install_efa.sh.
@@ -16,7 +19,7 @@ FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS base
 ARG TARGETARCH
 ARG BUILD_TYPE=all
 ARG BRANCH_TYPE=remote
-ARG SGL_KERNEL_VERSION=0.4.11
+ARG SGL_KERNEL_VERSION=0.4.12
 ARG SGL_VERSION
 ARG USE_LATEST_SGLANG=0
 ARG GDRCOPY_VERSION=2.5.1
@@ -25,9 +28,9 @@ ARG PIP_DEFAULT_INDEX
 ARG UBUNTU_MIRROR
 ARG GITHUB_ARTIFACTORY=github.com
 ARG INSTALL_FLASHINFER_JIT_CACHE=0
-ARG FLASHINFER_VERSION=0.7.6.post1
+ARG FLASHINFER_VERSION=0.7.8
 ARG MOONCAKE_VERSION=0.3.14
-ARG MSCCLPP_VERSION=sglang-v0.10.1
+ARG MSCCLPP_VERSION=sglang-v0.10.4
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
@@ -47,6 +50,10 @@ fi
 # create virtual env for sglang to avoid conflict with system python packages
 ARG PYTHON_VERSION
 COPY --from=uv /uv /uvx /usr/local/bin/
+# torch 2.15: its NCCL2 path crashes EPLB rebalance (#45456); Triton uses the image's ptxas.
+ENV TORCH_DIST_USE_NCCL2=0 \
+    TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
+
 ENV UV_PYTHON_INSTALL_DIR=/opt/python \
     UV_PYTHON_PREFERENCE=only-managed \
     UV_LINK_MODE=copy \
@@ -202,11 +209,13 @@ RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.ru
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --upgrade pip setuptools wheel html5lib six \
     && case "$CUDA_VERSION" in \
-        13.0.3) ;; \
+        13.0.3) KERNEL_INDEX="" ;; \
+        # The sglang wheel index carries the +cu134 builds of the pinned kernel.
+        13.4.1) KERNEL_INDEX="--index-url https://docs.sglang.ai/whl/cu134/" ;; \
         *) echo "Unsupported CUDA version: $CUDA_VERSION" && exit 1 ;; \
     esac \
     # --no-deps prevents uv from pulling torch from default PyPI
-    && uv pip install sglang-kernel==${SGL_KERNEL_VERSION} --reinstall --no-deps
+    && uv pip install sglang-kernel==${SGL_KERNEL_VERSION} ${KERNEL_INDEX} --reinstall --no-deps
 
 # Copy the dependency spec, Rust extension sources, and shared API types.
 # Split from the pip install so changes to these build inputs invalidate the
@@ -222,6 +231,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     case "$CUDA_VERSION" in \
         13.0.3) CUINDEX=130 ;; \
+        13.4.1) CUINDEX=134 ;; \
         *) echo "Unsupported CUDA version: $CUDA_VERSION" && exit 1 ;; \
     esac \
     && cd /tmp/sglang_deps/python \
@@ -262,11 +272,13 @@ FROM torch_deps AS hpc_ops_builder
 # HPC-Ops (https://github.com/Tencent/hpc-ops, MIT): fused attention / MoE /
 # RoPE kernels from the Tencent Hunyuan AI Infra team, consumed by the opt-in
 # hpc_ops attention and MoE runner backends.
-ARG HPC_OPS_COMMIT=ab1a402724635507037426068f6cddc3d30dc0a8
+ARG HPC_OPS_COMMIT=d26f3998ce5a6c04ae05f63759cbcb2151ac6392
 
 WORKDIR /build
 
-# The kernels target Hopper (sm90a) only, so skip non-x86_64 images.
+# Build Hopper (sm90a) and RTX PRO Blackwell (sm120a) modules into one wheel;
+# hpc picks the module for the running GPU at import time. SM_ARCH must be set
+# because the build stage has no GPU to probe. x86_64 only.
 # setup.py derives the version from `git rev-parse`, so keep the .git dir
 # (a source zip archive would not build).
 RUN mkdir -p /wheels && \
@@ -274,7 +286,7 @@ RUN mkdir -p /wheels && \
         git clone https://github.com/Tencent/hpc-ops.git && \
         cd hpc-ops && \
         git checkout ${HPC_OPS_COMMIT} && \
-        python3 setup.py bdist_wheel -d /wheels; \
+        SM_ARCH=90,120 python3 setup.py bdist_wheel -d /wheels; \
     fi
 
 ########################################################
@@ -283,10 +295,11 @@ RUN mkdir -p /wheels && \
 FROM torch_deps AS halops_wheel
 
 # HALOps (https://github.com/PaddlePaddle/HALOps): MXFP8 w8a8 dense GEMM kernels
-# for the opt-in --fp8-gemm-backend=halops. Only prebuilt wheels are published,
-# so fetch the one matching this image's Python and platform. A missing or
-# mismatched wheel leaves /wheels empty and the install step skips it.
-ARG HALOPS_VERSION=0.1.0
+# for the opt-in --fp8-gemm-backend=halops and the DSA prefill top-k. Only
+# prebuilt wheels are published, so fetch the one matching this image's Python
+# and platform. A missing or mismatched wheel leaves /wheels empty and the
+# install step skips it.
+ARG HALOPS_VERSION=0.2.0
 ARG HALOPS_INDEX_URL=https://www.paddlepaddle.org.cn/packages/stable/cu132/halops/
 
 WORKDIR /build
@@ -310,6 +323,7 @@ ARG FLASHINFER_VERSION
 RUN --mount=type=cache,target=/root/.cache/uv \
     case "$CUDA_VERSION" in \
         13.0.3) CUINDEX=130 ;; \
+        13.4.1) CUINDEX=134 ;; \
         *) echo "Unsupported CUDA version: $CUDA_VERSION" && exit 1 ;; \
     esac \
     && mkdir -p /flashinfer_jit_output \
@@ -414,7 +428,7 @@ WORKDIR /sgl-workspace
 # Copy artifacts from parallel builders
 # =============================================================================
 
-# Copy HPC-Ops wheel and install (empty on non-x86_64; kernels are sm90a-only)
+# Copy HPC-Ops wheel and install (empty on non-x86_64; kernels are sm90a / sm120a)
 COPY --from=hpc_ops_builder /wheels /tmp/wheels/hpc-ops
 RUN --mount=type=cache,target=/root/.cache/uv \
     if ls /tmp/wheels/hpc-ops/*.whl >/dev/null 2>&1; then \
@@ -686,15 +700,13 @@ ENV SGLANG_RUST_BUILD_MODE=never
 COPY --from=router_builder /build/sgl-router-bin /opt/sglang/bin/sgl-router
 
 # sgl-nvidia-mega: the NVIDIA megakernel plugin, inert unless a server passes
-# --enable-nvidia-megakernel. Installed with CUDA >= 12.9 only (its kernels are
+# --enable-megakernel (its kernels are
 # SM103, compiled at runtime); disable with --build-arg ENABLE_SGL_NVIDIA_MEGA=0.
 ARG ENABLE_SGL_NVIDIA_MEGA
 RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
     --mount=type=cache,target=/root/.cache/uv \
     if [ "${ENABLE_SGL_NVIDIA_MEGA}" != "1" ]; then \
         echo "[sgl-nvidia-mega] skip (ENABLE_SGL_NVIDIA_MEGA=${ENABLE_SGL_NVIDIA_MEGA})"; \
-    elif ! printf '%s\n' 12.9 "${CUDA_VERSION}" | sort -V -C; then \
-        echo "[sgl-nvidia-mega] skip (CUDA_VERSION=${CUDA_VERSION} < 12.9)"; \
     else \
         mkdir -p /sgl-workspace/sgl-nvidia-mega \
         && cp -a /tmp/mega-src/. /sgl-workspace/sgl-nvidia-mega/ \
@@ -704,6 +716,29 @@ RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
         && uv pip install --no-deps -e . \
         && cd / \
         && python3 -c "from importlib.metadata import entry_points; assert any(e.name == 'nvidia_megakernel' for e in entry_points(group='sglang.srt.plugins')), 'sgl-nvidia-mega plugin not registered'"; \
+    fi
+
+# MiniMax MSA (https://github.com/MiniMax-AI/MSA, MIT), editable because prefill compiles
+# against its CUTLASS submodule; installed last so nothing overwrites its top-level packages.
+# MSA no longer ships an SGLang plugin; sgl-nvidia-mega serves --enable-megakernel
+# for MiniMax-M3.1.
+ARG MSA_COMMIT
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eu; \
+    if [ -z "${MSA_COMMIT}" ]; then \
+        echo 'WARNING: MSA_COMMIT is empty; the MSA kernels are not installed' >&2; \
+    else \
+        printf '%s\n' "${MSA_COMMIT}" | grep -Eq '^[0-9a-f]{40}$'; \
+        git init /sgl-workspace/minimax-msa; \
+        git -C /sgl-workspace/minimax-msa remote add origin https://github.com/MiniMax-AI/MSA.git; \
+        git -C /sgl-workspace/minimax-msa fetch --depth 1 origin "${MSA_COMMIT}"; \
+        git -C /sgl-workspace/minimax-msa checkout --detach FETCH_HEAD; \
+        git -C /sgl-workspace/minimax-msa submodule update --init --recursive; \
+        python3 -m pip install --no-deps -e /sgl-workspace/minimax-msa; \
+        test -f /sgl-workspace/minimax-msa/third_party/cutlass/include/cutlass/cutlass.h; \
+        python3 -c "import importlib.metadata as m; d = m.packages_distributions(); \
+bad = {k: d.get(k) for k in ('inference', 'datas', 'msa_v1') if d.get(k) != ['minimax-msa']}; \
+assert not bad, f'MSA top-level packages are shadowed or missing: {bad}'"; \
     fi
 
 # Set workspace directory
@@ -768,8 +803,8 @@ RUN --mount=type=cache,target=/var/cache/apt,id=runtime-apt \
     curl \
     ffmpeg \
     git \
-    # Runtime libraries
-    libopenmpi3 \
+    # Keep Ubuntu libfabric1 and its dependent libopenmpi3 out of this stage.
+    # On arm64 the loader cache can prefer Ubuntu libfabric over AWS EFA.
     libnuma1 \
     numactl \
     libibverbs1 \
@@ -788,7 +823,6 @@ RUN --mount=type=cache,target=/var/cache/apt,id=runtime-apt \
     libhiredis1.1.0 \
     libcurl4 \
     libczmq4 \
-    libfabric1 \
     libssl-dev \
     # RDMA runtime
     rdma-core \

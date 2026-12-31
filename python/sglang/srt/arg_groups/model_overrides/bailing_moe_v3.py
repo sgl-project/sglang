@@ -5,12 +5,22 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    attention_backends_of,
     model_config_of,
+    register_dspark_dp_a2a_backends,
+    require_static_dspark_ragged_verify,
     resolving_view,
 )
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
+
+register_dspark_dp_a2a_backends(
+    "BailingMoeV3ForCausalLM", ("none", "megamoe", "mori", "deepep")
+)
+register_dspark_dp_a2a_backends(
+    "BailingMoeV3VLForConditionalGeneration", ("none", "megamoe", "mori", "deepep")
+)
 
 
 @_register_for(
@@ -19,10 +29,13 @@ logger = logging.getLogger(__name__)
 )
 def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
+    model_config = model_config_of(server_args)
+    if sparse := getattr(model_config, "ling_sparse_config", None):
+        return _ling_csa_overrides(cfg, model_config.dtype, sparse)
     if (
         cfg.moe_runner_backend != "auto"
         or cfg.device != "cuda"
-        or cfg.moe_a2a_backend != "none"
+        or cfg.moe_a2a_backend not in (None, "none")
         or get_platform().is_hip
     ):
         return {}
@@ -31,7 +44,6 @@ def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
     ):
         return {}
 
-    model_config = model_config_of(server_args)
     if model_config.quantization != "fp8" or not model_config.is_fp4_experts:
         return {}
 
@@ -42,3 +54,60 @@ def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
         model_arch,
     )
     return {"moe_runner_backend": "flashinfer_mxfp4"}
+
+
+@_register_for("BailingMoeV3VLForConditionalGeneration")
+def _bailing_moe_v3_vl_nextn_overrides(server_args: Any, hf_config: Any) -> dict:
+    cfg = resolving_view(server_args)
+    if (
+        cfg.speculative_algorithm not in ("NEXTN", "EAGLE")
+        or cfg.speculative_draft_model_path not in (None, cfg.model_path)
+        or cfg.speculative_draft_attention_backend is not None
+        or cfg.page_size is not None
+        or not get_platform().is_sm100
+    ):
+        return {}
+
+    # The FlashInfer MLA draft-extend forward has no CUDA graph; trtllm_mla has
+    # one and requires page_size 32 or 64.
+    logger.info(
+        "Bailing V3 VL with NEXTN: speculative_draft_attention_backend=trtllm_mla, "
+        "page_size=64."
+    )
+    return {"speculative_draft_attention_backend": "trtllm_mla", "page_size": 64}
+
+
+def _ling_csa_overrides(cfg, dtype, sparse):
+    from torch import bfloat16
+
+    if cfg.device != "cuda" or not (get_platform().is_sm90 or get_platform().is_sm100):
+        raise ValueError("CSA requires FlashMLA on CUDA SM90 or SM10x")
+    if set(attention_backends_of(cfg)) - {None, "dsa"}:
+        raise ValueError("CSA requires DSA for both prefill and decode")
+    if dtype != bfloat16 or cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+        raise ValueError("CSA requires BF16 activations and KV")
+    if cfg.page_size not in (None, 64) or sparse.compress_ratio != 4:
+        raise ValueError("CSA requires 16 index keys per 64-token page")
+    cp = cfg.enable_prefill_cp or cfg.dcp_size != 1 or cfg.attn_cp_size != 1
+    if cfg.enable_mixed_chunk or cp:
+        raise ValueError("CSA requires unmixed chunks and replicated index keys")
+    if cfg.enable_lmcache or cfg.enable_unified_memory or cfg.enable_kv_cache_sharding:
+        raise ValueError("CSA requires local paged KV with request-owned tails")
+    if cfg.speculative_algorithm and cfg.speculative_algorithm.upper() != "DSPARK":
+        raise ValueError("CSA speculative decoding requires DSpark")
+    require_static_dspark_ragged_verify(cfg, "CSA")
+    if cfg.disaggregation_mode != "null" and (
+        cfg.disaggregation_transfer_backend
+        not in ("mooncake", "mooncake_tcp", "nixl", "mori")
+        or cfg.disaggregation_decode_host_receive_threshold < 1
+        or cfg.disaggregation_decode_retraction_backup == "host_pool"
+        or cfg.disaggregation_decode_enable_offload_kvcache
+    ):
+        raise ValueError("CSA requires PD device receive and CPU tensor retraction")
+    return {
+        "page_size": 64,
+        "kv_cache_dtype": "bf16",
+        "attention_backend": "dsa",
+        "dsa_prefill_backend": "flashmla_sparse",
+        "dsa_decode_backend": "flashmla_sparse",
+    }

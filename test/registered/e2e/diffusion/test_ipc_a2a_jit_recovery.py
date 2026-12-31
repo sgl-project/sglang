@@ -24,7 +24,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
     maybe_init_distributed_environment_and_model_parallel,
 )
-from sglang.multimodal_gen.runtime.layers.usp import (
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     _usp_input_all_to_all,
     _usp_output_all_to_all,
 )

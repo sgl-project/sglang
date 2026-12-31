@@ -3,9 +3,15 @@ import importlib.util
 from typing import Optional
 
 import torch
+from packaging.version import Version
 
 from sglang.kernels.arch import current_arch
 from sglang.srt.environ import envs
+from sglang.srt.utils import cpu_has_amx_support, is_cpu
+
+_is_cpu_amx = is_cpu() and cpu_has_amx_support()
+if _is_cpu_amx:
+    import sgl_kernel  # noqa: F401
 
 _linear_bf16_fp32_algo = envs.SGLANG_OPT_BF16_FP32_GEMM_ALGO.get()
 _HPC_GEMM_WEIGHT_CACHE_ATTR = "_sglang_bf16xfp32_weight_cache"
@@ -103,8 +109,20 @@ def hpc_bf16xfp32_gemm_enabled() -> bool:
     return _linear_bf16_fp32_algo == "hpc" and _hpc_gemm_bf16xfp32_available()
 
 
+@functools.cache
+def _supports_bf16_fp32_output(torch_version: str, hip_version: Optional[str]) -> bool:
+    # The Torch 2.9 dev build in the ROCm 7.0 image accepts out_dtype but
+    # rejects BF16 -> FP32 GEMM. Keep the existing FP32-input fallback there.
+    return hip_version is None or Version(torch_version) >= Version("2.9.1")
+
+
 def _linear_bf16_fp32_cublas(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    if x.is_cuda and x.dtype == torch.bfloat16 and y.dtype == torch.bfloat16:
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and y.dtype == torch.bfloat16
+        and _supports_bf16_fp32_output(torch.__version__, torch.version.hip)
+    ):
         return torch.mm(x, y.t(), out_dtype=torch.float32)
     return torch.mm(x.float(), y.float().t())
 
@@ -138,6 +156,12 @@ def linear_bf16_fp32(
     *,
     hpc_kernel_min_m: Optional[int] = None,
 ) -> torch.Tensor:
+    if (
+        _is_cpu_amx
+        and y.dtype == torch.float32
+        and x.dtype in (torch.bfloat16, torch.float16)
+    ):
+        return torch.ops.sgl_kernel.linear_bf16_fp32_cpu(x, y, None)
     if hpc_kernel_min_m is not None:
         output = _linear_bf16_fp32_hpc(x, y, min_m=hpc_kernel_min_m)
         if output is not None:

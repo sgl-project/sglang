@@ -22,6 +22,11 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     generate_request_id,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
+    merge_image_input_list,
+    save_first_input_image,
+    save_image_to_path,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     MeshGenerationsRequest,
     MeshListResponse,
@@ -31,19 +36,14 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.storage import cloud_stora
 from sglang.multimodal_gen.runtime.entrypoints.openai.stores import MESH_STORE
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     add_common_data_to_response,
-    merge_image_input_list,
     process_generation_batch,
-    save_first_input_image,
-    save_image_to_path,
     temp_dir_if_disabled,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
+from sglang.multimodal_gen.runtime.observability.logging import log_generation_failure
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    init_logger,
-    log_generation_failure,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 router = APIRouter(prefix="/v1/meshes", tags=["meshes"])
@@ -104,7 +104,9 @@ def _queued_job(request_id: str, req: MeshGenerationsRequest) -> Dict[str, Any]:
 async def _dispatch_job_async(
     job_id: str, batch: Req, *, output_persistent: bool = True
 ) -> None:
-    from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
+    from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+        async_scheduler_client,
+    )
 
     try:
         save_file_path_list, result = await process_generation_batch(

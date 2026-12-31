@@ -70,7 +70,7 @@ export const config = {
   // `multi-N` id carries the node count for `--nnodes N`.
   nodesOptions: [
     { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "Multi-Nodes" },
+    { id: "multi-2", label: "Multi-Node" },
   ],
 
   // MI355X 1P1D strategy presets use c16 / c48 / c256.
@@ -226,7 +226,7 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
-  // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
+  // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
 `python3 -m sglang.benchmark.serving \\
@@ -314,7 +314,7 @@ sgl-eval run mmmu_pro \\
     pro:   { gpqa_pct: 90.1, aime25_pct: 97.5, gsm8k_pct: 96.13 },
   },
 
-  // The eval set rendered in the benchmark card + "⚡ Reproduce" (the engine
+  // The eval set rendered in the benchmark card + "Reproduce" (the engine
   // ships no default — every config declares its own).
   accuracyLabels: [
     ["gpqa_pct",   "GPQA Diamond",   "%"],
@@ -356,10 +356,10 @@ sgl-eval run mmmu_pro \\
     // NVFP4 checkpoints crash at weight load on v0.5.18 (the MXFP4-packed MTP
     // layer's FP8 delegate needs the #36275 guard, merged 2026-08-26) — route
     // every NVFP4 cell to the nightly until a release contains that fix.
-    "b200|nvfp4":  "lmsysorg/sglang:dev",
-    "b300|nvfp4":  "lmsysorg/sglang:dev",
-    "gb200|nvfp4": "lmsysorg/sglang:dev",
-    "gb300|nvfp4": "lmsysorg/sglang:dev",
+    "b200|nvfp4":  "lmsysorg/sglang-nightly:dev",
+    "b300|nvfp4":  "lmsysorg/sglang-nightly:dev",
+    "gb200|nvfp4": "lmsysorg/sglang-nightly:dev",
+    "gb300|nvfp4": "lmsysorg/sglang-nightly:dev",
     h100:  "lmsysorg/sglang:latest",
     h200:  "lmsysorg/sglang:latest",
     b200:  "lmsysorg/sglang:latest",
@@ -370,10 +370,10 @@ sgl-eval run mmmu_pro \\
     // re-verify on a newer build.
     mi300x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi30x-20261028",
     mi355x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261028",
-    // Ascend NPUs: CANN 9.2.0 B060 builds for V4 Flash (A3/A5) and V4 Pro (A3).
+    // Ascend NPUs: CANN 9.2.0 B091 builds for V4 Flash (A3/A5) and V4 Pro (A3).
     // Bump when re-verifying on a newer build.
-    a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060",
-    a5: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060",
+    a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091",
+    a5: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091",
   },
 
   // Pre-selects the issue template's `model` dropdown on "Submit verified cell".
@@ -398,6 +398,9 @@ sgl-eval run mmmu_pro \\
     // with a warning (combined support is planned upstream). No `cpStrategy`
     // knob: DeepSeek-V4 supports only interleave (the runtime rejects zigzag).
     attention: {
+      // Non-NPU DeepSeek-V4 asserts attn_dp_size == 1 for interleave prefill CP
+      // (see python/sglang/srt/arg_groups/deepseek_v4_hook.py).
+      interleaveCpRequiresDp1: (s) => !["a3", "a5"].includes(s.hw),
       knobs: [
         { id: "tp", label: "TP", values: [
           null,
@@ -406,7 +409,7 @@ sgl-eval run mmmu_pro \\
           4,
           8,
           // 16 needs 16 ranks, so it is absent on single-node rather than
-          // listed as "(n/a)". Switch the Deploy panel's Nodes to Multi-Nodes
+          // listed as "(n/a)". Switch the Deploy panel's Nodes to Multi-Node
           // to get it back.
           { value: 16, hide: { workerNnodes: [1] } },
         ]},
@@ -657,11 +660,11 @@ sgl-eval run mmmu_pro \\
           env: [
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+            "SGLANG_CUSTOM_MEM_POOL=True",
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb200", "gb300"] } },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       // `auto` is a sentinel (emits no --disaggregation-ib-device flag).
       // The mlx5 names are ConnectX; ROCm nodes enumerate their NICs as rdmaN,
@@ -969,6 +972,9 @@ sgl-eval run mmmu_pro \\
     // ----- Card 6: "Hierarchical KV Cache" -----
     hicache: {
       excludesHw: ["rtxpro6000"],
+      // Decode-side radix cache rejects HiCache on SWA models
+      // (validate_decode_radix_cache), so the card is prefill and aggregated only.
+      excludesPdModes: ["decode"],
       // AMD ROCm (MI300X/MI325X/MI350X/MI355X): page_first_direct + direct io.
       amdIo: { memLayout: "page_first_direct", ioBackend: "direct", ratio: 4 },
       roleOverrides: [
@@ -1004,26 +1010,6 @@ sgl-eval run mmmu_pro \\
           prefetchPolicy: "best_effort",
         },
       ],
-      notices: [
-        {
-          when: {
-            hw: ["mi355x"], variant: ["pro"], quant: ["fp4"],
-            strategy: ["low-latency"], nodes: ["single"],
-          },
-          mode: "decode",
-          transferBackend: "mori",
-          text: "HiCache is not recommended on the decode role with MORI.",
-        },
-        {
-          when: {
-            hw: ["mi355x"], variant: ["pro-official"], quant: ["fp4"],
-            strategy: ["balanced"], nodes: ["single"],
-          },
-          mode: "decode",
-          transferBackend: "mori",
-          text: "HiCache is not recommended on the decode role with MORI.",
-        },
-      ],
       amdStorageFileOnly: true,
       backends: [
         { id: null,        label: "Auto" },
@@ -1032,7 +1018,7 @@ sgl-eval run mmmu_pro \\
           hide: { hw: ["mi300x", "mi355x"] } },
         { id: "hf3fs",     label: "HF3FS",
           hide: { hw: ["mi300x", "mi355x"] } },
-        { id: "nixl",      label: "NiXL",
+        { id: "nixl",      label: "NIXL",
           hide: { hw: ["mi300x", "mi355x"] } },
       ],
       writePolicies: [
@@ -1104,6 +1090,7 @@ sgl-eval run mmmu_pro \\
           (base.variant === "flash-official" || base.variant === "pro-official") &&
           base.specAlgorithm === "DSPARK",
         control: "slider",
+        resolvedDefault: 5,
         stripPrefixes: ["--speculative-dspark-block-size"],
         options: [
           { id: "auto", label: "Checkpoint default" },
@@ -3698,7 +3685,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",
@@ -3728,7 +3714,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",
@@ -3759,7 +3744,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",
@@ -3798,7 +3782,7 @@ sgl-eval run mmmu_pro \\
     {
       match: { hw: "b200", variant: "flash-vision", quant: "fp4", strategy: "low-latency", nodes: "single" },
       verified: true,
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -3812,7 +3796,7 @@ sgl-eval run mmmu_pro \\
     {
       match: { hw: "b200", variant: "flash-vision", quant: "fp4", strategy: "balanced", nodes: "single" },
       verified: true,
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: ["SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=1024"],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -3828,7 +3812,7 @@ sgl-eval run mmmu_pro \\
     {
       match: { hw: "b200", variant: "flash-vision", quant: "fp4", strategy: "high-throughput", nodes: "single" },
       verified: true,
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: [
         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=8320",
       ],
@@ -3850,7 +3834,7 @@ sgl-eval run mmmu_pro \\
       match: { hw: "b300", variant: "flash-vision", quant: "fp4", strategy: "low-latency", nodes: "single" },
       verified: false,
       verificationStatus: "in-progress",
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -3865,7 +3849,7 @@ sgl-eval run mmmu_pro \\
       match: { hw: "b300", variant: "flash-vision", quant: "fp4", strategy: "balanced", nodes: "single" },
       verified: false,
       verificationStatus: "in-progress",
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: ["SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=1024"],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -3882,7 +3866,7 @@ sgl-eval run mmmu_pro \\
       match: { hw: "b300", variant: "flash-vision", quant: "fp4", strategy: "high-throughput", nodes: "single" },
       verified: false,
       verificationStatus: "in-progress",
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: [
         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=8320",
       ],
@@ -3900,7 +3884,7 @@ sgl-eval run mmmu_pro \\
       match: { hw: "gb200", variant: "flash-vision", quant: "fp4", strategy: "low-latency", nodes: "single" },
       verified: false,
       verificationStatus: "in-progress",
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -3915,7 +3899,7 @@ sgl-eval run mmmu_pro \\
       match: { hw: "gb200", variant: "flash-vision", quant: "fp4", strategy: "balanced", nodes: "single" },
       verified: false,
       verificationStatus: "in-progress",
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: ["SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=1024"],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -3932,7 +3916,7 @@ sgl-eval run mmmu_pro \\
       match: { hw: "gb200", variant: "flash-vision", quant: "fp4", strategy: "high-throughput", nodes: "single" },
       verified: false,
       verificationStatus: "in-progress",
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: [
         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=8320",
       ],
@@ -3949,7 +3933,7 @@ sgl-eval run mmmu_pro \\
     {
       match: { hw: "gb300", variant: "flash-vision", quant: "fp4", strategy: "low-latency", nodes: "single" },
       verified: true,
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -3963,7 +3947,7 @@ sgl-eval run mmmu_pro \\
     {
       match: { hw: "gb300", variant: "flash-vision", quant: "fp4", strategy: "balanced", nodes: "single" },
       verified: true,
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: ["SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=1024"],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -3979,7 +3963,7 @@ sgl-eval run mmmu_pro \\
     {
       match: { hw: "gb300", variant: "flash-vision", quant: "fp4", strategy: "high-throughput", nodes: "single" },
       verified: true,
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: [
         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=8320",
       ],
@@ -4001,7 +3985,7 @@ sgl-eval run mmmu_pro \\
       match: { hw: "h200", variant: "flash-vision", quant: "fp4", strategy: "low-latency", nodes: "single" },
       verified: false,
       verificationStatus: "in-progress",
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -4017,7 +4001,7 @@ sgl-eval run mmmu_pro \\
       match: { hw: "h200", variant: "flash-vision", quant: "fp4", strategy: "balanced", nodes: "single" },
       verified: false,
       verificationStatus: "in-progress",
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -4036,7 +4020,7 @@ sgl-eval run mmmu_pro \\
       match: { hw: "h100", variant: "flash-vision", quant: "fp4", strategy: "balanced", nodes: "single" },
       verified: false,
       verificationStatus: "in-progress",
-      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (sglang PR 37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
+      warn: "DeepSeek-V4-Flash-Vision-Exp support has not shipped in an SGLang release yet (SGLang PR #37253): Docker mode already points at the preview image; for Python mode install SGLang from that PR. See [Flash Vision notes](#vision-note).",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -4096,7 +4080,6 @@ sgl-eval run mmmu_pro \\
         "--speculative-draft-model-path {{MODEL_NAME}}",
         "--speculative-draft-model-quantization modelslim",
         "--speculative-draft-attention-backend ascend",
-        "--speculative-num-draft-tokens 6",
         "--speculative-dspark-block-size 5",
         "--cuda-graph-bs-decode 1 2 4 8 10",
         "--host {{HOST_IP}}",
@@ -4173,7 +4156,6 @@ sgl-eval run mmmu_pro \\
         "--speculative-draft-model-path {{MODEL_NAME}}",
         "--speculative-draft-model-quantization modelslim",
         "--speculative-draft-attention-backend ascend",
-        "--speculative-num-draft-tokens 6",
         "--speculative-dspark-block-size 5",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -4202,6 +4184,7 @@ sgl-eval run mmmu_pro \\
         "SGLANG_OPT_USE_TILELANG_MHC_POST=False",
         "SGLANG_OPT_FP8_WO_A_GEMM=False",
         "SGLANG_ENABLE_SPEC_V2=1",
+        "SGLANG_DSPARK_FAST_KERNEL=0",
         "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
         "SGLANG_ENABLE_WAR_BARRIER=1",
         "SGLANG_FORCE_COARSE_WAR_BARRIER=1",
@@ -4221,14 +4204,12 @@ sgl-eval run mmmu_pro \\
         "--cuda-graph-bs-decode 1 2 4 8 10 16",
         "--kv-cache-dtype auto",
         "--enable-dp-lm-head",
-        "--disable-radix-cache",
         "--attn-dp-size 4",
         "--reasoning-parser deepseek-v4",
         "--speculative-algorithm DSPARK",
         "--speculative-draft-model-path {{MODEL_NAME}}",
         "--speculative-draft-model-quantization fp8",
         "--speculative-draft-attention-backend ascend",
-        "--speculative-num-draft-tokens 6",
         "--speculative-dspark-block-size 5",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",

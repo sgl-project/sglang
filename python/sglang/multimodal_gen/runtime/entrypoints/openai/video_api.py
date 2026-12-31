@@ -18,13 +18,25 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
     generate_request_id,
 )
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+    admit_media,
+    is_upload_uri,
+    register_request_upload,
+    request_media_scope,
+    resolve_request_upload,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
+    merge_image_input_list,
+    save_first_input_image,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
@@ -42,14 +54,16 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     build_sampling_params,
     flatten_extra_params,
     get_declared_request_extra_fields,
-    merge_image_input_list,
     parse_form_extra_value,
+    parse_multipart_list_values,
     process_generation_batch,
+    reject_unknown_form_fields,
+    reject_unknown_request_fields,
     request_extra_value,
     request_field_value,
     request_model_kwargs,
     resolve_sampling_params_cls,
-    save_first_input_image,
+    scalar_form_values,
     select_output_variant,
     temp_dir_if_disabled,
 )
@@ -61,12 +75,11 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.video_progress import (
     VIDEO_PROGRESS,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
+from sglang.multimodal_gen.runtime.observability.logging import log_generation_failure
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    init_logger,
-    log_generation_failure,
-)
+from sglang.multimodal_gen.runtime.utils.image_io import temporary_media_directory
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.observability.trace import extract_trace_headers
 
 logger = init_logger(__name__)
@@ -116,6 +129,7 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "cfg_gate_step",
     "enable_cache_dit",
     "quality",
+    "preview_interval",
     "skip_softmax_params",
     "step_precision",
     "ulysses_comm_quantization",
@@ -152,9 +166,16 @@ def _merge_multipart_extra_form_fields(
     extra_from_form: Dict[str, Any],
     sampling_params_cls: type[SamplingParams],
 ) -> None:
+    model_fields = get_declared_request_extra_fields(sampling_params_cls, "video")
     for key in _multipart_extra_form_keys(sampling_params_cls):
-        if key in raw_form:
-            extra_from_form[key] = parse_form_extra_value(raw_form[key])
+        if key in raw_form and (scalar_values := scalar_form_values(raw_form, key)):
+            extra_from_form[key] = parse_form_extra_value(scalar_values[-1])
+        elif key in model_fields and f"{key}[]" in raw_form:
+            # The OpenAI SDK encodes list extras as repeated name[] form fields.
+            if list_values := scalar_form_values(raw_form, f"{key}[]"):
+                extra_from_form[key] = parse_multipart_list_values(
+                    sampling_params_cls, key, list_values
+                )
 
 
 def _multipart_video_extras(
@@ -239,11 +260,63 @@ def _resolve_image_path(
     return image_path
 
 
+_RESERVED_UPLOAD_FIELDS = frozenset(
+    {
+        "input_reference",
+        "video_reference",
+        "audio_reference",
+        "reference_image_files",
+        "media_files",
+    }
+)
+
+
+async def _save_multipart_media_uploads(
+    raw_form: Any,
+    media_files: list[UploadFile] | None,
+    *,
+    request_id: str,
+    admission: AsyncExitStack,
+) -> None:
+    named_uploads = [
+        (field_name, item)
+        for field_name, item in raw_form.multi_items()
+        if field_name not in _RESERVED_UPLOAD_FIELDS
+        and isinstance(item, StarletteUploadFile)
+    ]
+    if not media_files and not named_uploads:
+        return
+    # Stage attachments in an admission-scoped directory; only referenced
+    # upload:// entries are promoted into request-owned job storage.
+    staged_dir = admission.enter_context(temporary_media_directory())
+    for index, upload in enumerate(media_files or ()):
+        saved = await save_first_input_image(
+            upload, f"{request_id}_media_{index}", staged_dir
+        )
+        if saved is None:
+            continue
+        register_request_upload(str(index), saved)
+        basename = os.path.basename((upload.filename or "").replace("\\", "/"))
+        if basename and basename not in {".", ".."}:
+            register_request_upload(basename, saved, allow_ambiguous=True)
+
+    for extra_index, (field_name, item) in enumerate(named_uploads):
+        saved = await save_first_input_image(
+            item, f"{request_id}_slot_{extra_index}", staged_dir
+        )
+        if saved is not None:
+            register_request_upload(field_name, saved, allow_ambiguous=True)
+
+
 def _build_video_sampling_params(request_id: str, request: VideoGenerationsRequest):
     """Resolve video-specific defaults (fps, seconds → num_frames) then
     delegate to the shared build_sampling_params."""
     server_args = get_global_server_args()
     sampling_params_cls = resolve_sampling_params_cls(server_args)
+    reject_unknown_request_fields(
+        request,
+        allowed_fields=_multipart_extra_form_keys(sampling_params_cls),
+    )
     seconds = request.seconds if request.seconds is not None else DEFAULT_VIDEO_SECONDS
     fps = request.fps if request.fps is not None else DEFAULT_FPS
     num_frames = request.num_frames if request.num_frames is not None else fps * seconds
@@ -277,9 +350,9 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "max_sequence_length": request.max_sequence_length,
         "flow_shift": request.flow_shift,
         "enable_teacache": request.enable_teacache,
-        "use_diffusion_decoder": request_extra_value(request, "use_diffusion_decoder"),
         "enable_cache_dit": request_extra_value(request, "enable_cache_dit"),
         "vae_decoder": request_extra_value(request, "vae_decoder"),
+        "preview_interval": request_extra_value(request, "preview_interval"),
         "cache_dit_params": request_extra_value(request, "cache_dit_params"),
         "cfg_gate_step": request_extra_value(request, "cfg_gate_step"),
         "attention_backend_override": request_extra_value(
@@ -312,7 +385,9 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
     }
 
     kwargs = sampling_params_cls.lower_video_request_kwargs(request, kwargs)
-    sampling_params = build_sampling_params(request_id, **kwargs)
+    sampling_params = build_sampling_params(
+        request_id, sampling_params_cls=sampling_params_cls, **kwargs
+    )
     if (
         isinstance(sampling_params, SamplingParams)
         and sampling_params.data_type == DataType.ACTION
@@ -364,7 +439,9 @@ async def _dispatch_job_async(
     scheduler_batches: list[Req] | None = None,
     output_persistent: bool = True,
 ) -> None:
-    from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
+    from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+        async_scheduler_client,
+    )
 
     try:
         save_file_path_list, result = await process_generation_batch(
@@ -460,6 +537,7 @@ async def create_video(
     video_reference: Optional[UploadFile] = File(None),
     audio_reference: Optional[UploadFile] = File(None),
     reference_image_files: Optional[list[UploadFile]] = File(None),
+    media_files: Optional[list[UploadFile]] = File(None),
     video_url: Optional[str] = Form(None),
     video_path: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
@@ -495,6 +573,9 @@ async def create_video(
     x264_preset: Optional[str] = Form(None),
     output_path: Optional[str] = Form(None),
     perf_dump_path: Optional[str] = Form(None),
+    profile: Optional[bool] = Form(None),
+    num_profiled_timesteps: Optional[int] = Form(None),
+    profile_all_stages: Optional[bool] = Form(None),
     extra_params: Optional[str] = Form(None),
     extra_body: Optional[str] = Form(None),
 ):
@@ -513,6 +594,15 @@ async def create_video(
         if not prompt and not sampling_params_cls.prompt_optional:
             raise HTTPException(status_code=400, detail="prompt is required")
         raw_form = await request.form()
+        reject_unknown_form_fields(
+            raw_form,
+            allowed_fields=_multipart_extra_form_keys(sampling_params_cls),
+            bracket_fields=get_declared_request_extra_fields(
+                sampling_params_cls, "video"
+            ),
+            extra_containers={"extra_body": extra_body, "extra_params": extra_params},
+            allow_arbitrary_uploads=True,
+        )
         extra_from_form = _multipart_video_extras(
             raw_form,
             extra_body=extra_body,
@@ -520,12 +610,29 @@ async def create_video(
             sampling_params_cls=sampling_params_cls,
         )
 
-    async with AsyncExitStack() as resources:
+    async with AsyncExitStack() as resources, AsyncExitStack() as admission:
+        admission.enter_context(request_media_scope(resources))
         uploads_dir = resources.enter_context(
             temp_dir_if_disabled(server_args.input_save_path)
         )
         try:
             if is_multipart:
+                await _save_multipart_media_uploads(
+                    raw_form,
+                    media_files,
+                    request_id=request_id,
+                    admission=admission,
+                )
+                resolved_reference_url = (
+                    resolve_request_upload(reference_url)
+                    if is_upload_uri(reference_url)
+                    else None
+                )
+                effective_reference_url = (
+                    resolved_reference_url
+                    if resolved_reference_url is not None
+                    else reference_url
+                )
                 if reference_image_files:
                     if "reference_images" not in get_declared_request_extra_fields(
                         sampling_params_cls, "video"
@@ -562,7 +669,9 @@ async def create_video(
                         audio_reference, f"audio_{request_id}", uploads_dir
                     )
                 video_input_path = None
-                image_sources = merge_image_input_list(input_reference, reference_url)
+                image_sources = merge_image_input_list(
+                    input_reference, effective_reference_url
+                )
                 if video_reference is not None:
                     video_input_path = await save_first_input_image(
                         video_reference,
@@ -579,24 +688,32 @@ async def create_video(
                         request_id,
                         uploads_dir,
                     )
-                    image_sources = merge_image_input_list(reference_url)
-                elif reference_url and _is_probably_video_source(reference_url):
-                    video_input_path = reference_url
+                    image_sources = merge_image_input_list(effective_reference_url)
+                elif effective_reference_url and _is_probably_video_source(
+                    effective_reference_url
+                ):
+                    video_input_path = effective_reference_url
                     image_sources = merge_image_input_list(input_reference)
 
                 input_path = None
                 if image_sources:
-                    try:
-                        input_path = await save_first_input_image(
-                            image_sources,
-                            request_id,
-                            uploads_dir,
-                        )
-                    except Exception as e:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"Failed to process image source: {str(e)}",
-                        )
+                    if (
+                        resolved_reference_url is not None
+                        and image_sources[0] is resolved_reference_url
+                    ):
+                        input_path = resolved_reference_url
+                    else:
+                        try:
+                            input_path = await save_first_input_image(
+                                image_sources,
+                                request_id,
+                                uploads_dir,
+                            )
+                        except Exception as e:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"Failed to process image source: {str(e)}",
+                            )
 
                 def form_value(name: str, value: Any) -> Any:
                     selected = value if value is not None else extra_from_form.get(name)
@@ -690,6 +807,13 @@ async def create_video(
                     output_quality=form_value("output_quality", output_quality),
                     output_path=form_value("output_path", output_path),
                     perf_dump_path=form_value("perf_dump_path", perf_dump_path),
+                    profile=form_value("profile", profile),
+                    num_profiled_timesteps=form_value(
+                        "num_profiled_timesteps", num_profiled_timesteps
+                    ),
+                    profile_all_stages=form_value(
+                        "profile_all_stages", profile_all_stages
+                    ),
                     diffusers_kwargs=form_value("diffusers_kwargs", None),
                     lora=form_value("lora", None),
                     **extra_request_fields,
@@ -760,7 +884,11 @@ async def create_video(
                 req.prompt,
                 enabled=req.enhance_prompt,
                 task="video",
-                image_paths=[image_path] if image_path else None,
+                image_paths=(
+                    [admit_media(image_path)]
+                    if req.enhance_prompt and image_path
+                    else None
+                ),
             )
             sampling_params = _build_video_sampling_params(request_id, req)
 
@@ -892,6 +1020,15 @@ def _select_lidar_artifact_path(job: dict, variant: str | None) -> str | None:
     return files.get(variant) if isinstance(files, dict) else None
 
 
+def _preview_output_index(variant: str | None) -> int | None:
+    """Output index of a ``preview`` / ``preview_<n>`` content variant."""
+    if variant == "preview":
+        return 0
+    if variant and variant.startswith("preview_") and variant[8:].isdigit():
+        return int(variant[8:])
+    return None
+
+
 @router.get("/{video_id}/content")
 async def download_video_content(
     video_id: str = Path(...), variant: Optional[str] = Query(None)
@@ -899,6 +1036,18 @@ async def download_video_content(
     job = await VIDEO_STORE.get(video_id)
     if not job:
         raise HTTPException(status_code=404, detail="Video not found")
+
+    preview_output = _preview_output_index(variant)
+    if preview_output is not None:
+        preview = await VIDEO_STORE.get_preview(video_id, preview_output)
+        if preview is None:
+            raise HTTPException(status_code=404, detail="No preview available")
+        media_type, payload = preview
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store"},
+        )
 
     if job.get("status") != "completed":
         raise HTTPException(status_code=404, detail="Video output is not available")

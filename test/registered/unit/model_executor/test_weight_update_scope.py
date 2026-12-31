@@ -12,6 +12,7 @@ from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
     build_moe_backends,
+    model_execution_config,
 )
 from sglang.srt.layers.moe.utils import (
     _fp4_allgather_disabled,
@@ -25,11 +26,14 @@ from sglang.srt.model_executor.model_runner_components import (
     weight_updater as updater_module,
 )
 from sglang.srt.runtime_context import (
+    ParallelContext,
+    RuntimeContext,
     get_context,
     install_model_execution_configs,
+    use_context,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -50,6 +54,7 @@ def _moe_view():
 
 class TestWeightUpdateScope(CustomTestCase):
     def setUp(self):
+        enter_scope(self, use_context(RuntimeContext(ParallelContext())))
         override = get_context().override_server_args(
             moe_runner_backend="triton",
             moe_a2a_backend="none",
@@ -72,6 +77,7 @@ class TestWeightUpdateScope(CustomTestCase):
     def _updater(self, is_draft_worker):
         runner = mr.ModelRunner.__new__(mr.ModelRunner)
         runner.is_draft_worker = is_draft_worker
+        runner.execution_config = model_execution_config(runner.model_role)
         runner.model = SimpleNamespace()
         return runner, updater_module.WeightUpdater(
             tp_rank=0,
@@ -151,6 +157,7 @@ class TestWeightUpdateScope(CustomTestCase):
                 return_value=None,
             ),
             mock.patch.object(updater_module, "assert_weight_cache_inactive"),
+            mock.patch.object(updater_module, "monkey_patch_torch_reductions"),
             mock.patch.object(updater_module, "_engine_rank", return_value=0),
         ):
             ok, message = updater.update_weights_from_tensor(
