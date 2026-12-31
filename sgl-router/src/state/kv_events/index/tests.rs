@@ -1255,8 +1255,6 @@ mod late_start {
         tasks: [JoinHandle<()>; 2],
     }
 
-    const SILENT: u32 = u32::MAX;
-
     impl LateStart {
         /// `fields` as one msgpack array, with the publisher id inserted at `id_at`.
         fn pack(fields: &[Value], id_at: usize) -> Bytes {
@@ -1284,8 +1282,9 @@ mod late_start {
             Self::pack(&[json!(0.0), json!([event]), json!(0)], 3)
         }
 
-        /// `status` is the engine's `SnapshotStatus` for the one request it answers, or [`SILENT`].
-        async fn new(status: u32) -> Self {
+        /// Each of `replies` answers one request: the engine's `SnapshotStatus`,
+        /// the cursor, and a chain of two blocks.
+        async fn new(replies: Vec<(u32, i64, [i64; 2])>) -> Self {
             let mut publisher = PubSocket::new();
             let Endpoint::Tcp(_, port) = publisher.bind("tcp://127.0.0.1:0").await.unwrap() else {
                 panic!("tcp endpoint");
@@ -1297,18 +1296,17 @@ mod late_start {
                 panic!("tcp endpoint");
             };
             let engine = tokio::spawn(async move {
-                let request = snapshots.recv().await.unwrap();
-                assert_eq!(request.get(2).unwrap().as_ref(), b"snapshot");
-                if status == SILENT {
-                    std::future::pending::<()>().await;
-                }
-                for (index, hash, parent) in [(0, 11, None), (1, 22, Some(11))] {
-                    let header = [1, status, 7, index, 2].map(|n| json!(n));
-                    let mut reply = ZmqMessage::from(request.get(0).unwrap().clone());
-                    reply.push_back(Bytes::new());
-                    reply.push_back(Self::pack(&[&header[..], &[json!("")]].concat(), 5));
-                    reply.push_back(Self::batch_of(Self::store(hash, parent)));
-                    snapshots.send(reply).await.unwrap();
+                for (status, cursor, [first, second]) in replies {
+                    let request = snapshots.recv().await.unwrap();
+                    assert_eq!(request.get(2).unwrap().as_ref(), b"snapshot");
+                    for (index, hash, parent) in [(0, first, None), (1, second, Some(first))] {
+                        let header = [1, status.into(), cursor, index, 2].map(|n| json!(n));
+                        let mut reply = ZmqMessage::from(request.get(0).unwrap().clone());
+                        reply.push_back(Bytes::new());
+                        reply.push_back(Self::pack(&[&header[..], &[json!("")]].concat(), 5));
+                        reply.push_back(Self::batch_of(Self::store(hash, parent)));
+                        snapshots.send(reply).await.unwrap();
+                    }
                 }
                 std::future::pending::<()>().await;
             });
@@ -1349,23 +1347,33 @@ mod late_start {
             tokio::time::sleep(Duration::from_millis(500)).await;
             // Both snapshots have cursor 7, so they include the first of these.
             let removed = json!({"type": "BlockRemoved", "block_hashes": [55]});
-            for (seq, event) in [(7i64, removed), (8, Self::store(33, None))] {
-                let mut live = ZmqMessage::from(Bytes::new());
-                live.push_back(Bytes::copy_from_slice(&seq.to_be_bytes()));
-                live.push_back(Self::batch_of(event));
-                self.publisher.send(live).await.unwrap();
-            }
-            let tree = index.tree();
+            self.publish(7, removed).await;
+            self.publish(8, Self::store(33, None)).await;
+            self.wait_for_depth(index, &[33], 1).await;
+            [&[11, 22][..], &[33], &[99]].map(|chain| self.depth(index, chain))
+        }
+
+        async fn publish(&mut self, seq: i64, event: Value) {
+            let mut live = ZmqMessage::from(Bytes::new());
+            live.push_back(Bytes::copy_from_slice(&seq.to_be_bytes()));
+            live.push_back(Self::batch_of(event));
+            self.publisher.send(live).await.unwrap();
+        }
+
+        /// How deep `chain` matches on the engine.
+        fn depth(&self, index: &KvEventIndex, chain: &[i64]) -> usize {
+            let depths = index.tree().prefix_depths(None, chain);
+            depths.get(&worker_id(&self.url, 0)).copied().unwrap_or(0)
+        }
+
+        /// Gives up after 2.5 s; the caller's assertion then shows what is there.
+        async fn wait_for_depth(&self, index: &KvEventIndex, chain: &[i64], depth: usize) {
             for _ in 0..50 {
-                if !tree.prefix_depths(None, &[33]).is_empty() {
-                    break;
+                if self.depth(index, chain) == depth {
+                    return;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            [&[11, 22][..], &[33], &[99]].map(|chain| {
-                let depths = tree.prefix_depths(None, chain);
-                depths.get(&worker_id(&self.url, 0)).copied().unwrap_or(0)
-            })
         }
     }
 
@@ -1375,12 +1383,26 @@ mod late_start {
         }
     }
 
+    fn index_with_bootstrap() -> (Arc<BootstrapTracker>, Arc<KvEventIndex>) {
+        let tracker = Arc::new(BootstrapTracker::new_with_opts(
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
+            true,
+        ));
+        let index = KvEventIndex::new_with_bootstrap(
+            reqwest::Client::new(),
+            BlockSizeOracle::new(),
+            Arc::clone(&tracker),
+        );
+        (tracker, index)
+    }
+
     /// A router that starts after the engine cached blocks takes them from the engine's snapshot,
     /// then follows the live stream from the batch after its cursor.
     #[tokio::test]
     async fn engine_snapshot_seeds_a_router_that_starts_late() {
         let index = KvEventIndex::new();
-        let mut late = LateStart::new(0).await;
+        let mut late = LateStart::new(vec![(0, 7, [11, 22])]).await;
         assert_eq!(late.join(&index).await, [2, 1, 0]);
         index.shutdown().await;
     }
@@ -1389,7 +1411,7 @@ mod late_start {
     #[tokio::test]
     async fn live_batches_do_not_wait_for_the_engine_snapshot() {
         let index = KvEventIndex::new();
-        let mut late = LateStart::new(SILENT).await;
+        let mut late = LateStart::new(vec![]).await;
         assert_eq!(late.join(&index).await, [0, 1, 0]);
         index.shutdown().await;
     }
@@ -1399,17 +1421,8 @@ mod late_start {
     #[tokio::test]
     async fn engine_snapshot_comes_before_peers() {
         for (status, blocks, asks_peer) in [(0, [2, 1, 0], false), (1, [0, 1, 1], true)] {
-            let tracker = Arc::new(BootstrapTracker::new_with_opts(
-                Duration::from_secs(3600),
-                Duration::from_secs(60),
-                true,
-            ));
-            let index = KvEventIndex::new_with_bootstrap(
-                reqwest::Client::new(),
-                BlockSizeOracle::new(),
-                Arc::clone(&tracker),
-            );
-            let mut late = LateStart::new(status).await;
+            let (tracker, index) = index_with_bootstrap();
+            let mut late = LateStart::new(vec![(status, 7, [11, 22])]).await;
             index.peers().replace(vec![late.peer.clone()]);
             assert_eq!(late.join(&index).await, blocks, "engine status {status}");
             let asked = !late.peer_queries.lock().unwrap().is_empty();
@@ -1418,5 +1431,25 @@ mod late_start {
             assert!(tracker.admit_ready(), "engine status {status}");
             index.shutdown().await;
         }
+    }
+
+    /// A lost removal leaves a block the engine no longer holds;
+    /// the next snapshot clears it, and starts no peer sweep.
+    #[tokio::test]
+    async fn engine_snapshot_repairs_a_gap_without_replay() {
+        let (tracker, index) = index_with_bootstrap();
+        let mut late = LateStart::new(vec![(0, 7, [11, 22]), (0, 10, [11, 44])]).await;
+        assert_eq!(late.join(&index).await, [2, 1, 0]);
+        let sweeps = tracker.sweep_result_counts();
+
+        // Batch 9, which removed 22 and 33, is lost.
+        late.publish(10, LateStart::store(44, Some(11))).await;
+        late.wait_for_depth(&index, &[33], 0).await;
+        late.publish(11, LateStart::store(55, None)).await;
+        late.wait_for_depth(&index, &[55], 1).await;
+        let chains = [&[11, 22][..], &[33], &[11, 44], &[55]];
+        assert_eq!(chains.map(|chain| late.depth(&index, chain)), [1, 0, 2, 1]);
+        assert_eq!(tracker.sweep_result_counts(), sweeps);
+        index.shutdown().await;
     }
 }

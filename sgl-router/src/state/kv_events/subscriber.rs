@@ -30,7 +30,7 @@
 //! # Engine snapshot
 //!
 //! When `/server_info` advertises a snapshot ROUTER,
-//! [`SnapshotSync`] asks it for the engine's cache after the first subscribe,
+//! [`SnapshotSync`] asks it for the engine's cache after the first subscribe and a gap that replay leaves open,
 //! again every 30 s if there is none to have.
 //! Live batches are applied meanwhile, and those after the snapshot once more on top of it;
 //! those it already includes are dropped, by publisher id and sequence.
@@ -478,6 +478,7 @@ async fn run_subscriber(
                         if sync.includes(&msg) {
                             continue;
                         }
+                        let before = last_seq;
                         let live = msg.clone();
                         let events = match decode_message(&id, msg, kind) {
                             // A gap replay can take REPLAY_TIMEOUT; don't let
@@ -496,6 +497,13 @@ async fn run_subscriber(
                             None => Vec::new(),
                         };
                         sync.keep(live, &events);
+                        // Fewer batches than the sequence advanced: replay left some out.
+                        if before
+                            .zip(last_seq)
+                            .is_some_and(|(from, to)| to - from > events.len() as i64)
+                        {
+                            sync.doubt();
+                        }
                         for event in events {
                             if tx.send(event).await.is_err() {
                                 // The pump (or the entire index) is gone.

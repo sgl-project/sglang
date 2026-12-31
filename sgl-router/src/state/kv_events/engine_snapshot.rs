@@ -123,6 +123,11 @@ impl SnapshotSync {
         }
     }
 
+    /// Makes [`Self::loaded`] request a snapshot, if the engine advertises one.
+    pub fn doubt(&mut self) {
+        self.in_doubt = self.endpoint.is_some();
+    }
+
     pub fn includes(&self, live: &ZmqMessage) -> bool {
         self.coverage.as_ref().is_some_and(|c| c.includes(live))
     }
