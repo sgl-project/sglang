@@ -2,6 +2,7 @@
 (ROCm/aiter#9522) where AITER has it and it serves the group, else QuickRsAg, also when FlyDSLQuickRsAg fails to
 build. On AITER, SpStep's calls reach FlyDSLQuickRsAg with its level names. No GPU: both classes are stand-ins."""
 
+import os
 import types
 import unittest
 from unittest import mock
@@ -16,7 +17,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 _AITER = "aiter.dist.device_communicators.flydsl_backends"
-WORLD, MAX_TOKENS, HIDDEN = 8, 64, 512
+WORLD, MAX_TOKENS, HIDDEN, TOP_K = 8, 64, 512, 8
 MAX_BYTES = MAX_TOKENS * HIDDEN * 3 * 2
 
 
@@ -52,7 +53,7 @@ def _aiter_module(supported=True, build_error=None):
 
 
 class TestSpComms(CustomTestCase):
-    def _comms(self, aiter_module):
+    def _comms(self, aiter_module, level="INT4"):
         group = types.SimpleNamespace(
             world_size=WORLD, rank_in_group=1, cpu_group=object(),
             require_pynccl_comm=lambda name: None,
@@ -60,10 +61,11 @@ class TestSpComms(CustomTestCase):
         parallel = types.SimpleNamespace(attn_tp_group=group)
         with (
             mock.patch.dict("sys.modules", {_AITER: aiter_module}),
+            mock.patch.dict(os.environ, {"ROCM_QUICK_REDUCE_QUANTIZATION": level}),
             mock.patch.object(sp_hip, "get_parallel", return_value=parallel),
             mock.patch.object(sp_hip, "QuickRsAg") as quick_rs_ag,
         ):
-            return sp_hip._Comms(MAX_TOKENS, HIDDEN), quick_rs_ag, group
+            return sp_hip._Comms(MAX_TOKENS, HIDDEN, TOP_K), quick_rs_ag, group
 
     def test_quick_rs_ag_without_aiter_rs_ag(self):
         cases = [
@@ -83,6 +85,14 @@ class TestSpComms(CustomTestCase):
             comms, quick_rs_ag, group = self._comms(module)
         quick_rs_ag.assert_called_once_with(group.cpu_group, MAX_BYTES, INT4)
         self.assertIs(comms.layers, quick_rs_ag.return_value)
+
+    def test_aiter_rs_ag_follows_the_quick_reduce_level(self):
+        for level, aiter_level in (("INT6", "INT6"), ("NONE", "FP")):
+            with self.subTest(level):
+                module = _aiter_module()
+                self._comms(module, level)
+                (engine,) = module.FlyDSLQuickRsAg.instances
+                self.assertEqual(engine.args[1], aiter_level)
 
     def test_aiter_rs_ag_serves_the_step(self):
         module = _aiter_module()

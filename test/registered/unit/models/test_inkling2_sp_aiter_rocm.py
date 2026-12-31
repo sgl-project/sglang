@@ -7,6 +7,7 @@ owner's; one step's calls replayed from a CUDA graph are bitwise the eager calls
 FlyDSLQuickRsAg."""
 
 import multiprocessing
+import os
 import socket
 import time
 import types
@@ -66,8 +67,11 @@ def _check(rank, world):
     try:
         start = time.monotonic()
         parallel = types.SimpleNamespace(attn_tp_group=group)
-        with mock.patch.object(sp_hip, "get_parallel", return_value=parallel):
-            comms = sp_hip._Comms(world * SHARD, HIDDEN)
+        with (
+            mock.patch.object(sp_hip, "get_parallel", return_value=parallel),
+            mock.patch.dict(os.environ, {"ROCM_QUICK_REDUCE_QUANTIZATION": "INT4"}),
+        ):
+            comms = sp_hip._Comms(world * SHARD, HIDDEN, TOP_K)
         print(f"rank {rank}: _Comms built in {time.monotonic() - start:.1f} s")
     finally:
         torch.set_default_device(None)
