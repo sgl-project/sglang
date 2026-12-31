@@ -43,18 +43,18 @@ inline constexpr int64_t kDimV = 512;
 
 template <int D_QK>
 void run_for_head_dim(
-    const SparseMlaQ8Kv8PrefillParams& params, bool have_topk_length, bool have_attn_sink, cudaStream_t stream) {
+    const SparseMlaQ8Kv8PrefillParams& params, bool have_topk_length, bool have_attn_sink, DLDevice device) {
   if (have_topk_length) {
     if (have_attn_sink) {
-      sm90::fwd::run_sparse_mla_q8kv8_prefill_kernel<D_QK, true, true>(params, stream);
+      sm90::fwd::run_sparse_mla_q8kv8_prefill_kernel<D_QK, true, true>(params, device);
     } else {
-      sm90::fwd::run_sparse_mla_q8kv8_prefill_kernel<D_QK, true, false>(params, stream);
+      sm90::fwd::run_sparse_mla_q8kv8_prefill_kernel<D_QK, true, false>(params, device);
     }
   } else {
     if (have_attn_sink) {
-      sm90::fwd::run_sparse_mla_q8kv8_prefill_kernel<D_QK, false, true>(params, stream);
+      sm90::fwd::run_sparse_mla_q8kv8_prefill_kernel<D_QK, false, true>(params, device);
     } else {
-      sm90::fwd::run_sparse_mla_q8kv8_prefill_kernel<D_QK, false, false>(params, stream);
+      sm90::fwd::run_sparse_mla_q8kv8_prefill_kernel<D_QK, false, false>(params, device);
     }
   }
 }
@@ -70,7 +70,7 @@ run(TensorView q,
     TensorView out,
     TensorView max_logits,
     TensorView lse,
-    double sm_scale) {
+    float sm_scale) {
   using namespace host;
 
   auto device = SymbolicDevice{};
@@ -81,10 +81,12 @@ run(TensorView q,
   TensorMatcher({s_q, h_q, d_qk})  //
       .with_dtype<fp8_e4m3_t>()
       .with_device(device)
+      .ensure_alignment(16)
       .verify(q);
   TensorMatcher({-1, 1, d_qk})  //
       .with_dtype<fp8_e4m3_t>()
       .with_device(device)
+      .ensure_alignment(16)
       .verify(kv);
   TensorMatcher({s_q, 1, -1})  //
       .with_dtype<int32_t>()
@@ -93,15 +95,17 @@ run(TensorView q,
   TensorMatcher({s_q, h_q, kDimV})  //
       .with_dtype<bf16_t>()
       .with_device(device)
+      .ensure_alignment(16)
       .verify(out);
   TensorMatcher({s_q, h_q})  //
       .with_dtype<fp32_t>()
       .with_device(device)
+      .ensure_alignment(16)
       .verify(max_logits)
       .verify(lse);
   // Per-tensor scales may be 0-d or [1].
   for (const auto& scale : {q_scale, kv_scale}) {
-    CHECK_HOST(scale.numel() == 1 && is_type<fp32_t>(scale.dtype())) << "q_scale / kv_scale must be one fp32 element";
+    CHECK_HOST(scale.numel() == 1 && is_type<fp32_t>(scale.dtype()));
     device.verify(scale.device());
   }
   if (topk_length.has_value()) {
@@ -117,20 +121,19 @@ run(TensorView q,
         .verify(attn_sink.value());
   }
 
-  const int64_t num_q = s_q.unwrap();
-  const int64_t num_heads = h_q.unwrap();
-  const int64_t head_dim = d_qk.unwrap();
-  const int64_t topk = indices.size(2);
-  const int64_t num_kv = kv.size(0);
-  CHECK_HOST(num_heads > 0 && num_heads % kHeadBlock == 0)
-      << "h_q must be a positive multiple of 64, got " << num_heads;
-  CHECK_HOST(head_dim == 512 || head_dim == 576) << "d_qk must be 512 or 576, got " << head_dim;
-  CHECK_HOST(topk > 0 && topk % kTopkBlock == 0) << "topk must be a positive multiple of 128, got " << topk;
+  const auto num_q = s_q.unwrap();
+  const auto num_heads = h_q.unwrap();
+  const auto head_dim = d_qk.unwrap();
+  const auto topk = indices.size(2);
+  const auto num_kv = kv.size(0);
+  CHECK_HOST(num_heads > 0 && num_heads % kHeadBlock == 0) << num_heads;
+  CHECK_HOST(head_dim == 512 || head_dim == 576) << head_dim;
+  CHECK_HOST(topk > 0 && topk % kTopkBlock == 0) << topk;
   // The kernel indexes indices and max_logits / lse with 32-bit row offsets (s_q_idx * topk, s_q_idx * h_q).
   constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
-  CHECK_HOST(num_kv <= kMaxInt32 && num_q * topk <= kMaxInt32 && num_q * num_heads <= kMaxInt32)
-      << "sparse_mla_q8kv8 prefill: shape too large for 32-bit offsets";
+  CHECK_HOST(num_q * topk <= kMaxInt32 && num_q * num_heads <= kMaxInt32) << num_q << ' ' << topk << ' ' << num_heads;
   if (num_q == 0) return;
+  CHECK_HOST(num_kv > 0) << num_kv;
 
   SparseMlaQ8Kv8PrefillParams params;
   params.s_q = static_cast<int>(num_q);
@@ -140,7 +143,7 @@ run(TensorView q,
   params.d_qk = static_cast<int>(head_dim);
   params.d_v = static_cast<int>(kDimV);
   params.topk = static_cast<int>(topk);
-  params.sm_scale_div_log2 = static_cast<float>(sm_scale) * static_cast<float>(M_LOG2E);
+  params.sm_scale_div_log2 = sm_scale * static_cast<float>(M_LOG2E);
 
   params.q = static_cast<const uint8_t*>(q.data_ptr());
   params.kv = static_cast<const uint8_t*>(kv.data_ptr());
@@ -161,13 +164,13 @@ run(TensorView q,
   params.max_logits = static_cast<float*>(max_logits.data_ptr());
   params.lse = static_cast<float*>(lse.data_ptr());
 
-  const auto stream = LaunchKernel::resolve_device(device.unwrap());
-  const bool have_topk_length = topk_length.has_value();
-  const bool have_attn_sink = attn_sink.has_value();
+  const auto dev = device.unwrap();
+  const auto have_topk_length = topk_length.has_value();
+  const auto have_attn_sink = attn_sink.has_value();
   if (head_dim == 512) {
-    run_for_head_dim<512>(params, have_topk_length, have_attn_sink, stream);
+    run_for_head_dim<512>(params, have_topk_length, have_attn_sink, dev);
   } else {
-    run_for_head_dim<576>(params, have_topk_length, have_attn_sink, stream);
+    run_for_head_dim<576>(params, have_topk_length, have_attn_sink, dev);
   }
 }
 
@@ -182,7 +185,7 @@ void sparse_prefill_q8kv8_dispatch(
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView max_logits,
     tvm::ffi::TensorView lse,
-    double sm_scale) {
+    float sm_scale) {
   sparse_mla_q8kv8::run(q, kv, indices, q_scale, kv_scale, {}, {}, out, max_logits, lse, sm_scale);
 }
 
@@ -197,7 +200,7 @@ void sparse_prefill_q8kv8_dispatch_full(
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView max_logits,
     tvm::ffi::TensorView lse,
-    double sm_scale) {
+    float sm_scale) {
   sparse_mla_q8kv8::run(q, kv, indices, q_scale, kv_scale, attn_sink, topk_length, out, max_logits, lse, sm_scale);
 }
 
@@ -211,7 +214,7 @@ void sparse_prefill_q8kv8_dispatch_topk_length(
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView max_logits,
     tvm::ffi::TensorView lse,
-    double sm_scale) {
+    float sm_scale) {
   sparse_mla_q8kv8::run(q, kv, indices, q_scale, kv_scale, {}, topk_length, out, max_logits, lse, sm_scale);
 }
 

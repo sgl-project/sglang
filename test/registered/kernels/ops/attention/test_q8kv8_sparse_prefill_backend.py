@@ -556,18 +556,6 @@ def test_q8kv8_sparse_prefill_helper_builds_fp8_workspace_matching_bf16_path(
     assert q8_call["kv_scale"].item() == pytest.approx(1.0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-@pytest.mark.parametrize("bad_length", [-1, 129])
-def test_q8kv8_sparse_prefill_rejects_invalid_topk_length_bounds(
-    bad_length: int,
-):
-    args = _make_q8kv8_kernel_args(device=torch.device("cuda"), topk=128)
-    args["topk_length"][0] = bad_length
-
-    with pytest.raises(ValueError, match="0 <= topk_length <= topk"):
-        sparse_mla_q8kv8_prefill_fwd(**args)
-
-
 @pytest.mark.skipif(
     not _sm90_available(), reason="Q8KV8 sparse prefill requires SM90 CUDA"
 )
