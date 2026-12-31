@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 from torch import nn
 
+from sglang.kernels.ops.diffusion.activation.magi2_swiglu7_jit import try_magi2_swiglu7
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2PreviewArchConfig,
     Magi2PreviewConfig,
@@ -235,6 +236,11 @@ class Magi2PreviewBlock(nn.Module):
         return self.mhc_mlp.mix_output(streams, mlp_out, h_post, h_res)
 
 
+def _swiglu7_interleaved(x: torch.Tensor) -> torch.Tensor:
+    fused = try_magi2_swiglu7(x)
+    return fused if fused is not None else swiglu7_interleaved(x)
+
+
 class Magi2DenseMLP(nn.Module):
     """Per-modality dense MLP used by the ``mm_layers`` blocks."""
 
@@ -252,7 +258,7 @@ class Magi2DenseMLP(nn.Module):
 
     def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
         h = self.pre_norm(x, modality_ids)
-        h = swiglu7_interleaved(self.up_gate_proj(h, modality_ids))
+        h = _swiglu7_interleaved(self.up_gate_proj(h, modality_ids))
         return self.down_proj(h, modality_ids)
 
 
@@ -298,10 +304,10 @@ class Magi2MoEMLP(nn.Module):
         routed = self.merge_linear(self.moe_mlp(self.split_linear(h)))
 
         agnostic = self.shared_expert_fc2(
-            swiglu7_interleaved(self.shared_expert_fc1(h))
+            _swiglu7_interleaved(self.shared_expert_fc1(h))
         )
         per_modality = self.modality_specific_shared_expert_fc2(
-            swiglu7_interleaved(
+            _swiglu7_interleaved(
                 self.modality_specific_shared_expert_fc1(h, modality_ids)
             ),
             modality_ids,

@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
 
+from sglang.kernels.arch import current_arch
+
 
 def can_use_magi2_refiner_cuda(x: torch.Tensor) -> bool:
-    """The BF16 JIT paths are validated for eager Hopper inference."""
+    """The BF16 JIT paths are bit-exact for eager inference on SM90+."""
     return (
         not torch.compiler.is_compiling()
         and not torch.is_grad_enabled()
@@ -11,7 +13,7 @@ def can_use_magi2_refiner_cuda(x: torch.Tensor) -> bool:
         and x.is_cuda
         and torch.version.cuda is not None
         and x.dtype == torch.bfloat16
-        and torch.cuda.get_device_capability(x.device) == (9, 0)
+        and current_arch().is_sm_at_least(9)
     )
 
 
