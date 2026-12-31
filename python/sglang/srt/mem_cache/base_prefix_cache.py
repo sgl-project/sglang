@@ -375,6 +375,10 @@ class InitLoadBackParams:
     host_hit_length: int
     mem_quota: Optional[int] = None
     req: Optional[Req] = None
+    # Whether the load-back may write the request's own state slot. A PD decode
+    # clears it: its peer writes that slot, and a restored prefix checkpoint
+    # copied into it would overwrite the final state the peer sends.
+    load_request_state: bool = True
 
 
 class MatchResult(NamedTuple):
@@ -817,6 +821,14 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def unlock(self, lock: Optional[TreeLock]) -> None:
         if lock is not None:
             self.dec_lock_ref(lock.node, lock.receipt)
+
+    def host_lock(self, node: Any) -> Optional[TreeLock]:
+        """Pin ``node``'s host values for one holder; ``host_unlock`` releases
+        it. A cache with no host tier pins nothing."""
+        return None
+
+    def host_unlock(self, lock: Optional[TreeLock]) -> None:
+        pass
 
     def path_token_lens(
         self, nodes: Sequence[Any]

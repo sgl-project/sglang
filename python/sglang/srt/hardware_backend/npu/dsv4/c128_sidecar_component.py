@@ -295,7 +295,12 @@ class C128SidecarComponent(TreeComponent):
         )
 
     def finalize_load_back(
-        self, req: Optional[Req], prep: PrepareLoadBackResult, success: bool
+        self,
+        req: Optional[Req],
+        prep: PrepareLoadBackResult,
+        success: bool,
+        *,
+        load_request_state: bool = True,
     ) -> None:
         if not success or req is None:
             return

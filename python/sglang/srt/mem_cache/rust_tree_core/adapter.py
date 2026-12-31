@@ -1292,10 +1292,18 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         return transfers
 
     def build_load_back_spec(
-        self, node_id: NodeId, req: Optional[Req] = None
+        self,
+        node_id: NodeId,
+        req: Optional[Req] = None,
+        *,
+        load_request_state: bool = True,
     ) -> tuple[PoolTransfer, dict[ComponentType, list[PoolTransfer]]]:
         # Component hooks take primitives, not Req: extract its fields here.
-        mamba_pool_idx = req.kv.mamba_pool_idx if req is not None else None
+        # Without load_request_state the request's slot stays out of the spec,
+        # so the restore brings back the cache's copy alone.
+        mamba_pool_idx = (
+            req.kv.mamba_pool_idx if req is not None and load_request_state else None
+        )
         kv_xfer, comp_xfers = self._binding.build_load_back_spec(
             node_id, mamba_pool_idx
         )

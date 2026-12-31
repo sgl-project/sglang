@@ -14,6 +14,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestOutcome,
     InitLoadBackParams,
     MatchPrefixParams,
+    TreeLock,
 )
 from sglang.srt.mem_cache.common import _req_radix_key
 
@@ -32,6 +33,10 @@ class DecodePrefixMatch:
     last_device_node: Any
     last_host_node: Any = None
     prefetch_registered: bool = False
+    # Where the L2 span ends, and the host pin on it from admission until
+    # load-back takes the span over.
+    best_match_node: Any = None
+    host_lock: Optional[TreeLock] = None
 
     @property
     def l1_prefix_len(self) -> int:
@@ -51,6 +56,45 @@ class DecodePrefixMatch:
         return self.decode_prefix_len - self.l1_prefix_len
 
 
+def restore_span_len(tree_cache, req: Req, result: Any) -> int:
+    """Tokens from the device anchor to the matched node, where a restore ends.
+
+    ``host_hit_length`` counts the ones with a host copy. A page past the anchor
+    can also be on the device alone: splitting a leaf leaves its recurrent
+    checkpoint on the tail, so under write_back the head stays resident without
+    a state to anchor at."""
+    if result.host_hit_length <= 0:
+        return result.host_hit_length
+    path = tree_cache.tree_core.collect_path_info([result.best_match_node])[0]
+    matched_len = path[-1].path_end if path else 0
+    return max(result.host_hit_length, matched_len - req.prefix_len)
+
+
+def lock_matched_prefix(tree_cache, req: Req, result: Any) -> Optional[TreeLock]:
+    """Lock the device pages the match relies on: also those past the anchor when
+    one of them has no host copy to restore from."""
+    if restore_span_len(tree_cache, req, result) > result.host_hit_length:
+        return tree_cache.lock(result.best_match_node)
+    return tree_cache.lock(result.last_device_node)
+
+
+def pin_promised_host_prefix(tree_cache, prefix_match) -> None:
+    """Pin the L2 span of an admitted request, before anything is evicted for it.
+
+    A write_back backup into a full host pool takes the matched leaf with it,
+    and the prefill is promised these tokens. A request that finds no room
+    evicts nothing and rematches next tick, so it takes no pin."""
+    if prefix_match is not None and prefix_match.l2_host_hit_length > 0:
+        prefix_match.host_lock = tree_cache.host_lock(prefix_match.best_match_node)
+
+
+def release_promised_host_prefix(tree_cache, prefix_match) -> None:
+    """Drop the pin the match took on the promised L2 anchor, once."""
+    if prefix_match is not None and prefix_match.host_lock is not None:
+        tree_cache.host_unlock(prefix_match.host_lock)
+        prefix_match.host_lock = None
+
+
 class HiCacheRestoreResult(Enum):
     """Outcome of one tick of the HiCache local-restore state machine."""
 
@@ -67,6 +111,17 @@ def _bigram_boundary_tokens(tree_cache) -> int:
 class DecodeHiCachePreallocMixin:
     """HiCache hooks for ``DecodePreallocQueue``: issue prefetch + reserve tokens."""
 
+    def _take_whole_promised_prefix(self) -> None:
+        """Let a load-back run however few tokens it moves.
+
+        Admission promises the prefill the whole L1 + L2 prefix, so the host
+        part has to reach the device whatever its size. The cache's default
+        size gate refuses a short one, and the restore then fails the request
+        after the prefill has already computed its prompt.
+        """
+        if self.scheduler.enable_decode_hicache:
+            self.tree_cache.load_back_threshold = 1
+
     def _build_decode_prefix_match(
         self, req: Req, result: Any, *, max_prefix_len: Optional[int] = None
     ) -> DecodePrefixMatch:
@@ -77,7 +132,7 @@ class DecodeHiCachePreallocMixin:
         """
         prefix_indices = self.tree_cache.prefix_device_indices(req)
         l1_prefix_len = len(prefix_indices)
-        l2_host_hit_length = result.host_hit_length
+        l2_host_hit_length = restore_span_len(self.tree_cache, req, result)
 
         l3_storage_hit_length = 0
         last_host_node = None
@@ -118,6 +173,9 @@ class DecodeHiCachePreallocMixin:
             last_device_node=result.last_device_node,
             last_host_node=(
                 result.last_host_node if l3_storage_hit_length > 0 else None
+            ),
+            best_match_node=(
+                result.best_match_node if l2_host_hit_length > 0 else None
             ),
         )
 
@@ -205,6 +263,7 @@ class DecodeHiCacheTransferMixin:
     """HiCache hooks for ``DecodeTransferQueue``: drive restore state machine."""
 
     def _clean_hicache_prefetch_resources(self, decode_req: DecodeRequest) -> None:
+        release_promised_host_prefix(self.tree_cache, decode_req.prefix_match)
         if (
             decode_req.prefix_match is not None
             and decode_req.prefix_match.prefetch_registered
@@ -256,6 +315,10 @@ class DecodeHiCacheTransferMixin:
                     best_match_node=rematch.best_match_node,
                     host_hit_length=rematch.host_hit_length,
                     req=dr.req,
+                    # Prefill writes this request's state slot and nothing
+                    # orders the two writes, so the restore takes the cache's
+                    # copy of the prefix checkpoint and leaves the slot alone.
+                    load_request_state=False,
                 )
             )
         finally:
@@ -296,6 +359,9 @@ class DecodeHiCacheTransferMixin:
             restored_node
         )[pm.l1_prefix_len : pm.decode_prefix_len]
         dr.hicache_restore_lock = self.tree_cache.lock(restored_node)
+        # The restored path holds the span now, and the load's own host anchor
+        # covers the copy still in flight.
+        release_promised_host_prefix(self.tree_cache, pm)
 
         return True
 
@@ -352,7 +418,10 @@ class DecodeHiCacheTransferMixin:
 
     def _commit_hicache_local_restore_to_req(self, decode_req: DecodeRequest) -> None:
         prefix_match = decode_req.prefix_match
-        if prefix_match is None or not prefix_match.needs_local_restore:
+        if prefix_match is None:
+            return
+        release_promised_host_prefix(self.tree_cache, prefix_match)
+        if not prefix_match.needs_local_restore:
             return
 
         req = decode_req.req

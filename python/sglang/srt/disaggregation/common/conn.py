@@ -88,15 +88,18 @@ from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
+    PAGE_STATE_SUFFIX_LAYOUT,
     MetadataBuffers,
     PeerIncompatibilityError,
     canary_label_entries,
     check_stage_state_wires,
     check_state_wire,
     defers_decode_allocation,
+    drop_cached_state_pages,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
     get_dsv41_spec_layout,
+    get_page_state_layout,
     get_spec_kv_layout,
     is_abort_failure_reason,
     pp_local_result_key,
@@ -473,7 +476,7 @@ class CommonKVManager(BaseKVManager):
             versions=self.supported_versions,
             bodies=self.wire_bodies,
         )
-        self.kv_layout = args.kv_layout
+        self.kv_layout = args.kv_layout or get_page_state_layout(args)
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
         self.kv_item_lens_sum = sum(args.kv_item_lens)
@@ -935,6 +938,8 @@ class CommonKVManager(BaseKVManager):
                 peer_key,
             )
             return None
+        if self.kv_layout == PAGE_STATE_SUFFIX_LAYOUT:
+            drop_cached_state_pages(self.kv_args, info)
         infos = self.transfer_infos.setdefault(room, {})
         infos[peer_key] = info
         if len(infos) != required_dst_info_num:
@@ -3819,6 +3824,13 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(self.bootstrap_room)
         self.kv_mgr.prefill_response_tracker.setdefault(self.bootstrap_room, set())
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
+
+    @property
+    def skips_cached_state_pages(self) -> bool:
+        return (
+            self.kv_mgr.kv_layout != PAGE_STATE_SUFFIX_LAYOUT
+            or self.prefill_info.kv_layout == PAGE_STATE_SUFFIX_LAYOUT
+        )
 
     def init(self, prefill_dp_rank: int):
         if self.conclude_state == KVPoll.Failed:

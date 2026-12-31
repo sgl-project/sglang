@@ -840,12 +840,21 @@ class TreeComponent(ABC):
         node_id: NodeId,
         *,
         req: Optional[Req] = None,
+        load_request_state: bool = True,
     ) -> PrepareLoadBackResult:
-        """Cache-level pre-allocation before a load-back builds its transfers."""
+        """Cache-level pre-allocation before a load-back builds its transfers.
+
+        ``load_request_state`` False means another writer owns the request's
+        own state slot, so no hook may allocate or write it."""
         return PrepareLoadBackResult()
 
     def finalize_load_back(
-        self, req: Optional[Req], prep: PrepareLoadBackResult, success: bool
+        self,
+        req: Optional[Req],
+        prep: PrepareLoadBackResult,
+        success: bool,
+        *,
+        load_request_state: bool = True,
     ) -> None:
         """Release state populated by prepare_load_back when the load-back did
         not go through."""

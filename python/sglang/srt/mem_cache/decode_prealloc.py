@@ -530,7 +530,10 @@ class DecodePreallocator:
         credit: RunningCredit,
         budget: PreallocBudget,
         clip: int,
+        before_reclaim: Optional[Callable[[], None]] = None,
     ) -> ReceiveStatus | ReclaimShortfall:
+        """``before_reclaim`` runs once the budget admits the request, before
+        any eviction made for it."""
         full = self._admission_tokens(req, allocated, resident, credit.full, clip)
         windows = None
         if self.bind_window_tails:
@@ -549,6 +552,8 @@ class DecodePreallocator:
         )
         if not budget.admits(admission):
             return ReceiveStatus.NO_ROOM
+        if before_reclaim is not None:
+            before_reclaim()
         if self.prices_windows or (
             get_disagg().disaggregation_decode_enable_radix_cache
             and self.hisparse is None

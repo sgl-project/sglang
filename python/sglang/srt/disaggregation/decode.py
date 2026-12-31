@@ -64,6 +64,9 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodePrefixMatch,
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
+    lock_matched_prefix,
+    pin_promised_host_prefix,
+    release_promised_host_prefix,
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -269,7 +272,11 @@ class _ReceiveScan:
         return self.queue.preallocator.prepare_state(req) and self.remaining > 0
 
     def admit(
-        self, req: Req, fill: int, resident: int
+        self,
+        req: Req,
+        fill: int,
+        resident: int,
+        before_reclaim: Optional[Callable[[], None]] = None,
     ) -> ReceiveStatus | ReclaimShortfall:
         memory = self.queue.preallocator
         allocated = memory.prepare_receive(req, fill, resident)
@@ -280,6 +287,7 @@ class _ReceiveScan:
             credit=self.credit,
             budget=self.budget(),
             clip=CLIP_MAX_NEW_TOKEN,
+            before_reclaim=before_reclaim,
         )
 
     def record_take(self, restore_tokens: int):
@@ -734,6 +742,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.request_retirer = request_retirer
         self.transfer_queue = transfer_queue
         self.tree_cache = tree_cache
+        self._take_whole_promised_prefix()
         self.host_pool = None
         self.host_reserved_tokens = 0
         self.host_window_entries = []
@@ -1206,7 +1215,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             match_mode=PrefixMatchMode.PREFILL,
             max_prefix_len=max_prefix_len,
         )
-        req.lock = self.tree_cache.lock(result.last_device_node)
+        req.lock = lock_matched_prefix(self.tree_cache, req, result)
         return self._build_decode_prefix_match(
             req, result, max_prefix_len=max_prefix_len
         )
@@ -1721,6 +1730,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             use_decode_radix_cache = (
                 get_disagg().disaggregation_decode_enable_radix_cache
                 and not decode_req.is_rebootstrap
+                and decode_req.kv_receiver.skips_cached_state_pages
             )
             if not scan.prepare(decode_req.req, will_match=use_decode_radix_cache):
                 break
@@ -1734,9 +1744,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 prefix_match.prefix_indices if prefix_match is not None else None
             )
             prefix_len = prefix_match.l1_prefix_len if prefix_match is not None else 0
-            result = scan.admit(decode_req.req, fill_len, prefix_len)
+            result = scan.admit(
+                decode_req.req,
+                fill_len,
+                prefix_len,
+                before_reclaim=partial(
+                    pin_promised_host_prefix, self.tree_cache, prefix_match
+                ),
+            )
             if result is not ReceiveStatus.READY:
-                if prefix_len > 0:
+                release_promised_host_prefix(self.tree_cache, prefix_match)
+                if prefix_match is not None:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
                 if result is ReceiveStatus.NO_ROOM:
@@ -1940,19 +1958,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
             return resume.unit_ids if on_device else resume.unit_ids.cpu().numpy()
 
-        def _full_kv_pages_payload():
-            kv_indices_full = self.req_to_token_pool.req_to_token[
-                req.kv.req_pool_idx, :seq_len
-            ]
-            # Indexer lives on device pool; always use device page_size
-            device_page_size = self.token_to_kv_pool.page_size
-            return kv_to_page_indices(
-                kv_indices_full, device_page_size, on_device=on_device
-            )
-
         def _kv_suffix_pages_payload():
-            # Block scales and full-band labels follow the KV pages past
-            # the page-aligned prefix already cached on decode.
+            # Mirror of prefill's _kv_suffix_pages_payload. Block scales,
+            # full-band labels and the page-addressed QSA/MiniMax states follow
+            # the KV pages they describe, so the cached prefix keeps its own,
+            # and the rows of a prefix still being restored by HiCache hold
+            # pages this request does not own yet: send only the pages past
+            # decode_prefix_len, as _minimax_payload already does.
+            # Indexer lives on device pool; always use device page_size
             return suffix_page_indices(
                 self.req_to_token_pool.req_to_token,
                 req.kv.req_pool_idx,
@@ -2027,12 +2040,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         payloads = {
             StateType.MAMBA: _mamba_payload,
             StateType.QSA_PENDING: _qsa_pending_payload,
-            StateType.QSA_COMPRESSED: _full_kv_pages_payload,
+            StateType.QSA_COMPRESSED: _kv_suffix_pages_payload,
             StateType.SWA: _swa_payload,
             StateType.DSA: _dsa_pages_payload,
             StateType.DSA_TAIL: _dsa_tail_payload,
             StateType.MINIMAX_INDEX_K: _minimax_payload,
-            StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
+            StateType.MINIMAX_DENSE_KV: _kv_suffix_pages_payload,
             StateType.SWA_RING: _swa_ring_payload,
             StateType.DRAFT_RING: _draft_ring_payload,
             StateType.CORRECTOR_RING: _corrector_ring_payload,

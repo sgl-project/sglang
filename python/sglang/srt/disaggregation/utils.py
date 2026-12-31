@@ -683,6 +683,39 @@ def align_state_indices(kv_args: KVArgs, prefill_state_indices, dst_state_indice
     return aligned
 
 
+# Tags a peer that lists these states' pages past the decode's cached prefix only;
+# an older one lists the whole prompt.
+PAGE_STATE_SUFFIX_LAYOUT = "page_state_suffix"
+
+
+def _suffix_state_types() -> frozenset:
+    from sglang.srt.disaggregation.base.conn import StateType
+
+    return frozenset({StateType.QSA_COMPRESSED, StateType.MINIMAX_DENSE_KV})
+
+
+def get_page_state_layout(kv_args: KVArgs) -> Optional[str]:
+    if _suffix_state_types().isdisjoint(getattr(kv_args, "state_types", None) or ()):
+        return None
+    return PAGE_STATE_SUFFIX_LAYOUT
+
+
+def drop_cached_state_pages(kv_args: KVArgs, info) -> None:
+    """Cut an older decode's page states to the pages its KV list names: it puts
+    the ones of its cached prefix, which prefill no longer sends, in front."""
+    if not info.decode_prefix_len:
+        return
+    cached = info.decode_prefix_len // kv_args.page_size
+    whole_prompt = len(info.dst_kv_indices) + cached
+    suffix_types = _suffix_state_types()
+    info.dst_state_indices = [
+        pages[cached:]
+        if state_type in suffix_types and len(pages) == whole_prompt
+        else pages
+        for state_type, pages in zip(kv_args.state_types, info.dst_state_indices)
+    ]
+
+
 def state_indices_per_entry(
     kv_args: KVArgs,
     state_types: Sequence,

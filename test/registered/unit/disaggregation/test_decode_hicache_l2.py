@@ -3,7 +3,9 @@
 import tempfile
 import unittest
 from array import array
+from contextlib import nullcontext
 from datetime import timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -17,6 +19,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCacheTransferMixin,
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
+    pin_promised_host_prefix,
 )
 from sglang.srt.disaggregation.utils import poll_and_all_reduce
 from sglang.srt.managers.cache_controller import HiCacheAck
@@ -29,6 +32,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator, ReceiveStatus
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
@@ -115,25 +119,41 @@ class _Queue(DecodeHiCachePreallocMixin, DecodeHiCacheTransferMixin):
     def __init__(self, cache):
         self.tree_cache = cache
         self.scheduler = SimpleNamespace(enable_decode_hicache=True)
+        # Same call the prealloc queue makes on a decode (see
+        # DecodePreallocQueue.__init__): a promised span loads at any size.
+        self._take_whole_promised_prefix()
+
+
+class _ProbeCache(UnifiedRadixCache):
+    """Records the state-write permission the queue asks a load-back for."""
+
+    load_request_state_asked = None
+
+    def init_load_back(self, params):
+        self.load_request_state_asked = params.load_request_state
+        return super().init_load_back(params)
 
 
 class TestDecodeHiCacheL2(CustomTestCase):
     def setUp(self):
         super().setUp()
+        self._build(page_size=128)
+
+    def _build(self, page_size):
         self.allocator = TokenToKVPoolAllocator(
             size=1024, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
         )
         self.pool = ReqToTokenPool(
             size=8, row_width=1024, device="cpu", enable_memory_saver=False
         )
-        self.cache = UnifiedRadixCache(
+        self.cache = _ProbeCache(
             CacheInitParams(
                 disable=False,
                 # _backup builds actions by hand, which the Rust core does not expose.
                 tree_core_backend="python",
                 req_to_token_pool=self.pool,
                 token_to_kv_pool_allocator=self.allocator,
-                page_size=128,
+                page_size=page_size,
                 tree_slots=tree_slots_of((ComponentType.FULL,)),
             )
         )
@@ -143,6 +163,7 @@ class TestDecodeHiCacheL2(CustomTestCase):
             ComponentType.FULL
         ]._full_kv_pool_host = self.controller.mem_pool_host
         self.cache.tree_core.set_hicache_enabled()
+        # The cache's own default; _Queue takes it down the way a decode does.
         self.cache.load_back_threshold = 10
         self.queue = _Queue(self.cache)
         storage_probe = patch.object(
@@ -176,6 +197,7 @@ class TestDecodeHiCacheL2(CustomTestCase):
         result = match_kv_cache(req, self.cache, req.origin_input_ids)
         req.lock = self.cache.lock(result.last_device_node)
         pm = self.queue._build_decode_prefix_match(req, result)
+        pin_promised_host_prefix(self.cache, pm)
         self.pool.write((index, slice(0, pm.l1_prefix_len)), pm.prefix_indices)
         return DecodeRequest(
             req=req,
@@ -183,12 +205,12 @@ class TestDecodeHiCacheL2(CustomTestCase):
             prefix_match=pm,
         )
 
-    def _host_prefix(self):
+    def _host_prefix(self, tail=128):
         l1 = self._insert(128)
         holder = self.cache.lock(l1)
-        l2 = self._insert(256)
+        l2 = self._insert(128 + tail)
         self._backup(l2)
-        self.cache.evict(EvictParams(num_tokens=128))
+        self.cache.evict(EvictParams(num_tokens=tail))
         self.addCleanup(self.cache.unlock, holder)
         return l1
 
@@ -297,6 +319,152 @@ class TestDecodeHiCacheL2(CustomTestCase):
         for dr in (loader, follower):
             self.queue._commit_hicache_local_restore_to_req(dr)
             self.cache.unlock(dr.req.lock)
+        self.cache.sanity_check()
+
+    def test_the_restore_leaves_the_request_state_to_the_peer(self):
+        """Prefill writes this request's recurrent state slot, so the load-back
+        the queue asks for restores the cache's copy alone."""
+        self._host_prefix()
+        dr = self._request(0)
+
+        self.queue._process_hicache_local_restores([dr])
+
+        self.assertFalse(self.cache.load_request_state_asked)
+        self._complete()
+        self.queue._process_hicache_local_restores([dr])
+        self.queue._commit_hicache_local_restore_to_req(dr)
+        self.assertEqual(dr.req.prefix_len, 256)
+        self.cache.unlock(dr.req.lock)
+        self.cache.sanity_check()
+
+    def test_host_pressure_cannot_take_the_promised_prefix(self):
+        """Admission frees host space between the match and the restore, and
+        with write_back a backup can pick the matched leaf. The prefill was
+        promised those tokens, so the match pins them until load-back owns
+        them; unpinned, the same eviction fails the request."""
+        for pinned in (True, False):
+            with self.subTest(pinned=pinned):
+                self._build(page_size=128)
+                self._host_prefix()
+                dr = self._request(0)
+                self.assertEqual(dr.prefix_match.l2_host_hit_length, 128)
+                if not pinned:
+                    self.cache.host_unlock(dr.prefix_match.host_lock)
+                    dr.prefix_match.host_lock = None
+
+                # The harness fakes the controller: give the tree the host
+                # free hook its eviction path calls.
+                self.cache.host_pool_group = SimpleNamespace(
+                    free=lambda host_value, pool=None: None
+                )
+                self.cache.evict_host(1024)
+
+                context = (
+                    nullcontext()
+                    if pinned
+                    else self.assertLogs(
+                        "sglang.srt.disaggregation.decode_hicache_mixin",
+                        level="WARNING",
+                    )
+                )
+                with context:
+                    self.queue._process_hicache_local_restores([dr])
+                if not pinned:
+                    self.assertEqual(
+                        dr.hicache_restore_status, HiCacheRestoreResult.FAILED
+                    )
+                    self.queue._clean_hicache_prefetch_resources(dr)
+                    self.cache.unlock(dr.req.lock)
+                    continue
+                self._complete()
+                self.queue._process_hicache_local_restores([dr])
+                self.assertEqual(dr.hicache_restore_status, HiCacheRestoreResult.READY)
+                self.queue._commit_hicache_local_restore_to_req(dr)
+                self.assertEqual(dr.req.prefix_len, 256)
+                self.cache.unlock(dr.req.lock)
+                self.cache.sanity_check()
+
+    def test_admission_pins_the_prefix_only_once_the_request_fits(self):
+        """A request that finds no room rematches every tick, so it must not pin
+        the host prefix; one that fits must hold it before anything is evicted."""
+        for fits in (False, True):
+            with self.subTest(fits=fits):
+                self._build(page_size=128)
+                self._host_prefix()
+                dr = self._request(0)
+                self.cache.host_unlock(dr.prefix_match.host_lock)
+                dr.prefix_match.host_lock = None
+
+                pinned_at_reclaim = []
+                memory = SimpleNamespace(
+                    allocator=self.allocator,
+                    bind_window_tails=False,
+                    prices_windows=True,
+                    _admission_tokens=lambda *args: 0,
+                    pending_state_slots=lambda req: None,
+                    demand=lambda *args, **kwargs: None,
+                    reclaim=lambda take, rid: pinned_at_reclaim.append(
+                        dr.prefix_match.host_lock is not None
+                    ),
+                )
+                with patch.object(
+                    self.cache, "host_lock", wraps=self.cache.host_lock
+                ) as host_lock:
+                    status = DecodePreallocator.admit_receive(
+                        memory,
+                        dr.req,
+                        allocated=128,
+                        resident=128,
+                        credit=SimpleNamespace(full=0, windows=None),
+                        budget=SimpleNamespace(admits=lambda demand: fits),
+                        clip=8,
+                        before_reclaim=partial(
+                            pin_promised_host_prefix, self.cache, dr.prefix_match
+                        ),
+                    )
+                if fits:
+                    self.assertIs(status, ReceiveStatus.READY)
+                    self.assertEqual(pinned_at_reclaim, [True])
+                else:
+                    self.assertIs(status, ReceiveStatus.NO_ROOM)
+                    self.assertEqual(pinned_at_reclaim, [])
+                    host_lock.assert_not_called()
+                self.queue._clean_hicache_prefetch_resources(dr)
+                self.cache.unlock(dr.req.lock)
+                self.cache.sanity_check()
+
+    def test_a_short_host_tail_is_restored_not_refused(self):
+        """Admission promised this span, so its host part must load however
+        short it is. Under the cache's own size gate the load is refused, and
+        the request fails after the prefill has already computed its prompt."""
+        self._build(page_size=1)
+        self._host_prefix(tail=5)
+        self.assertEqual(self.cache.load_back_threshold, 1)
+
+        self.cache.load_back_threshold = 10
+        refused = self._request(0)
+        with self.assertLogs(
+            "sglang.srt.disaggregation.decode_hicache_mixin", level="WARNING"
+        ):
+            self.queue._process_hicache_local_restores([refused])
+        self.assertEqual(refused.hicache_restore_status, HiCacheRestoreResult.FAILED)
+        self.queue._clean_hicache_prefetch_resources(refused)
+        self.cache.unlock(refused.req.lock)
+
+        self.cache.load_back_threshold = 1
+        dr = self._request(1)
+        self.queue._process_hicache_local_restores([dr])
+        self.assertEqual(HiCacheRestoreGatedKVReceiver(dr).poll(), KVPoll.Transferring)
+        self._complete()
+        self.queue._process_hicache_local_restores([dr])
+        self.assertEqual(HiCacheRestoreGatedKVReceiver(dr).poll(), KVPoll.Success)
+        self.queue._commit_hicache_local_restore_to_req(dr)
+        self.assertEqual(dr.req.prefix_len, 133)
+        torch.testing.assert_close(
+            self.pool.req_to_token[dr.req.kv.req_pool_idx, :133].long(),
+            self.cache.prefix_device_indices(dr.req).long(),
+        )
+        self.cache.unlock(dr.req.lock)
         self.cache.sanity_check()
 
     def test_tp_restore_readiness_is_synchronized_by_transfer_poll(self):

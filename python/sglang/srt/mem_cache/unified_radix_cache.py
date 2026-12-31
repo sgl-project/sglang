@@ -1868,6 +1868,16 @@ class UnifiedRadixCache(BasePrefixCache):
             return DecLockRefResult()
         return self.tree_core.dec_host_lock_ref(node_id, params)
 
+    def host_lock(self, node_id: NodeId) -> Optional[TreeLock]:
+        # A session's virtual node stands for a lock its slot already holds.
+        if is_virtual_node(node_id):
+            return None
+        return TreeLock(node_id, self.inc_host_lock_ref(node_id).to_dec_params())
+
+    def host_unlock(self, lock: Optional[TreeLock]) -> None:
+        if lock is not None:
+            self.dec_host_lock_ref(lock.node, lock.receipt)
+
     def maybe_hand_to_session(self, req: Req) -> None:
         self.session.take(req)
 
@@ -3439,6 +3449,8 @@ class UnifiedRadixCache(BasePrefixCache):
         node_id: NodeId,
         mem_quota: Optional[int] = None,
         req=None,
+        *,
+        load_request_state: bool = True,
     ) -> bool:
         """Load evicted KV data from host back to device (H→D)."""
         if self.cache_controller is None:
@@ -3453,7 +3465,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # Let each component pre-allocate per-request state for the load-back;
         # the finally below lets components recover it unless the load succeeds.
         preps: dict[ComponentType, PrepareLoadBackResult] = {
-            comp.component_type: comp.prepare_load_back(node_id, req=req)
+            comp.component_type: comp.prepare_load_back(
+                node_id, req=req, load_request_state=load_request_state
+            )
             for comp in self._components_tuple
         }
         success = False
@@ -3465,11 +3479,17 @@ class UnifiedRadixCache(BasePrefixCache):
                 result=result,
                 ancestor_lock_params=ancestor_lock_params,
                 host_anchor_params=host_anchor_params,
+                load_request_state=load_request_state,
             )
             return success
         finally:
             for comp in self._components_tuple:
-                comp.finalize_load_back(req, preps[comp.component_type], success)
+                comp.finalize_load_back(
+                    req,
+                    preps[comp.component_type],
+                    success,
+                    load_request_state=load_request_state,
+                )
 
     def _load_back_transfers(
         self,
@@ -3480,9 +3500,12 @@ class UnifiedRadixCache(BasePrefixCache):
         result: IncLockRefResult,
         ancestor_lock_params: DecLockRefParams,
         host_anchor_params: DecLockRefParams,
+        load_request_state: bool = True,
     ) -> bool:
         # Build the KV + per-component aux transfers.
-        kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
+        kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(
+            node_id, req=req, load_request_state=load_request_state
+        )
         kv_tokens = len(kv_xfer.host_indices)
         sidecar_xfers = self._build_sidecar_transfers(
             CacheTransferPhase.LOAD_BACK, kv_xfer, comp_xfers
@@ -6050,16 +6073,15 @@ class UnifiedRadixCache(BasePrefixCache):
             return self.linker.load_back(req)
         last_best_match_device_node_id = req.last_node
 
+        # A state slot another writer owns is not this cache's to restore, so
+        # its host hit neither asks for a load-back nor falls back to the
+        # anchor's state below (see InitLoadBackParams.load_request_state).
+        state_host_hit = params.load_request_state and req.mamba_host_hit_length > 0
         if (
             self.tree_core.is_full_device_evicted(best_match_node_id)
             or params.host_hit_length > 0
-            or (
-                req is not None
-                and (
-                    req.mamba_host_hit_length > 0
-                    or any(req.window_host_hit_lengths.values())
-                )
-            )
+            or state_host_hit
+            or any(req.window_host_hit_lengths.values())
         ):
             # ongoing_load_back is keyed by anchor. A host-only mamba
             # checkpoint stays off the device after its load, so another
@@ -6076,7 +6098,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 and not self.tree_core.is_full_device_evicted(best_match_node_id)
             ):
                 return None
-            if self.load_back(best_match_node_id, mem_quota, req=req):
+            if self.load_back(
+                best_match_node_id,
+                mem_quota,
+                req=req,
+                load_request_state=params.load_request_state,
+            ):
                 req.load_back_refusals = 0
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id
@@ -6098,7 +6125,9 @@ class UnifiedRadixCache(BasePrefixCache):
             # its device Mamba state. A non-root anchor without one (host-only
             # checkpoints) would extend from zeros, so admission retries instead;
             # past LOAD_BACK_REFUSAL_LIMIT the request matches from root.
-            if self._anchor_lacks_mamba_state(last_best_match_device_node_id):
+            if params.load_request_state and self._anchor_lacks_mamba_state(
+                last_best_match_device_node_id
+            ):
                 req.load_back_refusals += 1
                 return None
 
