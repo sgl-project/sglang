@@ -220,11 +220,10 @@ def prefill_load_tokens(
     staged. Ranking counts a storage hit only once it is staged; the load counts
     it from confirmation, and a revoked or failed prefetch drops its span, so
     the next reading charges the full work."""
-    uncached = max(0, seqlen - matched)
+    cached = matched
     if storage_span is not None:
-        start, end = storage_span
-        uncached -= max(0, min(end, seqlen) - max(start, matched))
-    return uncached
+        cached = max(cached, storage_span[1])
+    return max(0, seqlen - cached)
 
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:

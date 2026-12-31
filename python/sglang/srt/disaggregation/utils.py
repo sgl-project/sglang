@@ -527,6 +527,20 @@ def state_wire(kv_args: KVArgs) -> Optional[List[List[Optional[str]]]]:
     ]
 
 
+def canary_label_entries(
+    wire: Optional[List[List[Optional[str]]]],
+) -> List[List[Optional[str]]]:
+    """The KV canary label entries of a state wire, as [state type, wire key];
+    none for a peer without a wire."""
+    from sglang.srt.disaggregation.base.conn import KV_CANARY_STATE_TYPES
+
+    return [entry[:2] for entry in wire or [] if entry[0] in KV_CANARY_STATE_TYPES]
+
+
+class PeerIncompatibilityError(RuntimeError):
+    """A permanent wire mismatch. Abort only requests sent to this peer."""
+
+
 def check_state_wire(
     prefill_wire: Optional[List[List[Optional[str]]]],
     decode_wire: Optional[List[List[Optional[str]]]],
@@ -535,16 +549,38 @@ def check_state_wire(
     window tail may be longer than the decode's, never shorter."""
     if prefill_wire is None or decode_wire is None or prefill_wire == decode_wire:
         return
+    from sglang.srt.disaggregation.base.conn import KV_CANARY_STATE_TYPES, StateType
+
+    # Compare ordered KV canary label entries before pool-kind classification:
+    # static canary entries carry non-None wire keys, which must not masquerade
+    # as unified memory against a peer without canary labels.
+    prefill_labels = canary_label_entries(prefill_wire)
+    decode_labels = canary_label_entries(decode_wire)
+    if prefill_labels != decode_labels:
+        raise PeerIncompatibilityError(
+            "PD state entry mismatch: the prefill server registers KV canary "
+            f"labels {prefill_labels}, the decode server {decode_labels} (state "
+            "type, label format). Run both servers with --kv-canary, the same "
+            "--kv-canary-real-data and, for MHA fingerprints, the same "
+            "SGLANG_KV_CANARY_ENABLE_MHA_V."
+        )
     if len(prefill_wire) == len(decode_wire):
-        prefill_kinds = {entry[1] is None for entry in prefill_wire}
-        decode_kinds = {entry[1] is None for entry in decode_wire}
-        if prefill_wire and prefill_kinds != decode_kinds:
-            raise RuntimeError(
-                f"PD state entry mismatch: prefill server registers {prefill_wire}, "
-                f"but decode server registers {decode_wire}. A server with unified "
-                "memory cannot pair with one without it: mixed pool kinds are not "
-                "supported."
-            )
+        prefill_non_canary = [
+            e for e in prefill_wire if e[0] not in KV_CANARY_STATE_TYPES
+        ]
+        decode_non_canary = [
+            e for e in decode_wire if e[0] not in KV_CANARY_STATE_TYPES
+        ]
+        if prefill_non_canary and decode_non_canary:
+            prefill_kinds = {entry[1] is None for entry in prefill_non_canary}
+            decode_kinds = {entry[1] is None for entry in decode_non_canary}
+            if prefill_kinds != decode_kinds:
+                raise PeerIncompatibilityError(
+                    f"PD state entry mismatch: prefill server registers {prefill_wire}, "
+                    f"but decode server registers {decode_wire}. A server with unified "
+                    "memory cannot pair with one without it: mixed pool kinds are not "
+                    "supported."
+                )
         shorter = [
             (p[1], p[2], d[2])
             for p, d in zip(prefill_wire, decode_wire)
@@ -556,27 +592,25 @@ def check_state_wire(
         ):
             if not shorter:
                 return
-            raise RuntimeError(
+            raise PeerIncompatibilityError(
                 "PD state entry mismatch: the prefill server keeps a shorter "
                 "window tail than the decode server needs, as (sub-pool, prefill "
                 f"tail, decode tail): {shorter}. Both servers need the same "
                 "draft model and front rows, or a prefill keeping more."
             )
-    from sglang.srt.disaggregation.base.conn import StateType
-
     ring_entries = [StateType.DRAFT_RING.value, StateType.REQUEST_ROW.value]
     for role, wire, other in (
         ("prefill", prefill_wire, decode_wire),
         ("decode", decode_wire, prefill_wire),
     ):
         if wire[:-2] == other and [entry[0] for entry in wire[-2:]] == ring_entries:
-            raise RuntimeError(
+            raise PeerIncompatibilityError(
                 f"PD state entry mismatch: only the {role} server registers a "
                 f"DFLASH draft KV ring ({wire[-2:]}). Each server resolves the "
                 f"ring on its own: set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 on the "
                 f"{role} server, or align the flags that turn the ring on."
             )
-    raise RuntimeError(
+    raise PeerIncompatibilityError(
         f"PD state entry mismatch: prefill server registers {prefill_wire}, but "
         f"decode server registers {decode_wire} (state type, sub-pool, window "
         "tail). Both servers must hold the same attention and state sub-pools "
@@ -603,23 +637,42 @@ def check_stage_state_wires(
     if stage_wires and all(wire is not None for wire in stage_wires):
         covered = max(len(wire) for wire in stage_wires)
         if covered < len(decode_wire):
-            raise RuntimeError(
+            raise PeerIncompatibilityError(
                 f"PD state entry mismatch: the prefill's pipeline stages register "
                 f"{stage_wires}, but no stage registers the decode server's "
                 f"entries past the first {covered}: {decode_wire[covered:]}."
             )
 
 
-def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
-    """Cut each sub-pool window entry to its decode's newest pages: both end at
-    the last token, so a longer prefill tail has its extra pages in front."""
+def align_state_indices(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
+    """Pair state pages before transport-specific empty-list shortcuts.
+
+    Full labels cover exactly the uncached KV suffix. A unified window keeps
+    its newest pages. Static window labels follow their transport's SWA rule.
+    """
     from sglang.srt.disaggregation.base.conn import StateType
 
     sub_pools = getattr(kv_args, "state_sub_pools", None) or []
     state_types = getattr(kv_args, "state_types", None) or []
     aligned = list(prefill_state_indices)
-    for i, (state_type, sub_pool) in enumerate(zip(state_types, sub_pools)):
-        if sub_pool is None or state_type != StateType.SWA:
+    for i, state_type in enumerate(state_types):
+        if state_type == StateType.KV_CANARY:
+            src = aligned[i] if i < len(aligned) else None
+            dst = dst_state_indices[i] if i < len(dst_state_indices) else None
+            n_src = len(src) if src is not None else 0
+            n_dst = len(dst) if dst is not None else 0
+            if n_src != n_dst:
+                raise RuntimeError(
+                    f"KV_CANARY state index length mismatch: prefill={n_src}, dst={n_dst}"
+                )
+            if n_src == 0 and i < len(aligned):
+                aligned[i] = None
+            continue
+        if (
+            state_type not in (StateType.SWA, StateType.KV_CANARY_SWA)
+            or i >= len(sub_pools)
+            or sub_pools[i] is None
+        ):
             continue
         if i >= len(aligned) or i >= len(dst_state_indices):
             continue
@@ -634,22 +687,44 @@ def state_indices_per_entry(
     kv_args: KVArgs,
     state_types: Sequence,
     payloads: Dict,
-    window_payload: Callable[[str], Any],
+    window_payload: Callable[[Optional[str]], Any],
+    *,
+    suffix_payload: Optional[Callable[[], Any]] = None,
 ) -> List:
-    """One payload per state entry: a sub-pool window entry carries its own
-    sub-pool's pages, any other entry its state type's payload (or None)."""
+    """One payload per state entry: an entry carrying a local page-selection
+    rule dispatches to the local suffix or window builder; a sub-pool window
+    entry carries its own sub-pool's pages; any other entry uses its state
+    type's payload (or None)."""
     from sglang.srt.disaggregation.base.conn import StateType
+    from sglang.srt.mem_cache.static_kv_storage import LabelPageScope
 
-    return [
-        (
-            window_payload(sub_pool)
-            if sub_pool is not None and st == StateType.SWA
-            else payloads[st]()
-            if st in payloads
-            else None
-        )
-        for st, sub_pool in zip(state_types, kv_args.state_sub_pools)
-    ]
+    page_scopes = getattr(kv_args, "state_page_scopes", None) or [None] * len(
+        state_types
+    )
+    page_sub_pools = getattr(kv_args, "state_page_sub_pools", None) or [None] * len(
+        state_types
+    )
+    result = []
+    for st, sub_pool, page_scope, page_sub_pool in zip(
+        state_types, kv_args.state_sub_pools, page_scopes, page_sub_pools
+    ):
+        if page_scope == LabelPageScope.SUFFIX:
+            if suffix_payload is None:
+                raise ValueError(
+                    f"State entry {st} declares suffix page scope without suffix_payload"
+                )
+            result.append(suffix_payload())
+        elif page_scope == LabelPageScope.WINDOW:
+            result.append(
+                window_payload(page_sub_pool if page_sub_pool is not None else sub_pool)
+            )
+        elif sub_pool is not None and st == StateType.SWA:
+            result.append(window_payload(sub_pool))
+        elif st in payloads:
+            result.append(payloads[st]())
+        else:
+            result.append(None)
+    return result
 
 
 def all_reduce_flags(
@@ -1864,12 +1939,16 @@ def append_state_component(
     layer_ids: Optional[List[int]] = None,
     sub_pool: Optional[str] = None,
     wire_key: Optional[str] = None,
+    page_scope: Optional[str] = None,
+    page_sub_pool: Optional[str] = None,
 ) -> None:
     """Append one state component. Caller orders state_types consistently
     on prefill and decode sides."""
     kv_args.state_types.append(state_type)
     kv_args.state_sub_pools.append(sub_pool)
     kv_args.state_wire_keys.append(wire_key)
+    kv_args.state_page_scopes.append(page_scope)
+    kv_args.state_page_sub_pools.append(page_sub_pool)
     kv_args.state_data_ptrs.append(data_ptrs)
     kv_args.state_data_lens.append(data_lens)
     kv_args.state_item_lens.append(item_lens)
@@ -2145,7 +2224,7 @@ def setup_state_kv_args(
     go after the storage's entries: readers that zip against the storage's wire
     entries skip them, and the wire check and the checksum filter find them
     there."""
-    from sglang.srt.disaggregation.base.conn import StateType
+    from sglang.srt.disaggregation.base.conn import KV_CANARY_STATE_TYPES, StateType
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.kv.decl import FP8_DS_MLA
@@ -2157,6 +2236,8 @@ def setup_state_kv_args(
     kv_args.dsa_index_k_token_bytes = None
     kv_args.state_sub_pools = []
     kv_args.state_wire_keys = []
+    kv_args.state_page_scopes = []
+    kv_args.state_page_sub_pools = []
     kv_args.state_data_ptrs = []
     kv_args.state_data_lens = []
     kv_args.state_item_lens = []
@@ -2188,6 +2269,8 @@ def setup_state_kv_args(
             list(region.layer_ids),
             sub_pool=storage.entry_sub_pool(entry),
             wire_key=storage.entry_wire_key(entry),
+            page_scope=storage.entry_page_scope(entry),
+            page_sub_pool=storage.entry_page_sub_pool(entry),
         )
         if state_type == StateType.SWA:
             kv_args.swa_kv_cache_layout = region.kv_layout
@@ -2250,6 +2333,16 @@ def setup_state_kv_args(
     kv_args.is_hybrid_mla_backend = (
         is_mla_backend(owner_view) and StateType.MAMBA in kv_args.state_types
     )
+    if not KV_CANARY_STATE_TYPES.isdisjoint(kv_args.state_types):
+        # A K-only draft and a latent draft have the same wire key. Check
+        # both views before treating their combined labels as replicated.
+        views = [owner_view]
+        if draft_token_to_kv_pool is not None:
+            views.append(_token_kv_view(draft_token_to_kv_pool))
+        kv_args.canary_rows_replicated = all(
+            isinstance(view, MLAKVView) and view.storage_rank_replicated
+            for view in views
+        )
     kv_args.hidden_kv_layers = total_kv_layers
     if isinstance(owner_view, NPUMLATokenToKVPool):
         owner_view.configure_pd_dcp(kv_args)

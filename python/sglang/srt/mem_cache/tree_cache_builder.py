@@ -255,6 +255,11 @@ def resolve_decode_retraction_backend(*, tp_worker: BaseTpWorker) -> str:
     disagg = get_disagg()
     memory = get_memory()
     backend = disagg.disaggregation_decode_retraction_backup
+    canary_enabled = get_observability().kv_canary != "none"
+    if canary_enabled and backend == "host_pool":
+        from sglang.srt.kv_canary.config import HOST_POOL_INCOMPATIBILITY
+
+        raise ValueError(HOST_POOL_INCOMPATIBILITY)
     if backend is not None:
         return backend
 
@@ -295,6 +300,7 @@ def resolve_decode_retraction_backend(*, tp_worker: BaseTpWorker) -> str:
         and not disagg.disaggregation_decode_enable_offload_kvcache
         and not priority_preemption
         and supports_host_pool
+        and not canary_enabled
         else "cpu_tensor"
     )
     get_context().override(

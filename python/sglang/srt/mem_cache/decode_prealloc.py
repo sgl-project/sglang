@@ -10,7 +10,10 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocation import ensure_mamba_capacity
-from sglang.srt.mem_cache.allocation_sizing import get_spec_decode_headroom
+from sglang.srt.mem_cache.allocation_sizing import (
+    get_decode_ahead,
+    get_spec_decode_headroom,
+)
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import (
@@ -33,7 +36,12 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.utils import get_num_new_pages
-from sglang.srt.runtime_context import get_disagg, get_memory
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_memory,
+    get_spec,
+    max_speculative_num_draft_tokens,
+)
 from sglang.srt.utils import ceil_align
 
 if TYPE_CHECKING:
@@ -125,6 +133,13 @@ class DecodeLoad(msgspec.Struct, kw_only=True):
 
     active: int
     prebuilt: int
+    # At most this many of them decode at once.
+    max_running: Optional[int] = None
+    # Failed transfers that keep their rows until a deferred release.
+    unreleased: int = 0
+    # The requests `active` and `prebuilt` count, as far as they are listed: each
+    # one's own length caps the window rows admission holds back for it.
+    held: Sequence[Req] = ()
     running: Sequence[Req]
     in_flight: Sequence[Req] = ()
     prebuilt_reqs: Sequence[Req] = ()
@@ -342,6 +357,55 @@ class DecodePreallocator:
             admission[name] = max(floor, peak - retractable.get(name, 0))
         return admission
 
+    def _decode_window_ceilings(self) -> Dict[str, int]:
+        """The most rows of each window a decoding request holds, where a retraction
+        aborts it (no backup) and admission must hold them all back. Empty where a
+        retraction resumes, or the windows are priced otherwise."""
+        if get_disagg().disaggregation_decode_retraction_backup != "none":
+            return {}
+        allocator = self.allocator
+        if (
+            self.tree_cache.supports_prefix_sharing()
+            or not self.bind_window_tails
+            or self.hisparse is not None
+            or shares_memory(allocator)
+            or is_swa_req_ring(allocator)
+            or isinstance(allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
+        ):
+            return {}
+        page_size = allocator.page_size
+        retirement = window_retirement(shares_prefixes=False)
+        # The capacity check precedes the step's retirement, so it still counts
+        # the rows the last step committed.
+        committed = 1
+        if get_spec().speculative_algorithm:
+            committed = max_speculative_num_draft_tokens() or 1
+        headroom = get_spec_decode_headroom(page_size)
+        retained = self.storage().retained_window_lengths()
+        return {
+            name: retirement.kept_bound(
+                retained[name],
+                page_size,
+                ahead=retirement.decode_retire_lag + committed,
+                checkpoint_interval=0,
+            )
+            + headroom
+            for name in allocator.window_pool_names()
+            if retained.get(name)
+        }
+
+    def _window_reach(self, req: Req) -> int:
+        """The most rows of a window ``req`` can ever hold: its whole sequence,
+        with the allocation a decode step runs ahead, in whole pages, plus the
+        headroom pages a speculative step may take past its need."""
+        page_size = self.allocator.page_size
+        return ceil_align(
+            len(req.origin_input_ids)
+            + req.sampling_params.max_new_tokens
+            + get_decode_ahead(),
+            page_size,
+        ) + get_spec_decode_headroom(page_size)
+
     def demand(
         self,
         req: Req,
@@ -368,6 +432,14 @@ class DecodePreallocator:
             windows = dict.fromkeys(allocator.window_pool_names(), full_tokens)
         if window_tokens is not None:
             windows.update(window_tokens)
+        ceilings = self._decode_window_ceilings() if reserved else {}
+        if ceilings:
+            # The most `_pending_reservations` can hold back for the request, less
+            # what its own length, or the pool, can never reach.
+            reach = self._window_reach(req)
+            for name, ceiling in ceilings.items():
+                pool, _ = allocator.window_capacity_and_available(name)
+                windows[name] = max(windows[name], min(ceiling, reach, pool))
         # The preallocation binds a request row unless the request holds one.
         request_rows = int(
             bool(allocator.request_allocators) and req.kv.req_pool_idx is None
@@ -495,32 +567,42 @@ class DecodePreallocator:
 
     def _window_decode_reservations(
         self,
-        per_req_peak: int,
+        window_size: int,
         used: int,
-        active_tokens: int,
+        n_active: int,
         reserved_tokens: int,
         prebuilt_n: int,
-        prebuilt_tokens: int,
     ) -> Tuple[int, int]:
-        if not self.bind_window_tails:
-            return (
-                min(reserved_tokens, max(0, active_tokens - used)),
-                min(
-                    self.reserve * prebuilt_n,
-                    max(0, prebuilt_tokens - used),
-                ),
-            )
-        reserved = (
-            active_tokens if per_req_peak > 0 else min(reserved_tokens, active_tokens)
-        )
-        if not prebuilt_n:
-            return reserved, 0
-        prebuilt_reserved = (
-            prebuilt_tokens
-            if per_req_peak > 0
-            else min(self.reserve * prebuilt_n, prebuilt_tokens)
+        # A request stops growing its window once it reaches the retained length.
+        reserved = min(reserved_tokens, max(0, n_active * window_size - used))
+        prebuilt_reserved = min(
+            self.reserve * prebuilt_n,
+            max(0, prebuilt_n * window_size - used),
         )
         return reserved, prebuilt_reserved
+
+    def _window_ceiling_reservation(
+        self, name: str, ceiling: int, window_size: int, used: int, load: DecodeLoad
+    ) -> int:
+        # Each held request grows to the ceiling, or less where its own length, or
+        # the pool, cannot reach it; one counted before it is listed (a take of
+        # this pass) grows to the ceiling. Only `max_running` of them decode at
+        # once: the others, and failed transfers until their release, keep the
+        # tail they were given.
+        pool, _ = self.allocator.window_capacity_and_available(name)
+        cap = min(ceiling, pool)
+        unlisted = load.active + load.prebuilt - len(load.held)
+        assert unlisted >= 0, (load.active, load.prebuilt, len(load.held))
+        shares = [cap] * unlisted + sorted(
+            (min(cap, self._window_reach(req)) for req in load.held), reverse=True
+        )
+        decoding = len(shares)
+        if load.max_running is not None:
+            decoding = min(decoding, load.max_running)
+        page_size = self.allocator.page_size
+        tail = ceil_align(window_size + page_size - 1, page_size)
+        kept = sum(min(tail, share) for share in shares[decoding:])
+        return max(0, sum(shares[:decoding]) + kept + load.unreleased * tail - used)
 
     def _req_window_growth(
         self,
@@ -791,6 +873,11 @@ class DecodePreallocator:
     ) -> None:
         load.active += 1
         load.restore_tokens += restore_tokens
+        if (
+            req is not None
+            and get_disagg().disaggregation_decode_retraction_backup == "none"
+        ):
+            load.held = (*load.held, req)
         if req is None or not self.bind_window_tails:
             return
         bounds = (
@@ -831,25 +918,35 @@ class DecodePreallocator:
         if used_windows:
             if load.single_windows is None:
                 load.single_windows = self._single_windows(load, clip)
+            ceilings = self._decode_window_ceilings()
+            unattr_held = bool(
+                load.held
+                and not load.running
+                and not load.in_flight
+                and not load.attributed_active
+            )
+            use_growth = self.bind_window_tails and not unattr_held
             retained = (
                 self.storage().retained_window_lengths()
-                if not self.bind_window_tails
+                if ceilings or not use_growth
                 else None
             )
             bounds = (
                 self._window_decode_bounds()
-                if self.bind_window_tails and not is_swa_req_ring(self.allocator)
+                if use_growth and not is_swa_req_ring(self.allocator)
                 else None
             )
-            if self.bind_window_tails:
+            if use_growth:
                 self._ensure_window_load_growth(load, bounds=bounds, clip=clip)
             unattr_act = max(0, n_active - (load.attributed_active or 0))
             unattr_pre = max(0, prebuilt_n - (load.attributed_prebuilt or 0))
             for name, used in used_windows.items():
-                if not self.bind_window_tails:
-                    per_req = retained.get(name) or 0
-                    act_tok, pre_tok = n_active * per_req, prebuilt_n * per_req
-                else:
+                if name in ceilings:
+                    prebuilt = 0
+                    reserved = self._window_ceiling_reservation(
+                        name, ceilings[name], retained[name], used, load
+                    )
+                elif use_growth:
                     per_req = (
                         self._window_per_req_peak_tokens(name, bounds=bounds)
                         if bounds is not None
@@ -858,9 +955,20 @@ class DecodePreallocator:
                     fb = per_req if per_req > 0 else self.reserve
                     act_tok = load.active_window_growth.get(name, 0) + unattr_act * fb
                     pre_tok = load.prebuilt_window_growth.get(name, 0) + unattr_pre * fb
-                reserved, prebuilt = self._window_decode_reservations(
-                    per_req, used, act_tok, active, prebuilt_n, pre_tok
-                )
+                    reserved = act_tok if per_req > 0 else min(active, act_tok)
+                    prebuilt = (
+                        0
+                        if not prebuilt_n
+                        else (
+                            pre_tok
+                            if per_req > 0
+                            else min(self.reserve * prebuilt_n, pre_tok)
+                        )
+                    )
+                else:
+                    reserved, prebuilt = self._window_decode_reservations(
+                        retained.get(name) or 0, used, n_active, active, prebuilt_n
+                    )
                 pending_windows[name] = (
                     max(reserved, load.single_windows[name])
                     + prebuilt
