@@ -1,0 +1,93 @@
+"""Opt-in GPU regression for native source edits on a warm Qwen3 engine."""
+
+import os
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    "live_update" not in os.environ.get("SGLANG_REQUIRED_PLUGINS", "").split(","),
+    reason="Run in a fresh process with SGLANG_REQUIRED_PLUGINS=live_update",
+)
+
+
+def _probe(source):
+    # A different token for capture distinguishes real replay from eager fallback.
+    start = source.index(
+        "                return self.logits_processor(",
+        source.index("class Qwen3ForCausalLM("),
+    )
+    end = source.index("\n            else:", start)
+    call = source[start:end].replace(
+        "return self.logits_processor(", "out = self.logits_processor("
+    )
+    return (
+        source[:start]
+        + call
+        + """
+                token = 42 if torch.cuda.is_current_stream_capturing() else 43
+                out.next_token_logits[:, token] = 10000
+                return out"""
+        + source[end:]
+    )
+
+
+def test_qwen3_forward_recapture_and_undo():
+    from sglang_live_update.client import ForwardSession
+
+    import sglang as sgl
+    from sglang.srt.live_update.lifecycle import Level
+
+    path = "srt/models/qwen3.py"
+    source = (Path(sgl.__file__).parent / path).read_text()
+    files = {path: _probe(source)}
+    engine = sgl.Engine(
+        model_path="Qwen/Qwen3-0.6B",
+        disable_prefill_cuda_graph=True,
+        cuda_graph_max_bs_decode=2,
+        mem_fraction_static=0.5,
+        attention_backend="triton",
+        disable_overlap_schedule=True,
+    )
+
+    def generate():
+        return engine.generate(
+            "The capital of France is",
+            {"temperature": 0, "max_new_tokens": 4, "ignore_eos": True},
+        )["output_ids"]
+
+    try:
+        session = ForwardSession(engine)
+        baseline = generate()
+        assert baseline != [43, 42, 42, 42]
+        preview = session.check(files)
+        assert preview.success, preview
+        assert preview.plan.level == Level.MODEL_FORWARD
+        assert generate() == baseline
+        assert not session.apply({path: source + "\nNEW_CONSTANT = 42\n"}).success
+        for _ in range(2):
+            update = session.apply(files)
+            assert update.success, update
+            try:
+                with pytest.raises(RuntimeError, match="active Model Forward"):
+                    session.undo("stale")
+                assert generate() == [43, 42, 42, 42]
+            finally:
+                restored = session.undo(update.tx_id)
+            assert restored.success
+            assert update.capabilities["pid"] == restored.capabilities["pid"]
+            assert generate() == baseline
+
+        # Raise before any CUDA work. A rejected graph must leave the original usable.
+        broken = source.replace(
+            "        hidden_states = self.model(",
+            "        if torch.cuda.is_current_stream_capturing():\n"
+            '            raise RuntimeError("capture probe failed")\n'
+            "        hidden_states = self.model(",
+        )
+        with pytest.raises(RuntimeError, match="capture probe failed"):
+            session.apply({path: broken})
+        assert generate() == baseline
+        assert session.check(files).success
+    finally:
+        engine.shutdown()
