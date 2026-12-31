@@ -91,6 +91,7 @@ def _recv(
         require_reasoning=False,
         initial_reasoning_state=None,
         return_hidden_states=False,
+        return_activation_monitors=False,
         return_routed_experts=False,
         routed_experts_start_len=0,
         bootstrap_host=None,

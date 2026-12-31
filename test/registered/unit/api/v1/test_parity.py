@@ -175,6 +175,12 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "monotonic clock, which no client can read; a client's value moves "
         "only timing fields such as `meta_info.e2e_latency`.",
     ),
+    "return_activation_monitors": (
+        RustServer.REFUSED,
+        "Returns `meta_info.activation_monitors` only under "
+        "--activation-monitors, refused at startup; the native /generate "
+        "handler refuses it on the raw body.",
+    ),
     "return_bytes": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
     "return_entropy": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
     "return_flat_raw_output_top_logprobs": (RustServer.SUPPORTED, _FLAT_TOP_LOGPROBS),

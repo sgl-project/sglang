@@ -116,7 +116,11 @@ class Serving(msgspec.Struct):
             "main(argv) function. --sidecar-shutdown-timeout SECONDS is "
             "consumed by SGLang.",
             type_parser=json_list_type,
+            resolvable=True,
         ),
+    ] = None
+    activation_monitor_score_owner: A[
+        Optional[str], Arg(no_cli=True, resolvable=True)
     ] = None
     skip_server_warmup: A[bool, "If set, skip warmup."] = False
     warmups: A[

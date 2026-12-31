@@ -647,5 +647,11 @@ POSITIONAL_FIELD_ORDER = (
     "hicache_mamba_dtype",
     "elastic_ep_live_scale",
     "model_forward_backend",
+    "activation_monitors",
+    "activation_monitor_sidecar_endpoint",
+    "activation_monitor_sidecar_probes",
+    "activation_monitor_sidecar_queue_bytes",
+    "activation_monitor_sidecar_input_scores",
+    "activation_monitor_score_owner",
 )
 # fmt: on

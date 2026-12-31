@@ -4996,6 +4996,11 @@ def build_kv_cache_configurator(
         token_to_kv_pool=model_runner.token_to_kv_pool,
         memory_pool_config=resolved_pool_config,
         draft_model_idx=model_runner.draft_model_idx,
+        token_metadata_bytes=(
+            model_runner.activation_monitors.token_metadata_bytes
+            if model_runner.activation_monitors is not None
+            else 0
+        ),
         extra_mamba_cache_bytes_per_req=(
             0 if own_state is None else own_state.state_bytes_per_slot
         ),

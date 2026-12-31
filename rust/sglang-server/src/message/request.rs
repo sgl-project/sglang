@@ -106,8 +106,9 @@ fn is_set<T: OneOrManyItem>(
 /// with `enabled: false`, or a list of only those, as a batch sends one per
 /// prompt). `test_parity.py` classifies every field outside the schema,
 /// including the ones dropped by design.
-pub(crate) const REFUSED_BODY_FIELDS: [&str; 4] = [
+pub(crate) const REFUSED_BODY_FIELDS: [&str; 5] = [
     "decision_layout",
+    "return_activation_monitors",
     "token_ids_logprob_rows",
     "token_indices_to_pool",
     "watermark",

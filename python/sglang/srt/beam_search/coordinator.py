@@ -202,6 +202,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return "Beam search does not support return_logprob."
         if recv_req.return_hidden_states:
             return "Beam search does not support return_hidden_states."
+        if recv_req.return_activation_monitors:
+            return "Beam search does not support return_activation_monitors."
+        if get_observability().activation_monitor_sidecar_probes:
+            return (
+                "Beam search is not supported with activation monitor sidecar probes."
+            )
         if recv_req.return_sampling_mask or recv_req.return_routed_experts:
             return "Beam search does not support sampling-mask/routed-experts returns."
         if any(
