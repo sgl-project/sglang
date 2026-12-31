@@ -69,6 +69,9 @@ class CanaryE2EBase(CapturedServerE2EBase):
             "mha",
             "swa",
             "eagle",
+            "eagle3",
+            "hybrid_linear",
+            "hybrid_linear_mla",
         ]
     ]
     kv_canary_mode: ClassVar[CanaryMode]

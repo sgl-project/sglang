@@ -33,6 +33,7 @@ class SweepOrchestrator:
         self._endpoints = endpoints
         self._outer_step_counter_getter = outer_step_counter_getter
         self._radix_cache: Optional[BasePrefixCache] = None
+        self._first_eligible_step: Optional[int] = None
 
         self._last_sweep_step: int = -1
         self._sweep_passes: int = 0
@@ -41,22 +42,34 @@ class SweepOrchestrator:
     def sweep_passes(self) -> int:
         return self._sweep_passes
 
+    @property
+    def first_eligible_step(self) -> Optional[int]:
+        """Pre-increment outer step when the radix cache was first attached."""
+        return self._first_eligible_step
+
     def attach_radix_cache(self, radix_cache: BasePrefixCache) -> None:
         self._radix_cache = radix_cache
+        if self._first_eligible_step is None:
+            self._first_eligible_step = int(self._outer_step_counter_getter())
+
+    @property
+    def due(self) -> bool:
+        """Use the same decision for post-forward checks and the read barrier."""
+        interval = self._config.sweep_interval
+        return (
+            interval > 0
+            and self._radix_cache is not None
+            and (
+                self._last_sweep_step < 0
+                or self._outer_step_counter_getter() - self._last_sweep_step >= interval
+            )
+        )
 
     def maybe_run_sweep(self) -> None:
-        if self._config.sweep_interval == 0:
+        if not self.due:
             return
         outer_step_counter = self._outer_step_counter_getter()
-        if (
-            self._last_sweep_step >= 0
-            and outer_step_counter - self._last_sweep_step < self._config.sweep_interval
-        ):
-            return
         self._last_sweep_step = outer_step_counter
-
-        if self._radix_cache is None:
-            return
 
         violation_log = self._device_state.violation_log
         for group in self._bands:

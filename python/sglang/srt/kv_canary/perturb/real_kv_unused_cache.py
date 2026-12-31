@@ -99,7 +99,7 @@ def run(
             source_pick,
         )
         return
-    row, col, original_byte = flip_result
+    row, col, original_byte, new_byte = flip_result
     logger.info(
         "kv_canary perturb real_kv_unused_cache: group=%s source_idx=%d slot=%d row=%d col=%d "
         "original_byte=0x%02X new_byte=0x%02X",
@@ -109,7 +109,7 @@ def run(
         row,
         col,
         original_byte,
-        original_byte ^ 0xFF,
+        new_byte,
     )
 
 

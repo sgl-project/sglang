@@ -192,7 +192,7 @@ class VerifyOrWriteContext:
             so host can attribute a violation back to its source launch.
         violation_ring: Global append-only sink, shape [ring_capacity, VIOLATION_FIELDS], int64. Shared across
             all canary launches; fill-once.
-        violation_write_index: Global monotonic violation counter, shape [1], int32.
+        violation_write_index: Global int32 counter of shape [1] that saturates at INT32_MAX.
         slot_run_counter: Health counter, shape [1], int64. Verify increments by active entries processed;
             write increments by write entries processed.
         kernel_run_counter: Health counter, shape [1], int64. Incremented by 1 per call.
@@ -234,6 +234,8 @@ class ForwardChecks:
     row_layout: torch.Tensor
     first: int
     rows: PhysicalRows
+    # TAIL checks the last live prefix row against the digest saved by HEAD.
+    observations: torch.Tensor | None = None
 
     @property
     def verify_slot_indices(self) -> torch.Tensor:
@@ -306,6 +308,7 @@ def launch_canary_verify_kernel(
     plan: VerifyPlan | ForwardChecks,
     check_verify_expected_token: bool,
     check_fingerprint: bool = True,
+    skip_unknown_stored_token: bool = False,
 ) -> None:
     """Verify cached labels from a forward or an explicit tree sweep.
 
@@ -331,6 +334,9 @@ def launch_canary_verify_kernel(
         plan: A forward borrows stable attention storage. A sweep supplies explicit entries.
         check_fingerprint: Compare each row's real_kv_hash with its bytes. Off for the head pass: the
             rows a forward's head stamps carry no fingerprint until its tail seals them.
+        skip_unknown_stored_token: Do not compare a row whose stored token is ``UNKNOWN_TOKEN`` with
+            the request's: a draft step whose rows can hold its own guesses labels them so. Off, an
+            unknown stored token against a known expected one is a token mismatch.
 
     A forward skips inaccessible slots and reports them as unbound. A chain
     link requires an adjacent visible predecessor, except at position zero,
@@ -349,9 +355,8 @@ def launch_canary_verify_kernel(
               RealKvSource access invariant) and splitmix64-fold them into running_real_kv_hash.
         - Compare expected vs stored (chain hash, position, real_kv_hash) and accumulate fail_reason bits; if
           non-zero → record_violation().
-        - record_violation(): idx = atomicAdd(violation_write_index, 1); if idx < ring_capacity, atomic-write
-          the 8 int64 fields to violation_ring[idx] (kernel_kind, slot_idx, position, stored vs expected
-          fields, fail_reason).
+        - record_violation() atomically reserves a row with a counter that saturates at
+          INT32_MAX. Only indices below ring_capacity write to the ring.
         - Counters: each thread maintains a local count of active entries it processed, warp-reduces via
           ``__shfl_down_sync`` (offsets 16..1), then the warp leader (lane 0) does a single atomicAdd of the
           warp's summed count into slot_run_counter. kernel_run_counter += 1: single thread (tid == 0) does an
@@ -390,6 +395,7 @@ def launch_canary_verify_kernel(
             plan=plan,
             check_verify_expected_token=check_verify_expected_token,
             check_fingerprint=check_fingerprint,
+            skip_unknown_stored_token=skip_unknown_stored_token,
         )
         return
 
@@ -431,6 +437,7 @@ def launch_canary_verify_kernel(
         plan.history_offsets if forward else None,
         plan.token_shift if forward else 0,
         plan.row_layout if forward else None,
+        plan.observations if forward else None,
         plan.first if forward else 1,
         plan.rows.sink_tokens if forward else 0,
         plan.rows.page_size if forward else 1,
@@ -450,6 +457,7 @@ def launch_canary_verify_kernel(
         source_params,
         len(real_kv_sources),
         int(context.real_kv_hash_mode),
+        bool(check_verify_expected_token and skip_unknown_stored_token),
     )
 
 

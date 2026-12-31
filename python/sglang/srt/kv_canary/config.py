@@ -17,6 +17,13 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 
+HOST_POOL_INCOMPATIBILITY = (
+    "--disaggregation-decode-retraction-backup host_pool does not preserve KV canary labels. "
+    "Use --disaggregation-decode-retraction-backup cpu_tensor and disable "
+    "host receive (--disaggregation-decode-host-receive-threshold 1), "
+    "or disable --kv-canary."
+)
+
 
 class CanaryMode(str, Enum):
     NONE = "none"
@@ -52,11 +59,12 @@ class CanaryConfig:
             violations propagate to host as RuntimeError after the next D2H pump.
         ring_capacity: Violation ring capacity (rows in ViolationLog.violation_ring). Sized generously;
             overflow only drops detail beyond row N, the monotonic counter still grows.
-        sweep_interval: 0 disables sweep entirely; positive N means every N-th forward step the runner
-            additionally walks all radix-tree-held slots (overlap with per-forward HEAD/TAIL is harmless
-            redundancy) and verifies them.
-        real_kv_hash_mode: RealKvHashMode (NONE / PARTIAL / ALL). Uniform across head/tail/sweep launches;
-            PARTIAL (first 16B, hard cap) is cheap enough for production defaults.
+        sweep_interval: 0 disables sweeps. Every N forward steps, a positive interval
+            checks the rows held by the radix cache after the forward.
+        real_kv_hash_mode: RealKvHashMode (NONE / PARTIAL / ALL), defaulting to NONE. Checked on TAIL
+            and sweeps (HEAD checks identity without KV byte sources): PARTIAL fingerprints the first
+            16 bytes of the first segment of each selected source; ALL fingerprints every byte of the
+            selected segments. Measure cost on the target workload before enabling.
         enable_write_input_assert: bool. True = launch_canary_write_kernel additionally compares
             forward_batch.input_ids[i] / positions[i] against caller-supplied expected_input_tokens[i] /
             expected_input_positions[i]; mismatch records a violation. Only useful when something else
@@ -65,7 +73,8 @@ class CanaryConfig:
         enable_verify_token_assert: bool. True = real-model token-id validator: build
             expected_tokens from each req's ``origin_input_ids + output_ids`` (snapshotted at
             ForwardBatch.init_new) and compare against the canary's stored tokens at verify time.
-            Independent of ``enable_write_input_assert``.
+            Draft runners without an input oracle skip only the write-input
+            assertion. They still check known historical tokens.
         stats_print_every_n_steps: 0 disables periodic stats logging; positive N prints
             "canary protected N tokens, ran M sweep passes, K violations so far" every N forward steps.
         fold_v_into_fingerprint: bool. True = a label's fingerprint covers the row's V bytes as well as

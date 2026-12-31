@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Optional
@@ -23,6 +24,8 @@ _SWA_DIVERGENCE_LOG_PREFIX: str = "kv_canary_swa_divergence="
 _SWA_DIVERGENCE_LINE_RE = re.compile(re.escape(_SWA_DIVERGENCE_LOG_PREFIX) + r"(\S+)")
 _FULL_IDX = 0
 _SWA_IDX = 1
+# One running total of verify entries per band kind.
+VERIFY_TOTAL_COUNT_SHAPE = (2,)
 
 
 class SwaDivergenceReporter:
@@ -38,12 +41,15 @@ class SwaDivergenceReporter:
         self._interval = interval
         self._swa_allocator = swa_allocator
         self._req_to_token_pool = req_to_token_pool
-        self._forward_ct: int = 0
-        # Per-group running total of verify entries (shape ``[2]``, int32).
         self.verify_total_count_device: torch.Tensor = torch.zeros(
-            2, dtype=torch.int32, device=device
+            VERIFY_TOTAL_COUNT_SHAPE, dtype=torch.int64, device=device
         )
         self._handler = DelayedDeviceHostHandler(d2h_stream=d2h_stream)
+
+    @staticmethod
+    def allocation_bytes() -> int:
+        """The device bytes a reporter holds: its running totals."""
+        return math.prod(VERIFY_TOTAL_COUNT_SHAPE) * torch.int64.itemsize
 
     def observe_after_invoke_plan(
         self, *, group: CanaryBand, verify_plan: ForwardChecks
@@ -53,34 +59,17 @@ class SwaDivergenceReporter:
         # has matching ranks (else torch refuses the broadcast into shape []).
         self.verify_total_count_device[idx : idx + 1].add_(verify_plan.verify_num_valid)
 
-    def step(
+    def sample_before_forward(
         self,
         *,
-        outer_step_counter: int,
-        maybe_inaccurate_forward_batch: Optional[ForwardBatch],
-    ) -> None:
-        self._forward_ct += 1
-        self._handler.step(
-            compute_on_device=lambda: self._compute_on_device(
-                outer_step_counter=outer_step_counter,
-                maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
-            ),
-            postprocess_on_host=self._postprocess_on_host,
-        )
-
-    def _compute_on_device(
-        self,
-        *,
-        outer_step_counter: int,
+        forward_ct: int,
         maybe_inaccurate_forward_batch: Optional[ForwardBatch],
     ) -> Optional[dict[str, Any]]:
-        if outer_step_counter == 0 or outer_step_counter % self._interval != 0:
+        """Read the shared window mapping before the runner can release it."""
+        if forward_ct % self._interval:
             return None
 
-        result: dict[str, Any] = {
-            "forward_ct": self._forward_ct,
-            "verify_total_count": self.verify_total_count_device,
-        }
+        result: dict[str, Any] = {"forward_ct": forward_ct}
         if (
             self._swa_allocator is not None
             and maybe_inaccurate_forward_batch is not None
@@ -96,6 +85,15 @@ class SwaDivergenceReporter:
                 maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
             )
         return result
+
+    def report_after_forward(self, sample: Optional[dict[str, Any]]) -> None:
+        # Include this forward's checks. Even an unsampled step drains the last copy.
+        if sample is not None:
+            sample["verify_total_count"] = self.verify_total_count_device
+        self._handler.step(
+            compute_on_device=lambda: sample,
+            postprocess_on_host=self._postprocess_on_host,
+        )
 
     def _postprocess_on_host(self, host_data: dict[str, Any]) -> None:
         verify_totals = host_data["verify_total_count"].tolist()

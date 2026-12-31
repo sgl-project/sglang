@@ -27,6 +27,7 @@ def launch_canary_verify_kernel_torch_reference(
     plan: VerifyPlan | ForwardChecks,
     check_verify_expected_token: bool,
     check_fingerprint: bool = True,
+    skip_unknown_stored_token: bool = False,
 ) -> None:
     canary_buf = context.canary_buf
     kernel_kind = context.kernel_kind
@@ -57,6 +58,7 @@ def launch_canary_verify_kernel_torch_reference(
     if active <= 0:
         return
 
+    buf_i64 = label_rows_on_host(canary_buf)
     if isinstance(plan, ForwardChecks):
         offsets = plan.offsets.to(work_device)
         ids = torch.arange(active, device=work_device)
@@ -82,6 +84,20 @@ def launch_canary_verify_kernel_torch_reference(
             & (slots < limit)
         )
         slot_indices_host[valid] = torch.where(usable, slots, consts.UNBOUND_ROW)
+        if check_fingerprint and plan.observations is not None:
+            ends = offsets[1:]
+            complete = (ends > offsets[:-1]) & (ends <= active)
+            for lane in torch.where(complete)[0].tolist():
+                result = plan.observations[lane]
+                slot = int(slot_indices_host[ends[lane] - 1])
+                if int(result[0]) != consts.OBS_STAMPED:
+                    continue
+                seed = int(result[1]) & U64_MASK
+                if (
+                    slot == consts.UNBOUND_ROW
+                    or compute_slot_hash(buf_i64, slot) != seed
+                ):
+                    result[0], result[1] = consts.OBS_INCOMPLETE, 0
         # Chain only consecutive positions. Position zero uses the anchor.
         adjacent = (local > 0) & ((local != sink) | (gap == 0))
         prev_slot_indices_host = torch.where(
@@ -145,7 +161,6 @@ def launch_canary_verify_kernel_torch_reference(
     expected_input_ids_list: list[int] = kept_expected_input_ids
     prev_slot_indices_list: list[int] = kept_prev_slots
 
-    buf_i64 = label_rows_on_host(canary_buf)
     slot_limit = int(buf_i64.shape[0])
 
     host_real_kv_sources = materialize_real_kv_sources(
@@ -203,7 +218,12 @@ def launch_canary_verify_kernel_torch_reference(
         if prev_reachable and stored_chain_hash != expected_chain_hash:
             fail_reason |= consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH
         if check_verify_expected_token:
-            if expected_input_id != -1 and stored_token != expected_input_id:
+            guessed = skip_unknown_stored_token and stored_token == consts.UNKNOWN_TOKEN
+            if (
+                expected_input_id != consts.UNKNOWN_TOKEN
+                and not guessed
+                and stored_token != expected_input_id
+            ):
                 fail_reason |= consts.FailReason.VERIFY_TOKEN_MISMATCH
         if stored_position != expected_position:
             fail_reason |= consts.FailReason.VERIFY_POSITION_MISMATCH
@@ -229,6 +249,9 @@ def launch_canary_verify_kernel_torch_reference(
     base_idx = int(
         violation_write_index.new_empty(()).copy_(violation_write_index[0]).item()
     )
+    int32_max = (1 << 31) - 1
+    if base_idx < 0 or base_idx >= int32_max:
+        return
     ring_capacity = int(violation_ring.shape[0])
 
     new_rows = torch.zeros(
@@ -246,7 +269,7 @@ def launch_canary_verify_kernel_torch_reference(
         ]
         violation_ring.copy_(ring_host.to(violation_ring.device))
 
-    violation_write_index[0] = violation_write_index[0] + num_new_violations
+    violation_write_index[0] = min(int32_max, base_idx + num_new_violations)
 
 
 def compute_slot_hash(buf_i64: torch.Tensor, source_slot_idx: int) -> int:

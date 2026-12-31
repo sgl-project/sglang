@@ -34,32 +34,41 @@ class ViolationReporter:
     def is_raised(self) -> bool:
         return self._raised
 
-    def log_or_raise_violation(self, *, outer_step_counter: int) -> None:
-        violation_log = self._device_state.violation_log
-        write_index = int(violation_log.violation_write_index.cpu().item())
-        if write_index == 0:
+    def log_or_raise_violation(
+        self, *, write_index: int, outer_step_counter: int
+    ) -> None:
+        start = self._last_logged_write_index
+        if write_index <= start or self._raised:
             return
-        ring = violation_log.violation_ring.cpu()
+        ring = self._device_state.violation_log.violation_ring
         ring_capacity = int(ring.shape[0])
+        if start > ring_capacity:
+            return
+        if start == ring_capacity:
+            # The previous sample filled the ring exactly. No new row can carry
+            # the first overflow warning, so report it once without a device copy.
+            logger.warning(
+                "kv-canary: violation buffer full, dropping further details "
+                "total_violations=%d ring_overflow=True step_when_pumped=%d",
+                write_index,
+                outer_step_counter,
+            )
+            self._last_logged_write_index = write_index
+            return
+
         valid_count = min(write_index, ring_capacity)
         ring_overflow = write_index > ring_capacity
-
-        start = min(self._last_logged_write_index, valid_count)
-        if start >= valid_count:
-            return
-
         messages: list[str] = [
             _format_violation(
-                row=ring[i].tolist(),
+                row=row.tolist(),
                 total=write_index,
                 ring_overflow=ring_overflow,
                 step_when_pumped=outer_step_counter,
             )
-            for i in range(start, valid_count)
+            for row in ring[start:valid_count].cpu()
         ]
-        self._last_logged_write_index = valid_count
+        self._last_logged_write_index = write_index
 
-        # log mode: always surface every violation as WARNING.
         if self._config.mode is CanaryMode.LOG:
             for message in messages:
                 logger.warning(message)

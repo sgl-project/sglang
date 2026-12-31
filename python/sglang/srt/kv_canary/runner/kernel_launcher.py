@@ -54,6 +54,7 @@ def invoke_plan(
         out_verify_num_valid=verify_plan.verify_num_valid,
         out_verify_enable=verify_plan.enable,
         out_write_num_valid_reqs=write_plan.write_num_valid_reqs,
+        observations=write_plan.observations,
         num_tokens=out_cache_loc.numel(),
         require_exact_writes=plan_input.require_exact_writes,
         swa_window_size=swa_window_size,
@@ -78,6 +79,7 @@ def launch_endpoints_per_forward(
     violation_log: ViolationLog,
     real_kv_hash_mode: RealKvHashMode,
     enable_verify_token_assert: bool,
+    skip_unknown_stored_token: bool = False,
 ) -> None:
     if expected_inputs is not None and (
         expected_inputs.tokens.shape != inputs.input_ids.shape
@@ -107,6 +109,7 @@ def launch_endpoints_per_forward(
             expected_inputs=expected_inputs,
             violation_log=violation_log,
             real_kv_hash_mode=real_kv_hash_mode,
+            skip_unknown_stored_token=skip_unknown_stored_token,
         )
 
 

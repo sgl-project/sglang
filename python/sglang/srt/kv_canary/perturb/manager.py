@@ -9,7 +9,7 @@ from sglang.srt.kv_canary.perturb import (
     real_kv_used,
     req_to_token,
 )
-from sglang.srt.kv_canary.perturb.config import PerturbConfig
+from sglang.srt.kv_canary.perturb.config import PerturbConfig, TargetGroupKind
 from sglang.srt.kv_canary.perturb.utils import WarmupGate
 from sglang.srt.kv_canary.storage.api import CanaryBand
 
@@ -43,6 +43,14 @@ class PerturbManager:
 
     def attach_radix_cache(self, radix_cache: BasePrefixCache) -> None:
         self._radix_cache = radix_cache
+
+    @property
+    def reads_window_table_after_forward(self) -> bool:
+        # The post-forward flip translates a window slot through the table.
+        return (
+            self._config.real_kv_post_forward_prob > 0.0
+            and self._config.target_group_kind is TargetGroupKind.SWA
+        )
 
     def perturb(
         self,

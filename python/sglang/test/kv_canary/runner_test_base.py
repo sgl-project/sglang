@@ -14,6 +14,9 @@ from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
 from sglang.srt.kv_canary.single_forward_manager import manager as manager_module
 from sglang.srt.kv_canary.storage.api import CanaryBand
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+)
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
     make_band,
@@ -30,6 +33,7 @@ def make_config(
     real_kv_hash_mode: RealKvHashMode = RealKvHashMode.NONE,
     enable_write_input_assert: bool = False,
     enable_verify_token_assert: bool = True,
+    enable_info: bool = False,
     stats_print_every_n_steps: int = 100,
 ) -> CanaryConfig:
     return CanaryConfig(
@@ -39,6 +43,7 @@ def make_config(
         real_kv_hash_mode=real_kv_hash_mode,
         enable_write_input_assert=enable_write_input_assert,
         enable_verify_token_assert=enable_verify_token_assert,
+        enable_info=enable_info,
         stats_print_every_n_steps=stats_print_every_n_steps,
     )
 
@@ -133,3 +138,23 @@ class CanaryManagerTestCase(CustomTestCase):
         for patcher in self._patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
+
+
+class DecodeGraphReadFence:
+    """Run the production metadata and event sequence on a test stream."""
+
+    _prepare_capture_forward = DecodeCudaGraphRunner._prepare_capture_forward
+    _run_in_graph_metadata_prep = DecodeCudaGraphRunner._run_in_graph_metadata_prep
+    _record_in_graph_metadata_prep_done = (
+        DecodeCudaGraphRunner._record_in_graph_metadata_prep_done
+    )
+    _resolve_shared_read_ends = DecodeCudaGraphRunner._resolve_shared_read_ends
+    _publish_read_done = DecodeCudaGraphRunner._publish_read_done
+
+    def __init__(self, model_runner, *, capture_one=None):
+        self.model_runner = model_runner
+        self.backend = SimpleNamespace(
+            supports_shared_read_events=True, capture_one=capture_one
+        )
+        self.device_module = torch.cuda
+        self.in_graph_metadata_prep_done = None

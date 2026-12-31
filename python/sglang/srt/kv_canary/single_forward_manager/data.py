@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import replace
 
 import msgspec
 import torch
@@ -31,6 +31,7 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     verify_num_valid: torch.Tensor
     enable: torch.Tensor
     write_plans: tuple[WritePlan, ...]
+    observations: torch.Tensor | None
     # Per band, the label row of each new token, as the plan resolves it before
     # the forward; the head and the tail both write these rows.
     write_rows: tuple[torch.Tensor, ...]
@@ -46,6 +47,7 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
             first=first_slot,
             reference_limit=self.reference_limits[band],
             row_layout=self.row_layout[band],
+            observations=self.write_plans[band].observations,
             offsets=self.offsets[band],
             verify_num_valid=self.verify_num_valid[band],
             enable=self.enable[band],
@@ -63,6 +65,7 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         history_capacity: int = 0,
         enable_write_input_assert: bool = False,
         enable_info: bool = False,
+        observe_prefix: bool = True,
         token_shifts: tuple[int, ...] | None = None,
         write_req_capacity: int,
         write_entry_capacity: int,
@@ -80,6 +83,11 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         shifts = token_shifts or (0,) * num_bands
         lanes = write_req_capacity
         prefix_lens = torch.zeros(lanes, dtype=torch.int64, device=device)
+        observations = (
+            torch.empty((num_bands, lanes, 2), dtype=torch.int64, device=device)
+            if observe_prefix
+            else None
+        )
         return cls(
             req_pool_indices=torch.zeros_like(prefix_lens),
             prefix_lens=prefix_lens,
@@ -101,9 +109,24 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
                 (num_bands, 1), dtype=torch.int32, device=device
             ),
             enable=torch.ones((num_bands, 1), dtype=torch.int32, device=device),
+            observations=observations,
             write_plans=tuple(
-                WritePlan.allocate(write_req_capacity=write_req_capacity, device=device)
-                for _ in range(num_bands)
+                replace(
+                    WritePlan.allocate(
+                        write_req_capacity=write_req_capacity, device=device
+                    ),
+                    observations=(
+                        observations[i]
+                        if observations is not None and not shifts[i]
+                        else None
+                    ),
+                    prefix_lens=(
+                        prefix_lens
+                        if observations is not None and not shifts[i]
+                        else None
+                    ),
+                )
+                for i in range(num_bands)
             ),
             write_rows=tuple(
                 torch.empty(write_entry_capacity, dtype=torch.int64, device=device)
@@ -126,13 +149,15 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         history_capacity: int,
         enable_write_input_assert: bool,
         enable_info: bool,
+        observe_prefix: bool = True,
     ) -> int:
         """Count each backing allocation once, including optional diagnostics."""
         lanes, entries = write_req_capacity, write_entry_capacity
+        obs_per_band = 2 * lanes if observe_prefix else 0
         per_band = (
             ForwardChecks.allocation_bytes(lanes)
             + WritePlan.allocation_bytes(lanes)
-            + (entries) * torch.int64.itemsize
+            + (entries + obs_per_band) * torch.int64.itemsize
         )
         # Three request vectors, history offsets, saved inputs and optional state.
         shared = 3 * lanes + (lanes + 1) + 2 * entries + history_capacity
@@ -142,58 +167,3 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
             ExpectedInputs.allocation_bytes(entries) if enable_write_input_assert else 0
         )
         return num_bands * per_band + shared * torch.int64.itemsize + oracle
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class PostOpsInsideGraphOutputBuffer:
-    verify_plan_enable: torch.Tensor
-    kernel_run_counters: torch.Tensor
-    slot_run_counters: torch.Tensor
-    violation_write_index: torch.Tensor
-    swa_verify_total_count: torch.Tensor | None
-
-    @classmethod
-    def allocate(
-        cls,
-        *,
-        num_kernel_tags: int,
-        num_slot_tags: int,
-        swa_verify_total_count_shape: tuple[int, ...] | None,
-        device: torch.device,
-    ) -> PostOpsInsideGraphOutputBuffer:
-        return cls(
-            verify_plan_enable=torch.zeros(1, dtype=torch.int32, device=device),
-            kernel_run_counters=torch.zeros(
-                num_kernel_tags, dtype=torch.int64, device=device
-            ),
-            slot_run_counters=torch.zeros(
-                num_slot_tags, dtype=torch.int64, device=device
-            ),
-            violation_write_index=torch.zeros(1, dtype=torch.int32, device=device),
-            swa_verify_total_count=(
-                None
-                if swa_verify_total_count_shape is None
-                else torch.zeros(
-                    swa_verify_total_count_shape, dtype=torch.int32, device=device
-                )
-            ),
-        )
-
-    def copy_from(
-        self,
-        *,
-        verify_plan_enable: torch.Tensor,
-        kernel_run_counters: torch.Tensor,
-        slot_run_counters: torch.Tensor,
-        violation_write_index: torch.Tensor,
-        swa_verify_total_count: torch.Tensor | None,
-    ) -> None:
-        self.verify_plan_enable.copy_(verify_plan_enable)
-        self.kernel_run_counters.copy_(kernel_run_counters)
-        self.slot_run_counters.copy_(slot_run_counters)
-        self.violation_write_index.copy_(violation_write_index)
-        assert (self.swa_verify_total_count is not None) == (
-            swa_verify_total_count is not None
-        )
-        if self.swa_verify_total_count is not None:
-            self.swa_verify_total_count.copy_(swa_verify_total_count)

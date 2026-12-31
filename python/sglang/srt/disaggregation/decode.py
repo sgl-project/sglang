@@ -3530,13 +3530,15 @@ class SchedulerDisaggregationDecodeMixin:
             if batch:
                 with _decode_span(name="forward", step=self.forward_ct + 1):
                     batch_result = self.run_batch(batch)
-                # Allocation may read page indices back to the host. Submit it
-                # before the scheduler's WAR wait, after launching this forward,
-                # unless batch selection retracted a request onto retracted_queue.
-                if prealloc_now:
+                # A sweep can still be reading the window mapping that
+                # allocation evicts. Keep the ordinary overlap otherwise.
+                late_read = self._consume_canary_late_shared_read()
+                if prealloc_now and not late_read:
                     self._preallocate_new_requests()
                 with _decode_span(name="queue_result", step=batch.forward_iter):
-                    self._apply_war_barrier()
+                    self._apply_war_barrier(canary_late_read=late_read)
+                    if prealloc_now and late_read:
+                        self._preallocate_new_requests()
                     self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
                 if prealloc_now:
@@ -3660,8 +3662,7 @@ class SchedulerDisaggregationDecodeMixin:
             if get_exec().features.enable_watermark:
                 seed_pd_watermark(
                     self.tp_worker.model_runner.watermark,
-                    batch.reqs,
-                    self.sampling_params_pool.watermark_candidates_host,
+                    self.sampling_params_pool.watermark_candidates(batch.reqs),
                 )
             batch.process_prebuilt(self.future_map)
         if nonblocking:

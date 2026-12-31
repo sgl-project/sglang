@@ -148,6 +148,7 @@ impl ChatResponseProcessor {
         let count = self.choice_count;
         let reasoning = self.tool_options.reasoning_parser(
             self.reasoning_parser.as_deref(),
+            self.tool_parser.as_deref(),
             self.reasoning_options.force_reasoning,
         );
         let mut splitters: Vec<_> = (0..count)
@@ -522,6 +523,40 @@ mod tests {
                 completion_tokens: 2
             }))
         ));
+    }
+
+    #[test]
+    // Without a tool parser, tool_constraint builds no grammar for a forced
+    // choice, so the reasoning split must stay on.
+    fn forced_choice_without_a_tool_parser_keeps_the_reasoning_split() {
+        let mut chat = processor(None, Some("deepseek-r1"), 1);
+        chat.tool_options.choice = Some(ChatCompletionToolChoiceOption::Required);
+        chat.tools = Some(vec![ToolDefinition {
+            name: "get_weather".into(),
+            parameters: None,
+            strict: None,
+        }]);
+        let events = futures::executor::block_on(
+            chat.process_stream(stream::iter(vec![
+                chunk(0, "<think>be", false),
+                chunk(0, "cause</think>Paris", true),
+            ]))
+            .collect::<Vec<_>>(),
+        );
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        for event in &events {
+            if let Ok(ChatEvent::Delta {
+                content: c,
+                reasoning_content: r,
+                ..
+            }) = event
+            {
+                reasoning.push_str(r.as_deref().unwrap_or(""));
+                content.push_str(c.as_deref().unwrap_or(""));
+            }
+        }
+        assert_eq!(reasoning, "because", "{events:?}");
+        assert_eq!(content, "Paris");
     }
 
     #[test]

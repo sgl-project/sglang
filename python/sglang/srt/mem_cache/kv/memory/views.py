@@ -43,6 +43,7 @@ class LabelViewSpec(NamedTuple):
 
     rows: Literal["separate_kv", "latent", "indexed_latent"]
     cpu_copy: Literal["none", "kv_chunks", "latent_chunks"] = "none"
+    packed_fp4: bool = False
 
 
 def label_view_spec(view: object) -> LabelViewSpec | None:

@@ -3,6 +3,7 @@
 #include <sgl_kernel/utils.cuh>  // For SGL_DEVICE
 
 #include "consts.cuh"
+#include <climits>
 #include <cstdint>
 
 namespace sglang {
@@ -21,13 +22,13 @@ struct RealKvSourceHandle {
   int32_t num_segments;
 };
 
-SGL_DEVICE uint64_t splitmix64(uint64_t x) {
+SGL_DEVICE_HOST uint64_t splitmix64(uint64_t x) {
   x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
   x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
   return x ^ (x >> 31);
 }
 
-SGL_DEVICE uint64_t splitmix64_mix3(uint64_t a, uint64_t b, uint64_t c) {
+SGL_DEVICE_HOST uint64_t splitmix64_mix3(uint64_t a, uint64_t b, uint64_t c) {
   uint64_t h = splitmix64(a);
   h = splitmix64(h ^ b);
   h = splitmix64(h ^ c);
@@ -90,7 +91,21 @@ struct ViolationRow {
 };
 
 SGL_DEVICE void record_violation(const ViolationSink& sink, const ViolationRow& row) {
-  const int32_t seq = atomicAdd(sink.write_index, 1);
+  // Saturating 32-bit atomicCAS loop: never wrap past INT32_MAX and never form
+  // a negative ring index. Preserves the int32* ABI and single-copy delayed
+  // status layout.
+  int32_t old = atomicCAS(sink.write_index, INT32_MAX, INT32_MAX);
+  while (true) {
+    if (old < 0 || old == INT32_MAX) {
+      return;
+    }
+    const int32_t assumed = old;
+    old = atomicCAS(sink.write_index, assumed, assumed + 1);
+    if (old == assumed) {
+      break;
+    }
+  }
+  const int32_t seq = old;
   if (seq < sink.ring_capacity) {
     int64_t* dst = sink.ring + static_cast<int64_t>(seq) * kViolationFields;
     dst[kViolationFieldKernelKind] = static_cast<int64_t>(sink.kernel_kind);
