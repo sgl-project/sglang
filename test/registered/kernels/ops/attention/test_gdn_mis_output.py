@@ -219,6 +219,17 @@ class TestGDNMISOutput(CustomTestCase):
     def test_fused_split_qk_norm_within_one_ulp_across_chunk_boundary(self):
         self._assert_fused_split_norm(num_tokens=198, allow_norm_ulp=True)
 
+    def _check_mapped_gates(
+        self, packed, shape, indices, expected, gates, *, check_dtype=False
+    ):
+        actual = fused_qkv_gating_gdn_prefill(
+            packed, *shape, **gates, token_indices=indices
+        )
+        for result, reference in zip(actual[3:], expected):
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
+            if check_dtype:
+                self.assertEqual(result.dtype, torch.float32)
+
     @torch.inference_mode()
     def test_mapped_prepare_preserves_gate_rounding_and_strides(self):
         for dtype, index_dtype in (
@@ -253,23 +264,11 @@ class TestGDNMISOutput(CustomTestCase):
                     b[indices],
                     dt_bias.contiguous(),
                 )
-                actual = fused_qkv_gating_gdn_prefill(
-                    packed,
-                    3,
-                    3,
-                    heads,
-                    dim,
-                    dim,
-                    dim,
-                    A_log=A_log,
-                    a=a,
-                    b=b,
-                    dt_bias=dt_bias,
-                    token_indices=indices,
+                shape = (3, 3, heads, dim, dim, dim)
+                gates = dict(A_log=A_log, a=a, b=b, dt_bias=dt_bias)
+                self._check_mapped_gates(
+                    packed, shape, indices, expected, gates, check_dtype=True
                 )
-                for result, reference in zip(actual[3:], expected):
-                    torch.testing.assert_close(result, reference, rtol=0, atol=0)
-                    self.assertEqual(result.dtype, torch.float32)
 
     @torch.inference_mode()
     def test_mapped_prepare_preserves_large_gate_offsets(self):
@@ -289,22 +288,9 @@ class TestGDNMISOutput(CustomTestCase):
                 with self.subTest(index_dtype=index_dtype, a_stride=a.stride(0)):
                     indices = torch.tensor([2], device="cuda", dtype=index_dtype)
                     expected = fused_gdn_gating(A_log, a[indices], b[indices], dt_bias)
-                    actual = fused_qkv_gating_gdn_prefill(
-                        packed,
-                        2,
-                        2,
-                        2,
-                        64,
-                        64,
-                        64,
-                        A_log=A_log,
-                        a=a,
-                        b=b,
-                        dt_bias=dt_bias,
-                        token_indices=indices,
-                    )
-                    for result, reference in zip(actual[3:], expected):
-                        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+                    shape = (2, 2, 2, 64, 64, 64)
+                    gates = dict(A_log=A_log, a=a, b=b, dt_bias=dt_bias)
+                    self._check_mapped_gates(packed, shape, indices, expected, gates)
 
     @torch.inference_mode()
     def test_mapped_prepare_preserves_large_qkv_offsets(self):
@@ -353,19 +339,8 @@ class TestGDNMISOutput(CustomTestCase):
                     values["b"][indices],
                     values["dt_bias"].contiguous(),
                 )
-                actual = fused_qkv_gating_gdn_prefill(
-                    packed,
-                    heads,
-                    heads,
-                    heads,
-                    64,
-                    64,
-                    64,
-                    **values,
-                    token_indices=indices,
-                )
-                for result, reference in zip(actual[3:], expected):
-                    torch.testing.assert_close(result, reference, rtol=0, atol=0)
+                shape = (heads, heads, heads, 64, 64, 64)
+                self._check_mapped_gates(packed, shape, indices, expected, values)
 
     @torch.inference_mode()
     def test_mapped_prepare_preserves_large_qkv_column_offsets(self):

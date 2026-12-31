@@ -29,10 +29,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionRequirements,
 )
-from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
     validate_minimax_h3_checkpoint_variant,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     LAYERWISE_OFFLOAD,
     RESIDENT,
 )
@@ -835,7 +835,7 @@ def test_high_quality_request_warns_when_bcg_suppresses_cache_dit():
     )
 
 
-def test_admission_rejects_steps_exceeding_online_adaln_gpu_plans():
+def test_admission_allows_steps_exceeding_online_adaln_gpu_plans():
     metadata = MiniMaxH3ReleaseMetadata.from_model_index(
         {
             "_minimax_h3": {
@@ -856,14 +856,11 @@ def test_admission_rejects_steps_exceeding_online_adaln_gpu_plans():
         is_warmup=False,
     )
     with patch.dict(os.environ, {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS": "8"}):
-        with pytest.raises(
-            ValueError, match="SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS"
-        ):
-            stage.forward(batch, server_args)
+        # Longer schedules chunk AdaLN plan preparation in <= max_plans windows.
+        assert stage.forward(batch, server_args) is batch
 
         batch.num_inference_steps = 9
-        with pytest.raises(ValueError, match="9 AdaLN plans.*slab holds 8"):
-            stage.forward(batch, server_args)
+        assert stage.forward(batch, server_args) is batch
 
         batch.num_inference_steps = 8
         assert stage.forward(batch, server_args) is batch
@@ -1014,7 +1011,11 @@ def test_validate_server_args_requires_packed_varlen_backend():
     server_args = SimpleNamespace(
         component_attention_backends={},
         attention_backend="sage_attn",
+        sp_degree=1,
+        ulysses_degree=1,
         ring_degree=1,
+        kv_gather_degree=1,
+        sp_split_auto=False,
         performance_mode="speed",
         resolve_component_attention_backend=lambda *_names: (None, None),
     )
@@ -1051,7 +1052,11 @@ def test_validate_server_args_accepts_ring_on_lse_backends(backend):
     server_args = SimpleNamespace(
         component_attention_backends={},
         attention_backend=backend,
+        sp_degree=2,
+        ulysses_degree=1,
         ring_degree=2,
+        kv_gather_degree=1,
+        sp_split_auto=False,
         performance_mode="speed",
         resolve_component_attention_backend=lambda *_names: (None, None),
     )
@@ -1067,7 +1072,11 @@ def test_validate_server_args_accepts_transformer_backend_override():
         component_attention_backends={"transformer": "subblock_sparse_attn"},
         attention_backend="fa",
         attention_backend_config={},
+        sp_degree=1,
+        ulysses_degree=1,
         ring_degree=1,
+        kv_gather_degree=1,
+        sp_split_auto=False,
         performance_mode="speed",
         resolve_component_attention_backend=lambda *_names: (
             AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
@@ -1130,7 +1139,11 @@ def test_mps_admission_requires_layerwise_residency_for_every_h3_component():
         component_attention_backends={},
         attention_backend=None,
         enable_torch_compile=False,
+        sp_degree=1,
+        ulysses_degree=1,
         ring_degree=1,
+        kv_gather_degree=1,
+        sp_split_auto=False,
         performance_mode="speed",
         residency_mode=modes.get,
         resolve_component_attention_backend=lambda *_names: (None, None),

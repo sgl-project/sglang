@@ -147,7 +147,12 @@ class PyNcclCommunicator:
         """Return the current device stream used for NCCL calls."""
         return get_current_device_stream_fast()
 
-    def all_reduce(self, tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM):
+    def all_reduce(
+        self,
+        tensor: torch.Tensor,
+        op: ReduceOp = ReduceOp.SUM,
+        stream: Optional[torch.cuda.Stream] = None,
+    ):
         if self.disabled:
             return
         # nccl communicator created on a specific device
@@ -157,7 +162,8 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
-        stream = self._resolve_stream()
+        if stream is None:
+            stream = self._resolve_stream()
         self.nccl.ncclAllReduce(
             buffer_type(tensor.data_ptr()),
             buffer_type(tensor.data_ptr()),

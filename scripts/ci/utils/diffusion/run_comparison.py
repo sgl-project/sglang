@@ -379,15 +379,17 @@ def _get_ref_image_b64(config: dict, variant: int | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _build_sglang_payload(case: dict) -> dict:
-    """Build common SGLang request payload."""
+def _build_sglang_payload(
+    case: dict, *, is_video: bool, perf_dump_path: str | None
+) -> dict:
     payload = {
         "model": case["model"],
         "prompt": case["prompt"],
         "size": f"{case['width']}x{case['height']}",
         "n": 1,
-        "response_format": "b64_json",
     }
+    if not is_video:
+        payload["response_format"] = "b64_json"
     for key in (
         "num_inference_steps",
         "guidance_scale",
@@ -408,6 +410,8 @@ def _build_sglang_payload(case: dict) -> dict:
             payload.pop(key, None)
         else:
             payload[key] = value
+    if perf_dump_path:
+        payload["perf_dump_path"] = perf_dump_path
     return payload
 
 
@@ -490,9 +494,7 @@ def send_image_request_sglang(
     base_url: str, case: dict, perf_dump_path: str | None = None
 ) -> float:
     """Send a single T2I request via SGLang's /v1/images/generations."""
-    payload = _build_sglang_payload(case)
-    if perf_dump_path:
-        payload["perf_dump_path"] = perf_dump_path
+    payload = _build_sglang_payload(case, is_video=False, perf_dump_path=perf_dump_path)
 
     start = time.perf_counter()
     resp = requests.post(
@@ -514,9 +516,7 @@ def send_video_request_sglang(
     base_url: str, case: dict, perf_dump_path: str | None = None
 ) -> float:
     """Send a single T2V request via SGLang's /v1/videos (async)."""
-    payload = _build_sglang_payload(case)
-    if perf_dump_path:
-        payload["perf_dump_path"] = perf_dump_path
+    payload = _build_sglang_payload(case, is_video=True, perf_dump_path=perf_dump_path)
 
     start = time.perf_counter()
     resp = requests.post(
@@ -543,36 +543,19 @@ def send_image_conditioned_request_sglang(
     task = case["task"]
     ref_bytes = _get_ref_image_variant(config, case.get("input_variant"))
 
-    # Build multipart form — field name depends on endpoint:
-    # image edits use "image", video (I2V/TI2V) uses "input_reference"
-    if task in ("image-to-video", "text-image-to-video"):
-        file_field = "input_reference"
-    else:
-        file_field = "image"
+    is_video = task in ("image-to-video", "text-image-to-video")
+    file_field = "input_reference" if is_video else "image"
     files = {file_field: ("ref.png", io.BytesIO(ref_bytes), "image/png")}
+    payload = _build_sglang_payload(
+        case, is_video=is_video, perf_dump_path=perf_dump_path
+    )
     data = {
-        "model": case["model"],
-        "prompt": case["prompt"],
-        "size": f"{case['width']}x{case['height']}",
-        "n": "1",
-        "response_format": "b64_json",
+        key: value if isinstance(value, str) else json.dumps(value)
+        for key, value in payload.items()
     }
-    for key in (
-        "num_inference_steps",
-        "guidance_scale",
-        "seed",
-        "num_frames",
-        "fps",
-        "negative_prompt",
-    ):
-        if key in case:
-            data[key] = str(case[key])
-    if perf_dump_path:
-        data["perf_dump_path"] = perf_dump_path
-    # Choose endpoint based on task
     if task in ("image-edit", "image-to-image"):
         endpoint = "/v1/images/edits"
-    elif task in ("image-to-video", "text-image-to-video"):
+    elif is_video:
         endpoint = "/v1/videos"
     else:
         endpoint = "/v1/images/generations"
@@ -585,7 +568,7 @@ def send_image_conditioned_request_sglang(
         timeout=REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
-    if task in ("image-to-video", "text-image-to-video"):
+    if is_video:
         job = resp.json()
         job_id = job.get("id")
         if not job_id:
