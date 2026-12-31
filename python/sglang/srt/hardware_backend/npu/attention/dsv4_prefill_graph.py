@@ -25,7 +25,7 @@ separate metadata classes over one shared lifecycle:
   per-token state tables, the four compressor/indexer dispatch tables.
 * ``Dsv41PrefillGraphMetadata`` -- ratio 1 / 2: per-token ratio-1 rows,
   compacted ratio-2 rows, the cycle request-bank table, explicit window /
-  compressed top-k lengths and the QLI / QSLI / candidate dispatch tables.
+  compressed top-k lengths and the Index-K page tables for captured MQA.
   The fused compressor does not use the V4 explicit state table.
 
 ``_Dsv4PrefillGraphMetadataBase`` owns only operations whose semantics are
@@ -611,18 +611,13 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self._refresh_dispatch_metadata(backend)
 
     def _refresh_dispatch_metadata(self, backend) -> None:
-        """Rebuild the QLI/QSLI/candidate tables from the refreshed buffers."""
+        # MQA schedules depend on this forward's candidate blocks and run in graph.
         dispatch = backend._dsv41_attention_dispatch_metadata(
             cu_seqlens_q=self.actual_q_pa,
             win_lengths=self.win_topk_length,
             cmp_lengths_by_ratio={
                 ratio: self.cmp_topk_length[ratio] for ratio in self.ratios
             },
-        ) | backend._dsv41_index_dispatch_metadata(
-            cu_seqlens_q=self.actual_q_pa,
-            kv_lens=self.actual_kv,
-            positions=self.positions_token,
-            batch_size=self.max_reqs,
         )
         self._copy_kernel_metadata(dispatch, strict=True)
 
