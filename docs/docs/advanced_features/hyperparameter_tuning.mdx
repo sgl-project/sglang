@@ -37,7 +37,7 @@ decays linearly over `SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS` (600) decode steps to 
 and is reset or raised after a retraction.
 
 <Note>
-With DP attention (`--enable-dp-attention`), the server multiplies `--schedule-conservativeness` by 0.3 at startup,
+With DP attention (`--attn-dp-size > 1`), the server multiplies `--schedule-conservativeness` by 0.3 at startup,
 so the default 1.0 runs as 0.3 (initial `new_token_ratio` 0.21 instead of 0.7).
 The resolved value is the one printed in the startup `server_args` log.
 For example, `--schedule-conservativeness 3.33` resolves to about 1.0.
