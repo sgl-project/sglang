@@ -14,7 +14,7 @@ The docs use "output-preserving" instead of promising bit-exact "lossless" becau
 
 1. Pick a serving or generation mode from [Deployment and Performance Modes](/docs/sglang-diffusion/deployment_cookbook). `--performance-mode auto` is the default; use `speed` when the model fits in GPU memory and latency matters most, `memory` when GPU memory is the bottleneck, and `manual` when every performance flag should be explicit.
 2. Choose the right attention backend from [Attention Backends](/docs/sglang-diffusion/attention_backends).
-3. Use [Sequence Parallelism](/docs/sglang-diffusion/ring_sp_performance) only when the model and video shape benefit from sequence splitting.
+3. Use [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism) only when the model and video shape benefit from sequence splitting.
 4. Use [Inference Batching](/docs/sglang-diffusion/dynamic_batching) for concurrent compatible requests during serving.
 5. Use [Profiling](/docs/sglang-diffusion/profiling) before changing several levers at once.
 
@@ -127,7 +127,7 @@ These settings should preserve model behavior while changing residency, parallel
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500}}>Sequence parallelism</td>
       <td style={{padding: "9px 12px"}}>Long image/video sequences need sequence-level parallelism.</td>
-      <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/ring_sp_performance">Sequence Parallelism</a></td>
+      <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/sequence_parallelism">Sequence Parallelism</a></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500}}><code>{"--encoder-parallel"}</code></td>
@@ -385,7 +385,7 @@ Performance results are configuration-dependent. Record the exact checkpoint rev
 - [Deployment and Performance Modes](/docs/sglang-diffusion/deployment_cookbook)
 - [Attention Backends](/docs/sglang-diffusion/attention_backends)
 - [Fused Kernels](/docs/sglang-diffusion/fused_kernels)
-- [Sequence Parallelism](/docs/sglang-diffusion/ring_sp_performance)
+- [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism)
 - [Caching Strategies](/docs/sglang-diffusion/caching-acceleration)
 - [Exact conditioning reuse across requests](/docs/sglang-diffusion/caching-acceleration#conditioning-cache)
 - [Profiling](/docs/sglang-diffusion/profiling)

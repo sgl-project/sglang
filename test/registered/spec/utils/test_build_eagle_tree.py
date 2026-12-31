@@ -518,6 +518,19 @@ class TestBuildEagleTree(unittest.TestCase):
         self.assertTrue(mask.all() and ridx.tolist() == [[0], [1]])
         self.assertTrue(nxt.eq(-1).all() and sib.eq(-1).all())
 
+    def test_retrieval_links_across_warps(self):
+        # Thread 0 links siblings whose slots are initialized by other warps.
+        dev = get_device()
+        n = 65
+        parents = torch.empty((2, 0), dtype=torch.int64, device=dev)
+        selected = torch.arange(n - 1, device=dev).repeat(2, 1)
+        _, _, indices, children, siblings, _ = _run_tree(
+            parents, selected, _i64([3, 4], dev), (n - 1, 1, n), QLEN_ONLY
+        )
+        self.assertEqual(indices.flatten().tolist(), list(range(2 * n)))
+        self.assertEqual(children.tolist(), [[1] + [-1] * (n - 1)] * 2)
+        self.assertEqual(siblings.tolist(), [[-1, *range(2, n), -1]] * 2)
+
     def test_full_mask_int64_above_2gib(self):
         """FULL_MASK offsets past 2 GiB must stay 64-bit (L4: ~2.03 GiB)."""
         dev = get_device()

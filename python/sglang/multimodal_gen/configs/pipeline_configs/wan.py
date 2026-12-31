@@ -476,6 +476,14 @@ class Wan_Animate_2_14B_Config(WanI2V720PConfig):
                 f"(--ring-degree {server_args.ring_degree}); use --ulysses-degree N "
                 "with --ring-degree 1."
             )
+        if server_args.kv_gather_degree > 1 and (
+            server_args.ulysses_degree != server_args.sp_degree
+        ):
+            raise NotImplementedError(
+                "Wan-Animate-2 does not support K/V-gather sequence parallelism "
+                f"(--kv-gather-degree {server_args.kv_gather_degree}); use "
+                "--ulysses-degree N spanning the full SP group."
+            )
         num_heads = self.dit_config.num_attention_heads
         if num_heads % server_args.tp_size != 0:
             raise ValueError(
