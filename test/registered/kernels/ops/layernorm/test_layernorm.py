@@ -157,11 +157,13 @@ def test_gemma_rmsnorm_plain_cuda_norm_parity(dtype, monkeypatch):
     try:
         fast(x)
         fast(x.clone(), torch.randn_like(x))
+        fast(x.clone(), torch.randn_like(x), None)
     finally:
         handle.remove()
-    assert len(hook_inputs) == 2
+    assert len(hook_inputs) == 3
     assert len(hook_inputs[0]) == 1
-    assert len(hook_inputs[1]) == 3 and hook_inputs[1][2] is None
+    assert len(hook_inputs[1]) == 2
+    assert len(hook_inputs[2]) == 3 and hook_inputs[2][2] is None
 
     class _CustomGemmaRMSNorm(GemmaRMSNorm):
         pass
