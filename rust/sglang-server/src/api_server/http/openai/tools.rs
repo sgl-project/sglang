@@ -9,8 +9,8 @@
 //!   `json_schema` array restricting the output to tool calls. It validates
 //!   `tool_choice`/`tools` agreement first.
 //! - [`parse_chat_tool_calls`] strips the model's tool-call markers out of a
-//!   finished response. Streaming responses use Dynamo's
-//!   `apply_tool_calling_jail` directly in `chat.rs`.
+//!   finished response. Streaming responses use the same request options
+//!   with `tool_call_stream` in `chat.rs`.
 //!
 //! [`chat_delta`] builds the stream deltas these paths emit, and
 //! [`chat_finish_reason`] maps the scheduler's finish reason onto the OpenAI
@@ -22,7 +22,7 @@ use sglang_processor::dynamo_protocols::types::{
     ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
     FinishReason as OpenAIFinishReason, FunctionCall, FunctionType, Role,
 };
-use sglang_processor::{ToolConstraint, parse_tool_calls, tool_constraint};
+use sglang_processor::{ToolCallOptions, ToolConstraint, tool_constraint};
 
 use crate::api_server::core::CoreOutput;
 use crate::message::sampling::SamplingParams;
@@ -68,20 +68,18 @@ pub(super) fn chat_delta(
 
 /// Parse tool calls out of a completed (unary) generation's content.
 ///
-/// Returns `(content, None)` when no parser is configured or no call parses —
-/// the content passes through untouched. With a parser, a successful parse
-/// returns the leftover non-tool text and the calls; `parallel_tool_calls`
-/// false truncates the batch to the first call, mirroring Python.
+/// Keep the parser's prose even when tool choice rejects every parsed call.
 pub(crate) async fn parse_chat_tool_calls(
     content: String,
     parser: Option<&str>,
     tools: Option<&[ToolDefinition]>,
+    options: &ToolCallOptions,
     parallel_tool_calls: bool,
 ) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
     let Some(parser) = parser else {
         return (content, None);
     };
-    match parse_tool_calls(parser, &content, tools).await {
+    match options.parse_tool_calls(parser, &content, tools).await {
         Ok((mut calls, normal)) if !calls.is_empty() => {
             if !parallel_tool_calls {
                 calls.truncate(1);
@@ -104,6 +102,8 @@ pub(crate) async fn parse_chat_tool_calls(
                 ),
             )
         }
+        // Legacy parsers can trim plain text even when no markup was present.
+        Ok((_, Some(normal))) if normal != content.trim() => (normal, None),
         _ => (content, None),
     }
 }
@@ -133,9 +133,9 @@ mod tests {
     };
     use sglang_processor::dynamo_protocols::types::CreateChatCompletionStreamResponse as StreamResponse;
     use sglang_processor::dynamo_protocols::types::{
-        ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk,
-        ChatCompletionToolChoiceOption, FinishReason as OpenAIFinishReason, FunctionCallStream,
-        FunctionType, Role,
+        ChatChoiceLogprobs, ChatChoiceStream, ChatCompletionMessageContent,
+        ChatCompletionMessageToolCallChunk, ChatCompletionToolChoiceOption,
+        FinishReason as OpenAIFinishReason, FunctionCallStream, FunctionType, Role,
     };
 
     fn stream_item(text: &str, finish: Option<OpenAIFinishReason>) -> Annotated<StreamResponse> {
@@ -378,11 +378,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unary_rejected_call_keeps_only_the_prose() {
+        let tools = [super::ToolDefinition {
+            name: "weather".into(),
+            parameters: None,
+            strict: None,
+        }];
+        for (parser, text, expected) in [
+            ("glm47", "hello<tool_call>other\n</tool_call>", "hello"),
+            ("pythonic", " hello\n", " hello\n"),
+        ] {
+            let (content, calls) = parse_chat_tool_calls(
+                text.into(),
+                Some(parser),
+                Some(&tools),
+                &Default::default(),
+                true,
+            )
+            .await;
+            assert_eq!(content, expected);
+            assert!(calls.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn split_tool_frames_emit_metadata_once() {
+        let mut first = stream_item("<tool_call>", None);
+        first.data.as_mut().unwrap().choices[0].delta.role = None;
+        let mut last = stream_item(
+            r#"{"name":"a","arguments":{}}</tool_call><tool_call>{"name":"b","arguments":{}}</tool_call>"#,
+            Some(OpenAIFinishReason::Stop),
+        );
+        let input = &mut last.data.as_mut().unwrap().choices[0];
+        input.delta.reasoning_content = Some("thinking".into());
+        input.delta.refusal = Some("refusal".into());
+        input.token_ids = Some(vec![42]);
+        input.logprobs = Some(ChatChoiceLogprobs {
+            content: None,
+            refusal: None,
+        });
+        let chunks = stream::iter([first, last]);
+        let frames = sglang_processor::tool_call_stream("qwen", None, None, false, chunks)
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(frames.len(), 2);
+        for (i, frame) in frames.iter().map(choice).enumerate() {
+            assert_eq!(frame.delta.role.is_some(), i == 0);
+            assert_eq!(frame.delta.reasoning_content.is_some(), i == 0);
+            assert_eq!(frame.delta.refusal.is_some(), i == 0);
+            assert_eq!(frame.token_ids.is_some(), i == 0);
+            assert_eq!(frame.logprobs.is_some(), i == 0);
+            assert_eq!(frame.delta.tool_calls.as_ref().unwrap()[0].index, i as u32);
+        }
+        assert_eq!(
+            choice(&frames[1]).finish_reason,
+            Some(OpenAIFinishReason::ToolCalls)
+        );
+    }
+
+    #[tokio::test]
     async fn canonical_qwen_parser_name_uses_dynamo_qwen25() {
         let (content, calls) = parse_chat_tool_calls(
             r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#.into(),
             Some("qwen"),
             None,
+            &Default::default(),
             true,
         )
         .await;
@@ -392,8 +452,14 @@ mod tests {
 
     #[tokio::test]
     async fn unary_parse_without_a_parser_passes_content_through() {
-        let (content, calls) =
-            parse_chat_tool_calls("<|python_tag|>call".into(), None, None, true).await;
+        let (content, calls) = parse_chat_tool_calls(
+            "<|python_tag|>call".into(),
+            None,
+            None,
+            &Default::default(),
+            true,
+        )
+        .await;
         assert_eq!(content, "<|python_tag|>call");
         assert!(calls.is_none());
     }
