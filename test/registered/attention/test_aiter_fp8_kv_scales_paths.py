@@ -639,7 +639,22 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
                 with self.subTest(forward_mode=mode.name, kv_dtype=kv_dtype):
                     self._check_unified_spec_attention(mode, kv_dtype)
 
-    def _check_unified_spec_attention(self, forward_mode, kv_dtype):
+    @unittest.skipUnless(
+        _RUNNABLE and is_gfx95_supported(),
+        "the unified_attention kernel that needs q in the KV dtype is gfx950's",
+    )
+    def test_muse_verify_fp8_opt_out_keeps_bf16_q(self):
+        # SGLANG_ROCM_MUSE_VERIFY_FP8=0 promises exact BF16 on full layers, also on the
+        # unified_attention fallback that a 4-token verify takes.
+        for verify_fp8 in (True, False):
+            with self.subTest(verify_fp8=verify_fp8):
+                self._check_unified_spec_attention(
+                    ForwardMode.TARGET_VERIFY, fp8_dtype, muse_verify_fp8=verify_fp8
+                )
+
+    def _check_unified_spec_attention(
+        self, forward_mode, kv_dtype, muse_verify_fp8=None
+    ):
         seq_lens = [304, 81, 515]  # KV lengths, this step's tokens included
         verify = forward_mode == ForwardMode.TARGET_VERIFY
         new_lens = [4, 4, 4] if verify else [4, 1, 3]  # draft / accepted tokens
@@ -662,6 +677,9 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
         backend.use_sliding_window_kv_pool = False
         backend.max_num_pages = max(seq_lens)
         backend.device = _DEVICE
+        if muse_verify_fp8 is not None:  # a Muse backend, its verify flag on or off
+            backend.use_muse_attention_paths = backend.use_muse_verify = True
+            backend.muse_verify_fp8 = muse_verify_fp8
         qo_indptr = torch.tensor(qo_offsets, dtype=torch.int32, device=_DEVICE)
         metadata = {
             "qo_indptr": qo_indptr,
@@ -713,7 +731,9 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
                 save_kv_cache=False,
             )
 
-        self.assertEqual(q_args, [(kv_dtype, kv_dtype == fp8_dtype)])
+        # An fp8 cache takes an fp8 q, unless the Muse verify flag is off.
+        q_fp8 = kv_dtype == fp8_dtype and muse_verify_fp8 is not False
+        self.assertEqual(q_args, [(fp8_dtype if q_fp8 else torch.bfloat16, q_fp8)])
         expected = torch.cat(
             [
                 _reference_attention(
