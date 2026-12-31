@@ -147,8 +147,8 @@ with multimodal inputs stay on the rank that admitted them.
 
 `kv_ready` requires `--disaggregation-mode decode`, a `prefill_complete`,
 `prefill_start` or `just_in_time` policy, Mooncake, DP attention with more than
-one DP rank, no decode radix cache, and no elastic EP. Other configurations fail
-validation. Set it on the decode server only.
+one DP rank, no decode radix cache, no priority scheduling, and no elastic EP.
+Other configurations fail validation. Set it on the decode server only.
 
 A rank's cap is its per-rank share of `--max-running-requests`. Keep that share
 at or below the largest decode CUDA graph batch size: placement fills ranks up

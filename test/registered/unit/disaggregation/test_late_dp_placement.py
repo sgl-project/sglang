@@ -618,6 +618,7 @@ class TestDeploymentGate(CustomTestCase):
         for override in (
             dict(disaggregation_decode_allocation_policy="early"),
             dict(disaggregation_decode_enable_radix_cache=True),
+            dict(enable_priority_scheduling=True),
             dict(disaggregation_transfer_backend="nixl"),
             dict(attn_dp_size=1),
             dict(disaggregation_mode="prefill"),

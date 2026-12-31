@@ -343,6 +343,9 @@ def _validate_kv_ready_load_balance(server_args: ServerArgs) -> None:
     # Placement goes by load, not by the prefix a decode rank has cached.
     if cfg.disaggregation_decode_enable_radix_cache:
         missing.append("no --disaggregation-decode-enable-radix-cache")
+    # The controller places held requests in arrival order, not by priority.
+    if cfg.enable_priority_scheduling:
+        missing.append("no --enable-priority-scheduling")
     if cfg.disaggregation_transfer_backend != "mooncake":
         missing.append("--disaggregation-transfer-backend mooncake")
     if not attn_dp_enabled_of(cfg) or num_dp_ranks_of(cfg) <= 1:
