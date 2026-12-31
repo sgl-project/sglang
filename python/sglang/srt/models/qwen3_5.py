@@ -30,6 +30,9 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     qwen3_5_gdn_prefill_projection_views,
 )
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
+
+# Configs
 from sglang.srt.configs.model_config import (
     load_decision_config,
     load_joint_head_config,
@@ -97,6 +100,10 @@ from sglang.srt.layers.qk_norm import (
     fused_qk_gemma_rmsnorm_with_gate,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_utils import (
+    apply_per_token_fp8_linear,
+    per_token_fp8_linear_applies,
+)
 from sglang.srt.layers.quantization.row_fp8_weights import (
     expand_row_scale_weights,
     get_row_fp8_precision,
@@ -156,6 +163,7 @@ from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 # Configs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_lora,
     get_model,
@@ -172,6 +180,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_gfx95_supported,
+    is_gfx1250_supported,
     is_hip,
     is_npu,
     is_xpu,
@@ -185,6 +194,14 @@ _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
+# The GDN target verify reads q/k/v/z/b/a as strided views of the in_proj outputs on
+# gfx1250, whose ReplaySSM verify kernels were validated on such views.
+_is_gfx1250 = _is_hip and is_gfx1250_supported()
+# Largest batch the packed GDN input projection takes. On MI355X it only pays off for
+# decode / verify sizes. Separate FP8 projections quantize the same input twice and run a
+# whole GEMM for the few b / a columns; on gfx1250 the packed one is ahead up to 1024 rows.
+_PACKED_IN_PROJ_MAX_ROWS = 64
+_PACKED_FP8_IN_PROJ_MAX_ROWS = 1024 if _is_gfx1250 else _PACKED_IN_PROJ_MAX_ROWS
 _QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
 # qwen4_exp shares these classes; on ROCm the FP8 allowlist also covers BF16 in_proj packing.
 _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
@@ -349,6 +366,25 @@ def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
         and not get_forward().sp_active
         and smallm_fp8_gemm_enabled()
     )
+
+
+def _gdn_verify_projection_views(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    num_heads_qk: int,
+    num_heads_v: int,
+    head_qk: int,
+    head_v: int,
+):
+    """The outputs of fused_qkvzba_split_reshape_cat_contiguous as views of its
+    [q | k | v | z] and [b | a] inputs: mixed_qkv [T, qkv], z [T, HV, V], b/a [T, HV]."""
+    qkv_dim = 2 * num_heads_qk * head_qk + num_heads_v * head_v
+    v_dim = num_heads_v * head_v
+    mixed_qkv = mixed_qkvz[:, :qkv_dim]
+    z = mixed_qkvz[:, qkv_dim : qkv_dim + v_dim].unflatten(-1, (num_heads_v, head_v))
+    b = mixed_ba[:, :num_heads_v]
+    a = mixed_ba[:, num_heads_v : 2 * num_heads_v]
+    return mixed_qkv, z, b, a
 
 
 if _is_npu:
@@ -791,6 +827,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _finalize_fused_fp8_in_proj(self) -> bool:
         """Pack loaded Quark per-channel FP8 projections without requantizing."""
+        from aiter.ops.gemm_op_a8w8 import get_GEMM_config_with_quant_type
         from aiter.ops.shuffle import shuffle_weight
 
         from sglang.srt.layers.quantization.fp8_utils import use_aiter_bpreshuffle_gemm
@@ -823,6 +860,18 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # CK's bpreshuffle GEMM requires N % 64 == 0. TP4 has BA=32,
         # so pad only the packed result, preserving the original Linear sizes.
         padded_width = (sum(widths) + 63) // 64 * 64
+        # gfx1250's compute-bound GEMM tiles are 256 columns wide. An untuned wide shape
+        # would run them for decode batches too, and the AMD monokernel reads this weight
+        # at the multiple of 64.
+        wide = (padded_width + 255) // 256 * 256
+        if (
+            _is_gfx1250
+            and not get_exec().kernel.enable_amd_monokernel
+            and get_GEMM_config_with_quant_type(
+                1, wide, projections[0].weight.shape[0], torch.float8_e4m3fn
+            )
+        ):
+            padded_width = wide
         weight = torch.zeros(
             (padded_width, projections[0].weight.shape[0]),
             dtype=projections[0].weight.dtype,
@@ -873,13 +922,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if _use_aiter and self._fused_in_proj_weight is not None:
             # Unquantized BF16 projections consume the bf16 side of the fused
             # AR+RMSNorm tuple; one aiter GEMM replaces the two separate
-            # projections. Measured on MI355X the packed GEMM only pays off for
-            # decode/verify-sized batches, so larger batches keep the separate
-            # projections below.
+            # projections. Larger batches keep the separate projections below.
             x = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+            max_rows = (
+                _PACKED_IN_PROJ_MAX_ROWS
+                if self._fused_in_proj_scale is None
+                else _PACKED_FP8_IN_PROJ_MAX_ROWS
+            )
             if (
                 x.dtype == torch.bfloat16
-                and 0 < x.shape[0] <= 64
+                and 0 < x.shape[0] <= max_rows
                 and not torch.compiler.is_compiling()
             ):
                 if self._fused_in_proj_scale is not None:
@@ -967,6 +1019,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     True,
                 )
             )
+        elif hidden_states.dtype == torch.bfloat16 and all(
+            per_token_fp8_linear_applies(proj)
+            for proj in (self.in_proj_qkvz, self.in_proj_ba)
+        ):
+            # Both projections quantize this input the same way: do it once.
+            q, scale = per_token_group_quant_fp8(
+                hidden_states, group_size=hidden_states.shape[-1]
+            )
+            projected_states_qkvz, projected_states_ba = (
+                apply_per_token_fp8_linear(
+                    q, scale, proj, output_dtype=hidden_states.dtype
+                )
+                for proj in (self.in_proj_qkvz, self.in_proj_ba)
+            )
         else:
             projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
             projected_states_ba, _ = self.in_proj_ba(hidden_states)
@@ -1037,7 +1103,34 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         use_fused_contiguous_unpack = (
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
         )
-        if use_fused_proj_conv:
+        # The contiguous split kernel copies column ranges unchanged; the verify
+        # consumers (Conv1D update, ReplaySSM, gated norm) take the strided views. Not
+        # under torch.compile: a compiled graph may pass a view on as a contiguous copy
+        # while the kernels keep the stride read at trace time.
+        use_verify_views = (
+            _is_gfx1250
+            and not torch.compiler.is_compiling()
+            and not use_fused_proj_conv
+            and use_fused_contiguous_unpack
+            and forward_batch.forward_mode.is_target_verify()
+            and self.attn_tp_size == 1
+            and isinstance(projected_states_qkvz, torch.Tensor)
+            and isinstance(projected_states_ba, torch.Tensor)
+            and projected_states_qkvz.stride(-1) == 1
+            and projected_states_ba.stride(-1) == 1
+            # The gfx950 small-M out_proj path takes a 2D z.
+            and not _fp8_tuple_input(self.out_proj, projected_states_qkvz.shape[0])
+        )
+        if use_verify_views:
+            mixed_qkv, z, b, a = _gdn_verify_projection_views(
+                projected_states_qkvz,
+                projected_states_ba,
+                self.num_k_heads,
+                self.num_v_heads,
+                self.head_k_dim,
+                self.head_v_dim,
+            )
+        elif use_fused_proj_conv:
             # GDN owns indexed Conv1D state and the safe unpack/Conv boundary;
             # it replaces these temporary B/A placeholders before recurrence.
             mixed_qkv = (projected_states_qkvz, projected_states_ba)
@@ -1103,7 +1196,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         z_shape_og = z.shape
         # reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        if use_strided_prefill_z:
+        if use_strided_prefill_z or use_verify_views:
             z_flat_shape = (z.numel() // z.shape[-1], z.shape[-1])
         else:
             z = z.reshape(-1, z.shape[-1])
@@ -1116,8 +1209,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out = core_attn_out_pad
 
         nv = self.num_v_heads // self.attn_tp_size
-        if not use_strided_prefill_z and _fp8_tuple_input(
-            self.out_proj, z.shape[0] // nv
+        if (
+            not use_strided_prefill_z
+            and not use_verify_views
+            and _fp8_tuple_input(self.out_proj, z.shape[0] // nv)
         ):
             fp8, _, _ = _layer_norm_fwd(
                 core_attn_out,
@@ -1131,6 +1226,28 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 return_stats=False,
             )
             return self.out_proj(fp8)[0]
+
+        if (
+            core_attn_out.shape[0] > 0
+            and core_attn_out.shape[0] % nv == 0
+            and self.attn_tp_size == 1
+            and self.norm.group_size is None
+            and self.norm.norm_before_gate
+            and per_token_fp8_linear_applies(self.out_proj)
+        ):
+            (q, scale), _, _ = _layer_norm_fwd(
+                core_attn_out,
+                self.norm.weight,
+                None,
+                self.norm.eps,
+                z=z,
+                is_rms_norm=True,
+                activation=self.norm.activation,
+                quant_heads=nv,
+            )
+            return apply_per_token_fp8_linear(
+                q, scale, self.out_proj, output_dtype=z.dtype
+            )
 
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)

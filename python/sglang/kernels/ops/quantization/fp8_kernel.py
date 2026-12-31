@@ -28,6 +28,7 @@ from sglang.srt.utils import (
     ceil_align,
     is_cpu,
     is_cuda,
+    is_gfx1250_supported,
     is_hip,
     is_musa,
     is_xpu,
@@ -35,6 +36,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.patch_torch import register_fake_if_exists
 
 _is_hip = is_hip()
+_is_gfx1250 = is_gfx1250_supported()
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_xpu = is_xpu()
@@ -360,6 +362,54 @@ def _per_token_group_quant_8bit(
 
 
 @triton.jit
+def _per_token_group_quant_8bit_rows(
+    y_ptr,
+    y_q_ptr,
+    y_s_ptr,
+    M,
+    N,
+    eps,
+    bit8_min,
+    bit8_max,
+    ROWS: tl.constexpr,
+    TILE_A: tl.constexpr,
+    TILE_B: tl.constexpr,
+):
+    """_per_token_group_quant_8bit for ROWS groups a program. TILE_A + TILE_B columns cover
+    a group; where N is their sum no lane works on padding."""
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    row_mask = rows < M
+    cols = tl.arange(0, TILE_A)
+    offs_a = rows[:, None] * N + cols[None, :]
+    mask_a = row_mask[:, None]
+    y_a = tl.load(y_ptr + offs_a, mask=mask_a, other=0.0).to(tl.float32)
+    absmax = tl.max(tl.abs(y_a), axis=1)
+    if TILE_B > 0:
+        cols_b = TILE_A + tl.arange(0, TILE_B)
+        offs_b = rows[:, None] * N + cols_b[None, :]
+        mask_b = row_mask[:, None] & (cols_b < N)[None, :]
+        y_b = tl.load(y_ptr + offs_b, mask=mask_b, other=0.0).to(tl.float32)
+        absmax = tl.maximum(absmax, tl.max(tl.abs(y_b), axis=1))
+    y_s = tl.maximum(absmax, eps) / bit8_max
+    y_s_inv = (1.0 / y_s)[:, None]
+    dtype = y_q_ptr.dtype.element_ty
+    y_q = tl.clamp(y_a * y_s_inv, bit8_min, bit8_max).to(dtype)
+    tl.store(y_q_ptr + offs_a, y_q, mask=mask_a)
+    if TILE_B > 0:
+        y_q = tl.clamp(y_b * y_s_inv, bit8_min, bit8_max).to(dtype)
+        tl.store(y_q_ptr + offs_b, y_q, mask=mask_b)
+    tl.store(y_s_ptr + rows, y_s, mask=row_mask)
+
+
+# Groups from which gfx1250 runs _per_token_group_quant_8bit_rows. Measured; with fewer
+# groups a program each finds a free CU and is as fast.
+_GFX1250_ROWS_MIN_GROUPS = 2048
+# The widest group for which its one warp needs at most 512 registers a lane. Measured, as
+# is the multiple of 64: with other widths most rows start inside a cache line.
+_GFX1250_ROWS_MAX_GROUP = 6144
+
+
+@triton.jit
 def _per_token_group_quant_8bit_colmajor(
     # Pointers to inputs and output
     y_ptr,
@@ -498,6 +548,30 @@ def _per_token_group_quant_8bit_raw(
             num_warps=num_warps,
             num_stages=num_stages,
             SCALE_UE8M0=scale_ue8m0,
+        )
+    elif (
+        _is_gfx1250
+        and M >= _GFX1250_ROWS_MIN_GROUPS
+        and N <= _GFX1250_ROWS_MAX_GROUP
+        and N % 64 == 0
+    ):
+        assert not scale_ue8m0
+        tile_a = triton.next_power_of_2(N + 1) // 2
+        rest = N - tile_a
+        _per_token_group_quant_8bit_rows[(triton.cdiv(M, 2),)](
+            x,
+            x_q,
+            x_s,
+            M,
+            N,
+            eps,
+            bit8_min=bit8_min,
+            bit8_max=bit8_max,
+            ROWS=2,
+            TILE_A=tile_a,
+            TILE_B=triton.next_power_of_2(rest) if rest else 0,
+            num_warps=1,
+            num_stages=1,
         )
     else:
         assert not scale_ue8m0
