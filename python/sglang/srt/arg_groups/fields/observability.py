@@ -70,6 +70,12 @@ class Observability(msgspec.Struct):
         "Folder path to dump requests from the last 5 min before a crash (if any). If not specified, crash dumping is disabled.",
     ] = None
     enable_metrics: A[bool, "Enable log prometheus metrics."] = False
+    metrics_server_port: A[
+        Optional[int],
+        "Dedicated HTTP port for serving Prometheus /metrics. When set (with "
+        "--enable-metrics), /metrics is served only on this port and not on the "
+        "main API port. Unset by default (serves /metrics on --port).",
+    ] = None
     enable_mfu_metrics: A[
         bool,
         "Enable estimated MFU-related prometheus metrics.",
@@ -138,7 +144,7 @@ class Observability(msgspec.Struct):
     ] = False
     kv_events_config: A[
         Optional[str],
-        "Config in json format for NVIDIA dynamo KV event publishing. Publishing will be enabled if this flag is used. Runtime-load publishing for load-aware routers is a separate opt-in; see --load-publish-endpoint. Set replay_endpoint (e.g. tcp://*:5558) to let routers re-fetch dropped batches; /server_info advertises its port. With the zmq publisher, the Rust server also streams the same batches on --grpc-port (sglang.api.v1.KvEvents).",
+        "Config in json format for NVIDIA dynamo KV event publishing. Publishing will be enabled if this flag is used. Runtime-load publishing for load-aware routers is a separate opt-in; see --load-publish-endpoint. Set replay_endpoint (e.g. tcp://*:5558) to let routers re-fetch dropped batches; /server_info advertises its port. With the zmq publisher, the Rust server also streams the same batches on --grpc-port (sglang.api.v1.KvEvents). Set snapshot_endpoint (e.g. tcp://*:5559) to let a router that starts late fetch the current cache state; /server_info advertises its port too. Its exports are at least snapshot_min_interval seconds apart (default 1), and past snapshot_max_blocks cached blocks (default 1000000) it answers FAILED until restart. The snapshot endpoint is experimental.",
     ] = None
     load_publish_endpoint: A[
         Optional[str],
@@ -193,14 +199,14 @@ class Observability(msgspec.Struct):
     kv_canary: A[
         str,
         Arg(
-            help="KV cache canary mode. 'none' disables the canary (default). 'log' prints them while the server keeps running (production-safe). 'raise' fails the server on the first detected mismatch (CI lane).",
+            help="KV cache canary mode (NVIDIA CUDA only). 'none' disables checks (default). 'log' reports violations and continues serving. 'raise' raises an error when a violation is reported.",
             choices=["none", "log", "raise"],
         ),
     ] = "none"
     kv_canary_real_data: str = "none"
     kv_canary_sweep_interval: A[
         int,
-        "Every N forward steps, run a full-pool sweep.",
+        "Every N forward steps, sweep cached KV rows held by the unified radix cache (requires --kv-canary and the unified radix cache; 0 disables sweeps).",
     ] = 0
 
     # -------------------------------------------------------------------------

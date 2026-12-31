@@ -22,7 +22,7 @@ from sglang.test.doc_patch import launch_server_cmd
 from sglang.utils import wait_for_server, print_highlight, terminate_process
 
 server_process, port = launch_server_cmd(
-    "python3 -m sglang.launch_server --model-path qwen/qwen2.5-0.5b-instruct --host 0.0.0.0 --log-level warning"
+    "sglang serve --model-path qwen/qwen2.5-0.5b-instruct --host 0.0.0.0 --log-level warning"
 )
 
 wait_for_server(f"http://localhost:{port}")
@@ -130,7 +130,7 @@ To use reasoning output:
 
 ```python Example
 # Launch server:
-# python3 -m sglang.launch_server --model Qwen/Qwen3-4B --reasoning-parser qwen3
+# sglang serve --model Qwen/Qwen3-4B --reasoning-parser qwen3
 
 from openai import OpenAI
 
@@ -184,7 +184,7 @@ Setting `"enable_thinking": False` disables reasoning for Qwen3. Omitting the pa
 If most OpenAI chat-completion requests should use the same chat-template mode, set a default when launching the server:
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-4B \
   --reasoning-parser qwen3 \
   --default-chat-template-kwargs '{"enable_thinking": false}'
@@ -241,7 +241,7 @@ DeepSeek-V3 models support thinking mode through the `thinking` parameter:
 
 ```python Example
 # Launch server:
-# python3 -m sglang.launch_server --model deepseek-ai/DeepSeek-V3.1 --tp 8  --reasoning-parser deepseek-v3
+# sglang serve --model deepseek-ai/DeepSeek-V3.1 --tp 8  --reasoning-parser deepseek-v3
 
 from openai import OpenAI
 
@@ -414,6 +414,19 @@ idx = np.frombuffer(
 ).reshape(shape)
 ```
 
+#### Returning Sampling Masks
+
+Set `return_sampling_mask: true` to return, for each output token, the IDs of every token the sampler could have picked. Chat completions also need `return_meta_info: true` and `stream: false`.
+
+The request must limit its candidates in one of two ways:
+
+- **Top-k:** `1 <= top_k <= --sampling-mask-max-tokens` (default 4096).
+- **Top-p only:** `top_p < 1`, `min_p = 0`, and `top_k: -1`. Set `top_k` explicitly, because an omitted value may come from the model's `generation_config.json`.
+
+If a token has more candidates than `--sampling-mask-max-tokens`, the request aborts with HTTP 400. Lower `top_p` or `top_k`, or raise the limit.
+
+With speculative decoding, only DFlash and DSpark support sampling masks, and they require a finite `top_k`. With prefill/decode disaggregation, set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers.
+
 #### Returning Flat Sampling Masks
 
 With `return_sampling_mask: true`, set `return_flat_raw_sampling_mask: true` and `return_meta_info: true` in `extra_body` to receive the sampling masks as flat arrays in each choice's `meta_info` instead of one nested list per output token. The arrays arrive with the finished response only, so `stream: true` is not supported.
@@ -430,7 +443,7 @@ token_ids = np.frombuffer(
     base64.b64decode(meta["output_token_sampling_mask_flat_b64"]),
     dtype=meta["output_token_sampling_mask_flat_b64_dtype"],
 )
-rows = np.split(token_ids, np.cumsum(lengths)[:-1])
+rows = np.split(token_ids, np.cumsum(lengths))[:-1]
 ```
 
 ```python Example
@@ -507,7 +520,7 @@ SGLang supports LoRA (Low-Rank Adaptation) adapters with OpenAI-compatible APIs.
 
 **Server Setup:**
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
     --model-path qwen/qwen2.5-0.5b-instruct \
     --enable-lora \
     --lora-paths adapter_a=/path/to/adapter_a adapter_b=/path/to/adapter_b

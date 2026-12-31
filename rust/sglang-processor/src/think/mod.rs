@@ -7,12 +7,13 @@ mod models;
 #[cfg(feature = "openai")]
 use serde_json::{Map, Value};
 
+pub use self::models::prompt_starts_in_reasoning;
 pub(crate) use self::models::think_config;
 use self::models::{BeamThinkDetector, KimiK3Detector};
-#[cfg(feature = "openai")]
 use crate::beam_format;
-#[cfg(feature = "openai")]
 use crate::kimi_k3_format;
+
+pub const GEMMA4_REASONING_START: &str = "<|channel>thought\n";
 
 /// The request settings Python passes its reasoning parser. Dynamo-backed
 /// names only honour `force_reasoning`; `None` keeps the parser's default.
@@ -46,9 +47,9 @@ pub(crate) enum ThinkConfig {
     Beam,
 }
 
-#[cfg(feature = "openai")]
 impl ThinkConfig {
     /// The detector's `reasoning_default`.
+    #[cfg(feature = "openai")]
     pub(crate) fn reasoning_default(&self) -> ReasoningDefault {
         match self {
             ThinkConfig::Tags(tags) => tags.reasoning_default,
@@ -64,6 +65,54 @@ impl ThinkConfig {
             ThinkConfig::KimiK3 => [kimi_k3_format::THINK_OPEN, kimi_k3_format::THINK_CLOSE],
             ThinkConfig::Beam => [beam_format::THINK_OPEN, beam_format::THINK_END],
         }
+    }
+
+    /// Whether a continued assistant prefix leaves generation inside reasoning.
+    pub(crate) fn continuation_in_reasoning(
+        &self,
+        previous_content: &str,
+        default_in_reasoning: bool,
+    ) -> bool {
+        let [start, end] = self.think_tokens();
+        markers_leave_reasoning_open(start, end, previous_content, default_in_reasoning)
+    }
+}
+
+/// Whether `previous_content` leaves generation inside reasoning for `reasoning_parser`.
+pub fn continuation_in_reasoning(
+    reasoning_parser: &str,
+    previous_content: &str,
+    default_in_reasoning: bool,
+) -> bool {
+    if reasoning_parser.eq_ignore_ascii_case("qwen4") {
+        return default_in_reasoning && !previous_content.contains("</think>");
+    }
+    if let Some(config) = think_config(reasoning_parser) {
+        return config.continuation_in_reasoning(previous_content, default_in_reasoning);
+    }
+    let Some([start, end]) = models::dynamo_think_tokens(reasoning_parser) else {
+        return default_in_reasoning;
+    };
+    markers_leave_reasoning_open(start, end, previous_content, default_in_reasoning)
+}
+
+pub(crate) fn markers_leave_reasoning_open(
+    start: &str,
+    end: &str,
+    previous_content: &str,
+    default_in_reasoning: bool,
+) -> bool {
+    let last_start = (!start.is_empty())
+        .then(|| previous_content.rfind(start))
+        .flatten();
+    let last_end = (!end.is_empty())
+        .then(|| previous_content.rfind(end))
+        .flatten();
+    match (last_start, last_end) {
+        (Some(s), Some(e)) => s > e,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => default_in_reasoning,
     }
 }
 
@@ -180,6 +229,7 @@ pub(crate) struct TagDetector {
     previous_content: String,
     buffer: String,
     streamed_reasoning_tail: String,
+    tool_start_tail: String,
     stripped_think_start: bool,
     accumulated_reasoning: String,
 }
@@ -187,13 +237,12 @@ pub(crate) struct TagDetector {
 impl TagDetector {
     pub(crate) fn new(config: TagConfig, options: &ReasoningOptions) -> Self {
         let previous_content = options.previous_content.clone().unwrap_or_default();
-        let mut in_reasoning = options.force_reasoning.unwrap_or(false);
-        if previous_content.contains(config.start) {
-            in_reasoning = true;
-        }
-        if previous_content.contains(config.end) {
-            in_reasoning = false;
-        }
+        let in_reasoning = markers_leave_reasoning_open(
+            config.start,
+            config.end,
+            &previous_content,
+            options.force_reasoning.unwrap_or(false),
+        );
         Self {
             start: config.start,
             end: config.end,
@@ -205,6 +254,7 @@ impl TagDetector {
             previous_content,
             buffer: String::new(),
             streamed_reasoning_tail: String::new(),
+            tool_start_tail: String::new(),
             stripped_think_start: false,
             accumulated_reasoning: String::new(),
         }
@@ -217,7 +267,10 @@ impl TagDetector {
     }
 
     fn parse_impl(&mut self, text: &str) -> (String, String) {
-        let in_reasoning = self.in_reasoning || text.contains(self.start);
+        let in_reasoning = self.in_reasoning
+            || text
+                .split_once(self.start)
+                .is_some_and(|(prefix, _)| self.find_tool_start(prefix, "").is_none());
         if !in_reasoning {
             return (String::new(), text.to_owned());
         }
@@ -225,16 +278,22 @@ impl TagDetector {
         while let Some(rest) = processed.strip_prefix(self.start) {
             processed = rest;
         }
-        if !processed.contains(self.end) && !self.previous_content.contains(self.end) {
-            if let Some(idx) = self.find_tool_start(processed, "") {
+        let end = processed.split_once(self.end);
+        // BaseReasoningFormatDetector.detect_and_parse stops at the first marker.
+        if self.in_reasoning || !self.previous_content.contains(self.end) {
+            if let Some(idx) = self.find_tool_start(processed, "")
+                && end.is_none_or(|(reasoning, _)| idx < reasoning.len())
+            {
                 return (processed[..idx].to_owned(), processed[idx..].to_owned());
             }
-            return (
-                self.strip_partial_tool_start(processed, "").to_owned(),
-                String::new(),
-            );
+            if end.is_none() {
+                return (
+                    self.strip_partial_tool_start(processed, "").to_owned(),
+                    String::new(),
+                );
+            }
         }
-        match processed.split_once(self.end) {
+        match end {
             Some((reasoning, normal)) => (reasoning.to_owned(), normal.to_owned()),
             None => (String::new(), processed.to_owned()),
         }
@@ -254,6 +313,23 @@ impl TagDetector {
     }
 
     fn push_impl(&mut self, text: &str) -> (String, String) {
+        // The template may open reasoning without a generated <think>. Once
+        // a tool starts, a later <think> is part of its arguments.
+        if !self.stripped_think_start
+            && let Some(token) = self.tool_start
+        {
+            // A reasoning end can flush part of the marker before it is complete.
+            let tail = &mut self.tool_start_tail;
+            tail.push_str(text);
+            if let Some((prefix, _)) = tail.split_once(token)
+                && !prefix.contains(self.start)
+            {
+                self.stripped_think_start = true;
+                self.tool_start_tail = String::new();
+            } else if let Some((i, ch)) = tail.char_indices().rev().nth(token.len() - 1) {
+                tail.drain(..i + ch.len_utf8());
+            }
+        }
         self.buffer.push_str(text);
         let mut current = self.buffer.clone();
         let partial = [Some(self.start), Some(self.end), self.tool_start]
@@ -269,19 +345,22 @@ impl TagDetector {
             self.stripped_think_start = true;
             self.in_reasoning = true;
         }
-        if self.in_reasoning
-            && let Some(end_idx) = current.find(self.end)
-        {
-            self.buffer.clear();
-            self.in_reasoning = false;
-            let normal = current[end_idx + self.end.len()..].to_owned();
-            return (current[..end_idx].to_owned(), normal);
-        }
         if self.in_reasoning {
-            if let Some(idx) = self.find_tool_start(&current, &self.streamed_reasoning_tail) {
+            let end = current.find(self.end);
+            if let Some(idx) = self.find_tool_start(&current, &self.streamed_reasoning_tail)
+                && end.is_none_or(|end| idx < end)
+            {
                 self.buffer.clear();
                 self.in_reasoning = false;
                 return (current[..idx].to_owned(), current[idx..].to_owned());
+            }
+            if let Some(idx) = end {
+                self.buffer.clear();
+                self.in_reasoning = false;
+                return (
+                    current[..idx].to_owned(),
+                    current[idx + self.end.len()..].to_owned(),
+                );
             }
             if !self.stream_reasoning {
                 return Default::default();
@@ -380,4 +459,161 @@ fn ends_with_partial_token(buffer: &str, token: &str) -> usize {
         .map(|n| starts[starts.len() - n])
         .find(|&start| token.starts_with(&buffer[start..]))
         .map_or(0, |start| buffer.len() - start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream_detector<'a>(
+        config: ThinkConfig,
+        options: &ReasoningOptions,
+        chunks: impl IntoIterator<Item = &'a str>,
+    ) -> (String, String) {
+        let mut detector = ThinkDetector::new(config, options);
+        let (mut reasoning, mut normal) = (String::new(), String::new());
+        for chunk in chunks {
+            let (r, n) = detector.push(chunk);
+            reasoning.push_str(&r);
+            normal.push_str(&n);
+        }
+        let (r, n) = detector.finish();
+        reasoning.push_str(&r);
+        normal.push_str(&n);
+        (reasoning, normal)
+    }
+
+    fn one_char_chunks(text: &str) -> Vec<&str> {
+        let mut bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        bounds.push(text.len());
+        bounds.windows(2).map(|w| &text[w[0]..w[1]]).collect()
+    }
+
+    #[test]
+    fn continuation_in_reasoning_tracks_dynamo_backed_parser_markers() {
+        assert!(continuation_in_reasoning("minimax-m3", "still", true));
+        assert!(!continuation_in_reasoning(
+            "minimax-m3",
+            "done</mm:think>\nAnswer: ",
+            true
+        ));
+        assert!(continuation_in_reasoning(
+            "MINIMAX-M3",
+            "done</mm:think><mm:think>again",
+            false
+        ));
+        assert!(!continuation_in_reasoning("minimax-m3", "plain", false));
+
+        assert!(continuation_in_reasoning(
+            "DeepSeek-V4",
+            "<think>reopened",
+            false
+        ));
+        assert!(!continuation_in_reasoning(
+            "deepseek-v41",
+            "done</think>ok",
+            true
+        ));
+
+        assert!(continuation_in_reasoning(
+            "gemma4",
+            "<|channel>thought\nstep 1",
+            false
+        ));
+        assert!(!continuation_in_reasoning(
+            "gemma4",
+            "<|channel>thought\nstep 1<channel|>answer",
+            true
+        ));
+
+        // Qwen4 closes reasoning on `</think>` in previous_content, never reopens on `<think>`.
+        assert!(!continuation_in_reasoning("qwen4", "<think>literal", false));
+        assert!(continuation_in_reasoning("qwen4", "still", true));
+        assert!(!continuation_in_reasoning(
+            "qwen4",
+            "done</think>answer",
+            true
+        ));
+        assert!(!continuation_in_reasoning(
+            "QWEN4",
+            "done</think>answer",
+            true
+        ));
+    }
+
+    #[test]
+    fn think_end_before_tool_call_splits_at_think_end() {
+        let config = think_config("glm45").unwrap();
+        let forced = ReasoningOptions {
+            force_reasoning: Some(true),
+            stream_reasoning: true,
+            ..Default::default()
+        };
+        let sample = "<think>plan αβγ</think><tool_call>fn()</tool_call>";
+        let expected = (
+            "plan αβγ".to_owned(),
+            "<tool_call>fn()</tool_call>".to_owned(),
+        );
+        assert_eq!(ThinkDetector::new(config, &forced).parse(sample), expected);
+        assert_eq!(stream_detector(config, &forced, [sample]), expected);
+        assert_eq!(
+            stream_detector(config, &forced, one_char_chunks(sample)),
+            expected
+        );
+    }
+
+    #[test]
+    fn tool_argument_keeps_literal_think() {
+        let balanced = "x<think>y</think>z";
+        for (thinking, prefix, value, reasoning, visible) in [
+            (false, "", balanced, "", ""),
+            (false, "answer", balanced, "", "answer"),
+            (false, "answer", "x<think>y", "", "answer"),
+            (true, "plan", "x<think>y", "plan", ""),
+            (true, "plan</think>", balanced, "plan", ""),
+            (true, "<think>plan</think>", balanced, "plan", ""),
+        ] {
+            let call = format!(
+                "<tool_call>write<arg_key>text</arg_key><arg_value>{value}</arg_value></tool_call>"
+            );
+            let text = format!("{prefix}{call}");
+            let expected = (reasoning.to_owned(), format!("{visible}{call}"));
+            let options = ReasoningOptions {
+                force_reasoning: Some(thinking),
+                ..Default::default()
+            };
+            let (left, right) = text.split_at(prefix.len() + 3);
+            for name in ["glm45", "qwen3"] {
+                let config = think_config(name).unwrap();
+                assert_eq!(ThinkDetector::new(config, &options).parse(&text), expected);
+                for chunks in [
+                    vec![text.as_str()],
+                    vec![left, right],
+                    one_char_chunks(&text),
+                ] {
+                    assert_eq!(stream_detector(config, &options, chunks), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kimi_k3_finish_preserves_delayed_think_close_in_tools_passthrough() {
+        let config = think_config("kimi_k3").unwrap();
+        let forced = ReasoningOptions {
+            force_reasoning: Some(true),
+            stream_reasoning: true,
+            ..Default::default()
+        };
+
+        // Inside tools passthrough, finish() flushes a held partial `<|close|>think` intact.
+        let in_tools = "<|close|>response<|sep|>ans<|open|>tools<|sep|>raw<|close|>think";
+        assert_eq!(
+            stream_detector(config, &forced, one_char_chunks(in_tools)),
+            (
+                String::new(),
+                "ans<|open|>tools<|sep|>raw<|close|>think".to_owned()
+            )
+        );
+    }
 }

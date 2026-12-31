@@ -8,7 +8,12 @@ from sglang.test.kv_canary.consts import SWA_POOL_SERVER_ARGS
 from sglang.test.kv_canary.e2e_base import CanaryE2EBase
 
 register_cuda_ci(est_time=162, stage="extra-a", runner_config="1-gpu-small")
-register_amd_ci(est_time=175, stage="extra-a", runner_config="1-gpu-small-amd")
+register_amd_ci(
+    est_time=175,
+    stage="extra-a",
+    runner_config="1-gpu-small-amd",
+    disabled="Static KV canary excludes ROCm in the first release (#57766)",
+)
 
 
 class _PerturbReqToTokenBase(CanaryE2EBase):
@@ -48,6 +53,10 @@ class TestPerturbReqToTokenMha(_PerturbReqToTokenBase):
 class TestPerturbReqToTokenSwa(_PerturbReqToTokenBase):
     model_mode = "swa"
     extra_server_args = SWA_POOL_SERVER_ARGS
+
+
+class TestPerturbReqToTokenHybridLinear(_PerturbReqToTokenBase):
+    model_mode = "hybrid_linear"
 
 
 if __name__ == "__main__":

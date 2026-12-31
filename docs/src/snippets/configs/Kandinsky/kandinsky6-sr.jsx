@@ -6,7 +6,6 @@ export const config = {
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
     { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
-  groupHardware: false,
   matchDims: [],
   overlayDims: [
     {
