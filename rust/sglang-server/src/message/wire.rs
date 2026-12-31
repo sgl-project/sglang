@@ -76,15 +76,15 @@ pub fn string_list_or_list(v: api::StringListOrList) -> Option<OneOrMany<Vec<Str
     })
 }
 
-/// A media item: a bare source, or a ref whose `url` must be present. proto3
-/// strings carry no presence, so an object without `url` decodes as an empty
-/// one and is rejected here (Python's `load_image` fails on it the same way).
+/// A media item: a bare source, a ref with a URL, or a grid-only ref. The MM
+/// processor accepts the last form only on an enabled P/D decode worker.
+/// proto3 strings carry no presence, so a missing URL decodes as an empty one.
 pub fn media_item(item: api::MediaItem) -> Result<MmItem, Error> {
     use api::media_item::Value;
     match item.value {
         // The hints a Rust processor reads reach the MM pipeline; the rest
         // only by name, so a processor can refuse what it would ignore.
-        Some(Value::Ref(r)) if !r.url.is_empty() => {
+        Some(Value::Ref(r)) if !r.url.is_empty() || r.image_grid_thw.is_some() => {
             // Exhaustive, so a new `MediaRef` field must be read or listed here.
             let api::MediaRef {
                 url,
@@ -111,11 +111,12 @@ pub fn media_item(item: api::MediaItem) -> Result<MmItem, Error> {
                 ("total_max_pixels", total_max_pixels.is_some()),
                 ("max_image_tokens", max_image_tokens.is_some()),
                 ("use_audio", use_audio.is_some()),
-                ("image_grid_thw", image_grid_thw.is_some()),
             ];
             Ok(MmItem::Ref {
                 url,
                 hints: MediaHints {
+                    image_grid_thw: image_grid_thw
+                        .map(|grid| grid.rows.into_iter().map(|row| row.items).collect()),
                     fps,
                     detail,
                     num_frames,

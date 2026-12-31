@@ -1412,6 +1412,8 @@ impl DefaultSamplingParams {
 #[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
 #[derive(Clone, Debug)]
 pub struct MmSpec {
+    /// Only enabled for the grid-only P/D experiment with decode KV caching off.
+    pub metadata_only_decode: bool,
     /// Park feature buffers in POSIX shm rather than inline. Set by the Python
     /// launcher (`RustMmProcessor._use_feature_shm`) exactly when the scheduler
     /// broadcasts across TP ranks and will unwrap `ShmPointerMMData`.
@@ -1536,6 +1538,7 @@ impl MmSpec {
         image_std,
         resample,
         video,
+        metadata_only_decode = false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -1551,6 +1554,7 @@ impl MmSpec {
         image_std: [f32; 3],
         resample: MmResample,
         video: Option<MmVideoSpec>,
+        metadata_only_decode: bool,
     ) -> Self {
         use sglang_processor::dynamo_multimodal::models::qwen_vl::QwenVlSpec;
         use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
@@ -1571,6 +1575,7 @@ impl MmSpec {
         Self {
             feature_shm,
             pipeline,
+            metadata_only_decode,
             video: video.map(|v| v.sampling),
             audio: None,
         }
@@ -1590,6 +1595,7 @@ impl MmSpec {
         use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
         Self {
             feature_shm: false,
+            metadata_only_decode: false,
             video: None,
             audio: Some(DecodeLimits {
                 max_bytes,

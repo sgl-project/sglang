@@ -70,6 +70,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_model,
     get_parallel,
+    get_serving,
     publish,
 )
 from sglang.srt.server_args import ServerArgs
@@ -617,6 +618,15 @@ class MMEncoder:
             self.model_config.hf_config,
             extra={"encoder_model_path": self.model_config.model_path},
         )
+        from sglang.srt.disaggregation.media_metadata import versioned_encoder_namespace
+
+        self.handoff_namespace = versioned_encoder_namespace(
+            self.cache_namespace, get_serving().weight_version
+        )
+        if self.handoff_namespace is not None:
+            # Fence locally cached vision features and external artifacts together.
+            self.cache_namespace = self.handoff_namespace
+            logger.info("Encoder embedding cache namespace: %s", self.handoff_namespace)
 
         self.context = zmq.asyncio.Context(2)
         self.sync_context = zmq.Context()  # Reuse sync context for thread pool
@@ -1554,8 +1564,16 @@ class MMEncoder:
                         src, non_blocking=True
                     )
                 else:
+                    views = hit_views[ctx.str_mm_hashes[idx]]
+                    if sum(view.shape[0] for view in views) != num_tokens or any(
+                        view.shape[1:] != (dim,) or view.dtype != self._embedding_dtype
+                        for view in views
+                    ):
+                        raise InternalError(
+                            "Cached embedding has incompatible shape or dtype"
+                        )
                     copied = 0
-                    for view in hit_views[ctx.str_mm_hashes[idx]]:
+                    for view in views:
                         n = view.shape[0]
                         mm_embedding[offset + copied : offset + copied + n].copy_(view)
                         copied += n
@@ -1588,30 +1606,35 @@ class MMEncoder:
 
         offset = 0
         copy_handles = []
-        for idx, num_tokens in enumerate(token_counts):
-            if idx in miss_slice_pos:
-                mm_embedding[offset : offset + num_tokens].copy_(
-                    new_slices[miss_slice_pos[idx]],
-                    non_blocking=True,
-                )
-            elif idx in fallback_slice_pos:
-                mm_embedding[offset : offset + num_tokens].copy_(
-                    fallback_slices[fallback_slice_pos[idx]],
-                    non_blocking=True,
-                )
-            else:
-                handle = self.mm_global_cache.load_to_device_async(
-                    ctx.str_mm_hashes[idx], mm_embedding, offset
-                )
-                if handle is None:
-                    raise InternalError(
-                        f"Cached embedding {ctx.str_mm_hashes[idx]} disappeared "
-                        f"during assembly for req {ctx.req_id}"
+        try:
+            for idx, num_tokens in enumerate(token_counts):
+                if idx in miss_slice_pos:
+                    mm_embedding[offset : offset + num_tokens].copy_(
+                        new_slices[miss_slice_pos[idx]],
+                        non_blocking=True,
                     )
-                copy_handles.append(handle)
-            offset += num_tokens
-
-        self.mm_global_cache.wait_load_to_device(copy_handles)
+                elif idx in fallback_slice_pos:
+                    mm_embedding[offset : offset + num_tokens].copy_(
+                        fallback_slices[fallback_slice_pos[idx]],
+                        non_blocking=True,
+                    )
+                else:
+                    handle = self.mm_global_cache.load_to_device_async(
+                        ctx.str_mm_hashes[idx],
+                        mm_embedding[offset : offset + num_tokens],
+                        0,
+                        expected_tokens=num_tokens,
+                        expected_modality=ctx.modality,
+                    )
+                    if handle is None:
+                        raise InternalError(
+                            f"Cached embedding {ctx.str_mm_hashes[idx]} disappeared "
+                            f"during assembly for req {ctx.req_id}"
+                        )
+                    copy_handles.append(handle)
+                offset += num_tokens
+        finally:
+            self.mm_global_cache.wait_load_to_device(copy_handles)
         if is_epd_accelerator(mm_embedding.device):
             current_platform.synchronize()
         return mm_embedding
@@ -1887,6 +1910,7 @@ class MMEncoder:
                 ctx.modality,
                 embedding_shape=[token_count, embedding_dim],
                 dtype=self._embedding_dtype,
+                encoder_namespace=self.handoff_namespace,
             )
             await meta_registry.publish(
                 req_id,
@@ -2158,6 +2182,7 @@ class MMEncoder:
                     ctx.preprocess_result.grid_thw[item_offset:item_end],
                     ctx.modality,
                     embedding,
+                    encoder_namespace=self.handoff_namespace,
                     **req_aux_data,
                 )
                 # Global-cache embeddings keep registering per /send instead.

@@ -305,6 +305,7 @@ pub type OffloadFuture = BoxFuture<'static, Result<Box<dyn Any + Send>, MediaErr
 /// request's resolved media bytes.
 struct BuiltinMmProcessor {
     pipeline: sglang_processor::MmProcessor,
+    metadata_geometry: Option<(i64, usize)>,
     audio: Option<AudioInput>,
     /// Encodes a video's timestamp text; `None` (no video spec, or no tokenizer as under
     /// `skip_tokenizer_init`) refuses video.
@@ -343,6 +344,12 @@ impl dynamo::TextEncoder for TimestampText {
     }
 }
 
+fn has_grid_only_image(mm: &MmData) -> bool {
+    mm.image_data
+        .iter()
+        .any(|item| matches!(item, MmItem::Ref {url, ..} if url.is_empty()))
+}
+
 impl MmProcessor for BuiltinMmProcessor {
     fn media_byte_limit(&self) -> Option<u64> {
         self.audio
@@ -367,11 +374,25 @@ impl MmProcessor for BuiltinMmProcessor {
         if !mm.audio_data.is_empty() {
             return Err("unsupported modality: audio input".into());
         }
+        if has_grid_only_image(mm) {
+            if self.metadata_geometry.is_none() {
+                return Err("grid-only media requires a metadata-enabled Decode worker".into());
+            }
+            if !mm.video_data.is_empty()
+                || mm
+                    .image_data
+                    .iter()
+                    .any(|item| !matches!(item, MmItem::Ref { url, .. } if url.is_empty()))
+            {
+                return Err("cannot mix metadata-only and full-media items".into());
+            }
+        }
         for item in &mm.video_data {
             let MmItem::Ref { hints, .. } = item else {
                 continue;
             };
             let ignored = (hints.detail.is_some().then_some("detail"))
+                .or(hints.image_grid_thw.is_some().then_some("image_grid_thw"))
                 .or(hints
                     .max_tokens_per_frame
                     .is_some()
@@ -404,6 +425,12 @@ impl MmProcessor for BuiltinMmProcessor {
     fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
         self.check_media_with_prompt(&mm, Some(&input_ids))
             .map_err(MediaError::Client)?;
+        if let Some((image_token_id, merge_size)) = self.metadata_geometry
+            && has_grid_only_image(&mm)
+        {
+            return process_image_metadata(input_ids, &mm, image_token_id, merge_size)
+                .map_err(MediaError::Client);
+        }
         let media = crate::resolve_media_work_with_budget(input_ids, mm, self.media_byte_limit())?;
         let input_ids = (media.input_ids.iter())
             .map(|&id| {
@@ -444,6 +471,96 @@ impl MmProcessor for BuiltinMmProcessor {
         .map_err(|error| MediaError::Client(error.to_string()))?;
         encode_output(output).map_err(MediaError::Server)
     }
+}
+
+fn process_image_metadata(
+    input_ids: TokenIds,
+    mm: &MmData,
+    image_token_id: i64,
+    merge_size: usize,
+) -> Result<MmProcessOutput, String> {
+    use crate::message::multimodal::MmItem;
+    use sglang_mm::common::token_layout::{apply_layout, layout_by_placeholder};
+    use sglang_mm::qwen_vl::{MropeItem, mrope_image_only};
+    use std::collections::BTreeMap;
+
+    let mut grids = Vec::new();
+    let mut counts = Vec::new();
+    for item in &mm.image_data {
+        let MmItem::Ref { url, hints } = item else {
+            return Err("cannot mix metadata-only and full-media image items".into());
+        };
+        if !url.is_empty() {
+            return Err("cannot mix metadata-only and full-media image items".into());
+        }
+        let rows = hints
+            .image_grid_thw
+            .as_ref()
+            .ok_or("missing image_grid_thw")?;
+        if rows.len() != 1
+            || rows[0].len() != 3
+            || rows[0].iter().any(|&x| x <= 0 || x > u32::MAX as i64)
+        {
+            return Err("image_grid_thw needs one positive [t,h,w] row per image".into());
+        }
+        let grid = [rows[0][0] as u32, rows[0][1] as u32, rows[0][2] as u32];
+        if merge_size == 0
+            || grid[0] != 1
+            || !(grid[1] as usize).is_multiple_of(merge_size)
+            || !(grid[2] as usize).is_multiple_of(merge_size)
+        {
+            return Err("image grid needs t=1 and h/w divisible by merge size".into());
+        }
+        let count = (grid[1] as usize / merge_size)
+            .checked_mul(grid[2] as usize / merge_size)
+            .ok_or("image grid overflows")?;
+        // Bound before any allocation; normal intake applies the model's tighter limit.
+        if count > 1_048_576 {
+            return Err("image metadata exceeds token limit".into());
+        }
+        grids.push(grid);
+        counts.push(count);
+    }
+    if input_ids.len().saturating_add(counts.iter().sum::<usize>()) > 1_048_576 {
+        return Err("expanded metadata prompt exceeds token limit".into());
+    }
+    let layout = layout_by_placeholder(&input_ids, image_token_id, &counts)?;
+    let expanded = apply_layout(&input_ids, &layout, grids.len())?;
+    let mrope_items = grids
+        .iter()
+        .zip(&expanded.offsets)
+        .map(|(&grid, &(start, end))| MropeItem { start, end, grid })
+        .collect::<Vec<_>>();
+    let (positions, delta) = mrope_image_only(expanded.input_ids.len(), &mrope_items, merge_size)?;
+    let items = grids
+        .into_iter()
+        .zip(expanded.offsets)
+        .map(|(grid, span)| MmEncodedItem {
+            modality: MmModality::Image,
+            feature: Tensor {
+                shape: vec![0],
+                data: TensorData::F32(vec![]),
+            },
+            hash: 0,
+            identity: None,
+            descriptor_identity: None,
+            auxiliary_tensors: BTreeMap::new(),
+            offsets: vec![span],
+            model_specific_data: BTreeMap::from([(
+                "image_grid_thw".into(),
+                MmMetaValue::Ints(grid.into_iter().map(i64::from).collect()),
+            )]),
+        })
+        .collect();
+    Ok(MmProcessOutput {
+        input_ids: expanded.input_ids,
+        result: MmEncodedEntry {
+            items,
+            token_ids: None,
+            mrope: Some(MRope { positions, delta }),
+        },
+        extension: None,
+    })
 }
 
 /// Map the pipeline's output straight onto the common encoded result: each
@@ -547,6 +664,14 @@ impl MmContext {
     ) -> Result<Self, String> {
         use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
 
+        let metadata_geometry = if spec.metadata_only_decode {
+            let ProcessorSpec::QwenVl(ref qwen) = spec.pipeline else {
+                return Err("metadata-only decode requires the Qwen-VL image pipeline".into());
+            };
+            Some((i64::from(qwen.image_token_id), qwen.merge_size))
+        } else {
+            None
+        };
         let audio = match (spec.audio, &spec.pipeline) {
             (None, ProcessorSpec::Qwen3Asr(_)) => {
                 return Err("an audio processor requires audio limits".into());
@@ -569,6 +694,7 @@ impl MmContext {
         Ok(Self {
             processor: Arc::new(BuiltinMmProcessor {
                 pipeline,
+                metadata_geometry,
                 audio,
                 text: tokenizer.filter(|_| takes_video).map(TimestampText),
             }),
@@ -1327,6 +1453,29 @@ mod tests {
     use crate::message::config::HiddenStatesMode;
     use crate::utils::shm::{shm_path, unique_name};
 
+    #[test]
+    fn grid_only_decode_expands_and_positions_without_features() {
+        use crate::message::multimodal::{MediaHints, MmItem};
+        let mm = MmData {
+            image_data: vec![MmItem::Ref {
+                url: String::new(),
+                hints: MediaHints {
+                    image_grid_thw: Some(vec![vec![1, 4, 6]]),
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let out = process_image_metadata(vec![7, 99, 8], &mm, 99, 2).unwrap();
+        assert_eq!(out.input_ids, vec![7, 99, 99, 99, 99, 99, 99, 8]);
+        assert_eq!(out.result.items[0].offsets, vec![(1, 6)]);
+        assert!(out.result.items[0].feature.data.is_empty());
+        let rope = out.result.mrope.unwrap();
+        assert_eq!(rope.delta, -3);
+        assert_eq!(&rope.positions[..8], &[0, 1, 1, 1, 1, 1, 1, 4]);
+        assert!(process_image_metadata(vec![99, 99], &mm, 99, 2).is_err());
+    }
+
     /// An external-style processor: one image item with a caller-shaped
     /// feature and spans, no M-RoPE.
     struct ExternalProcessor {
@@ -1475,6 +1624,7 @@ mod tests {
         use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
         use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
         let spec = MmSpec {
+            metadata_only_decode: false,
             feature_shm: false,
             pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
                 image_token_id: 1,
