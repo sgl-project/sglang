@@ -1,0 +1,180 @@
+--- a/dynamo/sglang/_disagg.py
++++ b/dynamo/sglang/_disagg.py
+@@ -20,6 +20,7 @@
+ 
+ import asyncio
+ import logging
++import os
+ from collections.abc import Mapping
+ from typing import Any, Optional
+ 
+@@ -150,6 +151,124 @@
+         return None
+ 
+ 
++# BOOTJIT decode warm-up
++# before the worker registers, every decode DP rank runs the out-of-graph step code (admission, page allocation,
++# sampling, speculative accept/commit, draft prep) that CUDA-graph capture does not, so its first-use / JIT work happens
++# at boot. Requests use FAKE_BOOTSTRAP_HOST (no prefill, no KV transfer); DYN_SGLANG_BOOTJIT_WARMUP=0 turns it off.
++_STAGGER = 5  # (mixed wave) output tokens between finishes: more than one verify step commits at accept length ~4
++_BS_WAVE_NEW = 40  # (size waves) output tokens: at least 7 verify steps at the wave's full size before the first finish
++_DECODE_BOOTJIT_TIMEOUT_S = 600.0
++
++
++def _bootjit_warmup_on() -> bool:
++    return os.environ.get("DYN_SGLANG_BOOTJIT_WARMUP", "1") != "0"
++
++
++def decode_bs_waves(
++    dp_size: int, per_rank: int, page_size: int
++) -> list[list[tuple[int, int, int, float]]]:
++    """Waves of (dp_rank, prompt_len, max_new_tokens, start_delay_s) for the disagg decode warmup (one wave per
++    batch size, so no (rank, size) pair is left for the client to hit first).
++
++    Size waves n = per_rank .. 1: every rank gets n requests together, so every rank runs verify steps at size n (the
++    CUDA graph size is the largest rank's count, the same n on every rank) before the first one finishes, then every
++    size below n as they finish. The last wave admits three groups into running batches, with first-group sizes that
++    differ across ranks. Prompt + output <= page_size - 4: a prompt fills no page and at release a request owns no
++    full page. Every fourth request ends within 4 tokens of the page end, so its decode allocates a second page."""
++    top = page_size - 8
++    k = (top - 1) // _STAGGER
++    stag = [_STAGGER * (j + 1) for j in range(k)]
++    new = min(_BS_WAVE_NEW, top)
++
++    def req(rank: int, i: int, new: int, delay: float = 0.0) -> tuple:
++        span = page_size - 4 if i % 4 == 3 else page_size - 24
++        return rank, max(4, span - new), new, delay
++
++    waves = [[req(rank, i, new) for rank in range(dp_size) for i in range(n)] for n in range(per_rank, 0, -1)]
++    mixed = []
++    for rank in range(dp_size):
++        g1 = min(per_rank, 1 + (5 * rank) % 16)
++        g2 = min(16, per_rank - g1)
++        for i in range(per_rank):
++            mixed.append(req(rank, i, stag[i % k], 0.0 if i < g1 else 0.1 if i < g1 + g2 else 0.2))
++    waves.append(mixed)
++    return waves
++
++
++async def _fake_waves(
++    engine: sgl.Engine, bootstrap_port: int, waves: list, room_base: int, sampling: dict
++) -> None:
++    """Run each wave's fake-transfer requests concurrently (model-default sampling), one wave after another."""
++    from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
++
++    async def _one(room: int, rank: int, prompt_len: int, max_new: int, delay: float) -> None:
++        if delay:
++            await asyncio.sleep(delay)
++        results = await engine.async_generate(
++            input_ids=[10 + j % 1000 for j in range(prompt_len)],
++            sampling_params={**sampling, "max_new_tokens": max_new, "ignore_eos": True},
++            stream=True,
++            bootstrap_host=FAKE_BOOTSTRAP_HOST,
++            bootstrap_port=bootstrap_port,
++            bootstrap_room=room,
++            routed_dp_rank=rank,
++        )
++        async for _ in results:
++            pass
++
++    loop = asyncio.get_running_loop()
++    room = room_base
++    for n, wave in enumerate(waves, 1):
++        started = loop.time()
++        await asyncio.gather(*(_one(room + i, *req) for i, req in enumerate(wave)))
++        room += len(wave)
++        logging.info("BOOTJIT wave %d/%d: %d requests in %.1fs", n, len(waves), len(wave), loop.time() - started)
++
++
++async def warmup_decode_engine_disagg(engine: sgl.Engine, bootstrap_port: int) -> None:
++    """Run the decode step on every decode DP rank before the worker registers (decode_bs_waves).
++
++    Fake-transfer requests reach no prefill worker and no KV directory; with prompts under one page the decode
++    keeper claims and protects nothing, so every page goes back to SGLang's free lists at release. Raises on
++    timeout or failure."""
++    server_args = engine.tokenizer_manager.server_args
++    dp_size, _ = sglang_dp_layout(server_args)
++    per_rank = max(1, (server_args.max_running_requests or 48 * dp_size) // dp_size)
++    waves = decode_bs_waves(dp_size, per_rank, server_args.page_size or 128)
++    # The sampling real requests get (decode handler: the model's generation_config), so first-use sampling
++    # kernels (top-p < 1: AIR top-p in verify) run here and not in the window.
++    from dynamo.sglang.request_handlers.llm.decode_handler import _model_default_sampling_params
++
++    sampling = _model_default_sampling_params(engine)
++    loop = asyncio.get_running_loop()
++    started = loop.time()
++    logging.info(
++        "BOOTJIT decode warmup starting: %d DP ranks, %d waves, %d requests, sampling %s",
++        dp_size, len(waves), sum(len(w) for w in waves), sampling,
++    )
++    await asyncio.wait_for(
++        _fake_waves(engine, bootstrap_port, waves, 1 << 62, sampling), timeout=_DECODE_BOOTJIT_TIMEOUT_S
++    )
++    logging.info("BOOTJIT decode warmup complete in %.1fs", loop.time() - started)
++
++
++async def run_decode_bootjit(engine: sgl.Engine, bootstrap_port: int) -> None:
++    """init_decode's call. Logs one outcome line (complete / FAILED / off) and does not raise:
++    a failed pass leaves the server up. Then freezes the collector as
++    sglang.launch_server does after its warmup: a full collection walks the ~1M startup objects for 0.3-0.4 s, and
++    under DP attention one rank's collection stops every rank."""
++    if _bootjit_warmup_on():
++        try:
++            await warmup_decode_engine_disagg(engine, bootstrap_port)
++        except Exception as e:  # (timeouts included; a shutdown's CancelledError propagates)
++            logging.exception("BOOTJIT decode warmup FAILED: %r", e)
++    else:
++        logging.warning("BOOTJIT decode warmup off (DYN_SGLANG_BOOTJIT_WARMUP=0)")
++    # This process, every scheduler rank (control broadcast) and the detokenizer.
++    await engine.tokenizer_manager.freeze_gc()
++    logging.info("Decode GC freeze sent to every scheduler rank")
++
++
+ async def warmup_prefill_engine(engine: sgl.Engine, bootstrap_port: int) -> None:
+     """Warm every prefill DP rank through the disagg path.
+ 
+--- a/dynamo/sglang/init_llm.py
++++ b/dynamo/sglang/init_llm.py
+@@ -185,6 +185,16 @@
+     await engine.tokenizer_manager.freeze_gc()
+ 
+ 
++def _runs_decode_bootjit(attached_engine: Optional[object], server_args) -> bool:
++    """The disagg decode pass runs once per engine, in the process that owns it: the worker itself, or the gateway
++    parent right after sgl.Engine returns (its Engine keeps a tokenizer worker of its own); never a gateway child."""
++    return (
++        attached_engine is None
++        and server_args.disaggregation_mode == "decode"
++        and server_args.node_rank == 0
++    )
++
++
+ async def init_decode(
+     runtime: DistributedRuntime,
+     config: Config,
+@@ -232,6 +242,14 @@
+     if gateway_count > 1:
+         # engine.tokenizer_manager is SGLang's MultiTokenizerRouter here and cannot
+         # serve requests; gateway children do, this process keeps the engine alive.
++        bootjit = None
++        if _runs_decode_bootjit(attached_engine, server_args):
++            from dynamo.sglang._disagg import run_decode_bootjit
++
++            # Runs beside the children's start-up and logs when it is complete.
++            bootjit = asyncio.create_task(
++                run_decode_bootjit(engine, server_args.disaggregation_bootstrap_port)
++            )
+         try:
+             _freeze_gc_after_init(dynamo_args.freeze_gc_after_init)
+             await serve_via_gateway_children(
+@@ -264,6 +282,10 @@
+         and server_args.node_rank == 0
+     ):
+         await _warmup_decode_engine(engine, server_args)
++    elif _runs_decode_bootjit(attached_engine, server_args):
++        from dynamo.sglang._disagg import run_decode_bootjit
++
++        await run_decode_bootjit(engine, server_args.disaggregation_bootstrap_port)
+ 
+     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
+         engine, config, generate_endpoint

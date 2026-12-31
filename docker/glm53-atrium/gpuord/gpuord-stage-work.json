@@ -1,0 +1,10 @@
+{
+  "split": "19,20,20,19",
+  "work_ms_ghz": [
+    251.9,
+    248.25,
+    248.55,
+    260.55
+  ],
+  "source": "Mean batch time times SM clock by stage, PP4 with 16384 tokens per batch."
+}

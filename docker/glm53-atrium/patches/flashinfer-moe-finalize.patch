@@ -1,0 +1,171 @@
+--- a/flashinfer/fused_moe/cute_dsl/blackwell/moe_finalize.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell/moe_finalize.py
+@@ -176,7 +176,7 @@
+             cute.arch.griddepcontrol_launch_dependents()
+ 
+ 
+-def moe_unpermute(
++def _moe_unpermute_cute(
+     permuted_input: torch.Tensor,
+     output: torch.Tensor,
+     expanded_idx_to_permuted_idx: torch.Tensor,
+@@ -290,3 +290,159 @@
+             compiled = cute.compile(kernel, *pointers, num_tokens, stream)
+             _kernel_cache[cache_key] = compiled
+         compiled(*pointers, num_tokens, stream)
++
++
++# ---- Triton finalize (bitwise-identical to the CuTe kernel above) -------------------------------
++# SGLANG_MOE_FINALIZE_IMPL = cute (default) | triton | shadow
++import os as _os
++import triton as _triton
++import triton.language as _tl
++
++
++@_triton.jit
++def _fin_load(x_ptr, map_ptr, t, s: _tl.constexpr, H: _tl.constexpr, EXPANDED: _tl.constexpr, cols, cm):
++    m = _tl.load(map_ptr + t * 8 + s)
++    if EXPANDED:
++        row = t * 8 + s
++    else:
++        row = m.to(_tl.int64)
++    return _tl.load(x_ptr + row * H + cols, mask=cm & (m >= 0), other=0.0).to(_tl.float32), m >= 0
++
++
++@_triton.jit
++def _fin_k8(x_ptr, map_ptr, sc_ptr, o_ptr, add_ptr, H: _tl.constexpr, EXPANDED: _tl.constexpr, BLOCK: _tl.constexpr, HAS_ADD: _tl.constexpr):
++    t = _tl.program_id(0).to(_tl.int64)
++    cols = _tl.program_id(1) * BLOCK + _tl.arange(0, BLOCK)
++    cm = cols < H
++    x0, v0 = _fin_load(x_ptr, map_ptr, t, 0, H, EXPANDED, cols, cm)
++    x1, v1 = _fin_load(x_ptr, map_ptr, t, 1, H, EXPANDED, cols, cm)
++    x2, v2 = _fin_load(x_ptr, map_ptr, t, 2, H, EXPANDED, cols, cm)
++    x3, v3 = _fin_load(x_ptr, map_ptr, t, 3, H, EXPANDED, cols, cm)
++    x4, v4 = _fin_load(x_ptr, map_ptr, t, 4, H, EXPANDED, cols, cm)
++    x5, v5 = _fin_load(x_ptr, map_ptr, t, 5, H, EXPANDED, cols, cm)
++    x6, v6 = _fin_load(x_ptr, map_ptr, t, 6, H, EXPANDED, cols, cm)
++    x7, v7 = _fin_load(x_ptr, map_ptr, t, 7, H, EXPANDED, cols, cm)
++    acc = _tl.where(v0, x0 * _tl.load(sc_ptr + t * 8 + 0).to(_tl.float32), 0.0)
++    acc = _tl.where(v1, _tl.fma(x1, _tl.load(sc_ptr + t * 8 + 1).to(_tl.float32), acc), acc)
++    acc = _tl.where(v2, _tl.fma(x2, _tl.load(sc_ptr + t * 8 + 2).to(_tl.float32), acc), acc)
++    acc = _tl.where(v3, _tl.fma(x3, _tl.load(sc_ptr + t * 8 + 3).to(_tl.float32), acc), acc)
++    acc = _tl.where(v4, _tl.fma(x4, _tl.load(sc_ptr + t * 8 + 4).to(_tl.float32), acc), acc)
++    acc = _tl.where(v5, _tl.fma(x5, _tl.load(sc_ptr + t * 8 + 5).to(_tl.float32), acc), acc)
++    acc = _tl.where(v6, _tl.fma(x6, _tl.load(sc_ptr + t * 8 + 6).to(_tl.float32), acc), acc)
++    acc = _tl.where(v7, _tl.fma(x7, _tl.load(sc_ptr + t * 8 + 7).to(_tl.float32), acc), acc)
++    res = acc.to(_tl.bfloat16)
++    if HAS_ADD:
++        # same rounding as torch.add(bf16, bf16): round the routed sum to bf16, add the shared output in fp32, round once
++        res = (res.to(_tl.float32) + _tl.load(add_ptr + t * H + cols, mask=cm, other=0.0).to(_tl.float32)).to(_tl.bfloat16)
++    _tl.store(o_ptr + t * H + cols, res, mask=cm)
++
++
++_warm = set()
++_shadow_stats = {"calls": 0, "bad": 0}
++
++
++def _moe_unpermute_triton(permuted_input, output, mapping, scales, num_tokens, top_k, input_is_expanded, add=None):
++    H = output.shape[1]
++    _fin_k8[(num_tokens, _triton.cdiv(H, 1024))](
++        permuted_input, mapping, scales, output, add if add is not None else output,
++        H=H, EXPANDED=input_is_expanded, BLOCK=1024, HAS_ADD=add is not None, num_warps=4,
++    )
++
++
++# ---- optional fold of the shared-expert add (SGLANG_MOE_FOLD_SHARED=1 in the model hook; default off) ----
++# The model sets the shared-expert output before calling the MoE, and reads back whether this finalize consumed it.
++# If consumed, output already equals bf16(routed) + shared and the model must skip its own add.
++_pending_add = None
++_fold_consumed = False
++
++
++def set_pending_add(shared):
++    """Offer the shared-expert output to the next finalize. Returns True if it may be folded."""
++    global _pending_add, _fold_consumed
++    _fold_consumed = False
++    _pending_add = None
++    if (
++        _os.environ.get("SGLANG_MOE_FINALIZE_IMPL", "cute") == "cute"
++        or shared.dtype != torch.bfloat16
++        or shared.dim() != 2
++        or not shared.is_contiguous()
++        or torch.cuda.is_current_stream_capturing()
++    ):
++        return False
++    _pending_add = shared
++    return True
++
++
++# proof-only (SGLANG_MOE_FOLD_VERIFY=1, with triton + fold): the overlay also computes the unfused routed result for the folded call,
++# and the model compares what it carries forward against torch.add(routed_unfused, shared). Costs an extra finalize and a host sync.
++_verify_routed = None
++_verify_stats = {"calls": 0, "bad": 0}
++
++
++def verify_check(final_hidden_states, shared):
++    global _verify_routed
++    ref = _verify_routed
++    _verify_routed = None
++    if ref is None:
++        return
++    n = final_hidden_states.shape[0]
++    expect = torch.add(ref[:n], shared[:n])
++    ok = torch.equal(final_hidden_states.view(torch.int16), expect.view(torch.int16))
++    _verify_stats["calls"] += 1
++    _verify_stats["bad"] += 0 if ok else 1
++    if not ok or _verify_stats["calls"] % 200 == 1:
++        print(f"[moe_fold verify] equal={ok} calls={_verify_stats['calls']} bad={_verify_stats['bad']}", flush=True)
++
++
++def take_fold_consumed():
++    """True if the finalize since set_pending_add folded the add. Always clears the pending offer."""
++    global _pending_add, _fold_consumed
++    c = _fold_consumed
++    _pending_add = None
++    _fold_consumed = False
++    return c
++
++
++def moe_unpermute(
++    permuted_input, output, expanded_idx_to_permuted_idx, topk_scales,
++    num_tokens, top_k, enable_pdl=False, input_is_expanded=False,
++):
++    global _pending_add, _fold_consumed, _verify_routed
++    mode = _os.environ.get("SGLANG_MOE_FINALIZE_IMPL", "cute")
++    add = _pending_add
++    _pending_add = None
++    if mode == "cute" or top_k != 8 or num_tokens == 0:
++        return _moe_unpermute_cute(permuted_input, output, expanded_idx_to_permuted_idx,
++                                   topk_scales, num_tokens, top_k, enable_pdl, input_is_expanded)
++    key = (output.shape[1], topk_scales.dtype, input_is_expanded)
++    if torch.cuda.is_current_stream_capturing() and key not in _warm:
++        return _moe_unpermute_cute(permuted_input, output, expanded_idx_to_permuted_idx,
++                                   topk_scales, num_tokens, top_k, enable_pdl, input_is_expanded)
++    if add is not None and (add.shape[0] < num_tokens or add.shape[1] != output.shape[1] or add.device != output.device):
++        add = None
++    if mode == "triton":
++        _moe_unpermute_triton(permuted_input, output, expanded_idx_to_permuted_idx, topk_scales,
++                              num_tokens, top_k, input_is_expanded, add)
++        _warm.add(key)
++        _fold_consumed = add is not None
++        if add is not None and _os.environ.get("SGLANG_MOE_FOLD_VERIFY", "0") == "1":
++            _verify_routed = torch.empty_like(output)
++            _moe_unpermute_triton(permuted_input, _verify_routed, expanded_idx_to_permuted_idx, topk_scales,
++                                  num_tokens, top_k, input_is_expanded, None)
++        return
++    # shadow: serve the CuTe result (the model adds the shared output itself), compare the Triton result on the same inputs
++    _moe_unpermute_cute(permuted_input, output, expanded_idx_to_permuted_idx, topk_scales,
++                        num_tokens, top_k, enable_pdl, input_is_expanded)
++    if torch.cuda.is_current_stream_capturing():
++        return
++    ref = torch.empty_like(output)
++    _moe_unpermute_triton(permuted_input, ref, expanded_idx_to_permuted_idx, topk_scales,
++                          num_tokens, top_k, input_is_expanded, add)
++    _warm.add(key)
++    expect = output[:num_tokens] if add is None else output[:num_tokens] + add[:num_tokens]
++    ok = torch.equal(expect.view(torch.int16), ref[:num_tokens].view(torch.int16))
++    _shadow_stats["calls"] += 1
++    _shadow_stats["bad"] += 0 if ok else 1
++    if not ok or _shadow_stats["calls"] % 200 == 1:
++        print(f"[moe_finalize shadow] tokens={num_tokens} fold={add is not None} equal={ok} calls={_shadow_stats['calls']} "
++              f"bad={_shadow_stats['bad']}", flush=True)
