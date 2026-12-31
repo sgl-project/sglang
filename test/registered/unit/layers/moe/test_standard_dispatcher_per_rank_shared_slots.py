@@ -96,9 +96,9 @@ class TestPerRankSharedSlotMapping(CustomTestCase):
             with self.subTest(moe_ep_rank=rank):
                 mapping = _dispatcher(rank, num_fused_shared=0).local_expert_mapping
                 expected = torch.full((EP_SIZE * LOCAL_ROUTED,), -1, dtype=torch.int32)
-                expected[
-                    rank * LOCAL_ROUTED : (rank + 1) * LOCAL_ROUTED
-                ] = torch.arange(LOCAL_ROUTED, dtype=torch.int32)
+                expected[rank * LOCAL_ROUTED : (rank + 1) * LOCAL_ROUTED] = (
+                    torch.arange(LOCAL_ROUTED, dtype=torch.int32)
+                )
                 self.assertTrue(torch.equal(mapping, expected))
 
 
