@@ -276,6 +276,8 @@ def _can_skip_pre_embed_feature_move(data_embedding_func: DataEmbeddingFunc) -> 
         "get_video_feature",
     ):
         return False
+    if getattr(owner, "defer_mm_feature_move", False) is True:
+        return True
     return owner.__class__.__name__ in {
         "Qwen3VLForConditionalGeneration",
         "Qwen3VLMoeForConditionalGeneration",
@@ -862,10 +864,15 @@ def _batch_encode_per_image_misses(
     data_embedding_func: DataEmbeddingFunc,
     per_image_requests: List[PerImageRequestInfo],
     device: torch.device,
+    *,
+    encode_misses: Optional[
+        Callable[[List[MultimodalDataItem], List[int]], List[torch.Tensor]]
+    ] = None,
 ) -> Dict[Tuple[bytes, int], torch.Tensor]:
     """
     Collect cache misses across ALL per-image requests, deduplicate by hash and
-    expected token count, encode in patch-bounded ViT calls, and populate the cache.
+    expected token count, encode and populate the cache. A custom encoder owns
+    chunking and can check the full output before cache admission.
 
     Returns:
         hash_to_embedding: mapping from (item.cache_key, token_count) to its full
@@ -873,7 +880,7 @@ def _batch_encode_per_image_misses(
             colliding hashes with different placeholder spans from being
             deduplicated within the same batch.
     """
-    unique_misses: Dict[Tuple[bytes, int], Tuple[MultimodalDataItem, int]] = {}
+    unique_misses: Dict[Tuple[bytes, int], MultimodalDataItem] = {}
     hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor] = {}
 
     prefetched = _prefetched_source(data_embedding_func)
@@ -918,7 +925,7 @@ def _batch_encode_per_image_misses(
                     _discard_mismatched_cached_embedding(
                         item.cache_key, expected_token_count, cached_token_count
                     )
-                    unique_misses[cache_key] = (item, expected_token_count)
+                    unique_misses[cache_key] = item
             elif cache_key not in unique_misses:
                 if (
                     item.offsets[0][0] >= chunk_start
@@ -926,25 +933,27 @@ def _batch_encode_per_image_misses(
                     and item.can_defer_cuda_ipc_feature_reconstruction()
                 ):
                     item.model_specific_data[BORROW_CUDA_IPC_FEATURE_KEY] = True
-                unique_misses[cache_key] = (item, expected_token_count)
+                unique_misses[cache_key] = item
 
     # Phase 1b: encode unique cache misses in patch-bounded ViT call(s)
     if unique_misses:
-        ordered_cache_keys = list(unique_misses.keys())
-        miss_items = [unique_misses[key][0] for key in ordered_cache_keys]
-        token_counts = [unique_misses[key][1] for key in ordered_cache_keys]
+        # Keep full image lengths in miss order, even for a partial prefill chunk.
+        miss_items = list(unique_misses.values())
+        token_counts = [count for _, count in unique_misses]
 
-        split_embeddings = _encode_image_misses_in_chunks(
-            data_embedding_func, miss_items, token_counts, device
-        )
-        for cache_key, emb in zip(ordered_cache_keys, split_embeddings):
+        if encode_misses is None:
+            split_embeddings = _encode_image_misses_in_chunks(
+                data_embedding_func, miss_items, token_counts, device
+            )
+        else:
+            split_embeddings = encode_misses(miss_items, token_counts)
+        for cache_key, emb in zip(unique_misses, split_embeddings):
             if embedding_cache.set(cache_key[0], EmbeddingResult(embedding=emb)):
                 cached = embedding_cache.get_single(cache_key[0])
                 if _embedding_token_count(cached.embedding) == cache_key[1]:
                     emb = cached.embedding
             # Keep a local ref (no extra GPU memory) so assembly never fails due to LRU eviction.
             hash_to_embedding[cache_key] = emb
-
     return hash_to_embedding
 
 
