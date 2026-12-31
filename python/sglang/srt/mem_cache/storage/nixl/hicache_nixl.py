@@ -270,6 +270,11 @@ class HiCacheNixl(HiCacheStorage):
             self.backend_selector.backend_name,
             mem_type=self.backend_selector.mem_type,
         )
+        if self.backend_selector.mem_type == "FILE":
+            # Failed writes can leave empty files behind after registration.
+            return [
+                res is not None and int(res.get("size", 0)) > 0 for res in query_res
+            ]
         return [res is not None for res in query_res]
 
     def _xfer_and_wait(
@@ -430,7 +435,6 @@ class HiCacheNixl(HiCacheStorage):
         # enable zero-copy automatically if mem layout is page_first or page_first_direct
         self.is_zero_copy = self.mem_pool_host.layout in _ZERO_COPY_LAYOUTS
 
-        pin_memory = mem_pool_host.pin_memory
         kv = mem_pool_host.kv_buffer
         if kv is None:
             # DeepSeek V4 uses a LogicalHostPool as the KV anchor. It has no
@@ -443,10 +447,10 @@ class HiCacheNixl(HiCacheStorage):
             self._bounce_page_bytes = marker_numel
             self._bounce_page_numel = marker_numel
             self._bounce_set = self._alloc_registered(
-                marker_numel, torch.uint8, pin_memory, "logical_anchor_set"
+                marker_numel, torch.uint8, "logical_anchor_set"
             )
             self._bounce_get = self._alloc_registered(
-                marker_numel, torch.uint8, pin_memory, "logical_anchor_get"
+                marker_numel, torch.uint8, "logical_anchor_get"
             )
             self._bounce_set.fill_(1)
             self._fall_back_if_bounce_unusable(self._bounce_set, self._bounce_get)
@@ -487,10 +491,10 @@ class HiCacheNixl(HiCacheStorage):
             self._bounce_page_bytes = slot_numel * sample.element_size()
             del sample
             self._bounce_set = self._alloc_registered(
-                slot_numel, page_dtype, pin_memory, "bounce_set"
+                slot_numel, page_dtype, "bounce_set"
             )
             self._bounce_get = self._alloc_registered(
-                slot_numel, page_dtype, pin_memory, "bounce_get"
+                slot_numel, page_dtype, "bounce_get"
             )
             self._fall_back_if_bounce_unusable(self._bounce_set, self._bounce_get)
 
@@ -526,12 +530,11 @@ class HiCacheNixl(HiCacheStorage):
             slot_bytes = slot_numel * sample.element_size()
             del sample
 
-            pin_memory = host_pool.pin_memory
             bounce_set = self._alloc_registered(
-                slot_numel, page_dtype, pin_memory, f"{host_pool_name}_bounce_set"
+                slot_numel, page_dtype, f"{host_pool_name}_bounce_set"
             )
             bounce_get = self._alloc_registered(
-                slot_numel, page_dtype, pin_memory, f"{host_pool_name}_bounce_get"
+                slot_numel, page_dtype, f"{host_pool_name}_bounce_get"
             )
             self._fall_back_if_bounce_unusable(bounce_set, bounce_get)
             self._hybrid_pool_ctx[host_pool_name] = _HybridPoolContext(
@@ -733,14 +736,12 @@ class HiCacheNixl(HiCacheStorage):
         self,
         page_numel: int,
         dtype: torch.dtype,
-        pin_memory: bool,
         kind: str,
     ) -> torch.Tensor:
         """Allocate a ``(STORAGE_BATCH_SIZE, page_numel)`` bounce buffer and
         pre-register it as a DRAM region with NIXL. Uses alloc_mmap so the
         buffer is page-aligned -- required when O_DIRECT is on for any
-        file-based backend (POSIX/GDS/GDS_MT/3FS). pin_memory is currently
-        unused (alloc_mmap does not support it)."""
+        file-based backend (POSIX/GDS/GDS_MT/3FS)."""
         buf = alloc_mmap((STORAGE_BATCH_SIZE, page_numel), dtype)
         self._pre_register_host(buf.data_ptr(), buf.numel() * buf.element_size(), kind)
         return buf
@@ -901,10 +902,10 @@ class HiCacheNixl(HiCacheStorage):
         key_strs: List[str],
         host_buffers: List[tuple],
         direction: str,
+        *,
+        read_page_width: Optional[int] = None,
     ) -> List[bool]:
-        """Run a batch READ or WRITE for the v1 path against the pre-registered
-        host region (no per-transfer host registration).
-        """
+        """Run a batch against the pre-registered host region."""
         if not key_strs or not host_buffers:
             return [False] * len(keys)
 
@@ -914,9 +915,38 @@ class HiCacheNixl(HiCacheStorage):
 
         if self.backend_selector.mem_type == "FILE":
             file_paths = [self.file_manager.get_file_path(key) for key in key_strs]
+            if direction == "READ":
+                # Check the spans even for restores that bypass lookup. NIXL
+                # can report a short FILE read as successful.
+                sizes = self.agent.query_memory(
+                    [(0, 0, 0, path) for path in file_paths],
+                    self.backend_selector.backend_name,
+                    mem_type="FILE",
+                )
+                if len(sizes) != len(host_buffers):
+                    return [False] * len(key_strs)
+                prefix = next(
+                    (
+                        i
+                        for i, (entry, (_, size)) in enumerate(zip(sizes, host_buffers))
+                        if entry is None or int(entry.get("size", 0)) < size
+                    ),
+                    len(host_buffers),
+                )
+                if read_page_width is not None:
+                    # Keep a complete logical page, including both K and V for MHA.
+                    prefix -= prefix % read_page_width
+                elif prefix != len(host_buffers):
+                    prefix = 0
+                if prefix and self._xfer_pre_registered(
+                    host_buffers[:prefix], file_paths[:prefix], direction
+                ):
+                    return [True] * prefix + [False] * (len(key_strs) - prefix)
+                return [False] * len(key_strs)
+
             success = self._xfer_pre_registered(host_buffers, file_paths, direction)
             # A WRITE creates its files before moving data, and a FILE lookup only
-            # checks existence; left behind, a torn file would count as a hit.
+            # can find a nonempty torn file and count it as a hit.
             if not success and direction == "WRITE":
                 self.file_manager.remove_files(file_paths)
         else:  # mem_type == "OBJ"
@@ -966,31 +996,37 @@ class HiCacheNixl(HiCacheStorage):
         results: List[bool],
         *,
         is_read: bool,
+        read_page_width: Optional[int] = None,
     ) -> None:
         requested_bytes = sum(s for s in buffer_sizes if s is not None)
-        # _batch_xfer is one NIXL request per batch, so it completes all or nothing:
-        # results is [success] * n. num_keys counts logical pages, not the expanded
-        # per-component key_strs, so it is the page count to record.
         succeeded = all(results)
+        transferred_pages = num_keys if succeeded else 0
         transferred_bytes = requested_bytes if succeeded else 0
+        if read_page_width is not None:
+            transferred_buffers = sum(results)
+            transferred_pages = transferred_buffers // read_page_width
+            transferred_bytes = sum(buffer_sizes[:transferred_buffers])
+        outcome = (
+            "transferred" if succeeded else "partial" if transferred_pages else "failed"
+        )
         bw = (
             transferred_bytes / (elapsed_ms / 1000) / (1024 * 1024)
             if elapsed_ms
             else 0.0
         )
         logger.debug(
-            f"HiCacheNixl {op_name} {'transferred' if succeeded else 'failed'}: "
+            f"HiCacheNixl {op_name} {outcome}: "
             f"{num_keys} keys (pages), {host_indices.numel()} host_indices, "
             f"{transferred_bytes} of {requested_bytes} bytes transferred, "
             f"total time: {elapsed_ms:.3f} ms, effective bandwidth: {bw:.2f} MB/s"
         )
-        if not self.enable_storage_metrics or not succeeded:
+        if not self.enable_storage_metrics or not transferred_pages:
             return
         # sglang:{prefetch,backup}_bandwidth buckets are GB/s; bw above is MB/s.
         bw_gb_s = bw / 1024
         with self._stats_lock:
             if is_read:
-                self._prefetch_pgs.append(num_keys)
+                self._prefetch_pgs.append(transferred_pages)
                 self._prefetch_bandwidth.append(bw_gb_s)
             else:
                 self._backup_pgs.append(num_keys)
@@ -1028,7 +1064,10 @@ class HiCacheNixl(HiCacheStorage):
             return [False] * len(keys)
 
         start_time = time.perf_counter()
-        results = self._batch_xfer(keys, key_strs, host_buffers, "READ")
+        read_page_width = 2 if self.is_zero_copy and not self.is_mla_model else 1
+        results = self._batch_xfer(
+            keys, key_strs, host_buffers, "READ", read_page_width=read_page_width
+        )
         elapsed_ms = (time.perf_counter() - start_time) * 1000
         self._log_xfer_stats(
             "batch_get_v1",
@@ -1038,6 +1077,7 @@ class HiCacheNixl(HiCacheStorage):
             elapsed_ms,
             results,
             is_read=True,
+            read_page_width=read_page_width,
         )
 
         return self._batch_get_postprocess(host_indices, results)

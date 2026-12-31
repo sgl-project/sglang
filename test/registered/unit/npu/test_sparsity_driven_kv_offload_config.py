@@ -301,7 +301,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                     return_value=SimpleNamespace(
                         page_size=128,
                         prefill_max_requests=cap,
-                        max_running_requests=None,
+                        max_running_requests=2,
                         max_total_tokens=None,
                     ),
                 ),
@@ -319,7 +319,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                         index_head_dim=128,
                         hf_config=SimpleNamespace(index_n_heads=64, index_topk=2048),
                     ),
-                    available_bytes=2 * (2048 * 1152 + 256 * (256 + 4)) + 2 * 256 * 4,
+                    available_bytes=1 << 30,
                     index_k_and_draft_bytes_per_token=256,
                     context_len=129,
                     num_layers=1,
@@ -339,7 +339,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                 return_value=True,
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.should_elide_dsa_index_k",
                 return_value=True,
             ),
         ):
@@ -367,7 +367,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                 return_value=True,
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.should_elide_dsa_index_k",
                 return_value=False,
             ) as should_elide,
         ):
@@ -390,7 +390,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
         self,
     ):
         from sglang.srt.environ import envs
-        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+        from sglang.srt.mem_cache.kv_cache_configurator import DefaultPoolConfigurator
 
         page_size = 128
         packed_row_bytes = 656
@@ -425,7 +425,18 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
             spec_algorithm=SimpleNamespace(
                 is_eagle=lambda: True, is_dflash_family=lambda: False
             ),
-            spec_aux_config=SimpleNamespace(eagle_draft_num_layers=1),
+            draft_runners=(
+                SimpleNamespace(
+                    model_config=model,
+                    layer_info=SimpleNamespace(num_effective_layers=1),
+                    kv_cache_dtype=torch.float8_e4m3fn,
+                    kv_cache_dtype_str="fp8_e4m3",
+                    use_mla_backend=True,
+                    spec_algorithm=SimpleNamespace(
+                        is_eagle=lambda: True, is_dflash_family=lambda: False
+                    ),
+                ),
+            ),
             fused_entry_bytes=lambda _: None,
         )
 
@@ -452,8 +463,10 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                 "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
                 return_value=True,
             ),
-            patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
-            patch("sglang.srt.mem_cache.kv_cache_configurator._is_npu", True),
+            patch(
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu",
+                True,
+            ),
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True
             ),
@@ -523,6 +536,64 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                 index_pages * page_size * 4 * packed_row_bytes,
             )
 
+    def test_fp8_fused_lim_rejects_mx_indexer_recipes_at_bind(self):
+        """The fused FP8 LIM kernel only ships the token-wise recipe."""
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
+            BudgetPlan,
+        )
+        from sglang.srt.mem_cache.kv_cache_dtype import (
+            QUANT_MODE_MXFP4,
+            QUANT_MODE_MXFP8,
+            QUANT_MODE_TOKEN_FP8,
+        )
+
+        page_size = 4
+        row_bytes = 656
+
+        def make_plan(uses_fp8_kv):
+            return BudgetPlan(
+                request_rows=4,
+                resident_rows=4,
+                context_len=4 * page_size,
+                num_layers=2,
+                top_k=3,
+                kv_dtype=torch.float8_e4m3fn if uses_fp8_kv else torch.bfloat16,
+                kv_bytes_per_token=row_bytes,
+                copy_sfa_query_heads=1,
+                max_query_width=4,
+                cache_tokens=2 * page_size,
+                page_size=page_size,
+                kv_head_num=1,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                index_head_dim=128,
+                uses_fp8_kv=uses_fp8_kv,
+            )
+
+        def bind(plan, indexer_quant_mode):
+            pool = SimpleNamespace(
+                start_layer=0,
+                indexer_layer_ids=(0,),
+                kv_cache_dim=row_bytes,
+                get_index_k_buffer=lambda _: torch.empty(
+                    (6, page_size, 1, 128),
+                    dtype=plan.kv_dtype,
+                ),
+            )
+            if indexer_quant_mode is not None:
+                pool.indexer_quant_mode = indexer_quant_mode
+            plan.bind_index_k_pool(pool)
+
+        for mode in (QUANT_MODE_MXFP8, QUANT_MODE_MXFP4):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, "token-wise indexer recipe"):
+                    bind(make_plan(True), mode)
+        for mode in (QUANT_MODE_TOKEN_FP8, None):
+            with self.subTest(mode=mode):
+                bind(make_plan(True), mode)
+        # The MX recipes stay legal for the BF16 (non-FP8) offload plan.
+        bind(make_plan(False), QUANT_MODE_MXFP8)
+
     def test_glm_dsa_model_enables_sparse_kv_offload(self):
         with (
             patch.dict(
@@ -542,7 +613,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                 return_value=SimpleNamespace(max_running_requests=8),
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.get_memory",
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.get_memory",
                 return_value=SimpleNamespace(
                     enable_hierarchical_cache=False,
                     enable_hisparse=False,
@@ -550,7 +621,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                 ),
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.get_disagg",
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.get_disagg",
                 return_value=SimpleNamespace(disaggregation_mode="null"),
             ),
         ):

@@ -22,7 +22,6 @@ import zmq.asyncio
 from fastapi import FastAPI, Response
 
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime import server_warmup
 from sglang.multimodal_gen.runtime.disaggregation.orchestrator import DiffusionServer
 from sglang.multimodal_gen.runtime.entrypoints import http_server
 from sglang.multimodal_gen.runtime.entrypoints.http_server import (
@@ -30,7 +29,10 @@ from sglang.multimodal_gen.runtime.entrypoints.http_server import (
     health_generate,
     liveness,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    AsyncSchedulerClient,
+)
+from sglang.multimodal_gen.runtime.warmup import server as server_warmup
 from sglang.multimodal_gen.test.server.test_server_utils import ServerManager
 from sglang.test.test_utils import CustomTestCase
 
@@ -54,6 +56,7 @@ class TestHealthWarmupGate(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 client = AsyncSchedulerClient()
                 args = SimpleNamespace(
                     pipeline_config=SimpleNamespace(task_type=ModelTaskType.T2V),
+                    performance_mode="manual",
                     warmup_mode="server",
                     warmup_resolutions=None,
                     scheduler_endpoints=["unused"],
@@ -278,6 +281,52 @@ class TestHealthWarmupGate(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 self.assertEqual(
                     (await http.get("/completed")).json(), {"result": "saved"}
                 )
+
+    async def test_recovered_oom_requires_a_full_warmup_before_ready(self):
+        for final_error in (None, RuntimeError("still out of memory")):
+            with self.subTest(final_error=final_error):
+                client = AsyncSchedulerClient()
+                done = asyncio.Event()
+                args = SimpleNamespace(warmup_resolutions=None, pipeline_config=None)
+                app = SimpleNamespace(
+                    state=SimpleNamespace(server_args=args, server_warmup_done=done)
+                )
+                warm = mock.AsyncMock(
+                    side_effect=[
+                        http_server.AutoResidencyProbeOOM("CUDA out of memory"),
+                        final_error,
+                    ]
+                )
+                with (
+                    mock.patch.object(http_server, "async_scheduler_client", client),
+                    mock.patch.object(
+                        http_server, "_backend_failure", return_value=None
+                    ),
+                    mock.patch.object(
+                        http_server,
+                        "should_run_synthetic_server_warmup",
+                        return_value=True,
+                    ),
+                    mock.patch.object(
+                        http_server,
+                        "_wait_until_http_live",
+                        new_callable=mock.AsyncMock,
+                    ),
+                    mock.patch.object(http_server, "run_async_client_warmup", warm),
+                    mock.patch.object(
+                        http_server,
+                        "maybe_apply_auto_residency",
+                        new_callable=mock.AsyncMock,
+                    ) as adjust,
+                    mock.patch.object(http_server.os, "kill") as kill,
+                ):
+                    await http_server._run_server_warmup_after_http_live(app)
+                adjust.assert_awaited_once_with(args, client.forward)
+                self.assertEqual(warm.await_count, 2)
+                self.assertTrue(warm.await_args.kwargs["rewarm"])
+                self.assertEqual(kill.called, final_error is not None)
+                self.assertEqual(client.failure_reason is None, final_error is None)
+                self.assertTrue(done.is_set())
 
     async def test_failed_warmup_reports_the_error_and_refuses_held_posts(self):
         client = AsyncSchedulerClient()

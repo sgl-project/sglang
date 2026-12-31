@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import patch
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from sglang.srt.disaggregation.encoder.receiver import EncoderBootstrapServer
@@ -197,6 +198,23 @@ class TestBootstrapAuth(CustomTestCase):
                 cc.get("/list_encoder_urls", headers=self.headers).json(),
                 {"encoder_urls": ["http://new-encoder:30000"]},
             )
+
+
+class TestUnhandledError(CustomTestCase):
+    def test_unhandled_error_announces_the_close(self):
+        """uvicorn closes the socket after an unhandled exception. When the 500 did
+        not say so, a pooling proxy reused the socket and another client's request
+        failed."""
+        served = FastAPI(exception_handlers=app.exception_handlers)
+
+        @served.get("/unhandled")
+        async def unhandled():
+            raise AttributeError("unhandled")
+
+        client = TestClient(served, raise_server_exceptions=False)
+        response = client.get("/unhandled")
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.headers.get("connection"), "close")
 
 
 if __name__ == "__main__":

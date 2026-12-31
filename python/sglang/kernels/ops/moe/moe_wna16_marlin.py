@@ -25,6 +25,7 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    verify_k: int = 0,
 ) -> Module:
     # Keyed by weight type: a module instantiates only that type's kernels.
     args = make_cpp_args(
@@ -35,6 +36,7 @@ def _jit_moe_wna16_marlin_module(
         expert_ids_are_sorted,
         zero_inactive_output,
         has_inactive_prefix_count,
+        verify_k,
     )
     return load_jit(
         "moe_wna16_marlin",
@@ -46,6 +48,57 @@ def _jit_moe_wna16_marlin_module(
                 f"moe_wna16_marlin_gemm<{args}>",
             )
         ],
+    )
+
+
+def _paged_expert_kernel_args(
+    b_q_weight: torch.Tensor, b_scales: torch.Tensor, paged_expert_info: dict
+) -> tuple:
+    """The fused-host-copy kernel's extra arguments: the host tables as offsets from the slot
+    tables in 16-byte units, then addresses and the first host id (the number of slots)."""
+    return (
+        (paged_expert_info["host_weight_address"] - b_q_weight.data_ptr()) // 16,
+        (paged_expert_info["host_scales_address"] - b_scales.data_ptr()) // 16,
+        paged_expert_info["host_global_scale_address"],
+        paged_expert_info["expert_slot"].data_ptr(),
+        b_q_weight.shape[0],
+        paged_expert_info["missing_expert_count"].data_ptr(),
+    )
+
+
+@cache_once
+def _jit_moe_wna16_marlin_host_copy_module(
+    dtype: torch.dtype,
+    b_q_type_id: int,
+    is_ep: bool,
+    has_bias: bool,
+    expert_ids_are_sorted: bool = False,
+    zero_inactive_output: bool = False,
+    has_inactive_prefix_count: bool = False,
+) -> Module:
+    """The kernel with the fused host copy: the same source built with SGL_MARLIN_MOE_HOST_COPY.
+    It is compiled as a separate module, so that the module above, used without the host copy, is
+    built only from the original code."""
+    args = make_cpp_args(
+        dtype,
+        b_q_type_id,
+        is_ep,
+        has_bias,
+        expert_ids_are_sorted,
+        zero_inactive_output,
+        has_inactive_prefix_count,
+    )
+    return load_jit(
+        "moe_wna16_marlin_host_copy",
+        *args,
+        cuda_files=["gemm/marlin_moe/moe_wna16_marlin.cuh"],
+        cuda_wrappers=[
+            (
+                "moe_wna16_marlin_gemm",
+                f"moe_wna16_marlin_gemm<{args}>",
+            )
+        ],
+        extra_cuda_cflags=["-DSGL_MARLIN_MOE_HOST_COPY"],
     )
 
 
@@ -86,6 +139,11 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    # Paged experts, fused host copy (marlin_template.h): the device addresses of the pinned
+    # host tables of b_q_weight, b_scales and global_scale (0 without one), the layer's
+    # expert -> slot table and its count of missing experts.
+    paged_expert_info: Optional[dict] = None,
+    verify_k: int = 0,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
@@ -100,6 +158,8 @@ def moe_wna16_marlin_gemm(
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
     """
+    if paged_expert_info is not None and verify_k != 0:
+        raise ValueError("paged_expert_info and verify_k cannot be used together")
     device = a.device
 
     # Allocate output if not provided
@@ -187,7 +247,7 @@ def moe_wna16_marlin_gemm(
     b_bias_t = _or_empty(b_bias_or_none, device, a.dtype)
     global_scale_t = _or_empty(global_scale_or_none, device, a.dtype)
 
-    module = _jit_moe_wna16_marlin_module(
+    module_args = (
         a.dtype,
         b_q_type.id,
         is_ep,
@@ -196,6 +256,10 @@ def moe_wna16_marlin_gemm(
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
     )
+    if paged_expert_info is None:
+        module = _jit_moe_wna16_marlin_module(*module_args, verify_k)
+    else:
+        module = _jit_moe_wna16_marlin_host_copy_module(*module_args)
     module.moe_wna16_marlin_gemm(
         a,
         c,
@@ -230,6 +294,15 @@ def moe_wna16_marlin_gemm(
         use_atomic_add,
         use_fp32_reduce,
         is_zp_float,
+        *(
+            _paged_expert_kernel_args(
+                b_q_weight=b_q_weight,
+                b_scales=b_scales,
+                paged_expert_info=paged_expert_info,
+            )
+            if paged_expert_info is not None
+            else ()
+        ),
     )
 
     return c

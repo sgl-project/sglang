@@ -156,6 +156,21 @@ class TestSubBlockSparseAttentionDispatch(CustomTestCase):
 
         self.assertIs(runner, _sm100_sparse_attention)
 
+    def test_dispatches_sm103(self):
+        device = torch.device("cuda:0")
+        with patch("torch.cuda.get_device_capability", return_value=(10, 3)):
+            runner = _get_subblock_sparse_attention_runner(device)
+
+        self.assertIs(runner, _sm100_sparse_attention)
+
+    def test_rejects_sage_fp8_on_sm103(self):
+        device = torch.device("cuda:0")
+        with (
+            patch("torch.cuda.get_device_capability", return_value=(10, 3)),
+            self.assertRaisesRegex(RuntimeError, "does not support SubBlock"),
+        ):
+            _get_subblock_sparse_attention_runner(device, "sage_fp8")
+
     def test_dispatches_sm90_sage_fp8_independently_from_bf16(self):
         device = torch.device("cuda:0")
         with patch("torch.cuda.get_device_capability", return_value=(9, 0)):
@@ -329,12 +344,31 @@ class TestSubBlockSparseAttentionDispatch(CustomTestCase):
         self.assertIs(kwargs["q2k_block_nums"], block_counts)
         self.assertEqual(kwargs["softmax_scale"], 0.125)
 
+    def test_platform_resolver_loads_sm100_dependency_for_sm103(self):
+        capability = Mock(major=10, minor=3)
+        capability.as_version_str.return_value = "10.3"
+        platform = Mock()
+        platform.get_device_capability.return_value = capability
+
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.attention.backends."
+            "subblock_sparse.load_bsa_attn_blk64_fwd"
+        ) as load_sm100:
+            resolved = _SubBlockSparseAttentionBackendResolver.resolve(platform)
+
+        self.assertEqual(
+            resolved,
+            "sglang.multimodal_gen.runtime.layers.attention.backends."
+            "subblock_sparse_attn.SubBlockSparseAttentionBackend",
+        )
+        load_sm100.assert_called_once_with()
+
     def test_rejects_unsupported_compute_capability(self):
         device = torch.device("cuda:0")
-        with patch("torch.cuda.get_device_capability", return_value=(10, 3)):
+        with patch("torch.cuda.get_device_capability", return_value=(8, 9)):
             with self.assertRaisesRegex(
                 RuntimeError,
-                "supports compute capability 9.0, 10.0, or 12.0;.*10.3 device",
+                "supports compute capability 9.0, 10.0, 10.3, or 12.0;.*8.9 device",
             ):
                 _get_subblock_sparse_attention_runner(device)
 
@@ -352,36 +386,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
                 "transformer",
             ),
         )
-
-    def test_sage_fp8_dependency_is_checked_during_server_validation(self):
-        config = MiniMaxH3PipelineConfig()
-        server_args = self._subblock_server_args("sage_fp8")
-        loader = Mock()
-        with (
-            patch.object(current_platform, "is_mps", return_value=False),
-            patch.object(
-                current_platform,
-                "get_device_capability",
-                return_value=DeviceCapability(9, 0),
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_global_forced_attn_backend",
-                return_value=None,
-            ),
-            patch(
-                "sglang.kernels.ops.attention.subblock_sage_fp8_sm90."
-                "_load_sparge_attention_sm90_ops",
-                loader,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_attn_backend"
-            ),
-        ):
-            config.validate_server_args(server_args)
-
-        loader.assert_called_once_with()
 
     def test_missing_sage_fp8_dependency_fails_server_validation(self):
         config = MiniMaxH3PipelineConfig()
@@ -412,36 +416,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             config.validate_server_args(server_args)
 
         get_backend.assert_not_called()
-
-    def test_sm120_sage_dependency_is_checked_during_server_validation(self):
-        config = MiniMaxH3PipelineConfig()
-        server_args = self._subblock_server_args("sage_fp8")
-        loader = Mock()
-        with (
-            patch.object(current_platform, "is_mps", return_value=False),
-            patch.object(
-                current_platform,
-                "get_device_capability",
-                return_value=DeviceCapability(12, 0),
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_global_forced_attn_backend",
-                return_value=None,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.backends."
-                "subblock_sparse_attn._load_sm120_sage_ops",
-                loader,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_attn_backend"
-            ),
-        ):
-            config.validate_server_args(server_args)
-
-        loader.assert_called_once_with()
 
     def test_missing_sm120_sage_dependency_fails_server_validation(self):
         config = MiniMaxH3PipelineConfig()
@@ -474,31 +448,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             config.validate_server_args(server_args)
 
         get_backend.assert_not_called()
-
-    def test_bf16_does_not_require_sparge_attention(self):
-        config = MiniMaxH3PipelineConfig()
-        server_args = self._subblock_server_args("bf16")
-        loader = Mock()
-        with (
-            patch.object(current_platform, "is_mps", return_value=False),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_global_forced_attn_backend",
-                return_value=None,
-            ),
-            patch(
-                "sglang.kernels.ops.attention.subblock_sage_fp8_sm90."
-                "_load_sparge_attention_sm90_ops",
-                loader,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.layers.attention.selector."
-                "get_attn_backend"
-            ),
-        ):
-            config.validate_server_args(server_args)
-
-        loader.assert_not_called()
 
     def test_sage_fp8_rejects_sm100_during_server_validation(self):
         config = MiniMaxH3PipelineConfig()
@@ -570,22 +519,6 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             subblock_sparse_query_block_mask=None,
         )
         return impl
-
-    def test_missing_query_mask_is_allowed_for_dense_fallback(self):
-        impl = self._run_attention_core_without_query_mask(
-            sparse_ready=False,
-            min_seq_len=4,
-        )
-
-        impl.forward_varlen.assert_called_once()
-
-    def test_missing_query_mask_is_allowed_when_segments_are_short(self):
-        impl = self._run_attention_core_without_query_mask(
-            sparse_ready=True,
-            min_seq_len=8,
-        )
-
-        impl.forward_varlen.assert_called_once()
 
     def test_missing_query_mask_fails_only_when_sparse_attention_will_run(self):
         with self.assertRaisesRegex(

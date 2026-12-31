@@ -22,6 +22,12 @@ from sglang.srt.lora.utils import LoRABatchInfo
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
+def _with_lora_ranks(
+    info: Optional[LoRABatchInfo], lora_ranks: torch.Tensor
+) -> Optional[LoRABatchInfo]:
+    return None if info is None else dataclasses.replace(info, lora_ranks=lora_ranks)
+
+
 class IntelXpuLoRABackend(TritonLoRABackend):
     """LoRA on native Intel XPU kernels: per-shape sgemm kernels for contiguous prefill,
     chunked-SGMV (gather/GEMM/scatter by permutation) for adapter-sorted decode."""
@@ -286,6 +292,9 @@ class IntelXpuLoRABackend(TritonLoRABackend):
             use_cuda_graph,
             use_prefill_cuda_graph,
         )
+        # embedding_lora_a_fwd requires int32 lora_ranks; Triton's eager info is int64.
+        if self.batch_info.lora_ranks.dtype != torch.int32:
+            self._cast_lora_ranks_to_int32()
         sgemm = self.sgemm_batch_info
         if use_cuda_graph:
             # XPU kernels size grids from seg_indptr / permutation, not bs, so the
@@ -305,6 +314,18 @@ class IntelXpuLoRABackend(TritonLoRABackend):
                 sgemm, permutation=sgemm.permutation.to(torch.int64)
             )
         self.sgemm_batch_info = sgemm
+
+    def _cast_lora_ranks_to_int32(self) -> None:
+        # The sgemm and lm_head infos copy lora_ranks from batch_info; keep all in sync.
+        lora_ranks = self.batch_info.lora_ranks.to(torch.int32)
+        self.batch_info = _with_lora_ranks(self.batch_info, lora_ranks)
+        self.sgemm_batch_info = _with_lora_ranks(self.sgemm_batch_info, lora_ranks)
+        self.lm_head_batch_info = _with_lora_ranks(self.lm_head_batch_info, lora_ranks)
+        if self.lm_head_pass_batch_infos is not None:
+            self.lm_head_pass_batch_infos = [
+                _with_lora_ranks(info, lora_ranks)
+                for info in self.lm_head_pass_batch_infos
+            ]
 
     def _allocate_cuda_graph_sgemm_batch_info(self, max_tokens: int) -> LoRABatchInfo:
         # int64 so the chunked kernels read the static permutation without a cast.
