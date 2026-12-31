@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""H147: GLM-5.3-Flash dense MLP (layers 0-2, NVFP4 W4A4, TP shard I = 1536, H = 4096) at M <= 8, one launch.
+"""H147: GLM-5.3-Flash dense MLP (layers 0-2, NVFP4 W4A4, TP shard I = 1536 or 768, H = 4096) at M <= 6, one launch.
 
 Stock decode path (5 launches): fp4_quantize(x) -> mm_fp4 gate_up [M, 2I] bf16 -> silu_and_mul_clamp (limit 10)
 -> fp4_quantize(h) -> mm_fp4 down [M, H] bf16 (TP partial; the caller's boundary all-reduces it).
@@ -14,7 +14,7 @@ This kernel: 128 CTAs x 256 threads (8 warps), 1 CTA/SM, no clusters.
     * alpha -> bf16 (the stock GEMM output rounding); clamped SwiGLU exactly as SiluAndMulClampKernel (bf16 clamp,
     ex2/rcp approx ftz, bf16 out); quantizes its 16 h of each token (one NVFP4 block) and publishes the 8 fp4 bytes +
     e4m3 scale as lamport words (tag << 32 | data).
-  - every CTA gathers the 96 blocks x M tokens, dequantizes them to fp16 B fragments, runs its 32 down rows (same
+  - every CTA gathers the I/16 blocks x M tokens, dequantizes them to fp16 B fragments, runs its 32 down rows (same
     MMA scheme), * alpha -> bf16 out.
 Numerics: the two quantizations are meant to be bitwise equal to the stock ones (checked by the bench); the GEMMs
 sum the same exact products in another order (fp32 accumulation order only, Q2).
@@ -33,11 +33,16 @@ NCTA = 128
 SOURCE = r"""
 typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short u16; typedef unsigned char u8;
 #define H 4096
+#ifdef H147_TP16
+#define I 768
+#else
 #define I 1536
-#define NGU (I / 16)              // 96 gate_up CTAs (16 h columns = one NVFP4 block each)
+#endif
+#define NGU (I / 16)              // one gate_up CTA per block of 16 h columns
+#define DN_PAIRS (I / 192)        // one down warp pair per 12 K16 steps
 #define NCTA 128                  // down CTAs (32 rows each)
 #define GU_KS (H / 16)            // 256 k16 steps
-#define DN_KS (I / 16)            // 96
+#define DN_KS (I / 16)
 #define GU_CH_W 8192              // per warp: 2 tiles x 8 kgroups x 32 lanes x 16 B
 #define GU_CH_S 2048              // per warp: 2 tiles x 8 kgroups x 8 g x 16 B
 #define GU_CH (GU_CH_W + GU_CH_S)
@@ -46,7 +51,7 @@ typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short
 #define DN_CH (DN_CH_W + DN_CH_S)
 #define OFF_GU 0
 #define OFF_DN (OFF_GU + 8 * GU_CH)          // 81920
-#define OFF_XB (OFF_DN + 8 * DN_CH)          // +30720
+#define OFF_XB (OFF_DN + DN_PAIRS * DN_CH)
 #define OFF_HB (OFF_XB + GU_KS * 32 * 8)     // +65536
 #define OFF_RED (OFF_HB + DN_KS * 32 * 8)    // +24576
 #define SMEM_BYTES (OFF_RED + 8 * 2 * 32 * 16)
@@ -219,7 +224,7 @@ static __device__ __forceinline__ void quant16(const float* v, float gs, u32& lo
 // ================= v3 layout (cluster 4, x by multicast bulk copy, M <= 6, 512 threads)
 #define SLOTS 6                              // token slots in the B fragments (lanes n*4 + q, n < 6)
 #define XR_STRIDE 8224                       // raw x row stride in SMEM (8 KB + 32 B: 2-way bank spread)
-#define V3_OFF_XB (OFF_DN + 8 * DN_CH)       // 112640: x B fragments [256 s][24 lanes] u64; h B fragments alias it
+#define V3_OFF_XB (OFF_DN + DN_PAIRS * DN_CH)  // x B fragments [256 s][24 lanes] u64, h B fragments alias it
 #define V3_OFF_XR (V3_OFF_XB + GU_KS * SLOTS * 32)   // 161792: raw x [6][XR_STRIDE]
 #define V3_OFF_RED (V3_OFF_XR + SLOTS * XR_STRIDE)    // 211136
 #define V3_SMEM (V3_OFF_RED + 8 * 2 * 32 * 16)        // 219328
@@ -253,9 +258,9 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
         bulk(base + OFF_GU + w * GU_CH, p.wgu + ((u64)b * 8 + w) * GU_CH, GU_CH, sa(&bars[w]));
       }
     }
-    for (int w = 0; w < 8; ++w) {
+    for (int w = 0; w < DN_PAIRS; ++w) {
       mbar_expect(sa(&bars[8 + w]), DN_CH);
-      bulk(base + OFF_DN + w * DN_CH, p.wdn + ((u64)b * 8 + w) * DN_CH, DN_CH, sa(&bars[8 + w]));
+      bulk(base + OFF_DN + w * DN_CH, p.wdn + ((u64)b * DN_PAIRS + w) * DN_CH, DN_CH, sa(&bars[8 + w]));
     }
   }
   const float gsx = __ldg(p.gs_x), gsh = __ldg(p.gs_h), agu = __ldg(p.alpha_gu), adn = __ldg(p.alpha_dn);
@@ -392,7 +397,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
       }
     }
   }
-  // ---------------- gather h: counter hint (1 thread), then lamport reads of the 96 x M entries
+  // ---------------- gather h: counter hint (1 thread), then lamport reads of the NGU x M entries
   {
     if (tid == 0) {
       const u32 want = s_tag * (u32)NGU; int sp = 0;
@@ -423,9 +428,9 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
   __syncthreads();
   TS(10);
   // ---------------- down: rows [32 b + 16 t0, +16); pair kw = k steps [12 kw, +12)
-  mbar_wait(sa(&bars[8 + kw]), 0);
-  TS(11);
-  {
+  if (kw < DN_PAIRS) {
+    mbar_wait(sa(&bars[8 + kw]), 0);
+    TS(11);
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
     const u32 cw = base + OFF_DN + kw * DN_CH;
     const int g = lane >> 2;
@@ -456,7 +461,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
     if (n < M) {
       float sum = ldsf(base + V3_OFF_RED + ((0 * 2 + t) * 32 + l) * 16 + i * 4);
 #pragma unroll
-      for (int w = 1; w < 8; ++w) sum += ldsf(base + V3_OFF_RED + ((w * 2 + t) * 32 + l) * 16 + i * 4);
+      for (int w = 1; w < DN_PAIRS; ++w) sum += ldsf(base + V3_OFF_RED + ((w * 2 + t) * 32 + l) * 16 + i * 4);
       p.out[(u64)n * H + b * 32 + t * 16 + row] = f2bf(sum * adn);
     }
   }
@@ -469,14 +474,19 @@ GU_CH, DN_CH = 10240, 3840
 
 
 @functools.lru_cache(maxsize=None)
-def _kernel(defs: tuple):
+def _kernel(defs: tuple, width: int = 1536):
     from sgl_nvidia_mega.common import jit
 
     major, minor = torch.cuda.get_device_capability()
+    if width not in (768, 1536) or "H147_TP16" in dict(defs):
+        raise ValueError("invalid H147 width or reserved build option")
+    if width == 768:
+        defs += (("H147_TP16", 1),)
     opts = ["-std=c++17"] + [f"-D{k}={v}" for k, v in defs]
     name = "h147_dense_mlp_v3_" + "_".join(f"{k}{v}" for k, v in defs)
     cubin = jit.compile_source(SOURCE, name, f"sm_{major}{minor}a", tuple(opts))
-    return jit.load(cubin, "h147_dense_mlp", (THREADS, 1, 1), SMEM_BYTES)
+    smem = SMEM_BYTES - (8 - width // 192) * DN_CH
+    return jit.load(cubin, "h147_dense_mlp", (THREADS, 1, 1), smem)
 
 
 class _Params(ctypes.Structure):
@@ -503,9 +513,10 @@ def _frag_words(R: torch.Tensor, S: torch.Tensor, nw: int, nkg: int):
 
 def prepare_weights(wg, wu, sg, su, wd, sd):
     """Rank-shard NVFP4 tensors (packed u8 rows, raw linear e4m3 scales as u8):
-    wg, wu [I, H/2], sg, su [I, H/16]; wd [H, I/2], sd [H, I/16]. Returns (wgu [96*8*GU_CH], wdn [128*8*DN_CH])."""
+    wg, wu [I, H/2], sg, su [I, H/16]; wd [H, I/2], sd [H, I/16]. Returns packed gate/up and down chunks."""
     Iw, Hh = wg.shape[0], wg.shape[1] * 2
-    assert (Iw, Hh) == (1536, 4096) and tuple(wd.shape) == (4096, 768)
+    assert Iw in (1536, 768) and Hh == 4096 and tuple(wd.shape) == (4096, Iw // 2)
+    assert wg.shape == wu.shape and sg.shape == su.shape == (Iw, 256) and sd.shape == (4096, Iw // 16)
     wg, wu, sg, su, wd, sd = (t.view(torch.uint8).contiguous() for t in (wg, wu, sg, su, wd, sd))
     ngu = Iw // 16
     R = torch.stack([wg.view(ngu, 16, Hh // 2), wu.view(ngu, 16, Hh // 2)], dim=1)   # c, t, 16, K/2
@@ -514,7 +525,7 @@ def prepare_weights(wg, wu, sg, su, wd, sd):
     assert gu.shape[-1] == GU_CH
     Rd = wd.view(128, 2, 16, Iw // 2)
     Sd = sd.view(128, 2, 16, Iw // 16)
-    dn = torch.stack([_frag_words(Rd[c], Sd[c], 8, 3) for c in range(128)])
+    dn = torch.stack([_frag_words(Rd[c], Sd[c], Iw // 192, 3) for c in range(128)])
     assert dn.shape[-1] == DN_CH
     return gu.reshape(-1).contiguous(), dn.reshape(-1).contiguous()
 
@@ -542,8 +553,9 @@ class _State:
 _STATES: dict = {}
 
 
-def state(device) -> _State:
-    k = torch.device(device).index
+def state(device, width: int = 1536) -> _State:
+    # Each launch increments the shared publication counter by width / 16.
+    k = (torch.device(device).index, width)
     st = _STATES.get(k)
     if st is None:
         st = _STATES[k] = _State(device)
@@ -558,9 +570,17 @@ class H147DenseMlp:
         f = lambda t: t.detach().to(torch.float32).reshape(1).contiguous()
         self.alpha_gu, self.alpha_dn, self.gs_x, self.gs_h = f(alpha_gu), f(alpha_dn), f(gs_x), f(gs_h)
         self.defs = tuple(sorted(dict(defs).items()))
-        self.st = state(wgu.device)
+        width = wgu.numel() // (8 * GU_CH) * 16
+        if (
+            width not in (768, 1536) or wgu.numel() != width // 16 * 8 * GU_CH
+            or wdn.numel() != NCTA * (width // 192) * DN_CH
+            or wgu.dtype != torch.uint8 or wdn.dtype != torch.uint8
+            or not wgu.is_contiguous() or not wdn.is_contiguous() or wdn.device != wgu.device
+        ):
+            raise ValueError("invalid H147 packed weights")
+        self.st = state(wgu.device, width)
         self.ts = None
-        self.kernel = _kernel(self.defs)
+        self.kernel = _kernel(self.defs, width)
 
     def __call__(self, x: torch.Tensor, out: Optional[torch.Tensor] = None, dbg: Optional[dict] = None):
         from sgl_nvidia_mega.common import jit

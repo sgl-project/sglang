@@ -15,6 +15,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.srt.environ import envs
+from sglang.srt.presets.glm53_flash import C1
 from sglang.srt.utils import is_xpu
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
@@ -67,7 +68,8 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
     packed = 0
     if arch.cuda is not None and not bf16_scores and mode == 1:
         opt = os.getenv("SGLANG_OPT_GLM5_TP4_PACKED_KPOOL", "0")
-        if opt in ("1", "2") and torch.cuda.get_device_capability() == (10, 3):
+        modes = ("1", "2", "3", "4", "5") if C1 else ("1", "2")
+        if opt in modes and torch.cuda.get_device_capability() == (10, 3):
             packed = int(opt)
     kernel = f"TopKKernel<{args}>"
     wrappers = [

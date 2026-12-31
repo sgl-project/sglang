@@ -645,7 +645,11 @@ __global__ void __launch_bounds__(kH53Threads) h53_b1_stage_meta_kernel(const __
 inline bool h53_use_b1(const H53Params& p) {
   const auto& v = p.v;
   const int rows = v[kMode] == 0 ? 1 : 6;
+#if SGLANG_GLM53_C1
+  return v[kB1Stage] == 1 && v[kMode] >= 0 && v[kMode] <= 2 && v[kBs] == 1 && v[kNb] == 1 &&
+#else
   return (v[kB1Stage] & 1) && v[kMode] >= 0 && v[kMode] <= 2 && v[kBs] == 1 && v[kNb] == 1 &&
+#endif
          v[kNextN] == rows && v[kRows] == rows && v[kTopk] == 2048 && v[kKpool] == 4 && v[kPps] == 64 &&
          v[kIps] == 64 && v[kSplitMain] == 256 && v[kSplitPool] == 256 && v[kNumSms] > 0 &&
          v[kNumSms] < kH53Threads && v[kKpMaxClosed] <= kH53Threads && v[kKpRptCols] > 0 &&
@@ -653,6 +657,7 @@ inline bool h53_use_b1(const H53Params& p) {
          v[kPageCtas] >= 1 && v[kPageCtas] <= 65536;
 }
 
+#if !SGLANG_GLM53_C1
 // One CTA per control role. Up to 24 requests x 6 rows fit in a
 // 256-thread CTA. All lanes, including inactive ones, enter the scan.
 SGL_DEVICE uint32_t h53_cta_prefix(uint32_t value, uint32_t* warps) {
@@ -837,6 +842,7 @@ inline bool h53_use_batch(const H53Params& p) {
          v[kPageCtas] >= 1 && v[kPageCtas] <= 65536;
 }
 
+#endif
 // Launch from a CPU int64 slot vector (H53Params, built in python/sglang/srt/speculative/h53_glue.py).
 // `anchor` is any tensor on the target GPU: it selects the device and its current stream.
 inline void h53_stage_meta(tvm::ffi::TensorView slots, tvm::ffi::TensorView anchor) {
@@ -861,6 +867,7 @@ inline void h53_stage_meta(tvm::ffi::TensorView slots, tvm::ffi::TensorView anch
     else launch(h53_b1_stage_meta_kernel<2>, p);
     return;
   }
+#if !SGLANG_GLM53_C1
   if (h53_use_batch(p)) {
     const dim3 dims(static_cast<uint32_t>(grid + 32), static_cast<uint32_t>(bs));
     auto launch = LaunchKernel(dims, kH53Threads, anchor.device());
@@ -869,6 +876,7 @@ inline void h53_stage_meta(tvm::ffi::TensorView slots, tvm::ffi::TensorView anch
     else launch(h53_batch_stage_meta_kernel<2, 1>, p);
     return;
   }
+#endif
   LaunchKernel(static_cast<uint32_t>(grid), kH53Threads, anchor.device())(h53_stage_meta_kernel, p);
 }
 

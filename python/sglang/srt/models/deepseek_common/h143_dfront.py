@@ -23,6 +23,8 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.presets.glm53_flash import C1, log_dispatch_once
+
 logger = logging.getLogger(__name__)
 
 ENABLED = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT", "0").strip() not in ("", "0")
@@ -30,7 +32,7 @@ _CFG = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT_CONFIG", "")  # "ncta_a
 
 
 # 1 = replace M1 as well, 2 = only process M2-M4. Keep M1 independent.
-_MMA = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_FRONT_MMA", "0")
+_MMA = "0" if C1 else os.environ.get("SGLANG_OPT_NEXTN_DRAFT_FRONT_MMA", "0")
 
 
 def _cfg():
@@ -195,6 +197,8 @@ def decide(decoder, hidden_states, forward_batch, prev_topk_indices) -> bool:
         return False
     if hidden_states.dim() != 2 or hidden_states.shape[1] != 4096 or hidden_states.dtype != torch.bfloat16:
         return False
+    if C1 and hidden_states.shape[0] != 1:
+        return False
     if not hidden_states.is_contiguous():
         return False
     if attn.should_run_indexer(prev_topk_indices):
@@ -282,6 +286,7 @@ def qprep(attn, latent, forward_batch, prev_topk_indices):
         m = latent.shape[0]
         buf, loc = _kv_target(attn, forward_batch, m)
         st.df.qprep(st.qout, buf, loc, st.qnope, st.kvn)
+        log_dispatch_once("h143_mma", __file__, rows=m)
         q_nope, q_pe = st.qnope[:m].split([256, 0], dim=-1)
         cache = latent[:, 1536:]
         k_pe = cache[:, 512:].unsqueeze(1)
@@ -292,6 +297,7 @@ def qprep(attn, latent, forward_batch, prev_topk_indices):
     st = attn._h143_state
     buf, loc = _kv_target(attn, forward_batch)
     st.df.qprep(st.qout, buf, loc, 512, qnope_out=st.qnope, kvn_out=st.kvn)
+    log_dispatch_once("h143_dfront", __file__, rows=1)
     nh = st.nh
     q = st.qnope.view(1, nh, 256)
     q_nope, q_pe = q.split([256, 0], dim=-1)

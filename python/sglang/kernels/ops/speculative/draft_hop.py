@@ -32,6 +32,8 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.presets.glm53_flash import C1, TP8_C1, TP16_C1, log_dispatch_once
+
 # H143: early PDL trigger in the hop (after its griddepcontrol.wait) at rows == 1, so the H143 DFRONT front launches
 # under the hop and preloads its weights. Only with DFRONT on (its kernels wait on the hop before any read).
 _H143_HOP_TRIG = (os.environ.get("SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT", "0") == "1"
@@ -524,10 +526,28 @@ class HopState:
         self.ctl = torch.zeros(64, dtype=torch.int32, device=eh_weight.device)
         assert AR_OFF + MAXR * HID * 4 <= plane.slot_bytes, plane.slot_bytes
         self.tp4_m1 = _TP4_M1 if tp4_shard else 0
+        self.table8 = None
+        self.table = None
         for mask in {0, self.tp4_m1}:
             _kernel(world, 0, mask)
             if _H143_HOP_TRIG:
                 _kernel(world, 1, mask)
+
+    def prepare_table(self, weight, emb, enorm, eps, vocab):
+        from sglang.kernels.ops.speculative.h98_table import ProjectedEmbeddings
+
+        assert self.tp4_m1 == 7 and self.world == 4
+        self.table = ProjectedEmbeddings(
+            SOURCE, weight, emb, enorm, eps, vocab, self.rank, _H143_HOP_TRIG,
+        )
+
+    def prepare_table8(self, weight, emb, enorm, eps, vocab):
+        from sglang.kernels.ops.speculative.h98_table8 import ProjectedEmbeddings
+
+        assert self.world == 8
+        self.table8 = ProjectedEmbeddings(
+            SOURCE, weight, emb, enorm, eps, vocab, self.rank, _H143_HOP_TRIG,
+        )
 
 
 def draft_hop(
@@ -583,8 +603,34 @@ def draft_hop(
     P.rank, P.rows, P.pstride, P.ostride = state.rank, rows, prev_hidden.stride(0), out.stride(0)
     P.eps, P.slot_bytes = float(eps), state.plane.slot_bytes
     trig = int(_H143_HOP_TRIG and h143_trig and rows == 1)  # draft decode only (the H143 DFRONT front follows)
+    if TP16_C1 and state.world == 16:
+        assert rows == 1 and ts is None
+        assert logits is None or (
+            logits.shape == (1, 9680) and logits.data_ptr() % 16 == 0
+            and vocab_size == state.vocab
+        )
+        state.launch(P, trig)
+        log_dispatch_once("h98_table16", __file__, tp=state.world, rows=rows)
+        return out
+    if (
+        TP8_C1 and state.table8 is not None and rows == 1 and ts is None
+        and (logits is None or (
+            logits.shape[1] == 19360 and logits.data_ptr() % 16 == 0
+            and vocab_size == state.table8.vocab
+        ))
+    ):
+        state.table8.launch(P, trig)
+        log_dispatch_once("h98_table8", __file__, tp=state.world, rows=rows)
+        return out
     mask = state.tp4_m1 if rows == 1 else 0
     if mask and logits is not None and (logits.shape[1] != 38720 or logits.data_ptr() % 16 or vocab_size <= 3 * 38720):
         mask = 0
+    if (
+        C1 and mask == 7 and state.table is not None and ts is None
+        and (logits is None or vocab_size == state.table.vocab)
+    ):
+        state.table.launch(P, trig)
+        log_dispatch_once("h98_table4", __file__, tp=state.world, rows=rows)
+        return out
     jit.launch(_kernel(state.world, trig, mask), (GRID + 1, 1, 1), [P], torch.cuda.current_stream().cuda_stream)
     return out

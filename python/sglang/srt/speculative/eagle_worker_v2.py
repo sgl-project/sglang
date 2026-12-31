@@ -1,5 +1,6 @@
 import contextlib
 import logging
+import os
 import time
 from typing import Callable, List, Optional
 
@@ -11,6 +12,7 @@ from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
     draft_topk1_postprocess_from_partials,
+    try_topk1_argmax_with_seed,
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.environ import envs
@@ -57,6 +59,7 @@ from sglang.srt.model_executor.runner import (
 )
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.platforms import current_platform
+from sglang.srt.presets.glm53_flash import C1, TP16_C1, log_dispatch_once
 from sglang.srt.runtime_context import (
     get_context,
     get_device,
@@ -156,6 +159,7 @@ _is_xpu = is_xpu()
 
 
 logger = logging.getLogger(__name__)
+_FUSE_DRAFT_DSA_SEED = C1 and os.environ.get("SGLANG_OPT_FUSE_DRAFT_DSA_SEED") == "1"
 
 
 def _select_spec_graph_runner_cls(
@@ -288,13 +292,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.init_token_map()
         self.init_lm_head()
         self.target_embed_and_head_shared = True
-        cache_mib = envs.SGLANG_OPT_TP4_DRAFT_L2_MIB.get()
-        warps = envs.SGLANG_OPT_TP4_DRAFT_PACK_WARPS.get()
+        tp16 = TP16_C1 and get_parallel().tp_group.world_size == 16
+        if tp16:
+            cache_mib = 0
+            warps = envs.SGLANG_OPT_TP16_DRAFT_PACK_WARPS.get()
+        else:
+            cache_mib = envs.SGLANG_OPT_TP4_DRAFT_L2_MIB.get()
+            warps = envs.SGLANG_OPT_TP4_DRAFT_PACK_WARPS.get()
         if (
             (warps or cache_mib)
             and self.draft_argmax_exchange
             and get_parallel().pp_group.world_size == 1
-            and get_parallel().tp_group.world_size == 4
+            and (tp16 or get_parallel().tp_group.world_size == 4)
         ):
             from sglang.srt.kernel_plugins.nvidia.glm5_next_binding import (
                 bind_tp4_draft_head,
@@ -306,6 +315,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 get_parallel().tp_group,
                 cache_mib,
                 warps,
+            )
+        if tp16:
+            lp = getattr(self.draft_runner.model, "logits_processor", None)
+            log_dispatch_once(
+                "draft_head", __file__, tp=16, warps=warps,
+                packed=getattr(lp, "_tp4_draft_packed", None) is not None,
+                exchange=self.draft_argmax_exchange,
             )
 
     def alloc_memory_pool(
@@ -1664,12 +1680,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Fancy indexing returns a fresh tensor (detached from the buffer).
             # H77: index_select along dim 0 is the same gather (same rows, a fresh
             # tensor) in one small-index launch.
-            dsa_seed_topk_indices = (
-                dsa_extend_topk_capture.index_select(0, select_index)
-                if envs.SGLANG_OPT_DSA_SEED_ROWS_INDEX_SELECT.get()
-                and select_index.dim() == 1
-                else dsa_extend_topk_capture[select_index]
-            )
+            def gather_seed():
+                return (
+                    dsa_extend_topk_capture.index_select(0, select_index)
+                    if envs.SGLANG_OPT_DSA_SEED_ROWS_INDEX_SELECT.get()
+                    and select_index.dim() == 1
+                    else dsa_extend_topk_capture[select_index]
+                )
+
+            if not _FUSE_DRAFT_DSA_SEED or draft_logits_output.next_token_argmax_partials is None:
+                dsa_seed_topk_indices = gather_seed()
 
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
@@ -1689,7 +1709,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The always-present strategy returns captured top-1 or invokes this
         # unchanged selected-row stock sampler.
         def stock_extend_tokens():
+            nonlocal dsa_seed_topk_indices
             if draft_logits_output.next_token_argmax_partials is not None:
+                if _FUSE_DRAFT_DSA_SEED and self.seed_dsa_topk_from_draft_extend:
+                    pair = try_topk1_argmax_with_seed(
+                        draft_logits_output.next_token_argmax_partials,
+                        dsa_extend_topk_capture,
+                        select_index,
+                        self.speculative_num_draft_tokens,
+                    )
+                    if pair is not None:
+                        ret_topk_p, ret_topk_index, dsa_seed_topk_indices = pair
+                        return None, ret_topk_p, ret_topk_index
                 # Same order as the torch.argmax below: NaN first, lowest index on ties.
                 ret_topk_p, ret_topk_index = draft_topk1_argmax_from_partials(
                     draft_logits_output.next_token_argmax_partials
@@ -1754,6 +1785,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if get_spec().speculative_use_rejection_sampling:
             next_draft_input.draft_probs = ret_draft_probs
         if self.seed_dsa_topk_from_draft_extend:
+            if dsa_seed_topk_indices is None:
+                # Captured extension or an unsupported layout used the stock output.
+                dsa_seed_topk_indices = gather_seed()
             next_draft_input.dsa_topk_indices = dsa_seed_topk_indices
         next_draft_input.cuda_graph_compatible = not (
             self.seed_dsa_topk_from_draft_extend and dsa_seed_topk_indices is None

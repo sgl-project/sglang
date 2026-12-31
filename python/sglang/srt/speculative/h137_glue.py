@@ -21,6 +21,8 @@ import traceback
 import torch
 from typing import Optional
 
+from sglang.srt.presets.glm53_flash import C1
+
 logger = logging.getLogger(__name__)
 
 
@@ -624,6 +626,9 @@ def try_pd_stage(static, live, folds, pending, int_dsts, int_values) -> bool:
     Return False before dispatch for unsupported cases. The caller still owns
     all deferred inputs and the single optional simulated-length draw.
     """
+    if C1:
+        return False
+
     from sglang.srt.speculative import h44_glue, h79_glue
 
     if CHECK or h44_glue.CHECK or h79_glue.CHECK or len(static) != len(live) or len(folds) > 2:

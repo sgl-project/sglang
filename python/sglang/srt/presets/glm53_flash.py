@@ -17,6 +17,66 @@ import os
 
 PRESET_ENV = "SGLANG_GLM53_FLASH_PRESET"
 
+# A preset supplies defaults for switches. It does not identify the kernel
+# implementation: TP16 reuses the TP8 preset, and C61 decode runs on TP4.
+# Bind the implementation once before any module imports or JIT compilation.
+PROFILE_ENV = "SGLANG_GLM53_FLASH_PROFILE"
+_SELECTED = os.environ.get(PROFILE_ENV)
+PROFILE = "c61" if _SELECTED is None else _SELECTED
+_TOPOLOGIES = {
+    "tp4-c1": {("null", 4): "gb300-tp4-c1"},
+    "tp8-c1": {("null", 8): "gb300-tp8-c1"},
+    "tp16-c1": {("null", 16): "gb300-tp8-c1"},
+    "c61": {("prefill", 2): "", ("decode", 4): "gb300-tp4-c48"},
+}
+if PROFILE not in _TOPOLOGIES:
+    raise ValueError(f"Invalid {PROFILE_ENV}={PROFILE!r}, expected one of {sorted(_TOPOLOGIES)}")
+
+TP4_C1 = PROFILE == "tp4-c1"
+TP8_C1 = PROFILE == "tp8-c1"
+TP16_C1 = PROFILE == "tp16-c1"
+C1 = PROFILE != "c61"
+TP_C1 = {"c61": 0, "tp4-c1": 4, "tp8-c1": 8, "tp16-c1": 16}[PROFILE]
+_DISPATCH_EVENTS = set()
+
+
+def log_dispatch_once(event, file, **details):
+    """Report CPU-side selection or launch once during warmup, without a device sync."""
+    if _SELECTED is None or event in _DISPATCH_EVENTS:
+        return
+    _DISPATCH_EVENTS.add(event)
+    fields = " ".join(f"{key}={value}" for key, value in details.items())
+    print(
+        f"[agentx-sgl] event={event} profile={PROFILE} pid={os.getpid()} file={file} {fields}",
+        flush=True,
+    )
+
+
+def validate_topology(tp_size, role, *, rank=None):
+    """Check resolved server settings, including the worker's actual parallel context."""
+    if os.environ.get(PROFILE_ENV) != _SELECTED:
+        raise ValueError(f"{PROFILE_ENV} changed after import. Launch a fresh worker.")
+    if _SELECTED is None:
+        return  # Ordinary SGLang launch, preserve the existing default tree.
+    preset = RESOLVED[0] if RESOLVED else ""
+    if (
+        preset != os.environ.get(PRESET_ENV, "").strip()
+        or _TOPOLOGIES[PROFILE].get((role, tp_size)) != preset
+    ):
+        raise ValueError(
+            f"{PROFILE_ENV}={PROFILE} is incompatible with tp={tp_size} "
+            f"role={role} {PRESET_ENV}={preset!r}. Expected {_TOPOLOGIES[PROFILE]}"
+        )
+    log_dispatch_once(
+        "topology" if rank is None else "worker",
+        __file__,
+        tp=tp_size,
+        role=role,
+        preset=preset or "none",
+        rank=rank,
+    )
+
+
 # Shared by all five presets.
 _COMMON = {
     "SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH": "1",

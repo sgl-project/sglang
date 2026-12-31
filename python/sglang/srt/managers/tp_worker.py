@@ -61,6 +61,7 @@ from sglang.srt.model_executor.graph_memory_usage import (
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_exec,
     get_model,
     get_parallel,
@@ -336,6 +337,14 @@ class TpModelWorker(BaseTpWorker):
 
         self._init_model_config()
         self._init_model_runner()
+
+        if not is_draft_worker:
+            from sglang.srt.presets.glm53_flash import validate_topology
+
+            parallel = get_parallel()
+            validate_topology(
+                parallel.tp_size, get_disagg().disaggregation_mode, rank=parallel.tp_rank
+            )
 
         if is_multi_layer_eagle:
             self._init_multi_layer_eagle_model_runners()

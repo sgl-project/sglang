@@ -22,6 +22,7 @@ from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
+from sglang.srt.presets.glm53_flash import C1
 from sglang.srt.eplb.expert_distribution import (
     get_global_expert_distribution_recorder,
 )
@@ -2157,7 +2158,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
             if _h146.ENABLED:
                 _h146.prepare_model(self)
-            if os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_PAIR", "0") == "1":
+            if C1:
+                if mode := os.environ.get("SGLANG_OPT_DSA_TP4_QA6"):
+                    from sglang.srt.models.deepseek_common import qa6
+                    qa6.prepare_model(self, mode)
+            elif os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_PAIR", "0") == "1":
                 from sglang.srt.models.deepseek_common import glm_batch_norm
                 glm_batch_norm.prepare_model(self)
 
@@ -2176,7 +2181,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
             if _h146.ENABLED:
                 _h146.prepare_model(self)
-            if os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_PAIR", "0") == "1":
+            if C1:
+                if mode := os.environ.get("SGLANG_OPT_DSA_TP4_QA6"):
+                    from sglang.srt.models.deepseek_common import qa6
+                    qa6.prepare_model(self, mode)
+            elif os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_PAIR", "0") == "1":
                 from sglang.srt.models.deepseek_common import glm_batch_norm
                 glm_batch_norm.prepare_model(self)
 

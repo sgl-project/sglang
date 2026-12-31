@@ -291,8 +291,10 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
 
 def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
+    from sglang.srt.presets.glm53_flash import validate_topology
 
     cfg = resolving_view(server_args)
+    validate_topology(cfg.tp_size, cfg.disaggregation_mode)
 
     # Check parallel size constraints (offset joiners run per-cohort tp_size).
     if not ep_offset_joiner_of(cfg):

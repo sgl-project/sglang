@@ -46,6 +46,7 @@ from sglang.kernels.ops.speculative.topk1 import (
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.environ import envs
+from sglang.srt.presets.glm53_flash import C1, TP4_C1, TP8_C1, log_dispatch_once
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
 from sglang.srt.layers.dp_attention import (
@@ -633,6 +634,7 @@ class LogitsProcessor(nn.Module):
         # Opted in only on speculative draft processors; see _draft_argmax_requested.
         self.draft_argmax_exchange = False
         self._tp4_draft_top1 = None
+        self._tp8_draft_top1 = None
         self._tp4_draft_policy = None
         self._tp4_draft_packed = None
         # (group name, rows, partials width) -> all-reduce method or None.
@@ -759,6 +761,26 @@ class LogitsProcessor(nn.Module):
             self._tp4_draft_top1 = build_tp4_draft_top1(
                 self.config, get_parallel().tp_group, splits
             )
+        splits8 = envs.SGLANG_OPT_TP8_DRAFT_TOP1.get() if TP8_C1 else 0
+        if (
+            splits8
+            and self.can_exchange_argmax
+            and not self.can_exchange_argmax_dp
+            and get_parallel().tp_group.world_size == 8
+            and get_parallel().pp_group.world_size == 1
+            and get_exec().kernel.enable_nvidia_megakernel
+            and envs.SGLANG_SPEC_DRAFT_TOPK1_SINK.get()
+            and getattr(self.config, "model_type", "") == "glm5_next_text"
+            and self.config.vocab_size == 154880
+            and getattr(self.config, "hidden_size", None) == 4096
+            and torch.cuda.get_device_capability() == (10, 3)
+        ):
+            from sgl_nvidia_mega.glm5_next.sm103.draft.tp8_top1 import DraftTop1Eight
+
+            group = get_parallel().tp_group
+            self._tp8_draft_top1 = DraftTop1Eight(group.device_group, splits=splits8)
+            if self._tp8_draft_top1.rank != group.rank_in_group:
+                raise RuntimeError("TP8 draft selector rank order mismatch")
         return self.draft_argmax_exchange
 
     def _draft_argmax_requested(self) -> bool:
@@ -1405,7 +1427,12 @@ class LogitsProcessor(nn.Module):
                 logits = self._tp_lm_head_all_to_all(logits)
                 used_tp_lm_head_all_to_all = True
             else:
-                logits = self._logits_gatherer(logits)
+                if triton_symm_mem_ag._TP8_VERIFY_BLOCKS:
+                    logits = self._logits_gatherer(
+                        logits, target_verify=logits_metadata.forward_mode.is_target_verify()
+                    )
+                else:
+                    logits = self._logits_gatherer(logits)
             _trace_e2e_logits(
                 "tp_logits_gather_returned", logits_shape=tuple(logits.shape)
             )
@@ -1613,8 +1640,12 @@ class LogitsProcessor(nn.Module):
         cache = self._tp4_draft_policy
         eligible = (
             (packed is not None or cache is not None)
-            and 1 <= num_rows <= (packed.max_rows if packed is not None else 1)
-            and hidden_states.shape == (num_rows, 4096)
+            and (
+                hidden_states.shape == (1, 4096)
+                if C1
+                else 1 <= num_rows <= (packed.max_rows if packed is not None else 1)
+                and hidden_states.shape == (num_rows, 4096)
+            )
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
             and hidden_states.data_ptr() % 4 == 0
@@ -1629,7 +1660,11 @@ class LogitsProcessor(nn.Module):
                 logits = self._compute_lm_head(hidden_states, lm_head)
         if eligible and cache is not None and torch.cuda.is_current_stream_capturing():
             weight = packed.weight if packed is not None else lm_head.weight
-            cache.attach(torch.cuda.current_stream(weight.device).cuda_stream, weight)
+            stream = torch.cuda.current_stream(weight.device).cuda_stream
+            if TP4_C1:
+                cache.attach(stream, weight, sink=None if extend else sink)
+            else:
+                cache.attach(stream, weight)
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
         assert logits.shape == (num_rows, local_width), logits.shape
@@ -1638,18 +1673,60 @@ class LogitsProcessor(nn.Module):
 
             if h98_hop.try_park(logits):
                 return h98_hop.DEFERRED
+        top8 = self._tp8_draft_top1 if TP8_C1 else None
+        if (
+            top8 is not None
+            and logits.shape == (1, 19360)
+            and logits.dtype == torch.bfloat16
+            and logits.is_contiguous()
+        ):
+            if extend and sink is None:
+                candidate = partials[:, :4]
+                top8.run_extend(logits, candidate)
+                log_dispatch_once("tp8_draft_extend", __file__, splits=top8.splits)
+                self._log_argmax_exchange_once(
+                    group=group, outcome="fused TP8 draft-extend argmax"
+                )
+                return candidate
+            if (
+                sink is not None
+                and sink.positions.dtype == torch.int64
+                and sink.draft_tokens.dtype == torch.int64
+            ):
+                top8.run(
+                    logits,
+                    sink.topk_p,
+                    sink.topk_index,
+                    sink.positions,
+                    sink.draft_tokens,
+                    sink.column,
+                )
+                sink.filled = True
+                log_dispatch_once("tp8_draft_top1", __file__, splits=top8.splits)
+                self._log_argmax_exchange_once(
+                    group=group, outcome=f"fused TP8 top-1 sink ({top8.splits} CTAs)"
+                )
+                return None
         if (
             extend
             and self._tp4_draft_top1 is not None
             and sink is None
-            and 1 <= num_rows <= self._tp4_draft_top1.max_rows
-            and logits.shape == (num_rows, 38720)
+            and (
+                logits.shape == (1, 38720)
+                if C1
+                else 1 <= num_rows <= self._tp4_draft_top1.max_rows
+                and logits.shape == (num_rows, 38720)
+            )
             and logits.dtype == torch.bfloat16
             and logits.is_contiguous()
         ):
-            # The extend kernel emits packed [rows, 4] candidates.
-            candidate = partials.view(-1)[: 4 * num_rows].view(num_rows, 4)
+            candidate = (
+                partials[:, :4]
+                if C1
+                else partials.view(-1)[: 4 * num_rows].view(num_rows, 4)
+            )
             self._tp4_draft_top1.run_extend(logits, candidate)
+            log_dispatch_once("tp4_draft_extend", __file__, splits=self._tp4_draft_top1.splits)
             self._log_argmax_exchange_once(
                 group=group, outcome="fused TP4 draft-extend argmax"
             )
@@ -1657,14 +1734,17 @@ class LogitsProcessor(nn.Module):
         if (
             self._tp4_draft_top1 is not None
             and sink is not None
-            and 1 <= num_rows <= self._tp4_draft_top1.max_rows
-            and logits.shape == (num_rows, 38720)
+            and (
+                logits.shape == (1, 38720)
+                if C1
+                else 1 <= num_rows <= self._tp4_draft_top1.max_rows
+                and logits.shape == (num_rows, 38720)
+            )
             and logits.dtype == torch.bfloat16
             and logits.is_contiguous()
             and sink.positions.dtype == torch.int64
             and sink.draft_tokens.dtype == torch.int64
-            and sink.draft_tokens.stride(1) == 1
-            and sink.positions.is_contiguous()
+            and (C1 or (sink.draft_tokens.stride(1) == 1 and sink.positions.is_contiguous()))
         ):
             self._tp4_draft_top1.run(
                 logits,
@@ -1675,6 +1755,7 @@ class LogitsProcessor(nn.Module):
                 sink.column,
             )
             sink.filled = True
+            log_dispatch_once("tp4_draft_top1", __file__, splits=self._tp4_draft_top1.splits)
             self._log_argmax_exchange_once(
                 group=group,
                 outcome=f"fused TP4 top-1 sink ({self._tp4_draft_top1.splits} CTAs)",

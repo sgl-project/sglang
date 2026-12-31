@@ -1623,11 +1623,53 @@ struct TopKCluster : TopKRadixBase<11> {
     }
   }
 
+#if SGLANG_GLM53_C1
+  // Resolve a short threshold bin with register comparisons and a single
+  // REDUX per candidate. A warp owns M targets, one per 32-entry panel.
+  // Values are ordered by score, then by index in the staged tie buffer.
+  // Equal scores may choose arbitrary indices in exact mode. A padded -inf
+  // always loses to a valid -inf because the padded index is higher.
+  template <uint32_t M>
+  SGL_DEVICE static void rank_ties(
+      const TopKProblem& problem, const TieValue* ties, uint32_t base, uint32_t n, uint32_t remain) {
+    static_assert(kNumWarps == kWarpSize && (M == 4 || M == 8));
+    const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    float other[M];
+#pragma unroll
+    for (uint32_t j = 0; j < M; ++j) {
+      const uint32_t idx = 32 * j + lane;
+      other[j] = idx < n ? ties[idx].value : -infinity_value();
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < M; ++i) {
+      const uint32_t dst = 32 * i + warp;
+      if (dst < n) {
+        const auto mine = ties[dst];
+        uint32_t count = 0;
+#pragma unroll
+        for (uint32_t j = 0; j < M; ++j) {
+          if (j < i) count += other[j] >= mine.value;
+          if (j > i) count += other[j] > mine.value;
+          if (j == i) count += other[j] > mine.value || (other[j] == mine.value && lane < warp);
+        }
+        const auto rank = __reduce_add_sync(0xffffffffu, count);
+        if (lane == 0 && rank < remain) problem.emit(base + rank, mine.idx);
+      }
+    }
+  }
+
+  /// Selects the top-k of `problem` across the cluster, cold rows included; `init` runs first.
+  /// kInlineCold: inline the cold path instead of calling it. A call makes ptxas keep per-item
+  /// state on the stack in a 32-register kernel (the persistent pool); inlining it slows the
+  /// small-batch kernel, which also holds the one-block paths.
+  template <bool kUsePDL, bool kInlineCold = false, bool kRetain = false, uint32_t kPairs = 0>
+#else
   /// Selects the top-k of `problem` across the cluster, cold rows included; `init` runs first.
   /// kInlineCold: inline the cold path instead of calling it. A call makes ptxas keep per-item
   /// state on the stack in a 32-register kernel (the persistent pool); inlining it slows the
   /// small-batch kernel, which also holds the one-block paths.
   template <bool kUsePDL, bool kInlineCold = false>
+#endif
   SGL_DEVICE static void forward(TopKProblem problem, void* _smem) {
     const auto tx = threadIdx.x;
     const auto smem = static_cast<Smem*>(_smem);
@@ -1654,7 +1696,31 @@ struct TopKCluster : TopKRadixBase<11> {
     pad_tail(problem, smem);
     // Phase 1: histogram over this rank's interleaved chunks.
     // Bin -0.0 as +0.0 (x + 0 under round-to-nearest), as fp32 compares see it.
+#if SGLANG_GLM53_C1
+    // Keep up to two vectors in registers across the threshold exchange on
+    // C16. The remaining scores use the original streamed traversal.
+    const auto start = scan_start();
+    const auto vectors = div_ceil(problem.seq_len, kVecSize);
+    vec_t v0, v1;
+    if constexpr (kRetain) {
+      if (start < vectors) load_scores(v0, problem.in, start);
+      if (start + kScanStride < vectors) load_scores(v1, problem.in, start + kScanStride);
+    }
+    const auto visit = [&](auto fn) {
+      constexpr uint32_t skip = kRetain ? kScanStride * 2 : 0;
+      if constexpr (kRetain) {
+        if (start < vectors) fn(v0, start * kVecSize);
+        if (start + kScanStride < vectors) fn(v1, (start + kScanStride) * kVecSize);
+      }
+      if (vectors > skip) {
+        for_each_vec(problem.in + skip * kVecSize, vectors - skip,
+                     [&](const vec_t& v, uint32_t base) { fn(v, base + skip * kVecSize); });
+      }
+    };
+    visit([&](const vec_t& v, uint32_t) {
+#else
     for_each_vec(problem.in, div_ceil(problem.seq_len, kVecSize), [&](const vec_t& v, uint32_t) {
+#endif
       const auto [b0, b1] = coarse_bins2(v[0], v[1]);
       const auto [b2, b3] = coarse_bins2(v[2], v[3]);
       atomicAdd(&smem->histogram[b0], 1);
@@ -1689,6 +1755,20 @@ struct TopKCluster : TopKRadixBase<11> {
       }
     }
 
+#if SGLANG_GLM53_C1
+    const auto collect = [&](auto fn) {
+      if constexpr (kRetain) {
+        visit([&](const vec_t& v, uint32_t base) {
+          if (fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])) < v_lo) return;
+#pragma unroll
+          for (uint32_t j = 0; j < kVecSize; ++j) fn(v[j], base + j);
+        });
+      } else {
+        collect_scan(problem, v_lo, fn);
+      }
+    };
+
+#endif
     // Phase 3: collect. Above -> output at base_gt; ties -> rank 0's tie buffer at base_eq.
     // The collected counts equal the histogram's (bin_bounds), except that a NaN
     // score is counted but never collected, so no store needs a bound; mode 0 only
@@ -1699,7 +1779,11 @@ struct TopKCluster : TopKRadixBase<11> {
       if (tx == 0) {
         ptx::mbar_arrive_expect_tx(ptx::to_shared(&smem->mbar_ties), (tie_total - tie_cap) * sizeof(TieValue));
       }
+#if SGLANG_GLM53_C1
+      collect([&](float val, uint32_t idx) {
+#else
       collect_scan(problem, v_lo, [&](float val, uint32_t idx) {
+#endif
         if (val >= v_hi) {
           const auto pos = atomicAdd(&smem->count_gt, 1);
           problem.emit(pos, idx);
@@ -1715,7 +1799,11 @@ struct TopKCluster : TopKRadixBase<11> {
       const uint32_t tie_bar = broadcast(ptx::map_rank(ptx::to_shared(&smem->mbar_ties), 0));
       auto out = problem;
       out.out += base_gt;
+#if SGLANG_GLM53_C1
+      collect([&](float val, uint32_t idx) {
+#else
       collect_scan(problem, v_lo, [&](float val, uint32_t idx) {
+#endif
         if (val >= v_hi) {
           const auto pos = atomicAdd(&smem->count_gt, 1);
           out.emit(pos, idx);
@@ -1759,6 +1847,16 @@ struct TopKCluster : TopKRadixBase<11> {
       const auto remain_topk = above_total < topk ? topk - above_total : 0;
       // Slots to fill: every tie, or every remaining slot when the ties fit (holes only with NaN).
       const auto tie_slots = tie_total <= remain_topk ? remain_topk : tie_total;
+#if SGLANG_GLM53_C1
+      if constexpr (kPairs > 0 && kExactness == Exactness::EXACT) {
+        if (tie_total > kWarpSize && tie_total <= kPairs * 32 && tie_total > remain_topk) {
+          if (tx < kWarpSize) ptx::mbar_wait_shared(ptx::to_shared(&smem->mbar_ties));
+          __syncthreads();
+          if (tx == 0) ptx::mbar_skip_phase(ptx::to_shared(&smem->mbar_ties));
+          return rank_ties<kPairs>(problem, smem->tie_values, above_total, tie_total, remain_topk);
+        }
+      }
+#endif
       const bool by_target = tie_total <= kWarpSize && tie_total > remain_topk;
       const uint32_t tie_warps = max(by_target ? tie_total : (tie_slots + kWarpSize - 1) / kWarpSize, 1u);
       if (tx >= min(tie_warps, kNumWarps) * kWarpSize) return;

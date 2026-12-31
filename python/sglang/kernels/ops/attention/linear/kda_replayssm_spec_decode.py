@@ -38,6 +38,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.memory.small_copy import h88_pdl_kwargs
 from sglang.srt.environ import envs
+from sglang.srt.presets.glm53_flash import C1, TP8_C1, TP16_C1, log_dispatch_once
 
 # Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
@@ -60,7 +61,7 @@ def _copy_kda_conv_tile(
     if (step >= 0) & (step < NUM_STEPS) & (slot >= 0) & (slot < NUM_SLOTS):
         dst_tile = dst + slot * stride_slot
         src_tile = src + step * stride_step
-        # Each of 16 programs owns 1152 contiguous elements in a [3, 6144] row.
+        # Each head owns 1152 contiguous elements of a [3, 384 * HV] row.
         first = tl.arange(0, 1024)
         tail = 1024 + tl.arange(0, 128)
         tl.store(dst_tile + first, tl.load(src_tile + first))
@@ -117,6 +118,7 @@ def kda_replayssm_exact_fold_kernel(
     CONV_SLOTS: tl.constexpr = 0,
     CONV_STEPS: tl.constexpr = 0,
     H88_PDL: tl.constexpr = False,
+    SINGLE_CONV: tl.constexpr = False,
 ):
     if H88_PDL:
         # H88 PDL: wait first (every global access below follows the predecessor grid), then let
@@ -133,23 +135,25 @@ def kda_replayssm_exact_fold_kernel(
     i_layer = (i_hvl // HV).to(tl.int64)
     i_hv = i_hvl % HV
     if CONV_STEPS > 0:
-        tl.static_assert(HV == 16)
-        # One extra CTA per head. Scratch is indexed by the batch position,
-        # independently of the state slot and request ring. Keep conv rollback
-        # independent of the SSM fold's early exits, even on padding rows.
+        tl.static_assert((HV == 16) or (SINGLE_CONV and ((HV == 8) or (HV == 4))))
+        # One extra CTA per head. C1 uses scratch row zero and direct index
+        # pointers. C61 uses the batch position independent of the state slot.
         if i_v == tl.cdiv(V, BV):
             dst = conv_dst + i_layer * stride_conv_dst_layer + i_hv * 1152
-            src = (
-                conv_src
-                + i_layer * stride_conv_src_layer
-                + i_n.to(tl.int64) * stride_conv_src_row
-                + i_hv * 1152
-            )
+            if SINGLE_CONV:
+                src = conv_src + i_layer * stride_conv_src_layer + i_hv * 1152
+            else:
+                src = (
+                    conv_src
+                    + i_layer * stride_conv_src_layer
+                    + i_n.to(tl.int64) * stride_conv_src_row
+                    + i_hv * 1152
+                )
             _copy_kda_conv_tile(
                 dst,
                 src,
-                ssm_state_indices + i_n * stride_indices,
-                conv_last_steps + i_n * stride_conv_last,
+                ssm_state_indices if SINGLE_CONV else ssm_state_indices + i_n * stride_indices,
+                conv_last_steps if SINGLE_CONV else conv_last_steps + i_n * stride_conv_last,
                 stride_conv_dst_slot,
                 stride_conv_src_step,
                 CONV_SLOTS,
@@ -160,8 +164,8 @@ def kda_replayssm_exact_fold_kernel(
                 _copy_kda_conv_tile(
                     dst,
                     src,
-                    mamba_track_indices + i_n * stride_track,
-                    mamba_steps_to_track + i_n * stride_steps,
+                    mamba_track_indices if SINGLE_CONV else mamba_track_indices + i_n * stride_track,
+                    mamba_steps_to_track if SINGLE_CONV else mamba_steps_to_track + i_n * stride_steps,
                     stride_conv_dst_slot,
                     stride_conv_src_step,
                     CONV_SLOTS,
@@ -428,6 +432,7 @@ def commit_kda_replayssm_spec_all_layers(
             stride_conv_last=last_steps.stride(0) if B > 1 else 0,
             CONV_SLOTS=dst.shape[1],
             CONV_STEPS=src.shape[2],
+            SINGLE_CONV=C1,
         )
     grid = (triton.cdiv(V, BV) + int(_conv_commit is not None), B, HV * num_layers)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
@@ -483,9 +488,11 @@ def commit_kda_replayssm_spec_all_layers(
         **conv_args,
         **h88_pdl_kwargs(),
     )
+    if _conv_commit is not None:
+        log_dispatch_once("kda_conv_commit", __file__, batch=B, heads=HV, single=C1)
 
 
-def _tp4_conv_commit(
+def _glm_conv_commit(
     state, slots, last_steps, track_slots, track_steps, src_indices_raw
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Dense positional KDA scratch. Preserve the optional CUDA fold."""
@@ -495,23 +502,28 @@ def _tp4_conv_commit(
         or src_indices_raw is not None
         or last_steps is None
         or slots.ndim != 1
-        or not 1 <= slots.numel() <= envs.SGLANG_OPT_KDA_CONV_COMMIT_MAX_BATCH.get()
+        or not 1 <= slots.numel() <= (1 if C1 else envs.SGLANG_OPT_KDA_CONV_COMMIT_MAX_BATCH.get())
         or len(state.conv) != 1
         or len(state.intermediate_conv_window) != 1
     ):
         return None
     h = state.temporal
     dst, src = state.conv[0], state.intermediate_conv_window[0]
+    allowed_heads = (16, 8, 4) if TP8_C1 or TP16_C1 else (16,)
+    if h.ndim != 5 or h.shape[2] not in allowed_heads:
+        return None
+    heads = h.shape[2]
+    channels = heads * 3 * 128  # Q, K and V per local head.
     if not (
         h.is_cuda
         and h.dtype == torch.float32
-        and h.shape[2:] == (16, 128, 128)
-        and state.replayssm_rawk.shape[2] == 16
+        and h.shape[3:] == (128, 128)
+        and state.replayssm_rawk.shape[2] == heads
         and src.device == dst.device == h.device
         and src.dtype == dst.dtype == torch.bfloat16
         and src.shape[0] == dst.shape[0] == h.shape[0]
-        and src.shape[3:] == dst.shape[2:] == (3, 6144)
-        and src.stride()[-2:] == dst.stride()[-2:] == (6144, 1)
+        and src.shape[3:] == dst.shape[2:] == (3, channels)
+        and src.stride()[-2:] == dst.stride()[-2:] == (channels, 1)
         and src.shape[1] >= slots.numel()
         and src.shape[2] > 0
         and torch.cuda.get_device_capability(h.device) == (10, 3)
@@ -586,7 +598,7 @@ def commit_kda_replayssm_after_verify(
                 check_freed_slots=True,
             )
     else:
-        conv_commit = _tp4_conv_commit(
+        conv_commit = _glm_conv_commit(
             spec_state,
             state_batch_indices,
             last_correct_step_indices,

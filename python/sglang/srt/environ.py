@@ -1936,6 +1936,11 @@ class Envs:
     # Optional GB300 draft head. Both zero leaves projection and caching unchanged.
     SGLANG_OPT_TP4_DRAFT_PACK_WARPS = EnvInt(0)
     SGLANG_OPT_TP4_DRAFT_L2_MIB = EnvInt(0)
+    # Profile-specific draft paths. Keep inactive switches off and guard their
+    # consumers by the selected implementation, including TP4 C1 vs C61.
+    SGLANG_OPT_TP4_DRAFT_L2_RELEASE = EnvBool(False)
+    SGLANG_OPT_TP8_DRAFT_TOP1 = EnvInt(0)
+    SGLANG_OPT_TP16_DRAFT_PACK_WARPS = EnvInt(0)
     SGLANG_SPEC_DRAFT_INPUT_NO_COPY = EnvBool(False)
     # H77 (port of #56648 + #53004 onto the base's argmax exchange): the draft-extend
     # CUDA graph runs under draft_argmax_only (vocab-shard partials + one-shot AR

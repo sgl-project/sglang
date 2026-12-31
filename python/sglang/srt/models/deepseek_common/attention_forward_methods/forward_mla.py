@@ -15,6 +15,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     per_token_group_quant_mla_deep_gemm_masked_fp8,
 )
 from sglang.srt.environ import envs
+from sglang.srt.presets.glm53_flash import C1, log_dispatch_once
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsa.utils import is_graph_dsa_split_op_surface
 from sglang.srt.layers.attention.dsa_backend import (
@@ -583,26 +584,36 @@ class DeepseekMLAForwardMixin:
             h89_kvn_ev = None
             h89_qn_ev = None
             if (
-                getattr(self, "_tp4_batch_pair", False)
+                (
+                    getattr(self, "_qa6_state", None) is not None
+                    if C1 else getattr(self, "_tp4_batch_pair", False)
+                )
                 and self.alt_stream is not None
                 and get_is_capture_mode()
                 and forward_batch.forward_mode.is_target_verify()
                 and not _h89_iq.norm_enabled()
                 and qa_input.ndim == 2
-                and qa_input.shape[0] in (6, 12, 18, 24, 30)
+                and qa_input.shape[0] in ((6,) if C1 else (6, 12, 18, 24, 30))
                 and qa_input.shape[1] == 2048
                 and qa_input.dtype == torch.bfloat16
                 and qa_input.is_contiguous()
                 and qa_input.device == self.q_a_layernorm.weight.device
                 and qa_input.data_ptr() % 16 == 0
             ):
-                from sglang.srt.models.deepseek_common import glm_batch_norm
-                q, k_nope = glm_batch_norm.pair_norm(
+                if C1:
+                    from sglang.srt.models.deepseek_common.qa6 import pair_norm
+                else:
+                    from sglang.srt.models.deepseek_common.glm_batch_norm import pair_norm
+
+                q, k_nope = pair_norm(
                     qa_input,
                     self.q_a_layernorm.weight,
                     self.kv_a_layernorm.weight,
                     float(self.q_a_layernorm.variance_epsilon),
                     float(self.kv_a_layernorm.variance_epsilon),
+                )
+                log_dispatch_once(
+                    "qa6_norm" if C1 else "glm_batch_norm", __file__, rows=qa_input.shape[0]
                 )
                 self.alt_stream.wait_stream(torch.cuda.current_stream())
             elif self.alt_stream is not None and get_is_capture_mode():
@@ -1494,7 +1505,7 @@ class DeepseekMLAForwardMixin:
                 device=attn_output.device,
             )
             if _h67_smla.MVC and _h67_smla.consume(
-                attn_output, self.w_vc, attn_bmm_output
+                attn_output, self.w_vc, attn_bmm_output, getattr(self, "w_vc_h67", None)
             ):
                 return attn_bmm_output
             torch.bmm(

@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.srt.environ import envs
+from sglang.srt.presets.glm53_flash import C1, log_dispatch_once
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -151,8 +152,11 @@ def verify_topp_chain_finish(
     the actual per-row draws and raw argmax for differential tests.
     """
     n, vocab = logits.shape
-    bs, width = candidates.shape
-    assert 1 <= bs <= 16 and bs * width == n and 2 <= width <= 8
+    if C1:
+        bs, width = 1, n
+    else:
+        bs, width = candidates.shape
+        assert 1 <= bs <= 16 and bs * width == n and 2 <= width <= 8
     raw = simulated_acc_len is not None
     module = _finish_module(items_for(vocab, 1024), raw, is_arch_support_pdl())
     tokens = torch.empty(n, dtype=torch.int32, device=logits.device)
@@ -178,6 +182,7 @@ def verify_topp_chain_finish(
         int(top_ps is not None),
         seed,
     )
+    log_dispatch_once("verify_topp_chain_finish", __file__, batch=bs, width=width, raw=raw)
     predict, indices, length, bonus, correct = o.split([n, n, bs, bs, bs])
     ids, last, track, select, new_seq = z.split([n, bs, bs, bs, bs])
     return (

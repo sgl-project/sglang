@@ -21,9 +21,12 @@ import os
 
 import torch
 
+from sglang.srt.presets.glm53_flash import C1, TP4_C1, TP8_C1, TP16_C1
+
 logger = logging.getLogger(__name__)
 
 ENABLED = os.environ.get("SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH", "0").strip() not in ("", "0")
+_DRAFT_EXTEND = C1 and os.environ.get("SGLANG_OPT_DSA_DRAFT_EXTEND_ABSORB_ONE_LAUNCH", "0") == "1"
 _CFG = os.environ.get("SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH_CONFIG", "")
 MAXM = 8
 
@@ -48,9 +51,35 @@ class _State:
         self.qnope = torch.empty(MAXM, self.nh, 256, dtype=torch.bfloat16, device=dev)
 
 
-def _static_ok(attn) -> bool:
+def _draft_heads_ok(attn) -> bool:
+    if attn.num_local_heads == 16:
+        return TP4_C1
+    if os.environ.get("SGLANG_OPT_DSA_WIDE_DRAFT_EXTEND") != "1":
+        return False
+    from sglang.srt.runtime_context import get_parallel
+
+    p = get_parallel()
+    # The first six CTAs own one KV write each. Every remaining block
+    # contributes to its local head only, with four blocks per head.
+    return (
+        ((TP8_C1 and p.attn_tp_size == 8) or (TP16_C1 and p.attn_tp_size == 16))
+        and p.tp_size == p.attn_tp_size
+        and p.attn_dcp_size == 1
+        and attn.num_heads == 64
+        and attn.num_local_heads == 64 // p.attn_tp_size
+        and _cfg()[0] == 4
+    )
+
+
+def _static_ok(attn, *, draft=False) -> bool:
     try:
-        if not getattr(attn, "use_dsa", False) or getattr(attn, "is_nextn", False):
+        if not getattr(attn, "use_dsa", False) or bool(getattr(attn, "is_nextn", False)) != draft:
+            return False
+        if draft and (
+            not getattr(attn, "dsa_absorb_under_indexer_draft_extend", False)
+            or not _draft_heads_ok(attn)
+            or attn.alt_stream is None
+        ):
             return False
         if not getattr(attn, "dsa_decode_absorb_under_indexer", False):
             return False
@@ -89,6 +118,30 @@ def prepare_model(model) -> int:
             n += 1
     logger.warning("H146 ABS6: %d target DSA layers prepared (cfg %s)", n, _cfg())
     return n
+
+
+def prepare_nextn(model) -> None:
+    """Pack the draft weights after the loader has materialized w_kc.
+
+    The extend graph has one row per candidate including the bonus token.
+    Retain every KV write, including the rejected suffix used for padding.
+    Repacking on refit prevents a stale copy of either projection.
+    """
+    if not (ENABLED and _DRAFT_EXTEND):
+        return
+    attn = getattr(getattr(model.model, "decoder", None), "self_attn", None)
+    if attn is None:
+        return
+    attn._h146_state = None
+    if not _static_ok(attn, draft=True):
+        return
+    if not attn.w_kc.is_cuda or torch.cuda.get_device_capability(attn.w_kc.device) != (10, 3):
+        return
+    attn._h146_state = _State(attn)
+    if attn.num_local_heads == 16:
+        logger.info("H146 ABS6 prepared TP4 draft extend")
+    else:
+        logger.info("H146 ABS6 prepared draft extend with %d local heads", attn.num_local_heads)
 
 
 def _kv_target(attn, forward_batch, m):
@@ -146,7 +199,13 @@ def try_run(attn, q, k_nope, latent_cache, forward_batch, alt_stream=None):
     from sglang.srt.model_executor.runner import get_is_capture_mode
 
     fm = forward_batch.forward_mode
-    if not fm.is_target_verify() or not get_is_capture_mode():
+    draft = getattr(attn, "is_nextn", False)
+    if draft:
+        if not (_DRAFT_EXTEND and fm.is_draft_extend_v2() and q.shape[0] == 6):
+            return None
+    elif not fm.is_target_verify():
+        return None
+    if not get_is_capture_mode():
         return None
     if q.dim() != 2 or q.dtype != torch.bfloat16 or q.shape[1] != 1536 or q.stride(1) != 1:
         return None
@@ -179,7 +238,7 @@ def try_run(attn, q, k_nope, latent_cache, forward_batch, alt_stream=None):
         st.ab(q, kn, st.qout, buf, loc, 512, qnope_out=qnope)
     if not getattr(attn, "_h146_logged", False):
         attn._h146_logged = True
-        logger.info("H146 ABS6 active on layer %s (M=%d, %d heads)", getattr(attn, "layer_id", "?"), m, st.nh)
+        logger.info("H146 ABS6 active on layer %s (M=%d, %d heads) draft=%s", getattr(attn, "layer_id", "?"), m, st.nh, draft)
     q_nope, q_pe, k_pe = attn._split_q_nope_pe(qnope, latent_cache)
     q_out = st.qout[: m * st.nh * 512].view(torch.float8_e4m3fn).view(m, st.nh, 512)
     return q_nope, q_pe, k_pe, q_out

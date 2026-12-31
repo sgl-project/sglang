@@ -27,6 +27,8 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.presets.glm53_flash import C1, log_dispatch_once
+
 logger = logging.getLogger(__name__)
 
 
@@ -42,7 +44,7 @@ STAGES = os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_STAGES", "decode,v
 PAGE_CTAS = int(os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_PAGE_CTAS", "592"))
 # One request, one backend, GLM KPool 4 and MTP5. Zero keeps the general kernel.
 B1_STAGE = _on("SGLANG_OPT_DSA_B1_STAGE")
-BATCH_STAGE = _on("SGLANG_OPT_DSA_BATCH_STAGE")
+BATCH_STAGE = not C1 and _on("SGLANG_OPT_DSA_BATCH_STAGE")
 
 MODE_DECODE, MODE_VERIFY, MODE_EXTEND = 0, 1, 2
 _MODE_NAME = {MODE_DECODE: "decode", MODE_VERIFY: "verify", MODE_EXTEND: "extend"}
@@ -508,6 +510,7 @@ def _get_plan(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add):
 
 def _launch(slots: torch.Tensor, anchor: torch.Tensor) -> None:
     _module().h53_stage_meta(slots, anchor)
+    log_dispatch_once("h53_stage_meta", __file__, b1=B1_STAGE, batch=BATCH_STAGE)
 
 
 # ---------------------------------------------------------------------------------------------------------------

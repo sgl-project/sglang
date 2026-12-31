@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
+from sglang.srt.presets.glm53_flash import C1
 from sglang.srt.layers.attention.dsa.utils import (
     INDEXER_K_CACHE_PRESHUFFLE_TILE,
     aiter_can_use_preshuffle_paged_mqa,
@@ -2036,13 +2037,14 @@ def _kpool_layernorm_write_sm103_kernel(
     SCORE_STRIDE: tl.constexpr,
     PAGE_BYTES: tl.constexpr,
     HAS_EFFECTIVE_N: tl.constexpr,
+    BATCHED: tl.constexpr,
 ):
     # Each CTA owns all four rows of a logical group, including a partial
     # group, and publishes the normalized keys directly to the tail ring.
     # Y selects one request. Its six keys map to two or three
     # four-slot groups, at most two of which can close.
     p = tl.program_id(0)
-    batch = tl.program_id(1)
+    batch = tl.program_id(1) if BATCHED else 0
     start = tl.load(write_start + batch)
     first = tl.load(tail_start + batch)
     req_base = tl.load(req_ids + batch) * 10
@@ -2140,7 +2142,7 @@ def _kpool_norm_layout_supported(key, score, tail_k, tail_score, norm):
     )
 
 
-_TP4_BATCH_LN = os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_LN", "0") == "1"
+_TP4_BATCH_LN = not C1 and os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_LN", "0") == "1"
 _H26_KPOOL_PAR = os.environ.get("SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL", "0").strip() not in ("", "0")
 # SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE=1: the paged k-pool top-k (verify / draft extend) also emits the padded
 # sparse-MLA page table + lengths, so the backend skips pad_trtllm_nope_sparse_page_table.
@@ -2226,7 +2228,8 @@ def kpool_write_tail_and_maybe_compress(
             and torch.cuda.get_device_capability(key.device) == (10, 3)
             and _kpool_norm_layout_supported(key, score, tail_k, tail_score, deferred_k_norm)
         ):
-            _kpool_layernorm_write_sm103_kernel[(3, bs)](
+            grid = (3,) if C1 else (3, bs)
+            _kpool_layernorm_write_sm103_kernel[grid](
                 key,
                 score,
                 tail_k,
@@ -2246,6 +2249,7 @@ def kpool_write_tail_and_maybe_compress(
                 SCORE_STRIDE=score.stride(0),
                 PAGE_BYTES=buf.shape[1],
                 HAS_EFFECTIVE_N=effective_n_per_batch is not None,
+                BATCHED=not C1,
                 num_warps=4,
             )
             return

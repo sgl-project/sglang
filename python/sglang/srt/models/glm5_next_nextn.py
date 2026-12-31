@@ -18,6 +18,7 @@ import os
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.utils import WeightsMapper
+from sglang.srt.presets.glm53_flash import C1
 
 logger = logging.getLogger(__name__)
 
@@ -100,9 +101,14 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             for name, weight in weights
             if name.startswith(layer_prefixes)
         )
-        return Glm5NextForConditionalGeneration.load_weights(
+        result = Glm5NextForConditionalGeneration.load_weights(
             self, nextn_weights, is_nextn=True
         )
+        if C1 and os.environ.get("SGLANG_OPT_DSA_DRAFT_EXTEND_ABSORB_ONE_LAUNCH") == "1":
+            from sglang.srt.models.deepseek_common.h146_abs6 import prepare_nextn
+
+            prepare_nextn(self)
+        return result
 
 
 EntryClass = [Glm5NextForConditionalGenerationNextN]

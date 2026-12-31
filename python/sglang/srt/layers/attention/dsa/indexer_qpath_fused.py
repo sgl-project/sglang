@@ -21,6 +21,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.presets.glm53_flash import C1
+
 _TP4_QPATH = os.environ.get("SGLANG_OPT_DSA_TP4_QPATH", "") == "warp"
 MAX_ROWS = 16 * 64  # M (tokens) x heads handled by this path
 BROKEN = False  # set if the kernel fails to build; callers fall back
@@ -151,7 +153,7 @@ def fused_indexer_qpath(
     if (
         _TP4_QPATH
         and round_scale
-        and H == 32 and M in (6, 12, 18, 24, 30)
+        and H == 32 and (M == 6 if C1 else M in (6, 12, 18, 24, 30))
         and query.is_cuda
         and query.device == head_weights.device
         and query.data_ptr() % 16 == 0

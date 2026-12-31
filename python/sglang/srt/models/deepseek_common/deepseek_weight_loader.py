@@ -26,6 +26,7 @@ from transformers import PretrainedConfig
 from sglang.kernels.arch import current_arch
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
+from sglang.srt.presets.glm53_flash import C1
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -889,6 +890,15 @@ class DeepseekV2WeightLoaderMixin:
                 if _is_npu:
                     w_vc = w_vc.contiguous()
                 self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc)
+                if C1 and _is_cuda:
+                    from sglang.srt.layers.attention.dsa import h67_smla
+
+                    packed_muv = h67_smla.pack_muv_weight(self_attn.w_vc)
+                    if packed_muv is not None:
+                        # Preserve the CUDA graph address across weight reloads.
+                        self_attn.w_vc_h67 = bind_or_assign(
+                            getattr(self_attn, "w_vc_h67", None), packed_muv
+                        )
                 if (
                     hasattr(self_attn.kv_b_proj, "weight_scale")
                     and self_attn.w_scale is None

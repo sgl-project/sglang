@@ -29,6 +29,7 @@ from sglang.kernels.jit.utils.compile.sailify import convert_cuda_sources
 from sglang.kernels.jit.utils.compile.spec import BuildSpec, resolve_sources
 from sglang.kernels.jit.utils.deps import REGISTERED_DEPENDENCIES
 from sglang.srt.environ import envs
+from sglang.srt.presets.glm53_flash import C1, TP_C1, log_dispatch_once
 
 if TYPE_CHECKING:
     from tvm_ffi import Module
@@ -42,6 +43,14 @@ else:
 logger = logging.getLogger(__name__)
 
 _LOCK_FILE = ".lock"
+_GLM53_SOURCES = (
+    "deepseek_v4/topk_v2.cuh",
+    "distributed/fused_all_reduce/push/residual_rms_norm.cuh",
+    "layers/attention/dsa/h67_smla.cuh",
+    "moe/nextn_bf16.cuh",
+    "speculative/h53_stage_meta.cuh",
+    "speculative/verify_topp_chain.cuh",
+)
 # SGLANG_JIT_DEBUG_TRACE -> the macros sgl_kernel/debug/trace.cuh switches on.
 _TRACE_FLAGS = {
     "iket": ["-DSGL_TRACE_IKET"],
@@ -110,6 +119,15 @@ def load_jit(
         raise ValueError("cuda_units needs a header-only module with cuda_files.")
     # A private copy, so the flags below never mutate the caller's list.
     extra_cuda_cflags = list(extra_cuda_cflags or [])
+    # Include the variant in ninja's compile command and therefore build_key,
+    # without invalidating the cache of unrelated SGLang kernels.
+    # H67 passes an absolute path, while csrc kernels normally use relative paths.
+    glm53_sources = [str(f) for f in cuda_files or () if str(f).endswith(_GLM53_SOURCES)]
+    if glm53_sources:
+        extra_cuda_cflags += [
+            f"-DSGLANG_GLM53_C1={int(C1)}",
+            f"-DSGLANG_GLM53_TP_C1={TP_C1}",
+        ]
     if is_hip_runtime():
         extra_cuda_cflags = [
             flag
@@ -172,6 +190,14 @@ def load_jit(
     build_file = ninja.generate(spec)
 
     build_key = cache.compute_build_key(spec, build_file=build_file)
+    if glm53_sources:
+        log_dispatch_once(
+            f"jit_{module_args[0]}",
+            __file__,
+            source=",".join(sorted(glm53_sources)),
+            tp_c1=TP_C1,
+            key=build_key,
+        )
     scope = cache.build_key_dir(
         module_name=spec.module_name, build_key=build_key, arch=spec.compile_arch
     )

@@ -96,6 +96,7 @@ from sglang.srt.disaggregation.utils import (
     state_indices_per_entry,
 )
 from sglang.srt.environ import envs
+from sglang.srt.presets.glm53_flash import C1
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -4091,7 +4092,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 _PD_SOFT_LIMIT = int(os.environ.get("SGLANG_OPT_PD_DECODE_SOFT_LIMIT", "0") or 0)
 _PD_WAIT_STEPS = int(os.environ.get("SGLANG_OPT_PD_DECODE_WAIT_STEPS", "0") or 0)
 _PD_OPEN_STEPS = int(os.environ.get("SGLANG_OPT_PD_DECODE_OPEN_STEPS", "0") or 0)
-_PD_LIMIT_ENABLED = _PD_SOFT_LIMIT > 0 and 0 < _PD_WAIT_STEPS <= _PD_OPEN_STEPS
+_PD_LIMIT_ENABLED = not C1 and _PD_SOFT_LIMIT > 0 and 0 < _PD_WAIT_STEPS <= _PD_OPEN_STEPS
 
 
 def _pd_admission_capacity(

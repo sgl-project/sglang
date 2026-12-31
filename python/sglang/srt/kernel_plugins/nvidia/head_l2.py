@@ -82,11 +82,27 @@ def set_policy(stream, attr):
     return True
 
 
+def _last_projection(sink):
+    # The extension stage generates column zero. The inner draft stages
+    # generate columns 1 through steps-1 and write them via the top-1 sink.
+    if sink is None or sink.draft_tokens is None:
+        return False
+    shape = sink.draft_tokens.shape
+    return (
+        len(shape) == 2
+        and shape[0] == 1
+        and shape[1] > 1
+        and sink.column == shape[1] - 1
+    )
+
+
 class DraftPolicy:
     """Allocate one context-wide budget at startup, then hint only during capture."""
 
-    def __init__(self, device, mib):
+    def __init__(self, device, mib, *, release_last=False):
         self._logged = False
+        self._logged_release = False
+        self.release_last = release_last
         self.capacity = min(mib << 20, device_attr(device, MAX_L2))
         self.window = device_attr(device, MAX_WINDOW)
         if self.capacity <= 0 or self.window <= 0:
@@ -95,11 +111,19 @@ class DraftPolicy:
         if limit() < self.capacity:
             self.capacity = min(self.capacity, set_limit(self.capacity))
 
-    def attach(self, stream, weight):
+    def attach(self, stream, weight, *, sink=None):
         window = min(weight.numel() * weight.element_size(), self.window, self.capacity)
-        attr = Attr(policy=Window(weight.data_ptr(), window, 1.0, PERSIST, 0))
+        # NORMAL on the last use permits replacement during target
+        # verification. The policy applies to this one captured node.
+        release = self.release_last and _last_projection(sink)
+        attr = Attr(policy=Window(weight.data_ptr(), window, 1.0, 0 if release else PERSIST, 0))
         ok = set_policy(stream, attr)
-        if ok and not self._logged:
+        if ok and release and not self._logged_release:
+            logging.getLogger(__name__).info(
+                "GLM TP4 final draft projection captured with %d B normal priority", window
+            )
+            self._logged_release = True
+        if ok and not release and not self._logged:
             logging.getLogger(__name__).info(
                 "GLM TP4 draft LM head captured with %d B persisting L2 window", window
             )

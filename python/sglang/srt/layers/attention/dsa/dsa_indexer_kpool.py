@@ -60,6 +60,7 @@ if is_npu():
         pass
 
 from sglang.srt.environ import envs
+from sglang.srt.presets.glm53_flash import C1
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -99,7 +100,8 @@ _HEAD_GATE_SIDE = os.environ.get("SGLANG_OPT_INDEXER_HEAD_GATE_SIDE", "0").strip
 #     (not to wq_b on the main stream),
 #   - the paged-MQA / top-k metadata (pooled page table, DeepGEMM schedule) is built on the head-gate
 #     stream, off the q chain (draft extend builds it per call).
-_TP4_BATCH_LN = os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_LN", "0") == "1"
+_TP4_GATE_NORM_WRITE = C1 and os.environ.get("SGLANG_OPT_DSA_TP4_KPOOL_NORM_WRITE", "0") == "1"
+_TP4_BATCH_LN = not C1 and os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_LN", "0") == "1"
 _H26_LAYER_NORM_WRITE = os.environ.get("SGLANG_OPT_KPOOL_VERIFY_LN_SM103", "0") == "1"
 _TP4_GATE_PRELAUNCH = os.environ.get("SGLANG_OPT_DSA_TP4_KPOOL_PRELAUNCH", "0") == "1"
 _H26_DSA_SCHED = os.environ.get("SGLANG_OPT_DSA_INDEXER_STREAM_SCHED", "0").strip() not in ("", "0")
@@ -370,7 +372,7 @@ class IndexerKPool(MultiPlatformOp):
         # JIT nor a second per-layer DeepGEMM scheduler or length-clamp kernel.
         self._glm_batch = None
         self._glm_batch_logged = set()
-        use_batch = os.environ.get("SGLANG_OPT_GLM_VERIFY_BATCH_SM103", "0") == "1"
+        use_batch = not C1 and os.environ.get("SGLANG_OPT_GLM_VERIFY_BATCH_SM103", "0") == "1"
         self._glm_b1 = None
         self._glm_b1_seen = False
         b1_mode = os.environ.get("SGLANG_OPT_GLM_VERIFY_B1_SM103", "")
@@ -2313,12 +2315,15 @@ class IndexerKPool(MultiPlatformOp):
             wh = getattr(self.weights_proj, "weight", None)
             if wk is not None and wh is not None and supports_kpool_gates(x, wk, wg, wh):
                 ks = self.h26_k_stream
+                # Only the KPool writer consumes key, on the same stream.
+                defer = _TP4_GATE_NORM_WRITE and _H26_LAYER_NORM_WRITE and not _h130.KPOOL
                 ks.wait_stream(cur)
                 with torch.cuda.stream(ks):
                     key, gate_score, head_weights = kpool_gates(x, wk, wg, wh)
                     ev_hg = torch.cuda.Event()
                     ev_hg.record(ks)
-                    key = self.k_norm(key)
+                    if not defer:
+                        key = self.k_norm(key)
                 if not torch.cuda.is_current_stream_capturing():
                     head_weights.record_stream(cur)
                 # The existing consumer waits on ev_hg before reading the
@@ -2329,6 +2334,7 @@ class IndexerKPool(MultiPlatformOp):
                     "ev_hg": ev_hg,
                     "gate_score": gate_score,
                     "key": key,
+                    "deferred_k_norm": self.k_norm if defer else None,
                     "h130_kg_on_k": True,
                 }
                 return
