@@ -12,7 +12,7 @@ import torch
 
 from sglang.srt.arg_groups.auto_kv_sizing import recorded_auto_kv_sizing
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import is_decode_only, resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.deepseek_v4 import COMPRESS_RATIO_NEXTN_LAYER
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
@@ -4448,7 +4448,9 @@ class KVCacheConfigurator:
             state_share=ratio / (1 + ratio),
             state_strategy=StateSlotStrategy(
                 radix_cache=not get_memory().disable_radix_cache,
-                decode_only=get_disagg().disaggregation_mode == "decode",
+                # A decode server that prefills locally holds prefill
+                # checkpoints like an aggregated one.
+                decode_only=is_decode_only(get_disagg()),
                 extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
                 overlap=schedule.launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,

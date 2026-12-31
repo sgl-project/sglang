@@ -105,6 +105,9 @@ class DecodeLoad(msgspec.Struct, kw_only=True):
     single: Optional[int] = None
     single_windows: Optional[Dict[str, int]] = None
     backlog: Optional[Tuple[int, Dict[str, int]]] = None
+    # Remaining chunk tokens of a prefill the decode server runs itself; the
+    # chunked request keeps those pages (local prefill only).
+    local_chunk_tokens: int = 0
 
 
 class DecodePreallocator:
@@ -410,6 +413,7 @@ class DecodePreallocator:
             + self.reserve * prebuilt_n
             + retracted
             + load.restore_tokens
+            + load.local_chunk_tokens
         )
         pending_windows = {}
         if used_windows:

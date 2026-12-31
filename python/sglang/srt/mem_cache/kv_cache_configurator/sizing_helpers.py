@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.configs.model_config import (
     ModelConfig,
     dsa_layer_reads_shared_kv,
@@ -166,11 +167,12 @@ def calculate_mla_kv_cache_dim(
 
     # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
     # only the backend for the local role determines the local pool layout; the
-    # inactive role may legitimately have a different default backend.
+    # inactive role may legitimately have a different default backend. A decode
+    # server that prefills locally runs both roles, like an aggregated server.
     from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
 
     disaggregation_mode = get_disagg().disaggregation_mode
-    if disaggregation_mode == "decode":
+    if is_decode_only(get_disagg()):
         uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
             get_exec().kernel.dsa_decode_backend
         )

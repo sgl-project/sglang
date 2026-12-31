@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod forward;
+mod local_prefill;
 mod openai;
 mod pd_metadata;
 mod preparation;
@@ -22,7 +23,9 @@ use crate::policies::{Policy, PrefixLookupResult};
 use crate::proxy::grpc::{GrpcResponse, RoutingView};
 use crate::server::app_context::{AppContext, ChatRouting};
 use crate::server::error::ApiError;
-use crate::server::metrics::{MediaCounts, PolicySelectionFailureReason, RequestLogContext};
+use crate::server::metrics::{
+    MediaCounts, PdLocalPrefillOutcome, PolicySelectionFailureReason, RequestLogContext,
+};
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadSnapshot;
 use crate::workers::{ModalitySupport, Worker};
 use axum::body::Body;
@@ -438,7 +441,11 @@ impl<'a> ModelRouting<'a> {
         // `--dp-aware` places the prompt on the rank holding its prefix under either path.
         let dp_aware = ctx.config.model.dp_aware;
         match self {
-            Self::Legacy(policy) => policy.needs_request_tokens() || dp_aware,
+            Self::Legacy(policy) => {
+                policy.needs_request_tokens()
+                    || dp_aware
+                    || ctx.config.proxy.local_prefill_max_uncached_tokens.is_some()
+            }
             // The resolver's predicate also gates `--no-tokenizer` at startup,
             // so a load-only bucket without `--dp-aware` skips the body parse.
             Self::Reorg(resolver) => resolver.needs_request_tokens() || dp_aware,
@@ -458,6 +465,8 @@ impl<'a> ModelRouting<'a> {
         let mut excluded = Vec::new();
         let mut failed = None;
         let mut duration = None;
+        let mut allow_local_prefill = true;
+        let mut skip_backoff = false;
         for attempt in 0..ctx.config.proxy.max_attempts.get() {
             if attempt > 0 {
                 if !has_untried_worker(ctx, &request.model, &excluded) {
@@ -470,13 +479,15 @@ impl<'a> ModelRouting<'a> {
                 let Some(remaining) = deadline.checked_sub(start.elapsed()) else {
                     break;
                 };
-                tokio::time::sleep(ctx.config.proxy.backoff(attempt).min(remaining)).await;
-                if start.elapsed() >= deadline {
-                    break;
+                if !std::mem::take(&mut skip_backoff) {
+                    tokio::time::sleep(ctx.config.proxy.backoff(attempt).min(remaining)).await;
+                    if start.elapsed() >= deadline {
+                        break;
+                    }
                 }
             }
             let workers = match self
-                .select_workers(ctx, &request, &headers, &excluded)
+                .select_workers(ctx, &request, &headers, &excluded, allow_local_prefill)
                 .await
             {
                 Ok(workers) => workers,
@@ -491,6 +502,18 @@ impl<'a> ModelRouting<'a> {
             let attempt =
                 forward_request(ctx, &mut request, workers, headers.clone(), start, duration)
                     .await?;
+            if attempt.local_prefill_rejected {
+                // The engine refused the marker before admitting anything, so
+                // one immediate resend over ordinary bootstrap-ful PD
+                // duplicates no work; the mismatch is not worker pressure, so
+                // no backoff either.
+                ctx.metrics
+                    .record_pd_local_prefill(PdLocalPrefillOutcome::Rejected);
+                allow_local_prefill = false;
+                skip_backoff = true;
+                failed = Some(attempt.response);
+                continue;
+            }
             if attempt.retry_excluding.is_empty() {
                 return Ok(attempt.response);
             }
@@ -501,13 +524,15 @@ impl<'a> ModelRouting<'a> {
     }
 
     /// Pick a plain worker, or a prefill worker followed by a decode peer in PD mode,
-    /// never one in `excluded`.
+    /// never one in `excluded`. With `allow_local_prefill`, a PD request whose
+    /// prefix a decode worker holds may go to that worker alone.
     async fn select_workers(
         &self,
         ctx: &AppContext,
         request: &PreparedRequest,
         headers: &HeaderMap,
         excluded: &[WorkerId],
+        allow_local_prefill: bool,
     ) -> Result<SelectedWorkers, ApiError> {
         match self {
             Self::Legacy(policy) => {
@@ -523,6 +548,7 @@ impl<'a> ModelRouting<'a> {
                     policy.as_ref(),
                     &candidates,
                     &resolver,
+                    allow_local_prefill,
                 )
                 .await
             }
@@ -549,6 +575,7 @@ async fn select_workers(
     policy: &dyn Policy,
     candidates: &[Arc<Worker>],
     resolver: &PdPoolResolver,
+    allow_local_prefill: bool,
 ) -> Result<SelectedWorkers, ApiError> {
     // Find cached prompt prefixes and capture engine load info.
     let routing_context = RoutingContext {
@@ -556,6 +583,26 @@ async fn select_workers(
         load_snapshot: capture_load_snapshot(ctx, policy, candidates),
         ..RoutingContext::from_headers(ctx, headers)?
     };
+
+    if allow_local_prefill {
+        if let Some(decode) = local_prefill::pick_decode_worker(
+            ctx,
+            request,
+            resolver,
+            routing_context.prefix_matches.as_ref(),
+        ) {
+            // The decode worker gains the prompt, so it takes the prefix credit.
+            record_prefill_route(ctx, routing_context.prefix_matches.as_ref(), &decode.url);
+            return Ok(SelectedWorkers {
+                cold_prefill_dp_rank: None,
+                cold_reservation: None,
+                prefill: decode,
+                decode: None,
+                local_prefill: true,
+                track_dispatch_timestamps: policy.needs_dispatch_timestamps(),
+            });
+        }
+    }
 
     let candidates = prefills_with_decode(ctx, request, candidates, resolver, &routing_context);
     let prefill = pick_prefill_worker(ctx, request, policy, &candidates, &routing_context)?;
@@ -566,6 +613,7 @@ async fn select_workers(
         cold_reservation: None,
         prefill,
         decode,
+        local_prefill: false,
         track_dispatch_timestamps: policy.needs_dispatch_timestamps(),
     })
 }
@@ -776,14 +824,10 @@ async fn lookup_prefix_matches(
             } else {
                 resolve_prefix_query(index.match_prefix(hashes).await, &request.model.0)?
             };
-            Some(PrefixLookupResult {
+            Some(PrefixLookupResult::from_remote_outcome(
                 outcome,
                 query_blocks,
-                pending_winners: Vec::new(),
-                block_hashes: None,
-                media_hashes: None,
-                media_winners: Vec::new(),
-            })
+            ))
         }
         // Without usable indexer inputs, try the in-process radix tree.
         None => ctx

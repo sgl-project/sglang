@@ -98,6 +98,7 @@ def _recv(
         bootstrap_room=None,
         routed_dp_rank=None,
         disagg_prefill_dp_rank=None,
+        disagg_local_prefill=False,
         priority=None,
         routing_key=None,
         extra_key=None,

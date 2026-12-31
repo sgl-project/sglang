@@ -422,7 +422,8 @@ class BaseRunner(ABC):
 
     def _warmup_vision_encoder(self) -> None:
         mr = self.model_runner
-        # A decode node never runs the vision tower.
+        # A decode node never runs the vision tower, even with local prefill:
+        # router and scheduler both reject marked multimodal requests.
         if mr.is_draft_worker or get_disagg().disaggregation_mode == "decode":
             return
         warmup_vision_encoder(mr.model)

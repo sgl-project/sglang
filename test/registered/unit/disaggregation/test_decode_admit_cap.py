@@ -278,6 +278,8 @@ class TestPrebuiltBatchHonoursCap(CustomTestCase):
             device="cpu",
             sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
             disagg_decode_admit_cap=_cap(k=1),
+            # Decode-only servers keep transferred requests in waiting_queue.
+            disagg_decode_prebuilt_queue=None,
         )
         with (
             patch(

@@ -581,6 +581,7 @@ mod tests {
                 prefill_answers_alone: false,
                 media_url_policy: None,
                 modality_support: Default::default(),
+                decode_local_prefill: false,
                 server_info_missing: false,
             },
         ))

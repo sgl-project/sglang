@@ -257,6 +257,7 @@ mod tests {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            decode_local_prefill: false,
             media_url_policy: None,
             modality_support: Default::default(),
             server_info_missing: false,

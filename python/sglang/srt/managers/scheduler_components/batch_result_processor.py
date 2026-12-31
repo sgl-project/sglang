@@ -363,7 +363,11 @@ class SchedulerBatchResultProcessor:
         start_len = req.routed_experts_start_len
         # Decode received the prompt KV by transfer and never ran those tokens, so
         # its host cache holds zeros or another request's rows in the prompt slots.
-        if current_disaggregation_mode() == DisaggregationMode.DECODE:
+        # A locally prefilled request did run them here, like an aggregated one.
+        if (
+            current_disaggregation_mode() == DisaggregationMode.DECODE
+            and not req.disagg_local_prefill
+        ):
             start_len = max(start_len, len(req.origin_input_ids))
         seqlen = len(req.origin_input_ids) + len(req.output_ids_through_stop)
         req.routed_experts = capturer.get_topk(

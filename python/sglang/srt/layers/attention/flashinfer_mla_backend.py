@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.runtime_context import (
     get_buffer,
@@ -283,7 +284,9 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         self.runner_ids = model_runner.runner_ids
         self.enable_chunk_kv = (
             not skip_prefill
-            and get_disagg().disaggregation_mode != "decode"
+            # The MHA dispatcher picks chunked-KV for any server that prefills
+            # with a cached prefix; local prefill makes decode one of them.
+            and not is_decode_only(get_disagg())
             and not get_schedule().disable_chunked_prefix_cache
             and not get_exec().kernel.flashinfer_mla_disable_ragged
         )

@@ -208,6 +208,8 @@ def pre_capture_activation_reserve_mb_of(cfg: Any, gpu_mem: Optional[float]) -> 
         activation_tokens = max(
             running_requests * (cfg.speculative_num_draft_tokens or 1), 2048
         )
+        if cfg.disaggregation_decode_enable_local_prefill:
+            activation_tokens = max(activation_tokens, cfg.chunked_prefill_size or 0)
     elif cfg.chunked_prefill_size > 0:
         activation_tokens = max(cfg.chunked_prefill_size, 2048)
     else:
@@ -659,6 +661,7 @@ def _check_dsa_backend_constraints(
     qk_rope_head_dim: int,
     dcp_size: int = 1,
     disaggregation_mode: str = "null",
+    decode_local_prefill: bool = False,
     shared_kv: bool = False,
 ) -> None:
     """Validate DSA backend / platform / kv-cache-dtype constraints."""
@@ -672,7 +675,8 @@ def _check_dsa_backend_constraints(
         shared_kv
         and not hip
         and kv_cache_dtype == "fp8_e4m3"
-        and disaggregation_mode == "null"
+        # A local-prefill decode server runs both phases on one pool too.
+        and (disaggregation_mode == "null" or decode_local_prefill)
         and (prefill_backend in ("trtllm", "prims_ts"))
         != (decode_backend in ("trtllm", "prims_ts"))
     ):
@@ -930,6 +934,9 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             hip=get_platform().is_hip,
             dcp_size=getattr(view, "dcp_size", 1) or 1,
             disaggregation_mode=getattr(view, "disaggregation_mode", "null"),
+            decode_local_prefill=getattr(
+                view, "disaggregation_decode_enable_local_prefill", False
+            ),
             shared_kv=shared_kv,
             kv_lora_rank=model_config_of(view).kv_lora_rank,
             qk_rope_head_dim=model_config_of(view).qk_rope_head_dim,
@@ -968,6 +975,9 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         hip=get_platform().is_hip,
         dcp_size=getattr(view, "dcp_size", 1) or 1,
         disaggregation_mode=getattr(view, "disaggregation_mode", "null"),
+        decode_local_prefill=getattr(
+            view, "disaggregation_decode_enable_local_prefill", False
+        ),
         shared_kv=shared_kv,
         kv_lora_rank=model_config_of(view).kv_lora_rank,
         qk_rope_head_dim=model_config_of(view).qk_rope_head_dim,

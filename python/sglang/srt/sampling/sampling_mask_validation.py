@@ -29,7 +29,12 @@ def validate_sampling_mask_request(
     """Return an error when this server cannot return the request's masks.
 
     The sampler, not this check, enforces each row's exact size."""
-    if disaggregation_mode == DisaggregationMode.DECODE:
+    # A locally prefilled request samples on this server, like aggregated
+    # serving: no prefill peer and no mask transfer to validate.
+    if (
+        disaggregation_mode == DisaggregationMode.DECODE
+        and not req.disagg_local_prefill
+    ):
         if (
             transfer_backend == TransferBackend.FAKE
             or req.bootstrap_host == FAKE_BOOTSTRAP_HOST
@@ -53,6 +58,7 @@ def validate_sampling_mask_request(
 
     if (
         disaggregation_mode != DisaggregationMode.NULL
+        and not req.disagg_local_prefill
         and not lacks_decode_peer(
             req,
             disaggregation_mode=disaggregation_mode,

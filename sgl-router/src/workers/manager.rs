@@ -73,6 +73,13 @@ fn cb_config_for_spec(spec: &WorkerSpec, cfg: &Config) -> Option<CircuitBreakerC
 /// `Some(true)` costs nothing today and stays correct if that path ever grows
 /// the same normalization; answering `None` would only mislabel the reason in
 /// the log.
+/// A decode worker's KV events matter iff it prefills locally: those are the
+/// blocks the router must match marked requests against. Everyone else's
+/// events feed cache-aware routing as usual.
+fn subscribes_kv(mode: WorkerMode, decode_local_prefill: bool) -> bool {
+    mode != WorkerMode::Decode || decode_local_prefill
+}
+
 fn dials_cleartext(worker_url: &str) -> Option<bool> {
     if worker_url.contains("://") {
         return url::Url::parse(worker_url)
@@ -688,7 +695,7 @@ async fn handle_discovery_event(
                         if let Some(idx) = kv_index {
                             let idx = Arc::clone(idx);
                             let url = w.url.clone();
-                            let subscribe_kv = mode != WorkerMode::Decode;
+                            let subscribe_kv = subscribes_kv(mode, w.decode_local_prefill());
                             let handle = tokio::spawn(async move {
                                 idx.set_subscribe_kv(&url, subscribe_kv).await;
                             });
@@ -950,11 +957,12 @@ async fn register_one(
         grpc_port: info.grpc_port,
         supports_inline_system: info.supports_inline_system,
         prefill_answers_alone: info.prefill_answers_alone,
+        decode_local_prefill: info.decode_local_prefill,
         media_url_policy: info.media_url_policy,
         modality_support: info.modality_support,
         server_info_missing: info.server_info_missing,
     };
-    let subscribe_kv = spec.mode != WorkerMode::Decode;
+    let subscribe_kv = subscribes_kv(spec.mode, info.decode_local_prefill);
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration
         // time. Log loudly so the operator notices the conflicting

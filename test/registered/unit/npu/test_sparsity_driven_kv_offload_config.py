@@ -49,6 +49,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
         parallel = SimpleNamespace(pp_size=1, attn_cp_size=1, dcp_enabled=False)
         disagg = SimpleNamespace(
             disaggregation_mode="decode",
+            disaggregation_decode_enable_local_prefill=False,
             enable_pd_role_switch=False,
             disaggregation_transfer_backend="ascend",
             disaggregation_decode_host_receive_threshold=1,
@@ -293,6 +294,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                     prefix + "get_disagg",
                     return_value=SimpleNamespace(
                         disaggregation_mode=mode,
+                        disaggregation_decode_enable_local_prefill=False,
                         disaggregation_decode_extra_slots=3,
                     ),
                 ),

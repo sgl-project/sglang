@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional
 
 import msgspec
 
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.configs.hybrid_arch import uses_ssm_state
 from sglang.srt.configs.model_config import ModelImpl, is_deepseek_dsa
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
@@ -376,12 +377,14 @@ def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) ->
     # tree's SWA values hits only where a kept window ends at or before that cap,
     # i.e. only when a turn adds more than a window past the cached end. The cap
     # exists only with paged window preallocation. Otherwise the match
-    # could end where decode holds no SWA KV, so the gate stays.
+    # could end where decode holds no SWA KV, so the gate stays. A decode
+    # server with local prefill also matches for its own prompts through the
+    # aggregated path, which nothing caps, so it keeps the gate too.
     from sglang.srt.mem_cache.decode_prealloc import supports_paged_window_tail
 
     disagg = get_disagg()
     decode_caps_match_below_swa_tail = (
-        disagg.disaggregation_mode == "decode"
+        is_decode_only(disagg)
         and disagg.disaggregation_decode_enable_radix_cache
         and supports_paged_window_tail(token_to_kv_pool_allocator)
     )

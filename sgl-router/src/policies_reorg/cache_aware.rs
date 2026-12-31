@@ -79,14 +79,10 @@ impl CacheSource {
             return Ok(None);
         }
         match index.match_prefix(hashes).await {
-            Ok(outcome) => Ok(Some(Arc::new(PrefixLookupResult {
+            Ok(outcome) => Ok(Some(Arc::new(PrefixLookupResult::from_remote_outcome(
                 outcome,
                 query_blocks,
-                pending_winners: Vec::new(),
-                block_hashes: None,
-                media_hashes: None,
-                media_winners: Vec::new(),
-            }))),
+            )))),
             Err(PrefixIndexError::Rejected(code)) => Err(PickError::InvalidSignal(format!(
                 "KV Indexer rejected the query: {code}"
             ))),

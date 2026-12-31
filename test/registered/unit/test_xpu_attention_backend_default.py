@@ -159,6 +159,7 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             enable_page_major_kv_layout=enable_page_major_kv_layout,
             chunked_prefill_size=chunked_prefill_size,
             disaggregation_mode=disaggregation_mode,
+            disaggregation_decode_enable_local_prefill=False,
             cuda_graph_config=(
                 self._graph_config() if cuda_graph_config is None else cuda_graph_config
             ),
@@ -908,6 +909,7 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
                     enable_page_major_kv_layout=False,
                     chunked_prefill_size=8192,
                     disaggregation_mode="null",
+                    disaggregation_decode_enable_local_prefill=False,
                     cuda_graph_config=self._graph_config(),
                 )
             )

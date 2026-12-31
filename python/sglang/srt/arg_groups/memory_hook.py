@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.auto_kv_sizing import (
     record_auto_kv_sizing,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    is_decode_only,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -306,6 +307,10 @@ def handle_mem_fraction_static(server_args: Any):
                 )
                 draft_tokens = cfg.speculative_num_draft_tokens or 1
                 activation_tokens = max(running_requests * draft_tokens, 2048)
+                if cfg.disaggregation_decode_enable_local_prefill:
+                    activation_tokens = max(
+                        activation_tokens, cfg.chunked_prefill_size or 0
+                    )
             elif cfg.chunked_prefill_size > 0:
                 # Attention schedules per-rank chunks, but the FFN sees the
                 # combined batch across attention DP ranks.
@@ -419,7 +424,7 @@ def reserve_for_graph_mb(server_args: Any) -> float:
             reserved_mem += decode_cuda_graph_config.max_bs * cfg.attn_dp_size * 1.5
 
     if (
-        cfg.disaggregation_mode != "decode"
+        not is_decode_only(cfg)
         and prefill_cuda_graph_config.backend != Backend.DISABLED
     ):
         if not use_mla_backend(server_args):

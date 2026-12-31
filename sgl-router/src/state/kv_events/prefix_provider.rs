@@ -29,6 +29,31 @@ pub struct PrefixLookupResult {
     /// to them: it counts routing tokens, and the image KV and vision encoding
     /// such a placement stands for are not among them.
     pub media_winners: Vec<String>,
+    /// Depths backed by KV events alone. Pending and media stakes in
+    /// `outcome` are routing credit, not KV the worker holds, so decisions
+    /// that spend cache capacity (local prefill's uncached-token bound) must
+    /// read these matches instead.
+    pub confirmed_matches: Vec<PrefixMatch>,
+}
+
+impl PrefixLookupResult {
+    /// A remote KV indexer reports only KV it saw events for, so every match
+    /// in `outcome` is confirmed and the local-tree-only signals stay empty.
+    pub fn from_remote_outcome(outcome: PrefixOutcome, query_blocks: usize) -> Self {
+        let confirmed_matches = match &outcome {
+            PrefixOutcome::Matched { matches, .. } => matches.clone(),
+            _ => Vec::new(),
+        };
+        Self {
+            outcome,
+            query_blocks,
+            pending_winners: Vec::new(),
+            block_hashes: None,
+            media_hashes: None,
+            media_winners: Vec::new(),
+            confirmed_matches,
+        }
+    }
 }
 
 /// A worker's DP ranks holding a prompt (see [`RadixTreePrefixProvider::rank_depths`]).
@@ -176,14 +201,7 @@ impl RadixTreePrefixProvider {
                 if confirmed < pending_best {
                     self.tree.pending().record_hit();
                 }
-                let matches = depth_by_url
-                    .into_iter()
-                    .map(|(address, matched_prefix_blocks)| PrefixMatch {
-                        worker_id: address.clone(),
-                        address,
-                        matched_prefix_blocks,
-                    })
-                    .collect();
+                let matches = prefix_matches_of(depth_by_url);
                 PrefixOutcome::Matched {
                     matches,
                     best_prefix_blocks,
@@ -197,6 +215,7 @@ impl RadixTreePrefixProvider {
             pending_winners,
             media_hashes: media.map(|media| Arc::<[i64]>::from(media.chain)),
             media_winners,
+            confirmed_matches: prefix_matches_of(confirmed_by_url),
             block_hashes: consult_pending.then(|| hashes.into()),
         })
     }
@@ -419,6 +438,17 @@ fn rendezvous_winner(depths: &BTreeMap<String, u32>, key: i64) -> Option<String>
         .filter(|(_, &d)| d == deepest)
         .max_by_key(|(name, _)| score(name))
         .map(|(name, _)| name.clone())
+}
+
+fn prefix_matches_of(depth_by_url: BTreeMap<String, u32>) -> Vec<PrefixMatch> {
+    depth_by_url
+        .into_iter()
+        .map(|(address, matched_prefix_blocks)| PrefixMatch {
+            worker_id: address.clone(),
+            address,
+            matched_prefix_blocks,
+        })
+        .collect()
 }
 
 fn merge_depth(depth_by_url: &mut BTreeMap<String, u32>, url: String, depth: usize) {
@@ -983,6 +1013,30 @@ mod tests {
         );
         assert_eq!(signal.pending_winners, vec!["http://b".to_string()]);
         assert_eq!(provider.tree.pending().hits(), 1);
+    }
+
+    #[test]
+    fn confirmed_matches_exclude_pending_stakes() {
+        // Local prefill spends a decode worker's KV budget on these depths, so
+        // a stake for a prefill not yet done must not appear among them.
+        let provider = provider(60_000, 0).with_pending_consult_below(1.0);
+        let prompt = tokens(10);
+        confirm(&provider, "http://a", &prompt, 3);
+        let signal = lookup(&provider, &prompt);
+        provider.record_route(&signal, "http://b");
+        let signal = lookup(&provider, &prompt);
+        // The routing outcome sees b's stake; the confirmed view does not.
+        assert_eq!(
+            depths(&signal),
+            [("http://a".into(), 3), ("http://b".into(), 10)]
+        );
+        let mut confirmed: Vec<(String, u32)> = signal
+            .confirmed_matches
+            .iter()
+            .map(|m| (m.address.clone(), m.matched_prefix_blocks))
+            .collect();
+        confirmed.sort();
+        assert_eq!(confirmed, [("http://a".into(), 3)]);
     }
 
     #[test]

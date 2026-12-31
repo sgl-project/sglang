@@ -50,6 +50,18 @@ class TestDecodeRadixSwaGate(CustomTestCase):
         # No SWA tail allocator: same.
         self.assertTrue(self._gates(SimpleNamespace(page_size=16), **decode_radix))
 
+    def test_local_prefill_decode_keeps_the_swa_gate(self):
+        # Locally prefilled prompts match through the aggregated path, which
+        # does not cap below the SWA tail, so the tree must keep gating.
+        self.assertTrue(
+            self._gates(
+                disaggregation_mode="decode",
+                disaggregation_decode_enable_radix_cache=True,
+                disaggregation_decode_enable_local_prefill=True,
+                chunked_prefill_size=1024,
+            )
+        )
+
     def test_other_trees_keep_the_swa_gate(self):
         self.assertTrue(self._gates(disaggregation_mode="null"))
         self.assertTrue(self._gates(disaggregation_mode="prefill"))

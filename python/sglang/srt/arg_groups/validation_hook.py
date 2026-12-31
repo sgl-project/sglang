@@ -21,6 +21,7 @@ from sglang.srt.arg_groups.choices import (
 )
 from sglang.srt.arg_groups.model_override_base import (
     ep_offset_joiner_of,
+    is_decode_only,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -548,8 +549,8 @@ def check_server_args(server_args: Any):
 
     # Check chunked prefill
     # Skip validation if chunked prefill is disabled (i.e., size <= 0).
-    # Skip validation if disaggregation mode is decode.
-    if cfg.chunked_prefill_size > 0 and cfg.disaggregation_mode != "decode":
+    # Skip validation only on decode servers that never prefill.
+    if cfg.chunked_prefill_size > 0 and not is_decode_only(cfg):
         assert cfg.chunked_prefill_size % cfg.page_size == 0, (
             "chunked_prefill_size must be divisible by page_size"
         )

@@ -1198,6 +1198,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 raw_request, request.routed_dp_rank
             ),
             disagg_prefill_dp_rank=request.disagg_prefill_dp_rank,
+            disagg_local_prefill=request.disagg_local_prefill,
             background=background,
             require_reasoning=require_reasoning,
         )

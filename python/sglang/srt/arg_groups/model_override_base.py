@@ -202,6 +202,16 @@ def is_attention_backend_not_set(cfg: Any):
     )
 
 
+def is_decode_only(cfg: Any) -> bool:
+    """Whether this server never runs a prefill forward: a PD decode server
+    without --disaggregation-decode-enable-local-prefill. Aggregated and
+    prefill servers, and decode servers that prefill locally, return False."""
+    return (
+        cfg.disaggregation_mode == "decode"
+        and not cfg.disaggregation_decode_enable_local_prefill
+    )
+
+
 def use_mla_backend(server_args: Any):
     from sglang.srt.configs.model_config import AttentionArch
 
@@ -674,7 +684,7 @@ def _intel_xpu_chunk_fits_page(cfg: Any) -> bool:
     # check_server_args asserts this divisibility on the per-rank chunk that
     # handle_data_parallelism derives after this pass.
     chunk = cfg.chunked_prefill_size
-    if chunk is None or chunk <= 0 or cfg.disaggregation_mode == "decode":
+    if chunk is None or chunk <= 0 or is_decode_only(cfg):
         return True
     page_size = cfg.page_size or _INTEL_XPU_FALLBACK_PAGE_SIZE
     return (chunk // cfg.attn_dp_size) % page_size == 0
