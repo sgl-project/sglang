@@ -5274,6 +5274,7 @@ class TestGemma4Detector(CustomTestCase):
                 {"location": "Paris, France", "unit": "celsius"},
             ),
             ('refs:[see [1]<|"|>]', {"refs": ["see [1]"]}),
+            ('refs:[<|"|>a<|"|>,b<|"|>]', {"refs": ["a", "b"]}),
             (
                 'code:print(x[0], y)<|"|>,lang:<|"|>py<|"|>',
                 {"code": "print(x[0], y)", "lang": "py"},
@@ -5313,6 +5314,12 @@ class TestGemma4Detector(CustomTestCase):
                 self.assertEqual(normal_text, " after")
                 parsed = self.detector.detect_and_parse(text, self.tools)
                 self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
+
+    def test_array_with_an_extra_closing_bracket_ends(self):
+        # A parser that stops on the extra bracket without consuming it never returns.
+        text = '<|tool_call>call:get_weather{refs:[ k:<|"|>1]]}<tool_call|>'
+        parsed = Gemma4Detector().detect_and_parse(text, self.tools)
+        self.assertEqual([call.name for call in parsed.calls], ["get_weather"])
 
     def test_unbalanced_call_drops_its_closing_brace(self):
         for args, expected in (
