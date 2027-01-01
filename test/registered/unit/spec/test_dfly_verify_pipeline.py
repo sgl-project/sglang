@@ -255,3 +255,7 @@ def test_glm_dfly_commit_survives_reorder_and_slot_reuse(monkeypatch):
     assert kda[[2, 1]].tolist() == [2, -1]
     decode([2, 1], [14, 777], 200)
     assert kda.tolist() == [-1, 2, 0, -1]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
