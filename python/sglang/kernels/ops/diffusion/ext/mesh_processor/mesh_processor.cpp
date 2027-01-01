@@ -3,13 +3,22 @@
 // Original license: TENCENT HUNYUAN NON-COMMERCIAL LICENSE AGREEMENT
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <limits>
+#include <numeric>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <queue>
-#include <torch/extension.h>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace py = pybind11;
 using namespace std;
@@ -162,14 +171,6 @@ meshVerticeInpaint(py::array_t<float> texture, py::array_t<uint8_t> mask,
   }
 }
 
-#include <array>
-#include <cstdint>
-#include <limits>
-#include <numeric>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
-
 namespace {
 
 inline int qem_num_threads() {
@@ -241,9 +242,8 @@ void radix_sort_u64(std::vector<uint64_t> &keys, std::vector<uint64_t> &tmp,
   int shift = 0;
   bool swapped = false;
   while (shift < 64 && (max_key >> shift) != 0) {
-#pragma omp parallel num_threads(nthreads)
-    {
-      int tid = omp_get_thread_num();
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+    for (int tid = 0; tid < nthreads; ++tid) {
       size_t start =
           (n * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
       size_t end =
@@ -262,9 +262,8 @@ void radix_sort_u64(std::vector<uint64_t> &keys, std::vector<uint64_t> &tmp,
         total += c;
       }
     }
-#pragma omp parallel num_threads(nthreads)
-    {
-      int tid = omp_get_thread_num();
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+    for (int tid = 0; tid < nthreads; ++tid) {
       size_t start =
           (n * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
       size_t end =
@@ -353,6 +352,9 @@ std::pair<py::array_t<double>, py::array_t<int64_t>> qemDecimate(
   std::vector<int32_t> f(nf * 3);
   const int64_t *f_in = static_cast<const int64_t *>(f_buf.ptr);
   for (size_t i = 0; i < nf * 3; ++i) {
+    if (f_in[i] < 0 || static_cast<size_t>(f_in[i]) >= nv) {
+      throw std::invalid_argument("face index outside vertex array");
+    }
     f[i] = static_cast<int32_t>(f_in[i]);
   }
 

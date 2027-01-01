@@ -3,6 +3,7 @@ import os
 import socket
 import sys
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
@@ -21,8 +22,10 @@ register_amd_ci(est_time=3, stage="base-b", runner_config="1-gpu-small-amd")
 class HipVmmCompatibilityTest(unittest.TestCase):
     def setUp(self):
         self.moe = SimpleNamespace(enable_eplb=False)
-        self.enterContext(mock.patch.object(transport, "is_hip", return_value=True))
-        self.enterContext(
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(transport, "is_hip", return_value=True))
+        stack.enter_context(
             mock.patch.object(
                 transport, "get_exec", return_value=SimpleNamespace(moe=self.moe)
             )
@@ -57,7 +60,9 @@ class HipDriverTest(unittest.TestCase):
         for name in hip._PROTOTYPES:
             getattr(self.lib, name).return_value = 0
         self.lib.hipGetErrorString.return_value = b"test failure"
-        self.enterContext(mock.patch.object(hip, "_hip", return_value=self.lib))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(hip, "_hip", return_value=self.lib))
         self.fds = [os.memfd_create("mock-hip-native") for _ in range(2)]
         for fd in self.fds:
             self.addCleanup(os.close, fd)

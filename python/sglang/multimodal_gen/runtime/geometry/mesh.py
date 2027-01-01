@@ -194,7 +194,7 @@ def _qem_decimate(
         return v.copy(), f.copy()
     try:
         return qemDecimate(v, f, int(target_faces), int(max_rounds))
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError) as exc:
         logger.debug("Falling back to NumPy _qem_decimate: %s", exc)
     v = v.copy()
     f = f.copy()

@@ -68,8 +68,8 @@ def _make_processor(case, server_mode: str = "full") -> SchedulerBatchResultProc
         decode_offload_manager=None,
         metrics_collector=None,
         metrics_reporter=metrics_reporter,
-        draft_worker=None,
-        model_worker=Mock(),
+        tp_worker=Mock(),
+        spec_worker=None,
         logprob_result_processor=None,
         output_streamer=Mock(),
         beam_coordinator=Mock(),
@@ -267,6 +267,7 @@ def _prefill_batch_and_result(
             sampling_mask_output=None,
         ),
         next_token_ids=torch.tensor(next_tokens),
+        next_draft_input=None,
         extend_input_len_per_req=[2, 3],
         extend_logprob_start_len_per_req=None,
         output_ids=None,
@@ -441,7 +442,7 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
         self.assertEqual(req.output_ids, [7])
         self.assertEqual(req.to_finish.status_code, 400)
         req.update_finish_state.assert_called_once_with(0)
-        processor.model_worker.prepare_for_kv_cache_release.assert_called_once_with(req)
+        processor.tp_worker.prepare_for_kv_cache_release.assert_called_once_with(req)
         release.assert_called_once_with(req, processor.tree_cache, checkpoint=False)
         processor.output_streamer.stream_output.assert_called_once_with([req], False)
 
