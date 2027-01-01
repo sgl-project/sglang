@@ -4,8 +4,6 @@ import resource
 from json import JSONDecodeError
 from typing import Dict, List, Optional, Union
 
-import requests
-from tqdm.asyncio import tqdm
 from transformers import (
     AutoProcessor,
     AutoTokenizer,
@@ -15,6 +13,7 @@ from transformers import (
 
 from sglang.srt.environ import envs
 from sglang.srt.utils.hf_transformers_patches import apply_all_hf_patches
+from sglang.utils import download_and_cache_file as _download_and_cache_file
 
 # This module loads tokenizers and processors straight from transformers.
 apply_all_hf_patches()
@@ -114,40 +113,8 @@ def download_and_cache_hf_file(
 
 
 def download_and_cache_file(url: str, filename: Optional[str] = None):
-    """Read and cache a file from a url."""
-    if filename is None:
-        filename = os.path.join("/tmp", url.split("/")[-1])
-
-    # Check if the cache file already exists
-    if is_file_valid_json(filename):
-        return filename
-
-    print(f"Downloading from {url} to {filename}")
-
-    # Stream the response to show the progress bar
-    response = requests.get(url, stream=True)
-    response.raise_for_status()  # Check for request errors
-
-    # Total size of the file in bytes
-    total_size = int(response.headers.get("content-length", 0))
-    chunk_size = 1024  # Download in chunks of 1KB
-
-    # Use tqdm to display the progress bar
-    with (
-        open(filename, "wb") as f,
-        tqdm(
-            desc=filename,
-            total=total_size,
-            unit="B",
-            unit_scale=True,
-            unit_divisor=1024,
-        ) as bar,
-    ):
-        for chunk in response.iter_content(chunk_size=chunk_size):
-            f.write(chunk)
-            bar.update(len(chunk))
-
-    return filename
+    """Read and cache a URL, refreshing an existing file if it is not valid JSON."""
+    return _download_and_cache_file(url, filename, cache_validator=is_file_valid_json)
 
 
 def is_file_valid_json(path):
