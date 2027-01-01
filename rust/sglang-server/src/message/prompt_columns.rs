@@ -40,6 +40,8 @@ pub struct PromptColumnLayout {
     pub dtype: PromptDtype,
     pub rows: u32,
     pub width: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub packed: bool,
 }
 
 impl PromptColumnLayout {

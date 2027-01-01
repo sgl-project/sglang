@@ -10,6 +10,7 @@ import re
 import unittest
 
 import openai
+from PIL import Image
 
 from sglang.test.ci.ci_register import declare_models, register_cuda_ci
 from sglang.test.test_utils import (
@@ -177,6 +178,7 @@ class TestDeepseekOCRServer(TestOpenAIMLLMServerBase):
     model = "deepseek-ai/DeepSeek-OCR"
     trust_remote_code = False
     extra_args = [
+        "--dtype=float16",  # as on the cookbook page
         "--mem-fraction-static=0.70",
         "--cuda-graph-max-bs-decode=4",
     ]
@@ -203,13 +205,15 @@ class TestDeepseekOCRServer(TestOpenAIMLLMServerBase):
         assert response.usage.completion_tokens > 0
         assert response.usage.total_tokens > 0
 
-    def test_single_image_chat_completion(self):
+    def _check_ocr(self, scale: int):
         client = openai.Client(api_key=self.api_key, base_url=self.base_url)
         # Keep fetching the OCR fixture out of the server's media request deadline.
         image_path = self.get_or_download_file(
             "https://raw.githubusercontent.com/sgl-project/sgl-test-files/refs/heads/main/images/ocr-text.png"
         )
-        image_url = f"data:image/png;base64,{encode_image_base64(image_path)}"
+        with Image.open(image_path) as image:
+            page = image.resize((image.width * scale, image.height * scale))
+        image_url = f"data:image/png;base64,{encode_image_base64(page)}"
 
         response = client.chat.completions.create(
             model="default",
@@ -233,6 +237,16 @@ class TestDeepseekOCRServer(TestOpenAIMLLMServerBase):
         )
 
         self.verify_single_image_response_for_ocr(response)
+
+    def test_single_image_chat_completion(self):
+        self._check_ocr(scale=1)
+
+    def test_tiled_image_chat_completion(self):
+        """An image above 640 px is also encoded as local tiles.
+
+        A dtype mismatch there raises in the prefill forward and stops the server.
+        """
+        self._check_ocr(scale=2)
 
 
 # Delete the mixin classes so that they are not collected by pytest

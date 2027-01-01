@@ -22,7 +22,7 @@ _BLOCKED_DECORATORS = {
 _IMMUTABLE_LITERALS = (type(None), bool, int, float, str, bytes)
 
 
-class ImportChange(msgspec.Struct, frozen=True):
+class ImportChange(msgspec.Struct, frozen=True, kw_only=True):
     """For 'from m import x as y', module=m, imported_name=x and bound_name=y."""
 
     module: str
@@ -61,9 +61,9 @@ def parse_source(source: str | bytes) -> ast.Module:
     encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
     if encoding not in ("utf-8", "utf-8-sig"):
         raise ValueError(f"Unsupported source encoding {encoding}")
-    # ast.parse alone accepts invalid scopes such as a top-level return.
-    compile(raw, "<live_update>", "exec", dont_inherit=True)
     tree = ast.parse(raw)
+    # ast.parse alone accepts invalid scopes such as a top-level return.
+    compile(tree, "<live_update>", "exec", dont_inherit=True)
     strip_docstrings(tree)
     return tree
 
@@ -246,7 +246,13 @@ def _compatible(old, new):
 
 def _imports(nodes, local=False):
     return {
-        ImportChange(mod, name, attr, alias.asname is not None, local)
+        ImportChange(
+            module=mod,
+            bound_name=name,
+            imported_name=attr,
+            aliased=alias.asname is not None,
+            local=local,
+        )
         for n in nodes
         if isinstance(n, (ast.ImportFrom, ast.Import))
         for (name, mod, attr), alias in zip(import_bindings(n), n.names)

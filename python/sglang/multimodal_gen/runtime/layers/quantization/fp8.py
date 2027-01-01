@@ -34,6 +34,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
     _apply_pertensor_fp8_bmm,
     _can_use_pertensor_fp8_bmm,
+    try_sm100_per_tensor_fp8_linear,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     request_allows_lossless,
@@ -410,6 +411,7 @@ class Fp8LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: Module) -> None:
         layer.use_flashinfer_bmm = False
+        layer._sm100_uniform_weight_scale = False
         if self.per_channel_serialized:
             # Rowwise FP8 checkpoints store weights in the conventional
             # (out_features, in_features) layout, while apply_fp8_linear expects
@@ -553,7 +555,10 @@ class Fp8LinearMethod(LinearMethodBase):
 
                 if layer.use_flashinfer_bmm and not weight.is_contiguous():
                     weight = weight.contiguous()
-                # Update layer with new values.
+                layer._sm100_uniform_weight_scale = (
+                    layer.weight_scale.numel() == 1
+                    or not (self.cutlass_fp8_supported or self.use_marlin)
+                )
                 layer.weight = Parameter(weight.t(), requires_grad=False)
                 layer.weight_scale = Parameter(weight_scale, requires_grad=False)
                 if is_static_activation:
@@ -677,6 +682,17 @@ class Fp8LinearMethod(LinearMethodBase):
         if layer.use_flashinfer_bmm and request_allows_lossless():
             return _apply_pertensor_fp8_bmm(layer, x, bias)
 
+        sm100_out = try_sm100_per_tensor_fp8_linear(
+            input=x,
+            weight=layer.weight,
+            weight_scale=layer.weight_scale,
+            input_scale=layer.input_scale,
+            bias=bias,
+            uniform_weight_scale=layer._sm100_uniform_weight_scale,
+            pre_quant_output_dtype=layer.orig_dtype,
+        )
+        if sm100_out is not None:
+            return sm100_out
         return apply_fp8_linear(
             input=x,
             weight=layer.weight,

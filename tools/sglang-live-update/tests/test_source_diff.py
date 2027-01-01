@@ -38,8 +38,20 @@ def f(x, scale=1, *, enabled=True):
     assert diff.constants == {"LIMIT": (True, 1, 2)}
     assert diff.defaults == {"f": ((1,), {"enabled": True}, None)}
     assert set(diff.imports) == {
-        ImportChange("math", "round_down", "floor", True, False),
-        ImportChange("os.path", "os", None, False, True),
+        ImportChange(
+            module="math",
+            bound_name="round_down",
+            imported_name="floor",
+            aliased=True,
+            local=False,
+        ),
+        ImportChange(
+            module="os.path",
+            bound_name="os",
+            imported_name=None,
+            aliased=False,
+            local=True,
+        ),
     }
 
 
