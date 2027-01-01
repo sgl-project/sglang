@@ -254,6 +254,16 @@ async def benchmark(
     else:
         raise ValueError(f"Unknown backend: {args.backend}")
 
+    if args.cache_report:
+        sglang_backends = ("sglang", "sglang-native", "sglang-oai", "sglang-oai-chat")
+        if args.backend not in sglang_backends:
+            print("WARNING: --cache-report is only supported with sglang backends.")
+        elif args.backend in ("sglang-oai", "sglang-oai-chat"):
+            extra_request_body = {
+                **extra_request_body,
+                "return_cached_tokens_details": True,
+            }
+
     is_mooncake = args.dataset_name == "mooncake"
     # Multi-turn iff prompt[0] is a valid per-round payload. Single-shot
     # OpenAI messages (List[Dict]) is excluded since its first element is a dict.
@@ -755,13 +765,6 @@ def run_benchmark(
     extra_request_body = {}
     if args.extra_request_body:
         extra_request_body = json.loads(args.extra_request_body)
-
-    if args.cache_report:
-        sglang_backends = ("sglang", "sglang-native", "sglang-oai", "sglang-oai-chat")
-        if args.backend not in sglang_backends:
-            print("WARNING: --cache-report is only supported with sglang backends.")
-        elif args.backend in ("sglang-oai", "sglang-oai-chat"):
-            extra_request_body["return_cached_tokens_details"] = True
 
     # Inject bootstrap fields for fake decode benchmarking
     if args.fake_prefill:
