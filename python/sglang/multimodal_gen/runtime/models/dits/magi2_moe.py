@@ -1044,6 +1044,26 @@ class Magi2MultiHeadExperts(nn.Module):
             (stop - start) * per_head,
         )
 
+    def run_head(
+        self, owned: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, head: int
+    ) -> torch.Tensor:
+        from sglang.srt.layers.moe.moe_runner.triton_utils import override_config_lookup
+
+        # Use the expert bank and GEMM tiling of the original multi-head call
+        # so splitting the return does not change the accumulation order.
+        start = head - head % self.heads_per_call
+        stop = min(start + self.heads_per_call, self.num_heads)
+        with override_config_lookup(
+            num_tokens=owned.shape[0] * (stop - start), top_k=ids.shape[-1]
+        ):
+            return self._run_head_range(
+                owned[:, head],
+                ids[:, head].contiguous(),
+                weights[:, head].contiguous(),
+                start=start,
+                stop=stop,
+            )
+
     def _unfused(self, tokens, ids, weights):
         """Preserve the base model's rounding through each expert and the reduction."""
         n = self.num_heads
@@ -1622,6 +1642,21 @@ def _nccl_exchange_beside(send: torch.Tensor, group: dist.ProcessGroup, beside):
         work.wait()
 
 
+@functools.lru_cache(maxsize=None)
+def _group_has_ranked_moe(
+    group: dist.ProcessGroup, head_dim: int, intermediate_size: int
+) -> bool:
+    from sglang.kernels.ops.diffusion import magi2_moe_ranked_supported
+
+    # Every peer must issue the same number of return collectives, even if
+    # only some GPUs can use the fused router and its all-head histogram.
+    device = torch.device("cuda", torch.cuda.current_device())
+    supported = magi2_moe_ranked_supported(device, head_dim, intermediate_size)
+    flag = torch.tensor(int(supported), device=device, dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
+    return bool(flag.item())
+
+
 class Magi2MultiHeadMoE(nn.Module):
     """A rank owns a contiguous run of whole heads, keeping top-k rank-local so no expert score crosses a rank."""
 
@@ -1662,6 +1697,21 @@ class Magi2MultiHeadMoE(nn.Module):
         self.hidden_size = hidden_size
         self.head_dim = hidden_size // num_heads
         self.local_num_heads = num_heads // self.ep_size
+
+        mode = (
+            "off" if fp32_combine else envs.SGLANG_DIFFUSION_MAGI2_PREVIEW_MOE_PIPELINE
+        )
+        if mode not in ("off", "head", "token"):
+            raise ValueError(
+                f"Invalid SGLANG_DIFFUSION_MAGI2_PREVIEW_MOE_PIPELINE={mode!r}"
+            )
+        self.pipeline = mode if self.ep_size > 1 else "off"
+        self._ranked_on_group = (
+            self.pipeline == "head"
+            and self.local_num_heads > 1
+            and torch.cuda.is_available()
+            and _group_has_ranked_moe(ep_group, self.head_dim, intermediate_size)
+        )
 
         self.router = Magi2MultiHeadRouter(
             num_heads=self.local_num_heads,
@@ -1782,6 +1832,80 @@ class Magi2MultiHeadMoE(nn.Module):
             _resolved_tail_ranges=_resolved_tail_ranges,
         )
         return self._scatter_owned_heads(out, num_tokens=num_tokens)
+
+    def forward_preview(self, x, shared, specific):
+        """Overlap the Preview shared experts with EP dispatch and return."""
+        if self.pipeline == "token":
+            return self._pipeline_tokens(x, shared, specific)
+        if self.local_num_heads == 1 or (
+            self._ranked_on_group and request_allows("lossless")
+        ):
+            return self._forward_nccl(x, shared, specific, None, None)
+
+        recv, (agnostic, modality) = _nccl_exchange_beside(
+            self._pack_gather(x), self.ep_group, lambda: (shared(), specific())
+        )
+        routed = self._run_and_return_heads(self._unpack_gather(recv))
+        return routed, agnostic, modality
+
+    def _pipeline_tokens(self, x, shared, specific):
+        def exchange(send):
+            recv = torch.empty_like(send)
+            work = dist.all_to_all_single(
+                recv, send, group=self.ep_group, async_op=True
+            )
+            return send, recv, work
+
+        # Split before dispatch so all peers return matching token ranges,
+        # including the shorter last chunk for an odd number of rows.
+        pending = []
+        returns = []
+        try:
+            for part in x.chunk(2):
+                pending.append(exchange(self._pack_gather(part)))
+            agnostic = shared()
+            while pending:
+                send, recv, work = pending.pop(0)
+                work.wait()
+                del send
+                out = self._run_local_experts(self._unpack_gather(recv))
+                returns.append(exchange(self._pack_scatter(out)))
+            modality = specific()
+        finally:
+            for _, _, work in pending + returns:
+                work.wait()
+
+        parts = [
+            recv.view(self.ep_size, -1, self.local_num_heads, self.head_dim).transpose(
+                0, 1
+            )
+            for _, recv, _ in returns
+        ]
+        return torch.cat(parts).flatten(1), agnostic, modality
+
+    @torch._dynamo.disable()
+    def _run_and_return_heads(self, owned: torch.Tensor) -> torch.Tensor:
+        tokens, heads, dim = owned.shape
+        rows = tokens // self.ep_size
+        ids, weights = self.router(owned)
+        ids = ids.view(tokens, heads, -1)
+        weights = weights.view(tokens, heads, -1)
+        returned = owned.new_empty((heads, self.ep_size, rows, dim))
+        pending = []
+        try:
+            for head in range(heads):
+                output = self.experts.run_head(owned, ids, weights, head)
+                work = dist.all_to_all_single(
+                    returned[head],
+                    output.view(self.ep_size, rows, dim),
+                    group=self.ep_group,
+                    async_op=True,
+                )
+                pending.append((output, work))
+        finally:
+            for _, work in pending:
+                work.wait()
+        return returned.permute(2, 1, 0, 3).reshape(rows, self.hidden_size)
 
     def forward_beside(
         self,
