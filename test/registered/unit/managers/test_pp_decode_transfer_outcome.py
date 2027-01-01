@@ -142,6 +142,26 @@ class _PopTransferredCase(CustomTestCase):
 
 
 class TestPopTransferredFollowsConsensusOutcome(_PopTransferredCase):
+    def test_pending_transfer_can_publish_then_fail_by_consensus(self):
+        """Pending polls must still publish ready metadata and honor a peer abort."""
+        pending = _decode_req("f", KVPoll.Transferring)
+        pending.pending_metadata = (SimpleNamespace(query=lambda: True), (), {})
+        pending.pending_receive = None
+        pending.is_rebootstrap = False
+        pending.kv_receiver.send_metadata = MagicMock()
+        queue = _transfer_queue([pending])
+        dst = IndexedReqList(ListKind.WAITING)
+
+        self.assertEqual(queue.move_transferred_with_outcomes(dst), ([], {}))
+        self.assertIsNone(pending.pending_metadata)
+        self.assertEqual(list(queue.queue.items()), [pending])
+
+        self.assertEqual(
+            queue.move_transferred_with_outcomes(dst, {"f": True}), ([], {"f": True})
+        )
+        self.assertFalse(queue.queue)
+        self.assertFalse(dst)
+
     def test_consensus_failure_overrides_a_local_success(self):
         admitted = _decode_req("s", KVPoll.Success)
         failed_elsewhere = _decode_req("f", KVPoll.Success)
