@@ -23,13 +23,13 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_world_size,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     gather_seq,
     shard_like,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
-from sglang.multimodal_gen.runtime.models.dits.sana_wm_components import (
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.layers import (
     CaptionEmbedder,
     PatchEmbedMS3D,
     T2IFinalLayer,
@@ -49,6 +49,11 @@ class SanaVideo2RotaryPosEmbed(WanRotaryPosEmbed):
     def _apply(self, fn, recurse=True):
         # Keep complex128 frequencies; forward moves them to the input device.
         return self
+
+    def forward(self, fhw, device, frame_index=None):
+        if self._freqs.device != device:
+            self._freqs = self._freqs.to(device)
+        return super().forward(fhw, device, frame_index)
 
 
 class ChannelRMSNorm(_RMSNorm):

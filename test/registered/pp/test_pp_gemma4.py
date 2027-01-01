@@ -2,7 +2,6 @@ import time
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
@@ -12,6 +11,7 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     is_in_amd_ci,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 # tp=1 pp=2 -- two GPUs.
@@ -51,7 +51,7 @@ class TestGemma4PPAccuracy(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
         # Gemma4 is instruction-tuned and doesn't follow few-shot completion
@@ -104,13 +104,16 @@ class TestGemma4PLEPPAccuracy(unittest.TestCase):
                 "--trust-remote-code",
                 "--enable-multimodal",
                 # Required for PLE under PP — see Gemma4TextModel guard.
-                "--disable-cuda-graph",
+                "--cuda-graph-backend-decode",
+                "disabled",
+                "--cuda-graph-backend-prefill",
+                "disabled",
             ],
         )
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
         # Eager-path baseline ~0.92; gate 0.80 catches PLE breakage

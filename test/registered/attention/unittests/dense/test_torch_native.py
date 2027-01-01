@@ -4,6 +4,7 @@ import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kits.attention_unittest import case_checks, dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DenseAttentionCase,
     make_dense_cases,
@@ -11,9 +12,9 @@ from sglang.test.kits.attention_unittest.attention_methods.dense_attention impor
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=12, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=28, stage="base-b", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=20, suite="stage-b-test-1-gpu-large-amd")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-large-amd")
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
@@ -60,51 +61,20 @@ class TestTorchNativeDenseAttentionBackendCorrectness(CustomTestCase):
     )
 
     def test_projected_dense_attention_cases(self):
-        for case in self.CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_dense_attention_case(self, case)
+        case_checks.run_cases(self, self.CASES, run_dense_attention_case)
 
     def test_runner_mode_eager_cases(self):
-        for case in self.RUNNER_EAGER_CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_dense_attention_case(self, case)
+        case_checks.run_cases(self, self.RUNNER_EAGER_CASES, run_dense_attention_case)
 
     # Layout-robustness. See dense/test_triton.py for full rationale.
     # torch_native uses PyTorch SDPA on per-token-loc K/V gathered from
     # the cache, so all non-tidy layouts pass.
-    LAYOUT_ROBUSTNESS_CASES = (
-        DenseAttentionCase(
-            name="layout_extend_two_request_ragged",
-            backend="torch_native",
-            forward_mode=ForwardMode.EXTEND,
-            num_heads=12,
-            num_kv_heads=12,
-            page_size=16,
-            prefix_lens=(8, 16),
-            extend_lens=(8, 16),
-        ),
-        DenseAttentionCase(
-            name="layout_decode_page_boundary",
-            backend="torch_native",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=12,
-            num_kv_heads=12,
-            page_size=16,
-            prefix_lens=(15, 16, 17),
-        ),
-    )
+    LAYOUT_ROBUSTNESS_CASES = dense_cases.layout_cases("torch_native")
 
     def test_layout_robustness_cases(self):
-        for case in self.LAYOUT_ROBUSTNESS_CASES:
-            # shuffled_pages is the default and already covered.
-            for layout in (
-                "interleaved_pages",
-                "non_monotonic_extend",
-            ):
-                if layout == "non_monotonic_extend" and case.forward_mode.is_decode():
-                    continue
-                with self.subTest(case=case.name, layout=layout):
-                    run_dense_attention_case(self, case, loc_layout=layout)
+        case_checks.check_layouts(
+            self, self.LAYOUT_ROBUSTNESS_CASES, run_dense_attention_case
+        )
 
 
 if __name__ == "__main__":

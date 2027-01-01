@@ -16,8 +16,8 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_npu_ci(est_time=400, suite="base-b-test-4-npu-a3")
-register_npu_ci(est_time=400, suite="nightly-4-npu-a3", nightly=True)
+register_npu_ci(est_time=400, suite="extra-b-test-4-npu-a3", nightly=True)
+register_npu_ci(est_time=400, suite="nightly-test-4-npu-a3", nightly=True)
 
 _ASCEND_BACKEND = "ascend"
 
@@ -45,7 +45,8 @@ _COMMON_ARGS = [
     "decode",
     "--mem-fraction-static",
     "0.7",
-    "--disable-cuda-graph",
+    "--disable-decode-cuda-graph",
+    "--disable-prefill-cuda-graph",
     "--dtype",
     "bfloat16",
 ]
@@ -107,7 +108,6 @@ class TestNpuSpeculativeDraftParams(CustomTestCase):
         self.assertEqual(health_resp.status_code, 200)
 
         # 2. Get server info and assert parameter values
-        # Note: /get_server_info is deprecated, use /server_info instead.
         info_resp = requests.get(f"{self.base_url}/server_info", timeout=10)
         self.assertEqual(info_resp.status_code, 200)
         info = info_resp.json()

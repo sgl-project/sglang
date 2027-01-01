@@ -2,7 +2,7 @@
 """SubBlock block-sparse attention backend.
 
 Routes a SubBlock plan to SGLang's CuTe-DSL block-sparse FlashAttention kernel
-on SM90 or FlashInfer's architecture-specific kernels on SM100 and SM120. A
+on SM90 or FlashInfer's architecture-specific kernels on SM100, SM103 and SM120. A
 log-sum-exp over query/key sub-block pairs selects the blocks (see
 ``backends/subblock_sparse/``).
 Everything is training-free: the router runs before attention and produces
@@ -19,17 +19,17 @@ individual keys of the defaults below::
     --attention-backend-config '{"sparsity": 0.85}'
 
 Requirements inherited from the kernels: compute capability 9.0 (Hopper) or
-10.0/12.0 (Blackwell), bf16, head_dim 128. Hopper uses SGLang's CuTe-DSL SM90
+10.0/10.3/12.0 (Blackwell), bf16, head_dim 128. Hopper uses SGLang's CuTe-DSL SM90
 block-sparse FlashAttention kernel by default; ``compute_mode="sage_fp8"``
-selects native SageAttention2 on SM90 and FlashInfer's CuTe-DSL Sage kernel
-on SM120, both using INT8 QK and FP8 PV. SM100 uses the BF16 kernel because
-its Sage path does not support SubBlock's variable counts and partial blocks.
+selects native SageAttention2 on SM90 and FlashInfer's CAKE Sage kernel
+on SM120, both using INT8 QK and FP8 PV. SM100 and SM103 use BF16 for
+SubBlock's variable counts and partial blocks.
 Inside the DiT, unsupported calls run dense instead; unsupported GPU
 architectures are rejected.
 
 ``--attention-backend`` reaches every component, and the text encoder admits
 only fa / torch_sdpa / sage_attn_3. Pair it with
-``--component-attention-backends text_encoder=fa`` on SM90/SM100, or
+``--component-attention-backends text_encoder=fa`` on SM90/SM100/SM103, or
 ``text_encoder=torch_sdpa`` on SM120; see the README.
 """
 
@@ -53,6 +53,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse imp
     SubBlockRouter,
     load_bsa_attn_blk64_fwd,
     load_bsa_attn_sm120_blk64_fwd,
+)
+from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.metadata import (
+    _cached_block_sizes,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
@@ -124,23 +127,16 @@ def _dit_layer_index(prefix: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-@functools.lru_cache(maxsize=8)
-def _cached_block_sizes(seq_len: int, device: torch.device) -> torch.Tensor:
-    """Per-block real token counts; identical for every layer and step.
-
-    Rebuilding it per call costs an arange plus a clamp launch on the critical
-    path for a tensor that only depends on the sequence length.
-    """
-    return SubBlockRouter.block_sizes(seq_len, device)
+def _block_sizes(seq_len: int, device: torch.device) -> torch.Tensor:
+    # A captured graph must own the tensor and cannot wait on an eager event.
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return SubBlockRouter.block_sizes(seq_len, device)
+    return _cached_block_sizes(seq_len, device)
 
 
 @functools.lru_cache(maxsize=1)
 def _load_sm90_block_sparse_attention():
-    """Load the CuTe-DSL Hopper path only when an SM90 device selects it.
-
-    Keeping these imports lazy avoids pulling the sizeable CuTe dependency tree
-    into the existing SM100 path, whose FlashInfer blk64 kernel is plain CUDA.
-    """
+    """Load the CuTe-DSL Hopper path only when an SM90 device selects it."""
     from sglang.kernels.ops.attention.flash_attn.cute.block_sparsity import (
         BlockSparseTensorsTorch,
     )
@@ -228,14 +224,21 @@ def _sm100_sparse_attention(
     softmax_scale: float,
     block_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run a SubBlock routing plan through FlashInfer's SM100 kernel."""
+    """Run a SubBlock routing plan through FlashInfer's SM100/SM103 kernel."""
+    key_length = k.shape[1]
+    padding = -key_length % SUBBLOCK_SPARSE_BLOCK_SIZE
+    if padding:
+        # blk64 reads full tiles even for masked keys. A zero probability
+        # times a NaN past the end of V still poisons the output.
+        k = torch.nn.functional.pad(k, (0, 0, 0, 0, 0, padding))
+        v = torch.nn.functional.pad(v, (0, 0, 0, 0, 0, padding))
     out = load_bsa_attn_blk64_fwd()(
         q,
         k,
         v,
         q2k_block_index,
         topk,
-        block_sizes=_cached_block_sizes(k.shape[1], k.device),
+        block_sizes=_block_sizes(key_length, k.device),
         q2k_block_nums=block_counts,
         softmax_scale=softmax_scale,
     )
@@ -253,8 +256,8 @@ def _load_sm120_sage_ops():
         )
     except (ImportError, OSError) as exc:
         raise ImportError(
-            "SM120 SubBlock sage_fp8 requires FlashInfer with the CuTe-DSL "
-            "SM120 Sage backend and quantize_sage_qkv_sm120."
+            "SM120 SubBlock sage_fp8 requires FlashInfer with the "
+            "SM120 CAKE Sage backend and quantize_sage_qkv_sm120."
         ) from exc
     return quantize_sage_qkv_sm120, bsa_attn_sm120_blk64_sage_fwd
 
@@ -268,22 +271,30 @@ def _sm120_sage_fp8_sparse_attention(
     softmax_scale: float,
     block_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Quantize BSHD activations online and execute a Q64 x K64 Sage plan."""
+    """Quantize BSHD views online and execute a Q64 x K64 CAKE Sage plan."""
     quantize, attention = _load_sm120_sage_ops()
-    q_hnd, k_hnd, v_hnd = (x.transpose(1, 2).contiguous() for x in (q, k, v))
+    # The quantizer reads BHSD strides; only the head dimension must be
+    # contiguous. Preserve packed QKV views instead of copying BF16 inputs.
+    q_hnd, k_hnd, v_hnd = (x.transpose(1, 2) for x in (q, k, v))
     quantized = quantize(q_hnd, k_hnd, v_hnd)
     out = attention(
         *quantized,
         q2k_block_index.contiguous(),
         topk,
-        block_sizes=_cached_block_sizes(k.shape[1], k.device),
+        block_sizes=_block_sizes(k.shape[1], k.device),
         q2k_block_nums=(
             block_counts.contiguous() if block_counts is not None else None
         ),
         softmax_scale=softmax_scale,
-        backend="cute_dsl",
+        out=torch.empty(q_hnd.shape, dtype=torch.bfloat16, device=q.device),
+        uniform_block_count=block_counts is None,
+        contiguous_block_indices=False,
+        backend="cake",
     )
-    return out.transpose(1, 2).contiguous()
+    # Preserve contiguous BSHD output for ordinary contiguous callers. Packed
+    # QKV callers copy each segment into their destination and can use the view.
+    result = out.transpose(1, 2)
+    return result.contiguous() if q.is_contiguous() else result
 
 
 def _sm120_sparse_attention(
@@ -303,7 +314,7 @@ def _sm120_sparse_attention(
         v,
         q2k_block_index,
         topk,
-        block_sizes=_cached_block_sizes(k.shape[1], k.device),
+        block_sizes=_block_sizes(k.shape[1], k.device),
         q2k_block_nums=block_counts,
         softmax_scale=softmax_scale,
     )
@@ -323,10 +334,10 @@ def _get_subblock_sparse_attention_runner(
             return _sm90_sparse_attention
         if compute_mode == "sage_fp8":
             return _sm90_sage_fp8_sparse_attention
-    if capability == (10, 0):
+    if capability in ((10, 0), (10, 3)):
         if compute_mode != "bf16":
             raise RuntimeError(
-                "SM100 FlashInfer Sage does not support SubBlock variable block "
+                "SM100/SM103 FlashInfer Sage does not support SubBlock variable block "
                 "counts and partial blocks; use compute_mode='bf16'."
             )
         return _sm100_sparse_attention
@@ -335,7 +346,7 @@ def _get_subblock_sparse_attention_runner(
             return _sm120_sage_fp8_sparse_attention
         return _sm120_sparse_attention
     raise RuntimeError(
-        "SubBlock sparse attention supports compute capability 9.0, 10.0, or 12.0; "
+        "SubBlock sparse attention supports compute capability 9.0, 10.0, 10.3, or 12.0; "
         f"this tensor is on a {capability[0]}.{capability[1]} device."
     )
 
@@ -353,7 +364,7 @@ def _run_subblock_sparse_attention(
     """Dispatch a prepared routing plan to Hopper or Blackwell.
 
     SM90 requires every active index prefix to be sorted in ascending order;
-    SM100 and SM120 accept the router's original order. Heterogeneous callers
+    SM100, SM103 and SM120 accept the router's original order. Heterogeneous callers
     must sort compact sparse prefixes before expanding them to full-width dense
     rows.
     """
@@ -383,10 +394,6 @@ class SubBlockSparseAttentionBackend(AttentionBackend):
         return SubBlockSparseAttentionImpl
 
     @staticmethod
-    def get_metadata_cls() -> type[SubBlockSparseAttentionMetadata]:
-        return SubBlockSparseAttentionMetadata
-
-    @staticmethod
     def get_builder_cls() -> type[SubBlockSparseAttentionMetadataBuilder]:
         return SubBlockSparseAttentionMetadataBuilder
 
@@ -413,13 +420,37 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
     n_q: int
     min_seq_len: int
     compute_mode: str
+    quantize_before_a2a: bool = False
+    dense_compute_mode: str = "auto"
+    prepared_backend: str = "nccl"
 
     @classmethod
     def from_server_args(cls) -> SubBlockSparseSchedule:
         from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 
         config = get_global_server_args().attention_backend_config or {}
+        prepared_backend = config.get("prepared_backend", "nccl")
         compute_mode = str(config.get("compute_mode", DEFAULT_COMPUTE_MODE))
+        dense_compute_mode = config.get("dense_compute_mode", "auto")
+        if dense_compute_mode not in ("auto", "bf16", "sage_fp8", "cake"):
+            raise ValueError(
+                "subblock dense_compute_mode must be 'auto', 'bf16', 'sage_fp8' or 'cake'"
+            )
+        if dense_compute_mode in ("sage_fp8", "cake") and compute_mode != "sage_fp8":
+            raise ValueError(
+                f"subblock dense_compute_mode={dense_compute_mode!r} requires compute_mode='sage_fp8'"
+            )
+        quantize_before_a2a = config.get("quantize_before_a2a", False)
+        if type(quantize_before_a2a) is not bool:
+            raise ValueError("subblock quantize_before_a2a must be a boolean")
+        if quantize_before_a2a and compute_mode != "sage_fp8":
+            raise ValueError(
+                "subblock quantize_before_a2a requires compute_mode='sage_fp8'"
+            )
+        if dense_compute_mode == "cake" and not quantize_before_a2a:
+            raise ValueError(
+                f"dense_compute_mode={dense_compute_mode} requires prepared Sage QKV"
+            )
         # Use 16-token pooling cells for both K128 (SM90) and K64 (SM120).
         default_n_k = (
             _sage_key_block_size() // 16 if compute_mode == "sage_fp8" else DEFAULT_N_K
@@ -436,6 +467,9 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
             n_q=int(config.get("n_q", DEFAULT_N_Q)),
             min_seq_len=int(config.get("min_seq_len", DEFAULT_MIN_SEQ_LEN)),
             compute_mode=compute_mode,
+            quantize_before_a2a=quantize_before_a2a,
+            dense_compute_mode=dense_compute_mode,
+            prepared_backend=prepared_backend,
         )
         if not 0.0 <= schedule.sparsity < 1.0:
             raise ValueError(
@@ -518,7 +552,38 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
             )
 
     def _build_dense_impl(self, *, causal: bool) -> AttentionImpl:
-        """Flash attention, used wherever the schedule excludes sparsity."""
+        """Keep the existing fallback unless SM120 dense Sage is opted into.
+
+        Prepared Sage enables dense Sage by default. Ordinary Sage SubBlock
+        remains usable with FlashInfer alone; dense Sage after BF16 exchange
+        requires an explicit dense_compute_mode='sage_fp8'.
+        """
+        dense_sage = self.schedule.dense_compute_mode == "sage_fp8" or (
+            self.schedule.dense_compute_mode == "auto"
+            and self.schedule.quantize_before_a2a
+        )
+        if (
+            self.schedule.compute_mode == "sage_fp8"
+            and dense_sage
+            and self.layer_idx is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (12, 0)
+        ):
+            from sglang.multimodal_gen.runtime.layers.attention.backends.sage_attn import (
+                SageAttentionImpl,
+            )
+
+            return SageAttentionImpl(
+                num_heads=self.num_heads,
+                head_size=self.head_size,
+                causal=causal,
+                softmax_scale=self.softmax_scale,
+                num_kv_heads=self.num_kv_heads,
+                prefix=f"{self.prefix}.dense",
+                packed_trailing_padding=True,
+                quantize_before_a2a=self.schedule.quantize_before_a2a,
+                prepared_backend=self.schedule.prepared_backend,
+            )
         from sglang.multimodal_gen.runtime.layers.attention.selector import (
             get_attn_backend,
         )

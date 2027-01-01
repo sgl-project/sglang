@@ -16,7 +16,6 @@ from sglang.srt.mem_cache.kv.alloc.pricing import (
     RELAYOUT,
     BandSnapshot,
     ChainSnapshot,
-    PlanTake,
     feasible,
     first_plan,
     move_order,
@@ -26,7 +25,7 @@ from sglang.srt.mem_cache.kv.alloc.pricing import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 def _band(name, grow, e, *, num_pages, min_page, low, high, live, fixed=None):
@@ -245,6 +244,8 @@ class TestChainPlan(CustomTestCase):
                 got = plan(chain, demands, step) is not None
                 counts[step][expected] += 1
                 self.assertEqual(got, expected, (step, chain, demands))
+                if step == RELAYOUT:
+                    self.assertEqual(feasible(chain, demands), expected)
         # Both answers occur at every step: the generator exercises the edges.
         for step, (no, yes) in counts.items():
             self.assertGreater(min(no, yes), 200, step)
@@ -464,15 +465,6 @@ class TestChainPlan(CustomTestCase):
                     feasible(empty, demands),
                     first_plan(empty, demands) is not None,
                 )
-
-    def test_a_whole_prefix_keeps_the_take_extent(self):
-        take = PlanTake(reuse=2, side="high", pages=(2, 4), low_byte=4, high_byte=16)
-        self.assertEqual(take.prefix(take.count()), take)
-        # A shorter prefix names its pages only: holes first, then the
-        # extension next to the band's span.
-        self.assertEqual(take.prefix(3), PlanTake(reuse=2, side="high", pages=(2, 3)))
-        low = PlanTake(side="low", pages=(4, 8), low_byte=16, high_byte=40)
-        self.assertEqual(low.prefix(1), PlanTake(side="low", pages=(7, 8)))
 
 
 class TestPlacement(CustomTestCase):

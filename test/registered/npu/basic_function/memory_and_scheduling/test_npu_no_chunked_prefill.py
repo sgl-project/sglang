@@ -10,10 +10,10 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 
-register_npu_ci(est_time=400, suite="full-1-npu-a3", nightly=True)
+register_npu_ci(est_time=400, suite="full-test-1-npu-a3", nightly=True)
 
 
 class TestNoChunkedPrefill(CustomTestCase):
@@ -30,7 +30,8 @@ class TestNoChunkedPrefill(CustomTestCase):
         other_args = [
             "--attention-backend",
             "ascend",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph",
+            "--disable-prefill-cuda-graph",
             "--chunked-prefill-size",
             "-1",
             "--disable-radix-cache",
@@ -60,7 +61,7 @@ class TestNoChunkedPrefill(CustomTestCase):
         self.assertGreaterEqual(metrics["score"], 0.65)
 
     def test_no_chunked_prefill_without_radix_cache(self):
-        res = run_bench_serving(
+        res = run_bench_server_traffic(
             model=LLAMA_3_1_8B_INSTRUCT_WEIGHTS_PATH,
             num_prompts=10,
             request_rate=float("inf"),

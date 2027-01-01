@@ -9,7 +9,9 @@ from sglang.kernels.ops.moe.gguf_moe_weights_aot import resolve_gguf_moe_weights
 from sglang.srt.utils import is_musa
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=10, stage="nightly", runner_config="1-gpu-small")
+register_cuda_ci(
+    est_time=10, stage="base-b-kernel-benchmark", runner_config="1-gpu-small"
+)
 
 
 def torch_weight(outputs, weights, ids):
@@ -21,18 +23,25 @@ def torch_weight(outputs, weights, ids):
 @marker.parametrize(
     "dtype", [torch.float16, torch.bfloat16, torch.float32], [torch.float16]
 )
-@marker.benchmark("provider", ["aot", "torch"])
+@marker.benchmark("provider", ["aot" if is_musa() else "triton", "torch"], gate=[])
 def benchmark(tokens, hidden, dtype, provider):
     device = "musa" if is_musa() else "cuda"
-    native = resolve_gguf_moe_weights(device)
-    if provider == "aot" and native is None:
-        marker.skip("Native GGUF weighting requires a rebuilt kernel provider")
+    if provider == "aot":
+        weight = resolve_gguf_moe_weights(device)
+        if weight is None:
+            marker.skip("Native GGUF weighting requires a rebuilt MUSA provider")
+    elif provider == "triton":
+        from sglang.kernels.ops.moe.gguf_moe_weights import (
+            apply_gguf_moe_weights as weight,
+        )
+    else:
+        weight = torch_weight
     outputs = torch.ones(tokens * 8, hidden, device=device, dtype=dtype)
     # Unit weights keep repeated in-place calls numerically stable.
     weights = torch.ones(tokens, 8, device=device)
     ids = torch.zeros(tokens, 8, dtype=torch.int32, device=device)
     return marker.do_bench(
-        native if provider == "aot" else torch_weight,
+        weight,
         input_args=(outputs, weights, ids),
         memory_output=(outputs,),
     )
@@ -42,7 +51,7 @@ def benchmark(tokens, hidden, dtype, provider):
 @marker.parametrize(
     "dtype", [torch.float16, torch.bfloat16, torch.float32], [torch.float16]
 )
-@marker.benchmark("provider", ["jit", "aot"])
+@marker.benchmark("provider", ["jit", "aot"], gate=["jit"])
 def benchmark_vector(tokens, dtype, provider):
     """Compare the same all-valid Q4_0 vector operation, including private scratch."""
     from sgl_kernel.quantization import ggml_moe_a8_vec
