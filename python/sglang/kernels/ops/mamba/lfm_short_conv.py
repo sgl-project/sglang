@@ -459,6 +459,7 @@ def can_use_fused_lfm_bidir_ragged_conv(
 ) -> bool:
     if (
         not proj.is_cuda
+        or current_arch().cuda is None
         or proj.dim() != 2
         or weight.dim() != 2
         or cu_seqlens.dim() != 1

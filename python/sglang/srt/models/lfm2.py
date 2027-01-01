@@ -392,14 +392,7 @@ class Lfm2BidirectionalShortConv(Lfm2ShortConv):
             return hidden_states
 
         proj, _ = self.in_proj(hidden_states)
-        if proj.is_cuda and forward_batch.extend_seq_lens is not None:
-            if cu_seqlens is None:
-                cu_seqlens = torch.zeros(
-                    forward_batch.extend_seq_lens.shape[0] + 1,
-                    dtype=torch.int32,
-                    device=proj.device,
-                )
-                torch.cumsum(forward_batch.extend_seq_lens, dim=0, out=cu_seqlens[1:])
+        if cu_seqlens is not None:
             if can_use_fused_lfm_bidir_ragged_conv(
                 proj, self.conv_weight, self.conv_bias, cu_seqlens
             ):
@@ -661,13 +654,11 @@ class Lfm2BidirectionalModel(Lfm2Model):
             self._has_bidir_conv
             and input_ids.is_cuda
             and forward_batch.extend_seq_lens is not None
+            and not forward_batch.forward_mode.is_idle()
         ):
-            cu_seqlens = torch.zeros(
-                forward_batch.extend_seq_lens.shape[0] + 1,
-                dtype=torch.int32,
-                device=input_ids.device,
+            cu_seqlens = (
+                get_attn_backend().short_conv_backend.forward_metadata.query_start_loc
             )
-            torch.cumsum(forward_batch.extend_seq_lens, dim=0, out=cu_seqlens[1:])
         hidden_states = super().forward(
             input_ids=input_ids,
             positions=positions,
