@@ -119,6 +119,8 @@ The container shell is ready for `sglang serve`.
 
 Use Python 3.11 or higher and a compatible CUDA 13 environment.
 
+**Python 3.13:** Install [Rust and Cargo](https://rustup.rs/) before installing SGLang. The `outlines==0.1.11` dependency pins `outlines_core==0.1.26`, which has no CPython 3.13 wheel on PyPI. Even with a prebuilt SGLang wheel, pip and uv build `outlines_core` from source. If you see `can't find Rust compiler`, check that `rustc` and `cargo` are on your `PATH`. On Linux x86-64, the Python 3.12 environment below uses a prebuilt wheel for this dependency.
+
 <Accordion title="CUDA version compatibility">
 
 SGLang requires CUDA 13. CUDA 12 (`cu129`) wheels and images were retired with the upgrade to PyTorch 2.14, which publishes no CUDA 12.9 builds. SGLang 0.5.19 is the last release with a CUDA 12 lane (PyTorch 2.13).
