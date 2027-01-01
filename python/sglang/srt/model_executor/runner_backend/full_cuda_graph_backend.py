@@ -194,107 +194,131 @@ class FullCudaGraphBackend(BaseGraphBackend):
         capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
-        foundry = get_foundry_adapter()
-        if foundry.enabled:
-            # CUDA graph persistence: SAVE captures and archives this shape;
-            # LOAD restores it. None: Foundry fell back, capture natively.
-            persisted = foundry.capture_one(
-                shape_key=shape_key,
-                forward_fn=forward_fn,
-                pool=self._pool,
-                stream=self._capture_stream,
-            )
-            if persisted is not None:
-                self._graphs[shape_key], self._outputs[shape_key] = persisted
-                # Restored kernels read the same dummy-batch tensors as captured ones.
-                self._capture_inputs[shape_key] = capture_inputs
-                return
-        # When per-bs capture traces are enabled (--enable-profile-cuda-graph +
-        # SGLANG_GRAPH_BATCH_CAPTURE), the runner created a scheduled
-        # torch profiler (wait=2, active=1) and exposed it as _profiler. We step()
-        # past the two warmup runs so only the capture run is recorded, and each
-        # captured shape produces its own trace via the profiler's on_trace_ready.
-        # With --enable-profile-cuda-graph alone the runner leaves _profiler None
-        # (its unscheduled profiler records the whole capture in one pass), so no
-        # stepping happens here.
         runner = self._cuda_graph_runner
-        profiler = (
-            getattr(runner, "_profiler", None)
-            if getattr(runner, "enable_profile_cuda_graph", False)
-            else None
-        )
-
-        # Two warmups so kernels are loaded and one-time setup is paid before capture.
-        # post_warmup_hook lets the attention backend reset state that warmup mutated.
-        warmup_output = None
-        for warmup_step in range(2):
-            self._device_module.synchronize()
-            self._tp_group.barrier()
-            with self._precarve.measure():
-                output = forward_fn()
-            if self._reuse_output_buffer and warmup_step == 1:
-                warmup_output = output
-            del output
-            if profiler is not None:
-                profiler.step()
-            if post_warmup_hook is not None:
-                post_warmup_hook()
-
-        if self._reuse_output_buffer and self._output_buffer is None:
-            # Prefill captures the largest shape first and replays one shape at
-            # a time, so all graphs can share this eager-tail input buffer.
-            self._output_buffer = _allocate_output_buffer(warmup_output)
-            self._reuse_output_buffer = self._output_buffer is not None
-        del warmup_output
-
-        # A kept raw graph lets a replay switch captured regions off (SKIPPABLE).
-        keep_graph = SKIPPABLE.keep_graph and SKIPPABLE.supported
-        graph = (
-            torch.cuda.CUDAGraph(keep_graph=True)
-            if keep_graph
-            else torch.cuda.CUDAGraph()
-        )
-
-        graph_ctx: Callable[..., AbstractContextManager]
-        if (
-            self._memory_saver_adapter is not None
-            and self._memory_saver_adapter.enabled
-        ):
-            graph_ctx = partial(
-                self._memory_saver_adapter.cuda_graph,
-                tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
-                # replays read capture-time state from the pool, so a pause must back it up
-                enable_cpu_backup=True,
+        model = getattr(getattr(runner, "model_runner", None), "model", None)
+        capture_ctx_fn = getattr(model, "cuda_graph_capture_context", None)
+        if capture_ctx_fn is not None:
+            size = shape_key.size
+            num_tokens = (
+                size
+                if getattr(runner, "ragged_verify_mode", False)
+                else size * getattr(runner, "captured_req_width", 1)
+            )
+            capture_ctx = capture_ctx_fn(
+                num_tokens=num_tokens,
+                is_full_graph=True,
+                default_stream=self._capture_stream,
             )
         else:
-            graph_ctx = self._device_module.graph
+            capture_ctx = nullcontext(self._capture_stream)
 
-        with (
-            graph_pool_capture_scope(),
-            graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
-            SKIPPABLE.capturing() if keep_graph else nullcontext(),
-        ):
-            self._precarve.mint()
-            out = forward_fn()
-            if self._reuse_output_buffer:
-                output_buffer = self._output_buffer
-                assert output_buffer is not None
-                shared_output = _copy_output_to_buffer(out, output_buffer)
-                self._reuse_output_buffer = shared_output is not None
-                if shared_output is not None:
-                    out = shared_output
+        with capture_ctx as capture_stream:
+            foundry = get_foundry_adapter()
+            if foundry.enabled:
+                # CUDA graph persistence: SAVE captures and archives this shape;
+                # LOAD restores it. None: Foundry fell back, capture natively.
+                persisted = foundry.capture_one(
+                    shape_key=shape_key,
+                    forward_fn=forward_fn,
+                    pool=self._pool,
+                    stream=capture_stream,
+                )
+                if persisted is not None:
+                    self._graphs[shape_key], self._outputs[shape_key] = persisted
+                    # Restored kernels read the same dummy-batch tensors as captured ones.
+                    self._capture_inputs[shape_key] = capture_inputs
+                    return
+            # When per-bs capture traces are enabled (--enable-profile-cuda-graph +
+            # SGLANG_GRAPH_BATCH_CAPTURE), the runner created a scheduled
+            # torch profiler (wait=2, active=1) and exposed it as _profiler. We step()
+            # past the two warmup runs so only the capture run is recorded, and each
+            # captured shape produces its own trace via the profiler's on_trace_ready.
+            # With --enable-profile-cuda-graph alone the runner leaves _profiler None
+            # (its unscheduled profiler records the whole capture in one pass), so no
+            # stepping happens here.
+            profiler = (
+                getattr(runner, "_profiler", None)
+                if getattr(runner, "enable_profile_cuda_graph", False)
+                else None
+            )
 
-        if keep_graph:
-            graph.instantiate()
-        _upload_cuda_graph(graph, self._capture_stream)
+            # Two warmups so kernels are loaded and one-time setup is paid before capture.
+            # post_warmup_hook lets the attention backend reset state that warmup mutated.
+            warmup_output = None
+            warmup_stream_ctx = (
+                self._device_module.stream(capture_stream)
+                if capture_stream is not self._capture_stream
+                else nullcontext()
+            )
+            with warmup_stream_ctx:
+                for warmup_step in range(2):
+                    self._device_module.synchronize()
+                    self._tp_group.barrier()
+                    with self._precarve.measure():
+                        output = forward_fn()
+                    if self._reuse_output_buffer and warmup_step == 1:
+                        warmup_output = output
+                    del output
+                    if profiler is not None:
+                        profiler.step()
+                    if post_warmup_hook is not None:
+                        post_warmup_hook()
 
-        if profiler is not None:
-            profiler.step()
+            if self._reuse_output_buffer and self._output_buffer is None:
+                # Prefill captures the largest shape first and replays one shape at
+                # a time, so all graphs can share this eager-tail input buffer.
+                self._output_buffer = _allocate_output_buffer(warmup_output)
+                self._reuse_output_buffer = self._output_buffer is not None
+            del warmup_output
 
-        self._graphs[shape_key] = graph
-        self._outputs[shape_key] = out
-        # Captured kernels can read tensors owned only by the dummy batch.
-        self._capture_inputs[shape_key] = capture_inputs
+            # A kept raw graph lets a replay switch captured regions off (SKIPPABLE).
+            keep_graph = SKIPPABLE.keep_graph and SKIPPABLE.supported
+            graph = (
+                torch.cuda.CUDAGraph(keep_graph=True)
+                if keep_graph
+                else torch.cuda.CUDAGraph()
+            )
+
+            graph_ctx: Callable[..., AbstractContextManager]
+            if (
+                self._memory_saver_adapter is not None
+                and self._memory_saver_adapter.enabled
+            ):
+                graph_ctx = partial(
+                    self._memory_saver_adapter.cuda_graph,
+                    tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
+                    # replays read capture-time state from the pool, so a pause must back it up
+                    enable_cpu_backup=True,
+                )
+            else:
+                graph_ctx = self._device_module.graph
+
+            with (
+                graph_pool_capture_scope(),
+                graph_ctx(cuda_graph=graph, pool=self._pool, stream=capture_stream),
+                SKIPPABLE.capturing() if keep_graph else nullcontext(),
+            ):
+                self._precarve.mint()
+                out = forward_fn()
+                if self._reuse_output_buffer:
+                    output_buffer = self._output_buffer
+                    assert output_buffer is not None
+                    shared_output = _copy_output_to_buffer(out, output_buffer)
+                    self._reuse_output_buffer = shared_output is not None
+                    if shared_output is not None:
+                        out = shared_output
+
+            if keep_graph:
+                graph.instantiate()
+            _upload_cuda_graph(graph, capture_stream)
+
+            if profiler is not None:
+                profiler.step()
+
+            self._graphs[shape_key] = graph
+            self._outputs[shape_key] = out
+            # Captured kernels can read tensors owned only by the dummy batch.
+            self._capture_inputs[shape_key] = capture_inputs
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs

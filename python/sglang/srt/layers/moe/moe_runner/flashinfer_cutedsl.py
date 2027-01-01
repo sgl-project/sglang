@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import inspect
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Optional
@@ -48,6 +52,96 @@ logger = logging.getLogger(__name__)
 _FP4_SF_VEC_SIZE = 16
 _MXFP8_SF_VEC_SIZE = 32
 _cutedsl_logged_scalarize: set = set()
+
+_CUTEDSL_CLC_OVERRIDE: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
+    "sglang_cutedsl_clc_override", default=None
+)
+_CUTEDSL_SM_COUNT_OVERRIDE: contextvars.ContextVar[Optional[int]] = (
+    contextvars.ContextVar("sglang_cutedsl_sm_count_override", default=None)
+)
+
+
+@contextlib.contextmanager
+def override_cutedsl_clc(mode: Optional[bool]) -> Iterator[None]:
+    """Override FlashInfer CuTe-DSL SwapAB's dynamic CLC scheduler flag within
+    the current execution context (``None`` keeps the resolved tactic's pick)."""
+    token = _CUTEDSL_CLC_OVERRIDE.set(mode)
+    try:
+        yield
+    finally:
+        _CUTEDSL_CLC_OVERRIDE.reset(token)
+
+
+@contextlib.contextmanager
+def override_cutedsl_sm_count(sm_count: Optional[int]) -> Iterator[None]:
+    """Override FlashInfer CuTe-DSL MoE's persistent grid SM budget (e.g. for a
+    CUDA green-context side stream); ``None`` uses all device SMs."""
+    token = _CUTEDSL_SM_COUNT_OVERRIDE.set(sm_count)
+    try:
+        yield
+    finally:
+        _CUTEDSL_SM_COUNT_OVERRIDE.reset(token)
+
+
+@lru_cache(maxsize=None)
+def _wrapper_accepts_sm_count(wrapper_cls: type) -> bool:
+    try:
+        return "sm_count" in inspect.signature(wrapper_cls.run).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _apply_clc_override(
+    wrapper: Any,
+    probe_inputs: list[Any],
+    tactic: Optional[tuple[Any, ...]],
+    clc_override: Optional[bool],
+) -> Optional[tuple[Any, ...]]:
+    """Apply ``override_cutedsl_clc`` to a resolved or autotuned SwapAB tactic."""
+    if clc_override is None:
+        return tactic
+    if tactic is not None:
+        if (
+            isinstance(tactic, tuple)
+            and len(tactic) >= 2
+            and isinstance(tactic[-1], bool)
+        ):
+            return (*tactic[:-1], clc_override)
+        return tactic
+    quant_mode = getattr(wrapper, "quant_mode", None)
+    if quant_mode not in ("w4a8", "mxfp8") or not getattr(wrapper, "swap_ab", False):
+        return None
+    runner = getattr(wrapper, "_runner", None)
+    if runner is None:
+        return None
+    from flashinfer.autotuner import AutoTuner
+
+    tuner = AutoTuner.get()
+    if tuner.is_tuning_mode:
+        return None
+    act_type = getattr(wrapper, "activation_type", None)
+    act_name = (
+        "Situ"
+        if getattr(wrapper, "situ_beta", None) is not None
+        else getattr(act_type, "name", "")
+    )
+    op_name = f"CuteDslMoEWrapper::run::{quant_mode}::{act_name}::SwapAB"
+    input_shapes = tuple(tuner._get_input_sizes(probe_inputs))
+    is_cache_hit, _, cached_tactic, _ = tuner.search_cache(
+        op_name,
+        [runner],
+        input_shapes,
+        runner.tuning_config,
+        inputs=probe_inputs,
+    )
+    if (
+        is_cache_hit
+        and isinstance(cached_tactic, tuple)
+        and len(cached_tactic) >= 2
+        and isinstance(cached_tactic[-1], bool)
+    ):
+        return (*cached_tactic[:-1], clc_override)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1221,7 +1315,13 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
     fc2_input_scale = None if quant_info.quant_mode == "w4a16" else quant_info.a2_scale
     run_wrapper = quant_info.wrapper
     tactic = None
-    if getattr(run_wrapper, "_sm103_w4a8_tactic_eligible", False):
+    clc_override = _CUTEDSL_CLC_OVERRIDE.get()
+    sm_count_override = _CUTEDSL_SM_COUNT_OVERRIDE.get()
+    needs_probe = (
+        getattr(run_wrapper, "_sm103_w4a8_tactic_eligible", False)
+        or clc_override is not None
+    )
+    if needs_probe:
         probe_inputs = [
             x_fp4,
             x_sf,
@@ -1236,52 +1336,47 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
             quant_info.w2_alpha,
             hidden_states,
         ]
-        noswap = _resolve_sm103_w4a8_large_m_noswap(
-            run_wrapper,
-            probe_inputs,
-            hidden_states.shape[0],
-            per_token_scale,
-        )
-        if noswap is not None:
-            run_wrapper, tactic = noswap
-        else:
-            tactic = _resolve_w4a8_fallback_tactic(
+        if getattr(run_wrapper, "_sm103_w4a8_tactic_eligible", False):
+            noswap = _resolve_sm103_w4a8_large_m_noswap(
                 run_wrapper,
                 probe_inputs,
                 hidden_states.shape[0],
+                per_token_scale,
+            )
+            if noswap is not None:
+                run_wrapper, tactic = noswap
+            else:
+                tactic = _resolve_w4a8_fallback_tactic(
+                    run_wrapper,
+                    probe_inputs,
+                    hidden_states.shape[0],
+                )
+        if clc_override is not None:
+            tactic = _apply_clc_override(
+                run_wrapper, probe_inputs, tactic, clc_override
             )
 
+    extra_run_kwargs: dict[str, Any] = {}
     if tactic is not None:
-        output = run_wrapper.run(
-            x=x_fp4,
-            x_sf=x_sf,
-            token_selected_experts=topk_ids,
-            token_final_scales=topk_weights,
-            w1_weight=quant_info.w13_weight,
-            w1_weight_sf=quant_info.w13_weight_sf,
-            w1_alpha=quant_info.w1_alpha,
-            fc2_input_scale=fc2_input_scale,
-            w2_weight=quant_info.w2_weight,
-            w2_weight_sf=quant_info.w2_weight_sf,
-            w2_alpha=quant_info.w2_alpha,
-            per_token_scale=per_token_scale,
-            tactic=tactic,
-        )
-    else:
-        output = run_wrapper.run(
-            x=x_fp4,
-            x_sf=x_sf,
-            token_selected_experts=topk_ids,
-            token_final_scales=topk_weights,
-            w1_weight=quant_info.w13_weight,
-            w1_weight_sf=quant_info.w13_weight_sf,
-            w1_alpha=quant_info.w1_alpha,
-            fc2_input_scale=fc2_input_scale,
-            w2_weight=quant_info.w2_weight,
-            w2_weight_sf=quant_info.w2_weight_sf,
-            w2_alpha=quant_info.w2_alpha,
-            per_token_scale=per_token_scale,
-        )
+        extra_run_kwargs["tactic"] = tactic
+    if sm_count_override is not None and _wrapper_accepts_sm_count(type(run_wrapper)):
+        extra_run_kwargs["sm_count"] = sm_count_override
+
+    output = run_wrapper.run(
+        x=x_fp4,
+        x_sf=x_sf,
+        token_selected_experts=topk_ids,
+        token_final_scales=topk_weights,
+        w1_weight=quant_info.w13_weight,
+        w1_weight_sf=quant_info.w13_weight_sf,
+        w1_alpha=quant_info.w1_alpha,
+        fc2_input_scale=fc2_input_scale,
+        w2_weight=quant_info.w2_weight,
+        w2_weight_sf=quant_info.w2_weight_sf,
+        w2_alpha=quant_info.w2_alpha,
+        per_token_scale=per_token_scale,
+        **extra_run_kwargs,
+    )
 
     return StandardCombineInput(hidden_states=output)
 
