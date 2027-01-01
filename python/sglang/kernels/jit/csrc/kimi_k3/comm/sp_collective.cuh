@@ -60,32 +60,9 @@ SGL_DEVICE Vec empty_vec() {
   return vec;
 }
 
-/// kPushed: the producer already wrote its rows into every owner's slot (a fused producer such as the MoE finalize
-/// with `push` set), so only the polling reduction runs.
-template <uint32_t kWorldSize, bool kHasResidual, bool kUsePDL, bool kPushed = false>
-__global__ void reduce_scatter_res_kernel(const __grid_constant__ Params params) {
-  using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
-
-  device::PDLWaitPrimary<kUsePDL>();
-
-  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const uint32_t num_threads = gridDim.x * blockDim.x;
-  const uint32_t phase = params.counter->load();
-  const auto phase_offset = phase * kWorldSize * params.stride_bytes;
-  const auto producer_offset = phase_offset + params.rank * params.stride_bytes;
-
-  // Each vector goes only to the rank that owns its row shard.
-  for (uint32_t vid = tid; !kPushed && vid < kWorldSize * params.local_vecs; vid += num_threads) {
-    const uint32_t dst_rank = vid / params.local_vecs;
-    const uint32_t local_vid = vid - dst_rank * params.local_vecs;
-    vec_t vec;
-    device::ptx::ld_global_16B(vec, params.input, vid);
-    Lamport::clear_pos_zero(vec.data());
-    device::ptx::st_relaxed_16B(vec, params.push_workspaces[dst_rank] + producer_offset, local_vid);
-  }
-
-  device::PDLTriggerSecondary<kUsePDL>();
-
+template <uint32_t kWorldSize, bool kHasResidual>
+SGL_DEVICE void poll_reduce_and_commit(const Params& params, int64_t phase_offset, uint32_t tid, uint32_t num_threads) {
+  using vec_t = device::AlignedVector<bf16x2_t, 4>;
   // Poll this rank's shard from all producer slots and reduce locally.
   const auto poll_base = params.push_workspaces[params.rank] + phase_offset;
   const auto residual_base = params.residual + (params.residual_is_local ? 0 : params.rank * params.local_vecs * 16);
@@ -114,6 +91,35 @@ __global__ void reduce_scatter_res_kernel(const __grid_constant__ Params params)
 
   __syncthreads();
   if (threadIdx.x == 0) params.counter->commit();
+}
+
+/// kPushed: the producer already wrote its rows into every owner's slot (a fused producer such as the MoE finalize
+/// with `push` set), so only the polling reduction runs.
+template <uint32_t kWorldSize, bool kHasResidual, bool kUsePDL, bool kPushed = false>
+__global__ void reduce_scatter_res_kernel(const __grid_constant__ Params params) {
+  using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
+
+  device::PDLWaitPrimary<kUsePDL>();
+
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t num_threads = gridDim.x * blockDim.x;
+  const uint32_t phase = params.counter->load();
+  const auto phase_offset = phase * kWorldSize * params.stride_bytes;
+  const auto producer_offset = phase_offset + params.rank * params.stride_bytes;
+
+  // Each vector goes only to the rank that owns its row shard.
+  for (uint32_t vid = tid; !kPushed && vid < kWorldSize * params.local_vecs; vid += num_threads) {
+    const uint32_t dst_rank = vid / params.local_vecs;
+    const uint32_t local_vid = vid - dst_rank * params.local_vecs;
+    vec_t vec;
+    device::ptx::ld_global_16B(vec, params.input, vid);
+    Lamport::clear_pos_zero(vec.data());
+    device::ptx::st_relaxed_16B(vec, params.push_workspaces[dst_rank] + producer_offset, local_vid);
+  }
+
+  device::PDLTriggerSecondary<kUsePDL>();
+
+  poll_reduce_and_commit<kWorldSize, kHasResidual>(params, phase_offset, tid, num_threads);
 }
 
 template <uint32_t kWorldSize, bool kUsePDL>
@@ -525,7 +531,7 @@ struct SPCollectiveKernel {
   static void check_push_launch(int64_t num_blocks, int64_t block_size) {
     CHECK_HOST(num_blocks > 0);
     // The RS reduction keeps one 16B vector per producer in registers.
-    // 1024-thread CTAs exceed the GB300 launch resource limit.
+    // 1024-thread CTAs exceed SM100/SM103 per-CTA register limits.
     CHECK_HOST(block_size >= 32 && block_size <= 512 && block_size % 32 == 0);
   }
 

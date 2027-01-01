@@ -27,7 +27,89 @@ SGL_DEVICE float e2m1_to_float(uint32_t code) {
   return __uint_as_float(mag_bits | ((code & 0x8u) << 28));
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+/// \brief Unpack four packed e2m1x2 bytes into four f16x2 registers via Blackwell hardware PTX.
+///
+/// Every e2m1 value is exactly representable in fp16, so `cvt.rn.f16x2.e2m1x2` is lossless.
+SGL_DEVICE void unpack_4bytes_e2m1(uint32_t w, uint32_t& h0, uint32_t& h1, uint32_t& h2, uint32_t& h3) {
+  asm("{\n"
+      ".reg .b8 b0, b1, b2, b3;\n"
+      "mov.b32 {b0, b1, b2, b3}, %4;\n"
+      "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+      "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+      "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+      "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+      "}"
+      : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+      : "r"(w));
+}
+
+SGL_DEVICE uint32_t scale_clamp_bf16x2_u32(uint32_t h2_bits, float block_scale, bool is_nan) {
+  constexpr float kBf16MaxFinite = 3.3895313892515355e38f;
+  const __half2 hh = *reinterpret_cast<const __half2*>(&h2_bits);
+  const float2 f = __half22float2(hh);
+  float x = fminf(fmaxf(f.x * block_scale, -kBf16MaxFinite), kBf16MaxFinite);
+  float y = fminf(fmaxf(f.y * block_scale, -kBf16MaxFinite), kBf16MaxFinite);
+  if (is_nan) {
+    x = y = __uint_as_float(0x7FC00000u);
+  }
+  const bf16x2_t pair = device::cast<bf16x2_t>(fp32x2_t{x, y});
+  uint32_t bits;
+  __builtin_memcpy(&bits, &pair, sizeof(bits));
+  return bits;
+}
+#endif
+
 }  // namespace device::mxfp4_dequant
+
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+/**
+ * \brief Blackwell coalesced MXFP4 -> bf16 dequantization kernel.
+ *
+ * Assigns two threads per 32-value block so each thread reads 8 packed bytes (16
+ * nibbles) and writes one contiguous 32-byte `AlignedVector<uint64_t, 4>` (`STG.E.256`),
+ * giving 100% coalesced 1024-byte warp stores (eliminating the 64-byte-strided
+ * write amplification of the 1-thread/block kernel) while using hardware
+ * `cvt.rn.f16x2.e2m1x2` for lossless e2m1 decoding.
+ */
+template <bool kUsePDL>
+__global__ void __launch_bounds__(256) mxfp4_dequant_blackwell_v256_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scale,
+    bf16_t* __restrict__ out,
+    uint64_t num_half_blocks) {
+  using namespace device;
+  using OutVec256 = AlignedVector<uint64_t, 4>;  // 16 bf16 = 32B (single STG.E.256)
+
+  const uint64_t half_id = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (half_id >= num_half_blocks) return;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  const auto* packed_u64 = assume_global(reinterpret_cast<const uint64_t*>(packed));
+  const uint64_t bytes8 = packed_u64[half_id];
+  const uint32_t s = __ldg(assume_global(scale) + (half_id >> 1));
+  const float block_scale = __uint_as_float(s << 23);  // s == 0 gives +0
+  const bool is_nan = (s == 0xFFu);
+
+  uint32_t h0, h1, h2, h3, h4, h5, h6, h7;
+  mxfp4_dequant::unpack_4bytes_e2m1(static_cast<uint32_t>(bytes8), h0, h1, h2, h3);
+  mxfp4_dequant::unpack_4bytes_e2m1(static_cast<uint32_t>(bytes8 >> 32), h4, h5, h6, h7);
+
+  OutVec256 o;
+  o[0] = (static_cast<uint64_t>(mxfp4_dequant::scale_clamp_bf16x2_u32(h1, block_scale, is_nan)) << 32) |
+         mxfp4_dequant::scale_clamp_bf16x2_u32(h0, block_scale, is_nan);
+  o[1] = (static_cast<uint64_t>(mxfp4_dequant::scale_clamp_bf16x2_u32(h3, block_scale, is_nan)) << 32) |
+         mxfp4_dequant::scale_clamp_bf16x2_u32(h2, block_scale, is_nan);
+  o[2] = (static_cast<uint64_t>(mxfp4_dequant::scale_clamp_bf16x2_u32(h5, block_scale, is_nan)) << 32) |
+         mxfp4_dequant::scale_clamp_bf16x2_u32(h4, block_scale, is_nan);
+  o[3] = (static_cast<uint64_t>(mxfp4_dequant::scale_clamp_bf16x2_u32(h7, block_scale, is_nan)) << 32) |
+         mxfp4_dequant::scale_clamp_bf16x2_u32(h6, block_scale, is_nan);
+  o.store(assume_global(out), half_id);
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+#endif
 
 /**
  * \brief Dequantize MXFP4 (packed e2m1 pairs + one E8M0 scale per 32 values) to bf16.
@@ -124,6 +206,20 @@ void mxfp4_dequant(tvm::ffi::TensorView packed, tvm::ffi::TensorView scale, tvm:
   if (num_blocks == 0) return;
 
   constexpr uint32_t kBlockSize = 256;
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  const uint64_t num_half_blocks = num_blocks * 2;
+  const uint64_t grid_v256 = div_ceil(num_half_blocks, static_cast<uint64_t>(kBlockSize));
+  if ((reinterpret_cast<uintptr_t>(out.data_ptr()) % 32 == 0) && (grid_v256 <= 0x7FFFFFFFull)) {
+    LaunchKernel(static_cast<uint32_t>(grid_v256), kBlockSize, device.unwrap())
+        .enable_pdl(kUsePDL)(
+            mxfp4_dequant_blackwell_v256_kernel<kUsePDL>,
+            static_cast<const uint8_t*>(packed.data_ptr()),
+            static_cast<const uint8_t*>(scale.data_ptr()),
+            static_cast<bf16_t*>(out.data_ptr()),
+            num_half_blocks);
+    return;
+  }
+#endif
   const uint64_t grid = div_ceil(num_blocks, static_cast<uint64_t>(kBlockSize));
   CHECK_HOST(grid <= 0x7FFFFFFFull) << "mxfp4_dequant: input too large (" << num_blocks << " blocks)";
 

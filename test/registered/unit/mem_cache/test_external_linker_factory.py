@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import argparse
 import importlib
@@ -45,6 +45,11 @@ class ExternalLinker(UnifiedCacheLinker):
     finish_layer_wise_loading = offload = noop
     num_completed_offloads = pop_completed_offload = reset = close = noop
 
+class AsyncPrefetchLinker(ExternalLinker):
+    load_mode = "prefetch"
+    prefetch_async_lookup = True
+
+
 class AbstractLinker(UnifiedCacheLinker):
     pass
 
@@ -67,6 +72,7 @@ class TestExternalLinkerConfig(unittest.TestCase):
             **_CONFIG,
             "load_mode": "prefetch",
             "prefetch_policy": "wait_complete",
+            "prefetch_async_lookup": True,
         }
         parser = argparse.ArgumentParser()
         ServerArgs.add_cli_args(parser)
@@ -136,7 +142,7 @@ class TestExternalLinkerConfig(unittest.TestCase):
                         unified_cache_external_linker_config=config,
                     )
                 )
-        for key in ("load_mode", "prefetch_policy"):
+        for key in ("load_mode", "prefetch_policy", "prefetch_async_lookup"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 handle_hicache(
                     ServerArgs(
@@ -195,15 +201,35 @@ class TestExternalLinkerFactory(unittest.TestCase):
         self.assertIsNone(linker.prefetch([]))
 
     def test_loads_unregistered_module_and_copies_extra_config(self):
-        linker = self._create(load_mode="prefetch", prefetch_policy="wait_complete")
+        linker = self._create(
+            load_mode="prefetch",
+            prefetch_policy="wait_complete",
+            prefetch_async_lookup=True,
+        )
         self.assertEqual(linker.load_mode, "prefetch")
         self.assertEqual(linker.prefetch_policy, "wait_complete")
+        self.assertTrue(linker.prefetch_async_lookup)
         self.assertEqual(linker.args[:3], ("args", "params", {"full"}))
         self.assertEqual(linker.args[3], _CONFIG["linker_extra_config"])
         linker.args[3]["nested"]["directory"] = "changed"
         self.assertEqual(
             _CONFIG["linker_extra_config"]["nested"]["directory"], "/tmp/kv"
         )
+
+    def test_omitted_load_options_preserve_linker_defaults(self):
+        """When load_mode / prefetch_async_lookup are omitted from config JSON,
+        factory construction must preserve the linker subclass's own defaults."""
+        linker = self._create(linker="AsyncPrefetchLinker")
+        self.assertEqual(linker.load_mode, "prefetch")
+        self.assertTrue(linker.prefetch_async_lookup)
+
+        overridden = self._create(
+            linker="AsyncPrefetchLinker",
+            load_mode="layer_wise",
+            prefetch_async_lookup=False,
+        )
+        self.assertEqual(overridden.load_mode, "layer_wise")
+        self.assertFalse(overridden.prefetch_async_lookup)
 
     def test_invalid_class(self):
         for name in ("Missing", "not_a_class", "AbstractLinker"):
