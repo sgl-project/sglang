@@ -187,6 +187,33 @@ class ServingCompletionTestCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.sc._build_sampling_params(req)
 
+    def test_single_token_return_hidden_states(self):
+        """Single-token responses must return the prefill matrix's last row."""
+        req = CompletionRequest(
+            model="x",
+            prompt="Hello world",
+            max_tokens=1,
+            return_hidden_states=True,
+        )
+        ret = [
+            {
+                "text": "!",
+                "meta_info": {
+                    "id": "cmpl-test",
+                    "prompt_tokens": 2,
+                    "completion_tokens": 1,
+                    "cached_tokens": 0,
+                    "finish_reason": {"type": "stop"},
+                    "weight_version": "default",
+                    "hidden_states": [[[0.1, 0.2], [0.3, 0.4]]],
+                },
+            }
+        ]
+
+        response = self.sc._build_completion_response(req, ret, 1234567890)
+
+        self.assertEqual(response.choices[0].hidden_states, [0.3, 0.4])
+
     def test_streaming_abort_yields_error(self):
         """Test that an abort finish reason during streaming correctly yields an error and stops."""
         err_msg = "Aborted by scheduler"

@@ -263,7 +263,14 @@ def process_hidden_states_for_response(
         return None
     if return_hidden_states == "last":
         return hidden_states
-    return hidden_states[-1] if len(hidden_states) > 1 else []
+    if not hidden_states:
+        return []
+    last_item = hidden_states[-1]
+    if len(hidden_states) == 1 and last_item and isinstance(last_item[0], list):
+        # Single-token responses contain only the prefill matrix; take its
+        # last row to match the vectors full capture appends for later tokens.
+        return last_item[-1]
+    return last_item
 
 
 def should_include_usage(
