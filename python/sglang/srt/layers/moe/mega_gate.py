@@ -209,10 +209,11 @@ def resolve_routing_inputs(moe, input_ids: torch.Tensor | None):
     return bound, dispatch_info
 
 
-def hash_topk_ids(moe, input_ids, num_tokens, valid):
+def hash_topk_ids(moe, input_ids, num_tokens, valid_mask):
+    """Use a safe lookup index for padded tokens. The gate masks their routes."""
     token_ids = input_ids[:num_tokens]
-    if valid is not None:
-        token_ids = torch.where(valid, token_ids, 0)
+    if valid_mask is not None:
+        token_ids = torch.where(valid_mask, token_ids, 0)
     return moe.topk.tid2eid[token_ids].to(torch.int64)
 
 

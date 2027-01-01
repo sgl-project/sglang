@@ -1,4 +1,4 @@
-"""AscendOps routing policy for the BF16 MegaGate on NPU."""
+"""BF16 MegaGate routing for AscendOps."""
 
 import logging
 
@@ -30,7 +30,8 @@ except ModuleNotFoundError as exc:
     get_image_mask = None
 
 
-_MEGA_GATE_MAX_TOKENS = 1 << 20
+# The operator row limit is independent of the expert workspace size.
+_MAX_GATE_ROWS = 1 << 20
 
 
 def mega_gate_supported(moe) -> bool:
@@ -39,7 +40,16 @@ def mega_gate_supported(moe) -> bool:
     return is_npu_arch35() and mega_gate.mega_gate_config_supported(moe)
 
 
-def _route_slots(moe, provider, rows, dispatch_info):
+def _within_gate_row_limit(rows: int, provider) -> bool:
+    limit = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+    if rows <= limit.get():
+        return True
+    # A scheduler-sized workspace can exceed the default, never an explicit limit.
+    return provider is not None and not limit.is_set() and rows <= provider.capacity
+
+
+def _direct_route_slots(moe, provider, rows, dispatch_info):
+    """Write into provider slots only when routing needs no postprocessing."""
     if provider is None:
         return None
     if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm != "static":
@@ -51,7 +61,7 @@ def _route_slots(moe, provider, rows, dispatch_info):
     return provider.route_slots(moe.experts.is_draft, rows)
 
 
-def _finalize_ids(moe, ids, valid, dispatch_info, provider):
+def _finalize_staged_ids(moe, ids, valid_mask, dispatch_info, provider):
     """Capture logical routes, record physical routes and pad only for dispatch."""
     ids = ids.to(torch.int32)
     if not moe.is_hash:
@@ -59,18 +69,18 @@ def _finalize_ids(moe, ids, valid, dispatch_info, provider):
 
     if dispatch_info is not None:
         # MegaGate marks padding with -1, which must not index the placement map.
-        if valid is not None:
-            ids = torch.where(valid[:, None], ids, 0)
+        if valid_mask is not None:
+            ids = torch.where(valid_mask[:, None], ids, 0)
         ids = topk_ids_logical_to_physical(ids, dispatch_info)
         # DeepGEMM and the recorder both skip -1. Restore it after mapping.
-        if valid is not None and (
+        if valid_mask is not None and (
             provider is not None
             or get_exec().moe.expert_distribution_recorder_mode is not None
         ):
-            ids = torch.where(valid[:, None], ids, -1)
+            ids = torch.where(valid_mask[:, None], ids, -1)
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=ids)
 
-    if valid is None or provider is not None:
+    if valid_mask is None or provider is not None:
         return ids
 
     dispatcher = moe.experts.dispatcher
@@ -84,7 +94,49 @@ def _finalize_ids(moe, ids, valid, dispatch_info, provider):
         expert_start=dispatcher.ep_rank * dispatcher.num_local_experts,
         num_experts=dispatcher.num_experts,
     )
-    return torch.where(valid[:, None], ids, padding_ids)
+    return torch.where(valid_mask[:, None], ids, padding_ids)
+
+
+def _run_mega_gate(
+    moe, hidden_states, input_ids, *, valid_mask, image_mask, dispatch_info, out
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (IDs, weights), mapping IDs in the kernel only for direct writes."""
+    from sgl_kernel_npu.operators.moe import bf16_mega_gate
+
+    to_physical_map = logical_count = None
+    if out is not None and dispatch_info is not None:
+        to_physical_map, logical_count = mega_gate.physical_dispatch_maps(dispatch_info)
+
+    fix_routing_mask = hash_ids = None
+    if moe.is_hash:
+        rows = hidden_states.shape[0]
+        hash_ids = mega_gate.hash_topk_ids(moe, input_ids, rows, valid_mask)
+        fix_routing_mask = torch.ones(
+            rows, dtype=torch.bool, device=hidden_states.device
+        )
+
+    image_bias = moe.gate.e_score_correction_bias_vl if image_mask is not None else None
+    # Combine may own the routed scale even when the gate writes directly.
+    scale = 1.0
+    if moe.routed_scaling_factor_fused_in_topk:
+        scale = float(moe.routed_scaling_factor)
+
+    return bf16_mega_gate(
+        hidden_states,
+        moe.gate.weight,
+        moe.config.num_experts_per_tok,
+        routed_scaling_factor=scale,
+        ep_rank=get_parallel().moe_ep_rank,
+        bias=moe.gate.e_score_correction_bias,
+        image_bias=image_bias,
+        image_token_mask=image_mask,
+        mask=valid_mask,
+        fix_routing_mask=fix_routing_mask,
+        unmapped_topk_idx=hash_ids,
+        to_physical_map=to_physical_map,
+        logical_count=logical_count,
+        out=out,
+    )
 
 
 def try_mega_gate(
@@ -92,27 +144,24 @@ def try_mega_gate(
 ) -> StandardTopKOutput | None:
     """Return fused Top-K output or None to use the regular AscendOps router."""
     if not mega_gate.should_use_mega_gate(
-        moe, hidden_states, forward_batch, max_rows=_MEGA_GATE_MAX_TOKENS
+        moe, hidden_states, forward_batch, max_rows=_MAX_GATE_ROWS
     ):
         return None
     # The ordinary NPU router already applies the simulated expert assignment.
     if not moe.is_hash and routing_simulation_enabled():
         return None
+
     rows = hidden_states.shape[0]
     provider = getattr(moe.experts.dispatcher, "fused_experts", None)
-    limit = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
-    # Only the scheduler-sized provider can exceed the default workspace limit.
-    if rows > limit.get() and (
-        provider is None or limit.is_set() or rows > provider.capacity
-    ):
+    if not _within_gate_row_limit(rows, provider):
         return None
 
     routing_inputs = mega_gate.resolve_routing_inputs(moe, input_ids)
     if routing_inputs is None:
         return None
-    bound, dispatch_info = routing_inputs
+    num_token_non_padded, dispatch_info = routing_inputs
 
-    image = None
+    image_mask = None
     if (
         not moe.is_hash
         and moe.gate.e_score_correction_bias_vl is not None
@@ -121,56 +170,39 @@ def try_mega_gate(
         if get_image_mask is None:
             return None
         if input_ids is not None:
-            image = get_image_mask(rows, input_ids, moe.config.image_token_id)
+            image_mask = get_image_mask(rows, input_ids, moe.config.image_token_id)
 
-    valid = None
-    if bound is not None:
-        valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
-    out = _route_slots(moe, provider, rows, dispatch_info)
-    to_physical_map = logical_count = None
-    if out is not None and dispatch_info is not None:
-        to_physical_map, logical_count = mega_gate.physical_dispatch_maps(dispatch_info)
+    valid_mask = None
+    if num_token_non_padded is not None:
+        valid_mask = _get_active_mask(
+            rows, num_token_non_padded.flatten(), dtype=torch.bool
+        )
 
-    fixed = hash_ids = None
-    if moe.is_hash:
-        hash_ids = mega_gate.hash_topk_ids(moe, input_ids, rows, valid)
-        fixed = torch.ones(rows, dtype=torch.bool, device=hidden_states.device)
-
-    # Direct writes can still defer the routed scale to Combine.
-    scale = (
-        moe.routed_scaling_factor if moe.routed_scaling_factor_fused_in_topk else 1.0
-    )
+    slots = _direct_route_slots(moe, provider, rows, dispatch_info)
     try:
-        from sgl_kernel_npu.operators.moe import bf16_mega_gate
-
-        ids, weights = bf16_mega_gate(
+        ids, weights = _run_mega_gate(
+            moe,
             hidden_states,
-            moe.gate.weight,
-            moe.config.num_experts_per_tok,
-            routed_scaling_factor=float(scale),
-            ep_rank=get_parallel().moe_ep_rank,
-            bias=moe.gate.e_score_correction_bias,
-            image_bias=moe.gate.e_score_correction_bias_vl
-            if image is not None
-            else None,
-            image_token_mask=image,
-            mask=valid,
-            fix_routing_mask=fixed,
-            unmapped_topk_idx=hash_ids,
-            to_physical_map=to_physical_map,
-            logical_count=logical_count,
-            out=out,
+            input_ids,
+            valid_mask=valid_mask,
+            image_mask=image_mask,
+            dispatch_info=dispatch_info,
+            out=slots,
         )
     except ImportError as exc:
         # Older wheels lack the operator. Its optional backend also loads lazily.
         moe.mega_gate_supported = False
         logger.warning_once("MegaGate unavailable, using regular routing: %s", str(exc))
         return None
-    if out is None:
-        ids = _finalize_ids(moe, ids, valid, dispatch_info, provider)
+
+    if slots is None:
+        ids = _finalize_staged_ids(moe, ids, valid_mask, dispatch_info, provider)
+
     # Checkpoint hash routes may repeat expert IDs.
     get_forward().set("npu_moe_valid_topk_ids", not moe.is_hash)
-    # AscendOps consumes only weights and IDs, so leave the logits empty.
     return StandardTopKOutput(
-        weights, ids, hidden_states.new_empty((0, moe.gate.weight.shape[0]))
+        topk_weights=weights,
+        topk_ids=ids,
+        # AscendOps only consumes the selected IDs and weights.
+        router_logits=hidden_states.new_empty((0, moe.gate.weight.shape[0])),
     )

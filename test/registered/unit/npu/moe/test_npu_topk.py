@@ -101,13 +101,14 @@ class TestMegaGateDirectSlots(CustomTestCase):
             ),
             patch("sgl_kernel_npu.operators.moe.bf16_mega_gate", gate, create=True),
         ):
-            for fused in (False, True):
-                moe.routed_scaling_factor_fused_in_topk = fused
+            for scale_in_topk, expected_sum in ((False, 1.0), (True, 2.5)):
+                moe.routed_scaling_factor_fused_in_topk = scale_in_topk
                 routing = npu_gate.try_mega_gate(moe, hidden, None, None)
                 self.assertEqual(routing.topk_ids.data_ptr(), slots[0].data_ptr())
                 self.assertEqual(routing.topk_weights.data_ptr(), slots[1].data_ptr())
-                expected = 2.5 if fused else 1.0
-                torch.testing.assert_close(slots[1].sum(1), torch.full((2,), expected))
+                torch.testing.assert_close(
+                    routing.topk_weights.sum(1), torch.full((2,), expected_sum)
+                )
 
 
 class TestFusedTopkSqrtSoftplus(CustomTestCase):
