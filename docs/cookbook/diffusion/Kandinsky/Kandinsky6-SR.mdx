@@ -232,17 +232,24 @@ replicated KVAE/latent-upscaler weights. Spatial decode can reduce activation
 memory, but changes rounding. Offload needs sufficient host RAM as well as VRAM.
 Do not extrapolate NVLink scaling to a PCIe system, especially across CPU sockets.
 
-Eight-GPU FA configurations are selectable as **Ulysses4 x Ring2**, not Ulysses8:
-28 heads are not divisible by 8. This is an unmeasured topology, not a speedup
-recommendation. The current RTX SDPA path has no Ring support, so the picker
-rejects that combination. Start with fewer GPUs before trying an eight-GPU run.
+Eight-GPU FA configurations are selectable in the picker as **Ulysses4 x Ring2**,
+not Ulysses8: 28 heads are not divisible by 8. On a single 8-GPU node, SGLang also
+supports 2D **Ulysses4 x K/V-Gather2** with explicit flags
+(`--num-gpus 8 --ulysses-degree 4 --kv-gather-degree 2`), which uses one K/V
+all-gather instead of LSE ring rotation and therefore works with PyTorch SDPA and
+other non-FA backends as well (see [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism)).
+Both 8-GPU layouts are unmeasured topologies, not speedup recommendations. The
+current RTX SDPA path has no Ring support, so the picker rejects SDPA + Ring.
+Start with fewer GPUs before trying an eight-GPU run.
 
 ### Placement and topology
 
-DiT Ulysses, TP, Ring and TP x SP are supported. For example, use
+DiT Ulysses, TP, Ring, K/V-Gather and TP x SP are supported. For example, use
 `--num-gpus 4 --tp-size 1 --ulysses-degree 4` for Ulysses4, or
 `--num-gpus 4 --tp-size 2 --ulysses-degree 2` for TP2 x Ulysses2.
-TP times Ulysses must divide the checkpoint's 28 attention heads.
+TP times Ulysses must divide the checkpoint's 28 attention heads; when `sp_degree`
+does not divide the remaining local heads, compose Ulysses with `--ring-degree` (FA)
+or `--kv-gather-degree` (FA or SDPA).
 **TP and Ring can change output numerics independently of decode mode**;
 whole-tile decode being exact does not make a TP/Ring topology change lossless.
 

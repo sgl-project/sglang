@@ -213,6 +213,8 @@ def test_lingbot_world_quality_gate_toggle_and_ffn():
 
     toggle_quality_fusions([blk], "lossless")
     assert FUSED_LINEAR_GELU.is_enabled(blk.ffn)
-    assert LINGBOT_WORLD_FUSED_OPS.is_enabled(blk)
+    assert not LINGBOT_WORLD_FUSED_OPS.is_enabled(blk)
     out_lossless = blk._run_ffn(x)
     torch.testing.assert_close(out_lossless, out_exact, rtol=2e-2, atol=2e-2)
+    toggle_quality_fusions([blk], "high")
+    assert LINGBOT_WORLD_FUSED_OPS.is_enabled(blk)
