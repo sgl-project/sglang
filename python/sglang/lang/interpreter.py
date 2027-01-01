@@ -912,6 +912,14 @@ class ProgramState:
     def error(self):
         return self.stream_executor.error()
 
+    def _finished_stream_text(self, var_name: str) -> str:
+        executor = self.stream_executor
+        if var_name not in executor.stream_var_event:
+            return ""
+        # An interrupted variable scope can still hold its starting offset.
+        value = executor.variables.get(var_name)
+        return value if isinstance(value, str) else ""
+
     def text_iter(self, var_name: Optional[str] = None):
         if self.stream_executor.stream:
             prev = 0
@@ -932,17 +940,19 @@ class ProgramState:
                     if var_name in self.stream_executor.stream_var_event:
                         event = self.stream_executor.stream_var_event[var_name]
                     if self.stream_executor.is_finished:
-                        yield ""
+                        yield self._finished_stream_text(var_name)
                         return
 
                 while True:
                     event.wait()
                     event.clear()
+                    # The worker can append more text while the reader is suspended at yield.
+                    done = self.stream_executor.variable_event[var_name].is_set()
                     out = str(self.stream_executor.variables[var_name][prev:])
                     prev += len(out)
                     if out:
                         yield out
-                    if self.stream_executor.variable_event[var_name].is_set():
+                    if done:
                         break
         else:
             if var_name is None:
@@ -975,12 +985,17 @@ class ProgramState:
                     if var_name in self.stream_executor.stream_var_event:
                         event = self.stream_executor.stream_var_event[var_name]
                     if self.stream_executor.is_finished:
-                        yield ""
+                        out = self._finished_stream_text(var_name)
+                        if return_meta_data and out:
+                            yield out, self.stream_executor.meta_info.get(var_name)
+                        else:
+                            yield out
                         return
 
                 while True:
                     await loop.run_in_executor(None, event.wait)
                     event.clear()
+                    done = self.stream_executor.variable_event[var_name].is_set()
                     out = str(self.stream_executor.variables[var_name][prev:])
                     meta_info = self.stream_executor.meta_info.get(var_name)
                     prev += len(out)
@@ -1000,7 +1015,7 @@ class ProgramState:
                             pending_meta_info,
                             meta_info,
                         )
-                    if self.stream_executor.variable_event[var_name].is_set():
+                    if done:
                         break
         else:
             if var_name is None:
