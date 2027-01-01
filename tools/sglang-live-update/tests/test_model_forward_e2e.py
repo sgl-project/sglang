@@ -32,6 +32,23 @@ def _probe(source):
     )
 
 
+def _reject_wrong_target(session, files, target):
+    from unittest.mock import Mock
+
+    from sglang_live_update.trial import run_trial
+
+    reporter = Mock()
+    with pytest.raises(ValueError, match="changed"):
+        run_trial(
+            session,
+            files,
+            lambda: pytest.fail("workload ran"),
+            target=target,
+            reporter=reporter,
+        )
+    reporter.report_coverage.assert_not_called()
+
+
 def _check_kernel_trial(session, root, generate, baseline):
     from sglang_live_update.trial import run_trial
 
@@ -41,6 +58,7 @@ def _check_kernel_trial(session, root, generate, baseline):
     # still produce the first token, then the captured suffix must change.
     files = {path: source.replace("out = acc / e_sum * v_scale", "out = acc * 0.0")}
     target = path + "::_fwd_kernel_stage2"
+    _reject_wrong_target(session, files, path + "::_fwd_kernel_stage1")
     hits = []
 
     class Report:
@@ -133,6 +151,8 @@ def test_qwen3_forward_recapture_and_undo():
         # Same one-GiB post-warmup slack as the independent plugin benchmark.
         assert min(free) >= free[0] - (1 << 30), free
 
+        _reject_wrong_target(session, files, path + "::Qwen3ForCausalLM.load_weights")
+        _reject_wrong_target(session, files, path + "::Missing.forward")
         _check_kernel_trial(session, Path(sgl.__file__).parent, generate, baseline)
 
         # Raise before any CUDA work. A rejected graph must leave the original usable.

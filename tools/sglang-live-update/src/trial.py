@@ -31,9 +31,13 @@ def run_trial(
     if not preview.success:
         raise RuntimeError(preview.message)
 
-    path, separator, name = target.partition("::")
-    if not separator or not name or path not in preview.plan.semantic_files:
-        raise ValueError("Expected a <file>::<qualname> target in the checked edit")
+    plan = preview.plan
+    if plan is None or not plan.live_eligible:
+        raise ValueError("Preview did not authorize a trial")
+    if target not in plan.kernel_targets and not any(
+        item.function == target for item in plan.functions
+    ):
+        raise ValueError("Expected a changed <file>::<qualname> target")
 
     update = session.apply(
         candidate, capability_epoch=preview.capabilities["capability_epoch"]
