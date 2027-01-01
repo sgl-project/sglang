@@ -68,6 +68,7 @@ def make_sglang_runner(
     tmp_path: Path,
     attention_dp_size: int = 1,
     *,
+    model_path=ASSETS / "qwen3-8b",
     server_options=None,
     **generation,
 ):
@@ -81,7 +82,7 @@ def make_sglang_runner(
 
     runner = SGLangBenchmarkRunner(
         server_args=ServerArgs(
-            model_path=str(ASSETS / "qwen3-8b"),
+            model_path=str(model_path),
             port=get_free_port_below_ephemeral(),
             load_format="dummy",
             device="cpu",
@@ -126,7 +127,40 @@ def _assert_cache_tier_hits(runner, benchmark_config):
 
     runner.benchmark(benchmark_config, dataset=evict_l2_ds)
     metrics = runner.benchmark(benchmark_config, dataset=cached_ds)
-    assert metrics["kv_cache_storage_hit_ratio"] > 0.95
+    assert metrics["prefix_cache_reused_ratio"] == pytest.approx(1024 / 1025)
+    assert metrics["kv_cache_storage_hit_ratio"] == pytest.approx(1024 / 1025)
+    assert metrics["kv_cache_host_hit_ratio"] == 0
+    assert metrics["kv_cache_device_hit_ratio"] == 0
+    assert metrics["total_new_input"] == len(cached_ds)
+    steps = runner.get_iteration_stats()
+    assert sum(len(step["requests"]) for step in steps) == len(cached_ds)
+    assert all(req == [1, 1024] for step in steps for req in step["requests"])
+    for req in runner.get_request_stats():
+        assert req["final_device_hit_len"] == req["final_host_hit_len"] == 1024
+        assert req["final_storage_hit_len"] == 1024
+
+
+def test_hybrid_storage_restore(tmp_path, monkeypatch):
+    """V4 storage hits must restore SWA and compressor states with the KV pages."""
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    monkeypatch.setenv(
+        "SGLANG_SIMULATOR_HICACHE_STORAGE_KEYS_PATH", str(tmp_path / "keys")
+    )
+    # One layer per compression ratio exercises all the V4 storage pools.
+    runner = make_sglang_runner(
+        tmp_path,
+        model_path=ASSETS / "deepseek-v4",
+        server_options=dict(
+            context_length=2048,
+            max_running_requests=4,
+            swa_full_tokens_ratio=1.0,
+            disable_overlap_schedule=True,
+        ),
+    )
+    try:
+        _assert_cache_tier_hits(runner, BenchmarkConfig(ignore_request_timestamp=False))
+    finally:
+        runner.shutdown()
 
 
 @pytest.mark.parametrize(

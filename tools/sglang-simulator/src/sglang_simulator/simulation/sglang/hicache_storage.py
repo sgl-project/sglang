@@ -90,10 +90,7 @@ class MockHiCacheStorage:
         target_sizes: Optional[Any] = None,
     ) -> bool:
 
-        for key, value in zip(keys, values):
-            if not self.set(key, value):
-                return False
-        return True
+        return all(self.set(key) for key in keys)
 
     def exists(self, key: str) -> bool:
         return key in self.storage
@@ -109,8 +106,8 @@ class MockHiCacheStorage:
         from sglang.srt.mem_cache.hicache_storage import PoolTransferResult
 
         kv_hit_pages = self.batch_exists(keys, extra_info)
-        extra_pool_hit_pages = {}
-        final_pages = kv_hit_pages
+        extra_pool_hit_pages = {"kv": kv_hit_pages}
+        restorable = set(range(1, kv_hit_pages + 1))
         for transfer in pool_transfers or []:
 
             def has_component(page_idx):
@@ -124,22 +121,36 @@ class MockHiCacheStorage:
                     (i for i in range(kv_hit_pages) if not has_component(i)),
                     kv_hit_pages,
                 )
-            else:
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+                restorable.intersection_update(range(1, boundary + 1))
+            elif hit_policy == "block_groups":
+                # Each complete compressed block has one key at its end.
+                block = max(1, transfer.block_pages)
                 boundary = 0
-                for prefix_len in range(kv_hit_pages, 0, -1):
-                    if all(
-                        has_component(i)
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        boundary = prefix_len
+                for end in range(block, kv_hit_pages + 1, block):
+                    if not has_component(end - 1):
                         break
+                    boundary = end
+                restorable.intersection_update(range(block, boundary + 1, block))
+            elif hit_policy == "trailing_pages":
+                # A trailing window can end at page N but not at N-1. Taking
+                # the minimum of per-pool maxima can pick an absent state.
+                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+                consecutive = 0
+                endpoints = set()
+                for i in range(kv_hit_pages):
+                    consecutive = consecutive + 1 if has_component(i) else 0
+                    if consecutive >= min(i + 1, trailing):
+                        endpoints.add(i + 1)
+                boundary = max(endpoints, default=0)
+                restorable.intersection_update(endpoints)
+            else:
+                raise ValueError(f"Unsupported pool hit policy: {hit_policy}")
             extra_pool_hit_pages[transfer.name] = boundary
-            final_pages = min(final_pages, boundary)
 
         return PoolTransferResult(
-            kv_hit_pages=final_pages,
+            kv_hit_pages=max(restorable, default=0),
             extra_pool_hit_pages=extra_pool_hit_pages,
+            restorable_prefix_pages=sorted(restorable),
         )
 
     def batch_get_v2(self, transfers, extra_info=None):
