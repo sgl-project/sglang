@@ -262,3 +262,25 @@ def test_input_stage_produces_no_audio_for_a_silent_source(tmp_path):
     Kandinsky6SRInputStage().forward(batch, None)
     assert batch.audio is None and batch.audio_sample_rate is None
     assert batch.fps == 24 and batch.num_frames == 9
+
+
+def test_decode_clip_and_extract_source_audio_reject_local_hls_playlist(tmp_path):
+    """Uploaded playlists staged to disk must not resolve secondary local media paths."""
+    target = tmp_path / "local_clip.mp4"
+    write_test_video(target, frames=10, fps=10, audio_seconds=1.0)
+
+    playlist = tmp_path / "playlist.m3u8"
+    playlist.write_text(
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:3\n"
+        "#EXT-X-TARGETDURATION:2\n"
+        "#EXTINF:1.0,\n"
+        f"{target}\n"
+        "#EXT-X-ENDLIST\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(av.error.FFmpegError):
+        decode_clip(str(playlist))
+    with pytest.raises(av.error.FFmpegError):
+        extract_source_audio(str(playlist))
