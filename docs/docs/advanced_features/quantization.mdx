@@ -78,6 +78,13 @@ The following table summarizes quantization method support across NVIDIA and AMD
       <td></td>
     </tr>
     <tr>
+      <td><code>experts_int8</code></td>
+      <td>Yes (CUDA, Triton MoE; validated on Ampere SM80)</td>
+      <td>No</td>
+      <td>No</td>
+      <td>Online per-output-channel INT8 weights and dynamic per-token INT8 activations for BF16 routed experts. Dense and shared-expert layers stay unquantized. A2A/EP, paged experts, EPLB, LoRA, bias, fused shared-expert slots and online weight updates are unsupported. The single-token torch.compile native fallback is disabled so INT8 weights stay on the Triton runner. TP1 is validated; other TP ranks are not yet validated. Set <code>SGLANG_MOE_CONFIG_DIR</code> with model-specific Triton configs for your workload; the default config may be slower at high concurrency.</td>
+    </tr>
+    <tr>
       <td><code>w8a8_fp8</code></td>
       <td>Yes</td>
       <td>Yes</td>
