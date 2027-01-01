@@ -323,6 +323,7 @@ class TestHunyuanImage3MoEAndSchedule(CustomTestCase):
         block.topk = lambda x, logits: None
         block.experts = experts_in_place
         block.shared_mlp = lambda x: x.clone()
+        block._fuse_tp_allreduce = False
         x = torch.randn(4, 8)
 
         out = block(x.clone())
