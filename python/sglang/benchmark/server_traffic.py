@@ -894,6 +894,8 @@ def parse_cli_args(parser_class: Type[ArgumentParser] = ArgumentParser) -> Traff
     parser = parser_class(description="Benchmark the online serving throughput.")
     TrafficArgs.add_cli_args(parser)
     args = TrafficArgs.from_cli_args(parser.parse_args())
+    if args.max_concurrency is not None and args.max_concurrency < 1:
+        parser.error("--max-concurrency must be at least 1")
     if args.rust_worker_threads is not None and not args.rust_client:
         parser.error("--rust-worker-threads requires --rust-client")
     if args.rust_client:
