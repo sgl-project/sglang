@@ -283,31 +283,16 @@ def glm_sample_frame_indices(
     max_frame_idx = total_frames - 1
     if not duration:
         duration = round(max_frame_idx / fps) + 1 if fps else 0
-    extract_t = min(int(duration * target_fps), int(max_frame_count))
-    extract_t = max(1, extract_t)
-
-    if fps:
-        duration_per_frame = 1 / fps
-        timestamps = [index * duration_per_frame for index in range(total_frames)]
-        max_second = int(duration)
-        indices = []
-        current_second = 0.0
-        interval = 1 / target_fps
-        for frame_index, timestamp in enumerate(timestamps):
-            if timestamp >= current_second:
-                current_second += interval
-                indices.append(frame_index)
-                if current_second >= max_second:
-                    break
+    num_samples = max(1, int(duration * target_fps))
+    if fps and num_samples <= max_frame_count:
+        # Match Glm4vVideoProcessor.sample_frames through the final fractional second.
+        indices = [
+            min(max_frame_idx, math.ceil(i * fps / target_fps))
+            for i in range(num_samples)
+        ]
     else:
-        indices = []
-
-    if len(indices) < extract_t:
-        start = indices[0] if indices else 0
-        end = indices[-1] if indices else max(total_frames - 1, 0)
-        indices = np.linspace(start, end, extract_t, dtype=int).tolist()
-    elif len(indices) > extract_t:
-        indices = np.linspace(0, total_frames - 1, extract_t, dtype=int).tolist()
+        count = min(num_samples, max_frame_count)
+        indices = np.linspace(0, max_frame_idx, count, dtype=int).tolist()
 
     seen = set()
     unique_indices = []
