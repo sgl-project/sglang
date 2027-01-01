@@ -358,7 +358,7 @@ async fn flush_cache(http: &reqwest::Client, base_url: &str, headers: &HeaderMap
 async fn profile(http: &reqwest::Client, base_url: &str, headers: &HeaderMap, action: &str) {
     println!(
         "{}ing profiler...",
-        &action[..action.len() - 1].to_uppercase()
+        action[..action.len() - 1].to_uppercase()
     );
     let url = format!("{base_url}/{action}_profile");
     match http.post(&url).headers(headers.clone()).send().await {

@@ -94,7 +94,7 @@ impl ByteBudget {
     fn claim(&self, n: u64) -> Result<(), ()> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         self.0
-            .fetch_update(AcqRel, Acquire, |left| left.checked_sub(n))
+            .try_update(AcqRel, Acquire, |left| left.checked_sub(n))
             .map(|_| ())
             .map_err(|_| ())
     }

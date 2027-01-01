@@ -1282,8 +1282,10 @@ impl MediaToken {
             // token IDs cannot occupy this tag, making the encoding unambiguous
             std::iter::once(u64::MAX).chain(
                 identity
-                    .chunks_exact(8)
-                    .map(|word| u64::from_le_bytes(word.try_into().unwrap())),
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|word| u64::from_le_bytes(*word)),
             )
         }))
     }
