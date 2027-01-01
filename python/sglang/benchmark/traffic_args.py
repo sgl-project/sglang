@@ -355,7 +355,8 @@ class TrafficArgs(
         parser.add_argument(
             "--use-trace-timestamps",
             action="store_true",
-            help="Use timestamps from the trace file for request scheduling. Only valid for 'mooncake' dataset.",
+            help="Pace requests using timestamps on every row. Mooncake already uses "
+            "trace timestamps by default.",
         )
         parser.add_argument(
             "--max-concurrency",
