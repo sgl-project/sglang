@@ -154,6 +154,10 @@ class PipelineConfig:
     # False when changing component placement after a calibration request is
     # known to alter the pipeline's numerical path.
     supports_auto_residency: bool = True
+    # Explicit warmup resolutions are often deliberately tiny or atypical.
+    # Only pipelines whose explicit resolution is a representative residency
+    # probe should let it drive the auto-residency planner.
+    calibrate_auto_residency_with_explicit_warmup_resolutions: bool = False
 
     model_path: str = ""
     pipeline_config_path: str | None = None
@@ -264,6 +268,17 @@ class PipelineConfig:
         automatic memory policy."""
         del server_args
         return ()
+
+    def auto_resident_weight_savings_gb(self, server_args: Any) -> float:
+        """Signed per-GPU, per-resident-DiT GiB saved by runtime rebuilds
+        (for example online AdaLN); negative when rebuild buffers exceed the
+        omitted weight shard."""
+        del server_args
+        return 0.0
+
+    def serves_realtime(self) -> bool:
+        """Whether this configured variant serves realtime sessions."""
+        return True
 
     def checkpoint_subfolder(self, server_args: Any) -> str | None:
         """Repository subfolder holding the model_index.json this deployment

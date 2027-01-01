@@ -312,21 +312,28 @@ def get_sparse_kv_budget(
         max_query_width,
         top_k,
     )
-    running_rows = fit_sparse_running_requests(
-        available_bytes,
-        max_total_tokens=schedule.max_total_tokens,
-        cache_tokens=cache_tokens,
-        context_len=aligned_context,
-        num_layers=num_layers,
-        kv_bytes_per_token=kv_bytes_per_token,
-        index_k_and_draft_bytes_per_token=index_k_and_draft_bytes_per_token,
-    )
-    if schedule.max_running_requests is not None:
-        running_rows = min(
-            running_rows, max(1, schedule.max_running_requests // attn_dp_size)
+    is_decode = disagg.disaggregation_mode == "decode"
+    if is_decode:
+        # PD admits each transfer against the free pages in the common pool.
+        # Only resident KV and the full-width slot maps scale with concurrency.
+        _require_sparse_kv_request_limit()
+        running_rows = max(1, schedule.max_running_requests // attn_dp_size)
+    else:
+        running_rows = fit_sparse_running_requests(
+            available_bytes,
+            max_total_tokens=schedule.max_total_tokens,
+            cache_tokens=cache_tokens,
+            context_len=aligned_context,
+            num_layers=num_layers,
+            kv_bytes_per_token=kv_bytes_per_token,
+            index_k_and_draft_bytes_per_token=index_k_and_draft_bytes_per_token,
         )
+        if schedule.max_running_requests is not None:
+            running_rows = min(
+                running_rows, max(1, schedule.max_running_requests // attn_dp_size)
+            )
     resident_rows = running_rows + 1
-    if disagg.disaggregation_mode == "decode":
+    if is_decode:
         request_rows = resident_rows + (disagg.disaggregation_decode_extra_slots or 0)
         prefill_rows = 0
     else:
@@ -354,6 +361,7 @@ def get_sparse_kv_budget(
         prefill_workspace_tokens=prefill_rows * aligned_context,
         max_query_width=max_query_width,
         copy_sfa_query_heads=copy_sfa_query_heads,
+        shared_decode_pool=is_decode,
     )
 
 

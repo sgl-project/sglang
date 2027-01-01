@@ -503,7 +503,7 @@ class TestImagePromptTokenization(CustomTestCase):
                 image_work_running.set()
                 return ["artifact"]
 
-            def compose(prompt, artifacts):
+            def compose(prompt, image_artifacts, video_artifacts=()):
                 composed_prompts.append(prompt)
                 return "composed"
 
@@ -513,7 +513,7 @@ class TestImagePromptTokenization(CustomTestCase):
                     patch.object(
                         processor, "prepare_media_artifacts_without_cache", prepare
                     ),
-                    patch.object(processor, "compose_image_artifacts", compose),
+                    patch.object(processor, "compose_media_artifacts", compose),
                 ):
                     return await self._process(processor)
             finally:
@@ -606,7 +606,7 @@ class TestQwenVLCudaIpcMixedTransport(CustomTestCase):
                     return_value=SimpleNamespace(tp_size=1),
                 ),
             ):
-                output = processor.compose_image_artifacts(
+                output = processor.compose_media_artifacts(
                     [99, 99], [hit_artifact, miss_artifact]
                 )
 
