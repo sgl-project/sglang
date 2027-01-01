@@ -295,10 +295,14 @@ class Model(msgspec.Struct):
                 "FP4 E2M1 recipe with E4M3 scales and no global scale (Qwen4-Exp QSA "
                 'on Blackwell only; "auto" selects it for Qwen4 checkpoints there). '
                 "All require CUDA 12.8+ and PyTorch 2.8.0+. "
-                '"int8" stores the DSA MLA KV as a packed INT8 record and is '
-                "supported for DSA models on Ascend A2 NPUs only. Out-of-tree "
-                "platform plugins can register further values for KV cache formats "
-                "that only their KV pool implements; in-tree platforms reject them."
+                '"mxfp4" stores Ascend A5 DSA latents in groups of 32 with BF16 RoPE. '
+                '"hif8" uses ModelSlim per-tensor DSA KV on Ascend 950. '
+                'On Ascend NPUs, "int8" stores the DSA MLA KV as a packed INT8 '
+                "record and is supported only for DSA models on A2. "
+                'On Cambricon MLUs, "int8" is supported for MHA, GQA, and dense MLA. '
+                "Out-of-tree platform plugins can register further values for KV "
+                "cache formats that only their KV pool implements; in-tree platforms "
+                "reject them."
             ),
             choices=KV_CACHE_DTYPE_CHOICES,
             resolvable=True,
@@ -326,17 +330,18 @@ class Model(msgspec.Struct):
                 "(Ascend NPU only). None inherits from --kv-cache-dtype: an "
                 "FP8 KV cache uses block-32 MXFP8 with E8M0 scales "
                 "(quant_lightning_indexer quant_mode 3, the default behavior); "
+                "an MXFP4 KV cache uses token-wise FP8 (quant_mode 1); "
                 "an INT8 KV cache uses the INT8 indexer (v1 "
                 "npu_quant_lightning_indexer, quant_mode 0); any other KV "
                 "cache dtype leaves the quantized indexer disabled. "
                 '"int8" stores the indexer keys in INT8 with FP16 scales and '
-                "requires a non-FP8 main KV cache (e.g. the A2 INT8 DSA "
-                'record); "fp8_e4m3" selects token-wise FP8 E4M3 with FP32 '
+                "is incompatible with FP8 and MXFP4 main KV caches; "
+                '"fp8_e4m3" selects token-wise FP8 E4M3 with FP32 '
                 'scales (quant_mode 1); "mxfp8" selects block-32 MXFP8 with '
                 'E8M0 scales (quant_mode 3); "fp4_e2m1" selects block-32 '
                 "MXFP4 with E8M0 scales (quant_mode 5). The fp8_e4m3/mxfp8/"
                 "fp4_e2m1 recipes require an arch35 NPU; they pair with "
-                "--kv-cache-dtype=fp8_e4m3 and may also be combined with a "
+                "FP8 or MXFP4 main KV and may also be combined with a "
                 "bf16 main cache, where only the indexer cache is "
                 "quantized."
             ),
