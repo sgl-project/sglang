@@ -23,6 +23,7 @@ from sglang.kernels.ops.gemm.fused_a_gemm import (
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
+    fp8_max,
     is_fp8_fnuz,
     per_token_group_quant_fp8,
     scaled_fp8_quant,
@@ -91,6 +92,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     prepare_xpu_block_scale_for_scaled_mm,
     repack_deepgemm_ue8m0_scale,
     requant_block_scale_ue8m0_for_deepgemm,
+    requant_weight_ue8m0,
     resolve_block_fp8_mxfp8_backend,
     resolve_mxfp8_dense_gemm_backend,
     stage_deepgemm_ue8m0_scale,
@@ -126,6 +128,7 @@ from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import (
     get_exec,
+    get_lora,
     get_model,
     get_parallel,
     get_platform,
@@ -1962,6 +1965,212 @@ class Fp8LinearMethod(LinearMethodBase):
         )
 
 
+def _compute_block_quant_alignment(
+    n: int,
+    block_size: List[int],
+    tp_rank: int = 0,
+) -> tuple[int, int, int, bool]:
+    block_n, block_k = int(block_size[0]), int(block_size[1])
+    align_unit = math.lcm(block_n, block_k)
+    n_aligned = ((n + align_unit - 1) // align_unit) * align_unit
+    g0 = tp_rank * n
+    in_block_offset = g0 % align_unit
+    can_shift_pad = (block_n == block_k == align_unit) and (
+        in_block_offset + n <= n_aligned
+    )
+    lead_pad = in_block_offset if can_shift_pad else 0
+    return n_aligned, align_unit, lead_pad, can_shift_pad
+
+
+def _pad_moe_shards(
+    tensor: torch.Tensor,
+    num_shards: int,
+    target_shard_size: int,
+    dim: int = 1,
+    lead_pad: int = 0,
+    fill_value: float = 0.0,
+) -> torch.Tensor:
+    orig_shard_size = tensor.shape[dim] // num_shards
+    copy_len = min(orig_shard_size, target_shard_size - lead_pad)
+    out_shape = list(tensor.shape)
+    out_shape[dim] = num_shards * target_shard_size
+    out = (
+        torch.zeros(out_shape, dtype=tensor.dtype, device=tensor.device)
+        if fill_value == 0.0
+        else torch.full(out_shape, fill_value, dtype=tensor.dtype, device=tensor.device)
+    )
+    for s in range(num_shards):
+        out.narrow(dim, s * target_shard_size + lead_pad, copy_len).copy_(
+            tensor.narrow(dim, s * orig_shard_size, copy_len)
+        )
+    return out
+
+
+def _requantize_block_fp8_3d_slice(
+    w_3d: torch.Tensor,
+    s_3d: torch.Tensor,
+    target_rows: int,
+    block_n: int,
+    block_k: int,
+    row_off: int,
+    q_max: float,
+    scale_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    e_cnt, r, c = w_3d.shape
+    s_r = (target_rows + block_n - 1) // block_n
+    s_c = (c + block_k - 1) // block_k
+    s_exp = (
+        s_3d.float().repeat_interleave(block_n, dim=1).repeat_interleave(block_k, dim=2)
+    )
+    buf = torch.zeros(
+        (e_cnt, s_r * block_n, s_c * block_k), dtype=torch.float32, device=w_3d.device
+    )
+    buf[:, :r, :c] = w_3d.float() * s_exp[:, row_off : row_off + r, :c]
+    buf_blocks = buf.view(e_cnt, s_r, block_n, s_c, block_k)
+    amax = buf_blocks.abs().amax(dim=(2, 4))
+    new_s = torch.where(amax > 0, amax / q_max, torch.ones_like(amax))
+    q = (
+        (buf_blocks / new_s[:, :, None, :, None])
+        .clamp(-q_max, q_max)
+        .to(w_3d.dtype)
+        .reshape(e_cnt, s_r * block_n, s_c * block_k)[:, :target_rows, :c]
+    )
+    return q, new_s.to(scale_dtype)
+
+
+def _align_fp8_moe_tensor(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    num_shards: int,
+    n_aligned: int,
+    dim: int,
+    block_shard: int,
+    block_other: int,
+    lead_pad: int,
+    can_shift_pad: bool,
+    g0: int,
+    g1: int,
+    q_max: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    scale_blocks = n_aligned // block_shard
+    w_needs_pad = weight.shape[dim] != num_shards * n_aligned
+    s_needs_pad = scale.dim() == 3 and scale.shape[dim] != num_shards * scale_blocks
+    if not w_needs_pad and not s_needs_pad:
+        return weight, scale
+
+    if can_shift_pad:
+        if w_needs_pad:
+            weight = _pad_moe_shards(
+                tensor=weight,
+                num_shards=num_shards,
+                target_shard_size=n_aligned,
+                dim=dim,
+                lead_pad=lead_pad,
+            )
+        if s_needs_pad:
+            s_shards = num_shards if scale.shape[dim] % num_shards == 0 else 1
+            scale = _pad_moe_shards(
+                tensor=scale,
+                num_shards=s_shards,
+                target_shard_size=(num_shards * scale_blocks) // s_shards,
+                dim=dim,
+                fill_value=1.0,
+            )
+        return weight, scale
+
+    w_view = weight.transpose(1, 2) if dim == 2 else weight
+    s_view = scale.transpose(1, 2) if dim == 2 else scale
+    orig_shard_n = w_view.shape[1] // num_shards
+    span = ((g1 + block_shard - 1) // block_shard) - (g0 // block_shard)
+    has_exact_span = s_view.shape[1] == num_shards * span
+    row_off = (g0 - (g0 // block_shard) * block_shard) if has_exact_span else 0
+    scale_shard_blocks = span if has_exact_span else (s_view.shape[1] // num_shards)
+    q_shards, s_shards_list = [], []
+    for s in range(num_shards):
+        q_tile, s_tile = _requantize_block_fp8_3d_slice(
+            w_3d=w_view[:, s * orig_shard_n : (s + 1) * orig_shard_n, :],
+            s_3d=s_view[:, s * scale_shard_blocks : (s + 1) * scale_shard_blocks, :],
+            target_rows=n_aligned,
+            block_n=block_shard,
+            block_k=block_other,
+            row_off=row_off,
+            q_max=q_max,
+            scale_dtype=s_view.dtype,
+        )
+        q_shards.append(q_tile)
+        s_shards_list.append(s_tile)
+    w_aligned = torch.cat(q_shards, dim=1) if num_shards > 1 else q_shards[0]
+    s_aligned = torch.cat(s_shards_list, dim=1) if num_shards > 1 else s_shards_list[0]
+    if dim == 2:
+        # Preserve canonical row-major strides even when the last dim is 1.
+        return (
+            w_aligned.transpose(1, 2).clone(memory_format=torch.contiguous_format),
+            s_aligned.transpose(1, 2).clone(memory_format=torch.contiguous_format),
+        )
+    return w_aligned, s_aligned
+
+
+def align_fp8_moe_weights_for_block_quant(
+    w13_weight: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w2_scale: torch.Tensor,
+    block_size: List[int],
+    is_gated: bool = True,
+    tp_rank: int = 0,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    int,
+]:
+    """Align MoE intermediate size N to lcm(block_n, block_k) via shift-padding or requant."""
+    block_n, block_k = int(block_size[0]), int(block_size[1])
+    N = w2_weight.shape[2]
+    N_aligned, _, lead_pad, can_shift_pad = _compute_block_quant_alignment(
+        n=N, block_size=block_size, tp_rank=tp_rank
+    )
+    num_shards = 2 if is_gated else 1
+    g0 = tp_rank * N
+    g1 = g0 + N
+    q_max = (
+        float(fp8_max)
+        if w13_weight.dtype == fp8_dtype
+        else float(torch.finfo(w13_weight.dtype).max)
+    )
+    w13_weight, w13_scale = _align_fp8_moe_tensor(
+        weight=w13_weight,
+        scale=w13_scale,
+        num_shards=num_shards,
+        n_aligned=N_aligned,
+        dim=1,
+        block_shard=block_n,
+        block_other=block_k,
+        lead_pad=lead_pad,
+        can_shift_pad=can_shift_pad,
+        g0=g0,
+        g1=g1,
+        q_max=q_max,
+    )
+    w2_weight, w2_scale = _align_fp8_moe_tensor(
+        weight=w2_weight,
+        scale=w2_scale,
+        num_shards=1,
+        n_aligned=N_aligned,
+        dim=2,
+        block_shard=block_k,
+        block_other=block_n,
+        lead_pad=lead_pad,
+        can_shift_pad=can_shift_pad,
+        g0=g0,
+        g1=g1,
+        q_max=q_max,
+    )
+    return w13_weight, w13_scale, w2_weight, w2_scale, N_aligned
+
+
 def _tp_refined_moe_block_sizes(
     *,
     weight_block_size: List[int],
@@ -2134,6 +2343,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # weight_block_size (then w13's) for a TP shard that splits checkpoint
         # blocks; see _tp_refined_moe_block_sizes. None means weight_block_size.
         self.w2_weight_block_size: Optional[List[int]] = None
+        self.weights_padded_for_block_quant: bool = False
+        self._block_quant_pad_state: Optional[tuple] = None
+        self._pending_padded_expert_loads: Dict[int, Dict[str, Any]] = {}
+        self._cutlass_buffers_ready: bool = False
         self.is_fp4_expert = self.quant_config.is_fp4_experts
         self.dequant_fp4_to_fp8 = self.quant_config.dequant_fp4_to_fp8
         self.with_bias = False
@@ -2141,6 +2354,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # they never call create_moe_runner, so moe_runner_config is unset.
         self._owns_moe_runner = False
         self._moe_runner_backend = None
+        self.moe_runner_config: Optional[MoeRunnerConfig] = None
         self.use_flashinfer_batch_invariant = False
         self._bi_state = None
         # The configured MoE runner of the layer this method is built for.
@@ -2229,6 +2443,27 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             and not self.is_deepgemm_moe_runner_backend_enabled()
         )
 
+    def _supports_blockwise_fp8_padding(self, layer: Module) -> bool:
+        runner_backend = self.get_moe_runner_backend(layer)
+        return (
+            not self.use_mxfp8
+            and not self.is_fp4_expert
+            and self.quant_config.weight_block_size is not None
+            and self.w2_weight_block_size is None
+            and self.weight_block_size == self.quant_config.weight_block_size
+            and not self._supports_blockwise_fp8_tail(layer)
+            and not _use_aiter
+            and not _is_cpu
+            and not _is_npu
+            # Subclasses overriding process_weights_after_loading (e.g. Ascend 950)
+            # do not run the post-load padding step.
+            and type(self).process_weights_after_loading
+            is Fp8MoEMethod.process_weights_after_loading
+            and not get_lora().enable_lora
+            and not get_moe_runner_backend().is_lora()
+            and (runner_backend is None or not runner_backend.is_lora())
+        )
+
     @staticmethod
     def create_fp8_moe_weight_(
         layer: Module,
@@ -2246,6 +2481,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         weight_block_size: Optional[List[int]] = None,
         w2_weight_block_size: Optional[List[int]] = None,
         allow_fp8_blockwise_tail: bool = False,
+        allow_fp8_blockwise_pad: bool = False,
         **extra_weight_attrs,
     ):
         """
@@ -2283,17 +2519,30 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 (is_aiter_moe and padding_size == block_n == block_k)
                 or allow_fp8_blockwise_tail
             ):
-                # NOTE(HandH1998): To ensure proper alignment of the block-wise quantization scales, the output_size of the weights for both the gate and up layers must be divisible by block_n.
-                # Required by column parallel or enabling merged weights
-                if intermediate_size_per_partition % block_n != 0:
-                    raise ValueError(
-                        f"The output_size of gate's and up's weight = "
-                        f"{intermediate_size_per_partition} is not divisible by "
-                        f"weight quantization block_n = {block_n}."
-                    )
-                if tp_size > 1:
-                    # Required by row parallel
-                    if intermediate_size_per_partition % block_k != 0:
+                if intermediate_size_per_partition % block_n != 0 or (
+                    tp_size > 1 and intermediate_size_per_partition % block_k != 0
+                ):
+                    if allow_fp8_blockwise_pad:
+                        logger.warning_once(
+                            "MoE intermediate_size_per_partition=%d is not divisible by "
+                            "FP8 weight_block_size=(%d, %d) at tp_size=%d; weights and "
+                            "scales will be zero-padded to block alignment in "
+                            "process_weights_after_loading.",
+                            intermediate_size_per_partition,
+                            block_n,
+                            block_k,
+                            tp_size,
+                        )
+                    elif intermediate_size_per_partition % block_n != 0:
+                        # NOTE(HandH1998): To ensure proper alignment of the block-wise quantization scales, the output_size of the weights for both the gate and up layers must be divisible by block_n.
+                        # Required by column parallel or enabling merged weights
+                        raise ValueError(
+                            f"The output_size of gate's and up's weight = "
+                            f"{intermediate_size_per_partition} is not divisible by "
+                            f"weight quantization block_n = {block_n}."
+                        )
+                    else:
+                        # Required by row parallel
                         raise ValueError(
                             f"The input_size of down's weight = "
                             f"{intermediate_size_per_partition} is not divisible by "
@@ -2432,14 +2681,35 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             scale_init = torch.zeros if scale_dtype == torch.uint8 else torch.ones
             w13_block_n, w13_block_k = weight_block_size
             w2_block_n, w2_block_k = w2_weight_block_size
-            # A blockwise tail keeps one merged w13 grid of ceil(2 * I / block_n) rows.
-            w13_scale_rows = (
-                (w13_num_shards * intermediate_size_per_partition + w13_block_n - 1)
-                // w13_block_n
-                if allow_fp8_blockwise_tail
-                else w13_num_shards
-                * ((intermediate_size_per_partition + w13_block_n - 1) // w13_block_n)
-            )
+            if allow_fp8_blockwise_tail:
+                # A blockwise tail keeps one merged w13 grid of ceil(2 * I / block_n) rows.
+                w13_scale_rows = (
+                    w13_num_shards * intermediate_size_per_partition + w13_block_n - 1
+                ) // w13_block_n
+                w2_blocks_k = (
+                    intermediate_size_per_partition + w2_block_k - 1
+                ) // w2_block_k
+            elif allow_fp8_blockwise_pad:
+                tp_rank = (
+                    0
+                    if (use_mxfp8 or layer.use_presharded_weights)
+                    else layer.moe_tp_rank
+                )
+                g0 = tp_rank * intermediate_size_per_partition
+                g1 = g0 + intermediate_size_per_partition
+
+                def _span(blk: int) -> int:
+                    return ((g1 + blk - 1) // blk) - (g0 // blk)
+
+                w13_scale_rows = w13_num_shards * _span(w13_block_n)
+                w2_blocks_k = _span(w2_block_k)
+            else:
+                w13_scale_rows = w13_num_shards * (
+                    (intermediate_size_per_partition + w13_block_n - 1) // w13_block_n
+                )
+                w2_blocks_k = (
+                    intermediate_size_per_partition + w2_block_k - 1
+                ) // w2_block_k
             w13_weight_scale = torch.nn.Parameter(
                 scale_init(
                     num_experts,
@@ -2453,7 +2723,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 scale_init(
                     num_experts,
                     (hidden_size + w2_block_n - 1) // w2_block_n,
-                    (intermediate_size_per_partition + w2_block_k - 1) // w2_block_k,
+                    w2_blocks_k,
                     dtype=scale_dtype,
                 ),
                 requires_grad=False,
@@ -2624,6 +2894,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             weight_block_size=self.weight_block_size,
             w2_weight_block_size=self.w2_weight_block_size,
             allow_fp8_blockwise_tail=self._supports_blockwise_fp8_tail(layer),
+            allow_fp8_blockwise_pad=self._supports_blockwise_fp8_padding(layer),
             **extra_weight_attrs,
         )
         _rocm_triton_expert_layout = False
@@ -2714,6 +2985,437 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             scale_param.format_ue8m0 = False
         self.is_fp4_expert = False
         logger.warning_once("Dequantized FP4 MoE expert weights to FP8.")
+
+    def restore_weights_before_loading(self, layer: Module) -> None:
+        self._pending_padded_expert_loads.clear()
+
+    @staticmethod
+    def _unpad_expert_slice(
+        tensor: torch.Tensor,
+        *,
+        num_shards: int,
+        aligned_n: int,
+        unpadded_n: int,
+        lead_pad: int,
+        dim: int,
+    ) -> torch.Tensor:
+        # FNUZ normalization reinterprets the checkpoint bytes and doubles scales.
+        if tensor.dtype == torch.float8_e4m3fnuz:
+            tensor = tensor.view(torch.float8_e4m3fn)
+        if dim == 1:
+            return torch.cat(
+                [
+                    tensor[
+                        :,
+                        s * aligned_n + lead_pad : s * aligned_n + lead_pad + unpadded_n,
+                        ...,
+                    ]
+                    for s in range(num_shards)
+                ],
+                dim=1,
+            ).contiguous()
+        return tensor[:, :, lead_pad : lead_pad + unpadded_n].contiguous()
+
+    @staticmethod
+    def _checkpoint_expert_scale(scale: torch.Tensor, expert_id: int) -> torch.Tensor:
+        data = scale.data[expert_id : expert_id + 1]
+        return data * 0.5 if _is_fp8_fnuz else data.clone()
+
+    def _init_staged_expert_tensor(
+        self,
+        *,
+        layer: Module,
+        key: str,
+        local_expert_id: int,
+        num_shards: int,
+        unpadded_n: int,
+        aligned_n: int,
+        lead_pad: int,
+        can_shift_pad: bool,
+        w13_scale_shape: tuple,
+        w2_scale_shape: tuple,
+    ) -> torch.Tensor:
+        hidden_size = layer.w13_weight.shape[2]
+        can_preserve_w13 = (
+            can_shift_pad and not layer.w13_weight_scale_inv.format_ue8m0
+        )
+        can_preserve_w2 = (
+            can_shift_pad and not layer.w2_weight_scale_inv.format_ue8m0
+        )
+        if key == "w13_weight":
+            if can_preserve_w13:
+                return self._unpad_expert_slice(
+                    tensor=layer.w13_weight.data[local_expert_id : local_expert_id + 1],
+                    num_shards=num_shards,
+                    aligned_n=aligned_n,
+                    unpadded_n=unpadded_n,
+                    lead_pad=lead_pad,
+                    dim=1,
+                )
+            return torch.zeros(
+                (1, num_shards * unpadded_n, hidden_size),
+                dtype=torch.float8_e4m3fn,
+                device=layer.w13_weight.device,
+            )
+        if key == "w13_weight_scale_inv":
+            if (
+                can_preserve_w13
+                and tuple(layer.w13_weight_scale_inv.shape[1:]) == w13_scale_shape[1:]
+            ):
+                return self._checkpoint_expert_scale(
+                    scale=layer.w13_weight_scale_inv, expert_id=local_expert_id
+                )
+            return torch.ones(
+                (1, *w13_scale_shape[1:]),
+                dtype=torch.float32,
+                device=layer.w13_weight_scale_inv.device,
+            )
+        if key == "w2_weight":
+            if can_preserve_w2:
+                return self._unpad_expert_slice(
+                    tensor=layer.w2_weight.data[local_expert_id : local_expert_id + 1],
+                    num_shards=1,
+                    aligned_n=aligned_n,
+                    unpadded_n=unpadded_n,
+                    lead_pad=lead_pad,
+                    dim=2,
+                )
+            return torch.zeros(
+                (1, hidden_size, unpadded_n),
+                dtype=torch.float8_e4m3fn,
+                device=layer.w2_weight.device,
+            )
+        if key == "w2_weight_scale_inv":
+            if (
+                can_preserve_w2
+                and tuple(layer.w2_weight_scale_inv.shape[1:]) == w2_scale_shape[1:]
+            ):
+                return self._checkpoint_expert_scale(
+                    scale=layer.w2_weight_scale_inv, expert_id=local_expert_id
+                )
+            return torch.ones(
+                (1, *w2_scale_shape[1:]),
+                dtype=torch.float32,
+                device=layer.w2_weight_scale_inv.device,
+            )
+        # Bias is only padded, even when the corresponding weights are requantized.
+        return self._unpad_expert_slice(
+            tensor=layer.w13_weight_bias.data[local_expert_id : local_expert_id + 1],
+            num_shards=num_shards,
+            aligned_n=aligned_n,
+            unpadded_n=unpadded_n,
+            lead_pad=lead_pad,
+            dim=1,
+        )
+
+    def _stage_padded_expert_param(
+        self,
+        *,
+        layer: Module,
+        param: torch.nn.Parameter,
+        local_expert_id: int,
+        shard_id: str,
+    ) -> Optional[torch.nn.Parameter]:
+        if (
+            not self.weights_padded_for_block_quant
+            or self._block_quant_pad_state is None
+        ):
+            return None
+        (
+            unpadded_n,
+            aligned_n,
+            lead_pad,
+            can_shift_pad,
+            w13_scale_shape,
+            w2_scale_shape,
+            is_gated,
+            _tp_rank,
+        ) = self._block_quant_pad_state
+        if param is layer.w13_weight:
+            key = "w13_weight"
+        elif param is layer.w13_weight_scale_inv:
+            key = "w13_weight_scale_inv"
+        elif param is layer.w2_weight:
+            key = "w2_weight"
+        elif param is layer.w2_weight_scale_inv:
+            key = "w2_weight_scale_inv"
+        elif self.with_bias and param is layer.w13_weight_bias:
+            key = "w13_weight_bias"
+        else:
+            return None
+
+        entry = self._pending_padded_expert_loads.setdefault(
+            local_expert_id, {"written": set()}
+        )
+        if key not in entry:
+            data = self._init_staged_expert_tensor(
+                layer=layer,
+                key=key,
+                local_expert_id=local_expert_id,
+                num_shards=2 if is_gated else 1,
+                unpadded_n=unpadded_n,
+                aligned_n=aligned_n,
+                lead_pad=lead_pad,
+                can_shift_pad=can_shift_pad,
+                w13_scale_shape=w13_scale_shape,
+                w2_scale_shape=w2_scale_shape,
+            )
+            staged = torch.nn.Parameter(data, requires_grad=False)
+            for attr in ("quant_method", "is_transposed", "load_full_w2"):
+                if hasattr(param, attr):
+                    setattr(staged, attr, getattr(param, attr))
+            # Allocation releases the GIL. Concurrent gate and up loaders must
+            # both write to the first fully initialized parameter published here.
+            entry.setdefault(key, staged)
+
+        entry["written"].add((key, shard_id))
+        return entry[key]
+
+    def _validate_pending_padded_expert_loads(
+        self,
+        *,
+        can_shift_pad: bool,
+        is_gated: bool,
+        w13_ue8m0: bool,
+        w2_ue8m0: bool,
+    ) -> None:
+        for expert_id, entry in self._pending_padded_expert_loads.items():
+            written = entry["written"]
+            if ("w13_weight" in entry or "w13_weight_scale_inv" in entry) and (
+                not can_shift_pad or w13_ue8m0
+            ):
+                for k in ("w13_weight", "w13_weight_scale_inv"):
+                    complete = (
+                        (
+                            (k, "w13") in written
+                            or ((k, "w1") in written and (k, "w3") in written)
+                        )
+                        if is_gated
+                        else any((k, s) in written for s in ("w1", "w3", "w13"))
+                    )
+                    if not complete:
+                        raise ValueError(
+                            f"Incomplete partial block-FP8 MoE update for expert "
+                            f"{expert_id} ({k}): requantized or UE8M0-packed "
+                            "padded experts require both weight and scale shards "
+                            "for w13."
+                        )
+            if ("w2_weight" in entry or "w2_weight_scale_inv" in entry) and (
+                not can_shift_pad or w2_ue8m0
+            ):
+                if not (
+                    ("w2_weight", "w2") in written
+                    and ("w2_weight_scale_inv", "w2") in written
+                ):
+                    raise ValueError(
+                        f"Incomplete partial block-FP8 MoE update for expert "
+                        f"{expert_id} (w2): requantized or UE8M0-packed padded "
+                        "experts require both weight and scale shards for w2."
+                    )
+
+    def _apply_pending_padded_expert_loads(self, layer: Module) -> None:
+        try:
+            (
+                unpadded_n,
+                aligned_n,
+                lead_pad,
+                can_shift_pad,
+                _w13_scale_shape,
+                _w2_scale_shape,
+                is_gated,
+                tp_rank,
+            ) = self._block_quant_pad_state
+            block_size = self.quant_config.weight_block_size
+            block_n, block_k = int(block_size[0]), int(block_size[1])
+            num_shards = 2 if is_gated else 1
+            g0 = tp_rank * unpadded_n
+            g1 = g0 + unpadded_n
+            q_max = float(torch.finfo(torch.float8_e4m3fn).max)
+            w13_ue8m0 = layer.w13_weight_scale_inv.format_ue8m0
+            w2_ue8m0 = layer.w2_weight_scale_inv.format_ue8m0
+            self._validate_pending_padded_expert_loads(
+                can_shift_pad=can_shift_pad,
+                is_gated=is_gated,
+                w13_ue8m0=w13_ue8m0,
+                w2_ue8m0=w2_ue8m0,
+            )
+
+            for expert_id, entry in self._pending_padded_expert_loads.items():
+                if "w13_weight" in entry or "w13_weight_scale_inv" in entry:
+                    w13_w = (
+                        entry["w13_weight"].data
+                        if "w13_weight" in entry
+                        else self._unpad_expert_slice(
+                            tensor=layer.w13_weight.data[expert_id : expert_id + 1],
+                            num_shards=num_shards,
+                            aligned_n=aligned_n,
+                            unpadded_n=unpadded_n,
+                            lead_pad=lead_pad,
+                            dim=1,
+                        )
+                    )
+                    w13_s = (
+                        entry["w13_weight_scale_inv"].data
+                        if "w13_weight_scale_inv" in entry
+                        else self._checkpoint_expert_scale(
+                            scale=layer.w13_weight_scale_inv, expert_id=expert_id
+                        )
+                    )
+                    w13_w, w13_s = _align_fp8_moe_tensor(
+                        weight=w13_w,
+                        scale=w13_s,
+                        num_shards=num_shards,
+                        n_aligned=aligned_n,
+                        dim=1,
+                        block_shard=block_n,
+                        block_other=block_k,
+                        lead_pad=lead_pad,
+                        can_shift_pad=can_shift_pad,
+                        g0=g0,
+                        g1=g1,
+                        q_max=q_max,
+                    )
+                    if _is_fp8_fnuz:
+                        w13_w, w13_s, _ = normalize_e4m3fn_to_e4m3fnuz(
+                            weight=w13_w, weight_scale=w13_s, input_scale=None
+                        )
+                    elif w13_ue8m0:
+                        w13_w, w13_s = requant_weight_ue8m0(
+                            weight=w13_w,
+                            weight_scale_inv=w13_s,
+                            weight_block_size=self.weight_block_size,
+                        )
+                    layer.w13_weight.data[expert_id].copy_(w13_w[0])
+                    layer.w13_weight_scale_inv.data[expert_id].copy_(w13_s[0])
+
+                if "w2_weight" in entry or "w2_weight_scale_inv" in entry:
+                    w2_w = (
+                        entry["w2_weight"].data
+                        if "w2_weight" in entry
+                        else self._unpad_expert_slice(
+                            tensor=layer.w2_weight.data[expert_id : expert_id + 1],
+                            num_shards=1,
+                            aligned_n=aligned_n,
+                            unpadded_n=unpadded_n,
+                            lead_pad=lead_pad,
+                            dim=2,
+                        )
+                    )
+                    w2_s = (
+                        entry["w2_weight_scale_inv"].data
+                        if "w2_weight_scale_inv" in entry
+                        else self._checkpoint_expert_scale(
+                            scale=layer.w2_weight_scale_inv, expert_id=expert_id
+                        )
+                    )
+                    w2_w, w2_s = _align_fp8_moe_tensor(
+                        weight=w2_w,
+                        scale=w2_s,
+                        num_shards=1,
+                        n_aligned=aligned_n,
+                        dim=2,
+                        block_shard=block_k,
+                        block_other=block_n,
+                        lead_pad=lead_pad,
+                        can_shift_pad=can_shift_pad,
+                        g0=g0,
+                        g1=g1,
+                        q_max=q_max,
+                    )
+                    if _is_fp8_fnuz:
+                        w2_w, w2_s, _ = normalize_e4m3fn_to_e4m3fnuz(
+                            weight=w2_w, weight_scale=w2_s, input_scale=None
+                        )
+                    elif w2_ue8m0:
+                        w2_w, w2_s = requant_weight_ue8m0(
+                            weight=w2_w,
+                            weight_scale_inv=w2_s,
+                            weight_block_size=(
+                                self.w2_weight_block_size or self.weight_block_size
+                            ),
+                        )
+                    layer.w2_weight.data[expert_id].copy_(w2_w[0])
+                    layer.w2_weight_scale_inv.data[expert_id].copy_(w2_s[0])
+
+                if "w13_weight_bias" in entry:
+                    bias_padded = _pad_moe_shards(
+                        tensor=entry["w13_weight_bias"].data,
+                        num_shards=num_shards,
+                        target_shard_size=aligned_n,
+                        dim=1,
+                        lead_pad=lead_pad,
+                    )
+                    layer.w13_weight_bias.data[expert_id].copy_(bias_padded[0])
+        finally:
+            self._pending_padded_expert_loads.clear()
+
+    def _pad_block_quant_weights(self, layer: Module) -> None:
+        if (
+            not self._supports_blockwise_fp8_padding(layer)
+            or layer.w13_weight_scale_inv.format_ue8m0
+            or layer.w2_weight_scale_inv.format_ue8m0
+        ):
+            return
+        is_gated = layer.moe_runner_config.is_gated
+        orig_n = layer.w2_weight.shape[2]
+        tp_rank = 0 if layer.use_presharded_weights else layer.moe_tp_rank
+        block_size = self.quant_config.weight_block_size
+        w13_orig_scale_shape = tuple(layer.w13_weight_scale_inv.shape)
+        w2_orig_scale_shape = tuple(layer.w2_weight_scale_inv.shape)
+        _, _, lead_pad, can_shift_pad = _compute_block_quant_alignment(
+            n=orig_n, block_size=block_size, tp_rank=tp_rank
+        )
+        w13_w, w13_s, w2_w, w2_s, aligned_n = align_fp8_moe_weights_for_block_quant(
+            w13_weight=layer.w13_weight.data,
+            w13_scale=layer.w13_weight_scale_inv.data,
+            w2_weight=layer.w2_weight.data,
+            w2_scale=layer.w2_weight_scale_inv.data,
+            block_size=block_size,
+            is_gated=is_gated,
+            tp_rank=tp_rank,
+        )
+        if (
+            aligned_n == orig_n
+            and w13_w is layer.w13_weight.data
+            and w2_w is layer.w2_weight.data
+            and w13_s is layer.w13_weight_scale_inv.data
+            and w2_s is layer.w2_weight_scale_inv.data
+        ):
+            return
+        layer.w13_weight.data, layer.w2_weight.data = w13_w, w2_w
+        layer.w13_weight_scale_inv.data, layer.w2_weight_scale_inv.data = w13_s, w2_s
+        if aligned_n != orig_n and self.with_bias:
+            layer.w13_weight_bias.data = _pad_moe_shards(
+                tensor=layer.w13_weight_bias.data,
+                num_shards=2 if is_gated else 1,
+                target_shard_size=aligned_n,
+                dim=1,
+                lead_pad=lead_pad,
+            )
+        self.weights_padded_for_block_quant = aligned_n != orig_n
+        if self.weights_padded_for_block_quant:
+            self._block_quant_pad_state = (
+                orig_n,
+                aligned_n,
+                lead_pad,
+                can_shift_pad,
+                w13_orig_scale_shape,
+                w2_orig_scale_shape,
+                is_gated,
+                tp_rank,
+            )
+            layer._direct_weight_update_error = (
+                "Direct weight updates are not supported for block-FP8 "
+                "padded MoE layers; use standard load_weights."
+            )
+        layer.intermediate_pad = aligned_n - orig_n
+        layer.intermediate_size_per_partition = aligned_n
+        for cfg in (layer.moe_runner_config, self.moe_runner_config):
+            if cfg is not None:
+                cfg.intermediate_size_per_partition = aligned_n
+        if aligned_n != orig_n and self._cutlass_buffers_ready:
+            self._cutlass_buffers_ready = False
+            self._ensure_cutlass_buffers_initialized(layer)
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         a2a_backend = get_moe_a2a_backend()
@@ -3027,6 +3729,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         runner_backend = self.get_moe_runner_backend(layer)
         runner_is_aiter = runner_backend is not None and runner_backend.is_aiter()
 
+        if self.weights_padded_for_block_quant:
+            if self._pending_padded_expert_loads:
+                self._apply_pending_padded_expert_loads(layer)
+            return
+
+        self._pad_block_quant_weights(layer)
+
         # If ROCm, normalize the weights and scales to e4m3fnuz
         if _is_fp8_fnuz:
             # activation_scheme: dynamic
@@ -3040,16 +3749,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 weight_scale=layer.w2_weight_scale_inv,
                 input_scale=None,
             )
-            # Reset the parameter
-            layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
-            layer.w13_weight_scale_inv = torch.nn.Parameter(
-                w13_weight_scale, requires_grad=False
-            )
+            # Preserve loader metadata and format_ue8m0 across normalization.
+            layer.w13_weight.data = w13_weight
+            layer.w13_weight_scale_inv.data = w13_weight_scale
             layer.w13_input_scale = None
-            layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
-            layer.w2_weight_scale_inv = torch.nn.Parameter(
-                w2_weight_scale, requires_grad=False
-            )
+            layer.w2_weight.data = w2_weight
+            layer.w2_weight_scale_inv.data = w2_weight_scale
             layer.w2_input_scale = None
             if _use_aiter and runner_is_aiter:
                 layer.w13_weight.data = shuffle_weight(
