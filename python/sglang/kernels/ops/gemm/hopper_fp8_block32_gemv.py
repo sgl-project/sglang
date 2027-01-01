@@ -47,19 +47,22 @@ def _jit_hopper_fp8_block32_gemv_module(
 
 
 def use_hopper_fp8_block32_gemv(
-    m: int, n: int, k: int, block_size: Sequence[int]
+    m: int, n: int, k: int, block_size: Optional[Sequence[int]] = None
 ) -> bool:
     if not (
         1 <= m <= _MAX_M
-        and tuple(block_size) == (32, 32)
+        and (block_size is None or tuple(block_size) == (32, 32))
         and 128 <= k <= _MAX_K
         and k % 64 == 0
         and n >= 16
     ):
         return False
+    # On H200, mid-K wide-N (e.g. 4096x1280, 8192x1280) favors DeepGEMM past M=4.
+    if m > 4 and 576 < k <= 1280 and n >= 4096:
+        return False
     # Past M=8 a second MMA column group doubles compute and shared memory;
-    # on H200 it beats DeepGEMM only on narrow-N, wide-K shapes.
-    return m <= 8 or (n <= 2048 and k >= 4096)
+    # on H200 it beats DeepGEMM only on narrow-N, wide-K shapes with enough row tiles.
+    return m <= 8 or (1280 <= n <= 2048 and k >= 4096)
 
 
 def hopper_fp8_block32_gemv_bf16(

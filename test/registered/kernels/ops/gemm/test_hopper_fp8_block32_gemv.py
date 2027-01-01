@@ -121,7 +121,7 @@ def test_hopper_fp8_block32_gemv_bf16_parity(m, n, k):
 
 
 @pytest.mark.usefixtures("cuda_sm90")
-@pytest.mark.parametrize("m,n,k", [(5, 5120, 1280), (12, 1152, 5120)])
+@pytest.mark.parametrize("m,n,k", [(4, 5120, 1280), (12, 1792, 5120)])
 def test_hopper_fp8_block32_gemv_dispatch_and_cuda_graph(monkeypatch, m, n, k):
     from sglang.kernels.ops.quantization.fp8_kernel import (
         sglang_per_token_group_quant_fp8,
@@ -209,11 +209,19 @@ def test_hopper_fp8_block32_gemv_dispatch_and_cuda_graph(monkeypatch, m, n, k):
     torch.testing.assert_close(g_out_fp8, ref_new, rtol=1e-2, atol=1e-2)
 
 
-def test_hopper_fp8_gemv_predicates():
+def test_hopper_fp8_gemv_predicates(monkeypatch):
+    from sglang.kernels.ops.gemm import hopper_fp8_block_gemv as block128_mod
+
     # Block-32 GEMV predicate boundaries.
     assert use_hopper_fp8_block32_gemv(1, 16, 128, [32, 32])
+    assert use_hopper_fp8_block32_gemv(4, 4096, 1280, (32, 32))
+    assert not use_hopper_fp8_block32_gemv(5, 4096, 1280, (32, 32))
+    assert not use_hopper_fp8_block32_gemv(8, 8192, 1280, (32, 32))
+    assert use_hopper_fp8_block32_gemv(8, 5120, 576, (32, 32))
     assert use_hopper_fp8_block32_gemv(8, 5120, 5120, (32, 32))
+    assert use_hopper_fp8_block32_gemv(16, 1280, 5120, (32, 32))
     assert use_hopper_fp8_block32_gemv(16, 1792, 5120, (32, 32))
+    assert not use_hopper_fp8_block32_gemv(9, 1152, 5120, (32, 32))
     assert not use_hopper_fp8_block32_gemv(9, 5120, 5120, (32, 32))
     assert not use_hopper_fp8_block32_gemv(9, 1792, 1280, (32, 32))
     assert not use_hopper_fp8_block32_gemv(0, 5120, 5120, [32, 32])
@@ -223,11 +231,16 @@ def test_hopper_fp8_gemv_predicates():
     assert not use_hopper_fp8_block32_gemv(8, 5120, 6144, [32, 32])
     assert not use_hopper_fp8_block32_gemv(8, 8, 512, [32, 32])
 
-    # Block-128 GEMV K=5120 support (enabled for M<=8, N<=8192).
+    # Block-128 GEMV K=5120 support (SM90 only, M<=8, N<=8192).
     assert use_hopper_fp8_block_gemv(1, 4096, 5120, [128, 128])
     assert use_hopper_fp8_block_gemv(8, 8192, 5120, [128, 128])
     assert not use_hopper_fp8_block_gemv(9, 4096, 5120, [128, 128])
     assert not use_hopper_fp8_block_gemv(4, 10240, 5120, [128, 128])
+
+    # K=5120 stays off on non-SM90 (e.g. SM89 auto decode).
+    if torch.cuda.is_available():
+        monkeypatch.setattr(block128_mod, "_is_sm90", lambda _idx: False)
+        assert not use_hopper_fp8_block_gemv(4, 7168, 5120, [128, 128])
 
 
 def test_hopper_fp8_gemv_respects_deterministic_mode(monkeypatch):

@@ -2021,7 +2021,7 @@ def _ue8m0_deepgemm_skips_block32(
 
 
 def _fp8_block_gemv_enabled() -> bool:
-    if not (envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90):
+    if not (get_platform().is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()):
         return False
     from sglang.srt.layers.quantization.mxfp8_input import (
         batch_invariant_or_deterministic,
@@ -2053,7 +2053,7 @@ def _use_fp8_block_gemv(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
-    block_size: List[int],
+    block_size: Optional[List[int]] = None,
 ) -> bool:
     return (
         input_2d.is_cuda
@@ -2081,7 +2081,7 @@ def _use_fp8_block32_gemv(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
-    block_size: List[int],
+    block_size: Optional[List[int]] = None,
 ) -> bool:
     return (
         weight.dtype == torch.float8_e4m3fn
@@ -2228,14 +2228,15 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     def _finish(result: torch.Tensor) -> torch.Tensor:
         return result if output is None else output.copy_(result)
 
-    if _fp8_block_gemv_enabled():
+    if (
+        input_scale is None or input_scale.dtype == torch.float32
+    ) and _fp8_block_gemv_enabled():
         block_size_tuple = tuple(block_size)
         if block_size_tuple == (128, 128) and _use_fp8_block_gemv(
-            input_2d, weight, weight_scale, block_size
+            input_2d, weight, weight_scale
         ):
             if (
                 input_scale is not None
-                and input_scale.dtype == torch.float32
                 and input_scale.device == input.device
                 and input_scale.shape == (input_2d.shape[0], input_2d.shape[1] // 128)
                 and input_scale.is_contiguous()
@@ -2259,12 +2260,11 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
                     return output
                 return _finish(result.view(*input.shape[:-1], weight.shape[0]))
         elif block_size_tuple == (32, 32) and _use_fp8_block32_gemv(
-            input_2d, weight, weight_scale, block_size
+            input_2d, weight, weight_scale
         ):
             if (
                 input_scale is not None
                 and input_2d.dtype == torch.float8_e4m3fn
-                and input_scale.dtype == torch.float32
                 and input_scale.is_contiguous()
             ):
                 result = hopper_fp8_block32_gemv_fp8(

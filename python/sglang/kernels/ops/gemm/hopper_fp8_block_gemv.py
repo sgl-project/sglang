@@ -54,6 +54,11 @@ def _max_smem_per_block_optin(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
 
 
+@functools.lru_cache(maxsize=None)
+def _is_sm90(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (9, 0)
+
+
 def _smem_bytes(max_m: int, row_tiles: int, k_split: int, k: int, nkb: int) -> int:
     return (
         max_m * (k + 16) + max_m * nkb * 4 + k_split * row_tiles * 32 * (max_m // 2) * 4
@@ -146,13 +151,13 @@ def use_hopper_fp8_block_gemv(
     m: int,
     n: int,
     k: int,
-    block_size: Sequence[int],
+    block_size: Optional[Sequence[int]] = None,
     *,
     device: Optional[torch.device | int] = None,
 ) -> bool:
     if not (
         1 <= m <= _MAX_M
-        and tuple(block_size) == (128, 128)
+        and (block_size is None or tuple(block_size) == (128, 128))
         and (128 <= k <= _MAX_K or k in (5120, _WIDE_K))
         # An odd K block count above one can neither split across warps nor unroll the
         # loads; DeepGEMM wins there on H200 (K=384: GEMV takes 1.1x-1.4x the time).
@@ -169,7 +174,10 @@ def use_hopper_fp8_block_gemv(
         return False
     if not torch.cuda.is_available():
         return True
-    return _fits_smem(8 if m <= 8 else 16, n, k, _resolve_device_index(device))
+    dev_idx = _resolve_device_index(device)
+    if k == 5120 and not _is_sm90(dev_idx):
+        return False
+    return _fits_smem(8 if m <= 8 else 16, n, k, dev_idx)
 
 
 def use_hopper_fp8_block_gemv_side(side_w: torch.Tensor, k: int) -> bool:
