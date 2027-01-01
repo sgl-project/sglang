@@ -462,9 +462,18 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
             assert text_encoder is not None
             self.text_encoder = text_encoder
             if not prompt or prompt.isspace():
-                prompt = self.get_image_caption(
-                    prompt_image, use_en_prompt=use_en_prompt, device=device
+                prev_quality = getattr(
+                    self.text_encoder, "_active_request_quality", "lossless"
                 )
+                self.text_encoder._active_request_quality = (
+                    getattr(batch, "quality", None) or "lossless"
+                )
+                try:
+                    prompt = self.get_image_caption(
+                        prompt_image, use_en_prompt=use_en_prompt, device=device
+                    )
+                finally:
+                    self.text_encoder._active_request_quality = prev_quality
 
             prompt_embeds, prompt_embeds_mask = self.encode_prompt(
                 prompt=prompt,

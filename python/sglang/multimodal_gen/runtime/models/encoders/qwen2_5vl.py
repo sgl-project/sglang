@@ -23,6 +23,9 @@ from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.layers.quantization import QuantizationConfig
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
+from sglang.multimodal_gen.runtime.models.encoders.qwen2_5vl_ar_fast import (
+    maybe_generate_qwen2_5vl_fast,
+)
 from sglang.multimodal_gen.runtime.models.encoders.qwen2_5vl_vision import (
     Qwen2_5VLVisionTransformer,
 )
@@ -1214,6 +1217,25 @@ class Qwen2_5_VLForConditionalGeneration(TextEncoder):
         )
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids)
+
+        fast_generated = maybe_generate_qwen2_5vl_fast(
+            model=self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            max_new_tokens=max_new_tokens,
+            pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            second_per_grid_ts=second_per_grid_ts,
+            do_sample=do_sample,
+            top_k=top_k,
+            repetition_penalty=repetition_penalty,
+            eos_token_ids=eos_token_ids,
+            quality=getattr(self, "_active_request_quality", "lossless"),
+        )
+        if fast_generated is not None:
+            return fast_generated
 
         generated_ids = input_ids
         unfinished = torch.ones(
