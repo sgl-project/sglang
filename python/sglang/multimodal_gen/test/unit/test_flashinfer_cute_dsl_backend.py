@@ -1029,8 +1029,10 @@ def test_dynamic_cudnn_per_plan_fallback_and_transient_oom_recovery(caplog):
 
 
 def test_cuda_graph_capture_keeps_cudnn_while_bcg_replay_keeps_flashinfer(monkeypatch):
-    """Graph warmup/capture stays on cuDNN; BCG replay keeps FlashInfer; hybrid
-    checks capture once per forward (0 in forward_into), direct checks once."""
+    """When direct cubin capture is unavailable, graph warmup/capture falls back
+    to cuDNN while BCG replay keeps FlashInfer; hybrid checks capture once per
+    forward (0 in forward_into), direct checks once."""
+    monkeypatch.setattr(fi_mod, "_resolve_direct_kernel", lambda *_a, **_kw: None)
     b200 = _make_dynamic_impl(num_heads=48)
     assert b200.flashinfer_cute_dsl_impl.check_cuda_graph_capture is False
     routed: list[str] = []
@@ -1103,6 +1105,114 @@ def test_cuda_graph_capture_keeps_cudnn_while_bcg_replay_keeps_flashinfer(monkey
     )
 
 
+def test_direct_prebuilt_cubin_bcg_capture_non_eviction_and_cold_fail_closed(
+    monkeypatch,
+):
+    """Direct SM100 prebuilt cubin warms up during BCG, captures with pinned
+    static indptr buffers that resist eager eviction, and fails closed to cuDNN
+    on cold stream captures or quality='exact'."""
+    fake_kernel = object()
+    prefill_calls: list[dict] = []
+
+    def _fake_prefill(
+        q,
+        k,
+        v,
+        o,
+        qo_indptr,
+        kv_indptr,
+        *,
+        max_qo_len,
+        max_kv_len,
+        kernel_fn,
+        enable_pdl,
+        **_kw,
+    ):
+        prefill_calls.append(
+            {
+                "qo_id": id(qo_indptr),
+                "kv_id": id(kv_indptr),
+                "max_qo_len": max_qo_len,
+                "max_kv_len": max_kv_len,
+                "kernel_fn": kernel_fn,
+                "enable_pdl": enable_pdl,
+            }
+        )
+        o.copy_(q)
+
+    def _fake_resolve(device, dtype, head_dim, *, allow_load):
+        if dtype not in (torch.bfloat16, torch.float16) or head_dim != 128:
+            return None
+        key = ("sm_100a", dtype, head_dim)
+        if key in fi_mod._DIRECT_KERNEL_CACHE:
+            return fi_mod._DIRECT_KERNEL_CACHE[key]
+        if not allow_load:
+            return None
+        entry = (_fake_prefill, fake_kernel, True)
+        fi_mod._DIRECT_KERNEL_CACHE[key] = entry
+        return entry
+
+    monkeypatch.setattr(fi_mod, "_resolve_direct_kernel", _fake_resolve)
+    monkeypatch.setattr(layer_mod, "get_request_skip_softmax_params", lambda: None)
+
+    b200 = _make_dynamic_impl(num_heads=24)
+    q, k, v = _fake_cuda_qkv(4608, 4608, 24)
+    fake_layer = SimpleNamespace(
+        backend=AttentionBackendEnum.DYNAMIC_CUDNN_SDPA, attn_impl=b200
+    )
+
+    with set_forward_context(0, None, quality="lossless"):
+        # Cold stream capture BEFORE warmup must fail closed to cuDNN.
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.is_current_stream_capturing", return_value=True),
+        ):
+            assert not b200._use_flashinfer_cute_dsl(q, k, v)
+            assert b200._use_cudnn_sdpa(q, k, v)
+
+        # BCG warmup (not capturing) resolves the cubin and allows in-graph capture.
+        with enable_breakable_cuda_graph():
+            assert b200._use_flashinfer_cute_dsl(q, k, v)
+            assert b200._can_capture_flashinfer_cute_dsl(q, k, v)
+            assert layer_mod._captures_cudnn_attention(fake_layer, q, k, v)
+            # Pin static indptr for (0, 4608) as warmup forward would.
+            pinned = torch.tensor([0, 4608], dtype=torch.int32)
+            fi_mod._CAPTURED_INDPTR_CACHE[(("cuda", 0), (0, 4608))] = pinned
+
+            # Active stream capture AFTER warmup stays on direct FlashInfer cubin.
+            with (
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            ):
+                assert b200._use_flashinfer_cute_dsl(q, k, v)
+                assert b200._can_capture_flashinfer_cute_dsl(q, k, v)
+                assert layer_mod._captures_cudnn_attention(fake_layer, q, k, v)
+
+                # Unwarmed second resolution still fails closed during capture.
+                q_cold, k_cold, v_cold = _fake_cuda_qkv(16896, 16896, 24)
+                assert not b200._use_flashinfer_cute_dsl(q_cold, k_cold, v_cold)
+                assert not b200._can_capture_flashinfer_cute_dsl(q_cold, k_cold, v_cold)
+
+        # Explicit FLASHINFER_CUTE_DSL backend also captures in-graph when direct cubin is ready.
+        fi_layer = SimpleNamespace(
+            backend=AttentionBackendEnum.FLASHINFER_CUTE_DSL,
+            attn_impl=b200.flashinfer_cute_dsl_impl,
+        )
+        assert layer_mod._captures_cudnn_attention(fi_layer, q, k, v)
+
+        # Pinned indptr survives arbitrary eager shapes beyond _MAX_CACHED_PLANS.
+        for s in range(1024, 1024 + 80):
+            fi_mod._get_direct_indptr(
+                (0, s), torch.device("cpu"), capturing=False, pin_for_graph=False
+            )
+        assert fi_mod._CAPTURED_INDPTR_CACHE[(("cuda", 0), (0, 4608))] is pinned
+
+    # quality="exact" still keeps FlashInfer disabled during BCG capture.
+    with set_forward_context(0, None, quality="exact"), enable_breakable_cuda_graph():
+        assert not b200._use_flashinfer_cute_dsl(q, k, v)
+        assert not layer_mod._captures_cudnn_attention(fake_layer, q, k, v)
+
+
 def test_memory_occupation_sleep_clears_and_wake_replans_flashinfer_cache(monkeypatch):
     torch.manual_seed(3)
     with patch.dict(sys.modules, _fake_flashinfer_modules()):
@@ -1117,6 +1227,11 @@ def test_memory_occupation_sleep_clears_and_wake_replans_flashinfer_cache(monkey
         pool = fi_mod._WRAPPER_POOL
         assert pool._workspaces and pool._planned and pool._dynamic
         assert fi_mod._indptr_tensor.cache_info().currsize > 0
+        fi_mod._CAPTURED_INDPTR_CACHE[(("cpu", 0), (0, 16))] = torch.tensor(
+            [0, 16], dtype=torch.int32
+        )
+        fi_mod._DIRECT_KERNEL_CACHE[("sm_100a", torch.bfloat16, 128)] = None
+        fi_mod._GPU_ARCH_CACHE[("cuda", 0)] = "sm_100a"
         wrappers_before = len(_FakeRaggedWrapper.instances)
 
         cleared_before_empty_cache: list[bool] = []
@@ -1130,6 +1245,9 @@ def test_memory_occupation_sleep_clears_and_wake_replans_flashinfer_cache(monkey
                     and not pool._planned
                     and not pool._dynamic
                     and fi_mod._indptr_tensor.cache_info().currsize == 0
+                    and not fi_mod._CAPTURED_INDPTR_CACHE
+                    and not fi_mod._DIRECT_KERNEL_CACHE
+                    and not fi_mod._GPU_ARCH_CACHE
                 )
             ),
         )
@@ -1407,3 +1525,82 @@ def test_fused_qknorm_rope_out_of_place_qkv_bit_exact_cuda(
     assert torch.equal(qo, q_ref)
     assert torch.equal(ko, k_ref)
     assert torch.equal(vo, v_ref)
+
+
+@pytest.mark.skipif(
+    not (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() == (10, 0)
+    ),
+    reason="SM100 (B200) CUDA required",
+)
+def test_sm100_direct_cubin_cuda_graph_capture_mutated_replay_and_cold_fail_closed():
+    """Live SM100 test: direct prebuilt cubin captures inside CUDA graphs across
+    multiple resolutions (contiguous + strided-V), replays bit-identically with
+    mutated inputs after intervening eager shapes, and fails closed when cold."""
+    device = torch.device("cuda")
+    clear_flashinfer_cute_dsl_cache()
+    dyn = DynamicCudnnSDPAImpl(
+        num_heads=24, head_size=128, causal=False, softmax_scale=128**-0.5
+    )
+
+    with set_forward_context(0, None, quality="lossless"):
+        # Cold capture without prior warmup fails closed to cuDNN without crashing.
+        q_cold = torch.randn(1, 1024, 24, 128, dtype=torch.bfloat16, device=device)
+        k_cold = torch.randn(1, 1024, 24, 128, dtype=torch.bfloat16, device=device)
+        v_cold = torch.randn(1, 1024, 24, 128, dtype=torch.bfloat16, device=device)
+        _ = dyn.cudnn_impl.forward(q_cold, k_cold, v_cold, None)
+        torch.cuda.synchronize()
+        g_cold = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_cold):
+            assert not dyn._use_flashinfer_cute_dsl(q_cold, k_cold, v_cold)
+            o_cold = dyn.forward(q_cold, k_cold, v_cold, None)
+        g_cold.replay()
+        torch.cuda.synchronize()
+        assert o_cold.shape == q_cold.shape
+
+        # Warmed BCG capture with strided-V (FLUX.2 single-stream layout).
+        buf1 = torch.randn(1, 2048, 3 * 24 * 128, dtype=torch.bfloat16, device=device)
+        q1 = torch.randn(1, 2048, 24, 128, dtype=torch.bfloat16, device=device)
+        k1 = torch.randn(1, 2048, 24, 128, dtype=torch.bfloat16, device=device)
+        v1 = buf1[..., 2 * 24 * 128 :].unflatten(-1, (24, 128))
+        assert not v1.is_contiguous()
+        with enable_breakable_cuda_graph():
+            assert dyn._use_flashinfer_cute_dsl(q1, k1, v1)
+            _ = dyn.forward(q1, k1, v1, None)
+        torch.cuda.synchronize()
+        g1 = torch.cuda.CUDAGraph()
+        with enable_breakable_cuda_graph(), torch.cuda.graph(g1):
+            assert dyn._use_flashinfer_cute_dsl(q1, k1, v1)
+            o1_cg = dyn.forward(q1, k1, v1, None)
+        torch.cuda.synchronize()
+
+        # Run intervening eager shapes > _MAX_CACHED_PLANS and capture a second graph.
+        for s_other in range(1024, 1024 + 24 * 16, 16):
+            qt = torch.randn(1, s_other, 24, 128, dtype=torch.bfloat16, device=device)
+            _ = dyn.forward(qt, qt, qt, None)
+        q2 = torch.randn(1, 4608, 24, 128, dtype=torch.bfloat16, device=device)
+        with enable_breakable_cuda_graph():
+            _ = dyn.forward(q2, q2, q2, None)
+        torch.cuda.synchronize()
+        g2 = torch.cuda.CUDAGraph()
+        with enable_breakable_cuda_graph(), torch.cuda.graph(g2):
+            assert dyn._use_flashinfer_cute_dsl(q2, q2, q2)
+            o2_cg = dyn.forward(q2, q2, q2, None)
+        torch.cuda.synchronize()
+
+        # Mutate inputs in-place and verify bit-exact parity vs eager direct cubin.
+        q1.normal_()
+        k1.normal_()
+        buf1.normal_()
+        g1.replay()
+        torch.cuda.synchronize()
+        o1_eager = dyn.forward(q1, k1, v1, None)
+        assert torch.equal(o1_cg, o1_eager)
+
+        q2.normal_()
+        g2.replay()
+        torch.cuda.synchronize()
+        o2_eager = dyn.forward(q2, q2, q2, None)
+        assert torch.equal(o2_cg, o2_eager)

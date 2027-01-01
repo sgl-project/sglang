@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import sys
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -83,24 +84,28 @@ def mark_transient_fallback() -> None:
         flag[0] = True
 
 
-def is_cuda_graph_capture_active() -> bool:
-    """Whether breakable CUDA graph warmup/capture or CUDA stream capture is active.
-
-    ``_WrapperPool`` uses non-graph ragged wrappers recycled by LRU eviction and
-    LRU-cached indptr buffers. Keeping captured attention segments and their
-    warmup on cuDNN SDPA prevents later eager resolutions from evicting or
-    replanning buffers referenced by a captured graph. Eager BCG replay breaks
-    run outside ``enable_breakable_cuda_graph()`` and stream capture, so they
-    continue to use FlashInfer cute-dsl.
-    """
-    if is_in_breakable_cuda_graph():
-        return True
+def _is_current_stream_capturing() -> bool:
+    """Whether the active CUDA stream is currently recording a CUDA graph."""
     if not torch.cuda.is_available():
         return False
     try:
         return bool(torch.cuda.is_current_stream_capturing())
     except RuntimeError:
         return False
+
+
+def is_cuda_graph_capture_active() -> bool:
+    """Whether breakable CUDA graph warmup/capture or CUDA stream capture is active.
+
+    ``_WrapperPool`` uses non-graph ragged wrappers recycled by LRU eviction and
+    LRU-cached indptr buffers, so wrapper-backed paths stay off captured graph
+    segments and their warmup. Direct prebuilt-cubin SM100 calls use persistent
+    non-evicting device indptr buffers and explicit Python ``max_*_len`` bounds,
+    making them safe to warm up and capture directly inside CUDA graphs.
+    """
+    if is_in_breakable_cuda_graph():
+        return True
+    return _is_current_stream_capturing()
 
 
 def prefers_flashinfer_cute_dsl_on_sm100(
@@ -139,14 +144,172 @@ _DEFAULT_WORKSPACE_BYTES = 128 * 1024 * 1024
 # under Ulysses pipelining); caching prevents re-planning every block.
 _MAX_CACHED_PLANS = 16
 
+# Maximum number of eager-pinned static indptr tensors cached outside BCG
+# warmup. Bounds memory under arbitrary eager sequence lengths while allowing
+# plain torch.cuda.CUDAGraph captures after eager warmup; BCG warmup always pins
+# into _CAPTURED_INDPTR_CACHE so captured buckets are never evicted.
+_MAX_EAGER_PINNED_INDPTRS = 4096
+
+# Persistent non-evicting device int32 indptr buffers referenced by direct
+# prebuilt-cubin calls (including captured CUDA graphs). Cleared only on
+# explicit cache teardown / sleep via clear_flashinfer_cute_dsl_cache().
+_CAPTURED_INDPTR_CACHE: dict[tuple[tuple[str, int], tuple[int, ...]], torch.Tensor] = {}
+
+# Preloaded prebuilt TVM-FFI cubin handles keyed by (gpu_arch, dtype, head_dim):
+# maps to (prefill_fn, kernel_fn, enable_pdl) or None when unavailable.
+_DIRECT_KERNEL_CACHE: dict[
+    tuple[str, torch.dtype, int], tuple[Any, Any, bool] | None
+] = {}
+_GPU_ARCH_CACHE: dict[tuple[str, int], str | None] = {}
+
 
 @functools.lru_cache(maxsize=64)
 def _indptr_tensor(bounds: tuple[int, ...], device: torch.device) -> torch.Tensor:
     return torch.tensor(bounds, dtype=torch.int32, device=device)
 
 
-def _device_key(device: torch.device) -> tuple[str, int]:
-    return (device.type, 0 if device.index is None else int(device.index))
+def _device_key(device: Any) -> tuple[str, int]:
+    idx = getattr(device, "index", None)
+    return (device.type, 0 if idx is None else int(idx))
+
+
+def _bounds_are_nonempty(bounds: tuple[int, ...]) -> bool:
+    return (
+        len(bounds) >= 2
+        and bounds[0] == 0
+        and all(stop > start for start, stop in zip(bounds[:-1], bounds[1:]))
+    )
+
+
+def _resolve_sm100_gpu_arch(device: Any) -> str | None:
+    if getattr(device, "type", None) != "cuda" or torch.version.hip is not None:
+        return None
+    if not torch.cuda.is_available():
+        return None
+    dev_key = _device_key(device)
+    cached = _GPU_ARCH_CACHE.get(dev_key, ...)
+    if cached is not ...:
+        return cached
+    dev_arg = device if isinstance(device, torch.device) else None
+    try:
+        cap = torch.cuda.get_device_capability(dev_arg)
+    except (AssertionError, RuntimeError):
+        return None
+    if cap != (10, 0):
+        _GPU_ARCH_CACHE[dev_key] = None
+        return None
+    try:
+        fmha_mod = _import_direct_fmha_module()
+        if fmha_mod is None:
+            return None
+        arch = fmha_mod._get_gpu_arch(
+            device if isinstance(device, torch.device) else torch.device("cuda")
+        )
+    except (AttributeError, ImportError, RuntimeError):
+        return None
+    _GPU_ARCH_CACHE[dev_key] = arch
+    return arch
+
+
+def _import_direct_fmha_module() -> Any:
+    """Return ``flashinfer.attention.cute_dsl.fmha`` if available, respecting
+    test ``sys.modules`` patches on ``flashinfer``."""
+    fi_pkg = sys.modules.get("flashinfer")
+    if fi_pkg is not None and not hasattr(fi_pkg, "__path__"):
+        # Unit test replaced ``flashinfer`` with a stub ModuleType without
+        # subpackage paths; only resolve if the stub explicitly exposes it.
+        attn_mod = getattr(fi_pkg, "attention", None)
+        cute_mod = getattr(attn_mod, "cute_dsl", None) if attn_mod is not None else None
+        return getattr(cute_mod, "fmha", None) if cute_mod is not None else None
+    try:
+        from flashinfer.attention.cute_dsl import fmha as fmha_mod
+    except ImportError:
+        return None
+    return fmha_mod
+
+
+def _resolve_direct_kernel(
+    device: Any,
+    dtype: torch.dtype,
+    head_dim: int,
+    *,
+    allow_load: bool,
+) -> tuple[Any, Any, bool] | None:
+    """Return ``(cute_dsl_fmha_ragged_prefill, kernel_fn, enable_pdl)`` for the
+    SM100 prebuilt TVM-FFI varlen cubin, or ``None`` if unavailable.
+
+    When ``allow_load`` is ``False`` (during active CUDA stream capture), only
+    already-cached handles are returned so capture never triggers disk I/O,
+    artifact downloads, or JIT compilation.
+    """
+    if (
+        dtype not in (torch.bfloat16, torch.float16)
+        or head_dim != _SM100_FLASHINFER_CUTE_DSL_HEAD_DIM
+    ):
+        return None
+    gpu_arch = _resolve_sm100_gpu_arch(device)
+    if gpu_arch is None:
+        return None
+    cache_key = (gpu_arch, dtype, head_dim)
+    cached = _DIRECT_KERNEL_CACHE.get(cache_key, ...)
+    if cached is not ...:
+        return cached
+    if not allow_load:
+        return None
+    fmha_mod = _import_direct_fmha_module()
+    if fmha_mod is None:
+        return None
+    prefill_fn = getattr(fmha_mod, "cute_dsl_fmha_ragged_prefill", None)
+    get_kernel = getattr(fmha_mod, "get_cute_dsl_fmha_kernel", None)
+    if prefill_fn is None or get_kernel is None:
+        return None
+    for use_pdl in (True, False):
+        try:
+            kernel_fn = get_kernel(
+                gpu_arch,
+                dtype,
+                dtype,
+                dtype,
+                head_dim,
+                False,
+                is_persistent=False,
+                enable_tvm_ffi=True,
+                varlen=True,
+                with_lse=False,
+                use_pdl=use_pdl,
+            )
+            entry = (prefill_fn, kernel_fn, use_pdl)
+            _DIRECT_KERNEL_CACHE[cache_key] = entry
+            return entry
+        except (FileNotFoundError, RuntimeError):
+            continue
+    _DIRECT_KERNEL_CACHE[cache_key] = None
+    return None
+
+
+def _get_direct_indptr(
+    bounds: tuple[int, ...],
+    device: torch.device,
+    *,
+    capturing: bool,
+    pin_for_graph: bool,
+) -> torch.Tensor | None:
+    """Return a device-resident int32 indptr tensor for direct cubin launches.
+
+    During active CUDA stream capture, only already-pinned tensors in
+    ``_CAPTURED_INDPTR_CACHE`` are returned (never allocates inside capture).
+    """
+    key = (_device_key(device), bounds)
+    pinned = _CAPTURED_INDPTR_CACHE.get(key)
+    if pinned is not None:
+        return pinned
+    if capturing:
+        return None
+    if pin_for_graph or len(_CAPTURED_INDPTR_CACHE) < _MAX_EAGER_PINNED_INDPTRS:
+        tensor = torch.tensor(bounds, dtype=torch.int32, device=device)
+        _CAPTURED_INDPTR_CACHE[key] = tensor
+        return tensor
+    return _indptr_tensor(bounds, device)
 
 
 def _ensure_dense_nhd(
@@ -475,9 +638,12 @@ _WRAPPER_POOL = _WrapperPool()
 
 
 def clear_flashinfer_cute_dsl_cache() -> None:
-    """Clear cached FlashInfer workspaces and planned wrappers (for tests / teardown)."""
+    """Clear cached FlashInfer workspaces, planned wrappers, and direct cubin state."""
     _WRAPPER_POOL.clear()
     _indptr_tensor.cache_clear()
+    _CAPTURED_INDPTR_CACHE.clear()
+    _DIRECT_KERNEL_CACHE.clear()
+    _GPU_ARCH_CACHE.clear()
 
 
 class FlashInferCuteDSLBackend(AttentionBackend):
@@ -565,6 +731,92 @@ class FlashInferCuteDSLImpl(AttentionImpl):
             )
         return self._cudnn_fallback
 
+    def can_capture_direct_for_shape(
+        self,
+        *,
+        batch: int,
+        sq: int,
+        skv: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        value_head_dim: int,
+        q_dtype: torch.dtype,
+        kv_dtype: torch.dtype,
+        device: Any,
+        qo_bounds: tuple[int, ...] | None = None,
+        kv_bounds: tuple[int, ...] | None = None,
+    ) -> bool:
+        """Whether this call can execute via the CUDA-graph-safe SM100 prebuilt
+        cubin fast path (both during BCG warmup and active stream capture).
+
+        During active stream capture, requires both the prebuilt cubin handle
+        and persistent static device indptr buffers to already be cached (cold
+        captures fail closed cleanly to cuDNN SDPA).
+        """
+        if (
+            self.flashinfer_backend != "cute-dsl"
+            or self.causal
+            or batch <= 0
+            or sq <= 0
+            or skv <= 0
+            or q_dtype != kv_dtype
+            or q_dtype not in (torch.bfloat16, torch.float16)
+            or head_dim != _SM100_FLASHINFER_CUTE_DSL_HEAD_DIM
+            or value_head_dim != _SM100_FLASHINFER_CUTE_DSL_HEAD_DIM
+            or num_heads <= 0
+            or num_kv_heads <= 0
+            or num_heads % num_kv_heads != 0
+            or getattr(device, "type", None) != "cuda"
+        ):
+            return False
+        qo_b = (
+            qo_bounds
+            if qo_bounds is not None
+            else tuple(range(0, (batch + 1) * sq, sq))
+        )
+        kv_b = (
+            kv_bounds
+            if kv_bounds is not None
+            else tuple(range(0, (batch + 1) * skv, skv))
+        )
+        if not (_bounds_are_nonempty(qo_b) and _bounds_are_nonempty(kv_b)):
+            return False
+        capturing = _is_current_stream_capturing()
+        if (
+            _resolve_direct_kernel(device, q_dtype, head_dim, allow_load=not capturing)
+            is None
+        ):
+            return False
+        if capturing:
+            dev_key = _device_key(device)
+            if (dev_key, qo_b) not in _CAPTURED_INDPTR_CACHE or (
+                dev_key,
+                kv_b,
+            ) not in _CAPTURED_INDPTR_CACHE:
+                return False
+        return True
+
+    def can_capture_direct(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+    ) -> bool:
+        """Whether 4D ``[B, S, H, D]`` inputs can capture via the direct cubin."""
+        return self.can_capture_direct_for_shape(
+            batch=query.shape[0],
+            sq=query.shape[1],
+            skv=key.shape[1],
+            num_heads=query.shape[2],
+            num_kv_heads=key.shape[2],
+            head_dim=query.shape[3],
+            value_head_dim=value.shape[3],
+            q_dtype=query.dtype,
+            kv_dtype=key.dtype,
+            device=query.device,
+        )
+
     def _should_fallback_to_cudnn_for_shape(
         self,
         *,
@@ -576,12 +828,31 @@ class FlashInferCuteDSLImpl(AttentionImpl):
         value_head_dim: int,
         dtype: torch.dtype,
         device_type: str,
+        batch: int = 1,
+        device: Any = None,
+        qo_bounds: tuple[int, ...] | None = None,
+        kv_bounds: tuple[int, ...] | None = None,
         use_routing_override: bool = True,
     ) -> bool:
         if device_type != "cuda":
             return False
         if self.check_cuda_graph_capture and is_cuda_graph_capture_active():
-            return True
+            dev_obj = device if device is not None else torch.device(device_type)
+            if not self.can_capture_direct_for_shape(
+                batch=batch,
+                sq=sq,
+                skv=skv,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                value_head_dim=value_head_dim,
+                q_dtype=dtype,
+                kv_dtype=dtype,
+                device=dev_obj,
+                qo_bounds=qo_bounds,
+                kv_bounds=kv_bounds,
+            ):
+                return True
         if not self.enforce_sm100_guards:
             return False
         eff_heads, eff_kv_heads = (
@@ -611,7 +882,13 @@ class FlashInferCuteDSLImpl(AttentionImpl):
         skv: int,
         num_heads: int,
         num_kv_heads: int,
+        batch: int | None = None,
+        qo_bounds: tuple[int, ...] | None = None,
+        kv_bounds: tuple[int, ...] | None = None,
     ) -> bool:
+        eff_batch = (
+            batch if batch is not None else (query.shape[0] if query.ndim == 4 else 1)
+        )
         return self._should_fallback_to_cudnn_for_shape(
             sq=sq,
             skv=skv,
@@ -621,6 +898,10 @@ class FlashInferCuteDSLImpl(AttentionImpl):
             value_head_dim=value.shape[-1],
             dtype=query.dtype,
             device_type=query.device.type,
+            batch=eff_batch,
+            device=query.device,
+            qo_bounds=qo_bounds,
+            kv_bounds=kv_bounds,
         )
 
     def pipeline_routing_decision(
@@ -637,7 +918,6 @@ class FlashInferCuteDSLImpl(AttentionImpl):
         device: torch.device,
     ) -> str:
         """Return rank-consistent effective kernel route for Ulysses pipelining."""
-        del batch
         if self._should_fallback_to_cudnn_for_shape(
             sq=sq,
             skv=skv,
@@ -647,10 +927,105 @@ class FlashInferCuteDSLImpl(AttentionImpl):
             value_head_dim=value_head_dim,
             dtype=dtype,
             device_type=device.type,
+            batch=batch,
+            device=device,
             use_routing_override=False,
         ):
             return "cudnn"
         return "flashinfer_cute_dsl"
+
+    def _try_run_direct(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        qo_bounds: tuple[int, ...] | None,
+        kv_bounds: tuple[int, ...] | None,
+        out: torch.Tensor | None,
+        return_softmax_lse: bool,
+    ) -> torch.Tensor | None:
+        """Invoke the SM100 prebuilt TVM-FFI CuTe-DSL FMHA cubin directly,
+        bypassing ``_WrapperPool`` and enabling CUDA graph capture + PDL."""
+        if (
+            self.flashinfer_backend != "cute-dsl"
+            or self.causal
+            or return_softmax_lse
+            or qo_bounds is None
+            or kv_bounds is None
+            or len(qo_bounds) != len(kv_bounds)
+            or not (_bounds_are_nonempty(qo_bounds) and _bounds_are_nonempty(kv_bounds))
+            or not (isinstance(q, torch.Tensor) and q.is_cuda)
+            or q.dtype != k.dtype
+            or q.dtype != v.dtype
+            or q.shape[2] != _SM100_FLASHINFER_CUTE_DSL_HEAD_DIM
+            or v.shape[2] != _SM100_FLASHINFER_CUTE_DSL_HEAD_DIM
+            or q.shape[1] <= 0
+            or k.shape[1] <= 0
+            or q.shape[1] % k.shape[1] != 0
+        ):
+            return None
+        capturing = _is_current_stream_capturing()
+        resolved = _resolve_direct_kernel(
+            q.device, q.dtype, q.shape[2], allow_load=not capturing
+        )
+        if resolved is None:
+            return None
+        prefill_fn, kernel_fn, enable_pdl = resolved
+        pin_for_graph = is_in_breakable_cuda_graph()
+        qo_indptr = _get_direct_indptr(
+            qo_bounds, q.device, capturing=capturing, pin_for_graph=pin_for_graph
+        )
+        if qo_indptr is None:
+            return None
+        kv_indptr = (
+            qo_indptr
+            if kv_bounds == qo_bounds
+            else _get_direct_indptr(
+                kv_bounds, q.device, capturing=capturing, pin_for_graph=pin_for_graph
+            )
+        )
+        if kv_indptr is None:
+            return None
+        max_qo_len = max(b - a for a, b in zip(qo_bounds[:-1], qo_bounds[1:]))
+        max_kv_len = max(b - a for a, b in zip(kv_bounds[:-1], kv_bounds[1:]))
+        use_direct_out = (
+            out is not None
+            and out.is_contiguous()
+            and out.dtype == q.dtype
+            and out.device == q.device
+            and out.data_ptr() % 32 == 0
+        )
+        o = (
+            out
+            if use_direct_out
+            else torch.empty(
+                (q.shape[0], q.shape[1], v.shape[2]),
+                dtype=q.dtype,
+                device=q.device,
+            )
+        )
+        if o.data_ptr() % 32 != 0:
+            return None
+        prefill_fn(
+            q,
+            k,
+            v,
+            o,
+            qo_indptr,
+            kv_indptr,
+            is_causal=False,
+            sm_scale=self.softmax_scale,
+            enable_tvm_ffi=True,
+            max_qo_len=max_qo_len,
+            max_kv_len=max_kv_len,
+            kernel_fn=kernel_fn,
+            enable_pdl=enable_pdl,
+        )
+        if out is not None and not use_direct_out:
+            out.copy_(o)
+            return out
+        return o
 
     def _run_ragged(
         self,
@@ -665,6 +1040,17 @@ class FlashInferCuteDSLImpl(AttentionImpl):
         out: torch.Tensor | None = None,
         return_softmax_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        direct_out = self._try_run_direct(
+            q,
+            k,
+            v,
+            qo_bounds=qo_bounds,
+            kv_bounds=kv_bounds,
+            out=out,
+            return_softmax_lse=return_softmax_lse,
+        )
+        if direct_out is not None:
+            return direct_out
         num_qo_heads = q.shape[1]
         num_kv_heads = k.shape[1]
         head_dim_qk = q.shape[2]
@@ -876,6 +1262,9 @@ class FlashInferCuteDSLImpl(AttentionImpl):
             else None
         )
         eff_len = used if used is not None else max_seqlen
+        varlen_bounds = (
+            (0, used) if used is not None else (bounds if bounds is not None else ())
+        )
         if self._should_fallback_to_cudnn(
             query,
             key,
@@ -884,6 +1273,9 @@ class FlashInferCuteDSLImpl(AttentionImpl):
             skv=eff_len,
             num_heads=query.shape[1],
             num_kv_heads=key.shape[1],
+            batch=max(len(varlen_bounds) - 1, 0),
+            qo_bounds=varlen_bounds,
+            kv_bounds=varlen_bounds,
         ):
             return self._get_cudnn_fallback().forward_varlen(
                 query,

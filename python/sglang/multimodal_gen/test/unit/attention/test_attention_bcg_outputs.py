@@ -114,6 +114,35 @@ class TestAttentionBCGOutputs(unittest.TestCase):
             self.assertEqual(run(attention, q, q, q, seq_lens=[32]), "break")
             use.return_value = False
             self.assertEqual(run(attention, q, q, q), "break")
+            # DYNAMIC_CUDNN_SDPA routing to FlashInfer CuTe-DSL captures only
+            # when the direct CUDA-graph-safe prebuilt cubin path is ready.
+            with (
+                patch.object(
+                    attention.attn_impl,
+                    "_use_flashinfer_cute_dsl",
+                    create=True,
+                    return_value=True,
+                ),
+                patch.object(
+                    attention.attn_impl,
+                    "_can_capture_flashinfer_cute_dsl",
+                    create=True,
+                    return_value=True,
+                ) as can_fi,
+            ):
+                self.assertEqual(run(attention, q, q, q), "captured")
+                can_fi.return_value = False
+                self.assertEqual(run(attention, q, q, q), "break")
+            attention.backend = AttentionBackendEnum.FLASHINFER_CUTE_DSL
+            with patch.object(
+                attention.attn_impl,
+                "can_capture_direct",
+                create=True,
+                return_value=True,
+            ) as can_direct:
+                self.assertEqual(run(attention, q, q, q), "captured")
+                can_direct.return_value = False
+                self.assertEqual(run(attention, q, q, q), "break")
             attention.backend = AttentionBackendEnum.TORCH_CUDNN_SDPA
             self.assertEqual(run(attention, q, q, q), "captured")
             skip.return_value = object()

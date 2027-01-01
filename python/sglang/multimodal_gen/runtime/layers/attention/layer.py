@@ -3818,16 +3818,24 @@ def _captures_cudnn_attention(
         return False
     if layer.backend == AttentionBackendEnum.TORCH_CUDNN_SDPA:
         return True
-    # Dynamic cuDNN can choose FA4 for sub-tile shapes during graph warmup,
-    # and must only capture when cuDNN SDPA is actually the active route.
-    return (
-        layer.backend == AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
-        and layer.attn_impl._use_cudnn_sdpa(q, k, v)
-        and not (
-            hasattr(layer.attn_impl, "_use_flashinfer_cute_dsl")
-            and layer.attn_impl._use_flashinfer_cute_dsl(q, k, v)
+    if layer.backend == AttentionBackendEnum.FLASHINFER_CUTE_DSL:
+        return bool(
+            hasattr(layer.attn_impl, "can_capture_direct")
+            and layer.attn_impl.can_capture_direct(q, k, v)
         )
-    )
+    if layer.backend != AttentionBackendEnum.DYNAMIC_CUDNN_SDPA:
+        return False
+    # Dynamic cuDNN can choose FlashInfer CuTe-DSL (SM100) or FA4 for sub-tile
+    # shapes during graph warmup; only capture when the active route is
+    # CUDA-graph-safe (either direct CuTe-DSL prebuilt cubin or cuDNN SDPA).
+    if hasattr(
+        layer.attn_impl, "_use_flashinfer_cute_dsl"
+    ) and layer.attn_impl._use_flashinfer_cute_dsl(q, k, v):
+        return bool(
+            hasattr(layer.attn_impl, "_can_capture_flashinfer_cute_dsl")
+            and layer.attn_impl._can_capture_flashinfer_cute_dsl(q, k, v)
+        )
+    return bool(layer.attn_impl._use_cudnn_sdpa(q, k, v))
 
 
 def _has_extra_attention_inputs(args: tuple, kwargs: dict) -> bool:
@@ -3881,6 +3889,7 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
             AttentionBackendEnum.TORCH_SDPA,
             AttentionBackendEnum.TORCH_CUDNN_SDPA,
             AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+            AttentionBackendEnum.FLASHINFER_CUTE_DSL,
         )
         and (mode is True or _captures_cudnn_attention(attn_layer, *args, **kwargs))
     ):

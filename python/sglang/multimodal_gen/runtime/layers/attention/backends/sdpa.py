@@ -739,6 +739,9 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         q_dtype: torch.dtype,
         kv_dtype: torch.dtype,
         device_type: str,
+        device: Any = None,
+        qo_bounds: tuple[int, ...] | None = None,
+        kv_bounds: tuple[int, ...] | None = None,
         use_routing_override: bool = True,
         check_failed_plans: bool = True,
     ) -> bool:
@@ -757,7 +760,21 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         )
 
         if is_cuda_graph_capture_active():
-            return False
+            if not self.flashinfer_cute_dsl_impl.can_capture_direct_for_shape(
+                batch=batch,
+                sq=sq,
+                skv=skv,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                value_head_dim=value_head_dim,
+                q_dtype=q_dtype,
+                kv_dtype=kv_dtype,
+                device=device if device is not None else torch.device(device_type),
+                qo_bounds=qo_bounds,
+                kv_bounds=kv_bounds,
+            ):
+                return False
         if check_failed_plans and self._flashinfer_failed_plans:
             plan_key = _flashinfer_plan_key(
                 batch=batch,
@@ -789,6 +806,13 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             causal=self.causal,
         )
 
+    def _can_capture_flashinfer_cute_dsl(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    ) -> bool:
+        if self.flashinfer_cute_dsl_impl is None:
+            return False
+        return self.flashinfer_cute_dsl_impl.can_capture_direct(query, key, value)
+
     def _use_flashinfer_cute_dsl(
         self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
     ) -> bool:
@@ -803,6 +827,7 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             q_dtype=query.dtype,
             kv_dtype=key.dtype,
             device_type=query.device.type,
+            device=query.device,
         )
 
     def pipeline_routing_decision(
@@ -835,6 +860,7 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             q_dtype=dtype,
             kv_dtype=dtype,
             device_type=device.type,
+            device=device,
             use_routing_override=False,
             check_failed_plans=False,
         ):
@@ -1010,6 +1036,9 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
                         q_dtype=query.dtype,
                         kv_dtype=key.dtype,
                         device_type=query.device.type,
+                        device=query.device,
+                        qo_bounds=bounds,
+                        kv_bounds=bounds,
                     )
                 ):
                     try:
