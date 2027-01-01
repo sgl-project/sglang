@@ -2075,7 +2075,11 @@ def test_blocking_prepare_waits_for_residents_only(monkeypatch):
 def test_released_layer_stays_mapped_until_compute_finishes():
     # expandable segments are unmapped without a device-wide wait
     settings = torch._C._accelerator_getAllocatorSettings()
-    torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
+    parts = [part.strip() for part in settings.split(",") if part.strip()]
+    others = [part for part in parts if not part.startswith("expandable_segments:")]
+    torch._C._accelerator_setAllocatorSettings(
+        ",".join([*others, "expandable_segments:True"])
+    )
     try:
         model = torch.nn.Module()
         model.blocks = torch.nn.ModuleList(
@@ -2093,8 +2097,13 @@ def test_released_layer_stays_mapped_until_compute_finishes():
         assert torch.cuda.memory_reserved() < reserved
         assert torch.cuda.current_stream().query()
     finally:
-        if "expandable_segments:True" not in settings:
-            torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+        has_expandable = len(others) != len(parts)
+        restore = (
+            settings
+            if has_expandable
+            else ",".join([*others, "expandable_segments:False"])
+        )
+        torch._C._accelerator_setAllocatorSettings(restore)
 
 
 def test_warmup_prepare_prefetches_the_layer_that_runs_first(monkeypatch):
@@ -2672,7 +2681,7 @@ class _RunnableBlockModel(torch.nn.Module):
         self.blocks = torch.nn.ModuleList([_OrderedLinearLayer(1.0) for _ in range(n)])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 def test_background_copies_deliver_current_host_weights(monkeypatch):
     """A layer runs on its complete host weights, even updated before its copy is joined."""
     monkeypatch.setattr(staged_weights, "_SLOT_BYTES", 1 << 16)

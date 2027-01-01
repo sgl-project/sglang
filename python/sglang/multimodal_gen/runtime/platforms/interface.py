@@ -516,9 +516,10 @@ class Platform:
     def device_shares_host_memory(cls) -> bool:
         """Whether the accelerator draws from the same physical pool as the host.
 
-        On such a part (DGX Spark's GB10, Jetson) a device allocation is host
-        memory the kernel no longer has, and a host copy of a mapped weight is
-        a second copy of bytes the page cache already holds.
+        On such a part (DGX Spark's GB10, Jetson, or AMD APUs such as MI300A
+        and Strix Halo) a device allocation is host memory the kernel no longer
+        has, and a host copy of a mapped weight is a second copy of bytes the
+        page cache already holds.
         """
         return False
 

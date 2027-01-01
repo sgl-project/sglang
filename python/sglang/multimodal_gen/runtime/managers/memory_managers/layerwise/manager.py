@@ -670,7 +670,8 @@ class LayerwiseOffloadManager:
                 counts["mapped"],
                 sum(totals.values()) / 1024**3,
                 " Layers that stay pageable can stall compute while they copy. On "
-                "NVIDIA GPUs, --layerwise-background-copy can overlap the two."
+                "discrete NVIDIA or AMD GPUs, --layerwise-background-copy can "
+                "overlap the two."
                 if counts["pageable"] and not self._background_copy
                 else "",
             )

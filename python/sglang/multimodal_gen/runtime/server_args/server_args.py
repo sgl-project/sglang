@@ -3289,7 +3289,8 @@ class ServerArgs(DisaggServerArgsMixin):
             "a background thread, so their transfer can overlap compute instead of "
             "stalling it. Outputs do not change. A GPU worker that copies such a "
             "layer pins 256 MiB more host memory and uses more CPU threads and time. "
-            "NVIDIA GPUs with separate host and device memory only. Disabled by default.",
+            "Discrete NVIDIA and AMD GPUs with separate host and device memory only. "
+            "Disabled by default.",
         )
         parser.add_argument(
             "--dit-layerwise-residency-policy",
@@ -4523,12 +4524,13 @@ class ServerArgs(DisaggServerArgsMixin):
             resolve_diffusers_pipeline_offload(self.component_residency)
 
         if self.layerwise_background_copy and (
-            not current_platform.is_cuda()
+            not (current_platform.is_cuda() or current_platform.is_rocm())
             or current_platform.device_shares_host_memory()
         ):
             raise ValueError(
-                "--layerwise-background-copy needs an NVIDIA GPU with separate host "
-                "and device memory. Remove the option on this device."
+                "--layerwise-background-copy needs a discrete NVIDIA or AMD GPU "
+                "with separate host and device memory. Remove the option on this "
+                "device."
             )
 
         # validate dit_offload_prefetch_size
