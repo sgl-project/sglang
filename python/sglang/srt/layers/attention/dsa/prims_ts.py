@@ -69,7 +69,7 @@ def check_prims_ts_sparse_mla_support(
 
 
 class PrimsTSSparseMLA:
-    """Planned Prims-TS sparse MLA launches, keyed by row plan, heads and top-k width.
+    """Prims-TS sparse MLA plans per stream, row count, head count and top-k width.
 
     Plans compile and allocate, so they are made on eager calls; the CUDA graph
     runner's eager warmups plan every captured row count before its capture.
@@ -81,9 +81,11 @@ class PrimsTSSparseMLA:
         if device.index is None:
             device = torch.device(device.type, torch.cuda.current_device())
         self.device = device
-        self._plans: dict[tuple[int, int, int, bool], object] = {}
+        self._plans: dict[tuple[int, int, int, bool, int], object] = {}
         # packed plans' [0, rows] query offsets, keyed like _plans
-        self._qo_indptr: dict[tuple[int, int, int, bool], torch.Tensor] = {}
+        self._qo_indptr: dict[tuple[int, int, int, bool, int], torch.Tensor] = {}
+        self._workspace_sizes: dict[tuple[int, int], dict[int, int]] = {}
+        self._workspaces: dict[tuple[int, int, int], torch.Tensor] = {}
 
     def _plan_args(self, *, rows: int, heads: int, width: int):
         """The plan key and FlashInfer plan arguments of a ``rows``-row launch."""
@@ -108,13 +110,19 @@ class PrimsTSSparseMLA:
 
         start = time.perf_counter()
         last_rows = _plan_capacity(max_rows) or max_rows
+        sizes = {}
         rows = 1
         while rows <= last_rows:
             _, args, kwargs = self._plan_args(rows=rows, heads=heads, width=width)
             # FlashInfer caches the compiled kernel; the plan itself is dropped.
-            BatchSparseMLADecodePagedTSWrapper().plan(*args, **kwargs)
+            wrapper = BatchSparseMLADecodePagedTSWrapper()
+            wrapper.plan(*args, **kwargs)
+            # Split-KV can make a smaller batch need more scratch than a larger one.
+            if not kwargs["packed_query"]:
+                sizes[rows] = wrapper.workspace_size_bytes
             # Rows past the exact limit share one plan per power-of-two capacity.
             rows = rows + 1 if rows < _EXACT_PLAN_MAX_ROWS else 2 * rows
+        self._workspace_sizes[heads, width] = sizes
         logger.info(
             "Prims-TS sparse MLA: compiled the %d-head kernels for up to %d rows in %.1f s",
             heads,
@@ -125,7 +133,9 @@ class PrimsTSSparseMLA:
     def _wrapper(self, *, rows: int, heads: int, width: int):
         from flashinfer.attention.prims_ts import BatchSparseMLADecodePagedTSWrapper
 
-        key, args, kwargs = self._plan_args(rows=rows, heads=heads, width=width)
+        shape, args, kwargs = self._plan_args(rows=rows, heads=heads, width=width)
+        stream = torch.cuda.current_stream(self.device).cuda_stream
+        key = (*shape, stream)
         wrapper = self._plans.get(key)
         if wrapper is not None:
             return wrapper, self._qo_indptr.get(key)
@@ -134,8 +144,25 @@ class PrimsTSSparseMLA:
                 f"Prims-TS sparse MLA has no plan for {rows} rows x {heads} heads; "
                 "graph capture must follow an eager run of the same shape."
             )
-        wrapper = BatchSparseMLADecodePagedTSWrapper()
+        # Same-stream launches can reuse scratch. Captured plans retain their
+        # original buffers, so grow geometrically instead of resizing in place
+        # or pinning a new allocation for every slightly larger request.
+        pool_key = (heads, width, stream)
+        workspace = None
+        sizes = self._workspace_sizes.get((heads, width), {})
+        needed = sizes.get(rows, 0)
+        if needed:
+            workspace = self._workspaces.get(pool_key)
+            if workspace is None or workspace.numel() < needed:
+                nbytes = needed if workspace is None else workspace.numel()
+                while nbytes < needed:
+                    nbytes *= 2
+                nbytes = min(nbytes, max(sizes.values()))
+                workspace = torch.empty(nbytes, dtype=torch.uint8, device=self.device)
+        wrapper = BatchSparseMLADecodePagedTSWrapper(workspace)
         wrapper.plan(*args, **kwargs)
+        if workspace is not None:
+            self._workspaces[pool_key] = workspace
         self._plans[key] = wrapper
         if kwargs["packed_query"]:
             self._qo_indptr[key] = torch.zeros(2, dtype=torch.int32, device=self.device)
