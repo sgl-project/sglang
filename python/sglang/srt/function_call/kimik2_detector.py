@@ -29,6 +29,8 @@ _KIMI_K2_SPECIAL_TOKENS = [
 
 _KIMI_NON_STRICT_ARGUMENTS_SCHEMA = {"type": "object"}
 
+_JSON_ESCAPE_OR_QUOTE = re.compile(r'\\.|"')
+
 
 def _strip_special_tokens(text: str) -> str:
     """Remove all Kimi-K2 tool-call special tokens from text."""
@@ -204,6 +206,23 @@ class KimiK2Detector(BaseFormatDetector):
             logger.error("Error in detect_and_parse: %s", e, exc_info=True)
             return StreamingParseResult(normal_text=text)
 
+    def _find_tool_call_end(self, buffer: str, args_start: int) -> int:
+        """Ignore end markers inside JSON strings, even across chunks."""
+        marker = self.tool_call_end_token
+        # Only a marker overlapping new text can end this call.
+        start = args_start + max(0, len(self._last_arguments) - len(marker) + 1)
+        end = buffer.find(marker, start)
+        in_string = False
+        while end != -1:
+            for match in _JSON_ESCAPE_OR_QUOTE.finditer(buffer, args_start, end):
+                if match[0] == '"':
+                    in_string = not in_string
+            if not in_string:
+                return end
+            args_start = end + len(marker)
+            end = buffer.find(marker, args_start)
+        return -1
+
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
@@ -259,7 +278,7 @@ class KimiK2Detector(BaseFormatDetector):
                 id_start = len(self.tool_call_start_token)
                 function_id = buffer[id_start:arg_begin_idx].strip()
                 args_start = arg_begin_idx + len(self.tool_call_argument_begin_token)
-                end_idx = buffer.find(self.tool_call_end_token)
+                end_idx = self._find_tool_call_end(buffer, args_start)
 
                 # Resolve function name (cached across chunks within a section).
                 name_just_resolved = False
