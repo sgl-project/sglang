@@ -19,18 +19,18 @@ from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     can_use_fused_rmsnorm_modulation,
     can_use_linear_gelu,
-    can_use_ltx2_gated_resnorm,
-    can_use_ltx2_gated_resnorm_modulate,
+    can_use_ltx2_gated_resnorm as _cuda_can_use_ltx2_gated_resnorm,
+    can_use_ltx2_gated_resnorm_modulate as _cuda_can_use_ltx2_gated_resnorm_modulate,
     can_use_ltx2_qknorm_split_rope_cuda,
-    can_use_ltx2_res_rmsnorm_dual_modulate,
+    can_use_ltx2_res_rmsnorm_dual_modulate as _cuda_can_use_ltx2_res_rmsnorm_dual_modulate,
     can_use_modulate_scale_shift_cuda,
     fused_linear_gelu_tanh,
     fused_ltx2_rms_norm_modulate,
     head_gate_mul,
-    ltx2_gated_resnorm,
-    ltx2_gated_resnorm_modulate,
+    ltx2_gated_resnorm as _cuda_ltx2_gated_resnorm,
+    ltx2_gated_resnorm_modulate as _cuda_ltx2_gated_resnorm_modulate,
     ltx2_qknorm_split_rope_cuda,
-    ltx2_res_rmsnorm_dual_modulate,
+    ltx2_res_rmsnorm_dual_modulate as _cuda_ltx2_res_rmsnorm_dual_modulate,
     modulate_scale_shift_cuda,
     residual_gate_add,
 )
@@ -75,6 +75,105 @@ from sglang.multimodal_gen.runtime.platforms import (
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 _is_npu = current_platform.is_npu()
+
+
+def can_use_ltx2_gated_resnorm(
+    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
+) -> bool:
+    if _is_npu:
+        from sglang.kernels.ops.diffusion import can_use_ltx2_gated_resnorm_npu
+
+        return can_use_ltx2_gated_resnorm_npu(residual, update, gate)
+    return _cuda_can_use_ltx2_gated_resnorm(residual, update, gate)
+
+
+def ltx2_gated_resnorm(
+    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if _is_npu:
+        from sglang.kernels.ops.diffusion import ltx2_gated_resnorm_npu
+
+        return ltx2_gated_resnorm_npu(residual, update, gate, eps)
+    return _cuda_ltx2_gated_resnorm(residual, update, gate, eps)
+
+
+def can_use_ltx2_gated_resnorm_modulate(
+    residual: torch.Tensor,
+    update: torch.Tensor,
+    gate: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+) -> bool:
+    if _is_npu:
+        from sglang.kernels.ops.diffusion import can_use_ltx2_gated_resnorm_modulate_npu
+
+        return can_use_ltx2_gated_resnorm_modulate_npu(
+            residual, update, gate, scale, shift
+        )
+    return _cuda_can_use_ltx2_gated_resnorm_modulate(
+        residual, update, gate, scale, shift
+    )
+
+
+def ltx2_gated_resnorm_modulate(
+    residual: torch.Tensor,
+    update: torch.Tensor,
+    gate: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if _is_npu:
+        from sglang.kernels.ops.diffusion import ltx2_gated_resnorm_modulate_npu
+
+        return ltx2_gated_resnorm_modulate_npu(
+            residual, update, gate, scale, shift, eps
+        )
+    return _cuda_ltx2_gated_resnorm_modulate(residual, update, gate, scale, shift, eps)
+
+
+def can_use_ltx2_res_rmsnorm_dual_modulate(
+    residual: torch.Tensor,
+    update: torch.Tensor,
+    scale1: torch.Tensor,
+    shift1: torch.Tensor,
+    scale2: torch.Tensor,
+    shift2: torch.Tensor,
+    gate: torch.Tensor | None = None,
+) -> bool:
+    if _is_npu:
+        from sglang.kernels.ops.diffusion import (
+            can_use_ltx2_res_rmsnorm_dual_modulate_npu,
+        )
+
+        return can_use_ltx2_res_rmsnorm_dual_modulate_npu(
+            residual, update, scale1, shift1, scale2, shift2, gate=gate
+        )
+    return _cuda_can_use_ltx2_res_rmsnorm_dual_modulate(
+        residual, update, scale1, shift1, scale2, shift2, gate=gate
+    )
+
+
+def ltx2_res_rmsnorm_dual_modulate(
+    residual: torch.Tensor,
+    update: torch.Tensor,
+    scale1: torch.Tensor,
+    shift1: torch.Tensor,
+    scale2: torch.Tensor,
+    shift2: torch.Tensor,
+    eps: float,
+    gate: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if _is_npu:
+        from sglang.kernels.ops.diffusion import ltx2_res_rmsnorm_dual_modulate_npu
+
+        return ltx2_res_rmsnorm_dual_modulate_npu(
+            residual, update, scale1, shift1, scale2, shift2, eps, gate=gate
+        )
+    return _cuda_ltx2_res_rmsnorm_dual_modulate(
+        residual, update, scale1, shift1, scale2, shift2, eps, gate=gate
+    )
+
 
 logger = init_logger(__name__)
 
@@ -228,10 +327,17 @@ def _ltx2_rms_norm_modulate(
     default). The fused kernel is not bit-exact (<=1 bf16 ULP) so it is gated
     on the request-scoped mount rather than a runtime self-check.
     """
-    if LTX2_RMS_NORM_MODULATE.is_enabled(block) and can_use_fused_rmsnorm_modulation(
-        x, scale, shift
-    ):
-        return fused_ltx2_rms_norm_modulate(x, scale, shift, eps)
+    if LTX2_RMS_NORM_MODULATE.is_enabled(block):
+        if can_use_fused_rmsnorm_modulation(x, scale, shift):
+            return fused_ltx2_rms_norm_modulate(x, scale, shift, eps)
+        if _is_npu:
+            from sglang.kernels.ops.diffusion import (
+                can_use_ltx2_rms_norm_modulate_npu,
+                ltx2_rms_norm_modulate_npu,
+            )
+
+            if can_use_ltx2_rms_norm_modulate_npu(x, scale, shift):
+                return ltx2_rms_norm_modulate_npu(x, scale, shift, eps)
     normed = rms_norm(x, eps)
     if torch.compiler.is_compiling():
         # Let Inductor fuse this chain into its surrounding graph. Routing a
@@ -361,6 +467,14 @@ def apply_split_rotary_emb(
         from sglang.kernels.ops.diffusion import apply_ltx2_split_rotary_emb
 
         return apply_ltx2_split_rotary_emb(x, cos, sin)
+    if _is_npu:
+        from sglang.kernels.ops.diffusion import (
+            apply_ltx2_split_rotary_emb_npu,
+            can_use_ltx2_split_rotary_npu,
+        )
+
+        if can_use_ltx2_split_rotary_npu(x, cos, sin):
+            return apply_ltx2_split_rotary_emb_npu(x, cos, sin)
 
     x_dtype = x.dtype
     needs_reshape = False

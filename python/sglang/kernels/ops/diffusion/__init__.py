@@ -71,6 +71,16 @@ _EXPORTS: dict[str, str] = {
     "ltx2_gated_resnorm": "norm.ltx2_resnorm_fusions_jit",
     "ltx2_gated_resnorm_modulate": "norm.ltx2_resnorm_fusions_jit",
     "ltx2_res_rmsnorm_dual_modulate": "norm.ltx2_resnorm_fusions_jit",
+    "can_use_ltx2_rms_norm_modulate_npu": "norm.ltx2_dit_npu_triton",
+    "can_use_ltx2_gated_resnorm_npu": "norm.ltx2_dit_npu_triton",
+    "can_use_ltx2_gated_resnorm_modulate_npu": "norm.ltx2_dit_npu_triton",
+    "can_use_ltx2_res_rmsnorm_dual_modulate_npu": "norm.ltx2_dit_npu_triton",
+    "can_use_ltx2_split_rotary_npu": "norm.ltx2_dit_npu_triton",
+    "ltx2_rms_norm_modulate_npu": "norm.ltx2_dit_npu_triton",
+    "ltx2_gated_resnorm_npu": "norm.ltx2_dit_npu_triton",
+    "ltx2_gated_resnorm_modulate_npu": "norm.ltx2_dit_npu_triton",
+    "ltx2_res_rmsnorm_dual_modulate_npu": "norm.ltx2_dit_npu_triton",
+    "apply_ltx2_split_rotary_emb_npu": "norm.ltx2_dit_npu_triton",
     "can_use_fused_scale_residual_norm_scale_shift_sycl": "norm.scale_residual_norm_scale_shift_sycl",
     "can_use_fused_scale_residual_norm_scale_shift_triton": "norm.scale_residual_norm_scale_shift_triton",
     "flydsl_norm_supports": "norm.fused_residual_norm_flydsl",
@@ -495,6 +505,18 @@ _register(
     KernelBackend.TRITON,
     spec.CUDA_ONLY | frozenset({CapabilityRequirement.NPU}),
 )
+for _symbol in (
+    "ltx2_rms_norm_modulate_npu",
+    "ltx2_gated_resnorm_npu",
+    "ltx2_gated_resnorm_modulate_npu",
+    "ltx2_res_rmsnorm_dual_modulate_npu",
+    "apply_ltx2_split_rotary_emb_npu",
+):
+    _register(
+        _symbol,
+        KernelBackend.TRITON,
+        frozenset({CapabilityRequirement.NPU}),
+    )
 _register("wan_norm_silu_post", KernelBackend.JIT)
 _register(
     "fused_rmsnorm_scale_shift_bitexact", KernelBackend.TRITON, op="rmsnorm_scale_shift"
