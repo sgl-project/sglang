@@ -102,6 +102,7 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import should_use_dsa_fused_topk
+from sglang.srt.managers.overlap_utils import FutureMap
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -118,6 +119,7 @@ from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.speculative.eagle_disaggregation import (
     build_eagle_disagg_draft_input,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import (
     attach_mooncake_transport,
@@ -5552,15 +5554,28 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             ),
         )
 
+    @staticmethod
+    def _make_future_map(pool_size: int = 8) -> FutureMap:
+        return FutureMap(
+            device="cpu",
+            spec_algo=SpeculativeAlgorithm.EAGLE,
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.zeros((pool_size, 4), dtype=torch.int32)
+            ),
+        )
+
     def test_decode_input_requires_valid_seed_for_every_request(self):
         seeds = (
             torch.tensor([1, 2, 3], dtype=torch.int32),
             torch.tensor([4, 5, 6], dtype=torch.int32),
         )
+        req_pool_indices = torch.tensor([0, 1], dtype=torch.int64)
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in seeds],
             device="cpu",
             model_config=self._shared_index_config(),
+            req_pool_indices=req_pool_indices,
+            req_pool_indices_cpu=req_pool_indices,
         )
         # The draft-input shape comes from the spec bag.
         override = get_context().override_server_args(
@@ -5572,8 +5587,9 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         last_tokens = torch.tensor([11, 12], dtype=torch.int64)
+        future_map = self._make_future_map()
 
-        draft_input = build_eagle_disagg_draft_input(batch, last_tokens, None)
+        draft_input = build_eagle_disagg_draft_input(batch, last_tokens, future_map)
         self.assertTrue(torch.equal(draft_input.dsa_topk_indices, torch.stack(seeds)))
         self.assertTrue(draft_input.cuda_graph_compatible)
 
@@ -5582,7 +5598,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             torch.full((3,), -1, dtype=torch.int32),
         ):
             batch.reqs[1].output_dsa_topk_indices = invalid_seed
-            draft_input = build_eagle_disagg_draft_input(batch, last_tokens, None)
+            draft_input = build_eagle_disagg_draft_input(batch, last_tokens, future_map)
             self.assertIsNone(draft_input.dsa_topk_indices)
             # A model that shares the DSA index across MTP iterations cannot run
             # the captured graph without a seed, so the draft must fall back to
@@ -5615,11 +5631,13 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             ],
             dtype=torch.int32,
         )
+        req_pool_indices = torch.tensor([3, 1], dtype=torch.int64)
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in wire_positions],
             device="cpu",
             model_config=self._shared_index_config(),
-            req_pool_indices=torch.tensor([3, 1], dtype=torch.int64),
+            req_pool_indices=req_pool_indices,
+            req_pool_indices_cpu=req_pool_indices,
             req_to_token_pool=SimpleNamespace(
                 req_to_token=req_to_token, row_width=req_to_token.shape[1]
             ),
@@ -5627,6 +5645,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             seq_lens_cpu=torch.tensor([4, 4], dtype=torch.int64),
         )
         self._enable_eagle_decode()
+        future_map = self._make_future_map()
 
         local_slots = [[309, 101, -1], [801, 990, -1]]
         unremapped = [[2, 0, -1], [1, 3, -1]]
@@ -5651,7 +5670,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     fused,
                 )
                 draft_input = build_eagle_disagg_draft_input(
-                    batch, torch.tensor([11, 12], dtype=torch.int64), None
+                    batch, torch.tensor([11, 12], dtype=torch.int64), future_map
                 )
 
                 self.assertEqual(draft_input.dsa_topk_indices.tolist(), expected)
@@ -5662,6 +5681,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         req_to_token = torch.tensor(
             [[0, 0, 0, 0], [700, 801, 902, 990]], dtype=torch.int32
         )
+        req_pool_indices = torch.tensor([1, 1], dtype=torch.int64)
         batch = SimpleNamespace(
             reqs=[
                 self._make_req(torch.tensor([1, 0, -1], dtype=torch.int32)),
@@ -5669,7 +5689,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             ],
             device="cpu",
             model_config=self._shared_index_config(),
-            req_pool_indices=torch.tensor([1, 1], dtype=torch.int64),
+            req_pool_indices=req_pool_indices,
+            req_pool_indices_cpu=req_pool_indices,
             req_to_token_pool=SimpleNamespace(
                 req_to_token=req_to_token, row_width=req_to_token.shape[1]
             ),
@@ -5677,20 +5698,21 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             seq_lens_cpu=torch.tensor([4, 3], dtype=torch.int64),
         )
         self._enable_eagle_decode()
+        future_map = self._make_future_map()
 
         with (
             envs.SGLANG_DSA_FUSE_TOPK.override(True),
             patch("sglang.srt.layers.attention.dsa.utils.is_cuda", return_value=True),
         ):
             draft_input = build_eagle_disagg_draft_input(
-                batch, torch.tensor([11, 12], dtype=torch.int64), None
+                batch, torch.tensor([11, 12], dtype=torch.int64), future_map
             )
             self.assertIsNone(draft_input.dsa_topk_indices)
             self.assertTrue(draft_input.cuda_graph_compatible)
 
             with envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.override(False):
                 draft_input = build_eagle_disagg_draft_input(
-                    batch, torch.tensor([11, 12], dtype=torch.int64), None
+                    batch, torch.tensor([11, 12], dtype=torch.int64), future_map
                 )
             self.assertIsNone(draft_input.dsa_topk_indices)
             self.assertFalse(draft_input.cuda_graph_compatible)

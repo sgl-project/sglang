@@ -154,6 +154,10 @@ class PipelineConfig:
     # False when changing component placement after a calibration request is
     # known to alter the pipeline's numerical path.
     supports_auto_residency: bool = True
+    # Explicit warmup resolutions are often deliberately tiny or atypical.
+    # Only pipelines whose explicit resolution is a representative residency
+    # probe should let it drive the auto-residency planner.
+    calibrate_auto_residency_with_explicit_warmup_resolutions: bool = False
 
     model_path: str = ""
     pipeline_config_path: str | None = None

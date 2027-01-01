@@ -422,7 +422,7 @@ sgl-eval run mmmu_pro \\
       // verified launch script verbatim, in its order.
       match: { hw: "a3", variant: "default", quant: "w8a8", strategy: "balanced", nodes: "single" },
       verified: true,
-      warn: "One Ascend A3 node: 8 cards / 16 dies. Set both model directories, then run the command inside the NPU container. See [Ascend NPU](#2-5-ascend-npu-a3-series).",
+      warn: "One Ascend A3 node: 8 cards / 16 dies. Set both model directories, then run the command inside the NPU container. See [Ascend A3](#2-5-ascend-a3). For official MXFP8 weights on A5, use the [Ascend A5 recipe](#2-6-ascend-a5-950).",
       env: [
         "HCCL_BUFFSIZE=1024",
         "HCCL_OP_EXPANSION_MODE=AIV",

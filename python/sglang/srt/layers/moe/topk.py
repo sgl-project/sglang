@@ -66,6 +66,7 @@ from sglang.srt.layers.moe.utils import (
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
@@ -358,6 +359,7 @@ class TopKConfig:
     def num_shared_topk_slots(self) -> int:
         return self.shared_experts.num_shared_topk_slots
 
+    @mark_stage(Stage.WEIGHTS)
     def correction_bias_for_dtype(self, dtype: torch.dtype) -> Optional[torch.Tensor]:
         """Return correction bias in ``dtype``, reusing a per-TopK lazy copy."""
         correction_bias = self.correction_bias
