@@ -160,15 +160,15 @@ class LoraArgs(OptionGroup):
             help="How to sample a LoRA adapter per request when more than one "
             "is listed in --lora-name. 'uniform' picks uniformly at random, "
             "'distinct' round-robins so consecutive requests get different "
-            "adapters, 'skewed' samples from a Zipf distribution over "
-            "--lora-name (see --lora-zipf-alpha).",
+            "adapters, 'skewed' samples with geometrically decreasing weights "
+            "in --lora-name order (see --lora-zipf-alpha).",
         )
         parser.add_argument(
             "--lora-zipf-alpha",
             type=float,
             default=cls.lora_zipf_alpha,
-            help="Zipf exponent for 'skewed' LoRA sampling: the number of "
-            "requests to adapter i is alpha times the number to adapter i+1. "
+            help="For 'skewed' LoRA sampling, adapter i is alpha times as "
+            "likely to be chosen as adapter i+1. "
             "Must be > 1. Only used when --lora-request-distribution=skewed.",
         )
         super().add_cli_args(parser)

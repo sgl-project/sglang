@@ -389,7 +389,7 @@ class TrafficArgs(
         parser.add_argument(
             "--print-requests",
             action="store_true",
-            help="Print requests immediately during benchmarking. Useful to quickly realize issues.",
+            help="Log request starts and finishes with --backend sglang-oai-chat.",
         )
         parser.add_argument(
             "--disable-tqdm",
@@ -611,7 +611,7 @@ class TrafficArgs(
             type=int,
             default=cls.mooncake_num_rounds,
             help="Number of conversation rounds for each session in the mooncake dataset. "
-            "A value > 1 will enable true multi-turn session benchmarking.",
+            "Rounds are emitted as a burst with placeholder assistant replies.",
         )
         mooncake_group.add_argument(
             "--mooncake-workload",
