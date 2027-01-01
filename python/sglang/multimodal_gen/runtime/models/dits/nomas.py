@@ -72,6 +72,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.platforms.plugins import HookRegistry
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -690,9 +691,15 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         img = self.img_in(hidden_states)[:, lo:hi].contiguous()
         txt = self.txt_in(encoder_hidden_states, timestep, text_mask)
         vec = self.time_in(timestep)
-        vec_silu = F.silu(vec) if not torch.is_grad_enabled() else None
+        block_forward = f"{__name__}.NomasDoubleStreamBlock.forward"
+        vec_silu = (
+            None if block_forward in HookRegistry.applied_targets() else F.silu(vec)
+        )
         entries = []
         for index, block in enumerate(self.double_blocks):
+            # A block pre-hook can modify vec in place for all subsequent blocks.
+            if block._forward_pre_hooks:
+                vec_silu = None
             img, txt, entry = block(
                 img,
                 txt,
