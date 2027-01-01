@@ -76,6 +76,29 @@ class TestBmm(CustomTestCase):
         torch.ops.sgl_kernel.bmm_cpu(mat3, mat1, packed_B_q, True, mat2_s)
         torch.testing.assert_close(ref, mat3, atol=atol, rtol=rtol)
 
+    def test_bmm_out_mismatch(self):
+        # Regression test: bmm_cpu must reject an `out` whose third
+        # dimension differs from N (or whose dtype differs from the
+        # dtype the kernel writes) instead of writing past the buffer.
+        B, M, N, K = 1, 2, 160, 160
+        mat1 = torch.randn(B, M, K, dtype=torch.bfloat16)
+        mat2 = torch.randn(B, N, K, dtype=torch.bfloat16)
+
+        for bad_n in (N - 32, N + 32):
+            out = torch.empty(B, M, bad_n, dtype=torch.bfloat16)
+            with self.assertRaisesRegex(RuntimeError, "out shape mismatch"):
+                torch.ops.sgl_kernel.bmm_cpu(out, mat1, mat2, False, None)
+
+        out = torch.empty(B, M, N, dtype=torch.float32)
+        with self.assertRaisesRegex(RuntimeError, "out dtype mismatch"):
+            torch.ops.sgl_kernel.bmm_cpu(out, mat1, mat2, False, None)
+
+        # fp8 w8a16 path writes bfloat16 into `out`
+        mat2_q, mat2_s = input_to_float8(mat2)
+        out = torch.empty(B, M, N, dtype=torch.float16)
+        with self.assertRaisesRegex(RuntimeError, "out dtype mismatch"):
+            torch.ops.sgl_kernel.bmm_cpu(out, mat1, mat2_q, False, mat2_s)
+
     def test_bmm(self):
         for params in itertools.product(
             self.B,

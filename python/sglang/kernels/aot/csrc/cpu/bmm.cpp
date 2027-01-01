@@ -169,7 +169,17 @@ void bmm_cpu(
 
   // check shapes
   TORCH_CHECK(mat2.size(0) == B && mat2.size(2) == K, "bmm: mat2 shape mismatch!");
-  TORCH_CHECK(out.size(0) == B && out.size(1) == M, "bmm: out shape mismatch!");
+  TORCH_CHECK(out.size(0) == B && out.size(1) == M && out.size(2) == N, "bmm: out shape mismatch!");
+  // check out dtype: the kernel writes `out` in mat1's dtype
+  // (bfloat16 in the fp8 w8a16 path)
+  const auto out_dtype = use_fp8_w8a16 ? at::kBFloat16 : mat1.scalar_type();
+  TORCH_CHECK(
+      out.scalar_type() == out_dtype,
+      "bmm: out dtype mismatch! expect ",
+      out_dtype,
+      ", got ",
+      out.scalar_type(),
+      ".");
   if (!use_fp8_w8a16) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(mat1.scalar_type(), "bmm_kernel_impl", [&] {
       bmm_kernel_impl<scalar_t, scalar_t>(
