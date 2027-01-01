@@ -2,6 +2,10 @@ import unittest
 from array import array
 from unittest import mock
 
+from tokenizers import Tokenizer, decoders
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -11,7 +15,9 @@ from sglang.srt.environ import envs
 from sglang.srt.managers import multi_tokenizer_mixin
 from sglang.srt.managers.detokenizer_manager import DetokenizerManager
 from sglang.srt.managers.incremental_detokenize import (
+    PROMPT_TAIL_LEN,
     DetokenizeHeader,
+    DetokenizeState,
     DetokenizeStateTable,
 )
 from sglang.srt.managers.io_struct import (
@@ -342,6 +348,96 @@ class TestDetokenizeState(CustomTestCase):
         ):
             out = detok.handle_batch_token_id_out(evicted_finish)
         self.assertEqual(out.finished_reasons[0], {"type": "stop", "matched": "E[0-9]"})
+
+
+def _byte_fallback_tokenizer():
+    # Gemma's decoder chain; ids 0-255 are the <0xNN> byte pieces.
+    vocab = {f"<0x{b:02X}>": b for b in range(256)}
+    for piece in ["<unk>", "A", "▁ok", "\U0001d4f1", "\U0001d4ea"]:
+        vocab[piece] = len(vocab)
+    tok = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    tok.decoder = decoders.Sequence(
+        [decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse()]
+    )
+    return PreTrainedTokenizerFast(tokenizer_object=tok, unk_token="<unk>")
+
+
+BF = _byte_fallback_tokenizer()
+
+
+def _ids(*pieces):
+    return [p if isinstance(p, int) else BF.convert_tokens_to_ids(p) for p in pieces]
+
+
+def _no_trim(output, finished_reason, no_stop_trim):
+    return output
+
+
+def _detokenize(tok, prompt_ids, output_ids, chunk_size=None):
+    """Feed output_ids the way the detokenizer does; chunk_size=None is non-streaming."""
+    header = DetokenizeHeader(
+        prompt_tail_ids=array("q", prompt_ids[-PROMPT_TAIL_LEN:]),
+        skip_special_tokens=True,
+        spaces_between_special_tokens=True,
+        no_stop_trim=False,
+        http_worker_ipc=None,
+    )
+    state = DetokenizeState.from_header(header=header, vocab_size=len(tok))
+    step = chunk_size or len(output_ids)
+    chunks = [output_ids[i : i + step] for i in range(0, len(output_ids), step)]
+    pieces, sent = [], 0
+    for i, chunk in enumerate(chunks):
+        sent += len(chunk)
+        finished_reason = {"type": "length"} if i == len(chunks) - 1 else None
+        state.append_row(
+            rid="rid",
+            output_ids=chunk,
+            completion_tokens=sent,
+            is_beam=False,
+            vocab_size=len(tok),
+        )
+        read_ids, surr_ids = state.decode_inputs(
+            finished_reason=finished_reason, trim_matched_stop=_no_trim
+        )
+        pieces.append(
+            state.step(
+                read_text=tok.decode(read_ids, skip_special_tokens=True),
+                surr_text=tok.decode(surr_ids, skip_special_tokens=True),
+                finished_reason=finished_reason,
+                trim_matched_stop=_no_trim,
+            )
+        )
+    return "".join(pieces)
+
+
+class TestByteFallbackPromptBoundary(CustomTestCase):
+    """A token-id prompt can end inside a UTF-8 character. Every character generated
+    after that one is sent, with no U+FFFD for the bytes the output completed."""
+
+    def _assert_all_modes(self, prompt_ids, output_ids, expected):
+        for chunk_size in (None, 1, 2):
+            with self.subTest(chunk_size=chunk_size):
+                self.assertEqual(
+                    _detokenize(BF, prompt_ids, output_ids, chunk_size), expected
+                )
+
+    def test_byte_fallback_completed_char_keeps_following_chars(self):
+        # Prompt ends with 3 of the 4 bytes of U+1D4E3; the output completes it.
+        prompt = _ids("A", 0xF0, 0x9D, 0x93)
+        output = _ids(0xA3, "\U0001d4f1", "\U0001d4ea", "▁ok")
+        self._assert_all_modes(prompt, output, "\U0001d4f1\U0001d4ea ok")
+
+    def test_byte_fallback_prompt_chars_in_dangling_run_stay_skipped(self):
+        # The byte run holds a whole prompt-side char (E0 B8 83) before the straddler.
+        prompt = _ids("A", 0xE0, 0xB8, 0x83, 0xE0, 0xB8)
+        output = _ids(0xA6, "▁ok")
+        self._assert_all_modes(prompt, output, " ok")
+
+    def test_byte_fallback_byte_run_continuing_past_boundary(self):
+        # After the straddler, the output keeps emitting byte pieces (U+0E03 U+0E26).
+        prompt = _ids("A", 0xE0, 0xB8)
+        output = _ids(0x83, 0xE0, 0xB8, 0x83, 0xE0, 0xB8, 0xA6, "▁ok")
+        self._assert_all_modes(prompt, output, "ฃฦ ok")
 
 
 if __name__ == "__main__":
