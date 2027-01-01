@@ -67,7 +67,7 @@ For basic API usage and request examples, please refer to:
 Glyph supports thinking mode for enhanced reasoning. Enable the reasoning parser during deployment to separate the thinking and content sections:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/Glyph \
   --reasoning-parser glm45 \
   --tp 4
@@ -141,7 +141,7 @@ response = client.chat.completions.create(
 Glyph supports tool calling capabilities. Enable the tool call parser:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/Glyph \
   --reasoning-parser glm45 \
   --tool-call-parser glm \
@@ -322,7 +322,7 @@ We use industry-standard benchmark configurations to ensure results are comparab
 
 - **Model Deployment**
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model zai-org/Glyph \
   --tp 2
 ```

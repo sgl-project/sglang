@@ -11,6 +11,9 @@ from unittest import mock
 
 import pandas as pd
 
+from sglang.srt.arg_groups.cuda_graph_hook import (
+    generate_prefill_cuda_graph_batch_sizes,
+)
 from sglang.srt.models.deepseek_common.amd import aiter_intree_tune as it
 from sglang.srt.utils import aiter_tuned_tables as tables
 from sglang.test.ci.ci_register import register_amd_ci
@@ -110,6 +113,34 @@ class TestHipblasltRows(CustomTestCase):
                     self.assertEqual(out["M"].tolist(), kept)
 
 
+class TestInTreeCsvFormat(CustomTestCase):
+    """Without aiter: keys are unique per table across its files, and a hipBLASLt row names
+    the ROCm major.minor its solution index belongs to (the loader drops a row whose rocm
+    does not match the runtime's, so a malformed tag silently disables it everywhere)."""
+
+    def test_keys_unique_and_rocm_tags_well_formed(self):
+        for table in tables.TABLES:
+            csvs = table.csv_paths()
+            if not csvs:
+                continue
+            with self.subTest(table.name):
+                rows = pd.concat(
+                    [pd.read_csv(p, dtype={"rocm": str}) for p in csvs],
+                    ignore_index=True,
+                )
+                keys = tables.row_keys(rows, table.key_cols)
+                self.assertEqual(len(keys), len(set(keys)))
+                if "libtype" not in rows.columns or "rocm" not in rows.columns:
+                    continue
+                hipblaslt = rows["libtype"] == "hipblaslt"
+                tags = rows.loc[hipblaslt, "rocm"]
+                self.assertTrue(
+                    tags.fillna("").str.fullmatch(r"[1-9]\d*\.\d+").all(),
+                    sorted(set(tags.fillna("<empty>"))),
+                )
+                self.assertTrue(rows.loc[~hipblaslt, "rocm"].isna().all())
+
+
 def _aiter_commit() -> str:
     try:
         version = importlib.metadata.version("amd-aiter")
@@ -162,6 +193,36 @@ class TestInTreeTables(CustomTestCase):
                     self.assertEqual(
                         stats[tables.SUPERSEDED] + stats[tables.MISSING], 0, stats
                     )
+
+    def test_inkling2_small_prefill_sizes_have_exact_rows(self):
+        """aiter pads an M with no row to a neighbouring M and runs that kernel, so each
+        default prefill size needs its own row for Inkling-2-Small's TP8 GEMMs."""
+        from aiter import tuned_gemm
+
+        # on the ROCm whose solution indices the rows carry
+        with mock.patch(
+            "sglang.srt.utils.device.get_hip_version", return_value=(7, 2, 0)
+        ):
+            tables.install_intree_table(
+                tables.GEMM_BF16,
+                tables.GEMM_BF16.csv_paths(),
+                out_dir=os.path.join(self.tmp, "out"),
+            )
+        tuned_gemm.get_GEMM_A16W16_config_.cache_clear()
+        self.addCleanup(tuned_gemm.get_GEMM_A16W16_config_.cache_clear)
+        rows = tuned_gemm.get_GEMM_A16W16_config_()
+        sizes = generate_prefill_cuda_graph_batch_sizes(16384)
+        # global layers give qkvr three rows per token
+        qkvr_sizes = sorted({*sizes, *(3 * s for s in sizes)})
+        gemms = {"qkvr": (1896, 4608, qkvr_sizes), "wo_ud": (4608, 768, sizes)}
+        bf16 = "torch.bfloat16"
+        missing = [
+            (name, m)
+            for name, (n, k, ms) in gemms.items()
+            for m in ms
+            if ("gfx950", 256, m, n, k, False, bf16, bf16, False, False) not in rows
+        ]
+        self.assertEqual(missing, [])
 
     def test_bpreshuffle_gemm_takes_a_column_major_x_scale(self):
         """The gfx950 bpreshuffle GEMM takes a column-major x_scale at N=7168 K=768

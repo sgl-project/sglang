@@ -133,7 +133,7 @@ HiSparse currently requires **PD disaggregation mode** and is enabled only on th
 ### Prefill Instance
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path /path/to/model \
     --trust-remote-code \
     --port 8000 --host 0.0.0.0 \
@@ -149,7 +149,7 @@ python3 -m sglang.launch_server \
 ### Decode Instance (with HiSparse)
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path /path/to/model \
     --trust-remote-code \
     --port 8000 --host 0.0.0.0 \
