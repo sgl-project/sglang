@@ -10,9 +10,9 @@ use_cases: [decision-making]
 
 ## Deployment
 
-All five single-GPU BF16 recipes let SGLang choose the attention backend. On one NVIDIA B300, SGLang [`53c6433b0`](https://github.com/sgl-project/sglang/commit/53c6433b0412b5fca7e63bb97c88b408ba8b4bb3) selected `trtllm_mha`. In a five-question smoke test, every chat response contained one token and matched the highest-scoring option from `/v1/score`.
+All five single-GPU BF16 recipes let SGLang choose the attention backend. SGLang [`53c6433b0`](https://github.com/sgl-project/sglang/commit/53c6433b0412b5fca7e63bb97c88b408ba8b4bb3) selected `fa3` on NVIDIA H200 and `trtllm_mha` on NVIDIA B300. Both GPUs passed the same five-question smoke test. Every chat response contained one token and matched the highest-scoring option from `/v1/score`.
 
-Verification is in progress for H200, GB300, RTX PRO 6000 Blackwell, and DGX Spark.
+Verification is in progress for GB300, RTX PRO 6000 Blackwell, and DGX Spark.
 
 <a id="install" />
 
@@ -30,7 +30,7 @@ uv pip install --prerelease=allow sglang
 </Tab>
 <Tab title="Docker">
 
-```bash B300
+```bash B300 and H200
 docker pull lmsysorg/sglang-nightly:nightly-dev-20261231-53c6433b
 ```
 

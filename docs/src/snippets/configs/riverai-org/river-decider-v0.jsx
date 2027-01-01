@@ -12,6 +12,7 @@ export const config = {
   modelNames: { "default|bf16": "riverai-org/river-decider-v0" },
   dockerImages: {
     "b300|default|bf16": "lmsysorg/sglang-nightly:nightly-dev-20261231-53c6433b",
+    "h200|default|bf16": "lmsysorg/sglang-nightly:nightly-dev-20261231-53c6433b",
     "default|bf16": "lmsysorg/sglang-nightly:dev",
   },
   github: { cookbookModel: "riverai-org/river-decider-v0" },
@@ -86,7 +87,7 @@ export const config = {
     },
     {
       match: { hw: "h200", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
-      verificationStatus: "in-progress",
+      verified: true,
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
