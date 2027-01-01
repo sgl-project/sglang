@@ -63,5 +63,45 @@ def test_receive_bucket_rejects_invalid_metadata(names, dtypes, shapes):
         FlattenedTensorBucket.empty(names, dtypes, shapes, "cpu")
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_pack_preserves_non_contiguous_tensor_views(dtype):
+    base = torch.arange(24, dtype=dtype).reshape(4, 6)
+    named_tensors = [
+        ("strided_vector", base.reshape(-1)[::2]),
+        ("strided_matrix", base[:, ::2]),
+        ("transposed", base.T),
+        ("scalar", base[0, 0]),
+        ("empty", base[:0]),
+    ]
+    bucket = FlattenedTensorBucket(named_tensors=named_tensors)
+    reconstructed = bucket.reconstruct_tensors()
+    assert len(reconstructed) == len(named_tensors)
+    for (name, expected), (actual_name, actual) in zip(
+        named_tensors, reconstructed, strict=True
+    ):
+        assert actual_name == name
+        assert actual.dtype == expected.dtype
+        assert actual.shape == expected.shape
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "named_tensors",
+    [
+        [
+            ("odd_u8", torch.arange(3, dtype=torch.uint8)),
+            ("f32", torch.ones((4,), dtype=torch.float32)),
+        ],
+        [
+            ("odd_bf16", torch.ones((1,), dtype=torch.bfloat16)),
+            ("f32", torch.ones((4,), dtype=torch.float32)),
+        ],
+    ],
+)
+def test_pack_rejects_unaligned_mixed_dtype_offsets(named_tensors):
+    with pytest.raises(ValueError, match="Unaligned tensor"):
+        FlattenedTensorBucket(named_tensors=named_tensors)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
