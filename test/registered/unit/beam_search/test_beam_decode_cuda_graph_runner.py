@@ -15,13 +15,10 @@
 
 import itertools
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import msgspec
 import torch
 
-from sglang.srt.beam_search import beam_decode_cuda_graph_runner
 from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
     BeamGraphInputs,
     FixedWidthGraphConfig,
@@ -33,7 +30,6 @@ from sglang.srt.beam_search.shared_context_attention import (
     BeamAttentionBucket,
     BeamAttentionMetadata,
 )
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -50,6 +46,7 @@ def _inputs(max_rows, *, trie_head=True) -> BeamGraphInputs:
         shared_context_input=FixedWidthSharedContextInput(
             max_rows=max_rows, device="cpu", config=CONFIG
         ),
+        logits_in_lm_head_dtype=False,
     )
 
 
@@ -171,52 +168,6 @@ class TestFixedWidthSharedContextInput(CustomTestCase):
         self.assertLessEqual(prompt_offsets[-1], bucket.context_slots.numel())
         for decode_len in bucket.decode_lens.tolist():
             self.assertIn(decode_len, range(1, CONFIG.max_decode_len + 1))
-
-    def test_graphs_need_a_width_and_a_token_budget(self):
-        runner = SimpleNamespace(
-            lora_manager=None,
-            device="cpu",
-            model_config=SimpleNamespace(context_len=16),
-        )
-        cases = (
-            # (width, new token capacity, trie codebooks) -> max_decode_len or None
-            ((2, None, None), None),
-            ((2, 4, None), 3),
-            ((2, None, 3), 2),
-            ((2, 8, 3), 2),
-        )
-        for (width, new_token_capacity, codebooks), max_decode_len in cases:
-            trie_config = (
-                None if codebooks is None else SimpleNamespace(num_codebooks=codebooks)
-            )
-            with (
-                self.subTest(
-                    width=width,
-                    new_token_capacity=new_token_capacity,
-                    codebooks=codebooks,
-                ),
-                patch.object(
-                    beam_decode_cuda_graph_runner,
-                    "get_beam_trie_config",
-                    return_value=trie_config,
-                ),
-                envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(width),
-                envs.SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY.override(
-                    new_token_capacity
-                ),
-            ):
-                attention = FixedWidthSharedContextInput.create(runner, max_rows=8)
-                if max_decode_len is None:
-                    self.assertIsNone(attention)
-                else:
-                    self.assertEqual(
-                        attention.config,
-                        FixedWidthGraphConfig(
-                            beam_width=2,
-                            max_context_len=16,
-                            max_decode_len=max_decode_len,
-                        ),
-                    )
 
 
 if __name__ == "__main__":

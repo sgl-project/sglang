@@ -52,6 +52,29 @@ def qdq(x: torch.Tensor):
     return x8, x8.to(torch.bfloat16)
 
 
+def _make_qkv_and_slots(
+    num_queries, num_q_heads, num_kv_heads, head_dim, batch_size, max_kv_len
+):
+    shape = (batch_size * max_kv_len, num_kv_heads, head_dim)
+    q = torch.randn(
+        num_queries, num_q_heads, head_dim, dtype=torch.bfloat16, device=DEVICE
+    )
+    k = torch.randn(*shape, dtype=torch.bfloat16, device=DEVICE)
+    v = torch.randn(*shape, dtype=torch.bfloat16, device=DEVICE)
+    req_to_token = torch.zeros(batch_size, max_kv_len, dtype=torch.int32, device=DEVICE)
+    slot_ids = torch.arange(batch_size, dtype=torch.int64, device=DEVICE)
+    return q, k, v, req_to_token, slot_ids
+
+
+def _shuffle_slots(req_to_token):
+    batch_size, max_kv_len = req_to_token.shape
+    for i in range(batch_size):
+        base = i * max_kv_len
+        req_to_token[i] = (torch.randperm(max_kv_len, device=DEVICE) + base).to(
+            torch.int32
+        )
+
+
 def build_decode_inputs(
     batch_size=4,
     num_q_heads=8,
@@ -63,24 +86,11 @@ def build_decode_inputs(
 ):
     seq_lens_list = list(seq_lens_list)[:batch_size]
     max_kv_len = max(seq_lens_list)
-    max_slots = batch_size * max_kv_len
-    q = torch.randn(
-        batch_size, num_q_heads, head_dim, dtype=torch.bfloat16, device=DEVICE
+    q, k, v, req_to_token, slot_ids = _make_qkv_and_slots(
+        batch_size, num_q_heads, num_kv_heads, head_dim, batch_size, max_kv_len
     )
-    k = torch.randn(
-        max_slots, num_kv_heads, head_dim, dtype=torch.bfloat16, device=DEVICE
-    )
-    v = torch.randn(
-        max_slots, num_kv_heads, head_dim, dtype=torch.bfloat16, device=DEVICE
-    )
-    req_to_token = torch.zeros(batch_size, max_kv_len, dtype=torch.int32, device=DEVICE)
-    slot_ids = torch.arange(batch_size, dtype=torch.int64, device=DEVICE)
     seq_lens = torch.tensor(seq_lens_list, dtype=torch.int32, device=DEVICE)
-    for i in range(batch_size):
-        base = i * max_kv_len
-        req_to_token[i] = (torch.randperm(max_kv_len, device=DEVICE) + base).to(
-            torch.int32
-        )
+    _shuffle_slots(req_to_token)
     topk_idx = torch.full(
         (num_kv_heads, batch_size, topk), -1, dtype=torch.int32, device=DEVICE
     )
@@ -107,21 +117,10 @@ def build_prefill_inputs(
     q_lens = [s - p for s, p in zip(seq_lens_list, prefix_lens_list)]
     total_q = sum(q_lens)
     max_kv_len = max(seq_lens_list)
-    max_slots = batch_size * max_kv_len
-    q = torch.randn(total_q, num_q_heads, head_dim, dtype=torch.bfloat16, device=DEVICE)
-    k = torch.randn(
-        max_slots, num_kv_heads, head_dim, dtype=torch.bfloat16, device=DEVICE
+    q, k, v, req_to_token, slot_ids = _make_qkv_and_slots(
+        total_q, num_q_heads, num_kv_heads, head_dim, batch_size, max_kv_len
     )
-    v = torch.randn(
-        max_slots, num_kv_heads, head_dim, dtype=torch.bfloat16, device=DEVICE
-    )
-    req_to_token = torch.zeros(batch_size, max_kv_len, dtype=torch.int32, device=DEVICE)
-    slot_ids = torch.arange(batch_size, dtype=torch.int64, device=DEVICE)
-    for i in range(batch_size):
-        base = i * max_kv_len
-        req_to_token[i] = (torch.randperm(max_kv_len, device=DEVICE) + base).to(
-            torch.int32
-        )
+    _shuffle_slots(req_to_token)
     cu_seqlens = torch.zeros(batch_size + 1, dtype=torch.int32, device=DEVICE)
     cu_seqlens[1:] = torch.tensor(q_lens, device=DEVICE).cumsum(0)
     seq_lens = torch.tensor(seq_lens_list, dtype=torch.int32, device=DEVICE)
@@ -147,20 +146,42 @@ def run_step3_decode(q, k, v, req_to_token, seq_lens, slot_ids, topk_idx, **kw):
 
 
 # ---------------------------------------------------------------------------
-# step-3 decode (gqa-share sparse)
+# step-3 decode and prefill (gqa-share sparse)
 # ---------------------------------------------------------------------------
+
+
+def _check_step3_fp8(run, q, k, v, *metadata):
+    q8, qr = qdq(q)
+    k8, kr = qdq(k)
+    v8, vr = qdq(v)
+    out8 = run(q8, k8, v8, *metadata)
+    ref = run(qr, kr, vr, *metadata)
+    assert out8.dtype == torch.bfloat16
+    torch.testing.assert_close(out8.float(), ref.float(), atol=FP8_ATOL, rtol=FP8_RTOL)
+
+
+def _check_step3_scales(run, q, k, v, *metadata):
+    q8, qr = qdq(q)
+    k8, kr = qdq(k)
+    v8, vr = qdq(v)
+    q_scale, k_scale, v_scale = 1.5, 0.5, 2.0
+    out8 = run(q8, k8, v8, *metadata, q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    # Compare with BF16 on pre-scaled dequantized Q/K/V. v_scale also amplifies
+    # the FP8 kernel's quantized-P PV error by the same factor.
+    ref = run(
+        (qr * q_scale).to(torch.bfloat16),
+        (kr * k_scale).to(torch.bfloat16),
+        (vr * v_scale).to(torch.bfloat16),
+        *metadata,
+    )
+    torch.testing.assert_close(
+        out8.float(), ref.float(), atol=FP8_ATOL * v_scale, rtol=FP8_RTOL * v_scale
+    )
 
 
 def test_step3_decode_all_fp8_vs_dequant_ref():
     torch.manual_seed(0)
-    q, k, v, r2t, seq_lens, sids, tidx = build_decode_inputs()
-    q8, qr = qdq(q)
-    k8, kr = qdq(k)
-    v8, vr = qdq(v)
-    out8 = run_step3_decode(q8, k8, v8, r2t, seq_lens, sids, tidx)
-    ref = run_step3_decode(qr, kr, vr, r2t, seq_lens, sids, tidx)
-    assert out8.dtype == torch.bfloat16
-    torch.testing.assert_close(out8.float(), ref.float(), atol=FP8_ATOL, rtol=FP8_RTOL)
+    _check_step3_fp8(run_step3_decode, *build_decode_inputs())
 
 
 def test_step3_decode_widening_mode():
@@ -177,37 +198,7 @@ def test_step3_decode_widening_mode():
 
 def test_step3_decode_scales():
     torch.manual_seed(2)
-    q, k, v, r2t, seq_lens, sids, tidx = build_decode_inputs()
-    q8, qr = qdq(q)
-    k8, kr = qdq(k)
-    v8, vr = qdq(v)
-    q_scale, k_scale, v_scale = 1.5, 0.5, 2.0
-    out8 = run_step3_decode(
-        q8,
-        k8,
-        v8,
-        r2t,
-        seq_lens,
-        sids,
-        tidx,
-        q_scale=q_scale,
-        k_scale=k_scale,
-        v_scale=v_scale,
-    )
-    # reference: bf16 kernel on pre-scaled dequantized Q/K/V (scale semantics:
-    # the tensor stores value/scale; attention runs on value = stored * scale)
-    ref = run_step3_decode(
-        (qr * q_scale).to(torch.bfloat16),
-        (kr * k_scale).to(torch.bfloat16),
-        (vr * v_scale).to(torch.bfloat16),
-        r2t,
-        seq_lens,
-        sids,
-        tidx,
-    )
-    torch.testing.assert_close(
-        out8.float(), ref.float(), atol=FP8_ATOL * v_scale, rtol=FP8_RTOL * v_scale
-    )
+    _check_step3_scales(run_step3_decode, *build_decode_inputs())
 
 
 def test_step3_decode_bf16_regression():
@@ -266,59 +257,20 @@ def _prefill_topk_idx(cu_seqlens, seq_lens, prefix_lens, num_kv_heads, topk, blo
     return tidx
 
 
-def test_step3_prefill_all_fp8_vs_dequant_ref():
-    torch.manual_seed(4)
+def _step3_prefill_inputs():
     q, k, v, r2t, sids, cu, seq_lens, prefix, max_q, _ = build_prefill_inputs()
     tidx = _prefill_topk_idx(cu.cpu(), seq_lens.cpu(), prefix.cpu(), 1, 8, 128)
-    q8, qr = qdq(q)
-    k8, kr = qdq(k)
-    v8, vr = qdq(v)
-    out8 = run_step3_prefill(q8, k8, v8, r2t, sids, tidx, cu, seq_lens, prefix, max_q)
-    ref = run_step3_prefill(qr, kr, vr, r2t, sids, tidx, cu, seq_lens, prefix, max_q)
-    assert out8.dtype == torch.bfloat16
-    torch.testing.assert_close(out8.float(), ref.float(), atol=FP8_ATOL, rtol=FP8_RTOL)
+    return q, k, v, r2t, sids, tidx, cu, seq_lens, prefix, max_q
+
+
+def test_step3_prefill_all_fp8_vs_dequant_ref():
+    torch.manual_seed(4)
+    _check_step3_fp8(run_step3_prefill, *_step3_prefill_inputs())
 
 
 def test_step3_prefill_scales():
     torch.manual_seed(5)
-    q, k, v, r2t, sids, cu, seq_lens, prefix, max_q, _ = build_prefill_inputs()
-    tidx = _prefill_topk_idx(cu.cpu(), seq_lens.cpu(), prefix.cpu(), 1, 8, 128)
-    q8, qr = qdq(q)
-    k8, kr = qdq(k)
-    v8, vr = qdq(v)
-    q_scale, k_scale, v_scale = 1.5, 0.5, 2.0
-    out8 = run_step3_prefill(
-        q8,
-        k8,
-        v8,
-        r2t,
-        sids,
-        tidx,
-        cu,
-        seq_lens,
-        prefix,
-        max_q,
-        q_scale=q_scale,
-        k_scale=k_scale,
-        v_scale=v_scale,
-    )
-    ref = run_step3_prefill(
-        (qr * q_scale).to(torch.bfloat16),
-        (kr * k_scale).to(torch.bfloat16),
-        (vr * v_scale).to(torch.bfloat16),
-        r2t,
-        sids,
-        tidx,
-        cu,
-        seq_lens,
-        prefix,
-        max_q,
-    )
-    # v_scale multiplies the fp8 kernel's quantized-P PV output, amplifying
-    # the P-quantization error by the same factor vs the pre-scaled bf16 ref.
-    torch.testing.assert_close(
-        out8.float(), ref.float(), atol=FP8_ATOL * v_scale, rtol=FP8_RTOL * v_scale
-    )
+    _check_step3_scales(run_step3_prefill, *_step3_prefill_inputs())
 
 
 # ---------------------------------------------------------------------------

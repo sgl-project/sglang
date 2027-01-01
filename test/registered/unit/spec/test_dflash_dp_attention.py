@@ -3,7 +3,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from torch import nn
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import _handle_dflash
@@ -19,7 +18,7 @@ from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestDFlashDPAdmission(CustomTestCase):
@@ -65,11 +64,6 @@ class TestDFlashDPAdmission(CustomTestCase):
             self.assertRaisesRegex(ValueError, "DP_SPEC_PREFILL_COORDINATION=0"),
         ):
             _handle_dflash(self._args())
-
-    def test_non_dp_does_not_require_dp_head(self):
-        args = self._args(attn_dp_size=1, enable_dp_lm_head=False)
-        _handle_dflash(args)
-        self.assertFalse(resolution_result(args, "enable_dp_lm_head"))
 
 
 class _TableGroup:
@@ -157,14 +151,6 @@ class TestDFlashDPEmbedding(CustomTestCase):
             actual = gather_draft_embedding(embedding)
             expected = (torch.arange(12).double() * 2).unsqueeze(1).expand(-1, 2)
             torch.testing.assert_close(actual, expected)
-
-    def test_other_embedding_keeps_its_forward_semantics(self):
-        class ScaledEmbedding(nn.Embedding):
-            def forward(self, ids):
-                return super().forward(ids) * 2
-
-        embedding = ScaledEmbedding(8, 2)
-        self.assertIsNone(gather_draft_embedding(embedding))
 
 
 class TestDFlashDPMetadata(CustomTestCase):

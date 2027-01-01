@@ -16,7 +16,7 @@ from sglang.srt.lora.moe.plan import (
 from sglang.srt.lora.workspace import LoraWorkspace
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class MoeLoraRoutes:
     raw_per_expert: RouteView | None = None
     raw_shared_outer: RouteView | None = None
@@ -50,11 +50,14 @@ def build_moe_routes(
     max_loras: int,
     block_size: int,
     workspace: LoraWorkspace,
+    requirements: frozenset[RouteRequirement] | None = None,
+    out: MoeLoraRoutes | None = None,
 ) -> MoeLoraRoutes:
-    requirements = plan.route_requirements()
-    values: dict[str, RouteView] = {}
+    requirements = plan.route_requirements() if requirements is None else requirements
+    if out is None:
+        out = MoeLoraRoutes()
     if RouteRequirement.RAW_PER_EXPERT in requirements:
-        values["raw_per_expert"] = build_route(
+        out.raw_per_expert = build_route(
             token_lora_mapping,
             group_ids=topk_ids,
             groups_per_slot=num_local_experts,
@@ -63,7 +66,7 @@ def build_moe_routes(
             view=RouteViewKind.RAW,
         )
     if RouteRequirement.RAW_SHARED_OUTER in requirements:
-        values["raw_shared_outer"] = build_route(
+        out.raw_shared_outer = build_route(
             token_lora_mapping,
             group_ids=topk_ids,
             groups_per_slot=1,
@@ -85,7 +88,7 @@ def build_moe_routes(
         )
 
     def _build_shared() -> None:
-        values["aligned_shared_outer"] = build_route(
+        out.aligned_shared_outer = build_route(
             token_lora_mapping,
             group_ids=topk_ids,
             groups_per_slot=1,
@@ -97,11 +100,12 @@ def build_moe_routes(
         )
 
     if (
-        plan.route_builder is RouteBuilderFamily.PARALLEL_SHARED_OUTER
+        plan.route_builder
+        in (RouteBuilderFamily.PARALLEL_SHARED_OUTER, RouteBuilderFamily.BESIDE_BASE)
         and RouteRequirement.ALIGNED_PER_EXPERT in requirements
         and RouteRequirement.ALIGNED_SHARED_OUTER in requirements
     ):
-        values["aligned_per_expert"] = workspace.run_parallel(
+        out.aligned_per_expert = workspace.run_parallel(
             name="route:parallel",
             device=topk_ids.device,
             compute=_build_per_expert,
@@ -109,7 +113,7 @@ def build_moe_routes(
         )
     else:
         if RouteRequirement.ALIGNED_PER_EXPERT in requirements:
-            values["aligned_per_expert"] = _build_per_expert()
+            out.aligned_per_expert = _build_per_expert()
         if RouteRequirement.ALIGNED_SHARED_OUTER in requirements:
             _build_shared()
 
@@ -126,7 +130,7 @@ def build_moe_routes(
                 tensor_prefix=f"route:shared_token:sorted:{block_size}",
             )
 
-        values["shared_token"] = workspace.route(
+        out.shared_token = workspace.route(
             token_lora_mapping, ("sorted", block_size, max_loras), build_token_route
         )
-    return MoeLoraRoutes(**values)
+    return out

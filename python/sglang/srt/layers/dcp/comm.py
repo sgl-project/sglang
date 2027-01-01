@@ -16,12 +16,13 @@
 
 The two LSE-merge variants kept separate (bodies are backend-forced, see
 PR #25090 vs #14194):
-  - cp_lse_ag_out_rs_mha: torch / natural-log logsumexp / all-reduce + head slice
+  - cp_lse_ag_out_rs_mha: torch / selectable LSE log base / all-reduce + head slice
   - cp_lse_ag_out_rs_mla: Triton (log2/exp2) correction / reduce-scatter
 """
 
 import itertools
 import logging
+import math
 from typing import Optional
 
 import torch
@@ -41,11 +42,15 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_hip
-from sglang.srt.utils.device import is_fi_a2a_supported
+from sglang.srt.utils.device import is_fi_a2a_supported, is_npu
 
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+_is_npu = is_npu()
+
+if _is_npu:
+    from sgl_kernel_npu.operators.attention import attention_update
 
 
 def _ag_lse(cp_attn_lse: torch.Tensor, cp_group: GroupCoordinator) -> torch.Tensor:
@@ -64,14 +69,19 @@ def cp_lse_ag_out_rs_mha(
     cp_attn_lse: torch.Tensor,
     cp_group: GroupCoordinator,
     return_lse: bool = False,
+    is_lse_base_on_e: bool = True,
 ):
     if cp_group.world_size == 1:
         return (cp_attn_out, cp_attn_lse) if return_lse else cp_attn_out
 
     cp_attn_lse = cp_attn_lse.contiguous()
     lses = _ag_lse(cp_attn_lse, cp_group)
-    global_lse = torch.logsumexp(lses, dim=0)
-    scale = torch.exp(cp_attn_lse - global_lse).unsqueeze(-1)
+    if is_lse_base_on_e:
+        global_lse = torch.logsumexp(lses, dim=0)
+        scale = torch.exp(cp_attn_lse - global_lse).unsqueeze(-1)
+    else:
+        global_lse = torch.logsumexp(lses * math.log(2.0), dim=0) * math.log2(math.e)
+        scale = torch.exp2(cp_attn_lse - global_lse).unsqueeze(-1)
     scale = torch.nan_to_num(scale, nan=0.0, posinf=0.0, neginf=0.0)
 
     out = cp_attn_out.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
@@ -138,8 +148,6 @@ def cp_lse_ag_out_rs_mla_npu(
     if cp_group.world_size == 1:
         return cp_attn_out
 
-    import torch_npu
-
     batch_size, total_heads, head_dim = cp_attn_out.shape
     world_size = cp_group.world_size
     local_heads = total_heads // world_size
@@ -158,9 +166,7 @@ def cp_lse_ag_out_rs_mla_npu(
         .view(world_size, batch_size * local_heads, head_dim + 1)
     )
     out_flat, lse_flat = torch.split(gathered, [head_dim, 1], dim=-1)
-    merged, _ = torch_npu.npu_attention_update(
-        lse_flat.squeeze(-1).unbind(0), out_flat.unbind(0), 0
-    )
+    merged, _ = attention_update(lse_flat.squeeze(-1).unbind(0), out_flat.unbind(0), 0)
     return merged.view(batch_size, local_heads, head_dim).to(cp_attn_out.dtype)
 
 
@@ -173,7 +179,11 @@ def _all_gather_dcp_kv_cache(kv_a: torch.Tensor):
     )
     # pynccl has no fp8 dtype; all-gather is a byte copy, so transport an fp8 KV
     # cache as raw bytes via a uint8 view (works with --kv-cache-dtype fp8_*).
-    if kv_a.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+    if kv_a.dtype in (
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2,
+    ):
         parallel.dcp_group.all_gather_into_tensor(
             gathered_kv_a.view(torch.uint8), kv_a.contiguous().view(torch.uint8)
         )
@@ -556,7 +566,7 @@ def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
     # gfx950 keeps the a2a reduce: the push plane's HIP VMM IPC stalls DCP8 startup
     if get_platform().is_gfx95:
         return
-    if not envs.SGLANG_ENABLE_DCP_PUSH_COMBINE.get() or num_heads % cp_group.world_size:
+    if num_heads % cp_group.world_size:
         return
     from sglang.kernels.ops.attention import dcp_push_combine as pc
     from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
@@ -588,6 +598,11 @@ def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
         world_size=lease.world_size,
     )
     _PUSH_COMBINE_COMM = lease
+    logger.info(
+        "DCP push-combine: %.1f MB push slots on the %d-rank DCP group",
+        slot_bytes / 2**20,
+        lease.world_size,
+    )
 
 
 def dcp_push_combine_fits(rows: int) -> bool:

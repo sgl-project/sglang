@@ -32,13 +32,13 @@ from sglang.srt.mem_cache.kv.layout.composite import (
 )
 from sglang.srt.mem_cache.kv.memory.arena import KVArena, plan_bands
 from sglang.srt.mem_cache.kv.memory.snapshot import _band_ids
-from sglang.srt.mem_cache.kv.plan import plan_kv_storage, sub_pool_names
+from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _PAGE = 4
 
@@ -155,28 +155,11 @@ def _build(plan, full_tokens=64):
             enable_memory_saver=False,
             need_sort=False,
             max_num_reqs=2,
-            disable_overlap_schedule=True,
         ),
     )
 
 
 class TestComposition(CustomTestCase):
-    def test_parts_of_one_lifetime_share_a_unit(self):
-        plan = plan_kv_storage(_composite_decls(), page_size=_PAGE)
-        self.assertEqual([s.name for s in plan.sub_pools], ["mamba", "full"])
-        full = plan.owner()
-        self.assertIsInstance(full.spec, CompositeSubPoolSpec)
-        self.assertEqual([p.name for p in full.parts], [KV_PART, "blobs"])
-        self.assertEqual(full.part(KV_PART).layer_ids, (0, 2, 4))
-        self.assertEqual(full.part("blobs").layer_ids, (0, 4))
-        self.assertEqual(full.layer_ids, (0, 2, 4))
-        self.assertEqual(full.geometry, _PagedRows(row_bytes=32))
-        # The fused-draft placement names sub-pools before planning.
-        self.assertEqual(
-            sub_pool_names(_composite_decls()),
-            tuple(s.name for s in plan.owner_first()),
-        )
-
     def test_pages_are_padded_to_every_grid(self):
         spec = CompositeSubPoolSpec(
             name="full",

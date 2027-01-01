@@ -75,11 +75,21 @@ ALL_REPOS = [
 
 # ======================= Version ======================= #
 def _get_version():
-    with open(root / "pyproject_sail.toml") as f:
-        for line in f:
-            if line.startswith("version"):
-                return line.split("=")[1].strip().strip('"')
-    return "0.0.0"
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+
+    for name in ("pyproject_upstream.toml", "pyproject.toml"):
+        path = root / name
+        if path.is_file():
+            with open(path, "rb") as f:
+                version = tomllib.load(f).get("project", {}).get("version")
+            if isinstance(version, str) and version:
+                return version
+    raise RuntimeError(
+        f"Failed to determine sglang-kernel version from {root / 'pyproject.toml'}"
+    )
 
 
 # ======================= Build Configuration ======================= #
@@ -188,7 +198,6 @@ common_sources = [
     "csrc/elementwise/topk.cu",
     "csrc/gemm/per_token_group_quant_8bit.cu",
     "csrc/gemm/per_token_group_quant_8bit_v2.cu",
-    "csrc/gemm/per_token_quant_fp8.cu",
     "csrc/grammar/apply_token_bitmask_inplace_cuda.cu",
     "csrc/kvcacheio/transfer.cu",
     "csrc/mamba/causal_conv1d.cu",

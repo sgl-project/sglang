@@ -86,7 +86,7 @@ python rac_prune.py \
     --calibration ./rac_traces_math/traces.jsonl \
     --sparsity 0.5 --output-dir ./rac_pruned_50
 
-python -m sglang.launch_server --model-path ./rac_pruned_50
+sglang serve --model-path ./rac_pruned_50
 ```
 
 The example README walks through building the paper's prompt-only baseline from the same prompts so
