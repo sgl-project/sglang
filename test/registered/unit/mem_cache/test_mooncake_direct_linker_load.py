@@ -46,21 +46,35 @@ class FakePool:
         return ptrs, sizes, offsets
 
 
+OBJECT_NOT_FOUND = -704
+
+
 class FakeStore:
-    def __init__(self, delay=None, fail_key=None):
+    def __init__(self, delay=None, fail_key=None, missing_key=None):
         self.delay = delay or (lambda keys: 0)
         self.fail_key = fail_key
+        self.missing_key = missing_key
         self.lock = threading.Lock()
         self.ranges = []
         self.calls = []
         self.call_widths = []
         self.events = []
+        self.sessions = set()
 
     def batch_get_session_start(self, keys):
-        return [0] * len(keys)
+        with self.lock:
+            codes = []
+            for key in keys:
+                if key == self.missing_key:
+                    codes.append(OBJECT_NOT_FOUND)
+                else:
+                    self.sessions.add(key)
+                    codes.append(0)
+            return codes
 
     def batch_get_session_end(self, keys):
         with self.lock:
+            self.sessions.difference_update(keys)
             self.events.append(("end", time.monotonic()))
 
     def batch_get_into_multi_buffer_ranges(self, keys, ptrs, sizes, offsets):
@@ -77,9 +91,9 @@ class FakeStore:
                 for ptr, offset in zip(key_ptrs, key_offsets):
                     self.ranges.append((key, ptr, offset))
             self.events.append(("get", time.monotonic()))
-        if self.fail_key in keys:
-            return [0] * len(keys)
-        return [sum(item) for item in sizes]
+        return [
+            0 if key == self.fail_key else sum(item) for key, item in zip(keys, sizes)
+        ]
 
 
 class FakeStorage:
@@ -103,10 +117,13 @@ class RecordingCounter(LayerWiseLoadCounter):
         super().complete(index, layer)
 
 
-def make_linker(store, *, num_layers, layer_group, threads, pools):
+def make_linker(
+    store, *, num_layers, layer_group, threads, pools, fast_first: bool = False
+):
     linker = object.__new__(MooncakeDirectLinker)
     linker.num_layers = num_layers
     linker.load_layer_group = layer_group
+    linker.fast_first_layer = fast_first
     linker.load_threads = threads
     linker.load_io_executor = ThreadPoolExecutor(threads)
     linker.pools = pools
@@ -188,6 +205,17 @@ class TestGroupedLoad(CustomTestCase):
                 for g in _layer_groups(
                     num_layers=10,
                     layer_group=_parse_layer_group([1, 4]),
+                )
+            ],
+            [1, 4, 4, 1],
+        )
+        self.assertEqual(
+            [
+                len(g)
+                for g in _layer_groups(
+                    num_layers=10,
+                    layer_group=4,
+                    fast_first=True,
                 )
             ],
             [1, 4, 4, 1],
@@ -317,10 +345,10 @@ class TestGroupedLoad(CustomTestCase):
         self.addCleanup(linker.load_io_executor.shutdown)
         submit = linker.load_io_executor.submit
 
-        def submit_or_fail(fn, name, keys, *args):
+        def submit_or_fail(fn, name, keys, *args, **kwargs):
             if failure == "submit" and keys == ["bad"]:
                 fail()
-            return submit(fn, name, keys, *args)
+            return submit(fn, name, keys, *args, **kwargs)
 
         index = linker.layer_done_counter.update_producer()
         with patch.object(linker.load_io_executor, "submit", submit_or_fail):
@@ -342,6 +370,99 @@ class TestGroupedLoad(CustomTestCase):
         last_get = max(t for kind, t in store.events if kind == "get")
         first_end = min(t for kind, t in store.events if kind == "end")
         self.assertGreater(first_end, last_get)
+
+    def test_fast_first_layer_publishes_layer_zero_ahead_of_bulk_groups(self):
+        """With fast_first enabled, layer 0 is read in its own group before steady-state widths."""
+        store = FakeStore()
+        linker = make_linker(
+            store,
+            num_layers=6,
+            layer_group=3,
+            threads=1,
+            pools={PoolName.KV: FakePool()},
+            fast_first=True,
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        index = load(linker, [[transfer(PoolName.KV, ["k0", "k1"])]])
+        self.assertTrue(linker.layer_done_counter.finish(index))
+        self.assertEqual(store.call_widths, [1, 3, 2])
+        self.assertEqual(linker.layer_done_counter.order, [0, 1, 2, 3, 4, 5])
+
+    def test_per_request_failures_isolate_missing_and_short_keys(self):
+        """A missing session key or short read fails only its owner while peers complete."""
+        for mode in ("session_start", "short_read"):
+            with self.subTest(mode=mode):
+                store = FakeStore(
+                    missing_key="k2" if mode == "session_start" else None,
+                    fail_key="k2" if mode == "short_read" else None,
+                )
+                linker = make_linker(
+                    store,
+                    num_layers=3,
+                    layer_group=2,
+                    threads=2,
+                    pools={PoolName.KV: FakePool()},
+                    fast_first=True,
+                )
+                self.addCleanup(linker.load_io_executor.shutdown)
+                requests = {
+                    "req_ok": [transfer(PoolName.KV, ["k0", "k1"])],
+                    "req_bad": [transfer(PoolName.KV, ["k2"])],
+                }
+                counter = linker.layer_done_counter
+                index = counter.update_producer()
+                with self.assertLogs(
+                    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+                    level="ERROR",
+                ) as logs:
+                    linker.load_layer_wise(
+                        index, list(requests.values()), rids=list(requests)
+                    )
+                self.assertTrue(counter.finish(index))
+                self.assertEqual(linker.take_failed_load_rids(index), {"req_bad"})
+                self.assertEqual(counter.order, [0, 1, 2])
+                self.assertEqual(store.sessions, set())
+                self.assertTrue(any("req_bad" in msg for msg in logs.output))
+                if mode == "session_start":
+                    # Dropped before range gets so healthy requests never retry -600.
+                    self.assertFalse(any("k2" in call for call in store.calls))
+
+    def test_renewed_lease_succeeds_alongside_unrenewable_missing_key(self):
+        """An unrenewable key in a lapsed batch keeps its error while peers renew and land."""
+
+        class MixedLeaseStore:
+            def __init__(self):
+                self.get_calls = []
+                self.renew_calls = []
+
+            def batch_get_into_multi_buffer_ranges(self, keys, ptrs, sizes, offsets):
+                self.get_calls.append(list(keys))
+                if len(self.get_calls) == 1:
+                    return [-707, -707, OBJECT_NOT_FOUND, 4]
+                return [4] * len(keys)
+
+            def batch_get_session_start(self, keys):
+                self.renew_calls.append(list(keys))
+                return [OBJECT_NOT_FOUND if key == "gone" else 0 for key in keys]
+
+        store = MixedLeaseStore()
+        linker = make_linker(
+            store,
+            num_layers=1,
+            layer_group=1,
+            threads=1,
+            pools={PoolName.KV: FakePool()},
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        result = linker._get_layer_ranges(
+            ["gone", "lapsed", "missing", "fresh"],
+            [[0]] * 4,
+            [[4]] * 4,
+            [[0]] * 4,
+        )
+        self.assertEqual(result, [OBJECT_NOT_FOUND, 4, OBJECT_NOT_FOUND, 4])
+        self.assertEqual(store.renew_calls, [["gone", "lapsed"]])
+        self.assertEqual(store.get_calls[1], ["lapsed"])
 
 
 class TestLoadFence(CustomTestCase):

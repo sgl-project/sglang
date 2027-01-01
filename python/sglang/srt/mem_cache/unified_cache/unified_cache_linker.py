@@ -29,7 +29,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -111,12 +111,15 @@ class LayerWiseLoadCounter:
         self.producer_index = -1
         self.consumer_index = -1
         self.futures: dict[int, list[Future]] = {}
+        # Requests whose own keys failed while the batch's layers still completed.
+        self.failed_rids: dict[int, set[str]] = {}
         # Seconds the consumer spent blocked on unfinished layers, per batch.
         self.blocked_seconds: dict[int, float] = {}
 
     def update_producer(self) -> int:
         self.producer_index += 1
         self.futures[self.producer_index] = [Future() for _ in range(self.num_layers)]
+        self.failed_rids[self.producer_index] = set()
         return self.producer_index
 
     def set_consumer(self, index: int) -> None:
@@ -129,6 +132,13 @@ class LayerWiseLoadCounter:
         for future in self.futures.get(index, ()):
             if not future.done():
                 future.set_exception(error)
+
+    def fail_rids(self, index: int, rids: Iterable[str]) -> None:
+        if index in self.failed_rids:
+            self.failed_rids[index].update(rids)
+
+    def take_failed_rids(self, index: int) -> set[str]:
+        return self.failed_rids.pop(index, set())
 
     def wait_until(self, threshold: int) -> None:
         index = self.consumer_index
@@ -157,7 +167,9 @@ class LayerWiseLoadCounter:
             return True
         # Wait before dropping the entry: the load thread still completes the
         # layers the forward never waited on through it.
-        landed = all(future.exception() is None for future in futures)
+        landed = True
+        for future in futures:
+            landed = (future.exception() is None) and landed
         del self.futures[index]
         return landed
 
@@ -169,6 +181,7 @@ class LayerWiseLoadCounter:
         self.producer_index = -1
         self.consumer_index = -1
         self.futures.clear()
+        self.failed_rids.clear()
         self.blocked_seconds.clear()
 
 
@@ -225,7 +238,7 @@ class UnifiedCacheLinker(ABC):
     ``wait_until(layer)``. Report completion only after device copies finish.
     """
 
-    layer_done_counter: object
+    layer_done_counter: object = None
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
     supported_load_modes: tuple[str, ...] = ("layer_wise", "prefetch")
@@ -391,6 +404,13 @@ class UnifiedCacheLinker(ABC):
     def finish_layer_wise_loading(self, counter_index: int) -> bool:
         """Wait until the batch started as ``counter_index`` stops writing to
         device memory; True when every layer landed."""
+
+    def take_failed_load_rids(self, counter_index: int) -> set[str]:
+        """Drain per-request failures recorded while ``counter_index``'s layers completed."""
+        counter = self.layer_done_counter
+        if isinstance(counter, LayerWiseLoadCounter):
+            return counter.take_failed_rids(counter_index)
+        return set()
 
     @abstractmethod
     def cancel_queued_load(self, rid: str) -> bool:
@@ -1827,9 +1847,13 @@ class UnifiedCacheLinkerWrapper:
         self.rejected_pp_loads.difference_update(failed)
         if index >= 0:
             start = time.perf_counter()
-            if not self.cache_linker.finish_layer_wise_loading(index):
-                failed.update(rids)
+            landed_locally = self.cache_linker.finish_layer_wise_loading(index)
             finish_wait = time.perf_counter() - start
+            per_req_failed = self.cache_linker.take_failed_load_rids(index)
+            if not landed_locally:
+                failed.update(rids)
+            else:
+                failed.update(per_req_failed)
             counter = self.cache_linker.layer_done_counter
             forward_wait = (
                 counter.pop_blocked_seconds(index)

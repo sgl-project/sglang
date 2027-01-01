@@ -2285,6 +2285,38 @@ def test_finish_loads_releases_private_index_references(
     assert ("External linker load failed" in caplog.text) is (not succeeded)
 
 
+def test_finish_loads_aborts_only_per_request_failures(caplog):
+    """Per-request failures in a completed batch abort only the affected rid."""
+    backend = _FakeLinker()
+    backend.load_landed = True
+    backend.layer_done_counter = counter = LayerWiseLoadCounter(2)
+    metrics = _RecordingRadixCacheMetrics()
+    wrapper = UnifiedCacheLinkerWrapper(
+        _cache_for_wrapper(
+            _all_reduce_attn_groups=lambda _value, _op: None,
+            metrics_collector=metrics,
+        ),
+        backend,
+    )
+    wrapper.inflight_load_rids = ["ok", "bad"]
+    wrapper.private_load_indices = {
+        "ok": torch.arange(4),
+        "bad": torch.arange(6),
+    }
+    index = counter.update_producer()
+    wrapper.inflight_load_index = index
+    counter.fail_rids(index, ["bad"])
+    counter.complete(index, 0)
+    counter.complete(index, 1)
+
+    assert wrapper.finish_loads() == ["bad"]
+    assert wrapper.private_load_indices == {}
+    assert counter.take_failed_rids(index) == set()
+    assert metrics.value(metrics.linker_load_tokens, mode="layer_wise") == 4
+    assert metrics.value(metrics.linker_failures, stage="load") == 1
+    assert "External linker load failed" in caplog.text
+
+
 @pytest.mark.parametrize("operation", ["reset", "close"])
 def test_linker_lifecycle_releases_private_index_references(operation):
     wrapper = UnifiedCacheLinkerWrapper(_cache_for_wrapper(), _FakeLinker())
