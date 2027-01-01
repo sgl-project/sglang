@@ -95,61 +95,76 @@ def gather_index_k_scale_prefix_into(
     if seq_len == 0:
         return
 
-    _gather_index_k_scale_prefix_into_kernel[(seq_len,)](
+    block_t = 64 if seq_len >= 8192 else (16 if seq_len >= 1024 else 4)
+    _gather_index_k_scale_prefix_into_kernel[(triton.cdiv(seq_len, block_t),)](
         buf,
         buf.view(torch.float32),
         page_indices,
         k_out,
         scale_out,
+        seq_len,
         PAGE_SIZE=pool.index_page_size,
         BUF_NUMEL_PER_PAGE=buf.shape[1],
         PRESHUFFLE_TILE=_preshuffle_tile(),
         HEAD_DIM=INDEX_HEAD_DIM,
         S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * INDEX_HEAD_DIM,
+        BLOCK_T=block_t,
         BLOCK_D=triton.next_power_of_2(INDEX_HEAD_DIM),
+        num_warps=4,
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("seq_len",))
 def _gather_index_k_scale_prefix_into_kernel(
     buf_u8_ptr,
     buf_fp32_ptr,
     page_indices_ptr,
     k_out_ptr,
     scale_out_ptr,
+    seq_len,
     PAGE_SIZE: tl.constexpr,
     BUF_NUMEL_PER_PAGE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
+    BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    token_id = tl.program_id(0)
-    page_idx = token_id // PAGE_SIZE
-    token_offset_in_page = token_id % PAGE_SIZE
+    # BLOCK_T divides PAGE_SIZE, so every token handled by this CTA shares one
+    # physical page and amortizes the page-table lookup across BLOCK_T tokens.
+    pid = tl.program_id(0).to(tl.int64)
+    start_token = pid * BLOCK_T
+    page_idx = start_token // PAGE_SIZE
+    slot_start = start_token % PAGE_SIZE
     page = tl.load(page_indices_ptr + page_idx).to(tl.int64)
 
+    t_offs = tl.arange(0, BLOCK_T)
+    token_ids = start_token + t_offs
+    slots = slot_start + t_offs
+    t_mask = token_ids < seq_len
+
     offs = tl.arange(0, BLOCK_D)
-    mask = offs < HEAD_DIM
+    d_mask = offs < HEAD_DIM
+    mask_2d = t_mask[:, None] & d_mask[None, :]
     src_k_offsets = _kpool_cache_k_offsets(
         page,
-        token_offset_in_page,
-        offs,
+        slots[:, None],
+        offs[None, :],
         BUF_NUMEL_PER_PAGE,
         HEAD_DIM,
         PRESHUFFLE_TILE,
     )
-    dst_k_offsets = token_id * HEAD_DIM + offs
-    k = tl.load(buf_u8_ptr + src_k_offsets, mask=mask)
-    tl.store(k_out_ptr + dst_k_offsets, k, mask=mask)
+    dst_k_offsets = token_ids[:, None] * HEAD_DIM + offs[None, :]
+    k = tl.load(buf_u8_ptr + src_k_offsets, mask=mask_2d)
+    tl.store(k_out_ptr + dst_k_offsets, k, mask=mask_2d)
 
-    src_s_offset = (
-        page * BUF_NUMEL_PER_PAGE // 4
-        + S_OFFSET_NBYTES_IN_PAGE // 4
-        + token_offset_in_page
+    src_s_offsets = (
+        page * (BUF_NUMEL_PER_PAGE // 4)
+        + (S_OFFSET_NBYTES_IN_PAGE // 4)
+        + slots
     )
-    scale = tl.load(buf_fp32_ptr + src_s_offset)
-    tl.store(scale_out_ptr + token_id, scale)
+    scales = tl.load(buf_fp32_ptr + src_s_offsets, mask=t_mask)
+    tl.store(scale_out_ptr + token_ids, scales, mask=t_mask)
 
 
 def kpool_build_ragged_layout(
