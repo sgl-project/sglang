@@ -8,5 +8,13 @@ select128 = get_kernel("attention.ssa2_select")
 compensate = get_kernel("attention.ssa2_compensate")
 combine = get_kernel("attention.ssa2_merge")
 sage_selected = get_kernel("attention.ssa2_sage")
+deco_selected = get_kernel("attention.ssa2_deco")
 
-__all__ = ["combine", "compensate", "reorder", "sage_selected", "select128"]
+__all__ = [
+    "combine",
+    "compensate",
+    "deco_selected",
+    "reorder",
+    "sage_selected",
+    "select128",
+]

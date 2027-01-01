@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 
 from sglang.kernels.ops.attention.ssa2 import (
@@ -12,6 +14,36 @@ from sglang.kernels.ops.attention.ssa2 import (
     sage_selected,
     select128,
 )
+from sglang.multimodal_gen import envs
+
+
+@lru_cache(maxsize=1)
+def _has_deco():
+    try:
+        import flashinfer.sparse_deco as sparse_deco
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("flashinfer", "flashinfer.sparse_deco"):
+            raise
+        return False
+    return callable(getattr(sparse_deco, "sparse_deco_attention", None))
+
+
+def _selected_kernel(name, sm):
+    if name == "sage":
+        return sage_selected
+    if name != "deco":
+        raise ValueError(f"Expected MAGI-2 SSA2 sage or deco, got {name!r}")
+    if sm not in ((10, 0), (10, 3), (12, 0)):
+        raise ValueError("MAGI-2 DECO needs SM100, SM103 or SM120. Use Sage on SM90.")
+    if not _has_deco():
+        raise ImportError(
+            "MAGI-2 DECO requires flashinfer.sparse_deco.sparse_deco_attention "
+            "(FlashInfer PR #11665). Install a compatible build or set "
+            "SGLANG_MAGI2_SSA2_BACKEND=sage."
+        )
+    from sglang.kernels.ops.attention.ssa2 import deco_selected
+
+    return deco_selected
 
 
 def _group_attention(q, k, v, sinks, out, n, keep, chosen, dense, main, aux):
@@ -54,7 +86,7 @@ def gqa_video_attention(
     dense,
     sinks: torch.Tensor,
 ) -> torch.Tensor:
-    """Ritz ordering, Q128/KV128 subblocks and focusEven with Sage."""
+    """Ritz ordering, Q128/KV128 subblocks and focusEven with Sage or DECO."""
     from sglang.srt.runtime_context import get_stream
 
     n, k64, _ = partition
@@ -62,7 +94,10 @@ def gqa_video_attention(
         raise ValueError("Invalid SSA2 video prefix or selection budget")
     keep = (k64 + 1) // 2
     with torch.cuda.device(q.device):
-        chosen = sage_selected
+        chosen = _selected_kernel(
+            envs.SGLANG_MAGI2_SSA2_BACKEND.strip().lower(),
+            torch.cuda.get_device_capability(q.device),
+        )
         main = torch.cuda.current_stream(q.device)
         aux = get_stream(f"ssa2_context_{q.device.index}")
         heads = q.shape[1]

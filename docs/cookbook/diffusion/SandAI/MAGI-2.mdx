@@ -322,6 +322,13 @@ Sage computes the selected video blocks. On H200 it uses Triton with
 INT8 QK and FP8 PV. On B200, B300 and RTX PRO 6000 Blackwell, install
 FlashInfer with the corresponding Sage block-sparse kernels.
 
+To opt into NVFP4 DECO on B200, B300 or RTX PRO 6000 Blackwell, install
+a build that provides [FlashInfer sparse DECO](https://github.com/flashinfer-ai/flashinfer/pull/11665)
+and set `SGLANG_MAGI2_SSA2_BACKEND=deco` before launch. Both optional
+DECO approximations stay off. The default is `sage` on all supported GPUs,
+including H200. An explicit DECO request requires a supported device and
+the FlashInfer API.
+
 Reference inputs, first-frame conditioning, rollout, `exact` and `lossless`
 use dense attention.
 

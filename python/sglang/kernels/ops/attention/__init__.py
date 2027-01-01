@@ -87,6 +87,7 @@ for _op, _target, _sms in (
     ("ssa2_compensate", "focus:compensate", _SSA2_DEVICES),
     ("ssa2_merge", "merge:combine", _SSA2_DEVICES),
     ("ssa2_sage", "sage:selected", _SSA2_DEVICES),
+    ("ssa2_deco", "deco:selected", _SSA2_BLACKWELL),
 ):
     register_op(
         f"attention.{_op}",

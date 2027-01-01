@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import math
+import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -433,6 +434,21 @@ class TestMagi2BaseSSA2(CustomTestCase):
         self.addCleanup(setattr, torch.backends.cuda.matmul, "allow_tf32", previous)
         torch.backends.cuda.matmul.allow_tf32 = False
 
+    def test_backend_contract(self):
+        from sglang.kernels.ops.attention.ssa2 import sage_selected
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
+            ssa2_gqa,
+        )
+
+        with mock.patch.object(ssa2_gqa, "_has_deco", return_value=False):
+            self.assertIs(ssa2_gqa._selected_kernel("sage", (10, 0)), sage_selected)
+            with self.assertRaisesRegex(ImportError, "11665"):
+                ssa2_gqa._selected_kernel("deco", (10, 0))
+            with self.assertRaisesRegex(ValueError, "SM90"):
+                ssa2_gqa._selected_kernel("deco", (9, 0))
+            with self.assertRaisesRegex(ValueError, "unknown"):
+                ssa2_gqa._selected_kernel("unknown", (10, 0))
+
     def test_ssa2_rejects_torch_compile(self):
         """Compiled attention must not silently replace requested SSA2 with dense."""
         from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
@@ -474,10 +490,26 @@ class TestMagi2BaseSSA2(CustomTestCase):
         self._check_attention([13, 17, 19], (4160, 17, 323), capture=True)
 
     def _check_attention(self, grid, expected_partition, *, capture):
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
+            ssa2_gqa,
+        )
+
+        backends = ["sage"]
+        if torch.cuda.get_device_capability() != (9, 0) and ssa2_gqa._has_deco():
+            backends.append("deco")
+        for backend in backends:
+            with (
+                self.subTest(backend=backend),
+                mock.patch.dict(os.environ, {"SGLANG_MAGI2_SSA2_BACKEND": backend}),
+            ):
+                self._check_backend(
+                    grid, expected_partition, capture=capture, backend=backend
+                )
+
+    def _check_backend(self, grid, expected_partition, *, capture, backend):
         from sglang.kernels.ops.attention.ssa2 import (
             compensate,
             reorder,
-            sage_selected,
             select128,
         )
         from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
@@ -605,7 +637,9 @@ class TestMagi2BaseSSA2(CustomTestCase):
             if capture:
                 self._check_replay(attend, q, k, v, valid, gen)
                 return
-            chosen_op = sage_selected
+            chosen_op = attention._selected_kernel(
+                backend, torch.cuda.get_device_capability()
+            )
             ys, ls = chosen_op(a, b, c, ids, n)
             torch.testing.assert_close(ys.float(), selected[0], atol=0.06, rtol=0.05)
             torch.testing.assert_close(ls, selected[1], atol=0.08, rtol=0.02)
