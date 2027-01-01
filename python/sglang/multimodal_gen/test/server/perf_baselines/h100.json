@@ -822,7 +822,7 @@
             "expected_median_denoise_ms": 184.09,
             "load_peak_vram_mb": 42026.0,
             "runtime_peak_vram_mb": 58727.0,
-            "warmup_peak_vram_mb": 43424.0,
+            "warmup_peak_vram_mb": 58727.0,
             "load_peak_allocated_mb": 41798.14,
             "runtime_peak_allocated_mb": 57890.06,
             "estimated_full_test_time_s": 60.0
@@ -2397,7 +2397,7 @@
             "expected_median_denoise_ms": 1580.0,
             "load_peak_vram_mb": 6440.0,
             "runtime_peak_vram_mb": 72914.0,
-            "warmup_peak_vram_mb": 26902.0,
+            "warmup_peak_vram_mb": 70169.0,
             "load_peak_allocated_mb": 6175.0,
             "runtime_peak_allocated_mb": 65866.14,
             "estimated_full_test_time_s": 340.0
