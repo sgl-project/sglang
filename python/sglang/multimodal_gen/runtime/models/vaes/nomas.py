@@ -272,11 +272,29 @@ class _HopperPagedFA3Plan:
     page_size: int
 
 
-def _can_use_hopper_fa3(device: torch.device) -> bool:
-    return (
-        device.type == "cuda"
-        and torch.version.hip is None
-        and current_arch().is_sm(9, 0)
+@lru_cache(maxsize=1)
+def _fa3_available() -> bool:
+    from sglang.kernels.ops.attention.flash_attention_v3 import (
+        _is_fa3_supported,
+        _load_fa3_kernels,
+    )
+
+    if not _is_fa3_supported():
+        return False
+    try:
+        _load_fa3_kernels()
+    except (ImportError, OSError) as exc:
+        logger.warning("Nomas VAE FA3 unavailable, using default attention: %s", exc)
+        return False
+    return True
+
+
+def _has_forward_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_pre_hooks
+        or module._forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
     )
 
 
@@ -368,10 +386,8 @@ def _residual_add_norm(
     x: torch.Tensor, delta: torch.Tensor, norm: RMSNorm
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute ``(res, norm(res))`` with ``res = x + delta``, fusing bit-exactly on SM90."""
-    if (
-        nomas_ops.can_fuse(x)
-        and current_arch().is_sm(9, 0)
-        and can_use_rmsnorm_4096_bitexact(x, norm.weight, norm.eps, delta)
+    if not _has_forward_hooks(norm) and can_use_rmsnorm_4096_bitexact(
+        x, norm.weight, norm.eps, delta
     ):
 
         def reference():
@@ -462,7 +478,9 @@ class GenAttention(nn.Module):
         return torch.cat((norm_t(t_part), norm_hw(hw_part)), dim=-1)
 
     def _prepare_qk(self, x, cos, sin, norm_t, norm_hw, dtype):
-        if nomas_ops.can_fuse(x):
+        if nomas_ops.can_fuse(x) and not (
+            _has_forward_hooks(norm_t) or _has_forward_hooks(norm_hw)
+        ):
             return self._prepare_qk_fused(x, cos, sin, norm_t, norm_hw, dtype)
         # CPU / autograd reference: FP32 QK norm, MRoPE, then the cast.
         normalized = self._split_norm(x.float(), norm_t, norm_hw)
@@ -649,25 +667,10 @@ class GenLayer(nn.Module):
         self.mlp = GenMLP(arch)
 
     def forward(
-        self,
-        x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        block_mask=None,
-        *,
-        paged_plan: _HopperPagedFA3Plan | None = None,
-        use_hopper_full_fa3: bool = False,
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, block_mask=None
     ) -> torch.Tensor:
-        attn_out = self.attn(
-            self.input_norm(x),
-            cos,
-            sin,
-            block_mask,
-            paged_plan=paged_plan,
-            use_hopper_full_fa3=use_hopper_full_fa3,
-        )
-        x, mlp_in = _residual_add_norm(x, attn_out, self.post_attn_norm)
-        return x + self.mlp(mlp_in)
+        x = x + self.attn(self.input_norm(x), cos, sin, block_mask)
+        return x + self.mlp(self.post_attn_norm(x))
 
 
 class PixelHead(nn.Module):
@@ -732,13 +735,20 @@ class DCAEVPixelUMMDecoder(nn.Module):
         )
         batch, _, frames, height, width = latent.shape
         grid = (frames, height * LATENT_TOKEN_GRID, width * LATENT_TOKEN_GRID)
+        fuse_layers = (
+            bool(self.layers)
+            and nomas_ops.can_fuse(latent)
+            and current_arch().is_sm(9, 0)
+            and not any(_has_forward_hooks(layer) for layer in self.layers)
+        )
         hopper_fa3_allowed = (
-            self._fast_path_gate is not None
+            fuse_layers
+            and self._fast_path_gate is not None
             and self._fast_path_gate.enabled
             and batch == 1
             and dtype == torch.bfloat16
             and self.arch.head_dim == 128
-            and _can_use_hopper_fa3(latent.device)
+            and _fa3_available()
         )
         with context:
             tokens = self.embed(patchify(xt.to(dtype))) + self._condition_tokens(
@@ -769,7 +779,7 @@ class DCAEVPixelUMMDecoder(nn.Module):
             elif hopper_fa3_allowed:
                 use_hopper_full_fa3 = True
 
-            if self.layers:
+            if fuse_layers:
                 normed = self.layers[0].input_norm(tokens)
                 last = len(self.layers) - 1
                 for idx, layer in enumerate(self.layers):
@@ -797,6 +807,8 @@ class DCAEVPixelUMMDecoder(nn.Module):
                     del mlp_out
                 tokens = normed
             else:
+                for layer in self.layers:
+                    tokens = layer(tokens, cos, sin, block_mask)
                 tokens = self.final_norm(tokens)
             if inverse is not None:
                 tokens = tokens[:, inverse]
