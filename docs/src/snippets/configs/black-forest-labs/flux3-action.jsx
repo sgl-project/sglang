@@ -6,7 +6,6 @@ export const config = {
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
     { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
-  groupHardware: false,
   runModes: () => ["python"],
   showPlaygroundLink: false,
   matchDims: [],

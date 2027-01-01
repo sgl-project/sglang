@@ -49,6 +49,7 @@ from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.layout.fused_draft import (
     FusedDraftPlacement,
 )
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -458,6 +459,323 @@ class TestIterationIds(CustomTestCase):
             derived.read_table().ids.shape[1],
         )
         self.assertTrue(torch.equal(derived.read_table().ids, reference))
+
+    def test_flashmla_out_graph_preserves_full_replay_width(self):
+        from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
+
+        class ReplayBuffers:
+            _apply_decode_target_verify_metadata = (
+                FlashMLABackend._apply_decode_target_verify_metadata
+            )
+            _draft_step_tokens = FlashMLABackend._draft_step_tokens
+
+        std = ReplayBuffers()
+        std.num_draft_tokens = 2
+        std.page_size = 64
+        std.num_q_heads = 4
+        std.is_fp8_kvcache = False
+        std.speculative_step_id = None
+        std.cuda_graph_kv_indices = torch.zeros((2, 8), dtype=torch.int32)
+        std.cuda_graph_mla_metadata = torch.zeros((4,), dtype=torch.int32)
+        std.cuda_graph_mla_metadata_view = None
+        std.cuda_graph_num_splits = torch.zeros((3,), dtype=torch.int32)
+        std.cuda_graph_num_splits_view = None
+        std.runner_ids = SimpleNamespace(
+            reads_are_translated=True,
+            copy_page_table=lambda plan, out: out.copy_(plan),
+        )
+        std._call_get_mla_metadata = lambda *a, **kw: (
+            torch.ones((2,), dtype=torch.int32),
+            torch.ones((2,), dtype=torch.int32),
+        )
+        table = torch.arange(8, dtype=torch.int32).view(1, 8)
+        replay = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            iteration_ids=table,
+            batch_size=1,
+            req_pool_indices=torch.tensor([0], dtype=torch.int32),
+            seq_lens=torch.tensor([256], dtype=torch.int32),
+            seq_lens_cpu=None,
+        )
+        FlashMLABackend.init_forward_metadata_out_graph(std, replay, in_capture=False)
+        self.assertTrue(
+            torch.equal(FlashMLABackend.physical_rows(std, replay).ids, table)
+        )
+
+    @staticmethod
+    def _swa_pool(mapping):
+        pool = SWAKVPool(
+            size=mapping.numel(),
+            size_swa=256,
+            page_size=1,
+            dtype=torch.float16,
+            head_num=1,
+            head_dim=16,
+            swa_attention_layer_ids=[1],
+            full_attention_layer_ids=[0],
+            device=_DEV,
+        )
+        pool.register_mapping(mapping)
+        return pool
+
+    def test_draft_step_swa_stores_are_contiguous_for_packed_and_table_consumers(self):
+        """Both eager backends borrow the selected draft column as contiguous SWA stores."""
+        from sglang.srt.layers.attention.flashinfer_backend import (
+            DecodeMetadata,
+            FlashInferAttnBackend,
+            WrapperDispatch,
+        )
+        from sglang.srt.layers.attention.trtllm_mha_backend import (
+            TRTLLMHAAttnBackend,
+            TRTLLMMHAMetadata,
+        )
+        from sglang.srt.speculative.eagle_utils import draft_step_writes
+
+        mapping = torch.arange(32)
+        mapping[10:18] = torch.arange(4, 12)
+        pool = self._swa_pool(mapping)
+        runner = RunnerIds(
+            req_to_token=self.req_to_token,
+            token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
+            token_to_kv_pool=pool,
+            page_size=1,
+            device=_DEV,
+        )
+        full_window = torch.arange(10, 18, dtype=torch.int64)
+        plan = runner.plan(
+            req_pool_indices=torch.tensor([0, 1], dtype=torch.int32),
+            seq_lens=torch.tensor([5, 6], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([5, 6], dtype=torch.int32),
+            write_virtual=full_window,
+        )
+        # Two requests share a four-column verify window. Each step selects one column.
+        batch = SimpleNamespace(batch_size=2)
+        plan.bind(batch, runner, cols=slice(0, 3))
+        ids = torch.arange(1, 5, dtype=torch.int32)
+        window = SimpleNamespace(
+            _paged_kv_indices_buf=ids,
+            _paged_kv_indptr_buf=torch.tensor([0, 2, 4], dtype=torch.int32),
+        )
+
+        class PackedRows:
+            dispatch_reason = WrapperDispatch.SLIDING_WINDOW
+            physical_rows = FlashInferAttnBackend.physical_rows
+
+        class PageRows:
+            page_size = 1
+            physical_rows = TRTLLMHAAttnBackend.physical_rows
+
+        flashinfer, trt = PackedRows(), PageRows()
+
+        for step, expected in enumerate(([4, 8], [5, 9])):
+            with draft_step_writes(batch, step, topk=1, num_steps=3, enabled=True):
+                stores = runner.write_ids(batch, _SWA)
+                self.assertEqual(stores.tolist(), expected)
+                self.assertEqual(stores.stride(), (1,))
+                flashinfer.forward_metadata = DecodeMetadata(
+                    [window, None], swa_out_cache_loc=stores
+                )
+                trt.forward_metadata = TRTLLMMHAMetadata(
+                    swa_page_table=ids.view(2, 2), swa_out_cache_loc=stores
+                )
+                for backend in (flashinfer, trt):
+                    rows = plan.prepared_rows(batch, backend, sub_pool=_SWA)
+                    self.assertIs(rows.stores, stores)
+
+        # A single request can also select a strided slice across draft branches.
+        plan1 = runner.plan(
+            req_pool_indices=torch.tensor([0], dtype=torch.int32),
+            seq_lens=torch.tensor([5], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([5], dtype=torch.int32),
+            write_virtual=torch.arange(10, 16, dtype=torch.int64),
+        )
+        swa_step_bs1 = plan1.write_ids(runner, kind=_SWA, cols=slice(0, None, 3))
+        self.assertTrue(swa_step_bs1.is_contiguous())
+        self.assertEqual(swa_step_bs1.tolist(), [4, 7])
+
+    def test_dp_padded_draft_extend_replans_swa_write_destinations_and_preserves_controls(
+        self,
+    ):
+        """Replan eager SWA stores after DP padding while preserving other paths."""
+        from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+        from sglang.srt.speculative import eagle_worker_common as common
+
+        # Distinct non-trivial FULL -> SWA mapping so destination values are checked.
+        lut = torch.zeros(128, dtype=torch.int64)
+        lut[1:65] = torch.arange(201, 265, dtype=torch.int64)
+        pool = self._swa_pool(lut)
+
+        req_to_token = torch.zeros((16, 16), dtype=torch.int32)
+        for live_bs, padded_bs, wrapped in (
+            (11, 12, False),
+            (1, 2, False),
+            (1, 2, True),
+        ):
+            with self.subTest(live_bs=live_bs, padded_bs=padded_bs, wrapped=wrapped):
+                live_tokens = live_bs * 4
+                padded_tokens = padded_bs * 4
+                full_slots = torch.arange(1, 1 + live_tokens, dtype=torch.int64)
+                expected_live_swa = lut[full_slots]
+
+                runner_ids = RunnerIds(
+                    req_to_token=req_to_token,
+                    token_to_kv_pool_allocator=SimpleNamespace(
+                        hands_out_virtual_ids=False
+                    ),
+                    token_to_kv_pool=pool,
+                    page_size=1,
+                    device=_DEV,
+                )
+                plan = runner_ids.plan(
+                    req_pool_indices=torch.arange(live_bs, dtype=torch.int32),
+                    seq_lens=torch.full((live_bs,), 8, dtype=torch.int32),
+                    seq_lens_cpu=torch.full((live_bs,), 8, dtype=torch.int32),
+                    write_virtual=full_slots,
+                )
+                fb = ForwardBatch(
+                    forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+                    batch_size=live_bs,
+                    input_ids=torch.arange(live_tokens, dtype=torch.int64),
+                    req_pool_indices=torch.arange(live_bs, dtype=torch.int64),
+                    seq_lens=torch.full((live_bs,), 8, dtype=torch.int64),
+                    out_cache_loc=full_slots.clone(),
+                    seq_lens_sum=8 * live_bs,
+                    iteration_ids=plan,
+                )
+                backend = SimpleNamespace(
+                    use_sliding_window_kv_pool=True, plan_calls=0, stores=None
+                )
+
+                def init_meta(batch_arg, _backend=backend, _rids=runner_ids):
+                    _backend.plan_calls += 1
+                    _backend.stores = _rids.write_ids(batch_arg, _SWA)
+
+                backend.init_forward_metadata = init_meta
+                active = backend
+                if wrapped:
+                    active = SimpleNamespace(
+                        init_forward_metadata=init_meta, resolve=lambda mode: backend
+                    )
+                sched_batch = SimpleNamespace(
+                    seq_lens=fb.seq_lens,
+                    seq_lens_cpu=None,
+                    forward_mode=fb.forward_mode,
+                    model_config=SimpleNamespace(vocab_size=32),
+                )
+                runner = SimpleNamespace(
+                    attn_backend=active,
+                    spec_algorithm=SimpleNamespace(is_standalone=lambda: False),
+                )
+                with (
+                    patch.object(common.ForwardBatch, "init_new", return_value=fb),
+                    patch.object(common, "maybe_detect_oob"),
+                    patch.object(common, "is_npu", return_value=False),
+                ):
+                    common.prepare_for_draft_extend(
+                        SimpleNamespace(num_front_tokens=0),
+                        sched_batch,
+                        fb.input_ids,
+                        4,
+                        runner,
+                        None,
+                        return_hidden_states_before_norm=False,
+                    )
+
+                self.assertEqual(backend.plan_calls, 1)
+                self.assertFalse(fb.needs_forward_metadata_init())
+                self.assertTrue(fb.forward_metadata_replan_equivalent)
+                self.assertEqual(backend.stores.tolist(), expected_live_swa.tolist())
+
+                # Simulate DP MAX_LEN padding (e.g. 11->12 / 44->48 or 1->2 / 4->8).
+                fb.batch_size = padded_bs
+                fb.input_ids = torch.nn.functional.pad(
+                    fb.input_ids, (0, padded_tokens - live_tokens)
+                )
+                fb.out_cache_loc = torch.nn.functional.pad(
+                    fb.out_cache_loc, (0, padded_tokens - live_tokens)
+                )
+                self.assertTrue(fb.needs_forward_metadata_init())
+                active.init_forward_metadata(fb)
+                self.assertEqual(backend.plan_calls, 2)
+                self.assertEqual(int(backend.stores.shape[0]), padded_tokens)
+                self.assertEqual(
+                    backend.stores[:live_tokens].tolist(),
+                    expected_live_swa.tolist(),
+                )
+                self.assertEqual(
+                    backend.stores[live_tokens:].tolist(),
+                    [0] * (padded_tokens - live_tokens),
+                )
+                # Verify physical write slice passes PhysicalRows validation.
+                rows = PhysicalRows.table(
+                    torch.zeros((padded_bs, 16), dtype=torch.int32),
+                    page_size=1,
+                    stores=backend.stores,
+                )
+                self.assertIs(rows.stores, backend.stores)
+
+        # Controls: non-SWA (DSA / full attention), NPU, and graph replay.
+        for control in ("non_swa_dsa", "npu", "graph_replay"):
+            with self.subTest(control=control):
+                fb = ForwardBatch(
+                    forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+                    batch_size=1,
+                    input_ids=torch.arange(4, dtype=torch.int64),
+                    req_pool_indices=torch.zeros(1, dtype=torch.int64),
+                    seq_lens=torch.tensor([8], dtype=torch.int64),
+                    out_cache_loc=torch.arange(1, 5, dtype=torch.int64),
+                    seq_lens_sum=8,
+                )
+                backend = SimpleNamespace(
+                    use_sliding_window_kv_pool=(control != "non_swa_dsa"),
+                    plan_calls=0,
+                )
+                backend.init_forward_metadata = lambda _b, _be=backend: setattr(
+                    _be, "plan_calls", _be.plan_calls + 1
+                )
+                sched_batch = SimpleNamespace(
+                    seq_lens=fb.seq_lens,
+                    seq_lens_cpu=None,
+                    forward_mode=fb.forward_mode,
+                    model_config=SimpleNamespace(vocab_size=32),
+                )
+                runner = SimpleNamespace(
+                    attn_backend=backend,
+                    spec_algorithm=SimpleNamespace(is_standalone=lambda: False),
+                )
+                cg_runner = (
+                    SimpleNamespace(can_run_graph=lambda _b: True)
+                    if control == "graph_replay"
+                    else None
+                )
+                with (
+                    patch.object(common.ForwardBatch, "init_new", return_value=fb),
+                    patch.object(common, "maybe_detect_oob"),
+                    patch.object(common, "is_npu", return_value=(control == "npu")),
+                ):
+                    common.prepare_for_draft_extend(
+                        SimpleNamespace(num_front_tokens=0),
+                        sched_batch,
+                        fb.input_ids,
+                        4,
+                        runner,
+                        cg_runner,
+                        return_hidden_states_before_norm=False,
+                    )
+                if control == "non_swa_dsa":
+                    self.assertEqual(backend.plan_calls, 1)
+                    self.assertFalse(fb.forward_metadata_replan_equivalent)
+                    fb.batch_size = 2
+                    fb.input_ids = torch.zeros(8, dtype=torch.int64)
+                    self.assertFalse(fb.needs_forward_metadata_init())
+                elif control == "npu":
+                    self.assertEqual(backend.plan_calls, 1)
+                    self.assertFalse(fb.forward_metadata_ready)
+                    self.assertTrue(fb.needs_forward_metadata_init())
+                else:
+                    self.assertEqual(backend.plan_calls, 0)
+                    self.assertFalse(fb.forward_metadata_ready)
 
 
 if __name__ == "__main__":

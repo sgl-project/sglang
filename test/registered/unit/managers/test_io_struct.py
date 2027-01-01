@@ -153,10 +153,14 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 "ClearHiCacheReqInput",
                 "DetachHiCacheStorageReqInput",
                 "AttachHiCacheStorageReqInput",
+                "HealthCheckReq",
             },
         )
+        # Answered by a peer listener; never reaches the Python scheduler.
+        rust_only = {"HealthCheckReq"}
         for name, body in messages:
-            self._assert_lockstep(getattr(io_struct, name), self._rust_fields(body))
+            if name not in rust_only:
+                self._assert_lockstep(getattr(io_struct, name), self._rust_fields(body))
 
     def _make_mm_inputs(self, device="cpu"):
         return MultimodalProcessorOutput(
@@ -390,10 +394,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 recv_from_tokenizer=None,
                 recv_skipper=None,
                 input_blocker=None,
-                mm_receiver=None,
-                model_config=SimpleNamespace(is_multimodal=True),
                 max_recv_per_poll=-1,
-                request_retirer=None,
                 get_last_batch=lambda: None,
                 rust_server_mode=False,
             )
@@ -401,10 +402,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 recv_from_tokenizer=None,
                 recv_skipper=None,
                 input_blocker=None,
-                mm_receiver=None,
-                model_config=SimpleNamespace(is_multimodal=True),
                 max_recv_per_poll=-1,
-                request_retirer=None,
                 get_last_batch=lambda: None,
                 rust_server_mode=True,
             )

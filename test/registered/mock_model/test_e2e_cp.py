@@ -1,20 +1,34 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import unittest
 
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.mock_model.utils import run_mock_model_bench_server_traffic
+from sglang.test.mock_model.utils import (
+    MOCK_MODEL_PATH,
+    mock_model_server_args,
+    mock_model_server_env,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=46, stage="extra-a", runner_config="2-gpu-large")
 
 
 class TestE2EContextParallel(CustomTestCase):
-    def test_cp_prefill_then_decode_no_canary_violation(self) -> None:
-        # CP prefill enters the transformer body directly, while decode calls
-        # the outer model.forward. Both need exactly one canary bracket.
-        run_mock_model_bench_server_traffic(
-            extra_server_args=[
+    def test_cp_prefill_refuses_kv_canary_at_startup(self) -> None:
+        # Prefill context parallelism partitions attention rows across CP ranks
+        # and is intentionally refused by the static KV-canary startup gate.
+        cmd = [
+            sys.executable,
+            "-m",
+            "sglang.launch_server",
+            "--model-path",
+            MOCK_MODEL_PATH,
+            "--port",
+            "0",
+            *mock_model_server_args(
                 "--tp",
                 "2",
                 "--attn-cp-size",
@@ -36,10 +50,20 @@ class TestE2EContextParallel(CustomTestCase):
                 "256",
                 "--cuda-graph-max-bs-decode",
                 "4",
-            ],
-            num_prompts=4,
-            random_input_len=32,
-            random_output_len=8,
+            ),
+        ]
+        proc = subprocess.run(
+            cmd,
+            env={**os.environ, **mock_model_server_env()},
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        output = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, output)
+        self.assertIn(
+            "prefill context parallelism partitions the attention rows", output
         )
 
 
