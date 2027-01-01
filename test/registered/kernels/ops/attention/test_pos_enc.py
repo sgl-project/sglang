@@ -338,6 +338,7 @@ def test_correctness(
     with torch.cuda.stream(stream_jit):
         # Test if rotary_embedding runs on stream_jit
         triton_burn(100.0, grid=(1024,))
+        query_jit.record_stream(stream_jit)
         query_jit = query_jit + r_jit
         query_jit_out, key_jit_out = rotary_embedding(
             positions=pos_ids,
@@ -350,6 +351,7 @@ def test_correctness(
 
     with torch.cuda.stream(stream_kernel):
         triton_burn(100.0, grid=(1024,))
+        query_torch.record_stream(stream_kernel)
         query_torch = query_torch + r_torch
         query_torch_out, key_torch_out = torch_rotary_emb.forward_native(
             positions=pos_ids, query=query_torch, key=key_torch
