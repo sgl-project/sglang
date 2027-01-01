@@ -57,15 +57,20 @@ def l2norm_fwd_kernel(
     y,
     eps,
     T,
+    stride_t,
+    stride_h,
+    H: tl.constexpr,
     D: tl.constexpr,
     BT: tl.constexpr,
     BD: tl.constexpr,
 ):
+    """Row i of the T rows is head i % H of token i // H."""
     i_t = tl.program_id(0).to(tl.int64)
     o_t = i_t * BT + tl.arange(0, BT)
     o_d = tl.arange(0, BD)
     m_x = (o_t[:, None] < T) & (o_d[None, :] < D)
-    p_x = x + o_t[:, None] * D + o_d[None, :]
+    o_x = o_t // H * stride_t + o_t % H * stride_h
+    p_x = x + o_x[:, None] + o_d[None, :]
     p_y = y + o_t[:, None] * D + o_d[None, :]
     b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
     b_var = tl.sum(b_x * b_x, axis=1)
@@ -77,14 +82,24 @@ def l2norm_fwd(
     x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.dtype] = None
 ):
     x_shape_og = x.shape
-    x = x.view(-1, x.shape[-1])
-    # allocate output
-    if output_dtype is None:
-        y = torch.empty_like(x)
+    D = x.shape[-1]
+    # A [1, T, H, D] view with contiguous rows, such as one part of a packed QKV
+    # row, is read in place; other strided inputs must be made contiguous first.
+    if (
+        x.ndim == 4
+        and x.shape[0] == 1
+        and D <= 512
+        and x.stride(-1) == 1
+        and not x.is_contiguous()
+    ):
+        H, stride_t, stride_h = x.shape[2], x.stride(1), x.stride(2)
+        T = x.shape[1] * H
     else:
-        y = torch.empty_like(x, dtype=output_dtype)
-    assert y.stride(-1) == 1
-    T, D = x.shape[0], x.shape[-1]
+        x = x.view(-1, D)
+        H, stride_t, stride_h = 1, D, 0
+        T = x.shape[0]
+    # allocate output
+    y = torch.empty((T, D), dtype=output_dtype or x.dtype, device=x.device)
     # rstd = torch.empty((T,), dtype=torch.float32, device=x.device)
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
@@ -102,6 +117,9 @@ def l2norm_fwd(
             y,
             eps,
             T=T,
+            stride_t=stride_t,
+            stride_h=stride_h,
+            H=H,
             D=D,
             BD=BD,
             BT=16,

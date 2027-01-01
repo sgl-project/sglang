@@ -9,6 +9,7 @@ from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.op import safe_exp
 from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
+    gfx1250_kernels,
     is_tf32_supported,
 )
 from sglang.kernels.ops.attention.fla.wy_fast import recompute_w_u_fwd
@@ -373,6 +374,34 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     )
 
 
+def _solve_gfx1250(
+    *,
+    k: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    cu_seqlens: torch.LongTensor | None,
+    chunk_indices: torch.LongTensor | None,
+    chunk_size: int,
+) -> torch.Tensor | None:
+    """The solved A from the gfx1250 kernel, None where the Triton kernel has to run. Rows
+    past the last sequence stay unwritten; recompute_w_u does not read them."""
+    gluon = gfx1250_kernels("chunk_fwd_gfx1250")
+    if gluon is None or not gluon.supports(
+        k=k, g=g, beta=beta, cu_seqlens=cu_seqlens, chunk_size=chunk_size
+    ):
+        return None
+    A = k.new_empty(1, k.shape[1], beta.shape[-1], chunk_size)
+    gluon.launch(
+        k=k,
+        g=g,
+        beta=beta,
+        A=A,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+    )
+    return A
+
+
 def chunk_gated_delta_rule_fwd_intra(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -424,25 +453,34 @@ def chunk_gated_delta_rule_fwd_intra(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     # Step 1: fused kkt + solve_tril
-    A = torch.zeros(B, T, H, BT, device=k.device, dtype=k.dtype)
-    head_major = is_gfx115_supported()
-    chunk_gated_delta_rule_fwd_kkt_solve_kernel[
-        (B * H, NT) if head_major else (NT, B * H)
-    ](
-        HEAD_MAJOR=head_major,
+    A = _solve_gfx1250(
         k=k,
         g=g,
         beta=beta,
-        A=A,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
-        T=T,
-        H=H,
-        Hg=Hg,
-        K=K,
-        BT=BT,
-        BC=BC,
+        chunk_size=BT,
     )
+    if A is None:
+        A = torch.zeros(B, T, H, BT, device=k.device, dtype=k.dtype)
+        head_major = is_gfx115_supported()
+        chunk_gated_delta_rule_fwd_kkt_solve_kernel[
+            (B * H, NT) if head_major else (NT, B * H)
+        ](
+            HEAD_MAJOR=head_major,
+            k=k,
+            g=g,
+            beta=beta,
+            A=A,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            T=T,
+            H=H,
+            Hg=Hg,
+            K=K,
+            BT=BT,
+            BC=BC,
+        )
 
     # Step 2: recompute_w_u
     w, u = recompute_w_u_fwd(

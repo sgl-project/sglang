@@ -10,9 +10,17 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.op import exp, safe_exp
-from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_hopper
+from sglang.kernels.ops.attention.fla.utils import (
+    check_shared_mem,
+    gfx1250_kernels,
+    is_nvidia_hopper,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_gfx95_supported, is_gfx115_supported
+from sglang.srt.utils import (
+    is_gfx95_supported,
+    is_gfx115_supported,
+    is_gfx1250_supported,
+)
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
@@ -175,6 +183,11 @@ def chunk_fwd_kernel_o_grouped_three_head(
     )
     T = eos - bos
 
+    # A captured prefill graph pads the chunk table past the sequence, as in
+    # chunk_fwd_kernel_o.
+    if i_t * BT >= T:
+        return
+
     # This kernel is dispatched only for Hg=16, H=48, and K=V=128 (BK and BV divide 128).
     q += (bos * 16 + i_hg) * 128
     k += (bos * 16 + i_hg) * 128
@@ -235,7 +248,7 @@ def _use_grouped_three_head(
     total_chunks: int,
 ) -> bool:
     return (
-        is_gfx115_supported()
+        (is_gfx115_supported() or is_gfx1250_supported())
         and chunk_size == 64
         and cu_seqlens is not None
         and g is not None
@@ -296,8 +309,24 @@ def chunk_fwd_o(
     use_grouped = output_indices is None and _use_grouped_three_head(
         q, k, v, h, g, cu_seqlens, chunk_size, NT
     )
-    if use_grouped:
-        chunk_fwd_kernel_o_grouped_three_head[(2, 16, NT)](
+    gluon = gfx1250_kernels("chunk_o_gfx1250") if use_grouped else None
+    if gluon is not None:
+        gluon.launch(
+            q=q,
+            k=k,
+            v=v,
+            h=h,
+            g=g,
+            o=o,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            scale=scale,
+            chunk_size=chunk_size,
+        )
+    elif use_grouped:
+        # (value columns a program, warps, stages)
+        bv, warps, stages = (128, 8, 2) if is_gfx1250_supported() else (64, 4, 1)
+        chunk_fwd_kernel_o_grouped_three_head[(triton.cdiv(V, bv), 16, NT)](
             q,
             k,
             v,
@@ -310,9 +339,9 @@ def chunk_fwd_o(
             T=T,
             BT=BT,
             BK=64,
-            BV=64,
-            num_warps=4,
-            num_stages=1,
+            BV=bv,
+            num_warps=warps,
+            num_stages=stages,
         )
     else:
 

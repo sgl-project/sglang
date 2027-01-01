@@ -17,6 +17,7 @@ from einops import rearrange
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -137,13 +138,18 @@ def _layer_norm_fwd_1pass_kernel(
     S=None,
     QUANT: tl.constexpr = False,
     STORE_STATS: tl.constexpr = True,
+    # > 0: a block holds QUANT_ROWS rows (one token) padded to ROWS_PER_BLOCK.
+    QUANT_ROWS: tl.constexpr = 0,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
 
     # Map the program id to the starting row of X and Y it should compute.
     # int64: rows * stride overflows int32.
-    row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
+    if QUANT_ROWS > 0:
+        row_start = tl.program_id(0).to(tl.int64) * QUANT_ROWS
+    else:
+        row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
     group = tl.program_id(1)
 
     # Create 2D tile: [ROWS_PER_BLOCK, BLOCK_N]
@@ -159,7 +165,11 @@ def _layer_norm_fwd_1pass_kernel(
     Y_base = Y + rows[:, None] * stride_y_row + col_offsets
 
     # Create mask for valid rows and columns
-    row_mask = rows[:, None] < M
+    if QUANT_ROWS > 0:
+        row_ok = (rows < M) & (tl.arange(0, ROWS_PER_BLOCK) < QUANT_ROWS)
+    else:
+        row_ok = rows < M
+    row_mask = row_ok[:, None]
     col_mask = cols[None, :] < N
     mask = row_mask & col_mask
 
@@ -185,7 +195,7 @@ def _layer_norm_fwd_1pass_kernel(
         mean = tl.sum(x, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
         if STORE_STATS:
             mean_offsets = group * M + rows
-            mean_mask = rows < M
+            mean_mask = row_ok
             tl.store(Mean + mean_offsets, mean, mask=mean_mask)
         # Broadcast mean back to 2D for subtraction
         xbar = tl.where(mask, x - mean[:, None], 0.0)
@@ -199,7 +209,7 @@ def _layer_norm_fwd_1pass_kernel(
 
     if STORE_STATS:
         rstd_offsets = group * M + rows
-        rstd_mask = rows < M
+        rstd_mask = row_ok
         tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
 
     # Load weights and biases (broadcast across rows)
@@ -301,6 +311,32 @@ def _layer_norm_fwd(
     if bias is not None:
         assert bias.stride(-1) == 1
         assert bias.shape == (N,)
+    gluon = gfx1250_kernels("layernorm_gated_gfx1250") if quant_heads else None
+    if gluon is not None and gluon.supports(
+        x=x,
+        weight=weight,
+        z=z,
+        heads=quant_heads,
+        has_bias=bias is not None,
+        is_rms_norm=is_rms_norm,
+        norm_before_gate=norm_before_gate,
+        activation=activation,
+    ):
+        assert ngroups == 1 and M % quant_heads == 0
+        tokens = M // quant_heads
+        q = x.new_empty(tokens, quant_heads * N, dtype=torch.float8_e4m3fn)
+        s = x.new_empty(tokens, 1, dtype=torch.float32)
+        gluon.launch(
+            x=x,
+            z=z,
+            weight=weight,
+            eps=eps,
+            heads=quant_heads,
+            activation=activation,
+            q=q,
+            s=s,
+        )
+        return (q, s), None, None
     # allocate output
     if out is not None:
         assert out.shape == x.shape
@@ -342,8 +378,13 @@ def _layer_norm_fwd(
         )
         s = torch.empty((M // quant_heads, 1), dtype=torch.float32, device=x.device)
         quant = {"Q": q, "S": s, "QUANT": True}
+        if quant_heads & (quant_heads - 1):
+            rows_per_block = next_power_of_2(quant_heads)
+            # 4 warps per token block measured fastest on MI455X (2/8/16 slower).
+            num_warps = 4
+            quant["QUANT_ROWS"] = quant_heads
     # Update grid to use rows_per_block
-    grid = (cdiv(M, rows_per_block), ngroups)
+    grid = (cdiv(M, quant_heads or rows_per_block), ngroups)
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
     # Workaround for PyTorch <= 2.12: torch.xpu.device is not Dynamo-compatible
     # in that release — it creates a DynamoConfigPatchProxy that

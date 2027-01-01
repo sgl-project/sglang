@@ -3,18 +3,21 @@
 
 import contextlib
 import functools
+import importlib
 import inspect
 import logging
 import os
 import sys
 from enum import Enum
 from functools import lru_cache
+from types import ModuleType
 from typing import Any, Callable, Dict, Literal, Optional, Tuple
 
 import torch
 import triton
 from packaging import version
 
+from sglang.srt.utils import is_gfx1250_supported
 from sglang.srt.utils.common import torch_release
 
 logger = logging.getLogger(__name__)
@@ -200,6 +203,18 @@ def input_guard(
 
 
 contiguous = input_guard
+
+
+@lru_cache(maxsize=None)
+def gfx1250_kernels(module: str, group: str = "attention.fla") -> Optional[ModuleType]:
+    """The Gluon kernels in ``ops.<group>.<module>``, or None where the caller keeps its
+    Triton kernel: another GPU, or a Triton without the Gluon ops they need."""
+    if not is_gfx1250_supported():
+        return None
+    try:
+        return importlib.import_module(f"sglang.kernels.ops.{group}.{module}")
+    except ImportError:  # Triton without Gluon's gfx1250 (cdna5) ops
+        return None
 
 
 def has_packed_slots(state: torch.Tensor) -> bool:
