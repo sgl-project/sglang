@@ -59,32 +59,31 @@ class CohereCommand4Detector(BaseFormatDetector):
         if idx == -1:
             return StreamingParseResult(normal_text=text)
         normal_text = text[:idx]
-        body_start = idx + len(self.bot_token)
-        eot_idx = text.find(self.eot_token, body_start)
-        body = text[body_start:eot_idx] if eot_idx != -1 else text[body_start:]
+        actions = []
+        while idx != -1:
+            body_start = idx + len(self.bot_token)
+            eot_idx = text.find(self.eot_token, body_start)
+            if eot_idx == -1:
+                eot_idx = len(text)
+            actions.extend(self._parse_actions(text[body_start:eot_idx]))
+            idx = text.find(self.bot_token, eot_idx + len(self.eot_token))
 
-        # body should be ``[ {...}, {...} ]`` (with arbitrary whitespace).
-        # Prefer the full-text JSON parser when the block is complete; fall
-        # back to ``_partial_json_loads`` to be forgiving when generation was
-        # truncated before ``<|END_ACTION|>``.
-        arr = None
+        return StreamingParseResult(
+            normal_text=normal_text,
+            calls=self.parse_base_json(actions, tools),
+        )
+
+    def _parse_actions(self, body: str) -> List[dict]:
         try:
             arr = loads_json(body)
         except json.JSONDecodeError:
+            # Generation can stop before the closing action marker.
             try:
                 arr, _ = _partial_json_loads(body, Allow.ALL)
             except (MalformedJSON, json.JSONDecodeError, ValueError) as e:
-                logger.warning(
-                    f"Cohere tool-call body did not parse as JSON: {e}; "
-                    "returning surrounding text as normal output."
-                )
-                return StreamingParseResult(normal_text=normal_text)
-
-        normalized = self._normalize_calls(arr)
-        return StreamingParseResult(
-            normal_text=normal_text,
-            calls=self.parse_base_json(normalized, tools),
-        )
+                logger.warning("Skipping invalid Cohere tool-call block: %s", e)
+                return []
+        return self._normalize_calls(arr)
 
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
