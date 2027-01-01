@@ -1011,12 +1011,38 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if not self._is_breakable_backend or not is_cuda():
             return False
         from sglang.srt.layers.dp_attention import is_dp_attention_enabled
-        from sglang.srt.layers.moe.utils import get_moe_runner_backend
-
-        return (
-            get_moe_runner_backend().is_flashinfer_trtllm()
-            and not is_dp_attention_enabled()
+        from sglang.srt.layers.moe.flashinfer_trtllm_moe import has_trtllm_gen_routing
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.moe.topk import TopK
+        from sglang.srt.layers.moe.utils import (
+            RoutingMethodType,
+            get_moe_runner_backend,
         )
+        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+        if (
+            not get_moe_runner_backend().is_flashinfer_trtllm()
+            or is_dp_attention_enabled()
+        ):
+            return False
+        for layer, block in zip(
+            self.model_runner.moe_layers, self.model_runner.moe_fusions
+        ):
+            if (
+                isinstance(layer, FusedMoE)
+                and layer.routing_method_type == RoutingMethodType.DeepSeekV3
+                and isinstance(layer.quant_method, Fp8MoEMethod)
+                and layer.quant_method.block_quant
+                and not layer.quant_method.use_mxfp8
+                and block is not None
+                and any(
+                    isinstance(router, TopK)
+                    and (router.topk_config.num_expert_group or 0) > 1
+                    for router in block.modules()
+                )
+            ):
+                return has_trtllm_gen_routing()
+        return False
 
     def _capture_num_token_non_padded(self, num_tokens: int) -> Optional[torch.Tensor]:
         if not self.buffer_registry.has_slot("num_token_non_padded"):

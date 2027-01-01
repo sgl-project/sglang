@@ -27,6 +27,7 @@ from sglang.srt.layers.dp_attention import (
     deployment_attn_dp_size,
     is_allocation_symmetric,
 )
+from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.layers.moe.flashinfer_trtllm_moe import (
     has_trtllm_gen_routing,
     trtllm_fp8_block_scale_moe_out_wrapper,
@@ -1456,8 +1457,10 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
 
                 # FlashInfer routingCustom does not populate mPtrTopKPacked for
                 # single-group (n_group == 1) small-batch from-logits routing.
+                in_bcg = is_in_breakable_cuda_graph()
                 can_prune_bcg = (
-                    not quant_info.use_mxfp8
+                    (in_bcg or get_in_autotune_dummy_run())
+                    and not quant_info.use_mxfp8
                     and routing_method_type == RoutingMethodType.DeepSeekV3
                     and topk_config.num_expert_group is not None
                     and topk_config.num_expert_group > 1
@@ -1468,20 +1471,14 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                 if (
                     can_prune_bcg
                     and topk_output.num_token_non_padded is not None
-                    and is_in_breakable_cuda_graph()
+                    and in_bcg
                 ):
                     # Mask breakable-prefill bucket padding rows to -1 using
                     # FlashInfer's native router so GEMMs skip dummy tokens with
                     # exact parity and zero host sync.
                     _run_pruned_routed(topk_output.num_token_non_padded)
                 else:
-                    if can_prune_bcg:
-                        from sglang.srt.layers.dp_attention import (
-                            is_dp_attention_enabled,
-                        )
-                        from sglang.srt.layers.logits_processor import (
-                            get_in_autotune_dummy_run,
-                        )
+                    if can_prune_bcg and not in_bcg:
                         from sglang.srt.model_executor.cuda_graph_config import (
                             Backend,
                             Phase,
@@ -1490,13 +1487,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
 
                         # Breakable prefill graphs replay the routed kernel,
                         # whose AutoTuner key differs from the from-logits one.
-                        if (
-                            get_in_autotune_dummy_run()
-                            and check_cuda_graph_backend(
-                                Phase.PREFILL, Backend.BREAKABLE
-                            )
-                            and not is_dp_attention_enabled()
-                        ):
+                        if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
                             _run_pruned_routed(
                                 torch.full(
                                     (1,),
