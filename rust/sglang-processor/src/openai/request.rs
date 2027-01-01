@@ -112,7 +112,7 @@ pub(super) fn usage_flags(
     let default = settings.stream_response_default_include_usage;
     match options {
         Some(options) => (
-            options.include_usage.unwrap_or(false) || default,
+            options.include_usage.unwrap_or(default),
             options.continuous_usage_stats.unwrap_or(false),
         ),
         None => (default, false),
