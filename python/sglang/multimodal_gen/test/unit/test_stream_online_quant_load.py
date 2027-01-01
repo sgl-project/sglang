@@ -29,12 +29,14 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_conf
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
 from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     MixedPrecisionConfig,
-    PrecisionRule,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.modelslim import ModelSlimConfig
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
 from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
     NVFP4OnlineConfig,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.precision_rules import (
+    PrecisionRule,
 )
 from sglang.multimodal_gen.runtime.loader import fsdp_load, quantization
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
