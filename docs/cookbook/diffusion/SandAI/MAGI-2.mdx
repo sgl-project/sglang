@@ -343,6 +343,20 @@ In the picker, select **FP8 + Sol**, **10s · 720p** and **W8-S5**. Alternativel
 
 Set `"quality":"high"` and `"enable_cache_dit":true` on the request. Check for `MAGI-2 Sol attention active` in the worker log on a fresh server. Short inputs (under 65,536 valid tokens), video references and missing mask or LSE support can trigger dense fallback. A 10-second text-to-video clip at 540p and 12.5 fps is below that limit, so use Balanced for it. A two-second smoke test alone cannot confirm sparse execution.
 
+#### Experimental Sol-Attn2 on Blackwell
+
+On SM103 or SM120, skip the v1 patch above and set `"quality":"high"` on the request.
+
+```bash
+python -m pip install "git+https://github.com/NVlabs/Sana.git@03bd0029455e1295cd9055352c7ea67bc2adfb9d#subdirectory=techniques/sparse_backends"
+```
+
+```bash Replace --attention-backend fa in the B300 FP8 command
+--attention-backend sol_attn --attention-backend-config '{"version":2,"dense_steps":3}'
+```
+
+Check for `MAGI-2 Sol-Attn2 active` in the worker log. Short inputs and video references use dense attention by default.
+
 <a id="sol-mi355x" />
 
 ### Try Sol on 8× MI355X
