@@ -129,6 +129,33 @@ class TestSolarOpenParsers(CustomTestCase):
                     )
             self.assertEqual(self._parse(list(text)), expected)
 
+    def test_tool_opener_implicitly_ends_framed_answer(self):
+        """An answer without a terminator must not strip markers from arguments."""
+        for literal in ("<|end|>", "<|flush|>"):
+            arguments = {"city": f"literal {literal} tail"}
+            call = _call("a1b2c3d4e5", arguments)
+            for wire_calls in ("<|tool_calls|>" + call + "<|calls|>", call):
+                text = (
+                    "<|think|>Plan.<|end|><|begin|>assistant<|content|>Checking."
+                    + wire_calls
+                )
+                reasoning, normal = ReasoningParser("solar_open").parse_non_stream(text)
+                self.assertEqual(
+                    (reasoning, normal), ("Plan.", "Checking." + wire_calls)
+                )
+                normal, calls = FunctionCallParser(
+                    [TOOL], "solar_open"
+                ).parse_non_stream(normal)
+                self.assertEqual(normal, "Checking.")
+                self.assertEqual([json.loads(c.parameters) for c in calls], [arguments])
+                expected = ("Plan.", "Checking.", calls)
+                for index in range(len(text) + 1):
+                    with self.subTest(wire_calls=wire_calls, index=index):
+                        self.assertEqual(
+                            self._parse([text[:index], text[index:]]), expected
+                        )
+                self.assertEqual(self._parse(list(text)), expected)
+
     def test_answer_or_tool_header_implicitly_ends_reasoning(self):
         # The public Solar parser recognizes the next content or tool-call
         # header as a boundary even when the model omits <|end|>.

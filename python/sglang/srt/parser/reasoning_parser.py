@@ -2971,7 +2971,7 @@ class SolarOpenReasoningDetector(BaseReasoningFormatDetector):
                     marker for marker, _ in self.get_think_implicit_end_tokens()
                 )
             else:
-                markers.append(self._FLUSH)
+                markers.extend((self._FLUSH, *self._TOOLS))
             boundary = min(
                 (
                     (pos, marker)
@@ -2985,10 +2985,13 @@ class SolarOpenReasoningDetector(BaseReasoningFormatDetector):
                 destination.append(self._buffer[:end])
                 # Leave an implicit header for answer_header to consume, or
                 # pass through to the tool parser when it is a tool opener.
-                if not in_reasoning or marker == self.think_end_token:
+                if marker in (self.think_end_token, self._FLUSH):
                     end += len(marker)
                 self._buffer = self._buffer[end:]
-                self._phase = "answer_header" if in_reasoning else "done"
+                if in_reasoning:
+                    self._phase = "answer_header"
+                else:
+                    self._phase = "tools" if marker in self._TOOLS else "done"
                 self._in_reasoning = False
                 continue
             hold = 0 if finished else partial_suffix_len(self._buffer, markers)
