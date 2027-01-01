@@ -557,6 +557,7 @@ def _prewarm_hccl_group(device, group, device_module):
 
 
 # Test retract decode for debugging purposes
+TRACE_DECODE_RETRACTION = envs.SGLANG_TRACE_DECODE_RETRACTION.get()
 TEST_RETRACT = envs.SGLANG_TEST_RETRACT.get()
 TEST_RETRACT_INTERVAL = envs.SGLANG_TEST_RETRACT_INTERVAL.get()
 TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
@@ -6799,7 +6800,9 @@ class Scheduler(
                 else None
             )
             retracted_reqs, reqs_to_abort = retract_decode(
-                batch=batch, request_retirer=self.request_retirer
+                batch=batch,
+                request_retirer=self.request_retirer,
+                trace_pressure=kv_full and TRACE_DECODE_RETRACTION,
             )
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens
