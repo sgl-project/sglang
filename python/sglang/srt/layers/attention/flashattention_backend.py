@@ -1009,6 +1009,7 @@ class FlashAttentionBackend(AttentionBackend):
         spec_info = forward_batch.spec_info
         out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
 
+        fused_draft_swa = False
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             fused_draft_swa = (
                 forward_mode.is_draft_extend_v2()
@@ -1021,8 +1022,23 @@ class FlashAttentionBackend(AttentionBackend):
                     self.draft_extend_metadata[bs], bs, out_cache_loc
                 )
             )
-            if not fused_draft_swa:
-                self._refill_swa_write_locations(forward_batch, in_capture=in_capture)
+        if (
+            not in_capture
+            and forward_mode.is_draft_extend_v2()
+            and encoder_lens is None
+            and (not self.use_sliding_window_kv_pool or fused_draft_swa)
+            and self.draft_extend_metadata_captured_in_graph()
+        ):
+            # The recorded gather refreshes the bucket's lengths and page tables.
+            self.forward_metadata = self.draft_extend_metadata[bs]
+            self.forward_metadata_spec_decode_expand = None
+            return
+        if (
+            self.use_sliding_window_kv_pool
+            and out_cache_loc is not None
+            and not fused_draft_swa
+        ):
+            self._refill_swa_write_locations(forward_batch, in_capture=in_capture)
 
         if self._capture_unified_verify_metadata(forward_batch):
             if in_capture:
@@ -1141,6 +1157,7 @@ class FlashAttentionBackend(AttentionBackend):
                     forward_batch.seq_lens_cpu if self.needs_cpu_seq_lens else None
                 ),
                 out_cache_loc=out_cache_loc,
+                can_fuse_swa=fused_draft_swa,
             )
 
     def _init_full_cg_prefill_metadata(
@@ -3935,8 +3952,6 @@ class FlashAttentionBackend(AttentionBackend):
             and bs > 0
             and out_cache_loc.shape[0] % bs == 0
             and metadata.swa_out_cache_loc.shape[0] == out_cache_loc.shape[0]
-            and metadata.swa_page_table.shape == metadata.page_table.shape
-            and metadata.swa_page_table.stride() == metadata.page_table.stride()
         )
 
     @staticmethod
@@ -3965,6 +3980,7 @@ class FlashAttentionBackend(AttentionBackend):
         seq_lens_cpu: Optional[torch.Tensor],
         out_cache_loc: Optional[torch.Tensor] = None,
         ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
+        can_fuse_swa: bool = False,
     ):
         """Shared capture+replay body for the cuda-graph init path.
 
@@ -4271,9 +4287,6 @@ class FlashAttentionBackend(AttentionBackend):
                     self.use_sliding_window_kv_pool
                     and metadata.swa_page_table is not None
                 )
-                can_fuse_swa = self._can_fuse_draft_extend_swa(
-                    metadata, bs, out_cache_loc
-                )
                 mapping = (
                     self._in_graph_full_to_swa_index_mapping() if can_fuse_swa else None
                 )
@@ -4288,7 +4301,7 @@ class FlashAttentionBackend(AttentionBackend):
                         seq_lens=seq_lens[:bs],
                         extend_seq_lens=extend_seq_lens[:bs],
                         page_size=self.page_size,
-                        full_to_swa_index_mapping=mapping if can_fuse_swa else None,
+                        full_to_swa_index_mapping=mapping,
                         swa_page_table=(
                             metadata.swa_page_table[:, :max_seq_pages]
                             if can_fuse_swa
