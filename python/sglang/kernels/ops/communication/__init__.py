@@ -12,12 +12,27 @@ from sglang.kernels.spec import KernelBackend
 
 __all__ = []
 
+register_op(
+    "communication.dspark_sharded_accept",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    target="sglang.kernels.ops.communication.dspark_sharded_accept:accept_sampling_sharded",
+)
+
+register_op(
+    "communication.dcp_a2a_lse_reduce_hip",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    module="dcp_a2a_hip",
+)
+
 # Fused all-reduce: cluster push (1-shot / 2-shot) and NVLS pull, named in compute order.
 for _mod, _fns in (
     (
         "push",
         (
             "all_reduce_residual_norm",
+            "all_reduce_residual_norm_prepushed",
             "moe_finalize_all_reduce_residual_norm",
             "moe_finalize_shared_gate_all_reduce",
             "all_reduce_mhc_post_combine_norm",
@@ -60,6 +75,7 @@ for _mod, _fn in [
     ("attn_res_collective", "attn_res_fused_pull_rs"),
     ("attn_res_collective", "attn_res_fused_direct_ag"),
     ("attn_res_collective", "attn_res_fused_lamport"),
+    ("attn_res_collective", "attn_res_fused_pull_ar"),
     ("gemm_ag", "gather_add3"),
 ]:
     register_op(f"communication.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module=_mod)
@@ -112,5 +128,36 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
         KernelBackend.CUTE_DSL,
         spec.CUDA_SM10X,
         module="sp_collective_gemm",
+    )
+del _fn
+
+# gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md. one_stage_all_reduce is the TP
+# all-reduce of SGLANG_USE_TLX_ALLREDUCE; all_gather, reduce_scatter and all_to_all are the Muse Spark
+# sequence-parallel prefill collectives (SGLANG_USE_TLX_SP_COLLECTIVES).
+for _fn in (
+    "all_reduce",
+    "all_reduce_norm_residual_norm",
+    "mm_all_reduce_norm_residual_norm",
+    "one_stage_all_reduce",
+    "all_gather",
+    "reduce_scatter",
+    "all_to_all",
+):
+    register_op(
+        f"communication.tlx_{_fn}",
+        KernelBackend.TLX,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.communication.tlx:{_fn}",
+    )
+del _fn
+
+# ROCm row-block reduce-scatter / all-gather over quick reduce's codecs (gfx94x / gfx95x, world size 2, 4 or 8;
+# QuickRsAg checks the arch). A per-group communicator: inventoried through its class methods.
+for _fn in ("reduce_scatter", "all_gather"):
+    register_op(
+        f"communication.quick_rs_ag_{_fn}",
+        KernelBackend.JIT,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.communication.quick_rs_ag_hip:QuickRsAg.{_fn}",
     )
 del _fn

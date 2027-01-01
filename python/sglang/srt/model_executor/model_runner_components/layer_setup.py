@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import msgspec
 from torch import nn
 
+from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
+
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
@@ -18,11 +20,14 @@ class AttentionAndMoeLayers(NamedTuple):
 
 
 def _get_loop_num(hf_config: Any) -> int:
-    # Nanbeige uses num_loops; IQuestLoopCoder uses loop_num.
+    # Preserve the legacy multiplier for architectures without a full-stack plan.
     return int(getattr(hf_config, "loop_num", getattr(hf_config, "num_loops", 1)) or 1)
 
 
 def compute_attention_and_moe_layers(layer_model: Any) -> AttentionAndMoeLayers:
+    """``layer_model`` (the module owning ``layers``) may define
+    ``get_attention_layers()``, returning one attention module (or None) per
+    layer, in place of the attribute-path lookup of attention modules."""
     attention_layers: list[Any] = []
     moe_layers: list[Any] = []
     moe_fusions: list[Any] = []
@@ -37,10 +42,20 @@ def compute_attention_and_moe_layers(layer_model: Any) -> AttentionAndMoeLayers:
     layers = layer_model.layers
     if isinstance(layers, nn.ModuleDict):
         layers = layers.values()
-    for layer in layers:
+    model_attention_layers = None
+    if hasattr(layer_model, "get_attention_layers"):
+        model_attention_layers = list(layer_model.get_attention_layers())
+        if len(model_attention_layers) != len(layers):
+            raise ValueError(
+                f"get_attention_layers() returned {len(model_attention_layers)} "
+                f"entries for {len(layers)} layers"
+            )
+    for i, layer in enumerate(layers):
         attn_layer = None
         mha_companion_layer = None
-        if hasattr(layer, "self_attn"):
+        if model_attention_layers is not None:
+            attn_layer = model_attention_layers[i]
+        elif hasattr(layer, "self_attn"):
             if hasattr(layer.self_attn, "attn"):
                 attn_layer = layer.self_attn.attn
             elif hasattr(layer.self_attn, "attn_mqa"):
@@ -153,10 +168,15 @@ def resolve_layer_indices(
     pp_range = _resolve_pp_layer_range(model=model, model_num_layers=model_num_layers)
     num_effective_layers = pp_range.end_layer - pp_range.start_layer
 
-    # For LoopCoder models, each loop has its own layer_id, so we need to multiply by loop_num
-    loop_num = _get_loop_num(model_config.hf_config)
-    if loop_num > 1:
-        num_effective_layers = num_effective_layers * loop_num
+    # A wrapper may expose the physical range or inherit the expanded depth.
+    loop_builder = get_full_stack_loop_builder(model_config.hf_config.architectures)
+    if loop_builder is not None:
+        if not (is_draft_worker and model_config.num_nextn_predict_layers):
+            num_effective_layers = model_config.num_attention_layers
+    else:
+        loop_num = _get_loop_num(model_config.hf_config)
+        if loop_num > 1:
+            num_effective_layers *= loop_num
 
     draft_owns_its_depth = (
         is_draft_worker

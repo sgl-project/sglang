@@ -136,6 +136,17 @@ Normally each layer all-gathers its absorbed and rotary query components. `--dcp
 
 When `--dcp-comm-backend` is unset, every DCP launch resolves it the same way: `fi_a2a` where the DCP group shares one MNNVL domain on Blackwell, otherwise `a2a` on CUDA/ROCm/XPU, and `ag_rs` only on platforms without the a2a path. Query replication stays model-resolved: Kimi K3 enables it by default on the a2a family, and its decode backend is `cutedsl_mla`.
 
+### MHA decode with TRT-LLM on Blackwell
+
+For GQA models whose DCP group holds the same KV heads on every rank (for example Qwen3.5), `--decode-attention-backend trtllm_mha` runs DCP decode on SM100 next to a separate prefill backend:
+
+```bash Command
+sglang serve --model-path MODEL_PATH --tp 4 --dcp-size 4 \
+  --prefill-attention-backend triton --decode-attention-backend trtllm_mha
+```
+
+Each rank gathers the DCP group's query heads, runs the trtllm-gen decode kernel on its own KV shard, and merges with an LSE all-gather and an output all-reduce; `--dcp-comm-backend` does not apply to this path. Startup rejects `trtllm_mha` prefill, speculative decoding, and non-SM100 GPUs under `--dcp-size > 1`. This path serves non-disaggregated deployments only, because PD decode with DCP supports MLA models only.
+
 ### Ascend NPU
 
 A DSA extend on Ascend picks one of two paths per forward. It either gathers the query and merges partial outputs, as decode does, or it all-gathers the cached prefix KV once per layer and attends locally. The query path moves every head's query plus an FP32 `[out, lse]` merge per new token. The KV path moves one latent row per prefix token whatever the head count, and nothing at all when there is no cached prefix. Each extend takes whichever moves fewer bytes: for GLM-5.2 (64 heads) that is the KV gather once the new tokens exceed about 1/178 of the cached prefix. Above 4,096 new tokens (`SGLANG_NPU_DCP_EXTEND_QUERY_GATHER_MAX_TOKENS`) the KV gather is taken regardless, because the query path's FP32 merge grows with the new tokens and stops fitting beside a long context. The KV path is BF16/FP16 only; any other KV cache dtype keeps the query path. `SGLANG_NPU_DCP_EXTEND_GATHER_PIECE_ROWS` caps the rows per gather collective, which bounds the scratch buffer next to the gathered context. Size `--mem-fraction-static` with that buffer in mind: running the KV pool close to full turns the gather into multi-minute stalls rather than a slowdown.

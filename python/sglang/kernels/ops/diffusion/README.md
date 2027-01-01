@@ -230,6 +230,9 @@ tensor copy at each residual site.
 | `fused_rope_rotate_half_fp32` | Triton | paired split-half Q/K RoPE with separately rounded FP32 products and sum before the FP16/BF16 cast; Anima verifies each new signature against eager |
 | `prepare_rmsnorm_rope_rotate_half_fp32` | Triton | Anima SM103 self-attention, BF16 per-head RMSNorm rounded before split-half FP32 RoPE, verified per signature |
 | `flux3_video_qknorm_rope` | Triton | bit-exact vs affine-free ``nn.RMSNorm`` (head dim 64) plus eager rotate-half RoPE; FLUX 3 video VAE, ``eps=1e-5`` |
+| `cosmos3_lidar_qknorm_rope_pad` | Triton | bit-exact vs FP32 L2 unit-QK norm (ATen ``NormTwoOps`` reduction tree, head dims 16/32/64) × learned scale + split-half AxialRoPE + circular azimuth pad on packed QKV; Cosmos3-LiDAR VAE, verified per signature behind ``BitExactFusionGate`` |
+| `praxis_qk_rope_rmsnorm` | Triton | bit-exact for finite inputs (NaN does not propagate) vs Praxis-1 `GatedAttention`'s `(B, S, H*D)` → `(B, H, S, D)` transpose, split-half FP32 RoPE and `Fp32RMSNorm` with `(1 + weight)`; contiguous BF16 Q/K, head dim 128; Praxis-1 verifies its first call against eager |
+| `praxis_rope_rmsnorm` | Triton | as above with a weightless `rms_norm`, for the action expert: one BF16 tensor, head dim 64; it needs only a unit last-dim stride, so the `to_kv(...).chunk(2, dim=-1)` views need no copy; also verified on its first call |
 | `fused_complex_rope` | Triton | preserves CUDA complex64 multiply rounding for contiguous BSHD inputs; Qwen-Image 2.1 verifies its first call against eager |
 | `qknorm_complex_rope_cuda` / `qknorm_complex_rope_pack_` | JIT CUDA | bit-exact vs `RMSNorm(cast_x_before_out_mul=True)` + complex64 RoPE for head_dim 128; both accept token-strided views of a packed QKV buffer; the pack variant normalizes Q and K in place behind a prefix and copies prefix K/V (and optionally V) in the same launch; Qwen-Image 2.1 verifies its first call |
 | `fused_interleaved_rope_fp64` | JIT CUDA | bit-exact vs paired SANA-Video fp64 RoPE |
@@ -317,8 +320,10 @@ quantized representation selected by the FLUX.2 checkpoint path.
 `conv_bias_epilogue` exists because PyTorch's cuDNN conv path adds the bias as
 a separate broadcast `add_` after `cudnn_convolution`, and on channels_last
 outputs aten does not vectorise that add (1.5 TB/s vs 4.1 TB/s here on H200;
-~10% of a Wan 2.1 decode). Run the conv without bias and apply the bias in one
-pass with aten's exact arithmetic (fp32 add, one rounding), optionally fused
+~10% of a Wan 2.1 decode); on ROCm it also supports contiguous NCHW/NCDHW to
+fuse `conv + bias + residual` into one pass. Run the conv without bias and
+apply the bias in one pass with aten's exact arithmetic (fp32 add, one
+rounding), optionally fused
 with the residual add that follows (`x.dtype(x.dtype(conv + b) + h)`, the two
 roundings of the eager chain). The Wan decoder defers `conv1`'s bias into the
 following norm (`WanRMS_norm.forward(x, conv_bias=...)`, absorbed by the fused

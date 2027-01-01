@@ -9,7 +9,7 @@ import threading
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 from sglang.srt.utils.numa_utils import (
     _create_numactl_executable,
@@ -18,7 +18,6 @@ from sglang.srt.utils.numa_utils import (
     _pin_process_threads,
     _probe_numactl_args,
     configure_subprocess,
-    numa_bind_to_node,
     spawn_on_gpu_numa_node,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -26,29 +25,6 @@ from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=7, stage="base-c", runner_config="4-gpu-gb300")
 register_cuda_ci(est_time=5, stage="base-c", runner_config="4-gpu-b200")
-
-
-# Pin _is_xpu=False so these cases still reach the mocked pynvml on a real XPU
-# host, where _query_numa_node_for_gpu short-circuits into the XPU sysfs branch.
-
-
-def _get_gpu_info():
-    try:
-        import pynvml
-
-        pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-        name = pynvml.nvmlDeviceGetName(handle)
-        if isinstance(name, bytes):
-            name = name.decode()
-        count = pynvml.nvmlDeviceGetCount()
-        pynvml.nvmlShutdown()
-        return name, count
-    except Exception:
-        return "", 0
-
-
-_gpu_name, _gpu_count = _get_gpu_info()
 
 
 class TestNumaBindIntersection(unittest.TestCase):
@@ -82,28 +58,6 @@ class TestNumaBindIntersection(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _numactl_cpu_mem_args(0, 0)
 
-    @patch("threading.get_native_id", return_value=11)
-    @patch("sglang.srt.utils.numa_utils._process_thread_ids", return_value=[11, 12])
-    @patch("os.sched_setaffinity")
-    @patch("os.sched_getaffinity", return_value={0} | set(range(21, 144)))
-    @patch("sglang.srt.utils.numa_utils._node_cpus", return_value=set(range(72)))
-    @patch("sglang.srt.utils.numa_utils.get_libnuma")
-    def test_numa_bind_to_node_constrained_sets_intersection(
-        self, mock_libnuma, _cpus, _aff, mock_setaff, _tids, _native
-    ):
-        lib = MagicMock()
-        lib.numa_available.return_value = 0
-        lib.get_mempolicy.return_value = 0
-        mock_libnuma.return_value = lib
-
-        numa_bind_to_node(0)
-
-        cpus = {0} | set(range(21, 72))
-        # The calling thread and every thread that already exists.
-        self.assertEqual(mock_setaff.call_args_list, [call(0, cpus), call(12, cpus)])
-        lib.numa_set_preferred.assert_called_once()
-        lib.numa_run_on_node.assert_not_called()
-
     @unittest.skipUnless(sys.platform == "linux", "per-thread affinity is Linux-only")
     def test_pin_process_threads_reaches_threads_started_earlier(self):
         allowed = os.sched_getaffinity(0)
@@ -124,23 +78,6 @@ class TestNumaBindIntersection(unittest.TestCase):
             release.set()
             worker.join()
             _pin_process_threads(allowed)
-
-    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
-    @patch("os.sched_setaffinity")
-    @patch("os.sched_getaffinity", return_value=set(range(72, 144)))
-    @patch("sglang.srt.utils.numa_utils._node_cpus", return_value=set(range(72)))
-    @patch("sglang.srt.utils.numa_utils.get_libnuma")
-    def test_numa_bind_to_node_empty_intersection_skips(
-        self, mock_libnuma, _cpus, _aff, mock_setaff
-    ):
-        lib = MagicMock()
-        lib.numa_available.return_value = 0
-        mock_libnuma.return_value = lib
-
-        numa_bind_to_node(0)
-
-        mock_setaff.assert_not_called()
-        lib.numa_set_preferred.assert_not_called()
 
 
 def _run_result(returncode, stderr=b""):

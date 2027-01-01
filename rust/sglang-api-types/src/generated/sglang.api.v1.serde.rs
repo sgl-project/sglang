@@ -6837,6 +6837,10 @@ impl SamplingParams {
             .clone()
             .unwrap_or_else(|| false)
     }
+    /// The schema default when unset (protobuf arrival).
+    pub fn stop_token_ids_only_or_default(&self) -> bool {
+        self.stop_token_ids_only.clone().unwrap_or_else(|| false)
+    }
     /// Protobuf arrival: unset defaulted fields become their schema
     /// defaults (JSON arrival already baked them at deserialization).
     pub fn apply_absent_defaults(&mut self) {
@@ -6884,6 +6888,9 @@ impl SamplingParams {
         }
         if self.ignore_stop_in_reasoning.is_none() {
             self.ignore_stop_in_reasoning = Some(false);
+        }
+        if self.stop_token_ids_only.is_none() {
+            self.stop_token_ids_only = Some(false);
         }
     }
 }
@@ -6992,6 +6999,9 @@ impl ::serde::Serialize for SamplingParams {
         if let Some(v) = &self.ignore_stop_in_reasoning {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "ignore_stop_in_reasoning", v)?;
         }
+        if let Some(v) = &self.stop_token_ids_only {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "stop_token_ids_only", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7029,6 +7039,7 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
             "choice",
             "use_remaining_context",
             "ignore_stop_in_reasoning",
+            "stop_token_ids_only",
         ];
         struct V;
         impl<'de> ::serde::de::Visitor<'de> for V {
@@ -7070,6 +7081,7 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
                 let mut f_choice = None;
                 let mut f_use_remaining_context = None;
                 let mut f_ignore_stop_in_reasoning = None;
+                let mut f_stop_token_ids_only = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "max_new_tokens" => {
@@ -7309,6 +7321,16 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
                                 map.next_value::<Option<bool>>()?.unwrap_or_else(|| false),
                             ));
                         }
+                        "stop_token_ids_only" => {
+                            if f_stop_token_ids_only.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "stop_token_ids_only",
+                                ));
+                            }
+                            f_stop_token_ids_only = Some(Some(
+                                map.next_value::<Option<bool>>()?.unwrap_or_else(|| false),
+                            ));
+                        }
                         other => {
                             return Err(::serde::de::Error::unknown_field(other, FIELDS));
                         }
@@ -7347,6 +7369,7 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
                     use_remaining_context: f_use_remaining_context.flatten(),
                     ignore_stop_in_reasoning: f_ignore_stop_in_reasoning
                         .unwrap_or_else(|| Some(false)),
+                    stop_token_ids_only: f_stop_token_ids_only.unwrap_or_else(|| Some(false)),
                 })
             }
         }
@@ -9094,6 +9117,39 @@ impl<'de> ::serde::Deserialize<'de> for GenerateStreamError {
                     error: f_error.flatten(),
                     index: f_index.flatten(),
                 })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for PrefillStarted {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for PrefillStarted {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = PrefillStarted;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct PrefillStarted")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(PrefillStarted {})
             }
         }
         deserializer.deserialize_map(V)
@@ -24906,6 +24962,13 @@ impl ::serde::Serialize for DeploymentInfo {
         if let Some(v) = &self.grpc_kv_events_block_size {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "grpc_kv_events_block_size", v)?;
         }
+        if let Some(v) = &self.disaggregation_decode_allocation_policy {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "disaggregation_decode_allocation_policy",
+                v,
+            )?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24943,6 +25006,7 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                 let mut f_kv_event_sources = None;
                 let mut f_node_listeners = None;
                 let mut f_grpc_kv_events_block_size = None;
+                let mut f_disaggregation_decode_allocation_policy = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "disaggregation_bootstrap_port" => {
@@ -25101,6 +25165,15 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                             }
                             f_grpc_kv_events_block_size = Some(map.next_value::<Option<u32>>()?);
                         }
+                        "disaggregation_decode_allocation_policy" => {
+                            if f_disaggregation_decode_allocation_policy.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "disaggregation_decode_allocation_policy",
+                                ));
+                            }
+                            f_disaggregation_decode_allocation_policy =
+                                Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -25128,6 +25201,8 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                     kv_event_sources: f_kv_event_sources.unwrap_or_default(),
                     node_listeners: f_node_listeners.unwrap_or_default(),
                     grpc_kv_events_block_size: f_grpc_kv_events_block_size.flatten(),
+                    disaggregation_decode_allocation_policy:
+                        f_disaggregation_decode_allocation_policy.flatten(),
                 })
             }
         }

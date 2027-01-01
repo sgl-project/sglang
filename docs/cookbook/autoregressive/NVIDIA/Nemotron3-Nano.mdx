@@ -217,7 +217,7 @@ print(completion.choices[0].message.tool_calls)
 - Model Deployment Command:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8 \
   --trust-remote-code \
   --max-running-requests 1024 \
@@ -286,7 +286,7 @@ Max ITL (ms):                            5368.19
 - Model Deployment Command:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 \
   --trust-remote-code \
   --max-running-requests 1024 \
@@ -360,7 +360,7 @@ Max ITL (ms):                            5237.28
 
 **Launch Model**
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 \
   --trust-remote-code \
   --reasoning-parser nemotron_3
