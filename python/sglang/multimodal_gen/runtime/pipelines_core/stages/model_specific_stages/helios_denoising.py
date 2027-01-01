@@ -18,6 +18,8 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
+from sglang.multimodal_gen.runtime.observability.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
 )
@@ -28,9 +30,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
-from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 
 logger = init_logger(__name__)
 
@@ -287,7 +287,6 @@ class HeliosChunkedDenoisingStage(PipelineStage):
         use_zero_init=True,
         zero_steps=1,
         batch=None,
-        server_args=None,
         global_step_offset=0,
         scheduler=None,
     ):
@@ -701,7 +700,6 @@ class HeliosChunkedDenoisingStage(PipelineStage):
                     use_zero_init=True,
                     zero_steps=zero_steps,
                     batch=batch,
-                    server_args=server_args,
                     global_step_offset=global_step_offset,
                     scheduler=scheduler,
                 )

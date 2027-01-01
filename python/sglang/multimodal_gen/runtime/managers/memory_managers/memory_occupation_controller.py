@@ -4,8 +4,14 @@ import gc
 
 import torch
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+    clear_flashinfer_cute_dsl_cache,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     is_layerwise_offloaded_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
+    leave_use_dtype,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     restore_weight_snapshot,
@@ -36,6 +42,10 @@ def _module_to_pinned_cpu(module: torch.nn.Module) -> None:
             )
             pin.copy_(t.data, non_blocking=True)
             t.data = pin
+    for submodule in module.modules():
+        offload = getattr(submodule, "offload_derived_weights_to_pinned_cpu", None)
+        if callable(offload):
+            offload()
 
 
 def _get_module_device(module: torch.nn.Module) -> str:
@@ -81,6 +91,8 @@ def _move_unregistered_tensors(module: torch.nn.Module, device: str) -> None:
 
 
 def _release_device_state(module: torch.nn.Module) -> None:
+    # A use's dtype copies hold the originals, which would stay on the GPU.
+    leave_use_dtype(module)
     # Graph pools, captured outputs and reusable workspaces stay on the GPU
     # after the weights move.
     for submodule in module.modules():
@@ -178,6 +190,8 @@ class MemoryOccupationController:
         self._move_modules(list(restore_map.keys()), "cpu")
         # gather indices that packed vision attention caches per layout
         release_packed_segment_indices()
+        # per-device FlashInfer cute-dsl workspaces and planned wrappers
+        clear_flashinfer_cute_dsl_cache()
         self._clear_torch_device_cache()
         return restore_map
 

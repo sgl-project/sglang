@@ -21,7 +21,7 @@ import requests as http_requests
 import uvicorn
 import zmq
 from fastapi import Body, FastAPI
-from fastapi.responses import ORJSONResponse, Response
+from fastapi.responses import Response
 
 import sglang.srt.disaggregation.encoder.server as server_module
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
@@ -40,13 +40,9 @@ from sglang.srt.disaggregation.encoder.server import (
     MMEncoder,
     MMError,
 )
+from sglang.srt.disaggregation.encoder.wire import sock_send
 from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
-from sglang.srt.managers.io_struct import (
-    ProfileReq,
-    ProfileReqType,
-    sock_send,
-    wrap_as_pickle,
-)
+from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
 from sglang.srt.runtime_context import (
@@ -59,6 +55,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import configure_logger
 from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 logger = logging.getLogger(__name__)
@@ -596,7 +593,7 @@ async def health_generate():
         if encoder.has_pending_embeddings():
             return Response(status_code=200)
         for socket in send_sockets:
-            sock_send(socket, wrap_as_pickle(dummy_request))
+            sock_send(socket, dummy_request)
 
         encode_task = asyncio.create_task(
             encoder.encode(

@@ -17,6 +17,7 @@ from sglang.srt.disaggregation.common.header import MsgType
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AuxData,
     Bootstrap,
     ChunkReady,
     Inbound,
@@ -24,6 +25,7 @@ from sglang.srt.disaggregation.common.messages import (
     StagingReq,
     StagingRsp,
     Watermark,
+    WireAuxData,
     WireChunkReady,
     WireError,
     WireRegister,
@@ -166,7 +168,7 @@ class TransferIndices(NamedTuple):
 
     kv: npt.NDArray[np.int32]
     aux: Optional[int]
-    state: List[List[int]]
+    state: List[npt.NDArray[np.int32]]
     device_kv: Optional[npt.NDArray[np.int32]]
 
 
@@ -185,7 +187,7 @@ def parse_transfer_indices(inbound: Inbound) -> TransferIndices:
     return TransferIndices(
         kv=inbound.int32s(transfer.kv_indices),
         aux=transfer.aux_index,
-        state=[inbound.int32s(ref).tolist() for ref in transfer.state_indices],
+        state=[inbound.int32s(ref) for ref in transfer.state_indices],
         device_kv=(
             None
             if transfer.device_kv_indices is None
@@ -237,3 +239,29 @@ def staging_to_decode(body):
             pp_rank=body.pp_rank,
         )
     return body
+
+
+# ======== AUX_DATA ========
+
+
+def encode_aux_data(aux: AuxData) -> Tuple[WireAuxData, List[bytes]]:
+    """Unlike legacy, no length frame: the blob frame carries the length."""
+    return (
+        WireAuxData(
+            room=aux.room,
+            buffer_index=aux.buffer_index,
+            aux_index=aux.aux_index,
+            data=0,
+        ),
+        [aux.data],
+    )
+
+
+def parse_aux_data(inbound: Inbound) -> AuxData:
+    body: WireAuxData = inbound.body
+    return AuxData(
+        room=body.room,
+        buffer_index=body.buffer_index,
+        aux_index=body.aux_index,
+        data=inbound.blob(body.data),
+    )
