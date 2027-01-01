@@ -183,6 +183,12 @@ def set_default_server_args(args: "ServerArgs"):
         "set_default_server_args",
         decode_attention_backend="ascend",
     )
+    if cfg.sampling_backend is None:
+        declare_resolution(
+            args,
+            "set_default_server_args",
+            sampling_backend="ascend",
+        )
     if cfg.page_size is None:
         declare_resolution(
             args,
