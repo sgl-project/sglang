@@ -2,7 +2,7 @@
 """SubBlock block-sparse attention backend.
 
 Routes a SubBlock plan to SGLang's CuTe-DSL block-sparse FlashAttention kernel
-on SM90 or FlashInfer's architecture-specific kernels on SM100 and SM120. A
+on SM90 or FlashInfer's architecture-specific kernels on SM100, SM103 and SM120. A
 log-sum-exp over query/key sub-block pairs selects the blocks (see
 ``backends/subblock_sparse/``).
 Everything is training-free: the router runs before attention and produces
@@ -19,17 +19,17 @@ individual keys of the defaults below::
     --attention-backend-config '{"sparsity": 0.85}'
 
 Requirements inherited from the kernels: compute capability 9.0 (Hopper) or
-10.0/12.0 (Blackwell), bf16, head_dim 128. Hopper uses SGLang's CuTe-DSL SM90
+10.0/10.3/12.0 (Blackwell), bf16, head_dim 128. Hopper uses SGLang's CuTe-DSL SM90
 block-sparse FlashAttention kernel by default; ``compute_mode="sage_fp8"``
 selects native SageAttention2 on SM90 and FlashInfer's CAKE Sage kernel
-on SM120, both using INT8 QK and FP8 PV. SM100 uses the BF16 kernel because
-its Sage path does not support SubBlock's variable counts and partial blocks.
+on SM120, both using INT8 QK and FP8 PV. SM100 and SM103 use BF16 for
+SubBlock's variable counts and partial blocks.
 Inside the DiT, unsupported calls run dense instead; unsupported GPU
 architectures are rejected.
 
 ``--attention-backend`` reaches every component, and the text encoder admits
 only fa / torch_sdpa / sage_attn_3. Pair it with
-``--component-attention-backends text_encoder=fa`` on SM90/SM100, or
+``--component-attention-backends text_encoder=fa`` on SM90/SM100/SM103, or
 ``text_encoder=torch_sdpa`` on SM120; see the README.
 """
 
@@ -127,13 +127,16 @@ def _dit_layer_index(prefix: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _block_sizes(seq_len: int, device: torch.device) -> torch.Tensor:
+    # A captured graph must own the tensor and cannot wait on an eager event.
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return SubBlockRouter.block_sizes(seq_len, device)
+    return _cached_block_sizes(seq_len, device)
+
+
 @functools.lru_cache(maxsize=1)
 def _load_sm90_block_sparse_attention():
-    """Load the CuTe-DSL Hopper path only when an SM90 device selects it.
-
-    Keeping these imports lazy avoids pulling the sizeable CuTe dependency tree
-    into the existing SM100 path, whose FlashInfer blk64 kernel is plain CUDA.
-    """
+    """Load the CuTe-DSL Hopper path only when an SM90 device selects it."""
     from sglang.kernels.ops.attention.flash_attn.cute.block_sparsity import (
         BlockSparseTensorsTorch,
     )
@@ -221,14 +224,21 @@ def _sm100_sparse_attention(
     softmax_scale: float,
     block_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run a SubBlock routing plan through FlashInfer's SM100 kernel."""
+    """Run a SubBlock routing plan through FlashInfer's SM100/SM103 kernel."""
+    key_length = k.shape[1]
+    padding = -key_length % SUBBLOCK_SPARSE_BLOCK_SIZE
+    if padding:
+        # blk64 reads full tiles even for masked keys. A zero probability
+        # times a NaN past the end of V still poisons the output.
+        k = torch.nn.functional.pad(k, (0, 0, 0, 0, 0, padding))
+        v = torch.nn.functional.pad(v, (0, 0, 0, 0, 0, padding))
     out = load_bsa_attn_blk64_fwd()(
         q,
         k,
         v,
         q2k_block_index,
         topk,
-        block_sizes=_cached_block_sizes(k.shape[1], k.device),
+        block_sizes=_block_sizes(key_length, k.device),
         q2k_block_nums=block_counts,
         softmax_scale=softmax_scale,
     )
@@ -271,7 +281,7 @@ def _sm120_sage_fp8_sparse_attention(
         *quantized,
         q2k_block_index.contiguous(),
         topk,
-        block_sizes=_cached_block_sizes(k.shape[1], k.device),
+        block_sizes=_block_sizes(k.shape[1], k.device),
         q2k_block_nums=(
             block_counts.contiguous() if block_counts is not None else None
         ),
@@ -304,7 +314,7 @@ def _sm120_sparse_attention(
         v,
         q2k_block_index,
         topk,
-        block_sizes=_cached_block_sizes(k.shape[1], k.device),
+        block_sizes=_block_sizes(k.shape[1], k.device),
         q2k_block_nums=block_counts,
         softmax_scale=softmax_scale,
     )
@@ -354,7 +364,7 @@ def _run_subblock_sparse_attention(
     """Dispatch a prepared routing plan to Hopper or Blackwell.
 
     SM90 requires every active index prefix to be sorted in ascending order;
-    SM100 and SM120 accept the router's original order. Heterogeneous callers
+    SM100, SM103 and SM120 accept the router's original order. Heterogeneous callers
     must sort compact sparse prefixes before expanding them to full-width dense
     rows.
     """

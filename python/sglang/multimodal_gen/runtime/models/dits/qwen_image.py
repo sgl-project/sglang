@@ -2511,19 +2511,15 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         modulate_index = torch.stack(modulate_index_list)
         return modulate_index
 
-    @torch.no_grad()
     def precompute_timestep_modulations(
         self,
         timesteps: torch.Tensor,
         *,
         dtype: torch.dtype,
     ) -> Optional[torch.Tensor]:
-        """Batch all T denoising steps' 120 adaLN modulation projections once.
+        """Precompute a fixed [blocks, 2, 1, 6 * dim] modulation slice per step."""
+        from sglang.kernels.arch import current_arch
 
-        Returns ``[T, num_blocks, 2, 1, 6 * dim]`` so each step passes a fixed
-        ``[num_blocks, 2, 1, 6 * dim]`` slice (BCG-compatible, eliminating
-        12,000 M=1 GEMVs and 1.36 TB of HBM weight streaming across 50 steps).
-        """
         if (
             self.zero_cond_t
             or self.time_text_embed.use_additional_t_cond
@@ -2534,19 +2530,16 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             or timesteps.dim() != 1
             or timesteps.numel() < 1
             or not timesteps.is_cuda
+            or not current_arch().is_sm_at_least(9)
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
             or not self.transformer_blocks
         ):
             return None
-        first_block = self.transformer_blocks[0]
-        if first_block.quant_config is not None or first_block._shard_modulation:
-            return None
         for block in self.transformer_blocks:
-            for mod in (
-                block.img_mod,
-                block.img_mod[1],
-                block.txt_mod,
-                block.txt_mod[1],
-            ):
+            if block.quant_config is not None or block._shard_modulation:
+                return None
+            for mod in (block.img_mod, *block.img_mod, block.txt_mod, *block.txt_mod):
                 if mod._forward_hooks or mod._forward_pre_hooks:
                     return None
 
@@ -2565,10 +2558,6 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         for i, block in enumerate(self.transformer_blocks):
             img_mod_all, _ = block.img_mod[1](temb_silu_all)
             txt_mod_all, _ = block.txt_mod[1](temb_silu_all)
-            if block._shard_modulation:
-                img_mod_all, txt_mod_all = _gather_modulation_shards(
-                    img_mod_all, txt_mod_all
-                )
             if out is None:
                 out = torch.empty(
                     (num_steps, num_blocks, 2, 1, img_mod_all.shape[-1]),

@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
 from sglang.kernels.ops.diffusion import (
     build_inv_indices,
@@ -1839,7 +1840,13 @@ class USPAttention(nn.Module):
             # the gathered sequence the attention below runs over
             gathered_seq = q.shape[1] * (sp_size if exchange else 1)
             tail_fa = (
-                self._supports_cuda_varlen_unpad()
+                (
+                    self._supports_cuda_varlen_unpad()
+                    or (
+                        meta_only_pad
+                        and self.backend == AttentionBackendEnum.TORCH_SDPA
+                    )
+                )
                 and meta_pad_start is not None
                 and meta_pad_end is not None
                 and meta_pad_end > meta_pad_start
@@ -2708,6 +2715,40 @@ class USPAttention(nn.Module):
             ).transpose(1, 2)
         return out * query_mask[:, :, None, None]
 
+    def _maybe_attend_kv_gather_tail_pad(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        attn_mask_meta: dict,
+        outer_rank: int,
+        ctx_attn_metadata,
+    ) -> torch.Tensor | None:
+        pad_start = attn_mask_meta.get("pad_start", attn_mask_meta.get("gap_start"))
+        pad_end = attn_mask_meta.get("pad_end", attn_mask_meta.get("gap_end"))
+        if pad_start is None or pad_end is None or int(pad_end) != k.shape[1]:
+            return None
+        pad_start_i = int(pad_start)
+        q_len = q.shape[1]
+        pad_from = pad_start_i - outer_rank * q_len
+        if pad_start_i <= 0 or pad_from <= 0:
+            return q.new_zeros((*q.shape[:-1], v.shape[-1]))
+        k_live = k[:, :pad_start_i]
+        v_live = v[:, :pad_start_i]
+        if q.shape[0] > 1:
+            k_live = k_live.contiguous()
+            v_live = v_live.contiguous()
+        if pad_from >= q_len:
+            return self.attn_impl.forward(q, k_live, v_live, ctx_attn_metadata)
+        q_live = q[:, :pad_from]
+        if q.shape[0] > 1:
+            q_live = q_live.contiguous()
+        out_live = self.attn_impl.forward(q_live, k_live, v_live, ctx_attn_metadata)
+        out = out_live.new_zeros((*q.shape[:2], out_live.shape[2], out_live.shape[3]))
+        out[:, :pad_from].copy_(out_live)
+        return out
+
     def _forward_with_kv_gather(
         self,
         q: torch.Tensor,
@@ -2746,6 +2787,23 @@ class USPAttention(nn.Module):
 
         if attn_mask is None and attn_mask_meta is None:
             return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
+
+        if (
+            attn_mask is None
+            and attn_mask_meta is not None
+            and not kv_prefix
+            and not num_replicated_suffix
+        ):
+            out = self._maybe_attend_kv_gather_tail_pad(
+                q,
+                k,
+                v,
+                attn_mask_meta=attn_mask_meta,
+                outer_rank=get_sp_parallel_rank(),
+                ctx_attn_metadata=ctx_attn_metadata,
+            )
+            if out is not None:
+                return out
 
         attn_mask, explicit_mask = _normalize_kv_gather_mask(
             attn_mask,
@@ -2932,38 +2990,16 @@ class USPAttention(nn.Module):
             and not num_replicated_prefix
             and not num_replicated_suffix
         ):
-            pad_start = attn_mask_meta.get("pad_start", attn_mask_meta.get("gap_start"))
-            pad_end = attn_mask_meta.get("pad_end", attn_mask_meta.get("gap_end"))
-            if (
-                pad_start is not None
-                and pad_end is not None
-                and int(pad_end) == k_cat.shape[1]
-            ):
-                pad_start_i = int(pad_start)
-                q_len = q_cat.shape[1]
-                pad_from = pad_start_i - kv_rank * q_len
-                if pad_start_i <= 0 or pad_from <= 0:
-                    return q_cat.new_zeros((*q_cat.shape[:-1], v_cat.shape[-1]))
-                k_live = k_cat[:, :pad_start_i]
-                v_live = v_cat[:, :pad_start_i]
-                if q_cat.shape[0] > 1:
-                    k_live = k_live.contiguous()
-                    v_live = v_live.contiguous()
-                if pad_from >= q_len:
-                    return self.attn_impl.forward(
-                        q_cat, k_live, v_live, ctx_attn_metadata
-                    )
-                q_live = q_cat[:, :pad_from]
-                if q_cat.shape[0] > 1:
-                    q_live = q_live.contiguous()
-                out_live = self.attn_impl.forward(
-                    q_live, k_live, v_live, ctx_attn_metadata
-                )
-                out_cat = out_live.new_zeros(
-                    (*q_cat.shape[:2], out_live.shape[2], out_live.shape[3])
-                )
-                out_cat[:, :pad_from].copy_(out_live)
-                return out_cat
+            out = self._maybe_attend_kv_gather_tail_pad(
+                q_cat,
+                k_cat,
+                v_cat,
+                attn_mask_meta=attn_mask_meta,
+                outer_rank=kv_rank,
+                ctx_attn_metadata=ctx_attn_metadata,
+            )
+            if out is not None:
+                return out
 
         attn_mask, explicit_mask = _normalize_kv_gather_mask(
             attn_mask,
@@ -3713,6 +3749,33 @@ def _captures_cudnn_attention(
     )
 
 
+def _has_extra_attention_inputs(args: tuple, kwargs: dict) -> bool:
+    if any(arg is not None for arg in args[3:]):
+        return True
+    return any(
+        kwargs.get(key) is not None
+        for key in (
+            "attn_mask",
+            "attn_mask_meta",
+            "seq_lens",
+            "replicated_q",
+            "replicated_k",
+            "replicated_v",
+            "q_prefix",
+            "k_prefix",
+            "v_prefix",
+        )
+    ) or any(
+        bool(kwargs.get(key))
+        for key in (
+            "num_replicated_prefix",
+            "num_replicated_suffix",
+            "num_replicated_kv_prefix",
+            "qkv_pre_all_to_all",
+        )
+    )
+
+
 def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
     """Whether an attention call can execute directly inside the captured graph."""
     # Opt-in for model paths with fixed-shape dense attention. SP,
@@ -3742,6 +3805,31 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
     ):
         return True
 
+    # On Hopper SM90 CUDA, dense FlashAttention v3 executes a single
+    # deterministic kernel with no host syncs or dynamic allocations, so
+    # explicit capture_dense_attention=True opt-ins (e.g. LTX-2, Sana) can
+    # stay inside the captured CUDA graph segment instead of breaking on
+    # every attention layer.
+    if (
+        mode is True
+        and current_platform.is_cuda()
+        and current_arch().is_sm(9, 0)
+        and _safe_sequence_parallel_world_size() == 1
+        and attn_layer.backend == AttentionBackendEnum.FA
+        and not isinstance(attn_layer, UlyssesAttention_VSA)
+    ):
+        from sglang.multimodal_gen.runtime.layers.attention.backends import (
+            flash_attn as _fa_mod,
+        )
+
+        attn_impl = attn_layer.attn_impl
+        return (
+            isinstance(attn_impl, _fa_mod.FlashAttentionImpl)
+            and _fa_mod.fa_ver == 3
+            and not attn_impl._request_skip_softmax_threshold()[0]
+            and not _has_extra_attention_inputs(args, kwargs)
+        )
+
     # On Ascend NPU, torch_npu's SDPA spawns an internal sub-stream that does
     # not join back to the capture stream (CANN error 107025), so TORCH_SDPA
     # keeps the eager graph break while native AscendFAImpl captures in-graph.
@@ -3760,34 +3848,9 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
             getattr(attn_layer, "skip_sequence_parallel", False)
             or kwargs.get("skip_sequence_parallel_override", False)
         )
-        has_extra_pos_args = len(args) > 3 and any(a is not None for a in args[3:])
-        has_dynamic_or_masked_kwargs = any(
-            kwargs.get(key) is not None
-            for key in (
-                "attn_mask",
-                "attn_mask_meta",
-                "seq_lens",
-                "replicated_q",
-                "replicated_k",
-                "replicated_v",
-                "q_prefix",
-                "k_prefix",
-                "v_prefix",
-            )
-        ) or any(
-            bool(kwargs.get(key))
-            for key in (
-                "num_replicated_prefix",
-                "num_replicated_suffix",
-                "num_replicated_kv_prefix",
-                "qkv_pre_all_to_all",
-            )
-        )
         if (
-            (_safe_sequence_parallel_world_size() == 1 or effective_skip_sp)
-            and not has_extra_pos_args
-            and not has_dynamic_or_masked_kwargs
-        ):
+            _safe_sequence_parallel_world_size() == 1 or effective_skip_sp
+        ) and not _has_extra_attention_inputs(args, kwargs):
             return True
     return False
 

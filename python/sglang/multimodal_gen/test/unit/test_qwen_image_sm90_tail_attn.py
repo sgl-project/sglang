@@ -219,23 +219,9 @@ def test_qwen_precompute_timestep_modulations_parity_and_guards() -> None:
     assert mods_after is not None
     assert not torch.equal(mods_after[0, 0, 0], mods_short[0, 0, 0])
 
-    h = (
-        model.transformer_blocks[0]
-        .img_mod[1]
-        .register_forward_hook(lambda m, inp, out: out)
-    )
-    try:
+    with model.transformer_blocks[0].img_mod[1].register_forward_hook(lambda *_: None):
         assert (
             model.precompute_timestep_modulations(ts_long, dtype=torch.bfloat16) is None
         )
-    finally:
-        h.remove()
-
-    # Guard: zero_cond_t disables precompute
     model.zero_cond_t = True
-    try:
-        assert (
-            model.precompute_timestep_modulations(ts_long, dtype=torch.bfloat16) is None
-        )
-    finally:
-        model.zero_cond_t = False
+    assert model.precompute_timestep_modulations(ts_long, dtype=torch.bfloat16) is None

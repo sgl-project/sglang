@@ -770,7 +770,8 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46" })), false);
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46fp8" })), false);
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46nf4" })), true);
-  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "dev46" })), true);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "dev46" })), false);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "nf4" })), true);
   for (const checkpoint of ["dev46", "dev46fp8"]) {
     for (const mode of ["t2i", "edit"]) {
       const tp2 = resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint, mode });
@@ -783,11 +784,41 @@ test("structured prompts and realtime protocols remain model-specific", () => {
     }
   }
   assert.ok(resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46nf4" }).builder.errors.length);
-  assert.ok(resolve(ideogram, { hw: "h200", gpus_per_node: 2, checkpoint: "dev46" }).builder.errors.length);
+  assert.ok(resolve(ideogram, { hw: "h200", gpus_per_node: 2, checkpoint: "nf4" }).builder.errors.length);
+  // Ideogram 4.6 dev unlocks unverified 4/8-GPU 2D Ulysses x K/V-Gather & TP x K/V-Gather layouts (18 heads).
+  const h200u2k2 = resolve(ideogram, { hw: "h200", gpus_per_node: 4, checkpoint: "dev46", mode: "edit" });
+  assert.deepEqual(h200u2k2.builder.errors, []);
+  assert.equal(h200u2k2.verified, false);
+  assert.deepEqual(h200u2k2.builder.topology, { tp_size: 1, ulysses_degree: 2, ring_degree: 1, kv_gather_degree: 2 });
+  assert.ok(h200u2k2.flags.includes("--ulysses-degree 2") && h200u2k2.flags.includes("--kv-gather-degree 2"));
+  const h200u2k4 = resolve(ideogram, { hw: "h200", gpus_per_node: 8, checkpoint: "dev46fp8", mode: "t2i" });
+  assert.deepEqual(h200u2k4.builder.errors, []);
+  assert.equal(h200u2k4.verified, false);
+  assert.deepEqual(h200u2k4.builder.topology, { tp_size: 1, ulysses_degree: 2, ring_degree: 1, kv_gather_degree: 4 });
+  const rtx5090t2k2 = resolve(ideogram, { hw: "rtx5090", gpus_per_node: 4, checkpoint: "dev46", mode: "edit" });
+  assert.deepEqual(rtx5090t2k2.builder.errors, []);
+  assert.equal(rtx5090t2k2.verified, false);
+  assert.deepEqual(rtx5090t2k2.builder.topology, { tp_size: 2, ulysses_degree: 1, ring_degree: 1, kv_gather_degree: 2 });
+  assert.ok(rtx5090t2k2.flags.includes("--component-residency all=resident"));
+  // Explicit padded Ulysses (18 -> 20 heads) is allowed with a warning; non-dividing TP and Ring SP are rejected.
+  const paddedU4 = resolve(ideogram, {
+    hw: "h200", gpus_per_node: 4, checkpoint: "dev46",
+    topology_mode: "manual", tp_size: 1, ulysses_degree: 4, ring_degree: 1, kv_gather_degree: 1,
+  });
+  assert.deepEqual(paddedU4.builder.errors, []);
+  assert.equal(paddedU4.verified, false);
+  assert.ok(paddedU4.flags.includes("--ulysses-degree 4"));
+  assert.ok(paddedU4.builder.warnings.some((w) => w.includes("pads 18 TP-local attention heads to 20")));
   assert.ok(
     resolve(ideogram, {
-      hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46",
-      topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 1,
+      hw: "h200", gpus_per_node: 4, checkpoint: "dev46",
+      topology_mode: "manual", tp_size: 4, ulysses_degree: 1, ring_degree: 1, kv_gather_degree: 1,
+    }).builder.errors.length,
+  );
+  assert.ok(
+    resolve(ideogram, {
+      hw: "h200", gpus_per_node: 4, checkpoint: "dev46",
+      topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 2, kv_gather_degree: 1,
     }).builder.errors.length,
   );
   const lingbot = JSON.parse(body(get("/LingBot-Video/LingBot-Video-MoE.mdx")).prompt);
@@ -1048,7 +1079,7 @@ test("MAGI-2 Ring x Ulysses enforces intra-node EP 4/8 residency and runtime con
   assert.equal(mi355xU4R2.builder.verification.serve, "offline");
   assert.equal(mi355xU4R2.builder.verification.request, "offline");
 
-  // Multi-node 2x8 MI355X BF16 dense (U8xR2) emits multi-node flags, --encoder-parallel fold, and verified serve badge.
+  // Multi-node 2x8 MI355X (U8xR2) emits multi-node flags, --encoder-parallel fold, and exact HTTP-verified coverage across BF16 / FP8 / A8W4.
   const mi355x16 = resolve(magi, {
     hw: "mi355x",
     nodes: 2,
@@ -1066,7 +1097,55 @@ test("MAGI-2 Ring x Ulysses enforces intra-node EP 4/8 residency and runtime con
   assert.ok(mi355x16.flags.includes("--encoder-parallel fold"));
   assert.ok(mi355x16.env.includes("SGLANG_ROCM_MHA_V4=1"));
   assert.equal(mi355x16.builder.verification.serve, "verified");
-  assert.equal(mi355x16.builder.verification.request, "offline");
+  assert.equal(mi355x16.builder.verification.request, "verified");
+
+  for (const [profile, verifiedPairs, unverifiedPairs] of [
+    [
+      "dense",
+      [["smoke", "off"], ["low", "off"], ["full", "off"], ["long", "off"]],
+      [["full", "s5"], ["low", "s5"]],
+    ],
+    [
+      "fp8_dense",
+      [["smoke", "off"], ["low", "off"], ["low", "s5"], ["full", "off"], ["full", "s5"]],
+      [["smoke", "s5"], ["long", "off"], ["long", "s5"]],
+    ],
+    [
+      "a8w4",
+      [["smoke", "off"], ["low", "s5"], ["full", "off"], ["full", "s5"], ["long", "off"]],
+      [["low", "off"], ["smoke", "s5"], ["long", "s5"]],
+    ],
+  ]) {
+    for (const [clip, cache] of verifiedPairs) {
+      const res = resolve(magi, { hw: "mi355x", nodes: 2, gpus_per_node: 8, checkpoint: "official", profile, clip, cache });
+      assert.deepEqual(res.builder.errors, [], `${profile} ${clip} ${cache}`);
+      assert.equal(res.builder.verification.serve, "verified", `${profile} ${clip} ${cache} serve`);
+      assert.equal(res.builder.verification.request, "verified", `${profile} ${clip} ${cache} request`);
+      assert.ok(!res.builder.warnings.some((w) => w.includes("development weights")), `${profile} no dev-weight warning`);
+    }
+    for (const [clip, cache] of unverifiedPairs) {
+      const res = resolve(magi, { hw: "mi355x", nodes: 2, gpus_per_node: 8, checkpoint: "official", profile, clip, cache });
+      assert.deepEqual(res.builder.errors, [], `${profile} ${clip} ${cache}`);
+      assert.equal(res.builder.verification.serve, "verified", `${profile} ${clip} ${cache} serve`);
+      assert.equal(res.builder.verification.request, "unverified", `${profile} ${clip} ${cache} unverified request`);
+    }
+    // Reference-input mode remains unverified on 2x8 MI355X.
+    const refsRes = resolve(magi, { hw: "mi355x", nodes: 2, gpus_per_node: 8, checkpoint: "official", profile, mode: "refs", clip: "full", cache: "off" });
+    assert.equal(refsRes.builder.verification.request, "unverified", `${profile} refs unverified`);
+  }
+
+  // Ring > 1 + Cache-DiT s5 request payload must NOT emit audio_never_skip: true (runtime rejects it).
+  const ringS5Payload = body(magi, {
+    hw: "mi355x",
+    nodes: 2,
+    gpus_per_node: 8,
+    checkpoint: "official",
+    profile: "fp8_dense",
+    clip: "full",
+    cache: "s5",
+  });
+  assert.deepEqual(ringS5Payload.cache_dit_params, { scm_preset: "magi2_s5" });
+  assert.equal("audio_never_skip" in ringS5Payload.cache_dit_params, false);
 
   // Multi-node 2x4 B300 / B200 BF16 dense emit 30 / 18 strided offload layers and remain unverified.
   for (const [hw, layers] of [["b300", "30"], ["b200", "18"]]) {
@@ -1309,4 +1388,112 @@ test("Qwen-Image 2.1 multi-GPU consumer autoTopology shards weights with TP2", (
     // Single-GPU verified offload remains intact.
     assert.equal(resolve(qwen21, { hw, gpus_per_node: 1, placement: "offload" }).verified, true);
   }
+});
+
+test("shared deployment builder supports opt-in kv_gather_degree without changing non-opt-in pickers", () => {
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const start = shared.indexOf("// ==== COMMAND ENGINE ====");
+  const end = shared.indexOf("// ==== end COMMAND ENGINE ====");
+  assert.ok(start >= 0 && end > start);
+  const createEngine = new Function(
+    "config",
+    `${shared.slice(start, end)}\nreturn { renderCommand, applyBuilderTopologyEdit, supportsKvGather, builderTopologyKeys };`,
+  );
+
+  // Opt-in picker (Ideogram 4.6 dev, 4x H200 auto U2xK2): switching Ring -> K/V-gather
+  // from auto mode preserves the active ulysses_degree, enforces mutual exclusion, and
+  // renders the expected serve command.
+  const ideogram = get("Ideogram/Ideogram4.mdx");
+  const ideogramEngine = createEngine(ideogram);
+  assert.equal(ideogramEngine.supportsKvGather, true);
+  assert.deepEqual(ideogramEngine.builderTopologyKeys, [
+    "tp_size",
+    "ulysses_degree",
+    "ring_degree",
+    "kv_gather_degree",
+  ]);
+  const autoSel = selection(ideogram, { hw: "h200", checkpoint: "dev46", gpus_per_node: 4 });
+  assert.equal(autoSel.topology_mode, "auto");
+  assert.equal(autoSel.ulysses_degree, 1);
+
+  const ringSel = ideogramEngine.applyBuilderTopologyEdit(autoSel, "ring_degree", 2);
+  assert.equal(ringSel.topology_mode, "manual");
+  assert.equal(ringSel.tp_size, 1);
+  assert.equal(ringSel.ulysses_degree, 2);
+  assert.equal(ringSel.ring_degree, 2);
+  assert.equal(ringSel.kv_gather_degree, 1);
+  const ringRes = ideogram.commandBuilder.resolveDeployment(ringSel);
+  assert.equal(ringRes.builder.errors.length, 1);
+  assert.match(ringRes.builder.errors[0], /Ring SP is not supported/);
+
+  const kvSel = ideogramEngine.applyBuilderTopologyEdit(ringSel, "kv_gather_degree", 2);
+  assert.equal(kvSel.topology_mode, "manual");
+  assert.equal(kvSel.tp_size, 1);
+  assert.equal(kvSel.ulysses_degree, 2);
+  assert.equal(kvSel.ring_degree, 1);
+  assert.equal(kvSel.kv_gather_degree, 2);
+  const kvRes = ideogram.commandBuilder.resolveDeployment(kvSel);
+  assert.deepEqual(kvRes.builder.errors, []);
+  assert.equal(kvRes.verified, false);
+  assert.deepEqual(kvRes.builder.topology, {
+    tp_size: 1,
+    ulysses_degree: 2,
+    ring_degree: 1,
+    kv_gather_degree: 2,
+  });
+  const kvCmd = ideogramEngine.renderCommand(kvRes, kvSel, { PORT: "30010" }, "python");
+  assert.match(kvCmd, /--num-gpus 4/);
+  assert.match(kvCmd, /--ulysses-degree 2/);
+  assert.match(kvCmd, /--kv-gather-degree 2/);
+  assert.doesNotMatch(kvCmd, /--ring-degree/);
+
+  // Non-opt-in picker stays free of kv_gather_degree while still preserving active auto topology.
+  const h3 = get("MiniMax/MiniMax-H3.mdx");
+  const h3Engine = createEngine(h3);
+  assert.equal(h3Engine.supportsKvGather, false);
+  assert.deepEqual(h3Engine.builderTopologyKeys, ["tp_size", "ulysses_degree", "ring_degree"]);
+  const h3AutoSel = selection(h3, { hw: "h200", nodes: 2, gpus_per_node: 8, placement: "resident" });
+  const h3ManualSel = h3Engine.applyBuilderTopologyEdit(h3AutoSel, "ring_degree", 2);
+  assert.equal("kv_gather_degree" in h3ManualSel, false);
+  assert.equal(h3ManualSel.ulysses_degree, 8);
+  assert.equal(h3ManualSel.ring_degree, 2);
+  const h3Res = h3.commandBuilder.resolveDeployment(h3ManualSel);
+  assert.deepEqual(h3Res.builder.errors, []);
+  const h3Cmd = h3Engine.renderCommand(
+    h3Res,
+    h3ManualSel,
+    { PORT: "30000", NODE_RANK: "0", NODE0_IP: "10.0.0.1" },
+    "python",
+  );
+  assert.match(h3Cmd, /--ulysses-degree 8/);
+  assert.match(h3Cmd, /--ring-degree 2/);
+  assert.doesNotMatch(h3Cmd, /--kv-gather-degree/);
+
+  // COMMAND ENGINE anchors multi-node flags right after --kv-gather-degree.
+  const engine = createEngine({
+    modelName: "TestModel",
+    supportedHardware: ["h200"],
+    matchDims: [],
+    overlayDims: [],
+    cells: [],
+  });
+  const cmd = engine.renderCommand(
+    {
+      nnodes: 2,
+      flags: [
+        "--model-path org/test-model",
+        "--num-gpus 16",
+        "--ulysses-degree 4",
+        "--kv-gather-degree 4",
+        "--port 30000",
+      ],
+    },
+    { hw: "h200", nodes: 2 },
+    { NODE_RANK: "0", NODE0_IP: "10.0.0.1" },
+    "python",
+  );
+  assert.match(
+    cmd,
+    /--kv-gather-degree 4[\s\\\n]+--nnodes 2[\s\\\n]+--node-rank 0[\s\\\n]+--dist-init-addr 10\.0\.0\.1:20000[\s\\\n]+--port 30000/,
+  );
 });

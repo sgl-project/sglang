@@ -1868,6 +1868,13 @@ class ServerArgsAutoTuner:
             return False
         if args.direct_gpu_weight_loading:
             return False
+        effective_tp = args.tp_size or 1
+        effective_dp = args.dp_size or 1
+        effective_pp = max(1, args.pp_size or 1)
+        if (effective_tp > 1 or effective_dp > 1) and (
+            args.num_gpus // (effective_dp * effective_tp * effective_pp) <= 1
+        ):
+            return False
         if envs.SGLANG_CACHE_DIT_ENABLED:
             logger.info("Skipping automatic FSDP defaults because cache-dit is enabled")
             return False
