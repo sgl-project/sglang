@@ -55,18 +55,10 @@ def _fake_temb_table_slices(table: torch.Tensor, temb: torch.Tensor) -> torch.Te
     return temb.new_empty((six, batch, seq_len, hidden), dtype=torch.float32)
 
 
-@register_custom_op(
-    op_name="triton_wan_temb_table_slices",
-    mutates_args=[],
-    fake_impl=_fake_temb_table_slices,
-)
 @replay_launches
-def fused_temb_table_slices(table: torch.Tensor, temb: torch.Tensor) -> torch.Tensor:
-    """``table.unsqueeze(0) + temb.float()`` as a ``(6, B, S, D)`` buffer.
-
-    ``temb`` is ``(B, S, 6, D)``; ``table`` is the block's ``(1, 6, D)`` fp32
-    adaLN table.  ``out[j]`` is the ``j``-th modulation slice, contiguous.
-    """
+def _fused_temb_table_slices_cuda(
+    table: torch.Tensor, temb: torch.Tensor
+) -> torch.Tensor:
     if not (
         temb.is_cuda
         and temb.dtype in (torch.bfloat16, torch.float16, torch.float32)
@@ -97,3 +89,25 @@ def fused_temb_table_slices(table: torch.Tensor, temb: torch.Tensor) -> torch.Te
             NCHUNK=nchunk,
         )
     return out
+
+
+@register_custom_op(
+    op_name="triton_wan_temb_table_slices",
+    mutates_args=[],
+    fake_impl=_fake_temb_table_slices,
+)
+def fused_temb_table_slices(table: torch.Tensor, temb: torch.Tensor) -> torch.Tensor:
+    """``table.unsqueeze(0) + temb.float()`` as a ``(6, B, S, D)`` buffer.
+
+    ``temb`` is ``(B, S, 6, D)``; ``table`` is the block's ``(1, 6, D)`` fp32
+    adaLN table.  ``out[j]`` is the ``j``-th modulation slice, contiguous.
+    """
+    if temb.device.type == "npu":
+        if not torch.compiler.is_compiling():
+            from sglang.kernels.ops.diffusion.modulate.wan_temb_table_slices_npu_triton import (
+                fused_temb_table_slices_npu,
+            )
+
+            return fused_temb_table_slices_npu(table, temb)
+        raise RuntimeError("invalid input for fused_temb_table_slices")
+    return _fused_temb_table_slices_cuda(table, temb)

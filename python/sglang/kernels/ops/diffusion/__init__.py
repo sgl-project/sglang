@@ -204,7 +204,10 @@ _EXPORTS: dict[str, str] = {
     "try_fused_scaled_residual_bf16": "modulate.scale_shift_triton",
     "try_fused_scaled_residual_add_exact": "modulate.scale_shift_triton",
     "timestep_embedding": "modulate.timestep_embedding_jit",
+    "can_use_wan_temb_table_slices_npu": "modulate.wan_temb_table_slices_npu_triton",
     "fused_temb_table_slices": "modulate.wan_temb_table_slices_triton",
+    "fused_temb_table_slices_npu": "modulate.wan_temb_table_slices_npu_triton",
+    "try_fused_temb_table_slices_npu": "modulate.wan_temb_table_slices_npu_triton",
     # Rotary embeddings and the QK-norm chains fused around them
     "fused_nomas_qk_norm_mrope": "rope.nomas_qk_norm_mrope_triton",
     "try_fused_flux2_qkv_epilogue": "sglang.kernels.kda_kernels.flux2_qkv_epilogue_jit",
@@ -575,7 +578,12 @@ for _symbol in (
 ):
     _register(_symbol, KernelBackend.FLASHINFER, spec.CUDA_SM10X)
 _register("timestep_embedding", KernelBackend.JIT)
-_register("fused_temb_table_slices", KernelBackend.TRITON, op="temb_table_slices")
+_register(
+    "fused_temb_table_slices",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY | frozenset({CapabilityRequirement.NPU}),
+    op="temb_table_slices",
+)
 _register("ltx2_ada_values9", KernelBackend.TRITON, op="ltx2_ada_values")
 _register("head_gate_mul", KernelBackend.TRITON)
 _register("fused_inplace_qknorm_rope", KernelBackend.JIT)
