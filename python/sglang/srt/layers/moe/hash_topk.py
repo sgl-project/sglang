@@ -148,51 +148,38 @@ class HashTopK(nn.Module):
     def _forward_torch(
         self, router_logits: torch.Tensor, input_ids: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        topk_ids = self.tid2eid[input_ids]
         if self.score_func == "softmax":
-            scores = router_logits.softmax(dim=-1)
-        elif self.score_func == "sigmoid":
-            scores = router_logits.sigmoid()
+            topk_weights = router_logits.softmax(dim=-1).gather(1, topk_ids)
         else:
-            scores = torch.nn.functional.softplus(router_logits).sqrt()
-
-        num_token = scores.shape[0]
-
-        topk_ids = torch.zeros(
-            (num_token, self.topk), dtype=torch.int32, device=scores.device
-        )
-        topk_weights = torch.zeros(
-            (num_token, self.topk), dtype=scores.dtype, device=scores.device
-        )
-
-        if self.num_shared_topk_slots == 1:
-            topk_ids[:, :-1] = self.tid2eid[input_ids]
-            topk_weights[:, :-1] = scores.gather(1, topk_ids[:, :-1])
-
-            if self.score_func != "softmax":
-                topk_weights[:, :-1] /= (
-                    topk_weights[:, :-1].sum(dim=-1, keepdim=True)
-                    + _RENORMALIZE_SUM_EPSILON
+            if self.score_func == "sigmoid":
+                topk_weights = router_logits.sigmoid().gather(1, topk_ids)
+            else:
+                # Narrowing before softplus can change CPU underflow at the
+                # vectorized tail, which normalization amplifies.
+                topk_weights = (
+                    torch.nn.functional.softplus(router_logits)
+                    .gather(1, topk_ids)
+                    .sqrt()
                 )
+            topk_weights = topk_weights / (
+                topk_weights.sum(dim=-1, keepdim=True) + _RENORMALIZE_SUM_EPSILON
+            )
 
-            topk_ids[:, -1] = torch.randint(
+        if self.num_shared_topk_slots:
+            assert self.num_shared_topk_slots == 1
+            shared_ids = torch.randint(
                 low=self.num_experts,
                 high=self.num_experts + self.num_shared_topk_slots,
-                size=(num_token,),
+                size=(router_logits.shape[0], 1),
                 dtype=topk_ids.dtype,
                 device=topk_ids.device,
             )
-
-            topk_weights[:, -1] = (
-                topk_weights[:, :-1].sum(dim=-1) / self.routed_scaling_factor
+            shared_weights = (
+                topk_weights.sum(dim=-1, keepdim=True) / self.routed_scaling_factor
             )
-        else:
-            topk_ids[:, :] = self.tid2eid[input_ids]
-            topk_weights[:, :] = scores.gather(1, topk_ids[:, :])
-            if self.score_func != "softmax":
-                topk_weights[:, :] /= (
-                    topk_weights[:, :].sum(dim=-1, keepdim=True)
-                    + _RENORMALIZE_SUM_EPSILON
-                )
+            topk_ids = torch.cat((topk_ids, shared_ids), dim=-1)
+            topk_weights = torch.cat((topk_weights, shared_weights), dim=-1)
 
         return topk_weights, topk_ids
 
