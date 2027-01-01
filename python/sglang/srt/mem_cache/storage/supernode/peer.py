@@ -680,8 +680,11 @@ class PeerTier:
                         float(response["server_mono"]),
                         time.monotonic(),
                     )
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
                 logger.debug("Supernode lookup failed for %s", worker, exc_info=True)
+                # Nothing listens there: the peer process is gone, not just slow.
+                if isinstance(exc, (ConnectionRefusedError, FileNotFoundError)):
+                    self.copy_worker.submit(self._drop_imports, endpoint)
             return LookupCoverage(available_pages, valid_end_pages)
 
         hinted = probe_worker(peer_hint) if peer_hint in self.peers else None
@@ -693,6 +696,12 @@ class PeerTier:
                 hit = hinted if worker == peer_hint else probe_worker(worker)
             results.append(hit)
         return results
+
+    def _drop_imports(self, endpoint: str) -> None:
+        # Runs on the copy worker, which alone uses the mappings, between reads. A
+        # mapping keeps a dead peer's KV allocated, so its successor cannot have it.
+        if self.imported_descriptors.pop(endpoint, None) is not None:
+            self.transport.close()
 
     def prefetch(
         self, transfers: list[PoolTransfer], source_index: int
@@ -735,10 +744,7 @@ class PeerTier:
                 )
             grant = self._call(endpoint, "pin", **pin_fields)
             if grant["identity"] != identity:
-                if identity is not None:
-                    # Only the copy worker uses these mappings, after the last
-                    # read synchronized. Drop imports held across peer restarts.
-                    self.transport.close()
+                self._drop_imports(endpoint)
                 buffers = grant["buffers"]
                 self.imported_descriptors[endpoint] = grant["identity"], buffers
             with self.device_module.stream(stream):
