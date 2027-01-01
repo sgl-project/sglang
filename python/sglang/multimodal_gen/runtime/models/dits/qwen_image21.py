@@ -8,6 +8,7 @@ from torch import nn
 
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    attach_qwen21_sm90_leftpad,
     can_defer_qwen21_gated_residual,
     can_use_fused_layernorm_modulate,
     can_use_qknorm_complex_rope_cuda,
@@ -24,6 +25,9 @@ from sglang.kernels.ops.diffusion import (
     qwen21_gated_resnorm_raw,
     residual_gate_add,
     tensors_equal,
+    try_qwen21_sm90_fa3_leftpad,
+    try_qwen21_sm90_quack_mlp,
+    try_qwen21_sm90_quack_qkv,
     xpu_layernorm_modulate,
 )
 from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_kv_triton import (
@@ -332,9 +336,10 @@ def project_into(layer, x, out):
 class PrefixPad:
     """Rows BCG left-padded onto every cached prefix K/V, read on the host once per forward or graph replay."""
 
-    def __init__(self, rows):
+    def __init__(self, rows, cuda_leftpad=None):
         self.rows = rows
         self.token = self.value = None
+        self.cuda_leftpad = cuda_leftpad
 
     def get(self):
         token = get_current_replay_token()
@@ -600,6 +605,9 @@ class QwenImage21FeedForward(nn.Module):
         return module
 
     def forward(self, x, use_packed_bf16=False, project_out=True):
+        sm90_out = try_qwen21_sm90_quack_mlp(self, x, project_out=project_out)
+        if sm90_out is not None:
+            return sm90_out
         # project_out=False returns ``out``'s input; the comfy_kitchen MLP never
         # runs then, since it needs a TP group of one.
         # GEMM width can change rounding. Only use the measured target lengths;
@@ -873,7 +881,11 @@ class QwenImage21Attention(nn.Module):
         buffer = cache.get("qkv") if cache else None
         if buffer is None:
             buffer = x.new_empty(1, prefix + seq, 3 * rows)
-        torch.mm(x.view(seq, x.shape[-1]), packed.t(), out=buffer[0, prefix:])
+        if not (
+            _QKV_PACK_FUSION.verified
+            and try_qwen21_sm90_quack_qkv(x, packed, buffer[0, prefix:])
+        ):
+            torch.mm(x.view(seq, x.shape[-1]), packed.t(), out=buffer[0, prefix:])
         q = buffer[:, prefix:, :rows].view(1, seq, self.heads, self.head_dim)
         k_out = buffer[:, :, rows : 2 * rows].view(
             1, prefix + seq, self.heads, self.head_dim
@@ -926,6 +938,9 @@ class QwenImage21Attention(nn.Module):
     def attend_target(self, q, k, v, prefix_pad):
         if prefix_pad is None:
             return self.target_attn(q, k, v)
+        sm90_out = try_qwen21_sm90_fa3_leftpad(self.target_attn, q, k, v, prefix_pad)
+        if sm90_out is not None:
+            return sm90_out
         return attend_past_prefix_pad(self.target_attn, q, k, v, prefix_pad)
 
     def attend_sample(
@@ -1467,6 +1482,11 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
             ropes.append(layout["target_rope"][start:end])
         if prefix_pad is not None:
             prefix_pad = PrefixPad(prefix_pad)
+            attach_qwen21_sm90_leftpad(
+                prefix_pad,
+                hidden_states.device,
+                self.transformer_blocks[0].attn.target_attn,
+            )
         # Same extras for every block so Cache-DiT's UnifiedBlocks wrap is valid.
         # Each block slices prefix_caches by _layer_id. Visit once per layer for
         # layerwise offload.

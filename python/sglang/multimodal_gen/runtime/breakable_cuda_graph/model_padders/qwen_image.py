@@ -64,6 +64,10 @@ def pad_qwen_prompt_kwargs(
             device=ehs_tensor.device,
             dtype=torch.bool,
         )
+        if ehs_tensor.shape[0] == 1:
+            attn_kw = dict(out.get("attention_kwargs") or {})
+            attn_kw["_prefix_text_mask"] = True
+            out["attention_kwargs"] = attn_kw
     for key in ("encoder_hidden_states_mask", "encoder_attention_mask"):
         if out.get(key) is not None:
             out[key] = bcg_utils.pad_nested_dim(
