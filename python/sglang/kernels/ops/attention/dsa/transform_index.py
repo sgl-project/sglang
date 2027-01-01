@@ -17,7 +17,7 @@ def transform_index_page_table_dcp_kernel(
     TOPK: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_TOPK)
     slots = tl.load(
         page_table_ptr + row * row_stride + offsets, mask=offsets < TOPK, other=-1
@@ -36,7 +36,9 @@ def transform_index_page_table_dcp(
     dcp_rank: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_rows, topk = page_table.shape
-    result = torch.empty_like(page_table)
+    if dcp_size <= 0 or not 0 <= dcp_rank < dcp_size:
+        raise ValueError("dcp_rank must be in [0, dcp_size)")
+    result = page_table.new_empty((num_rows, topk))
     counts = torch.empty(num_rows, dtype=torch.int32, device=page_table.device)
     if num_rows == 0 or topk == 0:
         return result, counts.zero_()
@@ -63,7 +65,7 @@ def prepare_trtllm_nope_sparse_metadata_kernel(
     TOPK: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_TOPK)
     valid = offsets < TOPK
     indices = tl.load(
@@ -95,6 +97,8 @@ def prepare_trtllm_nope_sparse_metadata(
     assert page_table.is_contiguous()
     num_rows, topk = page_table.shape
     topk_lens = torch.empty(num_rows, dtype=torch.int32, device=page_table.device)
+    if num_rows == 0 or topk == 0:
+        return topk_lens.zero_()
     block_topk = triton.next_power_of_2(topk)
     prepare_trtllm_nope_sparse_metadata_kernel[(num_rows,)](
         page_table,
@@ -138,34 +142,37 @@ def _allocate_prefill_result(
 # Decode page tables have shape [qo_len, max_seqlen_k], so their row stride
 # varies with context length. Keep it dynamic (matching the prefill kernel
 # below) to avoid compiling one cubin per observed length.
-@triton.jit(do_not_specialize=["page_table_row_stride"])
+@triton.jit(do_not_specialize=["page_table_row_stride", "page_table_width"])
 def transform_index_page_table_decode_kernel(
     page_table_ptr: torch.Tensor,
     topk_indices_ptr: torch.Tensor,
     result_ptr: torch.Tensor,
-    page_size: tl.constexpr,
     page_table_row_stride,
+    page_table_width,
 ):
     TOPK: tl.constexpr = 2048
-    req_id = tl.program_id(0)
+    req_id = tl.program_id(0).to(tl.int64)
     page_table_ptr = page_table_ptr + req_id * page_table_row_stride
     topk_indices_ptr = topk_indices_ptr + req_id * TOPK
     result_ptr = result_ptr + req_id * TOPK
 
     offset = tl.arange(0, TOPK)  # topk should be 2048
     loaded_topk_indices = tl.load(topk_indices_ptr + offset)
-    mask = loaded_topk_indices >= 0
-    loaded_kv_indices = tl.load(page_table_ptr + loaded_topk_indices, mask=mask)
-    tl.store(result_ptr + offset, loaded_kv_indices, mask=mask)
-    tl.store(result_ptr + offset, -1, mask=~mask)
+    mask = (loaded_topk_indices >= 0) & (loaded_topk_indices < page_table_width)
+    loaded_kv_indices = tl.load(
+        page_table_ptr + loaded_topk_indices, mask=mask, other=-1
+    )
+    tl.store(result_ptr + offset, loaded_kv_indices)
 
 
-@triton.jit(do_not_specialize=["page_table_row_stride"])
+@triton.jit(do_not_specialize=["page_table_row_stride", "page_table_width"])
 def transform_index_page_table_decode_tiled_kernel(
     page_table_ptr: torch.Tensor,
     topk_indices_ptr: torch.Tensor,
     result_ptr: torch.Tensor,
     page_table_row_stride,
+    page_table_width,
+    page_table_stride_1: tl.constexpr,
     topk_indices_stride_0: tl.constexpr,
     topk_indices_stride_1: tl.constexpr,
     result_stride_0: tl.constexpr,
@@ -180,25 +187,29 @@ def transform_index_page_table_decode_tiled_kernel(
     two. k-pool widths are not: `index_topk + index_kpool - 1` is 2051 for
     GLM-5.3-Flash. Tile the row instead and carry the strides explicitly.
     """
-    req_id = tl.program_id(0)
+    req_id = tl.program_id(0).to(tl.int64)
     topk_offsets = tl.program_id(1) * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
     in_row = topk_offsets < TOPK
 
     loaded_topk_indices = tl.load(
         topk_indices_ptr
         + req_id * topk_indices_stride_0
-        + topk_offsets * topk_indices_stride_1,
+        + topk_offsets.to(tl.int64) * topk_indices_stride_1,
         mask=in_row,
         other=-1,
     )
-    selected = in_row & (loaded_topk_indices >= 0)
+    selected = (loaded_topk_indices >= 0) & (loaded_topk_indices < page_table_width)
     loaded_kv_indices = tl.load(
-        page_table_ptr + req_id * page_table_row_stride + loaded_topk_indices,
+        page_table_ptr
+        + req_id * page_table_row_stride
+        + loaded_topk_indices.to(tl.int64) * page_table_stride_1,
         mask=selected,
         other=-1,
     )
     tl.store(
-        result_ptr + req_id * result_stride_0 + topk_offsets * result_stride_1,
+        result_ptr
+        + req_id * result_stride_0
+        + topk_offsets.to(tl.int64) * result_stride_1,
         loaded_kv_indices,
         mask=in_row,
     )
@@ -207,13 +218,17 @@ def transform_index_page_table_decode_tiled_kernel(
 # Expanded EAGLE page tables are contiguous, so their row stride changes with
 # the exact context length. Treating it as constexpr creates one cubin per
 # observed length and grows the loaded-module set in long-lived processes.
-@triton.jit(do_not_specialize=["page_table_stride_0"])
+@triton.jit(
+    do_not_specialize=["page_table_stride_0", "page_table_width", "num_requests"]
+)
 def transform_index_page_table_prefill_kernel(
     page_table_ptr: torch.Tensor,
     topk_indices_ptr: torch.Tensor,
     cu_seqlens_q_ptr: torch.Tensor,
     result_ptr: torch.Tensor,
     page_table_stride_0,
+    page_table_width,
+    num_requests,
     page_table_stride_1: tl.constexpr,
     topk_indices_stride_0: tl.constexpr,
     topk_indices_stride_1: tl.constexpr,
@@ -224,26 +239,31 @@ def transform_index_page_table_prefill_kernel(
     BLOCK_Q: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
 ):
-    request_id = tl.program_id(0)
-    query_offsets = tl.program_id(1) * BLOCK_Q + tl.arange(0, BLOCK_Q)
-    topk_offsets = tl.program_id(2) * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
-
-    query_start = tl.load(cu_seqlens_q_ptr + request_id)
+    if num_requests is None:
+        request_id = tl.program_id(0)
+        query_tile = tl.program_id(1)
+    else:
+        request_id = tl.program_id(0) % num_requests
+        query_tile = tl.program_id(0) // num_requests
+    query_start = tl.load(cu_seqlens_q_ptr + request_id).to(tl.int64)
     query_end = tl.load(cu_seqlens_q_ptr + request_id + 1)
-    # Grid axis 1 spans the batch-max extend len; fully-masked blocks store nothing.
-    if query_start + tl.program_id(1) * BLOCK_Q >= query_end:
+    tile_start = query_start + query_tile * BLOCK_Q
+    if tile_start >= query_end:
         return
-    token_indices = query_start + query_offsets
+    token_indices = tile_start + tl.arange(0, BLOCK_Q)
+    topk_offsets = tl.program_id(2) * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
     mask = (token_indices[:, None] < query_end) & (topk_offsets[None, :] < TOPK)
 
     loaded_topk_indices = tl.load(
         topk_indices_ptr
         + token_indices[:, None] * topk_indices_stride_0
-        + topk_offsets[None, :] * topk_indices_stride_1,
+        + topk_offsets[None, :].to(tl.int64) * topk_indices_stride_1,
         mask=mask,
         other=-1,
     )
-    valid_topk_mask = mask & (loaded_topk_indices >= 0)
+    valid_topk_mask = (loaded_topk_indices >= 0) & (
+        loaded_topk_indices < page_table_width
+    )
 
     if PAGE_TABLE_IS_EXPANDED:
         page_table_rows = token_indices
@@ -252,7 +272,7 @@ def transform_index_page_table_prefill_kernel(
     loaded_kv_indices = tl.load(
         page_table_ptr
         + page_table_rows[:, None] * page_table_stride_0
-        + loaded_topk_indices * page_table_stride_1,
+        + loaded_topk_indices.to(tl.int64) * page_table_stride_1,
         mask=valid_topk_mask,
         other=-1,
     )
@@ -286,15 +306,22 @@ def transform_index_page_table_decode(
     topk = topk_indices.shape[1]
     if result is None:
         result = torch.empty_like(topk_indices, dtype=torch.int32)
-    if topk == 2048:
+    if qo_len == 0 or topk == 0:
+        return result
+    if (
+        topk == 2048
+        and page_table.stride(1) == 1
+        and topk_indices.is_contiguous()
+        and result.is_contiguous()
+    ):
         # Keep the single-program path for the unpooled width, which covers a
         # whole row per program with no masking.
         transform_index_page_table_decode_kernel[(qo_len,)](
             page_table,
             topk_indices,
             result,
-            page_size,
-            page_table_row_stride=page_table.stride(0),
+            page_table.stride(0),
+            page_table.shape[1],
         )
         return result
 
@@ -306,6 +333,8 @@ def transform_index_page_table_decode(
         topk_indices,
         result,
         page_table.stride(0),
+        page_table.shape[1],
+        page_table.stride(1),
         topk_indices.stride(0),
         topk_indices.stride(1),
         result.stride(0),
@@ -328,25 +357,30 @@ def transform_index_page_table_prefill(
 ) -> torch.Tensor:
     assert page_size == 1
     assert topk_indices.ndim == 2
-    assert topk_indices.shape[1] > 0
     real_num_tokens = sum(extend_lens_cpu)
     result = _allocate_prefill_result(topk_indices, real_num_tokens, output_num_tokens)
-    if real_num_tokens == 0:
+    if real_num_tokens == 0 or topk_indices.shape[1] == 0:
         return result
 
     max_extend_len = max(extend_lens_cpu)
     block_q = 1 if max_extend_len == 1 else 2 if max_extend_len == 2 else 4
-    block_topk = 256
+    block_topk = 128
     if cu_seqlens_q is None:
         cu_seqlens_q = torch.tensor(
             [0, *accumulate(extend_lens_cpu)],
             dtype=torch.int32,
             device=topk_indices.device,
         )
+    num_requests = cu_seqlens_q.shape[0] - 1
+    query_tiles = triton.cdiv(max_extend_len, block_q)
+    topk_tiles = triton.cdiv(topk_indices.shape[1], block_topk)
+    # CUDA limits grid.y to 65535. Flatten only long queries to keep
+    # integer division out of the common path.
+    flatten = query_tiles > 65535
     grid = (
-        cu_seqlens_q.shape[0] - 1,
-        triton.cdiv(max_extend_len, block_q),
-        triton.cdiv(topk_indices.shape[1], block_topk),
+        (num_requests * query_tiles, 1, topk_tiles)
+        if flatten
+        else (num_requests, query_tiles, topk_tiles)
     )
     transform_index_page_table_prefill_kernel[grid](
         page_table,
@@ -354,6 +388,8 @@ def transform_index_page_table_prefill(
         cu_seqlens_q,
         result,
         page_table.stride(0),
+        page_table.shape[1],
+        num_requests if flatten else None,
         page_table.stride(1),
         topk_indices.stride(0),
         topk_indices.stride(1),
