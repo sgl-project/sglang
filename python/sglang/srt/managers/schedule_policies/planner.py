@@ -584,6 +584,20 @@ class SchedulePlanner:
         if not candidates:
             return budget, None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        chunked_tier = self._priority_tier(chunked_req)
+        # A chunk that can finish the prompt leaves the rest of the pass to the
+        # queue scan. Sharing would pass over every request ranked behind it and
+        # leave that room unused. An explicit floor or small class still shares.
+        if (
+            remaining <= budget
+            and not self._chunk_share_min_tokens
+            and not self.ranker.reserves_small_prefill_room
+            and (
+                self._priority_fcfs.priority_sign is None
+                or all(self._priority_tier(req) >= chunked_tier for req in candidates)
+            )
+        ):
+            return budget, None
         rule = self.ranker.chunk_share_rule(
             self.tree_cache,
             chunked_req,
@@ -620,7 +634,6 @@ class SchedulePlanner:
                 # _touch_waiting_prefixes, so LRU evicts in reverse queue order.
                 for r in reversed(candidates[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
                     self._match_for_ranking(r)
-            chunked_tier = self._priority_tier(chunked_req)
 
             def eligible(req: Req) -> bool:
                 return (

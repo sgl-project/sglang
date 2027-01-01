@@ -154,6 +154,10 @@ class ShortestPrefillFirstRanker(BaseRanker):
     def uses_consensus_clock(self) -> bool:
         return self.tiers is not None and self.tiers.uses_clock
 
+    @property
+    def reserves_small_prefill_room(self) -> bool:
+        return self.tiers is not None and self.tiers.small_tokens > 0
+
     def set_consensus_clock(self, now: Optional[float]) -> None:
         self.clock_now = now
 
