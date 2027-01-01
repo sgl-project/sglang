@@ -36,12 +36,11 @@ export const config = (() => {
     if (s.hw === "xeon") {
       flags.push("--port {{PORT}}");
     } else {
-      flags.push("--num-gpus " + gpus);
+      if (gpus > 1) flags.push("--num-gpus " + gpus);
       if (t.tp_size > 1) flags.push("--tp-size " + t.tp_size);
       if (t.ulysses_degree > 1) flags.push("--ulysses-degree " + t.ulysses_degree);
       if (t.ring_degree > 1) flags.push("--ring-degree " + t.ring_degree);
       if (t.kv_gather_degree > 1) flags.push("--kv-gather-degree " + t.kv_gather_degree);
-      flags.push("--performance-mode auto");
       if (s.hw === "arc_b" && ["fast", "instant"].includes(s.checkpoint)) {
         flags.push("--dit-layerwise-offload");
       }
@@ -53,7 +52,6 @@ export const config = (() => {
     if (s.hw === "xeon") env.push("SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu");
     env.push("HF_TOKEN=$HF_TOKEN");
     if (s.hw === "rtx5090" && ["nf4", "fp8"].includes(s.checkpoint)) {
-      flags.push("--attention-backend torch_sdpa");
       if (s.checkpoint === "fp8") {
         env.push("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0");
         flags.push("--component-residency dit=resident text_encoder=component-offload vae=component-offload");
