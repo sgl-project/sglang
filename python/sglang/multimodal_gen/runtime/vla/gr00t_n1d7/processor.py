@@ -19,7 +19,6 @@ import msgspec
 import numpy as np
 import torch
 import torchvision.transforms.v2.functional as TF
-from PIL import Image
 from scipy.spatial.transform import Rotation
 
 from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n1d7 import (
@@ -27,6 +26,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n1d7 import (
     Gr00tEmbodimentConfig,
     Gr00tN1d7PipelineConfig,
 )
+from sglang.multimodal_gen.configs.sample.gr00t_n1d7 import as_noise
 
 
 class Gr00tModelInputs(msgspec.Struct):
@@ -38,8 +38,6 @@ class Gr00tModelInputs(msgspec.Struct):
     # Qwen3-VL patches of every frame: [num_patches, patch_dim].
     pixel_values: torch.Tensor
     image_grid_thw: torch.Tensor
-    # Marks image tokens for the backbone's multimodal RoPE.
-    mm_token_type_ids: torch.Tensor
     # [1, state_history_length, state_dim], normalized and zero-padded.
     state: torch.Tensor
     # Unnormalized state per key, [state_history_length, D]; anchors relative actions.
@@ -212,30 +210,6 @@ def eval_image_transform(
     return torch.from_numpy(np.ascontiguousarray(image)).permute(2, 0, 1)
 
 
-def _as_uint8_frame(value: Any) -> np.ndarray:
-    if isinstance(value, Image.Image):
-        value = value.convert("RGB")
-    frame = np.asarray(value)
-    if frame.ndim != 3 or frame.shape[-1] != 3:
-        raise ValueError(f"video frames must be [H, W, 3], got {frame.shape}")
-    if frame.dtype != np.uint8:
-        if frame.dtype.kind == "f" or frame.min() < 0 or frame.max() > 255:
-            raise ValueError(
-                f"video frames must hold uint8 values in [0, 255], got {frame.dtype}"
-            )
-        frame = frame.astype(np.uint8)
-    return frame
-
-
-def _frames(value: Any, *, key: str, num_frames: int) -> list[np.ndarray]:
-    frames = [_as_uint8_frame(frame) for frame in value]
-    if len(frames) != num_frames:
-        raise ValueError(
-            f"video key {key!r} needs {num_frames} frames (oldest first), got {len(frames)}"
-        )
-    return frames
-
-
 def formalize_language(text: str) -> str:
     return re.sub(r"[^\w\s]", "", text.lower())
 
@@ -257,8 +231,6 @@ class Gr00tN1d7Processor:
         # Width of each action key in the model's output, before any override below.
         self._action_dims: dict[str, dict[str, int]] = {}
         for tag, embodiment in config.embodiments.items():
-            if tag not in statistics:
-                raise ValueError(f"statistics.json has no entry for embodiment {tag!r}")
             self._load_embodiment(embodiment, statistics[tag])
 
     @classmethod
@@ -281,6 +253,8 @@ class Gr00tN1d7Processor:
     def _load_embodiment(
         self, embodiment: Gr00tEmbodimentConfig, statistics: dict[str, Any]
     ) -> None:
+        # The pipeline config's load_statistics already dropped embodiments whose
+        # statistics do not fit their action layout.
         use_percentiles = self._config.use_percentiles
         tag = embodiment.tag
         self._state_bounds[tag] = {
@@ -294,29 +268,14 @@ class Gr00tN1d7Processor:
             )
             action_dims[action.key] = bounds.dim
             if self._is_relative(action):
-                if action.type == "EEF" and action.format == "DEFAULT":
-                    raise NotImplementedError(
-                        f"Relative EEF action {action.key!r} of {tag!r} uses the "
-                        "homogeneous-matrix format, which is not supported"
-                    )
-                relative = (statistics.get("relative_action") or {}).get(action.key)
-                if relative is None:
-                    raise ValueError(
-                        f"statistics.json has no relative_action statistics for "
-                        f"{action.key!r} of embodiment {tag!r}"
-                    )
                 # Isaac GR00T unnormalizes relative actions with their raw min/max
                 # even when use_percentiles is set.
-                bounds = _bounds(relative, use_percentiles=False)
+                bounds = _bounds(
+                    statistics["relative_action"][action.key], use_percentiles=False
+                )
             action_bounds[action.key] = bounds
         self._action_bounds[tag] = action_bounds
         self._action_dims[tag] = action_dims
-        total = sum(action_dims.values())
-        if total > self._config.action_dim:
-            raise ValueError(
-                f"Embodiment {tag!r} has {total} action dims, model predicts "
-                f"{self._config.action_dim}"
-            )
 
     def _is_relative(self, action: Gr00tActionKeyConfig) -> bool:
         return action.rep == "RELATIVE" and self._config.use_relative_action
@@ -329,31 +288,16 @@ class Gr00tN1d7Processor:
             start += dim
         return slices
 
-    def state_dims(self, tag: str) -> dict[str, int]:
-        return {key: bounds.dim for key, bounds in self._state_bounds[tag].items()}
-
     def _raw_state(
         self, observation: dict[str, Any], embodiment: Gr00tEmbodimentConfig
     ) -> dict[str, np.ndarray]:
-        states = observation.get("state")
-        if not isinstance(states, dict):
-            raise ValueError("observation.state must map state keys to vectors")
         history = self._config.state_history_length
-        raw = {}
-        for key, bounds in self._state_bounds[embodiment.tag].items():
-            if key not in states:
-                raise ValueError(
-                    f"observation.state is missing {key!r}; embodiment "
-                    f"{embodiment.tag!r} needs {list(embodiment.state_keys)}"
-                )
-            value = np.asarray(states[key], dtype=np.float32)
-            if value.size != history * bounds.dim:
-                raise ValueError(
-                    f"state key {key!r} needs shape [{history}, {bounds.dim}], "
-                    f"got {value.shape}"
-                )
-            raw[key] = value.reshape(history, bounds.dim)
-        return raw
+        return {
+            key: np.asarray(observation["state"][key], dtype=np.float32).reshape(
+                history, bounds.dim
+            )
+            for key, bounds in self._state_bounds[embodiment.tag].items()
+        }
 
     def _normalize_state(
         self, raw_state: dict[str, np.ndarray], embodiment: Gr00tEmbodimentConfig
@@ -377,30 +321,17 @@ class Gr00tN1d7Processor:
                     part = np.clip(part, -1.0, 1.0)
             parts.append(part.astype(np.float32))
         state = np.concatenate(parts, axis=-1)
-        if state.shape[-1] > config.state_dim:
-            raise ValueError(
-                f"Embodiment {embodiment.tag!r} has {state.shape[-1]} state dims, "
-                f"model takes {config.state_dim}"
-            )
         padded = np.zeros((1, state.shape[0], config.state_dim), dtype=np.float32)
         padded[0, :, : state.shape[-1]] = state
         return torch.from_numpy(padded)
 
     def _vlm_inputs(
-        self, observation: dict[str, Any], embodiment: Gr00tEmbodimentConfig
+        self,
+        observation: dict[str, Any],
+        embodiment: Gr00tEmbodimentConfig,
     ) -> dict[str, torch.Tensor]:
-        videos = observation.get("video")
-        if not isinstance(videos, dict):
-            raise ValueError("observation.video must map video keys to frame lists")
         num_frames = len(embodiment.video_delta_indices)
-        per_view = []
-        for key in embodiment.video_keys:
-            if key not in videos:
-                raise ValueError(
-                    f"observation.video is missing {key!r}; embodiment "
-                    f"{embodiment.tag!r} needs {list(embodiment.video_keys)}"
-                )
-            per_view.append(_frames(videos[key], key=key, num_frames=num_frames))
+        per_view = [observation["video"][key] for key in embodiment.video_keys]
         # Time-major, views within a time step: the order the model was trained on.
         images = [
             eval_image_transform(view[index], self._config)
@@ -409,9 +340,7 @@ class Gr00tN1d7Processor:
         ]
         prompt = observation.get("prompt")
         if isinstance(prompt, (list, tuple)):
-            if len(prompt) != 1:
-                raise ValueError("GR00T takes one instruction per request")
-            prompt = prompt[0]
+            (prompt,) = prompt
         language = str(prompt or "")
         if self._config.formalize_language:
             language = formalize_language(language)
@@ -435,17 +364,16 @@ class Gr00tN1d7Processor:
         noise = observation.get("noise")
         if noise is None:
             return None
-        noise = torch.as_tensor(np.asarray(noise), dtype=torch.float32)
-        expected = (self._config.action_horizon, self._config.action_dim)
-        if noise.ndim == 2:
-            noise = noise.unsqueeze(0)
-        if tuple(noise.shape) != (1, *expected):
-            raise ValueError(
-                f"noise must have shape {expected}, got {tuple(noise.shape)}"
+        return torch.from_numpy(
+            as_noise(
+                noise,
+                action_horizon=self._config.action_horizon,
+                action_dim=self._config.action_dim,
             )
-        return noise
+        )
 
     def prepare(self, observation: dict[str, Any]) -> Gr00tModelInputs:
+        """Model inputs of an observation that ``Gr00tN1d7SamplingParams`` validated."""
         embodiment = self._config.resolve_embodiment(observation.get("embodiment_tag"))
         raw_state = self._raw_state(observation, embodiment)
         vlm_inputs = self._vlm_inputs(observation, embodiment)
@@ -455,7 +383,6 @@ class Gr00tN1d7Processor:
             attention_mask=vlm_inputs["attention_mask"],
             pixel_values=vlm_inputs["pixel_values"],
             image_grid_thw=vlm_inputs["image_grid_thw"],
-            mm_token_type_ids=vlm_inputs["mm_token_type_ids"],
             state=self._normalize_state(raw_state, embodiment),
             raw_state=raw_state,
             noise=self._noise(observation),
@@ -504,15 +431,16 @@ class Gr00tN1d7Processor:
         # Arbitrary camera size; the transform resizes it to the model's input.
         frame = np.full((240, 320, 3), 127, dtype=np.uint8)
         num_frames = len(embodiment.video_delta_indices)
+        state = {
+            key: np.tile(
+                bounds.mean.astype(np.float32),
+                (self._config.state_history_length, 1),
+            )
+            for key, bounds in self._state_bounds[embodiment.tag].items()
+        }
         return {
             "embodiment_tag": embodiment.tag,
             "prompt": "warmup",
             "video": {key: [frame] * num_frames for key in embodiment.video_keys},
-            "state": {
-                key: np.broadcast_to(
-                    bounds.mean.astype(np.float32),
-                    (self._config.state_history_length, bounds.dim),
-                )
-                for key, bounds in self._state_bounds[embodiment.tag].items()
-            },
+            "state": state,
         }

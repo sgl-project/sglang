@@ -70,7 +70,7 @@ from sglang.srt.model_executor.prefill_only import (
 )
 from sglang.srt.models.qwen3_vl import Qwen3LLMModel
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda
+from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda, is_xpu
 
 # An encoder runs its whole layer stack on every rank of its TP group.
 _SINGLE_PIPELINE_STAGE = SimpleNamespace(
@@ -608,9 +608,13 @@ def _run_fp32_natively(model: nn.Module) -> None:
     """An FP32 encoder runs the reference implementation of each srt op whose
     kernel takes half precision only: on CUDA the residual-free RMSNorm (the
     fused residual one takes FP32); on AMX CPUs every RMSNorm, rotary and
-    SiluAndMul; elsewhere every RMSNorm."""
+    SiluAndMul; on XPU every RMSNorm and SiluAndMul; elsewhere every RMSNorm."""
     cuda = is_cuda()
-    amx = not cuda and is_cpu() and cpu_has_amx_support()
+    half_precision_only = ()
+    if not cuda and is_cpu() and cpu_has_amx_support():
+        half_precision_only = (SrtRotaryEmbedding, SrtSiluAndMul)
+    elif is_xpu():
+        half_precision_only = (SrtSiluAndMul,)
     for module in model.modules():
         if isinstance(module, SrtRMSNorm):
             module._forward_method = (
@@ -618,7 +622,7 @@ def _run_fp32_natively(model: nn.Module) -> None:
                 if cuda
                 else module.forward_native
             )
-        elif amx and isinstance(module, (SrtRotaryEmbedding, SrtSiluAndMul)):
+        elif isinstance(module, half_precision_only):
             module._forward_method = module.forward_native
 
 

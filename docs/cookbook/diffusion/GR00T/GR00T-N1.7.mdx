@@ -35,7 +35,8 @@ Choose it to drive, or to fine-tune for, one of the embodiments below. Actions c
 | `real_g1_relative_eef_relative_joints` | `ego_view` | -20, 0 | 49 | 53 |
 | `real_r1_pro_sharpa_relative_eef` (also `_human`) | `ego_view_res320x240_freq20`, `left_wrist_view_res320x240_freq20`, `right_wrist_view_res320x240_freq20` | -20, 0 | 62 | 62 |
 | `real_r1_pro_sharpa_relative_eef_mecka` (also `_maxinsights`) | `ego_view_cropratio_res320x240_freq30` | -30, 0 | 62 | 62 |
-| `xdof_relative_eef_relative_joint` (also `_subtask`) | `top_camera-images-rgb_320_240`, `left_camera-images-rgb_320_240`, `right_camera-images-rgb_320_240` | -30, 0 | 14 | 14 |
+
+The checkpoint also lists `xdof_relative_eef_relative_joint` and `xdof_relative_eef_relative_joint_subtask`, but their `statistics.json` entries give the wrist end-effector keys no state or action width, so their relative actions cannot be decoded. The server skips them with a warning, reports them under `unsupported_embodiments` in the metadata, and rejects requests that name them with HTTP 400.
 
 `GET /v1/actions/metadata` returns the exact video, state, and action keys of every embodiment of the served checkpoint, with the width of each key.
 
@@ -54,27 +55,46 @@ References:
 
 ## 3. Model Deployment
 
-The checkpoint holds all the weights; only the `*.json` and `*.txt` files of the Cosmos-Reason2-2B repository are downloaded. To serve without Hub access, point `--component-paths.backbone` at a local copy of those files.
+The checkpoint holds all the weights; only the `*.json` and `*.txt` files of the Cosmos-Reason2-2B repository are downloaded. To serve without Hub access, pass local copies of both:
 
-The model runs on one GPU in bf16 and needs about 8 GB of GPU memory. Fine-tuned GR00T N1.7 checkpoints in the same layout (`config.json`, `processor_config.json`, `statistics.json`, `embodiment_id.json`, safetensors weights) are served the same way; pass `--pipeline-class-name Gr00tN1d7Pipeline` when a local directory name contains neither `gr00t-n1.7` nor `gr00t_n1d7`.
+```bash Command
+sglang serve /models/GR00T-N1.7-3B \
+  --model-type diffusion \
+  --backbone-path /models/Cosmos-Reason2-2B \
+  --host 127.0.0.1 \
+  --port 30000
+```
 
-The server runs one synthetic forward at startup, so the first robot request does not pay one-time GPU setup. Requests are served one at a time; the pipeline does not run across several GPUs or in disaggregated mode.
+The model runs on one GPU in bf16, and its weights take about 6 GiB of GPU memory. It was tested on an NVIDIA A100 and on an Intel GPU (XPU). Fine-tuned GR00T N1.7 checkpoints in the same layout (`config.json`, `processor_config.json`, `statistics.json`, `embodiment_id.json`, safetensors weights) are served the same way; pass `--pipeline-class-name Gr00tN1d7Pipeline` when a local directory name contains neither `gr00t-n1.7` nor `gr00t_n1d7`.
+
+The server runs one synthetic forward at startup, so the first robot request does not pay one-time GPU setup. Each replica runs on one GPU and serves requests one at a time. To use several GPUs, run one data-parallel replica per GPU; requests are spread across the replicas:
+
+```bash Command
+sglang serve nvidia/GR00T-N1.7-3B \
+  --model-type diffusion \
+  --num-gpus 2 \
+  --dp-size 2 \
+  --host 127.0.0.1 \
+  --port 30000
+```
+
+GR00T has no tensor or sequence parallelism, and the server refuses to start with `--tp-size` or a sequence-parallel degree above 1. `--num-gpus N` alone selects sequence parallelism, so always pass `--dp-size N` with it. Disaggregated serving is not supported.
 
 ### 3.1 Action Request Schema
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `input.task` or `input.prompt` | string | Language instruction. |
-| `input.observation.video` | object | Map from video key to the frames of that view, oldest first. Each view needs one frame per frame offset of the embodiment (two for the public checkpoint: the past frame and the current one). A frame is an `[H, W, 3]` uint8 array or an image payload (`{"b64_json": ...}`). |
+| `input.task` or `input.prompt` | string | Language instruction, at most 2048 characters. |
+| `input.observation.video` | object | Map from video key to the frames of that view, oldest first. Each view needs one frame per frame offset of the embodiment (two for the public checkpoint: the past frame and the current one). A frame is an `[H, W, 3]` uint8 array or an image payload (`{"b64_json": ...}`); a view may also be one `[T, H, W, 3]` uint8 array. A frame may be at most 20 times as long as wide, and the decoded frames of a request may take at most 1280 MiB. |
 | `input.observation.state` | object | Map from state key to its raw (unnormalized) float vector. |
 | `input.observation.noise` | array, optional | Initial action noise, `[40, 132]`. Use this for deterministic debugging. |
 | `parameters.embodiment_tag` | string | Embodiment of this request. Optional only when the checkpoint has a single embodiment. |
-| `parameters.num_inference_steps` | integer, optional | Flow-matching steps. Defaults to the checkpoint's value, `4`. |
-| `parameters.seed` | integer, optional | Seed of the initial action noise. |
+| `parameters.num_inference_steps` | integer, optional | Flow-matching steps, `1` to `100`. Defaults to the checkpoint's value, `4`. |
+| `parameters.seed` | integer, optional | Seed of the initial action noise, `0` to `2**64 - 1`. Defaults to `42`, so repeated requests start from the same noise. |
 | `runtime.return_timing` | boolean, optional | Return per-stage timings. Defaults to `true`. |
 | `runtime.output_format` | `"list"` or `"numpy"`, optional | Defaults to `"list"`. |
 
-The response holds absolute actions with shape `[40, action_dim]`: the embodiment's action keys concatenated in order. `extras.action_keys` maps each key to its `[start, end)` column range. Requests with an unknown embodiment, a missing view or state key, a wrong frame count, or a wrong state width are rejected with HTTP 400.
+The response holds absolute actions with shape `[40, action_dim]`: the embodiment's action keys concatenated in order. `extras.action_keys` maps each key to its `[start, end)` column range. Requests with an unknown embodiment, a missing view or state key, a wrong frame count, a wrong state width, or a value outside these limits are rejected with HTTP 400. So are requests with images in the generic `input.images` and `input.image` fields.
 
 Camera frames are resized on the server (shortest edge to 256, 95% center crop). Send frames at the resolution the embodiment was trained on where possible, for example 320x240 for the tags above.
 

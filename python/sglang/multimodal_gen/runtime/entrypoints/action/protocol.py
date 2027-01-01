@@ -176,21 +176,9 @@ def _normalize_image_value(value: Any) -> Any:
     return value
 
 
-def _normalize_frame_stack(value: Any) -> Any:
-    """Frames of one named view: image payloads or ``frames.tolist()`` pixel lists."""
-    if isinstance(value, list):
-        return [_normalize_image_value(frame) for frame in value]
-    return value
-
-
 @ensure_media_budget()
 def _normalize_observation(observation: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(observation)
-    video = normalized.get("video")
-    if isinstance(video, dict):
-        normalized["video"] = {
-            name: _normalize_frame_stack(value) for name, value in video.items()
-        }
     images = normalized.get("images")
     if isinstance(images, dict):
         normalized["images"] = {
@@ -526,11 +514,7 @@ def build_action_sampling_params(
     sampling_params_cls = _resolve_action_sampling_params_cls(server_args)
     _check_deadline_supported(payload, server_args)
     if issubclass(sampling_params_cls, Gr00tN1d7SamplingParams):
-        return build_gr00t_n1d7_action_sampling_params(
-            payload,
-            _action_request_to_observation(payload),
-            server_args,
-        )
+        return build_gr00t_n1d7_action_sampling_params(payload, server_args)
     if issubclass(sampling_params_cls, ActionSamplingParams):
         return _build_action_model_sampling_params(
             payload,

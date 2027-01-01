@@ -1,7 +1,11 @@
 export const config = {
   modelName: "GR00T N1.7",
   github: { cookbookModel: "GR00T/GR00T-N1.7" },
-  supportedHardware: ["h100", "h200", "b200"],
+  supportedHardware: ["a100", "xpu"],
+  hardware: [
+    { id: "a100", label: "A100", vram: "40GB", vendor: "ampere" },
+    { id: "xpu", label: "Intel GPU (XPU)", vram: "GPU", vendor: "intel" },
+  ],
   runModes: () => ["python"],
   showPlaygroundLink: false,
   matchDims: [],
@@ -21,7 +25,7 @@ export const config = {
   ],
   commandBuilder: {
     defaultSelection: {
-      hw: "h100", nodes: 1, gpus_per_node: 1,
+      hw: "a100", nodes: 1, gpus_per_node: 1,
       topology_mode: "auto", tp_size: 1, ulysses_degree: 1, ring_degree: 1,
     },
     resource: {
@@ -29,7 +33,9 @@ export const config = {
         nodes: { min: 1, max: 1, disabledWhen: () => true, disabledValue: 1 },
         gpus_per_node: { min: 1, max: 1, disabledWhen: () => true, disabledValue: 1 },
       },
-      verifiedRecipes: [],
+      verifiedRecipes: ["a100", "xpu"].map((hw) => (
+        { id: `${hw}-single`, hw, nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1, default: true }
+      )),
       autoTopology: () => ({ tp_size: 1, ulysses_degree: 1, ring_degree: 1 }),
       validateTopology: (s, t) => {
         const errors = [];
@@ -46,11 +52,11 @@ export const config = {
         ? { tp_size: Number(s.tp_size), ulysses_degree: Number(s.ulysses_degree), ring_degree: Number(s.ring_degree) }
         : resource.autoTopology(s);
       const errors = resource.validateTopology(s, topology);
-      const status = errors.length ? "error" : "unverified";
+      const status = errors.length ? "error" : "verified";
       return {
         match: { hw: s.hw },
         nnodes: 1,
-        verified: false,
+        verified: errors.length === 0,
         flags: [
           `--model-path ${config.modelNames.default}`, "--model-type diffusion",
           "--host {{HOST_IP}}", "--port {{PORT}}",

@@ -101,12 +101,7 @@ class Gr00tActionEncoder(nn.Module):
     def forward(
         self, actions: torch.Tensor, timesteps: torch.Tensor, cat_ids: torch.Tensor
     ) -> torch.Tensor:
-        """Encode ``actions`` [B, T, action_dim] at ``timesteps`` [B] to [B, T, hidden_size].
-
-        W1 embeds the actions; the result is concatenated with the sinusoidal
-        encoding of the timestep (repeated over T, cast to the action dtype),
-        then ``W3(swish(W2(.)))``.
-        """
+        """``actions`` [B, T, action_dim] at ``timesteps`` [B] -> [B, T, hidden_size]."""
         action_emb = self.W1(actions, cat_ids)
         time_emb = sinusoidal_timestep_encoding(
             timesteps.unsqueeze(1).expand(-1, actions.shape[1]), self.hidden_size
@@ -155,11 +150,7 @@ class Gr00tAdaLayerNorm(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, temb: torch.Tensor) -> torch.Tensor:
-        """``norm(x) * (1 + scale) + shift`` with ``scale, shift = linear(silu(temb))``.
-
-        The chunk order here is (scale, shift); the DiT output layer uses
-        (shift, scale).
-        """
+        # (scale, shift) here; the DiT output layer chunks (shift, scale).
         scale, shift = self.linear(self.silu(temb)).chunk(2, dim=1)
         return self.norm(x) * (1 + scale[:, None]) + shift[:, None]
 
@@ -192,11 +183,9 @@ class Gr00tAttention(nn.Module):
         encoder_hidden_states: torch.Tensor | None = None,
         key_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Attend from ``hidden_states`` [B, Q, query_dim] to the keys.
+        """[B, Q, query_dim] queries over ``encoder_hidden_states`` [B, K, key_dim] (self if None).
 
-        Keys are ``encoder_hidden_states`` [B, K, key_dim], or ``hidden_states``
-        itself when that is None. ``key_mask`` is [B, K] bool, True for keys
-        that may be attended to; None attends to all keys.
+        ``key_mask`` [B, K] bool is True for keys that may be attended to.
         """
         keys = hidden_states if encoder_hidden_states is None else encoder_hidden_states
         batch_size = hidden_states.shape[0]
@@ -254,10 +243,6 @@ class Gr00tTransformerBlock(nn.Module):
         encoder_hidden_states: torch.Tensor | None = None,
         key_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """``x += attn1(norm1(x))`` then ``x += ff(norm3(x))``.
-
-        ``norm1`` takes ``temb`` only when ``self.ada_norm``.
-        """
         normed = (
             self.norm1(hidden_states, temb)
             if self.ada_norm
@@ -288,11 +273,8 @@ class Gr00tVLSelfAttention(nn.Module):
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Run every block over ``hidden_states`` [B, S, dim] with no mask.
-
-        Released checkpoints leave strict_vl_padding_mask off, so left-padded
-        VL tokens are attended to here, as in the reference.
-        """
+        # Unmasked: with strict_vl_padding_mask off the reference also attends to
+        # the left-padded VL tokens.
         for block in self.transformer_blocks:
             hidden_states = block(hidden_states)
         return hidden_states
@@ -341,16 +323,11 @@ class Gr00tAlternateVLDiT(nn.Module):
         image_mask: torch.Tensor,
         backbone_attention_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Denoise state-action tokens [B, T, inner_dim] to [B, T, output_dim].
+        """State-action tokens [B, T, inner_dim] -> [B, T, output_dim].
 
-        ``encoder_hidden_states`` is [B, S, cross_attention_dim]; ``image_mask``
-        and ``backbone_attention_mask`` are [B, S] bool. Cross-attention block
-        ``idx`` attends to valid non-image tokens when
-        ``idx % (2 * attend_text_every_n_blocks) == 0`` and to valid image
-        tokens otherwise; self-attention blocks see every state-action token.
-
-        Output: ``shift, scale = proj_out_1(silu(temb))`` (shift first), then
-        ``proj_out_2(norm_out(x) * (1 + scale) + shift)``.
+        ``image_mask`` / ``backbone_attention_mask`` are [B, S] bool over
+        ``encoder_hidden_states``; cross-attention block ``idx`` reads the text
+        tokens when ``idx % (2 * attend_text_every_n_blocks) == 0``, else the image tokens.
         """
         temb = self.timestep_encoder(timestep)
         image_key_mask = image_mask & backbone_attention_mask
@@ -450,12 +427,7 @@ class Gr00tActionHead(nn.Module):
         image_mask: torch.Tensor,
         backbone_attention_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Predict the velocity [B, action_horizon, action_dim] of ``actions`` at ``timestep`` [B].
-
-        Encode the actions, add ``position_embedding`` over the action tokens
-        when ``self.add_pos_embed``, prepend the state token, run the DiT and the
-        action decoder, and keep the last ``action_horizon`` tokens.
-        """
+        """Velocity [B, action_horizon, action_dim] of ``actions`` at ``timestep`` [B]."""
         action_features = self.action_encoder(actions, timestep, embodiment_id)
         if self.add_pos_embed:
             positions = torch.arange(actions.shape[1], device=actions.device)
@@ -482,14 +454,7 @@ class Gr00tActionHead(nn.Module):
         backbone_attention_mask: torch.Tensor,
         num_inference_steps: int,
     ) -> torch.Tensor:
-        """Integrate ``noise`` [B, action_horizon, action_dim] to normalized actions.
-
-        Euler steps of size ``1 / num_inference_steps`` from t=0. Step ``i``
-        runs at the discretized timestep
-        ``int(i / num_inference_steps * num_timestep_buckets)``, the same
-        integer for every sample. ``backbone_features`` are the raw backbone
-        outputs; the VL and state encodings do not depend on the step.
-        """
+        """Euler-integrate ``noise`` [B, action_horizon, action_dim] from t=0 to normalized actions."""
         vl_features = self.encode_vl(backbone_features)
         state_features = self.encode_state(state, embodiment_id)
         actions = noise
@@ -523,6 +488,39 @@ def _check_supported_layout(config: Gr00tN1d7PipelineConfig) -> None:
             config.vl_self_attention_positional_embeddings is not None
         ),
         "vl_self_attention num_layers=0": config.vl_self_attention_num_layers == 0,
+        **{
+            f"{prefix} {name}={value!r}": value != implemented
+            for prefix, name, value, implemented in (
+                ("dit", "activation_fn", config.dit_activation_fn, "gelu-approximate"),
+                ("dit", "attention_bias", config.dit_attention_bias, True),
+                ("dit", "upcast_attention", config.dit_upcast_attention, False),
+                (
+                    "dit",
+                    "norm_elementwise_affine",
+                    config.dit_norm_elementwise_affine,
+                    False,
+                ),
+                ("dit", "norm_eps", config.dit_norm_eps, _BLOCK_NORM_EPS),
+                (
+                    "vl_self_attention",
+                    "activation_fn",
+                    config.vl_self_attention_activation_fn,
+                    "gelu-approximate",
+                ),
+                (
+                    "vl_self_attention",
+                    "attention_bias",
+                    config.vl_self_attention_attention_bias,
+                    True,
+                ),
+                (
+                    "vl_self_attention",
+                    "upcast_attention",
+                    config.vl_self_attention_upcast_attention,
+                    False,
+                ),
+            )
+        },
         "strict_vl_padding_mask": config.strict_vl_padding_mask,
         "strict_action_padding_mask": config.strict_action_padding_mask,
     }

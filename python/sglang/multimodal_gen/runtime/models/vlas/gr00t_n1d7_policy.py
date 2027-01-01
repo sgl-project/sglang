@@ -7,7 +7,7 @@ from pathlib import Path
 
 import msgspec
 import torch
-from safetensors.torch import load_file
+from safetensors import safe_open
 from torch import nn
 from transformers import Qwen3VLConfig
 
@@ -37,7 +37,20 @@ _BACKBONE_PREFIX = "backbone.model.model."
 # The language-model head is never run: the action head reads hidden states.
 _UNUSED_PREFIXES = ("backbone.model.lm_head.",)
 
-_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+_DTYPES = {
+    "bf16": torch.bfloat16,
+    "bfloat16": torch.bfloat16,
+    "fp32": torch.float32,
+    "float32": torch.float32,
+}
+
+
+def _materialize_dtype(name: str) -> torch.dtype:
+    if name not in _DTYPES:
+        raise ValueError(
+            f"materialize_dtype must be one of {sorted(_DTYPES)}, got {name!r}"
+        )
+    return _DTYPES[name]
 
 
 class Gr00tBackboneFeatures(msgspec.Struct):
@@ -80,7 +93,7 @@ def _load_backbone_weights(
 
 
 def _split_checkpoint(
-    *, checkpoint_dir: Path, device: torch.device
+    *, checkpoint_dir: Path
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     shards = sorted(checkpoint_dir.glob("model-*.safetensors")) or sorted(
         checkpoint_dir.glob("model.safetensors")
@@ -89,13 +102,19 @@ def _split_checkpoint(
         raise FileNotFoundError(f"No model*.safetensors under {checkpoint_dir}")
     action_head_state, backbone_state, unknown = {}, {}, []
     for shard in shards:
-        for key, tensor in load_file(str(shard), device=str(device)).items():
-            if key.startswith(_ACTION_HEAD_PREFIX):
-                action_head_state[key[len(_ACTION_HEAD_PREFIX) :]] = tensor
-            elif key.startswith(_BACKBONE_PREFIX):
-                backbone_state[key[len(_BACKBONE_PREFIX) :]] = tensor
-            elif not key.startswith(_UNUSED_PREFIXES):
-                unknown.append(key)
+        # CPU: tensors loaded on the device would hold a second backbone next to its parameters.
+        with safe_open(str(shard), framework="pt", device="cpu") as tensors:
+            for key in tensors.keys():
+                if key.startswith(_ACTION_HEAD_PREFIX):
+                    action_head_state[key[len(_ACTION_HEAD_PREFIX) :]] = (
+                        tensors.get_tensor(key)
+                    )
+                elif key.startswith(_BACKBONE_PREFIX):
+                    backbone_state[key[len(_BACKBONE_PREFIX) :]] = tensors.get_tensor(
+                        key
+                    )
+                elif not key.startswith(_UNUSED_PREFIXES):
+                    unknown.append(key)
     if unknown:
         raise ValueError(
             f"Unrecognized GR00T checkpoint keys, e.g. {sorted(unknown)[:5]}"
@@ -127,16 +146,16 @@ class Gr00tN1d7PolicyModel(nn.Module):
         config: Gr00tN1d7PipelineConfig,
         device: torch.device,
     ) -> Gr00tN1d7PolicyModel:
-        dtype = _DTYPES[config.materialize_dtype]
+        dtype = _materialize_dtype(config.materialize_dtype)
         with set_default_torch_dtype(dtype), skip_init_modules():
             backbone = _build_backbone(
                 backbone_dir=backbone_dir, num_layers=config.select_layer
             )
             action_head = Gr00tActionHead(config)
         action_head_state, backbone_state = _split_checkpoint(
-            checkpoint_dir=checkpoint_dir, device=device
+            checkpoint_dir=checkpoint_dir
         )
-        # assign=True adopts the tensors already on the device instead of copying them.
+        # assign=True adopts the CPU tensors; model.to() below moves them once.
         action_head.load_state_dict(action_head_state, strict=True, assign=True)
         backbone.to(device)
         _load_backbone_weights(backbone, backbone_state)
@@ -156,13 +175,14 @@ class Gr00tN1d7PolicyModel(nn.Module):
         )
         return finalize_loaded_model(model)
 
+    # The state encoder exists in every layout; vlln is an Identity when use_vlln=False.
     @property
     def device(self) -> torch.device:
-        return self.action_head.vlln.weight.device
+        return self.action_head.state_encoder.layer1.W.device
 
     @property
     def dtype(self) -> torch.dtype:
-        return self.action_head.vlln.weight.dtype
+        return self.action_head.state_encoder.layer1.W.dtype
 
     @torch.no_grad()
     def encode_backbone(self, inputs: Gr00tModelInputs) -> Gr00tBackboneFeatures:
@@ -174,7 +194,6 @@ class Gr00tN1d7PolicyModel(nn.Module):
                 attention_mask=attention_mask,
                 pixel_values=inputs.pixel_values.to(self.device, dtype=self.dtype),
                 image_grid_thw=inputs.image_grid_thw.to(self.device),
-                mm_token_type_ids=inputs.mm_token_type_ids.to(self.device),
             )
         return Gr00tBackboneFeatures(
             features=outputs.last_hidden_state,

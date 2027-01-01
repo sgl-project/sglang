@@ -1,18 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """GR00T N1.7 action decoding and token routing, on tiny inputs without weights."""
 
+from types import SimpleNamespace
+
 import numpy as np
+import pytest
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n1d7 import (
     Gr00tN1d7PipelineConfig,
 )
+from sglang.multimodal_gen.configs.sample.gr00t_n1d7 import Gr00tN1d7SamplingParams
+from sglang.multimodal_gen.runtime.entrypoints.action import protocol
+from sglang.multimodal_gen.runtime.entrypoints.action.gr00t_n1d7 import (
+    build_gr00t_n1d7_action_sampling_params,
+)
 from sglang.multimodal_gen.runtime.models.vlas.gr00t_n1d7_core import (
     Gr00tAlternateVLDiT,
 )
 from sglang.multimodal_gen.runtime.vla.gr00t_n1d7.processor import Gr00tN1d7Processor
+from sglang.srt.multimodal import media_budget
 
 _DROID = "oxe_droid_relative_eef_relative_joint"
+_XDOF = "xdof_relative_eef_relative_joint"
 
 
 def _stats(shape, *, bound=1.0, percentile=0.5):
@@ -39,7 +49,7 @@ _STATISTICS = {
 }
 
 
-def _config() -> Gr00tN1d7PipelineConfig:
+def _config(statistics=_STATISTICS) -> Gr00tN1d7PipelineConfig:
     keys = ["eef_9d", "gripper_position"]
     views = ["exterior_image_1_left", "wrist_image_left"]
     eef = {"rep": "RELATIVE", "type": "EEF", "format": "XYZ_ROT6D"}
@@ -60,10 +70,14 @@ def _config() -> Gr00tN1d7PipelineConfig:
     config = Gr00tN1d7PipelineConfig()
     config.load_checkpoint_config(
         model_config={"model_type": "Gr00tN1d7"},
-        processor_config={"processor_kwargs": {"modality_configs": {_DROID: modality}}},
-        embodiment_ids={_DROID: 24},
+        processor_config={
+            "processor_kwargs": {
+                "modality_configs": dict.fromkeys(statistics, modality)
+            }
+        },
+        embodiment_ids={_DROID: 24, _XDOF: 27},
     )
-    config.load_statistics(_STATISTICS)
+    config.load_statistics(statistics)
     return config
 
 
@@ -123,3 +137,128 @@ def test_cross_attention_alternates_between_text_and_image_tokens():
     padding, image, text = slice(0, 1), slice(1, 3), slice(3, 5)
     assert changed_by(2, text) and not changed_by(2, image)
     assert changed_by(4, image) and not changed_by(4, padding)
+
+
+def test_embodiment_that_cannot_be_decoded_is_not_served():
+    """nvidia/GR00T-N1.7-3B lists such an embodiment: its requests failed in the decoder."""
+    zero_width = {**_STATISTICS[_DROID]["action"], "eef_9d": _stats(0)}
+    config = _config(
+        {**_STATISTICS, _XDOF: {**_STATISTICS[_DROID], "action": zero_width}}
+    )
+
+    assert config.resolve_embodiment(None).tag == _DROID
+    with pytest.raises(ValueError, match="is not served"):
+        config.resolve_embodiment(_XDOF)
+
+
+_BLANK_VIEW = [np.zeros((4, 6, 3), dtype=np.uint8)] * 2
+_IMAGE = {"b64_json": "image"}
+
+
+def _server_args():
+    return SimpleNamespace(
+        pipeline_config=_config(), output_path=None, comfyui_mode=False
+    )
+
+
+def _build(video, parameters=None, **input_fields):
+    """HTTP payload -> sampling params, as the action endpoint does."""
+    state = {"eef_9d": [0, 0, 0, 1, 0, 0, 0, 1, 0], "gripper_position": [0.0]}
+    observation = {"video": video, "state": state}
+    payload = {
+        "input": {"observation": observation, **input_fields},
+        "parameters": parameters,
+    }
+    return build_gr00t_n1d7_action_sampling_params(payload, _server_args())
+
+
+@pytest.mark.parametrize(
+    "wrist_view, input_fields, message",
+    [
+        ([_IMAGE] * 3, {}, "frames"),
+        ([[_IMAGE] * 3] * 2, {}, "frames"),
+        (_BLANK_VIEW, {"images": {"wrist": _IMAGE}}, "in observation.video"),
+    ],
+    ids=["too-many-frames", "images-inside-a-frame", "flat-camera"],
+)
+def test_misplaced_images_are_refused_before_decoding(
+    monkeypatch, wrist_view, input_fields, message
+):
+    """Only the frames an embodiment asks for are decoded."""
+    decoded = []
+    monkeypatch.setattr(protocol, "_decode_b64_image", decoded.append)
+    video = {"exterior_image_1_left": _BLANK_VIEW, "wrist_image_left": wrist_view}
+
+    with pytest.raises(ValueError, match=message):
+        _build(video, **input_fields)
+    assert not decoded
+
+
+def test_frames_share_one_decode_budget(monkeypatch):
+    """Images, arrays and pixel lists of every view count towards one limit."""
+    monkeypatch.setattr(media_budget, "MAX_DECODED_BYTES", 4 * _BLANK_VIEW[0].nbytes)
+    views = {"exterior_image_1_left": _BLANK_VIEW, "wrist_image_left": _BLANK_VIEW}
+    _build(views)
+
+    larger = np.zeros((4, 7, 3), dtype=np.uint8)
+    for frame in (larger, larger.tolist()):
+        with pytest.raises(media_budget.MediaBudgetExceeded):
+            _build({**views, "wrist_image_left": [_BLANK_VIEW[0], frame]})
+
+
+@pytest.mark.parametrize(
+    "fields, message",
+    [
+        ({"task": "x" * 2049}, "at most 2048 characters"),
+        ({"parameters": {"num_inference_steps": 101}}, "at most 100"),
+        ({"parameters": {"num_inference_steps": 2.9}}, "must be an integer"),
+        ({"parameters": {"num_inference_steps": True}}, "must be an integer"),
+        ({"parameters": {"seed": 2**64}}, "seed must be below"),
+    ],
+)
+def test_value_out_of_range_is_rejected(fields, message):
+    """Each of these must be a ValueError (HTTP 400), not rounded to a valid value."""
+    views = dict.fromkeys(["exterior_image_1_left", "wrist_image_left"], _BLANK_VIEW)
+    limits = {"num_inference_steps": 100, "seed": 2**64 - 1}
+    _build(views, limits, task="x" * 2048)
+
+    with pytest.raises(ValueError, match=message):
+        _build(views, **fields)
+
+
+@pytest.mark.parametrize(
+    "video, state, noise, message",
+    [
+        ({"wrist_image_left": _BLANK_VIEW[:1]}, {}, None, "needs 2 frames"),
+        ({"wrist_image_left": 7}, {}, None, "must be a list"),
+        (
+            {"wrist_image_left": [np.zeros((1, 21, 3), dtype=np.uint8)] * 2},
+            {},
+            None,
+            "times as long as wide",
+        ),
+        ({"wrist_image_left": [[[[0, 0, "1"]]]] * 2}, {}, None, "uint8 values"),
+        ({}, {"gripper_position": [float("nan")]}, None, "must be finite"),
+        ({}, {"gripper_position": [10**400]}, None, "must be a numeric vector"),
+        ({}, {"eef_9d": [0.0] * 9}, None, "zero rotation row"),
+        ({}, {}, np.zeros((40, 7)), "noise must have shape"),
+        ({}, {}, [[10**400]], "noise must be a numeric array"),
+    ],
+)
+def test_malformed_observation_is_rejected_before_queueing(
+    video, state, noise, message
+):
+    """A client error must fail in _adjust (HTTP 400), not inside the worker."""
+    views = dict.fromkeys(["exterior_image_1_left", "wrist_image_left"], _BLANK_VIEW)
+    pose = {"eef_9d": [0, 0, 0, 1, 0, 0, 0, 1, 0], "gripper_position": [0.0]}
+    server_args = _server_args()
+
+    def adjust(video, state, noise):
+        observation = {"video": {**views, **video}, "state": {**pose, **state}}
+        Gr00tN1d7SamplingParams(observation=observation, noise=noise)._adjust(
+            server_args
+        )
+
+    adjust({}, {}, None)
+    with pytest.raises(ValueError, match=message):
+        adjust(video, state, noise)

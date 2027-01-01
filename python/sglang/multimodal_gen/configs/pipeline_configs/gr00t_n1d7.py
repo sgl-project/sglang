@@ -6,9 +6,13 @@ from pathlib import Path
 from typing import Any
 
 import msgspec
+import numpy as np
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 # Projector slots of tags a checkpoint's embodiment_id.json may omit; mirrors
 # _PROJECTOR_INDEX_GROUPS in Isaac-GR00T gr00t/model/gr00t_n1d7/processing_gr00t_n1d7.py.
@@ -34,6 +38,8 @@ _BUILTIN_PROJECTOR_INDEX: dict[str, int] = {
 _ACTION_REPRESENTATIONS = ("RELATIVE", "DELTA", "ABSOLUTE")
 _ACTION_TYPES = ("EEF", "NON_EEF")
 _ACTION_FORMATS = ("DEFAULT", "XYZ_ROT6D", "XYZ_ROTVEC")
+# Width of an end-effector pose: xyz plus the rotation in that format.
+EEF_POSE_DIMS = {"XYZ_ROT6D": 9, "XYZ_ROTVEC": 6}
 
 
 class Gr00tActionKeyConfig(msgspec.Struct, frozen=True):
@@ -144,6 +150,66 @@ def _parse_embodiments(
     return embodiments
 
 
+def _stat_shape(stats: dict[str, Any]) -> tuple[int, ...]:
+    return np.asarray(stats["mean"]).shape
+
+
+def _key_dims(
+    embodiment: Gr00tEmbodimentConfig, statistics: dict[str, Any]
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Raw width of each state key and each action key, from statistics.json."""
+    state_dims = {
+        key: _stat_shape(statistics["state"][key])[-1] for key in embodiment.state_keys
+    }
+    action_dims = {
+        action.key: _stat_shape(statistics["action"][action.key])[-1]
+        for action in embodiment.action_keys
+    }
+    return state_dims, action_dims
+
+
+def _relative_action_problem(
+    *,
+    action: Gr00tActionKeyConfig,
+    action_dim: int,
+    state_dims: dict[str, int],
+    statistics: dict[str, Any],
+    action_horizon: int,
+) -> str | None:
+    """Why a RELATIVE action key cannot be anchored and decoded, or None."""
+    if action.type == "EEF" and action.format == "DEFAULT":
+        return f"relative EEF action {action.key!r} uses the unsupported homogeneous-matrix format"
+    relative = (statistics.get("relative_action") or {}).get(action.key)
+    if relative is None:
+        return f"no relative_action statistics for {action.key!r}"
+    relative_shape = _stat_shape(relative)
+    if relative_shape[-1] != action_dim:
+        return (
+            f"relative_action statistics of {action.key!r} are {relative_shape[-1]} wide, "
+            f"its action statistics {action_dim}"
+        )
+    if len(relative_shape) == 2 and relative_shape[0] != action_horizon:
+        return (
+            f"relative_action statistics of {action.key!r} cover {relative_shape[0]} "
+            f"steps, the action horizon is {action_horizon}"
+        )
+    reference = action.state_key or action.key
+    if reference not in state_dims:
+        return f"relative action {action.key!r} is anchored to {reference!r}, which is not a state key"
+    expected = EEF_POSE_DIMS.get(action.format) if action.type == "EEF" else action_dim
+    if not action_dim or state_dims[reference] != action_dim or action_dim != expected:
+        return (
+            f"relative {action.type} action {action.key!r} is {action_dim} wide and its "
+            f"state {reference!r} {state_dims[reference]}; they must match"
+            + (
+                f" the {action.format} pose width {expected}"
+                if action.type == "EEF"
+                else ""
+            )
+        )
+    return None
+
+
 def _optional_size(value: Any) -> tuple[int, int] | None:
     if value is None:
         return None
@@ -156,7 +222,8 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
 
     task_type: ModelTaskType = ModelTaskType.VLA_ACTION
     should_use_guidance: bool = False
-    enable_autocast: bool = True
+    # The stages run the model in materialize_dtype without autocast.
+    enable_autocast: bool = False
     generator_device: str | None = None
     policy_family: str = "gr00t_n1d7"
     materialize_dtype: str = "bf16"
@@ -188,14 +255,23 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
     dit_output_dim: int = 1024
     dit_norm_type: str = "ada_norm"
     dit_interleave_self_attention: bool = True
-    dit_final_dropout: bool = True
-    dit_positional_embeddings: str | None = None
+    # Isaac GR00T's default; only None, which the checkpoint sets, is implemented.
+    dit_positional_embeddings: str | None = "sinusoidal"
+    # Isaac GR00T's DiT defaults; only these values are implemented.
+    dit_activation_fn: str = "gelu-approximate"
+    dit_attention_bias: bool = True
+    dit_upcast_attention: bool = False
+    dit_norm_elementwise_affine: bool = False
+    dit_norm_eps: float = 1e-5
 
     vl_self_attention_num_layers: int = 4
     vl_self_attention_num_attention_heads: int = 32
     vl_self_attention_attention_head_dim: int = 64
-    vl_self_attention_final_dropout: bool = True
-    vl_self_attention_positional_embeddings: str | None = None
+    vl_self_attention_positional_embeddings: str | None = "sinusoidal"
+    # Isaac GR00T's SelfAttentionTransformer defaults; only these values are implemented.
+    vl_self_attention_activation_fn: str = "gelu-approximate"
+    vl_self_attention_attention_bias: bool = True
+    vl_self_attention_upcast_attention: bool = False
 
     # Flow matching.
     default_num_inference_steps: int = 4
@@ -211,7 +287,6 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
     use_albumentations: bool = True
     formalize_language: bool = True
     use_percentiles: bool = True
-    use_mean_std: bool = False
     clip_outliers: bool = True
     use_relative_action: bool = True
     apply_sincos_state_encoding: bool = False
@@ -224,6 +299,9 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
     # empty until a checkpoint's statistics are loaded.
     state_key_dims: dict[str, dict[str, int]] = field(default_factory=dict)
     action_key_dims: dict[str, dict[str, int]] = field(default_factory=dict)
+    # Embodiments of the checkpoint that cannot be served, with the reason; they
+    # are dropped from ``embodiments`` when the statistics load.
+    unsupported_embodiments: dict[str, str] = field(default_factory=dict)
 
     @property
     def output_action_dim(self) -> int:
@@ -233,6 +311,14 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
 
     def validate_server_args(self, server_args: Any) -> None:
         super().validate_server_args(server_args)
+        # Each replica runs the whole policy on one device; --num-gpus 2 alone
+        # resolves to sp=2, which would run the same forward twice.
+        if server_args.tp_size != 1 or server_args.sp_degree != 1:
+            raise NotImplementedError(
+                "GR00T N1.7 has no tensor or sequence parallelism (got "
+                f"tp_size={server_args.tp_size}, sp_degree={server_args.sp_degree}); "
+                "serve one replica per GPU with --num-gpus N --dp-size N"
+            )
         # The HTTP process never loads the model, so it reads the embodiment
         # layouts here to validate requests and answer /v1/actions/metadata.
         from sglang.multimodal_gen.runtime.loader.weights.hub import (
@@ -267,25 +353,77 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
                 else {}
             ),
         )
-        statistics_path = root / "statistics.json"
-        if statistics_path.is_file():
-            self.load_statistics(
-                json.loads(statistics_path.read_text(encoding="utf-8"))
-            )
+        self.load_statistics(
+            json.loads((root / "statistics.json").read_text(encoding="utf-8"))
+        )
 
     def load_statistics(self, statistics: dict[str, Any]) -> None:
-        """Record the width of every state and action key of the loaded embodiments."""
-        for tag, embodiment in self.embodiments.items():
-            if tag not in statistics:
-                raise ValueError(f"statistics.json has no entry for embodiment {tag!r}")
-            self.state_key_dims[tag] = {
-                key: len(statistics[tag]["state"][key]["mean"])
-                for key in embodiment.state_keys
-            }
-            self.action_key_dims[tag] = {
-                action.key: len(statistics[tag]["action"][action.key]["mean"])
-                for action in embodiment.action_keys
-            }
+        """Record every state and action key width; drop embodiments that cannot be served."""
+        for tag, embodiment in list(self.embodiments.items()):
+            problem = self._embodiment_problem(embodiment, statistics.get(tag))
+            if problem is not None:
+                self.unsupported_embodiments[tag] = problem
+                del self.embodiments[tag]
+                logger.warning("GR00T embodiment %r is not served: %s", tag, problem)
+                continue
+            self.state_key_dims[tag], self.action_key_dims[tag] = _key_dims(
+                embodiment, statistics[tag]
+            )
+        if not self.embodiments:
+            raise ValueError(
+                "No servable embodiment in this checkpoint: "
+                f"{self.unsupported_embodiments}"
+            )
+        if self.default_embodiment_tag in self.unsupported_embodiments:
+            raise ValueError(self._unknown_embodiment(self.default_embodiment_tag))
+
+    def _embodiment_problem(
+        self, embodiment: Gr00tEmbodimentConfig, statistics: dict[str, Any] | None
+    ) -> str | None:
+        """Why ``embodiment`` cannot be served, or None."""
+        if statistics is None:
+            return "statistics.json has no entry for it"
+        delta = [
+            action.key for action in embodiment.action_keys if action.rep == "DELTA"
+        ]
+        if delta:
+            return f"DELTA actions {delta} are not decoded"
+        missing = [
+            f"{group}.{key}"
+            for group, keys in (
+                ("state", embodiment.state_keys),
+                ("action", [action.key for action in embodiment.action_keys]),
+            )
+            for key in keys
+            if key not in statistics.get(group, {})
+        ]
+        if missing:
+            return f"statistics.json has no statistics for {missing}"
+        state_dims, action_dims = _key_dims(embodiment, statistics)
+        state_width = sum(
+            dim * 2
+            if self.apply_sincos_state_encoding and key in embodiment.state_sin_cos_keys
+            else dim
+            for key, dim in state_dims.items()
+        )
+        if state_width > self.state_dim:
+            return f"{state_width} state dims, the model takes {self.state_dim}"
+        if sum(action_dims.values()) > self.action_dim:
+            return f"{sum(action_dims.values())} action dims, the model predicts {self.action_dim}"
+        if self.use_relative_action:
+            for action in embodiment.action_keys:
+                if action.rep != "RELATIVE":
+                    continue
+                problem = _relative_action_problem(
+                    action=action,
+                    action_dim=action_dims[action.key],
+                    state_dims=state_dims,
+                    statistics=statistics,
+                    action_horizon=embodiment.action_horizon,
+                )
+                if problem is not None:
+                    return problem
+        return None
 
     def load_checkpoint_config(
         self,
@@ -348,8 +486,12 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
                 "output_dim",
                 "norm_type",
                 "interleave_self_attention",
-                "final_dropout",
                 "positional_embeddings",
+                "activation_fn",
+                "attention_bias",
+                "upcast_attention",
+                "norm_elementwise_affine",
+                "norm_eps",
             ),
         )
         self._load_transformer_cfg(
@@ -359,8 +501,10 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
                 "num_layers",
                 "num_attention_heads",
                 "attention_head_dim",
-                "final_dropout",
                 "positional_embeddings",
+                "activation_fn",
+                "attention_bias",
+                "upcast_attention",
             ),
         )
 
@@ -377,7 +521,6 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
             "use_albumentations",
             "formalize_language",
             "use_percentiles",
-            "use_mean_std",
             "clip_outliers",
             "use_relative_action",
             "apply_sincos_state_encoding",
@@ -410,6 +553,12 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
             raise ValueError(self._unknown_embodiment(self.default_embodiment_tag))
 
     def _unknown_embodiment(self, tag: str) -> str:
+        if tag in self.unsupported_embodiments:
+            return (
+                f"embodiment_tag {tag!r} is not served: "
+                f"{self.unsupported_embodiments[tag]}; this checkpoint supports "
+                f"{sorted(self.embodiments)}"
+            )
         return (
             f"Unknown embodiment_tag {tag!r}; this checkpoint supports "
             f"{sorted(self.embodiments)}"
@@ -426,6 +575,10 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
                     f"{sorted(self.embodiments)}"
                 )
             return next(iter(self.embodiments.values()))
+        if not isinstance(tag, str):
+            raise ValueError(
+                f"embodiment_tag must be a string, got {type(tag).__name__}"
+            )
         if tag not in self.embodiments:
             raise ValueError(self._unknown_embodiment(tag))
         return self.embodiments[tag]
@@ -470,6 +623,7 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
                 }
                 for tag, embodiment in self.embodiments.items()
             },
+            "unsupported_embodiments": dict(self.unsupported_embodiments),
             "defaults": {
                 "num_inference_steps": self.default_num_inference_steps,
             },
