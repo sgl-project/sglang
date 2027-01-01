@@ -123,9 +123,6 @@ class HiDreamO1ImagePipelineConfig(ImagePipelineConfig):
         num_outputs = max(1, int(batch.num_outputs_per_prompt or 1))
         return float(image_tokens * num_frames * num_outputs)
 
-    def supports_batching_image_conditioning(self):
-        return True
-
     def prepare_pos_cond_kwargs(self, batch, device, rotary_emb, dtype):
         del device, rotary_emb, dtype
         return batch.extra[HIDREAM_O1_COND_KEY]
