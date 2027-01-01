@@ -11,7 +11,7 @@ from sglang.srt.function_call.kimik2_detector import (
 from sglang.srt.parser.reasoning_parser import KimiK2Detector as KimiK2ReasoningDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(5, "base-a-test-cpu")
+register_cpu_ci(1, "base-a-test-cpu")
 register_cpu_ci(est_time=4, suite="extra-test-cpu-intel")
 
 
@@ -53,6 +53,16 @@ def _collect_streaming_tool_calls(detector, chunks, tools):
     return tool_calls, all_normal_text
 
 
+def _weather_tool(*, include_unit: bool = False) -> Tool:
+    properties = {"city": {"type": "string"}}
+    if include_unit:
+        properties["unit"] = {"type": "string"}
+    return _make_tool(
+        "get_weather",
+        {"type": "object", "properties": properties, "required": ["city"]},
+    )
+
+
 # ============================================================
 # Part 1: KimiK2Detector (function call parsing) tests
 # ============================================================
@@ -64,17 +74,7 @@ class TestKimiK2DetectorBasic(unittest.TestCase):
     def setUp(self):
         self.tools = [
             _make_tool("ReadFile"),
-            _make_tool(
-                "get_weather",
-                {
-                    "type": "object",
-                    "properties": {
-                        "city": {"type": "string"},
-                        "unit": {"type": "string"},
-                    },
-                    "required": ["city"],
-                },
-            ),
+            _weather_tool(include_unit=True),
         ]
         self.detector = KimiK2FuncDetector()
 
@@ -221,14 +221,7 @@ class TestKimiK2DetectorStreaming(unittest.TestCase):
     def setUp(self):
         self.tools = [
             _make_tool("ReadFile"),
-            _make_tool(
-                "get_weather",
-                {
-                    "type": "object",
-                    "properties": {"city": {"type": "string"}},
-                    "required": ["city"],
-                },
-            ),
+            _weather_tool(),
         ]
 
     def test_streaming_single_tool_call(self):
@@ -543,14 +536,7 @@ class TestKimiK2EndToEnd(unittest.TestCase):
     def setUp(self):
         self.tools = [
             _make_tool("ReadFile"),
-            _make_tool(
-                "get_weather",
-                {
-                    "type": "object",
-                    "properties": {"city": {"type": "string"}},
-                    "required": ["city"],
-                },
-            ),
+            _weather_tool(),
         ]
 
     def test_e2e_streaming_reasoning_to_tool_call(self):
@@ -897,10 +883,8 @@ class TestKimiK2EndToEnd(unittest.TestCase):
         """
         tc_det = KimiK2FuncDetector()
 
-        # ``weird@id`` matches the broad ``[^\\s<|]+`` capture in
-        # ``stream_tool_call_portion_regex`` but fails both the standard
-        # ``name:idx`` form and the bare-counter form, so
-        # ``_parse_tool_call_id`` returns ``(None, 0)``.
+        # ``weird@id`` fails both the standard ``name:idx`` form and the
+        # bare-counter form, so ``_parse_tool_call_id`` returns ``(None, 0)``.
         chunks = [
             "normal text before",
             "<|tool_calls_section_begin|>"
@@ -1122,14 +1106,7 @@ class TestKimiK2DetectorOpenAIIndexCompliance(unittest.TestCase):
 
     def setUp(self):
         self.tools = [
-            _make_tool(
-                "get_weather",
-                {
-                    "type": "object",
-                    "properties": {"city": {"type": "string"}},
-                    "required": ["city"],
-                },
-            ),
+            _weather_tool(),
         ]
 
     def _run(self, chunks):
@@ -1263,17 +1240,7 @@ class TestKimiK2BareCounterParsing(unittest.TestCase):
         self.detector = KimiK2FuncDetector()
         self.tools = [
             _make_tool("ReadFile"),
-            _make_tool(
-                "get_weather",
-                {
-                    "type": "object",
-                    "properties": {
-                        "city": {"type": "string"},
-                        "unit": {"type": "string"},
-                    },
-                    "required": ["city"],
-                },
-            ),
+            _weather_tool(include_unit=True),
         ]
 
     # --- _parse_tool_call_id ---
