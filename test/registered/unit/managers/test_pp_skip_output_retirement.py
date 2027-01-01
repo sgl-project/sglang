@@ -776,9 +776,20 @@ class TestLocalResult(CustomTestCase):
                 self.assertFalse(stage._pp_pd_local_result(batch))
         # Decode accepts an early-sent token into the grammar; no stage needs it.
         stage.disagg_prefill_early_send_on = True
-        self.assertTrue(
-            stage._pp_pd_local_result(_local_batch(reqs=[_local_req(grammar=object())]))
-        )
+        for takes_host_indices in (True, False):
+            req = _local_req(
+                grammar=object(),
+                return_logprob=False,
+                disagg_kv_sender=SimpleNamespace(
+                    supports_host_tensor_indices=takes_host_indices,
+                    kv_mgr=SimpleNamespace(
+                        kv_shard_size=1, enable_all_cp_ranks_for_transfer=False
+                    ),
+                ),
+            )
+            self.assertIs(
+                stage._pp_pd_local_result(_local_batch(reqs=[req])), takes_host_indices
+            )
         stage._pp_pd_local_result_on = False
         self.assertFalse(stage._pp_pd_local_result(_local_batch()))
 

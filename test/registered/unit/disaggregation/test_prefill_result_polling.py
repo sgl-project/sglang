@@ -1100,6 +1100,7 @@ class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixi
         )
         self.disagg_prefill_early_sent_rids = set()
         self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
+        self.disagg_prefill_early_send_pending = deque()
         self.sent = []
         self.schedule_stream = SimpleNamespace(
             wait_stream=lambda stream: self.stream_ops.append(("wait for", stream))
@@ -1178,7 +1179,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
 
         # A stage before the last sends now, fenced on its forward, without aux.
         stage = _PPEarlySendScheduler(is_last_rank=False)
-        stage._pp_pd_early_send_last_chunks(batch, None, launch_event)
+        stage._pp_pd_early_send_last_chunks(batch, None, launch_event, True)
         no_aux = dict(first_token_queued=False, send_aux=False)
         self.assertEqual(
             stage.sent, [("done", len(done.origin_input_ids), no_aux, launch_event)]
@@ -1188,7 +1189,9 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # The last stage sends now too: its forward writes the first token into the
         # row, and the event behind that write fences the send.
         last = _PPEarlySendScheduler(is_last_rank=True)
-        last._pp_pd_early_send_last_chunks(batch, _sampled(7, 8, 9, 10), launch_event)
+        last._pp_pd_early_send_last_chunks(
+            batch, _sampled(7, 8, 9, 10), launch_event, True
+        )
         ((rid, end_idx, kwargs, token_event),) = last.sent
         self.assertEqual(
             (rid, end_idx, kwargs),
@@ -1210,9 +1213,42 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # Customized info only exists with the result: that batch keeps its path.
         last = _PPEarlySendScheduler(is_last_rank=True)
         last._pp_pd_early_send_last_chunks(
-            batch, _sampled(7, 8, 9, 10, customized_info={"k": [1]}), launch_event
+            batch,
+            _sampled(7, 8, 9, 10, customized_info={"k": [1]}),
+            launch_event,
+            True,
         )
         self.assertEqual(last.stream_ops, [])
+
+        # A batch whose result rides the ring sends when this thread gets back
+        # after its forward ended, or before its result is processed.
+        aux = dict(first_token_queued=True, send_aux=True)
+        for due in (False, True):
+            with self.subTest(due=due):
+                first, second = _early_req("first", 5), _early_req("second", 6)
+                ring = _launched([first, second])
+                ring.forward_iter = 3
+                last = _PPEarlySendScheduler(is_last_rank=True)
+                last._pp_pd_early_send_last_chunks(
+                    ring, _sampled(7, 8), launch_event, False
+                )
+                self.assertEqual(last.sent, [])
+                ((_, token_event, _),) = last.disagg_prefill_early_send_pending
+                token_event.query = lambda: False
+                last._pp_pd_flush_early_sends(2)
+                self.assertEqual(last.sent, [])
+                # Aborted since launch: its result retires it instead.
+                second.to_finish = FINISH_ABORT("abort")
+                if due:
+                    last._pp_pd_flush_early_sends(3)
+                else:
+                    token_event.query = lambda: True
+                    last._pp_pd_flush_early_sends()
+                self.assertEqual(
+                    last.sent,
+                    [("first", len(first.origin_input_ids), aux, token_event)],
+                )
+                self.assertFalse(last.disagg_prefill_early_send_pending)
 
     def test_last_stage_keeps_auxiliary_output_on_the_result_path(self):
         self.enterContext(published_topology(pp_size=2))
@@ -1227,7 +1263,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 else:
                     result.auxiliary_host_output = object()
                 last = _PPEarlySendScheduler(is_last_rank=True)
-                last._pp_pd_early_send_last_chunks(batch, result, object())
+                last._pp_pd_early_send_last_chunks(batch, result, object(), True)
                 self.assertEqual(last.sent, [])
 
     def test_stage_keeps_the_aux_for_a_decode_that_runs_pp(self):
@@ -1236,7 +1272,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.enterContext(published_topology(pp_size=2))
         matched = _early_req("matched", 1, pulls_every_stage=False)
         stage = _PPEarlySendScheduler(is_last_rank=False)
-        stage._pp_pd_early_send_last_chunks(_launched([matched]), None, object())
+        stage._pp_pd_early_send_last_chunks(_launched([matched]), None, object(), True)
         self.assertEqual(stage.sent, [])
         self.assertEqual(stage.disagg_prefill_early_sent_rids, set())
 
@@ -1291,7 +1327,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         )
         stage = _PPEarlySendScheduler(is_last_rank=False)
         stage._pp_kv_source_layers = [0, 1, 2, 3, 4, 3, 6, 3]
-        stage._pp_pd_early_send_last_chunks(_launched([req]), None, object())
+        stage._pp_pd_early_send_last_chunks(_launched([req]), None, object(), True)
         self.assertEqual(asked, [range(3, 8)])
 
     def test_stage_layout_must_show_which_layers_a_decode_pulls(self):

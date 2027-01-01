@@ -483,10 +483,10 @@ class SchedulerPPMixin:
         )
 
     def _pp_pd_early_send_last_chunks(
-        self: Scheduler, batch: ScheduleBatch, result, launch_event
+        self: Scheduler, batch: ScheduleBatch, result, launch_event, local_result: bool
     ) -> None:
         """Queue final KV sends at launch. Only the last stage sends the first token
-        and draft rows."""
+        and draft rows, for a batch on the output ring in _pp_pd_flush_early_sends."""
         reqs = [
             (i, req)
             for i, req in enumerate(batch.reqs)
@@ -544,8 +544,29 @@ class SchedulerPPMixin:
             )
             token_event = self.device_module.Event()
             token_event.record(self.device_module.current_stream())
+        if not local_result:
+            # Sent now, these would return well before the batch's requests that
+            # wait for the ring, and new arrivals would bunch up.
+            self.disagg_prefill_early_send_pending.append(
+                (batch.forward_iter, token_event, reqs)
+            )
+            return
         for _, req in reqs:
             self._pp_pd_send_last_chunk_early(req, token_event, send_aux=True)
+
+    def _pp_pd_flush_early_sends(self: Scheduler, due_forward_iter: int = -1) -> None:
+        """Last stage: send the held last chunks of ring batches whose forward ended,
+        or whose result is processed next (up to due_forward_iter)."""
+        pending = self.disagg_prefill_early_send_pending
+        while pending:
+            forward_iter, token_event, reqs = pending[0]
+            if forward_iter > due_forward_iter and not token_event.query():
+                return
+            pending.popleft()
+            for _, req in reqs:
+                # Aborted since launch: its result retires it instead.
+                if not is_aborted(req):
+                    self._pp_pd_send_last_chunk_early(req, token_event, send_aux=True)
 
     def _pp_pd_send_last_chunk_early(
         self: Scheduler, req: Req, wait_event, send_aux: bool
@@ -611,8 +632,14 @@ class SchedulerPPMixin:
             and not batch.pp_linker_load
             and not batch.return_logprob
             and not any(
-                # Without early sends each stage's grammar accepts the token.
-                (req.grammar is not None and not self.disagg_prefill_early_send_on)
+                # A token that does not leave early goes into every stage's grammar.
+                (
+                    req.grammar is not None
+                    and not (
+                        self.disagg_prefill_early_send_on
+                        and _may_send_last_chunk_early(req)
+                    )
+                )
                 or req.return_sampling_mask
                 or not req.disagg_pp_local_result
                 # No decode reads the aux: the first stage may stream this token as
@@ -702,6 +729,7 @@ class SchedulerPPMixin:
             self.disagg_prefill_early_sent_rids = set()
             self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
             self.disagg_prefill_deferred_frees = {}
+            self.disagg_prefill_early_send_pending = deque()
             logger.info(
                 "PP PD prefill: each stage sends a request's last KV chunk when its "
                 "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
@@ -782,8 +810,13 @@ class SchedulerPPMixin:
                     )
                     if early_send:
                         self._pp_pd_early_send_last_chunks(
-                            cur_batch, result, self.launch_event
+                            cur_batch,
+                            result,
+                            self.launch_event,
+                            self.mb_metadata[mb_id].pd_local_result,
                         )
+                if early_send:
+                    self._pp_pd_flush_early_sends()
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -794,6 +827,9 @@ class SchedulerPPMixin:
 
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
+                    if early_send:
+                        # The result path would send them again otherwise.
+                        self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
                         next_batch_result,
