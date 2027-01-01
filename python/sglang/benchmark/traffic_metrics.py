@@ -96,6 +96,13 @@ def retokenize_output_len(
     )
 
 
+def _generated_len(output: RequestFuncOutput, retokenized_len: int) -> int:
+    # Without usage, output_len can be the request cap even after early EOS.
+    if getattr(output, "output_len_reported", True):
+        return output.output_len
+    return retokenized_len
+
+
 def calculate_metrics(
     input_requests: Optional[List[DatasetRow]],
     outputs: List[RequestFuncOutput],
@@ -133,8 +140,11 @@ def calculate_metrics(
                 total_input += input_requests[i].prompt_len
                 total_input_text += input_requests[i].text_prompt_len
                 total_input_vision += input_requests[i].vision_prompt_len
-            if output_len > 1:
-                tpots.append((outputs[i].latency - outputs[i].ttft) / (output_len - 1))
+            generated_len = _generated_len(outputs[i], retokenized_output_len)
+            if generated_len > 1:
+                tpots.append(
+                    (outputs[i].latency - outputs[i].ttft) / (generated_len - 1)
+                )
             if use_retokenized_itl:
                 pending_itl = 0.0
                 for k, itl in enumerate(outputs[i].itl):
@@ -205,15 +215,8 @@ def calculate_metrics(
             # A streaming chunk can bundle multiple tokens (e.g., under
             # speculative decoding), so estimate the per-second distribution by
             # weighting each chunk with the request's mean tokens per chunk,
-            # matching steady_state.py. When the server did not report
-            # completion_tokens, output.output_len is the requested max_tokens,
-            # so fall back to the retokenized count to avoid overestimating
-            # early-EOS replies.
-            peak_output_len = (
-                output.output_len
-                if getattr(output, "output_len_reported", True)
-                else retokenized_output_len
-            )
+            # matching steady_state.py.
+            peak_output_len = _generated_len(output, retokenized_output_len)
             tokens_per_chunk = peak_output_len / len(token_times)
 
             for token_time in token_times:

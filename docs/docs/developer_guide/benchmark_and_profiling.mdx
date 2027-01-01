@@ -42,6 +42,8 @@ Use `server_traffic` by default.
 
 **`server_traffic`** is an async HTTP client that sends requests to a running server at a controlled rate and concurrency, and reports TTFT, TPOT, ITL, and throughput. Use `num-prompts >= 5 * max-concurrency` for steady-state numbers.
 
+TPOT uses the server's completion token count when available. If the server omits usage, the client estimates this count by retokenizing the response. Responses with fewer than two tokens are excluded from TPOT statistics.
+
   ```bash Command
   python3 -m sglang.benchmark.server_traffic --backend sglang --max-concurrency 16 --num-prompts 80 --random-input-len 256 --random-output-len 32 --dataset-name random
   ```
