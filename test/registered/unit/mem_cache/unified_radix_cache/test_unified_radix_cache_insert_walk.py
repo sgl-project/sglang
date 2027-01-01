@@ -1055,6 +1055,23 @@ class TestStreamingSessionLockLifecycle(
         cache.session.release_session("s")
         cache.sanity_check()
 
+    def test_release_swa_prefix_lock_releases_short_prefix_reaching_root(self):
+        cache, allocator, pool = build_fixture(self.cfg)
+        # Shorter than sliding_window_size (4), so SWA lock covers to root with UUID None.
+        tokens = list(range(1, 4))
+        req = self._admitted_turn(cache, allocator, pool, tokens, self._session("s"))
+        cache.maybe_hand_to_session(req)
+        cache.checkpoint(req, up_to=len(tokens))
+        slot = cache.session.slots["s"]
+
+        self.assertIn(ComponentType.SWA, slot.lock.receipt.component_lock_uuids)
+        self.assertIsNone(slot.lock.receipt.component_lock_uuids[ComponentType.SWA])
+
+        cache.release_swa_prefix_lock(req)
+        self.assertTrue(slot.lock.swa_released)
+        cache.session.release_session("s")
+        cache.sanity_check()
+
     def test_later_turn_borrows_without_publishing(self):
         cache, allocator, pool = build_fixture(self.cfg)
         slot, req = self._later_turn(cache, allocator, pool)
