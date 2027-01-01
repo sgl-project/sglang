@@ -48,12 +48,9 @@ def extra_groups_for_head_shards(ngroups: int, tp_size: int):
     """Compute the increase in group numbers to account for
     replication in order to accompany the head shards."""
 
-    # in the case ngoups % tp_size == 0, this will be zero
-    if ngroups % tp_size == 0:
-        return 0
-
-    # for n_groups == 1, this is exactly tp_size - n_groups
-    return tp_size - ngroups
+    # Round up to whole shards; zero when tp_size already divides ngroups.
+    remainder = ngroups % tp_size
+    return 0 if remainder == 0 else tp_size - remainder
 
 
 @dataclass(kw_only=True, frozen=True)

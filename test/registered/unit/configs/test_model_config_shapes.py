@@ -1,6 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
+from sglang.srt.configs.mamba_utils import Mamba2StateShape
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
@@ -227,6 +228,27 @@ class TestModelConfigShapes(CustomTestCase):
         model_config.hf_text_config = target
         model_config._config_draft_model()
         self.assertIn("linear_attention", target.layers_block_type)
+
+
+class TestMambaStateShapeAlignment(CustomTestCase):
+    def test_group_padding_rounds_up_when_groups_exceed_tp_size(self):
+        """Rounding Mamba groups to whole TP shards must keep every group:
+        eight groups on TP3 pad to nine and on TP6 to twelve, never fewer."""
+        base = dict(
+            intermediate_size=96,
+            num_heads=24,
+            head_dim=4,
+            state_size=4,
+            conv_kernel=4,
+        )
+        for tp_size, padded_groups in ((3, 9), (6, 12)):
+            with self.subTest(tp_size=tp_size):
+                shape = Mamba2StateShape.create(
+                    tp_world_size=tp_size, n_groups=8, **base
+                )
+                expected_conv_dim = 96 + 2 * padded_groups * 4
+                self.assertEqual(shape.conv_dim, expected_conv_dim)
+                self.assertEqual(shape.conv[0], (expected_conv_dim // tp_size, 3))
 
 
 if __name__ == "__main__":
