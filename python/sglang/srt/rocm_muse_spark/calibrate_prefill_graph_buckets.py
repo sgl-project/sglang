@@ -38,7 +38,9 @@ if __name__ == "__main__":
     )
     from sglang.srt.layers.quantization import unquant
     from sglang.srt.rocm_muse_spark import router_pooler
-    from sglang.srt.rocm_muse_spark.fused_muse_spark_routing import FusedMuseSparkRouting
+    from sglang.srt.rocm_muse_spark.fused_muse_spark_routing import (
+        FusedMuseSparkRouting,
+    )
 
     tp = int(sys.argv[1])
     cap = int(sys.argv[2])
@@ -60,7 +62,6 @@ if __name__ == "__main__":
     )
     method = unquant.UnquantizedLinearMethod()
 
-
     def make_linear(n, k, rowmajor=False, weight=None):
         layer = torch.nn.Module()
         w = (
@@ -73,7 +74,6 @@ if __name__ == "__main__":
             layer.small_m_rowmajor = True
         method.process_weights_after_loading(layer)
         return layer
-
 
     qkv_n, o_k = (2304, 1024) if tp == 8 else (4608, 2048)
     qkv = make_linear(qkv_n, 8192)
@@ -104,7 +104,6 @@ if __name__ == "__main__":
         router_score_division_eps=1e-20,
     )
 
-
     def dense(
         x, layer
     ):  # rocm_muse_spark.model._dense_linear below the FP8 prefill widths (no muse tuned table)
@@ -112,13 +111,11 @@ if __name__ == "__main__":
             return rowmajor_gemm(x, layer.weight)
         return method.apply(layer, x)
 
-
     def router_logits(x):  # MuseSpark1xMoE._router_logits (TLX off, router in FP32)
         if router_gemv_fp32_supported(x, router_w):
             return router_gemv_fp32(x, router_w)
         r = router_gemm_tuned(x, router_w)
         return r if r is not None else torch.mm(x.float(), router_w)
-
 
     def front(x):  # MuseSpark1xMoE.route
         m = x.shape[0]
@@ -131,8 +128,9 @@ if __name__ == "__main__":
         s, i = routing.forward(None, logits, 8, True)
         return (logits, s, i, dense(x, pooler))
 
-
-    def ar_attn(m):  # aiter custom AR kernel class of the [m, 8192] bf16 attention output
+    def ar_attn(
+        m,
+    ):  # aiter custom AR kernel class of the [m, 8192] bf16 attention output
         # 1-stage and 2-stage both sum the ranks in order 0..n-1 (bitwise equal); the LL / LL128 kernels are kept apart
         numel = 8192 * m
         if tp == 8:
@@ -143,7 +141,6 @@ if __name__ == "__main__":
             return "ll128"
         return "fixed"
 
-
     def ar_moe(
         m,
     ):  # MoE output all-reduce: the fused finalize-AR (rank-order sum) or the aiter AR of [m, 4096]
@@ -152,7 +149,6 @@ if __name__ == "__main__":
                 return "fixed"
             return "ll" if 4096 * m <= 4 * 8192 else "fixed"
         return "fixed"  # TP4 column-split finalize-AR (M <= 1024) and the aiter 2-stage above: rank order 0..3
-
 
     X = torch.randn(cap + 8, 8192, device=dev).bfloat16()
     XO = torch.randn(cap + 8, o_k, device=dev).bfloat16()
@@ -165,16 +161,13 @@ if __name__ == "__main__":
     }
     cache = {}
 
-
     def out(name, m):  # eager, as an eager prefill of m rows runs it
         key = (name, m)
         if key not in cache:
             cache[key] = tuple(t.clone() for t in ops[name](m))
         return cache[key]
 
-
     gcache = {}
-
 
     def out_graph(
         name, b
@@ -195,13 +188,11 @@ if __name__ == "__main__":
             del g, res
         return gcache[key]
 
-
     def same(name, m, b):
         a, p = out(name, m), (out(name, b) if EAGER_REF else out_graph(name, b))
         return len(a) == len(p) and all(
             u.shape[1:] == v.shape[1:] and torch.equal(u, v[:m]) for u, v in zip(a, p)
         )
-
 
     def diff_ops(m, b):
         bad = [n for n in ops if not same(n, m, b)]
@@ -211,10 +202,8 @@ if __name__ == "__main__":
             bad.append("ar_moe")
         return bad
 
-
     def bucket_of(m, bs):
         return min(b for b in bs if b >= m)
-
 
     base = sorted(set(b for b in base if b <= cap) | {cap})
     # diagnostics on the base list
@@ -225,7 +214,6 @@ if __name__ == "__main__":
             for n in diff_ops(m, b):
                 stats.setdefault(n, []).append(m)
 
-
     def ranges(ms):
         r = []
         for m in ms:
@@ -234,7 +222,6 @@ if __name__ == "__main__":
             else:
                 r.append([m, m])
         return [tuple(x) for x in r]
-
 
     for n, ms in stats.items():
         print(f"base list: {n}: {len(ms)} M differ: {ranges(ms)}", flush=True)
