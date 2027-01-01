@@ -609,3 +609,5 @@ class Magi2BaseTurboLoader(_BaseVAELoader):
                 and envs.SGLANG_MAGI2_ROCM_VAE_WARMUP
             ):
                 model.warmup_gpu()
+        elif isinstance(model, Magi2TurboVAE) and current_platform.is_npu():
+            current_platform.optimize_vae(model)
