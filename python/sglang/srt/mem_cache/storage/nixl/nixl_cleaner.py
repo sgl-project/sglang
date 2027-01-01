@@ -196,21 +196,29 @@ class HiCacheL3Cleaner:
             max_workers=self.unlink_workers,
             thread_name_prefix="hicache-l3-unlink",
         ) as pool:
-            idx = 0
-            while idx < len(ordered) and not self._stop.is_set():
-                batch = ordered[idx : idx + self.recheck_groups]
+            active_dirs = hot_dirs
+            for start in range(0, len(ordered), self.recheck_groups):
+                if self._stop.is_set() or not active_dirs:
+                    break
+                # A group can span disks. Evict it whole if any disk still needs space.
+                batch = [
+                    group
+                    for group in ordered[start : start + self.recheck_groups]
+                    if not group.base_dirs.isdisjoint(active_dirs)
+                ]
+                if not batch:
+                    continue
                 paths = list(self._iter_group_paths(batch))
                 for removed, removed_bytes in pool.map(_safe_unlink, paths):
                     if removed:
                         deleted_files += 1
                         bytes_deleted += removed_bytes
                 deleted_groups += len(batch)
-                idx += len(batch)
-
-                if all(
-                    self._disk_usage_pct(path) < self.low_watermark for path in hot_dirs
-                ):
-                    break
+                active_dirs = {
+                    path
+                    for path in active_dirs
+                    if self._disk_usage_pct(path) >= self.low_watermark
+                }
 
         final_pcts = {path: self._disk_usage_pct(path) for path in self.storage_dirs}
         logger.info(

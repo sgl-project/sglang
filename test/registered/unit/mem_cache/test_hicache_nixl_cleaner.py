@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from sglang.srt.mem_cache.storage.nixl.nixl_cleaner import (
@@ -159,6 +160,25 @@ class TestHiCacheL3Cleaner(CustomTestCase):
         self._run_single_group_cleanup()
         self.assertFalse(any(os.path.exists(path) for path in old_paths))
         self.assertTrue(all(os.path.exists(path) for path in new_paths))
+
+    def test_tick_skips_groups_on_a_disk_below_the_low_watermark(self):
+        """A second hot disk must not force continued eviction on a recovered disk."""
+        first, second = self.base_dirs
+        oldest = Path(first, "00", "oldest")
+        retained = Path(first, "00", "retained")
+        other = Path(second, "00", "other")
+        for mtime, path in enumerate((oldest, retained, other), start=1):
+            path.touch()
+            os.utime(path, (mtime, mtime))
+
+        cleaner = HiCacheL3Cleaner(self.base_dirs, tp_rank=0, recheck_groups=1)
+        pressure = {first: oldest, second: other}
+        cleaner._disk_usage_pct = lambda path: 90.0 if pressure[path].exists() else 60.0
+
+        self.assertTrue(cleaner._tick())
+        self.assertFalse(oldest.exists())
+        self.assertFalse(other.exists())
+        self.assertTrue(retained.exists())
 
     def test_tick_ignores_non_bucket_directories(self):
         """Only hash-bucket directories are treated as NIXL FILE cache entries."""
