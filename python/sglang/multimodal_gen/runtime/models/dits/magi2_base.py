@@ -4665,16 +4665,23 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             block.attention._sol_stats = self.sol_attn_stats
             if isinstance(block.mlp, _MoE):
                 block.mlp.moe_mlp.npu_shared_overlap = config.npu_shared_expert_overlap
-        if envs.SGLANG_MAGI2_SM90_EP_DIRECT and self.size == 8:
-            from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
+        if (
+            self.size in (2, 4, 8)
+            and torch.version.cuda is not None
+            and torch.version.hip is None
+            and cfg.moe_num_heads % self.size == 0
+            and (cfg.split_merge_intermediate_size // self.size) % 8 == 0
+        ):
+            from sglang.kernels.ops.diffusion import Magi2DirectEPExchange
 
-            if is_cuda_cap(9, 0):
-                from sglang.kernels.ops.diffusion import Magi2EP8Exchange
-
-                exchange = Magi2EP8Exchange(ep_group)
-                for block in self.blocks:
-                    if isinstance(block.mlp, _MoE):
-                        block.mlp.moe_mlp.direct_ep8 = exchange
+            exchange = Magi2DirectEPExchange(
+                ep_group,
+                num_heads=cfg.moe_num_heads,
+                head_dim=cfg.split_merge_intermediate_size // cfg.moe_num_heads,
+            )
+            for block in self.blocks:
+                if isinstance(block.mlp, _MoE):
+                    block.mlp.moe_mlp.direct_ep = exchange
         self.register_buffer("bands", freq_bands(cfg.rope_bands), persistent=False)
         self.__post_init__()
 

@@ -4223,3 +4223,333 @@ def test_magi2_base_audio_stats_vae_files_and_dense_dir_resolution(
     assert ckpt.resolve_magi2_base_dense_dir(str(int4_root)) == str(
         int4_root / "v1" / "MAGI-2-int4" / "base"
     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires NVIDIA CUDA",
+)
+def test_direct_ep_kernel_bit_exact_ep2_ep4_ep8():
+    """Verify 0-ULP bit-exact _put_u64 gather & scatter across EP2/EP4/EP8 and odd T."""
+    from sglang.kernels.ops.diffusion.layout.magi2_ep8_triton import (
+        _put_u64,
+        _select_put_tile,
+    )
+
+    dev = torch.device("cuda")
+    for ep_size in (2, 4, 8):
+        local_heads = 16 // ep_size
+        head_dim = 512
+        w_loc = local_heads * head_dim
+        w_loc_u64 = w_loc // 4
+        rb, cb, nw = _select_put_tile(w_loc_u64)
+        for rows in (1, 2, 3, 5, 73, 1025):
+            xs = [
+                torch.randint(
+                    -32768, 32768, (rows, 8192), dtype=torch.int16, device=dev
+                ).view(torch.bfloat16)
+                for _ in range(ep_size)
+            ]
+            bufs = [
+                torch.zeros((rows, 8192), dtype=torch.bfloat16, device=dev)
+                for _ in range(ep_size)
+            ]
+            peers = torch.tensor(
+                [b.data_ptr() for b in bufs], dtype=torch.int64, device=dev
+            )
+            n_row_tiles = (rows + rb - 1) // rb
+            grid = (min(256, n_row_tiles * (w_loc_u64 // cb) * ep_size),)
+            for r in range(ep_size):
+                _put_u64[grid](
+                    xs[r],
+                    peers,
+                    r,
+                    rows,
+                    ep_size,
+                    w_loc_u64,
+                    False,
+                    rb,
+                    cb,
+                    num_warps=nw,
+                )
+            torch.cuda.synchronize()
+            packed = [
+                x.view(rows, ep_size, local_heads, head_dim)
+                .transpose(0, 1)
+                .contiguous()
+                for x in xs
+            ]
+            for p in range(ep_size):
+                ref_owned = torch.stack(
+                    [packed[r][p] for r in range(ep_size)], dim=0
+                ).view(rows * ep_size, local_heads, head_dim)
+                got_owned = bufs[p].view(rows * ep_size, local_heads, head_dim)
+                assert torch.equal(
+                    got_owned.view(torch.int16), ref_owned.view(torch.int16)
+                ), f"EP{ep_size} gather mismatch rows={rows} peer={p}"
+
+            owned_in = [
+                b.clone().view(rows * ep_size, local_heads, head_dim) for b in bufs
+            ]
+            bufs_out = [
+                torch.zeros((rows, 8192), dtype=torch.bfloat16, device=dev)
+                for _ in range(ep_size)
+            ]
+            peers_out = torch.tensor(
+                [b.data_ptr() for b in bufs_out], dtype=torch.int64, device=dev
+            )
+            for r in range(ep_size):
+                _put_u64[grid](
+                    owned_in[r],
+                    peers_out,
+                    r,
+                    rows,
+                    ep_size,
+                    w_loc_u64,
+                    True,
+                    rb,
+                    cb,
+                    num_warps=nw,
+                )
+            torch.cuda.synchronize()
+            for r in range(ep_size):
+                assert torch.equal(
+                    bufs_out[r].view(torch.int16), xs[r].view(torch.int16)
+                ), f"EP{ep_size} scatter mismatch rows={rows} rank={r}"
+
+
+def test_direct_ep_exchange_guards_and_mounting():
+    """Verify EP2/EP4/EP8 validation, shared mounting on Magi2BaseDiT, and exact SM allowlist."""
+    from sglang.kernels.ops.diffusion import Magi2DirectEPExchange, Magi2EP8Exchange
+    from sglang.kernels.ops.diffusion.common import platform as diff_platform
+    from sglang.multimodal_gen.runtime.models.dits import magi2_moe
+
+    fake_group = object()
+    for bad_size in (1, 3, 6):
+        with (
+            patch("torch.distributed.get_world_size", return_value=bad_size),
+            patch("torch.distributed.get_rank", return_value=0),
+            pytest.raises(ValueError),
+        ):
+            Magi2DirectEPExchange(fake_group)
+
+    with (
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.get_rank", return_value=0),
+        pytest.raises(ValueError),
+    ):
+        Magi2EP8Exchange(fake_group)
+
+    cfg = _tiny()
+    cfg.arch_config.num_layers = 4
+    cfg.arch_config.mm_layers = (0, 3)
+    cfg.arch_config.moe_layers = (1, 2)
+    cfg.arch_config.moe_num_heads = 4
+    cfg.arch_config.split_merge_intermediate_size = 256
+    with (
+        patch.object(torch.version, "cuda", "12.8"),
+        patch.object(torch.version, "hip", None),
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.get_rank", return_value=0),
+    ):
+        model = Magi2BaseDiT(cfg, ep_group=fake_group)
+    ex1 = model.blocks[1].mlp.moe_mlp.direct_ep
+    ex2 = model.blocks[2].mlp.moe_mlp.direct_ep
+    assert isinstance(ex1, Magi2DirectEPExchange)
+    assert ex1 is ex2
+
+    moe = model.blocks[1].mlp.moe_mlp
+    x_ten = torch.empty((16, 256), dtype=torch.bfloat16)
+    with (
+        torch.no_grad(),
+        patch.object(torch.version, "hip", None),
+        patch(
+            "torch.distributed.get_backend",
+            return_value=torch.distributed.Backend.NCCL,
+        ),
+        patch("torch.distributed.all_reduce"),
+        patch.object(magi2_moe, "_exchange_group_is_nvlink", return_value=True),
+    ):
+        for cap, expected in (
+            ((9, 0), True),
+            ((10, 0), True),
+            ((10, 3), True),
+            ((8, 0), False),
+            ((8, 9), False),
+            ((12, 0), False),
+        ):
+            magi2_moe._direct_ep_supported.cache_clear()
+            with patch.object(
+                diff_platform, "cuda_device_capability", return_value=cap
+            ):
+                assert moe._can_direct_ep(x_ten) is expected
+
+        magi2_moe._direct_ep_supported.cache_clear()
+        with (
+            patch.object(torch.version, "hip", "6.3.0"),
+            patch.object(diff_platform, "cuda_device_capability", return_value=(9, 0)),
+        ):
+            assert not moe._can_direct_ep(x_ten)
+    magi2_moe._direct_ep_supported.cache_clear()
+
+
+def test_direct_ep_asymmetric_rank_alloc_failure_coordinates_fallback():
+    """Asymmetric rank-local failure must coordinate via MIN all_reduce before rendezvous."""
+    import sys
+
+    from sglang.kernels.ops.diffusion import Magi2DirectEPExchange
+
+    fake_group = object()
+    with (
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.get_rank", side_effect=[0, 1]),
+    ):
+        exch_r0 = Magi2DirectEPExchange(fake_group, num_heads=4, head_dim=64)
+        exch_r1 = Magi2DirectEPExchange(fake_group, num_heads=4, head_dim=64)
+
+    rendezvous_calls = 0
+
+    def _fake_empty(shape, *, dtype, device):
+        # Rank 0 allocates locally, rank 1 hits local OOM.
+        if current_rank[0] == 1:
+            raise RuntimeError("simulated rank-1 symmetric OOM")
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    def _fake_rendezvous(buf, group):
+        nonlocal rendezvous_calls
+        rendezvous_calls += 1
+        raise AssertionError("rendezvous must not run when any rank failed allocation")
+
+    fake_sym = SimpleNamespace(empty=_fake_empty, rendezvous=_fake_rendezvous)
+    votes: list[int] = []
+    current_rank = [0]
+
+    def _collect_vote(tensor, *, op, group):
+        assert op == torch.distributed.ReduceOp.MIN
+        assert group is fake_group
+        votes.append(int(tensor.item()))
+        tensor.fill_(0)  # MIN across rank 0 (1) and rank 1 (0) is 0.
+
+    with (
+        patch.dict(sys.modules, {"torch.distributed._symmetric_memory": fake_sym}),
+        patch.object(torch.distributed, "_symmetric_memory", fake_sym, create=True),
+        patch.object(torch.cuda, "is_available", return_value=False),
+        patch.object(torch.cuda, "current_stream", return_value=SimpleNamespace()),
+        patch.object(
+            torch.cuda,
+            "Stream",
+            return_value=SimpleNamespace(device=torch.device("cpu")),
+        ),
+        patch.object(
+            torch.cuda,
+            "get_device_properties",
+            return_value=SimpleNamespace(multi_processor_count=132),
+        ),
+        patch("torch.distributed.all_reduce", side_effect=_collect_vote),
+    ):
+        current_rank[0] = 0
+        ok0 = exch_r0.ensure_reserved(16, torch.device("cpu"))
+        current_rank[0] = 1
+        ok1 = exch_r1.ensure_reserved(16, torch.device("cpu"))
+
+    assert votes == [1, 0]
+    assert rendezvous_calls == 0
+    assert not ok0 and not ok1
+    assert exch_r0._unavailable and exch_r1._unavailable
+    assert exch_r0.buffer is None and exch_r1.buffer is None
+
+
+def test_direct_ep_pinned_graph_allocations_released_on_eviction():
+    """Growing sequence lengths release old symmetric buffers as soon as captured graphs evict."""
+    import gc
+    import sys
+    import weakref
+
+    from sglang.kernels.ops.diffusion import Magi2DirectEPExchange
+
+    class _FakeGraphOwner:
+        def __init__(self):
+            self._segments = [object()]
+
+        def reset(self):
+            self._segments.clear()
+
+    class _FakeHandle:
+        def __init__(self, buf):
+            self._buf = buf
+            self.barriers = 0
+
+        def barrier(self, channel: int = 0):
+            self.barriers += 1
+
+        def get_buffer(self, peer: int, shape, dtype):
+            return self._buf
+
+    fake_group = object()
+    with (
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.get_rank", return_value=0),
+    ):
+        exch = Magi2DirectEPExchange(fake_group, num_heads=4, head_dim=64)
+
+    fake_sym = SimpleNamespace(
+        empty=lambda shape, *, dtype, device: torch.empty(
+            shape, dtype=dtype, device=device
+        ),
+        rendezvous=lambda buf, group: _FakeHandle(buf),
+    )
+    fake_stream = SimpleNamespace(
+        device=torch.device("cpu"),
+        synchronize=lambda: None,
+        wait_stream=lambda other: None,
+    )
+
+    with (
+        patch.dict(sys.modules, {"torch.distributed._symmetric_memory": fake_sym}),
+        patch.object(torch.distributed, "_symmetric_memory", fake_sym, create=True),
+        patch.object(torch.cuda, "is_available", return_value=False),
+        patch.object(torch.cuda, "current_stream", return_value=fake_stream),
+        patch.object(torch.cuda, "Stream", return_value=fake_stream),
+        patch.object(
+            torch.cuda,
+            "get_device_properties",
+            return_value=SimpleNamespace(multi_processor_count=132),
+        ),
+        patch("torch.distributed.all_reduce"),
+    ):
+        # 1. Eager growth without graph capture never retains old buffers.
+        assert exch.ensure_reserved(8, torch.device("cpu"))
+        ref_r8 = weakref.ref(exch.buffer)
+        assert exch.ensure_reserved(16, torch.device("cpu"))
+        gc.collect()
+        assert ref_r8() is None
+        assert len(exch._pinned_graph_allocations) == 0
+
+        # 2. Capture graph G1 on rows=16, then grow to rows=32 while G1 is live.
+        g1 = _FakeGraphOwner()
+        exch._record_graph_capture(g1)
+        ref_r16 = weakref.ref(exch.buffer)
+        assert exch.ensure_reserved(32, torch.device("cpu"))
+        assert len(exch._pinned_graph_allocations) == 1
+        assert ref_r16() is not None  # Safe: G1 still references rows=16 buffer.
+
+        # 3. Capture graph G2 on rows=32, grow to rows=64, then evict G1 (GC) & reset G2.
+        g2 = _FakeGraphOwner()
+        exch._record_graph_capture(g2)
+        ref_r32 = weakref.ref(exch.buffer)
+        assert exch.ensure_reserved(64, torch.device("cpu"))
+        assert len(exch._pinned_graph_allocations) == 2
+
+        # Evicting G1 immediately releases rows=16 buffer via weakref callback, keeping G2's.
+        del g1
+        gc.collect()
+        assert len(exch._pinned_graph_allocations) == 1
+        assert ref_r16() is None
+        assert ref_r32() is not None
+
+        # Resetting G2's segments (like BCG _drop_entry / BreakableCUDAGraph.reset) releases rows=32.
+        g2.reset()
+        assert exch.prune_graph_allocations() == 1
+        gc.collect()
+        assert len(exch._pinned_graph_allocations) == 0
+        assert ref_r32() is None
