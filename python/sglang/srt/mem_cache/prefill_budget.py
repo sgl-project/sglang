@@ -20,6 +20,7 @@ realizes the selected reservation before a host transfer pins device rows.
 """
 
 import math
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from types import MappingProxyType
@@ -186,26 +187,32 @@ class DecodeProjection(NamedTuple):
             return tokens // page_size * page_size
 
         has_delay = any(r.start_delay > 0 for r in finishes)
+        delay_counts = Counter(r.start_delay for r in finishes) if has_delay else None
         peak, freed = 0, 0
         for i, r in enumerate(finishes):
             # tokens_left is conservative: the last token is never stored.
             # With page_size > 1, bound growth up to whole pages and credit
             # only whole private/released pages so partial pages cannot
             # undercount physical decode demand.
-            if not has_delay:
+            if delay_counts is None:
                 num_decoding = len(finishes) - i
                 added = _ceil_page(r.tokens_left + self.reserve_tokens) * num_decoding
             else:
                 finish_step = r.start_delay + r.tokens_left
-                added = 0
-                for q in finishes[i:]:
-                    if finish_step > q.start_delay:
-                        added += _ceil_page(
-                            finish_step - q.start_delay + self.reserve_tokens
-                        )
+                added = sum(
+                    count * _ceil_page(finish_step - delay + self.reserve_tokens)
+                    for delay, count in delay_counts.items()
+                    if finish_step > delay
+                )
             stage = added - freed
             peak = max(peak, stage)
             freed += _floor_page(r.private_tokens) + _floor_page(released[i])
+            if delay_counts is not None:
+                remaining = delay_counts[r.start_delay] - 1
+                if remaining:
+                    delay_counts[r.start_delay] = remaining
+                else:
+                    del delay_counts[r.start_delay]
         return self.headroom * (self.upfront_tokens + peak)
 
 

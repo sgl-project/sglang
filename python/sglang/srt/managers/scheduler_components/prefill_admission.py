@@ -1099,6 +1099,15 @@ class PrefillAdder:
         its overhead and slot reserve, and each admitted or skipped chunk's
         rest."""
         prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if (
+            self.page_size > 1
+            and not is_cp_sharded_padded()
+            and req.kv.req_pool_idx is not None
+        ):
+            # A started chunked request already owns the remainder of its last
+            # partial page; avoid rounding those tokens up a second time.
+            room = -req.prefix_len % self.page_size
+            prompt_tokens = max(prompt_tokens - room, 0)
         return (
             self._storage_tokens(prompt_tokens, prefix_tokens=0)
             + self.per_req_token_overhead
@@ -1130,8 +1139,17 @@ class PrefillAdder:
             and req.beam_group is None
         )
 
+    @staticmethod
+    def _known_output_tokens(req: Req) -> int:
+        # Under overlap scheduling, an in-flight decode slot is already
+        # accounted for in kv_committed_len before output_ids is updated.
+        return max(
+            len(req.output_ids),
+            req.kv.kv_committed_len - len(req.origin_input_ids),
+        )
+
     def _tokens_left(self, req: Req) -> int:
-        return req.sampling_params.max_new_tokens - len(req.output_ids)
+        return req.sampling_params.max_new_tokens - self._known_output_tokens(req)
 
     def _exact_tokens(self, reqs: List[Req]) -> float:
         """What the exact-length ``reqs`` decode to their ends, with the
@@ -1180,7 +1198,7 @@ class PrefillAdder:
                 DecodingRequest(
                     tokens_left=(self._tokens_left(r) if self._exact_length(r) else 0),
                     private_tokens=len(r.origin_input_ids)
-                    + len(r.output_ids)
+                    + self._known_output_tokens(r)
                     - tree_tokens,
                     prefix_path=path,
                     start_delay=(start_delays.get(id(r), 0) if start_delays else 0),

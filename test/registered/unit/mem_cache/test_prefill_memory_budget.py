@@ -1196,6 +1196,101 @@ class TestDecodeProjection(unittest.TestCase):
                     ).peak_tokens(),
                 )
 
+    def test_peak_tokens_with_delays_matches_naive_reference(self):
+        rng = random.Random(19)
+        for page_size in (1, 16, 64):
+            for _ in range(100):
+                requests = [
+                    DecodingRequest(
+                        rng.randint(1, 200),
+                        rng.randint(0, 300),
+                        start_delay=rng.choice((0, 0, 0, 4, 8, rng.randint(1, 20))),
+                    )
+                    for _ in range(rng.randint(1, 12))
+                ]
+                finishes = sorted(
+                    (r for r in requests if r.tokens_left > 0),
+                    key=lambda r: r.start_delay + r.tokens_left,
+                )
+                naive_peak, freed = 0, 0
+                for i, r in enumerate(finishes):
+                    finish_step = r.start_delay + r.tokens_left
+                    added = sum(
+                        (
+                            finish_step - q.start_delay + 1
+                            if page_size <= 1
+                            else -(-(finish_step - q.start_delay + 1) // page_size)
+                            * page_size
+                        )
+                        for q in finishes[i:]
+                        if finish_step > q.start_delay
+                    )
+                    naive_peak = max(naive_peak, added - freed)
+                    freed += r.private_tokens // page_size * page_size
+                got = DecodeProjection(
+                    requests, paged_input=0, reserve_tokens=1, page_size=page_size
+                ).peak_tokens()
+                self.assertEqual(got, naive_peak)
+
+    def test_paged_input_credits_owned_partial_page_room(self):
+        allocator = _shared_allocator(page_size=64, pool_tokens=1024)
+        cache = SimpleNamespace(
+            **vars(_cache()),
+            supports_mamba=lambda: False,
+        )
+        adder = PrefillAdder(
+            page_size=64,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            estimator=DecodeTokenEstimator.fixed(1.0),
+            rem_input_tokens=1024,
+            rem_chunk_tokens=None,
+        )
+
+        # Started chunked req: page 64, prompt 500, prefix_len 278 (42 tokens
+        # free in owned last page). Remaining 222 - 42 = 180 -> 192 (3 pages).
+        started = SimpleNamespace(
+            full_untruncated_fill_ids=[0] * 500,
+            prefix_len=278,
+            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=278, kv_committed_len=278),
+        )
+        overhead = adder.per_req_token_overhead
+        self.assertEqual(adder._paged_input(started), 192 + overhead)
+
+        # Unadmitted waiting req does not claim unowned partial-page room.
+        waiting = SimpleNamespace(
+            full_untruncated_fill_ids=[0] * 500,
+            prefix_len=278,
+            kv=ReqKvInfo(req_pool_idx=None, kv_allocated_len=0, kv_committed_len=0),
+        )
+        self.assertEqual(adder._paged_input(waiting), 256 + overhead)
+
+    def test_overlap_in_flight_decode_token_counted_once(self):
+        allocator = _shared_allocator(page_size=1, pool_tokens=1024)
+        cache = SimpleNamespace(**vars(_cache()), supports_mamba=lambda: False)
+        cache.supports_prefix_sharing = lambda: False
+        adder = PrefillAdder(
+            page_size=1,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            estimator=DecodeTokenEstimator.fixed(1.0),
+            rem_input_tokens=1024,
+            rem_chunk_tokens=None,
+        )
+        req = SimpleNamespace(
+            origin_input_ids=[1] * 100,
+            output_ids=[2] * 5,
+            sampling_params=SimpleNamespace(max_new_tokens=10, ignore_eos=True),
+            beam_group=None,
+            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=106, kv_committed_len=106),
+        )
+        self.assertEqual(adder._tokens_left(req), 4)
+        projected = adder._decoding_requests([req])
+        self.assertEqual(projected[0].tokens_left, 4)
+        self.assertEqual(projected[0].private_tokens, 106)
+
 
 def _dllm_admission(allocator, cache, *, block_size):
     config = DllmConfig("LowConfidence", {}, block_size, 15, 2)
