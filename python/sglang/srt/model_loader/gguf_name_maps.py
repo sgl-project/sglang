@@ -64,9 +64,70 @@ def build_muse_glimmer_name_map(config: PretrainedConfig) -> Dict[str, str]:
     return name_map
 
 
+_HY_V3_GLOBAL_TENSORS = {
+    "token_embd": "model.embed_tokens",
+    "output_norm": "model.norm",
+    "output": "lm_head",
+}
+
+_HY_V3_LAYER_TENSORS = {
+    "attn_norm": "input_layernorm",
+    "ffn_norm": "post_attention_layernorm",
+    "attn_q": "self_attn.q_proj",
+    "attn_k": "self_attn.k_proj",
+    "attn_v": "self_attn.v_proj",
+    "attn_output": "self_attn.o_proj",
+    "attn_q_norm": "self_attn.q_norm",
+    "attn_k_norm": "self_attn.k_norm",
+}
+
+_HY_V3_DENSE_MLP_TENSORS = {
+    "ffn_gate": "mlp.gate_proj",
+    "ffn_up": "mlp.up_proj",
+    "ffn_down": "mlp.down_proj",
+}
+
+_HY_V3_SHARED_MLP_TENSORS = {
+    "ffn_gate_shexp": "mlp.shared_mlp.gate_proj",
+    "ffn_up_shexp": "mlp.shared_mlp.up_proj",
+    "ffn_down_shexp": "mlp.shared_mlp.down_proj",
+}
+
+
+def build_hy_v3_name_map(config: PretrainedConfig) -> Dict[str, str]:
+    name_map = {
+        f"{gguf}.weight": f"{hf}.weight"
+        for gguf, hf in _HY_V3_GLOBAL_TENSORS.items()
+    }
+    first_k_dense_replace = getattr(config, "first_k_dense_replace", 0)
+    has_shared_experts = getattr(config, "num_shared_experts", 0) > 0
+    for layer in range(config.num_hidden_layers):
+        for gguf, hf in _HY_V3_LAYER_TENSORS.items():
+            name_map[f"blk.{layer}.{gguf}.weight"] = f"model.layers.{layer}.{hf}.weight"
+        if layer < first_k_dense_replace:
+            for gguf, hf in _HY_V3_DENSE_MLP_TENSORS.items():
+                name_map[f"blk.{layer}.{gguf}.weight"] = (
+                    f"model.layers.{layer}.{hf}.weight"
+                )
+        else:
+            name_map[f"blk.{layer}.ffn_gate_inp.weight"] = (
+                f"model.layers.{layer}.mlp.gate.weight"
+            )
+            name_map[f"blk.{layer}.exp_probs_b"] = (
+                f"model.layers.{layer}.mlp.expert_bias"
+            )
+            if has_shared_experts:
+                for gguf, hf in _HY_V3_SHARED_MLP_TENSORS.items():
+                    name_map[f"blk.{layer}.{gguf}.weight"] = (
+                        f"model.layers.{layer}.{hf}.weight"
+                    )
+    return name_map
+
+
 # Keyed by HF ``config.model_type`` (loader.py looks it up with that), which is
 # not the GGUF ``general.architecture`` that GGUF_NATIVE_CONFIG_BUILDERS uses:
 # llama.cpp spells the arch "muse-glimmer" while the HF config says "muse_glimmer".
 GGUF_HF_NAME_MAP_BUILDERS: Dict[str, Callable[[PretrainedConfig], Dict[str, str]]] = {
     "muse_glimmer": build_muse_glimmer_name_map,
+    "hy_v3": build_hy_v3_name_map,
 }
