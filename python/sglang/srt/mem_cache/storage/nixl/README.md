@@ -8,6 +8,7 @@ NIXL provides a unified API for accessing various storage plugins, including but
 - **Deepseek's 3FS APIs** for high-throughput file operations
 - **GPU Direct Storage (GDS)** for direct data movement between storage and GPU memory, bypassing CPU memory copies
 - **Amazon S3-compatible object storage** for key-value access patterns
+- **DDN Infinia** distributed object storage for key-value access patterns
 
 NIXL also supports additional backends such as **AZURE_BLOB**, **GUSLI**, and **UCX**. Additional backend integrations are planned for future releases.
 
@@ -36,7 +37,7 @@ The connector supports both the legacy tensor-oriented API (`get` / `set`) and t
 ### HiCacheNixl
 The main storage connector that provides:
 - Single and batch tensor set/get operations
-- Automatic backend selection (3FS > POSIX > GDS_MT > GDS > OBJ)
+- Automatic backend selection (3FS > POSIX > GDS_MT > GDS > OBJ > INFINIA)
 - High-performance file-based (or) object based storage access using NIXL
 - Automatic zero-copy enablement when HiCache host memory layout is `page_first` or `page_first_direct`
 - MLA-aware storage naming and backend-local MLA backup skipping on non-zero TP ranks
@@ -92,7 +93,7 @@ For POSIX / GDS / GDS_MT file-based backends, the default storage location is `/
 export SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR=/path/to/storage/dir1,/path/to/storage/dir2,/path/to/storage/dir3
 ```
 
-These directories are used only for **FILE-backed** plugins. **OBJ-backed** plugins use object keys instead of local files.
+These directories are used only for **FILE-backed** plugins. **OBJ-backed** plugins (including AWS S3 and INFINIA) use object keys instead of local files.
 
 ### 3. How to Provide Configuration for Backends
 
@@ -117,11 +118,13 @@ python3 -m sglang.launch_server \
 
 By default, NIXL will use its internal backend selection logic to choose an available storage plugin (and use default configs for the selected storage plugin).
 
-For object storage backends, make sure the bucket is configured either in `--hicache-storage-backend-extra-config` or via:
+For the `OBJ` (S3-compatible) backend, make sure the bucket is configured either in `--hicache-storage-backend-extra-config` or via:
 
 ```bash
 export AWS_DEFAULT_BUCKET=<bucket-name>
 ```
+
+The `INFINIA` backend does not use this bucket mechanism; it identifies objects by cluster/tenant/subtenant/dataset, set via `[plugin.infinia]` params or `RED_*` environment variables (see [DDN Infinia Backend](#7-ddn-infinia-backend-plugininfinia)).
 
 
 #### 2. Using a Configuration File (Recommended)
@@ -330,7 +333,8 @@ If NIXL operations fail:
 - Check that NIXL is properly installed
 - Verify that required plugins are available
 - Ensure file permissions are correct for test directories
-- For OBJ plugins, verify `bucket` or `AWS_DEFAULT_BUCKET` is set
+- For the `OBJ` plugin, verify `bucket` or `AWS_DEFAULT_BUCKET` is set
+- For the `INFINIA` plugin, verify `cluster`/`tenant`/`subtenant`/`dataset` are set, either as `[plugin.infinia]` params or via `RED_CLUSTER`/`RED_TENANT`/`RED_DATASET` environment variables
 - Check the NIXL diagnostic log emitted when the mem pool is registered; it includes:
   - `mem_pool_device_type`
   - `is_mla_model`
@@ -371,12 +375,12 @@ python/sglang/srt/mem_cache/storage/nixl/
   - Currently each tensor is mapped to a file or key, but it can be extended to support multiple keys per file or key.
   - The page-oriented `*_v1` path also supports zero-copy transfers using `(address, size)` metadata from the host memory pool.
 
-- **Storage side**: file and object are supported through their relevant backends (e.g., 3FS or OBJ).
+- **Storage side**: file and object are supported through their relevant backends (e.g., 3FS, OBJ, or INFINIA).
 
 ### HiCache / NIXL Data Model
 
 - **FILE backends** use local file paths under `SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR`. When multiple comma-separated directories are configured, each logical cache key is routed to one base directory with a stable hash and stored as `base_dir/<bucket>/<key>`.
-- **OBJ backends** use object keys directly
+- **OBJ backends** (including INFINIA) use object keys directly
 - **MHA naming** includes TP rank and TP size, so each rank stores its own KV data
 - **MLA naming** omits TP rank, so all ranks refer to one shared logical KV object / file
 - In zero-copy mode:
@@ -407,6 +411,8 @@ The NIXL backend selection follows this priority order:
     - Best for filesystems benefiting from batch operations and smaller IOs.
 5. **OBJ** - Amazon S3 based Object Storage
     - Key-value based storage
+6. **INFINIA** - DDN Infinia Object Storage
+    - Key-value based storage with multi-tenant cluster/tenant/dataset isolation
 The system automatically selects the best available backend, with POSIX as the default fallback.
 
 
@@ -672,7 +678,54 @@ For example, the following inline configuration uses the CRT client for objects 
 | `supported` | Include checksum when supported by the backend |
 
 
-### 7. Notes and Best Practices
+### 7. DDN Infinia Backend (`plugin.infinia`)
+
+#### Section
+
+```toml
+[plugin.infinia]
+```
+
+#### Description
+
+Configures the DDN Infinia object storage backend. Unlike `plugin.obj`, this backend does **not** use `bucket` / `AWS_DEFAULT_BUCKET`; instead it identifies objects by **cluster / tenant / subtenant / dataset**. These core identity keys (and all other backend parameters) can be set either as `[plugin.infinia]` TOML keys / inline JSON params, or via `RED_*` environment variables -- the environment variable wins if both are set.
+
+**Requirements**
+
+* DDN Infinia client library installed and the `INFINIA` NIXL plugin built/available
+* An accessible Infinia cluster
+
+#### Core Configuration Keys
+
+| Key         | Env var       | Default     | Description                                         |
+| ----------- | ------------- | ----------- | ---------------------------------------------------- |
+| `cluster`   | `RED_CLUSTER` | `cluster1`  | Infinia cluster name.                                |
+| `tenant`    | `RED_TENANT`  | `red`       | Tenant name (`RED_TENANT` may also pack `tenant/subtenant`). |
+| `subtenant` | `RED_TENANT`  | `red`       | Subtenant name.                                      |
+| `dataset`   | `RED_DATASET` | `red`       | Dataset name.                                        |
+| `active`    | --            | N/A         | Controls whether this plugin is eligible for backend selection. |
+
+See the [NIXL Infinia plugin README](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md) for the full list of tuning keys (`sthreads`, `num_buffers`, `num_ring_entries`, `coremasks`, `use_dmabuf`, `max_retries`, `batch_size`, etc.), their defaults, and configuration precedence -- these are not duplicated here so this doc does not go stale as the plugin evolves.
+
+For example, the following configures INFINIA explicitly via inline TOML-style params:
+
+```bash
+export SGLANG_HICACHE_NIXL_BACKEND_PLUGIN=INFINIA
+
+--hicache-storage-backend-extra-config '{"plugin":{"infinia":{"active":true,"cluster":"cluster1","tenant":"red","subtenant":"red","dataset":"sglang"}}}'
+```
+
+or equivalently via environment variables:
+
+```bash
+export SGLANG_HICACHE_NIXL_BACKEND_PLUGIN=INFINIA
+export RED_CLUSTER=cluster1
+export RED_TENANT=red/red
+export RED_DATASET=sglang
+```
+
+
+### 8. Notes and Best Practices
 
 * All plugin sections are optional.
 * Multiple plugins may be configured in a single file. However, it is recommended that **only one plugin** is configured `active = true`.
