@@ -1,6 +1,6 @@
 ---
 name: debug-distributed-hang
-description: Debug hanging issues in SGLang distributed inference (TP/PP/DP/EP). Covers identifying hang locations via py-spy/watchdog/cuda coredump, per-rank logging to find state divergence, binary-search methodology for locating the first diverge point, and fix patterns. Use when a multi-GPU SGLang run hangs, freezes, or times out during collective operations.
+description: Debug distributed hangs/timeouts (TP/PP/DP/EP collectives) via py-spy, watchdog, coredump.
 ---
 
 # Debugging Distributed Hangs in SGLang
@@ -122,6 +122,8 @@ if os.environ.get("SGLANG_DEBUG_HANG"):
     f.write(f"EVENT_NAME key1={val1} key2={val2}\n")
     f.flush()
 ```
+
+> **Local debugging only:** Remove all temporary `SGLANG_DEBUG_*` checks, `print(..., flush=True)` calls, and ad-hoc `torch.cuda.synchronize()` barriers before committing. Never register one-off bringup or hang-triage trace flags in `python/sglang/srt/environ.py`.
 
 ### What to Log
 

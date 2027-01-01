@@ -199,8 +199,8 @@ def test_gdn_head_major_and_grouped_chunk_o(T, monkeypatch):
 
     monkeypatch.setattr(co, "_use_grouped_three_head", lambda *a, **kw: False)
     o_hm, s_hm = _gdn_forward(*inputs)  # head-major only
-    monkeypatch.setattr(cf, "use_gfx115_kernels", lambda: False)
-    monkeypatch.setattr(wf, "use_gfx115_kernels", lambda: False)
+    monkeypatch.setattr(cf, "is_gfx115_supported", lambda: False)
+    monkeypatch.setattr(wf, "is_gfx115_supported", lambda: False)
     o_ref, s_ref = _gdn_forward(*inputs)  # default order, generic chunk_fwd_o
 
     assert torch.equal(o_hm, o_ref) and torch.equal(s_hm, s_ref)

@@ -22,7 +22,7 @@ use crate::tokenizer_manager::channel::Unpushed;
 use crate::utils::fsm::RequestState;
 use crate::utils::{environ::env_i64, error::Error};
 use sglang_api_types::api::v1 as api_v1;
-use sglang_processor::dynamo_renderer::RenderedPrompt;
+pub use sglang_processor::PreparedChat as RenderedChat;
 
 /// Hard cap on how many scheduler requests one `/generate` HTTP call may expand
 /// into. Every column below is allocated per item before anything is dispatched,
@@ -136,6 +136,19 @@ fn unsupported_field(field: &str) -> Error {
     Error::Validation(format!("{field} is not supported by the Rust server"))
 }
 
+/// Python `_admit_rids`: the scheduler reads this prefix as a health probe, so
+/// such a request is dropped while it is busy and never answered. Checked on
+/// the RAW string, before `from_client` appends its suffix after the prefix.
+fn reject_reserved_rid(rid: &str) -> Result<(), Error> {
+    use crate::message::ids::HEALTH_CHECK_RID_PREFIX;
+    if rid.starts_with(HEALTH_CHECK_RID_PREFIX) {
+        return Err(Error::Validation(format!(
+            "The rid must not start with the reserved prefix {HEALTH_CHECK_RID_PREFIX:?}."
+        )));
+    }
+    Ok(())
+}
+
 pub fn into_requests(
     req: api_v1::GenerateRequest,
     policy: &GenerationPolicy,
@@ -168,6 +181,7 @@ pub fn into_requests(
         routing_key,
         priority,
         require_reasoning,
+        initial_reasoning_state,
         max_thinking_tokens,
         kv_hints,
         extra_key,
@@ -197,6 +211,13 @@ pub fn into_requests(
         // accepts it.
         routed_experts_start_len: _,
     } = req;
+    if let Some(state) = initial_reasoning_state.as_deref()
+        && !matches!(state, "closed" | "open" | "self_opened")
+    {
+        return Err(Error::Validation(format!(
+            "invalid initial_reasoning_state {state:?}; expected 'closed', 'open', or 'self_opened'"
+        )));
+    }
     // Python's `SessionParams(**obj.session_params)`: an object with these
     // fields only, and never alongside the top-level `session_id`.
     let session_params = session_params
@@ -404,8 +425,12 @@ pub fn into_requests(
     };
     let rids: Vec<Rid> = match rid {
         None => (0..n).map(|_| Rid::default()).collect(),
-        Some(OneOrMany::One(r)) if !is_batch => vec![client_rid(&r)],
+        Some(OneOrMany::One(r)) if !is_batch => {
+            reject_reserved_rid(&r)?;
+            vec![client_rid(&r)]
+        }
         Some(OneOrMany::One(r)) => {
+            reject_reserved_rid(&r)?;
             check_broadcast_budget(r.len(), n, "rid")?;
             // Uniquify AFTER the `_{i}` split, so the split index stays part of
             // the rid the client gets back.
@@ -432,6 +457,9 @@ pub fn into_requests(
                         "duplicate request IDs detected within the request: {duplicates:?}"
                     )));
                 }
+            }
+            for r in &v {
+                reject_reserved_rid(r)?;
             }
             v.iter().map(|r| client_rid(r)).collect()
         }
@@ -570,6 +598,7 @@ pub fn into_requests(
                 rid,
                 text,
                 chat_prompt: None,
+                chat_prompt_ids: None,
                 input_ids,
                 sampling_params,
                 // The decoded request no longer shows which keys the client sent;
@@ -604,6 +633,7 @@ pub fn into_requests(
                 routing_key: routing_key.clone(),
                 priority,
                 require_reasoning: require_reasoning.unwrap_or(false),
+                initial_reasoning_state: initial_reasoning_state.clone(),
                 prompt_token_ids: return_prompt_token_ids.then(PromptTokenIdsSlot::default),
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
@@ -704,6 +734,32 @@ pub enum RequestKind {
     /// through the request's own sink with one `TokenIds` payload. It never
     /// reaches a detok shard, so it is not registered with one.
     Tokenize(TokenizeInput),
+    /// Internal service call: run a generate request's multimodal processing
+    /// and nothing after it. Walks a generate request's FSM (its ids given,
+    /// so `Tokenizing` is a no-op) through the MM pool and the final-id
+    /// checks to `Queued`, where intake answers it through its own sink with
+    /// one `Processed` (the expanded ids and the feature buffers) instead of
+    /// pushing it to the scheduler. It never reaches a detok shard, so it is
+    /// not registered with one.
+    ProcessMultimodal { request: Box<GenerateRequest> },
+}
+
+impl RequestKind {
+    /// The generate request of a `Generate` or a `ProcessMultimodal`.
+    pub fn generate(&self) -> Option<&GenerateRequest> {
+        match self {
+            Self::Generate(request) | Self::ProcessMultimodal { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// [`Self::generate`], mutably.
+    pub fn generate_mut(&mut self) -> Option<&mut GenerateRequest> {
+        match self {
+            Self::Generate(request) | Self::ProcessMultimodal { request, .. } => Some(request),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -713,40 +769,6 @@ pub enum TokenizeInput {
         add_special_tokens: bool,
     },
     Chat(Box<RenderedChat>),
-}
-
-/// A rendered chat prompt and the `continue_final_message` text after it.
-#[derive(Debug, Clone)]
-pub struct RenderedChat {
-    pub prompt: RenderedPrompt,
-    pub continuation: String,
-    /// The ids a formatter that encodes its own prompts returned: DeepSeek-V4
-    /// and V4.1 through deepseek-recipe (`ChatFormatter::encode_request`).
-    pub ids: Option<Vec<u32>>,
-}
-
-impl RenderedChat {
-    /// Python's chat encode, through the processor's tokenizer.
-    pub fn encode(
-        &self,
-        tokenizer: &dyn sglang_processor::TextTokenizer,
-    ) -> Result<Vec<i32>, sglang_processor::ProcessorError> {
-        if let Some(ids) = &self.ids {
-            return Ok(ids.iter().map(|&id| id as i32).collect());
-        }
-        let segments = self.prompt.encode_segments().unwrap_or_else(|| {
-            vec![sglang_processor::dynamo_tokenizers::EncodeSegment::new(
-                self.prompt.as_str(),
-                true,
-            )]
-        });
-        tokenizer.encode_chat(&segments, &self.continuation)
-    }
-
-    #[cfg(test)]
-    pub fn into_text(self) -> String {
-        self.prompt.into_text() + &self.continuation
-    }
 }
 
 /// A single in-flight generation request (one item after adapter fan-out),
@@ -774,6 +796,9 @@ pub struct GenerateRequest {
     pub text: Option<String>,
     /// A rendered chat prompt the Tokenizer stage encodes in place of `text`.
     pub chat_prompt: Option<Box<RenderedChat>>,
+    /// Set when a dump keeps the request: where the Tokenizer stage leaves the
+    /// ids it encoded `chat_prompt` to.
+    pub chat_prompt_ids: Option<PromptTokenIdsSlot>,
     /// Client-supplied token ids, or filled by the Tokenizer stage.
     pub input_ids: Option<TokenIds>,
     /// Sampling params (defaults when the client sent none, as in Python);
@@ -844,6 +869,7 @@ pub struct GenerateRequest {
     pub routing_key: Option<String>,
     pub priority: Option<i64>,
     pub require_reasoning: bool,
+    pub initial_reasoning_state: Option<String>,
     /// Set when the request asked for its prompt ids
     /// (`return_prompt_token_ids`): where intake leaves the final ids, which
     /// its core call reports on every frame.
@@ -1072,6 +1098,127 @@ pub struct MmData {
     /// Cancelled by intake when the request is aborted while the MM pool
     /// holds it, so the processor can stop work nobody will read.
     pub cancellation: MmCancellation,
+    /// What this server attached on the way in; empty unless a processor
+    /// asked for it.
+    pub ingress: MmIngress,
+}
+
+/// A request's media context only this server sets: read by a processor,
+/// never decoded from a client's body.
+#[derive(Clone, Debug, Default)]
+pub struct MmIngress {
+    pub(crate) received_body: Option<ReceivedBody>,
+    pub(crate) context: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub(crate) request_end: Option<RequestEndToken>,
+}
+
+impl MmIngress {
+    /// The native `/generate` body as the client sent it, when the processor
+    /// asked for it ([`crate::MmProcessor::keeps_received_body`]).
+    pub fn received_body(&self) -> Option<&ReceivedBody> {
+        self.received_body.as_ref()
+    }
+
+    /// What a body hook attached for the processor ([`crate::MmRequestContext`]).
+    pub fn context(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
+        self.context.as_ref()
+    }
+
+    /// Fires once the request's call ends, when the processor offloads
+    /// ([`crate::MmProcessor::offload_limit`]).
+    pub fn request_end(&self) -> Option<&RequestEndToken> {
+        self.request_end.as_ref()
+    }
+}
+
+/// A request body's bytes as received, before any decompression, with the
+/// `x-body-compressed` header that names their encoding.
+#[derive(Clone, Debug)]
+pub struct ReceivedBody {
+    bytes: Bytes,
+    compression: Option<http::HeaderValue>,
+}
+
+impl ReceivedBody {
+    pub(crate) fn new(bytes: Bytes, compression: Option<http::HeaderValue>) -> Self {
+        Self { bytes, compression }
+    }
+
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    pub fn compression(&self) -> Option<&http::HeaderValue> {
+        self.compression.as_ref()
+    }
+}
+
+/// Fired when a request's call ends, however it ends (finished, failed, or
+/// dropped by its client), shared by its clones. Callbacks registered with
+/// [`Self::on_end`] run once, on the thread that fires (at once if it
+/// already has), so they must not block. A callback that panics is logged
+/// and does not stop the others: the call fires from its drop.
+#[derive(Clone, Default)]
+pub struct RequestEndToken(Arc<Mutex<RequestEndState>>);
+
+#[derive(Default)]
+struct RequestEndState {
+    ended: bool,
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl RequestEndToken {
+    /// Idempotent: the first call runs the callbacks.
+    pub(crate) fn fire(&self) {
+        let callbacks = {
+            let mut state = self.lock();
+            if state.ended {
+                return;
+            }
+            state.ended = true;
+            std::mem::take(&mut state.callbacks)
+        };
+        for callback in callbacks {
+            run_end_callback(callback);
+        }
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.lock().ended
+    }
+
+    pub fn on_end(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut state = self.lock();
+        if state.ended {
+            drop(state);
+            run_end_callback(Box::new(callback));
+        } else {
+            state.callbacks.push(Box::new(callback));
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RequestEndState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn run_end_callback(callback: Box<dyn FnOnce() + Send>) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)) {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        tracing::error!(panic = message, "a request-end callback panicked");
+    }
+}
+
+impl std::fmt::Debug for RequestEndToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestEndToken")
+            .field("ended", &self.is_ended())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A request's cancellation, shared by its clones. Callbacks registered with
@@ -1249,9 +1396,11 @@ fn flatten_column<T>(column: Vec<Option<Option<T>>>) -> Vec<Option<T>> {
 
 /// Reject `n` copies of one prompt (chat's `n` choices) before they are
 /// cloned: the batch cap, and the clone budget a broadcast is held to for its
-/// `ids` plus the list `fields` copied with them.
+/// `ids` (sized by `id_elem_size` bytes per element) plus the list `fields`
+/// copied with them.
 pub(crate) fn check_prompt_copies(
     ids: usize,
+    id_elem_size: usize,
     fields: &[&serde_json::Value],
     n: usize,
 ) -> Result<(), Error> {
@@ -1268,7 +1417,7 @@ pub(crate) fn check_prompt_copies(
         .map(|field| serde_json::to_vec(field).map_or(0, |json| json.len()))
         .sum();
     let per_clone = ids
-        .saturating_mul(size_of::<serde_json::Value>())
+        .saturating_mul(id_elem_size)
         .saturating_add(fields.saturating_mul(JSON_TO_HEAP_FACTOR));
     check_broadcast_budget(per_clone, n, "prompt")
 }
@@ -1411,6 +1560,29 @@ mod tests {
         requests_with_policy(body, &GenerationPolicy::default())
     }
 
+    /// A request-end callback that panics, on the fire or registered after
+    /// it, leaves the others to run and the caller unaffected.
+    #[test]
+    fn request_end_callbacks_survive_a_panicking_one() {
+        let end = RequestEndToken::default();
+        let ran = Arc::new(AtomicU64::new(0));
+        end.on_end(|| panic!("first callback panicked"));
+        let counted = ran.clone();
+        end.on_end(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        end.fire();
+        assert!(end.is_ended());
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        end.on_end(|| panic!("late callback panicked"));
+        let counted = ran.clone();
+        end.on_end(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        end.fire();
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
+    }
+
     fn requests_with_policy(
         body: &str,
         policy: &GenerationPolicy,
@@ -1419,6 +1591,32 @@ mod tests {
             serde_json::from_str::<api_v1::GenerateRequest>(body).unwrap(),
             policy,
         )
+    }
+
+    #[test]
+    fn stop_token_ids_only_forwarded_through_into_requests() {
+        let (mut parsed, _) = requests(
+            r#"{"text":"hi","sampling_params":{"stop_token_ids":[99],"stop_token_ids_only":true}}"#,
+        )
+        .unwrap();
+        assert!(parsed[0].sampling_params.stop_token_ids_only);
+        assert_eq!(
+            parsed[0].sampling_params.stop_token_ids.as_deref(),
+            Some(&[99][..])
+        );
+        parsed[0].sampling_params.normalize(false, 1024).unwrap();
+        for bad in [
+            r#"{"text":"hi","sampling_params":{"stop_token_ids_only":true}}"#,
+            r#"{"text":"hi","sampling_params":{"stop_token_ids":[99],"stop_token_ids_only":true,"ignore_eos":true}}"#,
+        ] {
+            let (mut reqs, _) = requests(bad).unwrap();
+            let err = reqs[0]
+                .sampling_params
+                .normalize(false, 1024)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("stop_token_ids_only"), "{err}");
+        }
     }
 
     #[test]
@@ -2037,6 +2235,26 @@ mod tests {
         let (ps, _) = requests(r#"{"text": ["a", "b"], "rid": "x"}"#).unwrap();
         assert_eq!(ps[0].rid.client_facing(), "x_0");
         assert_eq!(ps[1].rid.client_facing(), "x_1");
+    }
+
+    /// The scheduler treats a `HEALTH_CHECK` rid as a probe: dropped while busy,
+    /// run with the client's parameters when idle. A client may not send one,
+    /// alone, as a batch base, in a list, or on the paths that keep the rid bare.
+    #[test]
+    fn client_rids_with_the_health_check_prefix_are_rejected() {
+        for body in [
+            r#"{"text": "a", "rid": "HEALTH_CHECK_0"}"#,
+            r#"{"text": "a", "rid": "HEALTH_CHECK"}"#,
+            r#"{"text": ["a", "b"], "rid": "HEALTH_CHECK_x"}"#,
+            r#"{"text": ["a", "b"], "rid": ["x", "HEALTH_CHECK_1"]}"#,
+            r#"{"input_ids": [4], "rid": "HEALTH_CHECK_e",
+                "encoder_handoff": {"encoder_url": "http://e:30000"}}"#,
+        ] {
+            let err = requests(body).unwrap_err();
+            assert!(err.to_string().contains("reserved prefix"), "{body}: {err}");
+        }
+        let (ps, _) = requests(r#"{"text": "a", "rid": "xHEALTH_CHECK"}"#).unwrap();
+        assert_eq!(ps[0].rid.client_facing(), "xHEALTH_CHECK");
     }
 
     /// The collision this whole scheme exists to prevent: two CONCURRENT requests

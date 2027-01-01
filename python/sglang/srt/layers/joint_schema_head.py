@@ -1,6 +1,6 @@
 """Joint schema head of Clef decision checkpoints.
 
-A Clef checkpoint is a Qwen3.5 backbone saved with ``joint_head_config.json``
+A Clef checkpoint is a Qwen3.5 or Qwen4 backbone saved with ``joint_head_config.json``
 and ``joint_head.safetensors``. The head reads the backbone's final hidden
 state at every prompt token and scores every allowed option of every question
 together: each option gathers evidence from the prompt, the questions attend

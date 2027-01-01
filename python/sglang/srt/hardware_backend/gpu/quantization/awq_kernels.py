@@ -196,9 +196,11 @@ class AWQMoEKernel:
         )
         replace_parameter(layer, "w2_qweight", marlin_w2_qweight)
 
+        # w13 is (hidden_size -> 2 * intermediate_size_per_partition), so its
+        # scale permutation must key off the *input* dim, not the w2 K dim.
         marlin_w13_scales = marlin_moe_permute_scales(
             s=layer.w13_scales,
-            size_k=layer.intermediate_size_per_partition,
+            size_k=layer.hidden_size,
             size_n=layer.w13_scales.shape[2],
             group_size=self.quant_config.group_size,
         )

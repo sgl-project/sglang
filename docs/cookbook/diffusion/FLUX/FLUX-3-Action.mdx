@@ -9,9 +9,43 @@ use_cases: [robotics]
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=wam">WAM</a></div>
 
-## 1. Model Introduction
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/black-forest-labs/flux3-action.jsx";
+
+## 1. Quick start
+
+<a id="2-installation" />
+
+Install [SGLang Diffusion from source](/docs/sglang-diffusion/installation). Start with the DROID base policy to reproduce the four-step sampler, or select a distilled variant for lower latency.
+
+```bash Command
+pip install 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git#subdirectory=python'
+```
+
+<Deployment config={config} />
+
+<a id="1-model-introduction" />
+
+## 2. Model capabilities
 
 FLUX 3 Action is a robot policy from Black Forest Labs built on a FLUX 3 video diffusion transformer. From the current camera frames, the robot state and a language instruction, it denoises a chunk of future video latents **jointly** with a chunk of continuous actions; only the actions are returned.
+
+Use the base policy for four guided steps, `gd` to skip the unconditional pass, or `sd` for one step. FP8 rowwise weights reduce memory use, but the latency benefit depends on hardware: they ran faster on RTX 5090 and slower on H200.
+
+Supported checkpoints (`black-forest-labs/flux-3-action-droid`; three 360x640 cameras `wrist`, `left`, `right`; state and action dim 8; 32-action chunks):
+
+| `--model-variant` | Recipe | Weights | Latency on 1x RTX 5090 | Latency on 1x H200 |
+| --- | --- | --- | ---: | ---: |
+| (default) / `base` | 4 steps, guidance 4.0 (video) / 1.0 (action) | BF16 | 1.14 s | 0.41 s |
+| `fp8r` | same | FP8 rowwise | 0.93 s | 0.47 s |
+| `gd` | guidance-distilled: 4 steps, no CFG | BF16 | 0.63 s | 0.24 s |
+| `gd-fp8r` | same | FP8 rowwise | 0.52 s | 0.27 s |
+| `sd` | step-distilled: 1 step | BF16 | 0.18 s | 0.09 s |
+| `sd-fp8r` | same | FP8 rowwise | 0.16 s | 0.11 s |
+
+Latency is the median server-side time per request (`server_timing.infer_ms`) over 50 sequential requests after 10 warmup requests, on one GPU with the default serve command, eager mode (no `torch.compile`). Requests go through the OpenPI WebSocket with msgpack numpy images, and the caption is cached. Measure it with `python -m sglang.multimodal_gen.benchmarks.bench_flux3_action --url ws://127.0.0.1:30000` against a running server. On H200 the FP8r packages are slower than BF16; they save memory. LayerNorm + modulation, SwiGLU and the gated residual run on bit-exact fused kernels; QK RMSNorm + RoPE runs on a fused kernel at bf16 rounding level (set `SGLANG_ENABLE_FUSED_QKNORM_ROPE=0` to use the eager path). FP8r packages load their native E4M3 weights (one scale per output row) and run `torch._scaled_mm` with per-token activation scales. This needs an SM89+ GPU.
+
+<Accordion title="Model architecture and caching">
 
 The model has three parts:
 
@@ -27,18 +61,7 @@ SGLang runs it in the native `multimodal_gen` runtime. Work that does not depend
 - The observation and state streams, once per request.
 - The mode blocks of the noised streams, once per step, shared by the conditional and unconditional passes.
 
-Supported checkpoints (`black-forest-labs/flux-3-action-droid`; three 360x640 cameras `wrist`, `left`, `right`; state and action dim 8; 32-action chunks):
-
-| `--model-variant` | Recipe | Weights | Latency on 1x RTX 5090 | Latency on 1x H200 |
-| --- | --- | --- | ---: | ---: |
-| (default) / `base` | 4 steps, guidance 4.0 (video) / 1.0 (action) | BF16 | 1.14 s | 0.41 s |
-| `fp8r` | same | FP8 rowwise | 0.93 s | 0.47 s |
-| `gd` | guidance-distilled: 4 steps, no CFG | BF16 | 0.63 s | 0.24 s |
-| `gd-fp8r` | same | FP8 rowwise | 0.52 s | 0.27 s |
-| `sd` | step-distilled: 1 step | BF16 | 0.18 s | 0.09 s |
-| `sd-fp8r` | same | FP8 rowwise | 0.16 s | 0.11 s |
-
-Latency is the median server-side time per request (`server_timing.infer_ms`) over 50 sequential requests after 10 warmup requests, on one GPU with the default serve command, eager mode (no `torch.compile`). Requests go through the OpenPI WebSocket with msgpack numpy images, and the caption is cached. Measure it with `python -m sglang.multimodal_gen.benchmarks.bench_flux3_action --url ws://127.0.0.1:30000` against a running server. On H200 the FP8r packages are slower than BF16; they save memory. LayerNorm + modulation, SwiGLU and the gated residual run on bit-exact fused kernels; QK RMSNorm + RoPE runs on a fused kernel at bf16 rounding level (set `SGLANG_ENABLE_FUSED_QKNORM_ROPE=0` to use the eager path). FP8r packages load their native E4M3 weights (one scale per output row) and run `torch._scaled_mm` with per-token activation scales. This needs an SM89+ GPU.
+</Accordion>
 
 The frozen text encoder and video VAE are downloaded from the pinned revision of [`black-forest-labs/flux-3-action-base`](https://huggingface.co/black-forest-labs/flux-3-action-base) that the policy config references.
 
@@ -47,26 +70,11 @@ References:
 - [FLUX Action](https://github.com/black-forest-labs/flux-action)
 - [FLUX 3 Action collection](https://huggingface.co/collections/black-forest-labs/flux-3-action)
 
-## 2. Installation
-
-```bash Command
-git clone https://github.com/sgl-project/sglang.git
-cd sglang
-pip install -e "python[diffusion]"
-```
+## 3. Model Deployment
 
 The video VAE runs its neighborhood attention on [NATTEN](https://natten.org) when it is installed. NATTEN is not a dependency of `sglang[diffusion]`; without it the VAE uses a compiled FlexAttention fallback with the same windows (actions stay at the bf16 rounding level). The fallback compiles on the first request (about 3 s on H200) and is then no slower than NATTEN for this single-frame encode (24 ms vs. 36 ms per request on H200). To use NATTEN, pick the wheel that matches your torch and CUDA versions from [whl.natten.org](https://whl.natten.org/).
 
-## 3. Model Deployment
-
-Serve the DROID policy:
-
-```bash Command
-sglang serve black-forest-labs/flux-3-action-droid \
-  --model-type diffusion \
-  --host 127.0.0.1 \
-  --port 30000
-```
+On Intel Arc Pro B-Series GPUs (BMG), `black-forest-labs/flux-3-action-droid` runs with the default single-GPU command via automatic Intel XPU detection (FP8r packages require an SM89+ CUDA GPU).
 
 On Intel Xeon CPUs:
 
@@ -75,15 +83,6 @@ SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
 sglang serve black-forest-labs/flux-3-action-droid \
   --model-type diffusion \
   --host 127.0.0.1 \
-  --port 30000
-```
-
-Serve a distilled variant:
-
-```bash Command
-sglang serve black-forest-labs/flux-3-action-droid \
-  --model-type diffusion \
-  --model-variant gd \
   --port 30000
 ```
 
@@ -191,3 +190,9 @@ With the same observation and seed, SGLang matches the FLUX Action reference imp
 - The VAE latents and text contexts are bit-identical.
 - Across the full 4-step, CFG 4.0 sampling loop, actions differ by at most 0.015 rad (mean 0.003 rad). The reference's own eager and prepared paths differ from each other by 0.015 rad.
 - FP8r packages differ from the reference FP8r path by at most 0.025 rad. The reference FP8r path itself differs from BF16 by 0.055 rad.
+
+## 6. Run in ComfyUI
+
+import { ComfyUISupport } from "/src/snippets/diffusion/comfyui-support.jsx";
+
+<ComfyUISupport model="action" />

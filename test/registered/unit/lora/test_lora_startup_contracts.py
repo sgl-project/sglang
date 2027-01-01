@@ -84,7 +84,7 @@ class TestStartupValidation(CustomTestCase):
             LoRAManager(
                 base_model=torch.nn.Linear(2, 2),
                 base_hf_config=SimpleNamespace(),
-                max_loras_per_batch=2,
+                max_device_loras=2,
                 load_config=None,
                 dtype=torch.float32,
                 server_args=args,
@@ -108,6 +108,25 @@ class TestStartupValidation(CustomTestCase):
         with patch.object(manager, "set_lora_module", side_effect=lambda name, _: name):
             with self.assertRaisesRegex(ValueError, "meta_mlp routed banks"):
                 manager.init_lora_modules()
+
+
+class TestMarlinLoraPaddedWidth(CustomTestCase):
+    def test_hook_runners_refuse_padded_gated_halves(self):
+        """The marlin and experimental_sgl_marlin LoRA runners add the up delta
+        at the unpadded offset, so a gated layer whose halves Marlin prep padded
+        (96 to 128) stops at startup; a non-gated pad keeps its offset of 0."""
+        from sglang.srt.lora.lora_moe_runner_marlin import (
+            check_lora_fits_marlin_width,
+        )
+
+        # Marlin packs w2 as [experts, intermediate / 16, ...].
+        quant_info = SimpleNamespace(w2_qweight=torch.empty(2, 128 // 16, 4))
+        with self.assertRaisesRegex(ValueError, "lora_marlin"):
+            check_lora_fits_marlin_width(
+                quant_info, intermediate_size=96, is_gated=True
+            )
+        check_lora_fits_marlin_width(quant_info, intermediate_size=96, is_gated=False)
+        check_lora_fits_marlin_width(quant_info, intermediate_size=128, is_gated=True)
 
 
 class TestLagunaPerLayerAttentionDims(CustomTestCase):
