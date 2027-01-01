@@ -7,11 +7,12 @@ One rank's ``out[token] = sum over its top-k experts of weight * W2[e] @ swiglu(
 ``combine``). The weights are read in place, where the W4A16 fallback of
 ``QuarkW4A4MXFp4MoE`` keeps them for triton_kernels; nothing is copied or repacked.
 
-Coverage. gfx942 only; one shape, the one it was measured on: up to 128 experts,
-hidden 6144, 768 intermediate columns a rank (MiniMax-M3.1 at TP4, Mistral-Large-4 at
-TP8), top-4, clamped SwiGLU-OAI or plain SwiGLU, an expert's gate rows before its up
-rows in ``w13``. ``prepare`` returns None for anything else and the caller keeps the
-triton_kernels path, which also serves every batch of more than ``MAX_ROWS`` rows.
+Coverage. gfx942 only, the shapes it was measured on: up to 128 experts, hidden 6144,
+384, 768 or 1536 intermediate columns a rank (MiniMax-M3.1 at TP8, TP4 and TP2,
+Mistral-Large-4 at TP8 and TP4), top-4, clamped SwiGLU-OAI or plain SwiGLU, an expert's
+gate rows before its up rows in ``w13``. ``prepare`` returns None for anything else and
+the caller keeps the triton_kernels path, which also serves every batch of more than
+``MAX_ROWS`` rows.
 
 Numerics against the triton_kernels path. The two matrix products add the same exact
 products in another order, so they differ by f32 reassociation only: an output is the
@@ -33,10 +34,10 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["MAX_ROWS", "W4a16Experts", "prepare", "w4a16_experts_gfx942"]
 
-# The one shape the kernels are written and measured for: MiniMax-M3.1 at TP4 and
-# Mistral-Large-4 at TP8.
+# The shapes the kernels are written and measured for: MiniMax-M3.1 at TP8, TP4 and TP2,
+# Mistral-Large-4 at TP8 and TP4.
 HIDDEN = 6144
-INTER = 768  # a rank's share of an expert's intermediate width
+INTERS = (384, 768, 1536)  # a rank's share of an expert's intermediate width
 TOP_K = 4
 MAX_EXPERTS = 128
 # The E8M0 codes whose weights the byte tables turn into exact BF16.
@@ -66,6 +67,9 @@ class W4a16Experts(msgspec.Struct, frozen=True):
     # Not a weight: a caller that releases GPU memory has to restore its bytes in place.
     act_table: torch.Tensor
     kernels: _Kernels
+    inter: int
+    # AITER's preshuffled layout, not triton_kernels': ``grouped`` reads this one alone.
+    preshuffled: bool
     # The tensors that own the bytes behind the addresses.
     owners: tuple
 
@@ -104,7 +108,14 @@ def _silu_table(device) -> torch.Tensor:
     return _silu[device]
 
 
-def _build(*, alpha: Optional[float], limit: Optional[float], device) -> _Kernels:
+def _build(
+    *,
+    alpha: Optional[float],
+    limit: Optional[float],
+    inter: int,
+    preshuffled: bool,
+    device,
+) -> _Kernels:
     import flydsl.compiler as flyc
 
     from . import combine, down, gate_up, prep
@@ -116,26 +127,43 @@ def _build(*, alpha: Optional[float], limit: Optional[float], device) -> _Kernel
     empty = torch.zeros(tab_words(0), dtype=torch.int32, device=device)
     z = empty.data_ptr()
     kernels = _Kernels(
-        prep=flyc.compile(prep.build_prep(), z, z, z, z, z, 0, stream),
+        prep=flyc.compile(prep.build_prep(inter), z, z, z, z, z, 0, stream),
         gate_up=flyc.compile(
-            gate_up.build_gate_up(alpha=alpha, limit=limit), *([z] * 6), stream
+            gate_up.build_gate_up(
+                alpha=alpha, limit=limit, inter=inter, preshuffled=preshuffled
+            ),
+            *([z] * 6),
+            stream,
         ),
-        down=flyc.compile(down.build_down(), *([z] * 7), stream),
+        down=flyc.compile(
+            down.build_down(inter, preshuffled=preshuffled), *([z] * 7), stream
+        ),
         sum=flyc.compile(combine.build_sum(), z, z, z, z, 0, stream),
     )
     torch.cuda.synchronize(device)
     return kernels
 
 
-# The kernels of this SwiGLU on this device, built once a process;
+# The kernels of this SwiGLU and width on this device, built once a process;
 # None when they cannot be had here, which is reported once and not retried.
 def _compile(
-    *, alpha: Optional[float], limit: Optional[float], device
+    *,
+    alpha: Optional[float],
+    limit: Optional[float],
+    inter: int,
+    preshuffled: bool,
+    device,
 ) -> Optional[_Kernels]:
-    key = (alpha, limit, device)
+    key = (alpha, limit, inter, preshuffled, device)
     if key not in _compiled:
         try:
-            _compiled[key] = _build(alpha=alpha, limit=limit, device=device)
+            _compiled[key] = _build(
+                alpha=alpha,
+                limit=limit,
+                inter=inter,
+                preshuffled=preshuffled,
+                device=device,
+            )
         except ImportError as e:  # an environment without FlyDSL, or an older AITER
             logger.info(
                 "w4a16_experts_gfx942 is not used: FlyDSL or AITER is missing or too "
@@ -188,16 +216,17 @@ def _rejection(
     if hip is None or hip.gcn_arch != "gfx942":
         return "not gfx942"
     shape = (hidden_size, intermediate_size, top_k)
-    if num_experts > MAX_EXPERTS or shape != (HIDDEN, INTER, TOP_K):
+    covered = [(HIDDEN, inter, TOP_K) for inter in INTERS]
+    if num_experts > MAX_EXPERTS or shape not in covered:
         return (
             f"{num_experts} experts of (hidden, intermediate, top-k) {shape}: only "
-            f"up to {MAX_EXPERTS} of {(HIDDEN, INTER, TOP_K)} are covered"
+            f"up to {MAX_EXPERTS} of {covered} are covered"
         )
     layouts = (
-        (w13, 2 * INTER, HIDDEN // 2),
-        (s13, 2 * INTER, HIDDEN // 32),
-        (w2, HIDDEN, INTER // 2),
-        (s2, HIDDEN, INTER // 32),
+        (w13, 2 * intermediate_size, HIDDEN // 2),
+        (s13, 2 * intermediate_size, HIDDEN // 32),
+        (w2, HIDDEN, intermediate_size // 2),
+        (s2, HIDDEN, intermediate_size // 32),
     )
     if not all(
         _row_major_bytes(t, experts=num_experts, n=n, k_bytes=k) for t, n, k in layouts
@@ -228,15 +257,20 @@ def prepare(
     top_k: Optional[int],
     alpha: Optional[float],
     limit: Optional[float],
+    preshuffle: bool = False,
 ) -> Optional[W4a16Experts]:
-    """Check one layer against the coverage and compile the kernels (once a process).
+    """Check one layer against the coverage and compile the kernels (once a width).
 
     ``w13`` / ``w2`` and ``s13`` / ``s2`` are the u8 tensors under the layer's
     triton_kernels weights and scales (``.storage.data``): ``[E, K / 2, N]`` and
     ``[E, K / 32, N]`` views of row-major memory. ``w13_rows`` names the order of an
     expert's rows in ``w13``; only ``GATE_ROWS_FIRST`` is covered. ``alpha`` and ``limit``
     are SwiGLU-OAI's; both None is plain SwiGLU. Returns None, and logs why, when the
-    layer is not covered or the kernels cannot be built here."""
+    layer is not covered or the kernels cannot be built here.
+
+    With ``preshuffle`` the layer owns a copy of the weights in AITER's preshuffled
+    layout, which ``grouped.grouped_experts_gfx942`` reads too, and the caller can drop
+    the tensors it passed: every batch of the layer then runs from that one copy."""
     reason = _rejection(
         w13=w13,
         s13=s13,
@@ -257,9 +291,20 @@ def prepare(
         return None
     if limit is not None:
         alpha, limit = float(alpha), float(limit)
-    kernels = _compile(alpha=alpha, limit=limit, device=w13.device)
+    kernels = _compile(
+        alpha=alpha,
+        limit=limit,
+        inter=intermediate_size,
+        preshuffled=preshuffle,
+        device=w13.device,
+    )
     if kernels is None:  # reported where it failed
         return None
+    if preshuffle:
+        from .grouped import preshuffle as to_aiter_layout
+
+        w13, s13 = to_aiter_layout(w13, s13)
+        w2, s2 = to_aiter_layout(w2, s2)
     owners = (w13, s13, w2, s2)
     return W4a16Experts(
         w13=w13.untyped_storage().data_ptr(),
@@ -268,6 +313,8 @@ def prepare(
         s2=s2.untyped_storage().data_ptr(),
         act_table=(_silu_table if limit is None else _sigmoid_table)(w13.device),
         kernels=kernels,
+        inter=intermediate_size,
+        preshuffled=preshuffle,
         owners=owners,
     )
 
@@ -301,7 +348,7 @@ def w4a16_experts_gfx942(
     gam = topk_weights.to(torch.float32).contiguous()
     tab = torch.empty(tab_words(pairs), dtype=torch.int32, device=device)
     xp = torch.empty_like(x)
-    act = torch.empty((pairs, INTER), dtype=torch.bfloat16, device=device)
+    act = torch.empty((pairs, layer.inter), dtype=torch.bfloat16, device=device)
     down = torch.empty((pairs, HIDDEN), dtype=torch.float32, device=device)
     out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=device)
     stream = torch.cuda.current_stream(device)

@@ -73,6 +73,8 @@ _NON_PERSISTENT_BUFFER_PATTERNS = (
     "w4a16_activation_table",
     # MRotaryEmbedding's int64 rotary-lane -> position-axis map
     "axis_map",
+    # int32 mask of the experts that AITER's sort keeps, for its grouped GEMMs
+    "w4a16_expert_mask_table",
 )
 
 

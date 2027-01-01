@@ -1,8 +1,9 @@
 """The routed experts' gate/up product and SwiGLU of one rank on gfx942, one launch.
 
-``act[pair] = swiglu(W13[expert of pair] x[token of pair])``: W13 ``[E, 1536, 6144]``
-MXFP4 (``mxfp4_bf16``), gate rows then up rows; x ``[S, 6144]`` BF16; act ``[4 S, 768]``
-BF16 with every 8 K in the order 0, 2, 4, 6, 1, 3, 5, 7 (what ``down`` reads).
+``act[pair] = swiglu(W13[expert of pair] x[token of pair])``: W13 ``[E, 2 I, 6144]``
+MXFP4 (``mxfp4_bf16``), gate rows then up rows; x ``[S, 6144]`` BF16; act ``[4 S, I]``
+BF16 with every 8 K in the order 0, 2, 4, 6, 1, 3, 5, 7 (what ``down`` reads). I is
+the rank's intermediate width, a constant of the build.
 
 A task is 8 gate rows and the 8 up rows of the same K of a slot's expert, taken by one
 wave: wave ``w`` of workgroup ``b`` takes tasks ``w BLOCKS + b``, ``+ BLOCKS WAVES``,
@@ -36,17 +37,15 @@ from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Int64
 
-from . import HIDDEN, INTER, TOP_K
+from . import HIDDEN, TOP_K
 from ._isa import (
     _STREAM,
     BLOCKS,
     CM_NT,
-    SLOT_TASKS,
     TAB0,
     TAB_PAIR,
     TAB_SLOT,
     THREADS,
-    UP_ROWS,
     WAVES,
     bf16_round,
     ld_i32,
@@ -54,10 +53,20 @@ from ._isa import (
     read_lane,
     rsrc,
     sload,
+    slot_tasks,
     uniform,
     xshfl,
 )
-from .mxfp4_bf16 import dequant, mfma16, step_mfma, tables, weight_load
+from .mxfp4_bf16 import (
+    code_tables,
+    dequant,
+    mfma16,
+    preshuffled_weight_load,
+    scale_codes,
+    step_mfma,
+    tables,
+    weight_load,
+)
 
 ROW_DWORDS = HIDDEN // 8  # a row's weight bytes / 4
 SCALE_DWORDS = HIDDEN // 128  # a row's scale bytes / 4
@@ -112,22 +121,23 @@ def _scale_words(a, r, lane):
 
 
 # _process_weights_triton_w4a16 leaves an expert's gate rows first, then its up rows;
-# only the four functions below read that order of its UP_ROWS rows of w13.
+# only the four functions below read that order of its 2 I rows of w13.
 def _task_row0(a, slot, j):
-    return sload(a["tab"], slot) * UP_ROWS + 8 * j
+    return sload(a["tab"], slot) * (2 * a["inter"]) + 8 * j
 
 
-def _task_rows(row0):
-    return [row0 + r for r in range(8)] + [row0 + INTER + r for r in range(8)]
+def _task_rows(a, row0):
+    up0 = row0 + a["inter"]
+    return [row0 + r for r in range(8)] + [up0 + r for r in range(8)]
 
 
 def _task_scales_to_lds(a, row0, lane):
     _scales_to_lds(a, row0, 0, lane)
-    _scales_to_lds(a, row0 + INTER, 1, lane)
+    _scales_to_lds(a, row0 + a["inter"], 1, lane)
 
 
-def _mfma_row(row0, col):
-    return row0 + (col < 8).select(col, col + (INTER - 8))
+def _mfma_row(a, row0, col):
+    return row0 + (col < 8).select(col, col + (a["inter"] - 8))
 
 
 # The wave's sum of the accumulator's diagonal, four lane quads at 0, 20, 40 and 60;
@@ -179,7 +189,7 @@ def _row_task(a, slot, j, lane):
     ]
     _task_scales_to_lds(a, row0, lane)
     # The task's rows in order: 8 of gate, then the 8 of up.
-    rows = _task_rows(row0)
+    rows = _task_rows(a, row0)
     pend = [_row_weights(a, rows[r], lane) for r in range(ROWS_AHEAD)]
     # Left alone, LLVM's scheduler moves a load down to its first use;
     # the barriers pin each row's loads ahead of the rows multiplied before it.
@@ -214,14 +224,14 @@ def _row_task(a, slot, j, lane):
     word = _bf16_pair(y, xshfl(y, 2))
     if (lane < 8) & ((lane & 2) == 0):
         dword = 2 * (lane & 1) + lane // 4
-        bo.buffer_store(word, rsrc(a["out"]), pair * (INTER // 2) + 4 * j + dword)
+        bo.buffer_store(word, rsrc(a["out"]), pair * (a["inter"] // 2) + 4 * j + dword)
 
 
-# The lane's weights of a row for steps 4 quad .. and the row's 16 scale codes,
-# where byte 4 i + q is the code of step 4 quad + i.
+# The lane's weights of a row for steps 4 quad .. and their scale codes, a step each.
 def _quad_loads(a, row, q, quad):
-    ws = [weight_load(a["w13"], row, HIDDEN // 2, q, 4 * quad + i) for i in range(4)]
-    return ws, ld_vec(a["s13"], row * SCALE_DWORDS + 4 * quad, 4, CM_NT)
+    load = preshuffled_weight_load if a["preshuffled"] else weight_load
+    ws = [load(a["w13"], row, HIDDEN // 2, q, 4 * quad + i) for i in range(4)]
+    return ws, scale_codes(a["s13"], row, STEPS, q, 4 * quad, 4, a["preshuffled"])
 
 
 def _x_loads(a, tok, q, step):
@@ -237,7 +247,7 @@ def _wide_task(a, slot, cnt, j, lane):
     pair = ld_i32(a["tab"], slot + TAB_PAIR + fx.min(col, cnt - 1))
     tok = pair // TOP_K
     # As a row of the MFMA, lane % 16 is one of 8 gate rows, then of the 8 up rows.
-    row = _mfma_row(_task_row0(a, slot, j), col)
+    row = _mfma_row(a, _task_row0(a, slot, j), col)
     pend = [_quad_loads(a, row, q, b) for b in range(QUADS_AHEAD)]
     xs_next = _x_loads(a, tok, q, 0)
     accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
@@ -253,15 +263,14 @@ def _wide_task(a, slot, cnt, j, lane):
             # Keeps a step's loads where they are issued;
             # LLVM's scheduler otherwise moves them many steps up, out of registers.
             rocdl.sched_barrier(0)
-            code = (fx.Int32(codes[i]) >> (q * 8)) & 0xFF
-            accs = step_mfma(accs, ws[i], tables(code), xs)
+            accs = step_mfma(accs, ws[i], code_tables(codes[i]), xs)
     # A lane holds rows 4 q .. of its column: gate in lane groups 0 and 1,
     # the up sums of the same K 32 lanes further.
     sums = accs[0] + accs[1]
     y = [_swiglu(a, sums[n], sums[n].shuffle_xor(32, 64)) for n in range(4)]
     # K 0, 2 | 4, 6 | 1, 3 | 5, 7 of the group: this lane has K 4 q .. of it.
     if (col < cnt) & (q < 2):
-        at = pair * (INTER // 2) + 4 * j + q
+        at = pair * (a["inter"] // 2) + 4 * j + q
         bo.buffer_store(_bf16_pair(y[0], y[2]), rsrc(a["out"]), at)
         bo.buffer_store(_bf16_pair(y[1], y[3]), rsrc(a["out"]), at + 2)
 
@@ -272,10 +281,13 @@ def _run(a, bid, tid):
     wave = uniform(tid // 64)
     total = sload(a["tab"], 0)
     for task in range(wave * BLOCKS + bid, total, BLOCKS * WAVES):
-        slot = TAB0 + TAB_SLOT * (task // SLOT_TASKS)
-        j = task % SLOT_TASKS
+        slot = TAB0 + TAB_SLOT * (task // a["tasks"])
+        j = task % a["tasks"]
         cnt = sload(a["tab"], slot + 1)
-        if cnt > 1:
+        # No row of the preshuffled weights is in one piece for the one-pair form.
+        if const_expr(a["preshuffled"]):
+            _wide_task(a, slot, cnt, j, lane)
+        elif cnt > 1:
             _wide_task(a, slot, cnt, j, lane)
         else:
             _row_task(a, slot, j, lane)
@@ -283,9 +295,16 @@ def _run(a, bid, tid):
 
 # launch(w13, s13, xp, tab, act_table, out, stream) takes addresses. act_table is f32,
 # indexed by BF16 bits: the sigmoid, or SiLU when alpha and limit are None.
-# out: BF16 [4 S, 768].
-def build_gate_up(alpha: Optional[float], limit: Optional[float]):
-    @flyc.kernel(name="w4a16_experts_gfx942_gate_up", known_block_size=[THREADS, 1, 1])
+# out: BF16 [4 S, inter].
+def build_gate_up(
+    alpha: Optional[float],
+    limit: Optional[float],
+    inter: int,
+    preshuffled: bool = False,
+):
+    name = "w4a16_experts_gfx942_gate_up" + ("_preshuffled" if preshuffled else "")
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(
         w13: Int64, s13: Int64, xp: Int64, tab: Int64, act_table: Int64, out: Int64
     ):
@@ -298,6 +317,8 @@ def build_gate_up(alpha: Optional[float], limit: Optional[float]):
             "out": out,
         }
         a["alpha"], a["limit"] = alpha, limit
+        a["preshuffled"] = preshuffled
+        a["inter"], a["tasks"] = inter, slot_tasks(inter)
         a["slds"] = _scale_lds()
         a["wave"] = uniform(fx.thread_idx.x // 64)
         _run(a, fx.block_idx.x, fx.thread_idx.x)

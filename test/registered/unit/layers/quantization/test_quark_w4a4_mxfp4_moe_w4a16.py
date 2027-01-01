@@ -4,7 +4,7 @@ The path replaces the AITER path on consumer RDNA (gfx11 / gfx120) and on gfx942
 (CDNA3, no FP4 MoE kernel); other AMD GPUs, including gfx1250, keep AITER.
 With EP > 1 the dispatcher maps experts owned by other ranks to -1; the W4A16
 path must drop those slots instead of indexing with -1 (a GPU memory fault).
-On gfx942 batches of up to 64 rows of one shape leave triton_kernels for
+On gfx942 batches of up to 64 rows of the covered shapes leave triton_kernels for
 moe.w4a16_experts_gfx942; everything else must stay.
 """
 
@@ -28,6 +28,7 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
     _export_static_state,
     _import_static_state,
 )
+from sglang.srt.model_executor.weight_checker import WeightChecker
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -258,9 +259,10 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
 
 
 class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
-    # The one shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4,
-    # Mistral-Large-4 at TP8.
+    # A shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4, Mistral-Large-4 at
+    # TP8.
     COVERED_HIDDEN, COVERED_INTERMEDIATE, COVERED_TOP_K = 6144, 768, 4
+    OTHER_INTERMEDIATES = (384, 1536)  # at TP8 and TP2
 
     @classmethod
     def setUpClass(cls):
@@ -274,8 +276,18 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             seed=2, hidden=cls.COVERED_HIDDEN, intermediate=cls.COVERED_INTERMEDIATE
         )
 
-    # (scheme, layer) over the covered shape, SwiGLU-OAI unless config says otherwise.
-    def _covered(self, **config):
+    # The weights stay in triton_kernels' layout where AITER has no grouped GEMMs.
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch(
+            "sglang.kernels.ops.moe.w4a16_experts_gfx942.grouped.covers",
+            return_value=False,
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    # (scheme, layer) over a covered shape, SwiGLU-OAI unless config says otherwise.
+    def _covered(self, weights=None, **config):
         base = dict(
             activation="silu",
             gemm1_alpha=1.702,
@@ -283,7 +295,7 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             top_k=self.COVERED_TOP_K,
         )
         return _build_rank(
-            weights=self.weights,
+            weights=self.weights if weights is None else weights,
             experts=slice(None),
             runner_config=MoeRunnerConfig(**base | config),
         )
@@ -313,18 +325,27 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             self.kernel_module, "w4a16_experts_gfx942", wraps=entry
         )
 
-    def assert_matches_triton_kernels(self, *, scheme, layer, batch, from_kernel):
+    # Every row alone: in the norm of a batch, a lost row of a low weight is noise.
+    def assert_rows_match(self, got, want):
+        error = (got.double() - want.double()).norm(dim=1)
+        limit = 0.01 * want.double().norm(dim=1) + 1e-4  # the floor is for a zero row
+        self.assertTrue(bool((error <= limit).all()), "a row is off")
+
+    def assert_matches_triton_kernels(
+        self, *, scheme, layer, batch, from_kernel, min_same=0.99
+    ):
         kernel, scheme._w4a16_experts = scheme._w4a16_experts, None
         try:
             stock = _run(scheme, layer, **batch)
         finally:
             scheme._w4a16_experts = kernel
+        self.assert_rows_match(from_kernel, stock)
         got, want = from_kernel.double(), stock.double()
         # The two paths add the same products in another order: 1.2e-4, 0.26% here.
         # One routing weight off by 1% is 1.2e-3; a row routed to other experts 0.4.
         self.assertLess(float((got - want).norm() / want.norm()), 1e-3)
         same = from_kernel.view(torch.int16) == stock.view(torch.int16)
-        self.assertGreaterEqual(float(same.float().mean()), 0.99)
+        self.assertGreaterEqual(float(same.float().mean()), min_same)
 
     def test_a_scheme_has_the_kernel_handle_before_its_weights_are_processed(self):
         # The dispatch reads the field on every call,
@@ -399,6 +420,102 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                 later = self._covered(**config)
                 self.assertTrue(torch.equal(_run(*later, **batch), want))
 
+    def test_the_other_widths_take_the_kernel_and_match_triton_kernels(self):
+        for intermediate in self.OTHER_INTERMEDIATES:
+            weights = _random_weights(
+                seed=3, hidden=self.COVERED_HIDDEN, intermediate=intermediate
+            )
+            scheme, layer = self._covered(weights=weights)
+            for num_tokens in (1, 8, 64):
+                batch = self._batch(num_tokens)
+                with self.subTest(intermediate=intermediate, num_tokens=num_tokens):
+                    with self._kernel_calls() as kernel:
+                        from_kernel = _run(scheme, layer, **batch)
+                        self.assertEqual(kernel.call_count, 1)
+                    self.assert_matches_triton_kernels(
+                        scheme=scheme,
+                        layer=layer,
+                        batch=batch,
+                        from_kernel=from_kernel,
+                        min_same=0.96,
+                    )
+
+    def test_a_row_with_one_low_weight_local_expert_is_not_lost(self):
+        # Expert parallelism can leave a row one local expert of a low weight.
+        for intermediate in (self.COVERED_INTERMEDIATE, *self.OTHER_INTERMEDIATES):
+            weights = _random_weights(
+                seed=3, hidden=self.COVERED_HIDDEN, intermediate=intermediate
+            )
+            scheme, layer = self._covered(weights=weights)
+            batch = self._batch(64)
+            batch["topk_ids"][-1] = torch.tensor([0, -1, -1, -1])
+            batch["topk_weights"][-1] = 1 / 256
+            with self.subTest(intermediate=intermediate):
+                with self._kernel_calls() as kernel:
+                    from_kernel = _run(scheme, layer, **batch)
+                    self.assertEqual(kernel.call_count, 1)
+                self.assert_matches_triton_kernels(
+                    scheme=scheme,
+                    layer=layer,
+                    batch=batch,
+                    from_kernel=from_kernel,
+                    min_same=0.96,
+                )
+                # The check that passed above fails when that row's output is lost.
+                lost = from_kernel.clone()
+                lost[-1] = 0
+                with self.assertRaisesRegex(AssertionError, "a row is off"):
+                    self.assert_rows_match(lost, from_kernel)
+
+    def test_the_sigmoid_table_survives_a_weights_resume_without_a_backup(self):
+        # Such a resume keeps the addresses and loses the bytes; the scheduler restores
+        # the model's named buffers alone. The weights here stay, only the table is lost.
+        for intermediate in (self.COVERED_INTERMEDIATE, *self.OTHER_INTERMEDIATES):
+            with self.subTest(intermediate=intermediate):
+                weights = _random_weights(
+                    seed=3, hidden=self.COVERED_HIDDEN, intermediate=intermediate
+                )
+                first = self._covered(weights=weights)
+                second = self._covered(weights=weights)
+                model = torch.nn.ModuleList([first[1], second[1]])
+                batch = self._batch(8)
+                want = _run(*first, **batch).clone()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replayed = _run(*first, **batch)
+
+                table = first[0]._w4a16_experts.act_table
+                address = table.data_ptr()
+                state = _export_static_state(model)
+                table.zero_()
+                self.assertFalse(torch.equal(_run(*first, **batch), want))
+                _import_static_state(model, state)
+
+                self.assertEqual(table.data_ptr(), address)
+                later = self._covered(weights=weights)  # prepared after the resume
+                for scheme, layer in (first, second, later):
+                    self.assertTrue(torch.equal(_run(scheme, layer, **batch), want))
+                replayed.zero_()
+                graph.replay()
+                self.assertTrue(torch.equal(replayed, want))
+
+    def test_a_weight_checker_reset_leaves_the_sigmoid_table(self):
+        # A reset randomizes the model's buffers, and no weight load refills the table.
+        scheme, layer = self._covered()
+        table = scheme._w4a16_experts.act_table.view(torch.int32)  # it holds NaNs
+        want = table.clone()
+        parallel = SimpleNamespace(
+            tp_rank=0, tp_size=1, dp_rank=0, attn_dp_size=1, pp_rank=0, pp_size=1
+        )
+        module = "sglang.srt.model_executor.weight_checker"
+        with (
+            mock.patch(f"{module}.get_parallel", return_value=parallel),
+            mock.patch(f"{module}.assert_weight_cache_inactive"),
+        ):
+            checker = WeightChecker(get_model=lambda: layer)
+            checker.handle("reset_tensors", role="target")
+        self.assertTrue(torch.equal(table, want))
+
     def test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does(self):
         # No router does this; the two paths must still agree on what it means.
         scheme, layer = self._covered()
@@ -465,6 +582,144 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                 out = _run(scheme, layer, **case)
                 self.assertEqual(kernel.call_count, 0)
                 self.assertEqual(out.dtype, case["hidden_states"].dtype)
+
+
+class TestQuarkMxfp4MoeW4A16Preshuffled(TestQuarkMxfp4MoeW4A16SmallBatchKernel):
+    # MiniMax-M3.1 at TP2: AITER's weight layout, no triton_kernels copy.
+    COVERED_INTERMEDIATE = 1536
+    OTHER_INTERMEDIATES = (768,)  # at TP4
+    LIMIT = quark_w4a4_mxfp4_moe._W4A16_EXPERTS_GFX942_PRESHUFFLED_MAX_ROWS
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.grouped = importlib.import_module(
+            "sglang.kernels.ops.moe.w4a16_experts_gfx942.grouped"
+        )
+        if not cls.grouped.covers(cls.COVERED_INTERMEDIATE, 1.702, 7.0):
+            raise unittest.SkipTest("this AITER has no BF16 x MXFP4 grouped GEMMs")
+
+    def setUp(self):
+        CustomTestCase.setUp(self)
+
+    # The same layer on triton_kernels.
+    def _on_triton(self):
+        with mock.patch.object(self.grouped, "covers", return_value=False):
+            scheme, layer = self._covered()
+        scheme._w4a16_experts = None
+        return scheme, layer
+
+    def test_every_batch_runs_from_the_one_preshuffled_copy(self):
+        scheme, layer = self._covered()
+        self.assertTrue(scheme._w4a16_experts.preshuffled)
+        self.assertFalse(hasattr(scheme, "w13_triton_weight"))
+        self.assertFalse(hasattr(layer, "w13_weight"))
+        stock = self._on_triton()
+        for num_tokens in (1, self.LIMIT, self.LIMIT + 1, 300):
+            batch = self._batch(num_tokens)
+            with self.subTest(num_tokens=num_tokens), self._kernel_calls() as kernel:
+                got = _run(scheme, layer, **batch)
+                self.assertEqual(kernel.call_count, int(num_tokens <= self.LIMIT))
+                want = _run(*stock, **batch)
+                error = (got.double() - want.double()).norm() / want.double().norm()
+                self.assertLess(float(error), 1e-2)
+
+    def test_other_ranks_experts_and_padded_rows_add_nothing(self):
+        scheme, layer = self._covered()
+        stock = self._on_triton()
+        for num_tokens in (8, self.LIMIT + 1):
+            batch = self._batch(num_tokens)
+            batch["topk_ids"].view(-1)[::3] = -1
+            batch["topk_ids"][num_tokens // 2 :] = -1
+            batch["topk_weights"][num_tokens // 2 :] = 0.0
+            with self.subTest(num_tokens=num_tokens):
+                got = _run(scheme, layer, **batch).double()
+                want = _run(*stock, **batch).double()
+                self.assertTrue(bool((got[num_tokens // 2 :] == 0).all()))
+                self.assertLess(float((got - want).norm() / want.norm()), 1e-2)
+
+    def test_other_dtypes_come_back_in_their_own(self):
+        scheme, layer = self._covered()
+        batch = self._batch(8)
+        batch["hidden_states"] = batch["hidden_states"].to(torch.float16)
+        self.assertEqual(_run(scheme, layer, **batch).dtype, torch.float16)
+
+    def test_the_tables_survive_a_weights_resume_without_a_backup(self):
+        # As for the sigmoid table alone: the weights here stay, both tables are lost.
+        for intermediate in (self.COVERED_INTERMEDIATE, *self.OTHER_INTERMEDIATES):
+            weights = _random_weights(
+                seed=3, hidden=self.COVERED_HIDDEN, intermediate=intermediate
+            )
+            first = self._covered(weights=weights)
+            second = self._covered(weights=weights)
+            model = torch.nn.ModuleList([first[1], second[1]])
+            tables = [
+                first[0]._w4a16_experts.act_table,
+                self.grouped.expert_mask(NUM_EXPERTS, torch.device("cuda", 0)),
+            ]
+            buffers = {t.data_ptr() for t in model.buffers()}
+            self.assertLessEqual({t.data_ptr() for t in tables}, buffers)
+            self.assertEqual(tables[1].tolist(), [1] * NUM_EXPERTS + [0])
+            for num_tokens in (8, self.LIMIT + 1, 300):
+                with self.subTest(intermediate=intermediate, num_tokens=num_tokens):
+                    batch = self._batch(num_tokens)
+                    want = _run(*first, **batch).clone()
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        replayed = _run(*first, **batch)
+
+                    state = _export_static_state(model)
+                    for table in tables:
+                        table.zero_()
+                    # A masked pair's row is never written: leave NaN in its place.
+                    pairs = (num_tokens * self.COVERED_TOP_K, self.COVERED_HIDDEN)
+                    stale = torch.full(
+                        pairs, float("nan"), dtype=torch.bfloat16, device="cuda"
+                    )
+                    del stale
+                    self.assertFalse(torch.equal(_run(*first, **batch), want))
+                    _import_static_state(model, state)
+
+                    later = self._covered(weights=weights)  # prepared after the resume
+                    for scheme, layer in (first, second, later):
+                        self.assertTrue(torch.equal(_run(scheme, layer, **batch), want))
+                    replayed.zero_()
+                    graph.replay()
+                    self.assertTrue(torch.equal(replayed, want))
+
+    def test_a_weight_checker_reset_leaves_the_tables(self):
+        scheme, layer = self._covered()
+        tables = [
+            scheme._w4a16_experts.act_table.view(torch.int32),  # it holds NaNs
+            self.grouped.expert_mask(NUM_EXPERTS, torch.device("cuda", 0)),
+        ]
+        want = [table.clone() for table in tables]
+        parallel = SimpleNamespace(
+            tp_rank=0, tp_size=1, dp_rank=0, attn_dp_size=1, pp_rank=0, pp_size=1
+        )
+        module = "sglang.srt.model_executor.weight_checker"
+        with (
+            mock.patch(f"{module}.get_parallel", return_value=parallel),
+            mock.patch(f"{module}.assert_weight_cache_inactive"),
+        ):
+            WeightChecker(get_model=lambda: layer).handle(
+                "reset_tensors", role="target"
+            )
+        for table, before in zip(tables, want):
+            self.assertTrue(torch.equal(table, before))
+
+    # The base class's cases about the choice between the kernel and triton_kernels.
+    test_the_other_widths_take_the_kernel_and_match_triton_kernels = None
+    test_a_row_with_one_low_weight_local_expert_is_not_lost = None
+    # Both tables are covered above.
+    test_the_sigmoid_table_survives_a_weights_resume_without_a_backup = None
+    test_a_weight_checker_reset_leaves_the_sigmoid_table = None
+    test_only_batches_up_to_the_row_limit_take_the_kernel = None
+    test_the_kernel_reads_the_gate_up_rows_as_the_loader_orders_them = None
+    test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does = None
+    test_a_batch_the_kernel_does_not_take_stays_on_triton_kernels = None
+    test_a_scheme_has_the_kernel_handle_before_its_weights_are_processed = None
+    test_other_shapes_stay_on_triton_kernels = None
 
 
 if __name__ == "__main__":
