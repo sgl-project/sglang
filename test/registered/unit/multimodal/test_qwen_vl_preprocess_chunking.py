@@ -90,13 +90,14 @@ class TestChunkedRun(CustomTestCase):
         proc, calls = self._make()
         with patch.object(qwen_vl, "_PREPROCESS_GPU_BUDGET_BYTES", 1):
             # budget 1 => every image oversized => each runs on CPU individually
-            f, g = proc._run_image_processor_chunked(
+            f, g, statuses = proc._run_image_processor_chunked(
                 self._processor(), self._entries(3), {}, "cuda:0"
             )
         self.assertEqual(len(calls), 3)
         self.assertTrue(all(d == "cpu" for _, d in calls))
         self.assertEqual(g.shape, (3, 3))
         self.assertEqual([feature.shape[0] for feature in f], [4, 4, 4])
+        self.assertEqual(statuses, [("cpu", False)] * 3)
 
     def test_multi_chunk_on_gpu_returns_a_cpu_feature_per_image(self):
         proc, calls = self._make()
@@ -107,13 +108,14 @@ class TestChunkedRun(CustomTestCase):
             max_pixels=qwen_vl.MAX_PIXELS,
         )
         with patch.object(qwen_vl, "_PREPROCESS_GPU_BUDGET_BYTES", per * 2):
-            f, g = proc._run_image_processor_chunked(
+            f, g, statuses = proc._run_image_processor_chunked(
                 self._processor(), self._entries(5), {}, "cuda:0"
             )
         self.assertEqual([n for n, _ in calls], [2, 2, 1])
         self.assertEqual(g.shape, (5, 3))
         self.assertEqual([feature.device.type for feature in f], ["cpu"] * 5)
         self.assertEqual([feature[0, 0].item() for feature in f], [0, 1, 0, 1, 0])
+        self.assertEqual(statuses, [("gpu", False)] * 5)
 
     def _run_five_images_in_three_chunks(self, gpu_pool_bytes):
         proc, calls = self._make(gpu_pool_bytes=gpu_pool_bytes)
@@ -124,10 +126,11 @@ class TestChunkedRun(CustomTestCase):
             max_pixels=qwen_vl.MAX_PIXELS,
         )
         with patch.object(qwen_vl, "_PREPROCESS_GPU_BUDGET_BYTES", per * 2):
-            f, _ = proc._run_image_processor_chunked(
+            f, _, statuses = proc._run_image_processor_chunked(
                 self._processor(), self._entries(5), {}, "cuda:0"
             )
         self.assertEqual(calls, [(2, "cuda:0"), (2, "cuda:0"), (1, "cuda:0")])
+        self.assertEqual(statuses, [("gpu", False)] * 5)
         return [isinstance(feature, _GpuFeature) for feature in f]
 
     def test_multi_chunk_outputs_stay_on_gpu_for_a_gpu_feature_transport(self):
@@ -145,11 +148,52 @@ class TestChunkedRun(CustomTestCase):
 
     def test_oom_falls_back_to_cpu(self):
         proc, calls = self._make(fail_on_gpu=True)
-        f, g = proc._run_image_processor_chunked(
+        f, g, statuses = proc._run_image_processor_chunked(
             self._processor(), self._entries(2), {}, "cuda:0"
         )
         self.assertEqual([d for _, d in calls], ["cuda:0", "cpu"])
         self.assertEqual(g.shape, (2, 3))
+        self.assertEqual(statuses, [("cpu", True)] * 2)
+
+    def test_mixed_chunk_gpu_success_and_oom_retry_records_per_item_statuses(self):
+        proc, _ = self._make()
+        gpu_calls = 0
+        orig_run = proc._run_image_processor
+
+        def fail_second_gpu_chunk(processor, entries, kwargs, device):
+            nonlocal gpu_calls
+            if device != "cpu":
+                gpu_calls += 1
+                if gpu_calls == 2:
+                    raise torch.cuda.OutOfMemoryError("oom")
+            return orig_run(processor, entries, kwargs, device)
+
+        proc._run_image_processor = fail_second_gpu_chunk
+        per = qwen_vl._estimate_preprocess_bytes(
+            Image.new("RGB", (64, 64)),
+            factor=28,
+            min_pixels=4 * 28 * 28,
+            max_pixels=qwen_vl.MAX_PIXELS,
+        )
+        with (
+            patch.object(qwen_vl, "_PREPROCESS_GPU_BUDGET_BYTES", per * 2),
+            patch.object(torch.cuda, "empty_cache"),
+        ):
+            f, g, statuses = proc._run_image_processor_chunked(
+                self._processor(), self._entries(5), {}, "cuda:0"
+            )
+        self.assertEqual(len(f), 5)
+        self.assertEqual(g.shape, (5, 3))
+        self.assertEqual(
+            statuses,
+            [
+                ("gpu", False),
+                ("gpu", False),
+                ("cpu", True),
+                ("cpu", True),
+                ("gpu", False),
+            ],
+        )
 
     def test_cuda_call_oom_falls_back_to_cpu_per_chunk(self):
         """An OOM from a CUDA call, not the allocator, is a RuntimeError; both
@@ -172,11 +216,12 @@ class TestChunkedRun(CustomTestCase):
                     "_PREPROCESS_GPU_BUDGET_BYTES",
                     budget or qwen_vl._PREPROCESS_GPU_BUDGET_BYTES,
                 ):
-                    f, g = proc._run_image_processor_chunked(
+                    f, g, statuses = proc._run_image_processor_chunked(
                         self._processor(), self._entries(4), {}, "cuda:0"
                     )
                 self.assertEqual([d for _, d in calls], expected)
                 self.assertEqual(g.shape, (4, 3))
+                self.assertEqual(statuses, [("cpu", True)] * 4)
 
     def test_non_oom_cuda_error_is_raised(self):
         proc, calls = self._make(
@@ -458,7 +503,7 @@ class TestImagePromptTokenization(CustomTestCase):
                 image_work_running.set()
                 return ["artifact"]
 
-            def compose(prompt, artifacts):
+            def compose(prompt, image_artifacts, video_artifacts=()):
                 composed_prompts.append(prompt)
                 return "composed"
 
@@ -468,7 +513,7 @@ class TestImagePromptTokenization(CustomTestCase):
                     patch.object(
                         processor, "prepare_media_artifacts_without_cache", prepare
                     ),
-                    patch.object(processor, "compose_image_artifacts", compose),
+                    patch.object(processor, "compose_media_artifacts", compose),
                 ):
                     return await self._process(processor)
             finally:
@@ -561,7 +606,7 @@ class TestQwenVLCudaIpcMixedTransport(CustomTestCase):
                     return_value=SimpleNamespace(tp_size=1),
                 ),
             ):
-                output = processor.compose_image_artifacts(
+                output = processor.compose_media_artifacts(
                     [99, 99], [hit_artifact, miss_artifact]
                 )
 

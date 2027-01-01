@@ -26,6 +26,7 @@ def _make_item(num_crops: int) -> SimpleNamespace:
         feature=torch.zeros(1, 3, 4, 4),
         images_crop=torch.zeros(1, num_crops, 3, 4, 4),
         images_spatial_crop=torch.zeros(1, 1, 2),
+        model_specific_data={},
         has_local_crops=num_crops > 0,
     )
 
@@ -41,7 +42,7 @@ def _make_model():
         UnlimitedOCRForCausalLM._process_image_input(model, items)
     )
 
-    def encode(pixel_values, images_crop, images_spatial_crop, has_local_crops):
+    def encode(pixel_values, images_crop, **kwargs):
         num_crops = images_crop.shape[2]
         return [
             torch.full((num_crops + 1, FEATURE_DIM), float(num_crops))

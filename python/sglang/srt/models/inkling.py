@@ -99,6 +99,7 @@ from sglang.srt.models.inkling_common.util import (
 )
 from sglang.srt.models.utils import keeps_no_quant_config
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -1769,7 +1770,7 @@ class InklingForConditionalGenerationMTP(nn.Module):
     """MTP draft model for Inkling speculative decoding.
 
     Each instance represents a single MTP layer. In multi-layer MTP,
-    MultiLayerEagleDraftWorker creates one instance per layer, each loading
+    MultiLayerEagleWorkerV2 creates one instance per layer, each loading
     different weights via draft_model_idx filtering.
     """
 
@@ -1869,8 +1870,8 @@ class InklingForConditionalGenerationMTP(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> Set[str]:
         params_dict = dict(self.named_parameters())

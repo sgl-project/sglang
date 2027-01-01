@@ -315,9 +315,10 @@ export const config = {
       },
       {
         id: "hicacheSize", title: "HiCache size", control: "slider", default: "200",
+        unit: "GB / rank",
         showWhen: (s, values) => s.pdMode !== "decode" && values.hicache === "l2",
         stripPrefixes: ["--hicache-size"],
-        range: { min: 0, max: 400, flag: "--hicache-size" },
+        range: { min: 8, max: 400, step: 8, numericInput: true, flag: "--hicache-size" },
       },
     ],
   },

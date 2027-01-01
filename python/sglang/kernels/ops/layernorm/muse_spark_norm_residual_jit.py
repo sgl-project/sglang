@@ -174,6 +174,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    stream_ready: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -183,6 +184,9 @@ def fused_norm_residual(
     channel-wise or ``[1]`` for scalar). Passing ``alpha=None`` selects the plain
     ``stream + normed_branch`` add. ``launch_config`` overrides the measured
     ``(num_threads, prefetch_weights)`` choice, for benchmarking.
+    ``stream_ready``: when True under PDL, ``stream`` is loaded before
+    ``PDLWaitPrimary``; valid only when ``stream``'s producer is >=2 kernels back
+    (past a wait-then-trigger kernel writing only ``branch``).
     """
     assert branch.dtype == torch.bfloat16 and stream.dtype == torch.float32
     assert branch.dim() == 2 and stream.shape == branch.shape
@@ -252,5 +256,6 @@ def fused_norm_residual(
         float(post_eps),
         float(pre_eps),
         bool(pre_norm_bf16),
+        bool(stream_ready),
     )
     return output, new_stream_out, router_out

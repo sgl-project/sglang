@@ -91,18 +91,21 @@ import torch
 from .kernels import fused_pool, fused_scores, fused_topk
 
 
-@functools.lru_cache(maxsize=1)
-def load_bsa_attn_blk64_fwd():
-    """FlashInfer's 64-block sparse attention entry point.
+@functools.lru_cache(maxsize=2)
+def load_bsa_attn_blk64_fwd(*, require_sm103: bool = False):
+    """SM103 needs the CuTe-DSL implementation. Legacy builds target sm_100a."""
+    try:
+        from flashinfer.cute_dsl.sparse.bsa_attn_sm100_blk64 import (
+            bsa_attn_sm100_blk64_fwd,
+        )
 
-    ``flashinfer.cute_dsl.sparse.__init__`` also pulls in the blk128 CuTe-DSL backend,
-    which breaks in ways blk64 does not care about: it hard-requires the ``quack``
-    package, and it tracks a moving ``cutlass.cute`` API (0.6.15.post1 raises
-    ``AttributeError: module 'cutlass.cute.core' has no attribute 'ThrMma'``). blk64 is
-    plain CUDA and needs none of it, so whatever the package import trips over we load
-    ``bsa_attn_blk64.py`` under a synthetic parent package instead -- same file, same
-    kernel. If blk64 itself is broken or absent, that load raises and the caller sees it.
-    """
+        return bsa_attn_sm100_blk64_fwd
+    except (ImportError, AttributeError):
+        if require_sm103:
+            raise
+
+    # Older FlashInfer packages may fail to import the unrelated blk128
+    # dependencies. Load the standalone CUDA blk64 module in that case.
     try:
         from flashinfer.cute_dsl.sparse import bsa_attn_blk64_fwd
 

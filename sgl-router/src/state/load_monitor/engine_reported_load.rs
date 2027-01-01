@@ -148,6 +148,7 @@ pub struct EngineReportedLoadSnapshot {
     /// Least pending prefill work on any one DP rank, for the workers in `workers`.
     min_rank_pending: HashMap<String, u64>,
     native_cache_workers: HashMap<String, EngineReportedSchedulingLoad>,
+    native_rank_loads: HashMap<String, Vec<(u32, u64, Instant)>>,
 }
 
 impl EngineReportedLoadSnapshot {
@@ -201,6 +202,13 @@ impl EngineReportedLoadSnapshot {
         self.native_cache_workers.get(worker_url)
     }
 
+    pub(crate) fn fresh_native_rank_loads_for_url(
+        &self,
+        worker_url: &str,
+    ) -> Option<&[(u32, u64, Instant)]> {
+        self.native_rank_loads.get(worker_url).map(Vec::as_slice)
+    }
+
     /// Builds a view from worker data that already passed freshness and rank checks.
     /// Production requests should use [`EngineReportedLoadTable::capture_snapshot`].
     pub fn from_workers(version: u64, workers: HashMap<String, EngineReportedWorkerLoad>) -> Self {
@@ -209,6 +217,7 @@ impl EngineReportedLoadSnapshot {
             workers,
             min_rank_pending: HashMap::new(),
             native_cache_workers: HashMap::new(),
+            native_rank_loads: HashMap::new(),
         }
     }
 
@@ -238,6 +247,7 @@ impl EngineReportedLoadSnapshot {
             workers: basic,
             min_rank_pending: HashMap::new(),
             native_cache_workers: workers,
+            native_rank_loads: HashMap::new(),
         }
     }
 }
@@ -539,6 +549,7 @@ impl EngineReportedLoadTable {
     fn fresh_native_cache_worker_loads(
         &self,
         now: Instant,
+        native_rank_loads: &mut HashMap<String, Vec<(u32, u64, Instant)>>,
     ) -> HashMap<String, EngineReportedSchedulingLoad> {
         let mut observed: HashMap<String, NativeWorkerObservations> = HashMap::new();
         for entry in self.by_rank.iter() {
@@ -577,6 +588,7 @@ impl EngineReportedLoadTable {
                 let mut oldest_at = None;
                 let mut prefill_throughput_tokens_per_s = 0.0f64;
                 let mut complete_prefill_sample = !required.is_empty();
+                let mut rank_loads = Vec::with_capacity(required.len());
 
                 for rank in required {
                     let (load, rank_tokens_per_s, fresh, at) = ranks.get(&rank)?;
@@ -596,6 +608,11 @@ impl EngineReportedLoadTable {
                     max_running_requests =
                         max_running_requests.saturating_add(native.max_running_requests);
                     oldest_at = Some(oldest_at.map_or(*at, |oldest: Instant| oldest.min(*at)));
+                    rank_loads.push((
+                        rank,
+                        load.num_running_reqs.saturating_add(load.num_waiting_reqs),
+                        *at,
+                    ));
 
                     match rank_tokens_per_s {
                         Some(rate) => prefill_throughput_tokens_per_s += rate,
@@ -607,6 +624,7 @@ impl EngineReportedLoadTable {
                 let estimated_prefill_queue_ms = prefill_throughput_tokens_per_s
                     .map(|rate| 1_000.0 * num_waiting_uncached_tokens as f64 / rate);
                 oldest_at.map(|captured_at| {
+                    native_rank_loads.insert(url.clone(), rank_loads);
                     (
                         url,
                         EngineReportedSchedulingLoad {
@@ -713,11 +731,15 @@ impl EngineReportedLoadTable {
     /// Captures one immutable view for all routing decisions in a request.
     pub fn capture_snapshot(&self, now: Instant) -> EngineReportedLoadSnapshot {
         let mut min_rank_pending = HashMap::new();
+        let mut native_rank_loads = HashMap::new();
+        let native_cache_workers =
+            self.fresh_native_cache_worker_loads(now, &mut native_rank_loads);
         EngineReportedLoadSnapshot {
             version: self.version.load(Ordering::Acquire),
             workers: self.fresh_worker_loads(now, &mut min_rank_pending),
             min_rank_pending,
-            native_cache_workers: self.fresh_native_cache_worker_loads(now),
+            native_cache_workers,
+            native_rank_loads,
         }
     }
 

@@ -506,148 +506,150 @@ class ProgressiveDenoisingStage(DenoisingStage):
         # Save the full-res dimensions that were set by LatentPreparationStage.
         orig_h, orig_w = batch.height, batch.width
 
-        # Override batch with low-res initial noise; _prepare_denoising_loop
-        # reads batch.latents and batch.height/width to build freqs_cis.
-        batch.height = init_h_lat * latent_scale
-        batch.width = init_w_lat * latent_scale
-        batch.latents = self._generate_initial_noise(
-            batch, server_args, init_h_lat, init_w_lat, seed
-        )
-        batch.raw_latent_shape = batch.latents.shape
-
-        ctx = self._prepare_denoising_loop(batch, server_args)
-        self._before_denoising_loop(ctx, batch, server_args)
-
-        scheduler = ctx.scheduler
-        n_steps = int(batch.num_inference_steps)
-        timesteps_cpu = ctx.timesteps.cpu()
-
-        transition_steps = find_transition_steps(
-            scheduler.sigmas, stage_sigmas, n_steps
-        )
-        rewind = mode.endswith("_rewind")
-
-        # For rewind mode we patch scheduler.sigmas/timesteps and ctx.timesteps
-        # in-place at transition points.  The scheduler tensors may be inference
-        # tensors (created inside torch.inference_mode), so clone them once now
-        # to obtain normal mutable tensors.  timesteps_cpu is already a fresh
-        # CPU tensor from .cpu(), so no clone is needed there.
-        if rewind:
-            scheduler.sigmas = scheduler.sigmas.clone()
-            scheduler.timesteps = scheduler.timesteps.clone()
-            ctx.timesteps = ctx.timesteps.clone()
-
-        denoising_start = time.time()
-        stage_start = 0
-        cur_h_lat = init_h_lat
-        cur_w_lat = init_w_lat
-
-        # ── Stage loop ────────────────────────────────────────────────────────
-        # DenoisingStage.forward() wraps its denoising loop in torch.autocast;
-        # we bypass that path, so we must apply the same context here.
-        with precision_autocast_context(
-            ctx.target_dtype,
-            server_args.disable_autocast,
-            enabled=ctx.autocast_enabled,
-        ):
-            for stage in range(1, num_stages + 1):
-                stage_end = transition_steps.get(stage + 1, n_steps)
-
-                logger.info(
-                    "Stage %d/%d: %dx%d latent, steps [%d, %d)",
-                    stage,
-                    num_stages,
-                    cur_h_lat,
-                    cur_w_lat,
-                    stage_start,
-                    stage_end,
-                )
-
-                self._run_stage_steps(
-                    ctx, batch, server_args, timesteps_cpu, stage_start, stage_end
-                )
-
-                if stage == num_stages:
-                    break
-
-                # ── Resolution transition ──────────────────────────────────────
-                sigma_t = float(scheduler.sigmas[stage_end])
-                upsample_seed = [item + stage * 10_000 for item in seeds]
-
-                # Unpack → spatial, upsample, repack
-                x_spatial = self._unpack_latent(ctx.latents, cur_h_lat, cur_w_lat)
-
-                result = apply_upsample(x_spatial, sigma_t, upsample_seed, mode)
-
-                if rewind:
-                    x_spatial_up, t_eff = result
-                    # Patch scheduler sigma/timestep at transition point for rewind
-                    scheduler.sigmas[stage_end] = t_eff
-                    scheduler.timesteps[stage_end] = t_eff * 1000
-                    ctx.timesteps[stage_end] = t_eff * 1000
-                    timesteps_cpu[stage_end] = t_eff * 1000
-                    logger.info(
-                        "  rewind: sigma=%.4f → t_eff=%.4f at step %d",
-                        sigma_t,
-                        t_eff,
-                        stage_end,
-                    )
-                else:
-                    x_spatial_up = result
-
-                new_h_lat = cur_h_lat * 2
-                new_w_lat = cur_w_lat * 2
-                ctx.latents = self._repack_latent(
-                    x_spatial_up, new_h_lat, new_w_lat, batch, server_args
-                )
-
-                # Update batch dimensions and model-specific state
-                new_h_pixel = new_h_lat * latent_scale
-                new_w_pixel = new_w_lat * latent_scale
-                batch.height = new_h_pixel
-                batch.width = new_w_pixel
-                self._on_resolution_change(
-                    ctx, batch, server_args, new_h_pixel, new_w_pixel
-                )
-
-                reset_scheduler_at_step(scheduler, stage_end)
-
-                # Refresh cache-dit context so its step counter and cached
-                # activations start clean for the new resolution.  The coarse-
-                # stage activations have the wrong shape and would corrupt the
-                # residual-diff decision for the first full-res steps.
-                if self._cache_dit_enabled:
-                    n_remaining = n_steps - stage_end
-                    self._refresh_cache_dit_context(
-                        n_remaining, self._effective_scm_preset(), ctx
-                    )
-                    logger.info(
-                        "cache-dit context refreshed at stage transition "
-                        "(step %d, %d steps remaining)",
-                        stage_end,
-                        n_remaining,
-                    )
-
-                cur_h_lat = new_h_lat
-                cur_w_lat = new_w_lat
-                stage_start = stage_end
-
-        denoising_end = time.time()
-        if not ctx.is_warmup:
-            logger.info(
-                "Progressive denoising done in %.2fs (avg %.4fs/step)",
-                denoising_end - denoising_start,
-                (denoising_end - denoising_start) / max(n_steps, 1),
+        try:
+            # Override batch with low-res initial noise; _prepare_denoising_loop
+            # reads batch.latents and batch.height/width to build freqs_cis.
+            batch.height = init_h_lat * latent_scale
+            batch.width = init_w_lat * latent_scale
+            batch.latents = self._generate_initial_noise(
+                batch, server_args, init_h_lat, init_w_lat, seed
             )
+            batch.raw_latent_shape = batch.latents.shape
 
-        # raw_latent_shape was set to the low-res initial noise shape when we
-        # replaced batch.latents.  Update it to the final full-res latent so
-        # maybe_unpad_latents in post_denoising_loop does not truncate tokens.
-        batch.raw_latent_shape = ctx.latents.shape
+            ctx = self._prepare_denoising_loop(batch, server_args)
+            self._before_denoising_loop(ctx, batch, server_args)
 
-        # Ensure batch resolution reflects the final full-res output
-        batch.height = orig_h
-        batch.width = orig_w
+            scheduler = ctx.scheduler
+            n_steps = int(batch.num_inference_steps)
+            timesteps_cpu = ctx.timesteps.cpu()
+
+            transition_steps = find_transition_steps(
+                scheduler.sigmas, stage_sigmas, n_steps
+            )
+            rewind = mode.endswith("_rewind")
+
+            # For rewind mode we patch scheduler.sigmas/timesteps and ctx.timesteps
+            # in-place at transition points.  The scheduler tensors may be inference
+            # tensors (created inside torch.inference_mode), so clone them once now
+            # to obtain normal mutable tensors.  timesteps_cpu is already a fresh
+            # CPU tensor from .cpu(), so no clone is needed there.
+            if rewind:
+                scheduler.sigmas = scheduler.sigmas.clone()
+                scheduler.timesteps = scheduler.timesteps.clone()
+                ctx.timesteps = ctx.timesteps.clone()
+
+            denoising_start = time.time()
+            stage_start = 0
+            cur_h_lat = init_h_lat
+            cur_w_lat = init_w_lat
+
+            # ── Stage loop ────────────────────────────────────────────────────────
+            # DenoisingStage.forward() wraps its denoising loop in torch.autocast;
+            # we bypass that path, so we must apply the same context here.
+            with precision_autocast_context(
+                ctx.target_dtype,
+                server_args.disable_autocast,
+                enabled=ctx.autocast_enabled,
+            ):
+                for stage in range(1, num_stages + 1):
+                    stage_end = transition_steps.get(stage + 1, n_steps)
+
+                    logger.info(
+                        "Stage %d/%d: %dx%d latent, steps [%d, %d)",
+                        stage,
+                        num_stages,
+                        cur_h_lat,
+                        cur_w_lat,
+                        stage_start,
+                        stage_end,
+                    )
+
+                    self._run_stage_steps(
+                        ctx, batch, server_args, timesteps_cpu, stage_start, stage_end
+                    )
+
+                    if stage == num_stages:
+                        break
+
+                    # ── Resolution transition ──────────────────────────────────────
+                    sigma_t = float(scheduler.sigmas[stage_end])
+                    upsample_seed = [item + stage * 10_000 for item in seeds]
+
+                    # Unpack → spatial, upsample, repack
+                    x_spatial = self._unpack_latent(ctx.latents, cur_h_lat, cur_w_lat)
+
+                    result = apply_upsample(x_spatial, sigma_t, upsample_seed, mode)
+
+                    if rewind:
+                        x_spatial_up, t_eff = result
+                        # Patch scheduler sigma/timestep at transition point for rewind
+                        scheduler.sigmas[stage_end] = t_eff
+                        scheduler.timesteps[stage_end] = t_eff * 1000
+                        ctx.timesteps[stage_end] = t_eff * 1000
+                        timesteps_cpu[stage_end] = t_eff * 1000
+                        logger.info(
+                            "  rewind: sigma=%.4f → t_eff=%.4f at step %d",
+                            sigma_t,
+                            t_eff,
+                            stage_end,
+                        )
+                    else:
+                        x_spatial_up = result
+
+                    new_h_lat = cur_h_lat * 2
+                    new_w_lat = cur_w_lat * 2
+                    ctx.latents = self._repack_latent(
+                        x_spatial_up, new_h_lat, new_w_lat, batch, server_args
+                    )
+
+                    # Update batch dimensions and model-specific state
+                    new_h_pixel = new_h_lat * latent_scale
+                    new_w_pixel = new_w_lat * latent_scale
+                    batch.height = new_h_pixel
+                    batch.width = new_w_pixel
+                    self._on_resolution_change(
+                        ctx, batch, server_args, new_h_pixel, new_w_pixel
+                    )
+
+                    reset_scheduler_at_step(scheduler, stage_end)
+
+                    # Refresh cache-dit context so its step counter and cached
+                    # activations start clean for the new resolution.  The coarse-
+                    # stage activations have the wrong shape and would corrupt the
+                    # residual-diff decision for the first full-res steps.
+                    if self._cache_dit_enabled:
+                        n_remaining = n_steps - stage_end
+                        self._refresh_cache_dit_context(
+                            n_remaining, self._effective_scm_preset(), ctx
+                        )
+                        logger.info(
+                            "cache-dit context refreshed at stage transition "
+                            "(step %d, %d steps remaining)",
+                            stage_end,
+                            n_remaining,
+                        )
+
+                    cur_h_lat = new_h_lat
+                    cur_w_lat = new_w_lat
+                    stage_start = stage_end
+
+            denoising_end = time.time()
+            if not ctx.is_warmup:
+                logger.info(
+                    "Progressive denoising done in %.2fs (avg %.4fs/step)",
+                    denoising_end - denoising_start,
+                    (denoising_end - denoising_start) / max(n_steps, 1),
+                )
+
+            # raw_latent_shape was set to the low-res initial noise shape when we
+            # replaced batch.latents.  Update it to the final full-res latent so
+            # maybe_unpad_latents in post_denoising_loop does not truncate tokens.
+            batch.raw_latent_shape = ctx.latents.shape
+        finally:
+            # Restore validated full-res dims even on OOM so retries plan the
+            # real request shape rather than a temporary coarse stage.
+            batch.height = orig_h
+            batch.width = orig_w
 
         self._finish_active_component_use()
         self._finalize_denoising_loop(ctx, batch, server_args)

@@ -432,14 +432,18 @@ static __global__ void dequantize_block_iq1_m(const void* __restrict__ vx, dst_t
 }
 
 template <typename dst_t>
-static __global__ void dequantize_block_iq4_nl(const void* __restrict__ vx, dst_t* __restrict__ yy) {
-  const auto i = blockIdx.x;
+static __global__ void dequantize_block_iq4_nl(const void* __restrict__ vx, dst_t* __restrict__ yy, const int k) {
+  const int64_t i = blockIdx.x;
   const block_iq4_nl* x = (const block_iq4_nl*)vx + i * (QK_K / QK4_NL);
 
   const auto tid = threadIdx.x;
   const int il = tid / 8;  // 0...3
   const int ib = tid % 8;  // 0...7
-  dst_t* y = yy + i * QK_K + 32 * ib + 4 * il;
+  const int64_t base = i * QK_K + QK4_NL * ib;
+  if (base + QK4_NL > k) {
+    return;
+  }
+  dst_t* y = yy + base + 4 * il;
   const uint8_t* q4 = x[ib].qs + 4 * il;
   const float d = __half2float(x[ib].d);
   for (int j = 0; j < 4; ++j) {
@@ -547,8 +551,11 @@ static void dequantize_row_iq1_m_cuda(const void* vx, dst_t* y, const int k, cud
 
 template <typename dst_t>
 static void dequantize_row_iq4_nl_cuda(const void* vx, dst_t* y, const int k, cudaStream_t stream) {
-  const int nb = (k + QK_K - 1) / QK_K;
-  dequantize_block_iq4_nl<<<nb, 32, 0, stream>>>(vx, y);
+  if (k <= 0) {
+    return;
+  }
+  const int nb = (k - 1) / QK_K + 1;
+  dequantize_block_iq4_nl<<<nb, 32, 0, stream>>>(vx, y, k);
 }
 
 template <typename dst_t>
