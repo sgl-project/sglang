@@ -1,5 +1,6 @@
 import unittest
 
+from sglang.srt.utils import is_sm120_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.scripted_runtime.context import ScriptedContext
 from sglang.test.scripted_runtime.test_case import ScriptedTestCase
@@ -9,6 +10,8 @@ register_cuda_ci(est_time=240, stage="extra-a", runner_config="1-gpu-small")
 
 
 _SWA_MODEL = "openai/gpt-oss-20b"
+# Drop the SM120 override once KV canary supports Triton SWA decode (#57766).
+_SWA_BACKEND = "fa4" if is_sm120_supported() else None
 
 # One extend covers the whole prompt, so the extend-time SWA eviction has
 # nothing to retire and only the post-prefill retire can move the cursor.
@@ -21,6 +24,7 @@ _MAX_STEPS = 400
 class TestScriptedSwaRetireAfterPrefill(ScriptedTestCase):
     ENGINE_KWARGS = base_engine_kwargs(
         model_path=_SWA_MODEL,
+        attention_backend=_SWA_BACKEND,
         chunked_prefill_size=_CHUNK_SIZE,
         disable_radix_cache=True,
         page_size=1,

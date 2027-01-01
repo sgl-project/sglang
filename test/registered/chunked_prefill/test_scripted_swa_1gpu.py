@@ -1,5 +1,6 @@
 import unittest
 
+from sglang.srt.utils import is_sm120_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.scripted_runtime.context import ScriptedContext
 from sglang.test.scripted_runtime.test_case import ScriptedTestCase
@@ -9,6 +10,8 @@ register_cuda_ci(est_time=323, stage="extra-a", runner_config="1-gpu-small")
 
 
 _SWA_MODEL = "openai/gpt-oss-20b"
+# Drop the SM120 override once KV canary supports Triton SWA decode (#57766).
+_SWA_BACKEND = "fa4" if is_sm120_supported() else None
 
 _MAX_TOTAL_TOKENS = 4096
 _SWA_FULL_TOKENS_RATIO = 0.1
@@ -34,6 +37,7 @@ _MIXED_MAX_STEPS = 4000
 class TestScriptedSwaChunkedReqEarlyReturn(ScriptedTestCase):
     ENGINE_KWARGS = base_engine_kwargs(
         model_path=_SWA_MODEL,
+        attention_backend=_SWA_BACKEND,
         chunked_prefill_size=_CHUNK_SIZE,
         max_total_tokens=_MAX_TOTAL_TOKENS,
         swa_full_tokens_ratio=_SWA_FULL_TOKENS_RATIO,
@@ -113,6 +117,7 @@ class TestScriptedSwaMixedChunkDecodeFit(ScriptedTestCase):
     # alloc_for_decode.
     ENGINE_KWARGS = base_engine_kwargs(
         model_path=_SWA_MODEL,
+        attention_backend=_SWA_BACKEND,
         chunked_prefill_size=_CHUNK_SIZE,
         max_total_tokens=_MAX_TOTAL_TOKENS,
         swa_full_tokens_ratio=_SWA_FULL_TOKENS_RATIO,
