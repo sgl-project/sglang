@@ -173,6 +173,7 @@ _cpu_has_amx_support = cpu_has_amx_support()
 _is_hip = is_hip()
 _is_mlu = is_mlu()
 _is_gfx95_supported = is_gfx95_supported()
+_is_gfx1250 = _is_hip and is_gfx1250_supported()
 # `SGLANG_AITER_KV_CACHE_LAYOUT` is only meaningful on the ROCm AITER backend
 # (HIP + --enable-aiter / SGLANG_USE_AITER=1). On any other platform / backend
 # the SHUFFLE 5D pool layout has no consumer kernels, so the env var is
@@ -3547,6 +3548,22 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 loc,
                 k_scale=k_scale,
                 v_scale=v_scale,
+            )
+            return
+
+        if (
+            dcp_kv_mask is None
+            and k_scale is None
+            and v_scale is None
+            and _fp8_store_kv_applies(self, cache_k, cache_v, loc)
+        ):
+            layer_idx = layer_id - self.start_layer
+            _fp8_store_kv(
+                cache_k,
+                cache_v,
+                self.k_buffer[layer_idx].view(self.dtype),
+                self.v_buffer[layer_idx].view(self.dtype),
+                loc,
             )
             return
 
@@ -7256,6 +7273,134 @@ def masked_set_kv_buffer_kernel(
 
         value = tl.load(v_ptr + pid * v_stride_B + row * v_stride_H + col, mask=mask)
         tl.store(v_buffer_ptr + loc * v_buffer_stride + idx, value, mask=mask)
+
+
+@triton.jit
+def _fp8_e4m3fn_like_torch(x):
+    # Triton's cast saturates; torch's gives a NaN with x's sign where the rounded
+    # magnitude exceeds 448 (|x| > 464) and for inf / NaN.
+    q = x.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    sign = ((x.to(tl.uint32, bitcast=True) >> 24) & 0x80).to(tl.uint8)
+    return tl.where(tl.abs(x) <= 464.0, q, sign | 0x7F).to(tl.float8e4nv, bitcast=True)
+
+
+@triton.jit
+def _fp8_store_kv_kernel(
+    k_ptr,
+    v_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    loc_ptr,
+    k_stride_t,
+    k_stride_h,
+    v_stride_t,
+    v_stride_h,
+    k_cache_stride,
+    v_cache_stride,
+    skip_loc,
+    num_rows,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # One token per program: its K and V rows (H heads x D) cast to the cache dtype and
+    # written to cache row `loc`. Like store_cache, a token whose loc is `skip_loc` (the
+    # reserved CUDA-graph padding slot) writes nothing.
+    t = tl.program_id(0).to(tl.int64)
+    loc = tl.load(loc_ptr + t).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    mask = offs < H * D
+    head = offs // D
+    col = offs % D
+    key = tl.load(k_ptr + t * k_stride_t + head * k_stride_h + col, mask=mask)
+    value = tl.load(v_ptr + t * v_stride_t + head * v_stride_h + col, mask=mask)
+    # A loc outside the cache writes nothing; store_cache's size_limit fails it with a
+    # device assert, as this one does in a debug build.
+    in_cache = (loc >= 0) & (loc < num_rows)
+    tl.device_assert(
+        in_cache | (loc == skip_loc), "fused FP8 KV store: loc outside the cache"
+    )
+    store = tl.where((loc != skip_loc) & in_cache, mask, False)
+    tl.store(
+        k_cache_ptr + loc * k_cache_stride + offs,
+        _fp8_e4m3fn_like_torch(key.to(tl.float32)),
+        mask=store,
+    )
+    tl.store(
+        v_cache_ptr + loc * v_cache_stride + offs,
+        _fp8_e4m3fn_like_torch(value.to(tl.float32)),
+        mask=store,
+    )
+
+
+def _fp8_store_kv_applies(
+    pool, cache_k: torch.Tensor, cache_v: torch.Tensor, loc: torch.Tensor
+) -> bool:
+    # Row-major NHD slots of one K and one V row per token, cast from bf16/fp16 to the
+    # float8_e4m3fn cache of gfx1250 (where the fused write was validated).
+    return (
+        _is_gfx1250
+        and not pool.use_hnd
+        and pool.kv_cache_layout != "vectorized_5d"
+        and type(pool)._store_kv_layer is MHATokenToKVPool._store_kv_layer
+        and pool.dtype == torch.float8_e4m3fn
+        and cache_k.dtype in (torch.bfloat16, torch.float16)
+        and cache_v.dtype == cache_k.dtype
+        and cache_k.dim() == 3
+        and cache_v.shape == cache_k.shape
+        and cache_k.shape[1] * cache_k.shape[2] == pool.row_dim
+        and pool.v_row_dim == pool.row_dim
+        and cache_k.stride(2) == 1
+        and cache_v.stride(2) == 1
+        # The kernel reads loc[t] at loc + t.
+        and loc.dim() == 1
+        and loc.shape[0] == cache_k.shape[0]
+        and loc.stride(0) == 1
+        and not torch.compiler.is_compiling()
+    )
+
+
+def _fp8_store_kv(
+    cache_k: torch.Tensor,
+    cache_v: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    loc: torch.Tensor,
+    skip_loc: int = 0,
+) -> None:
+    """Cast K / V [T, H, D] (bf16 / fp16) to the FP8 cache dtype and write row loc[t] of
+    k_cache / v_cache; loc == skip_loc (store_cache's reserved padding slot) is skipped.
+    The cache bytes are those of the unfused .to(fp8), NaN for out-of-range values
+    included."""
+    num_tokens, num_heads, head_dim = cache_k.shape
+    assert cache_v.shape == cache_k.shape
+    assert cache_k.stride(2) == 1 and cache_v.stride(2) == 1
+    # One program writes H * D elements of a cache row: rows must be exactly that wide.
+    assert k_cache[0].numel() == num_heads * head_dim == v_cache[0].numel()
+    assert k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
+    if num_tokens == 0:
+        return
+    k_cache = k_cache.view(k_cache.shape[0], -1)
+    v_cache = v_cache.view(v_cache.shape[0], -1)
+    _fp8_store_kv_kernel[(num_tokens,)](
+        cache_k,
+        cache_v,
+        k_cache,
+        v_cache,
+        loc,
+        cache_k.stride(0),
+        cache_k.stride(1),
+        cache_v.stride(0),
+        cache_v.stride(1),
+        k_cache.stride(0),
+        v_cache.stride(0),
+        skip_loc,
+        min(k_cache.shape[0], v_cache.shape[0]),
+        H=num_heads,
+        D=head_dim,
+        BLOCK=next_power_of_2(num_heads * head_dim),
+        num_warps=4,
+    )
 
 
 class MHATokenToKOnlyPool(KVCache):
