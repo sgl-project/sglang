@@ -1,42 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Install the --model-forward-backend provider on the target and its draft."""
+"""Bind the ROCm model forward provider to its target and draft."""
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Callable
+from typing import Any
 
 import torch
 
 from sglang.kernels.plugin_kernels.megakernel.spec import BuildContext
-from sglang.srt.kernel_plugins.megakernel import load_selected_oot_megakernel
-from sglang.srt.kernel_plugins.nvidia.binding import (
-    _CaptureCheck,
-    _decode_graphs_enabled,
-    _Dispatch,
-    _gather_tp,
-    _install_prefill_body,
+from sglang.srt.kernel_plugins.megakernel.binding import (
     _InstalledMegakernel,
     _model_disable_reasons,
     _offered_entries,
-    _requirement_reasons,
+    _stage_forward,
     _tokens_per_request,
-    check_build,
+)
+from sglang.srt.kernel_plugins.megakernel.lifecycle import (
+    MegakernelBuild,
+    PlatformBinding,
+    _local_phase,
+    load_selected_megakernel,
+)
+from sglang.srt.kernel_plugins.megakernel.validation import (
     deadline_s,
+    requirement_reasons,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.runtime_context import get_device, get_exec, get_spec
+from sglang.srt.runtime_context import get_device, get_exec, get_parallel, get_spec
 from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
 )
 
-if TYPE_CHECKING:
-    from transformers import PretrainedConfig
-
 logger = logging.getLogger(__name__)
 
 
-class _ModelForwardBinding:
+class _ForwardBatchView:
     """Passes the provider the ``ForwardBatch`` itself instead of step views."""
 
     def prefill_view(self) -> None:
@@ -49,89 +48,85 @@ class _ModelForwardBinding:
         """No captured buffers to check."""
 
 
-def install_model_forward(
-    *,
-    model: torch.nn.Module,
-    hf_config: PretrainedConfig,
-    capture_tail_hooks: list[Callable[..., None]],
-    is_draft: bool,
-    server_args: Any,
-) -> None:
-    """Collective: every TP rank installs the provider, or every rank raises."""
+class ModelForwardBinding(PlatformBinding):
+    """The target registration builds both roles, including sampler-only drafts."""
 
-    def select():
-        spec = load_selected_oot_megakernel(server_args)
-        if spec.prepare is not None:
-            raise ValueError(f"{spec.name} has a prepare hook, which would not run")
-        # the spec's checks describe the target; its build validates the draft
-        if not is_draft:
-            reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
-            reasons += _model_disable_reasons(
-                spec=spec, model=model, hf_config=hf_config
-            )
-            graph = get_exec().graph.cuda_graph_config
-            if (
-                not spec.prefill_graph
-                and graph is not None
-                and graph.prefill.backend in (Backend.BREAKABLE, Backend.FULL)
-            ):
-                # these capture the layer module, which runs SGLang's layers
-                reasons.append(
-                    f"prefill graphs require a prefill body from {spec.name}"
+    flag = "--model-forward-backend"
+
+    def plan(self, model_runner) -> MegakernelBuild[_InstalledMegakernel]:
+        is_draft = model_runner.is_draft_worker
+        hf_config = model_runner.model_config.hf_config
+
+        def preflight():
+            spec = load_selected_megakernel(model_runner.server_args)
+            if spec is None:
+                raise ValueError("model forward worker has no launch selection")
+            if spec.prepare is not None:
+                raise ValueError(f"{spec.name} has a prepare hook, which would not run")
+            # A provider can opt into a graph body on its own spec subclass.
+            prefill_graph = not is_draft and getattr(spec, "prefill_graph", False)
+            if not is_draft:
+                graph = get_exec().graph.cuda_graph_config
+                reasons = requirement_reasons(
+                    spec=spec,
+                    hf_config=hf_config,
+                    tp_size=get_parallel().tp_size,
+                    graph=graph,
                 )
-            if reasons:
-                raise ValueError("; ".join(reasons))
-        return spec
+                reasons += _model_disable_reasons(
+                    spec=spec, model=model_runner.model, hf_config=hf_config
+                )
+                if (
+                    not prefill_graph
+                    and graph is not None
+                    and graph.prefill.backend in (Backend.BREAKABLE, Backend.FULL)
+                ):
+                    reasons.append(
+                        f"prefill graphs require a prefill body from {spec.name}"
+                    )
+                if reasons:
+                    raise ValueError("; ".join(reasons))
 
-    def build():
-        deadline = deadline_s(get_device().watchdog_timeout)
-        return spec.build(model, hf_config, BuildContext(widths, tokens, deadline))
+            tokens = _tokens_per_request()
+            if (
+                is_draft
+                and get_spec().speculative_algorithm == "DSPARK"
+                and get_dspark_sample_from_anchor(hf_config)
+            ):
+                tokens -= 1
+            context = BuildContext(
+                widths=tuple(range(tokens, spec.max_rows + 1, tokens)),
+                tokens_per_request=tokens,
+                deadline_s=deadline_s(get_device().watchdog_timeout),
+            )
+            return spec, context, prefill_graph
 
-    spec = _on_every_rank(select)
-    tokens = _tokens_per_request()
-    # an anchor-sampling draft runs one row fewer than the target verifies
-    if (
-        is_draft
-        and get_spec().speculative_algorithm == "DSPARK"
-        and get_dspark_sample_from_anchor(hf_config)
-    ):
-        tokens -= 1
-    widths = tuple(range(tokens, spec.max_rows + 1, tokens))
-    built = _on_every_rank(build)
-    # a draft may supply only a sampler; max_rows=0 plans steps without listing widths
-    entries_only = (
-        is_draft
-        and spec.max_rows > 0
-        and not built.widths
-        and bool(_offered_entries(built))
-    )
-    check_build(spec, built, widths, entries_only=entries_only)
-    binding = _ModelForwardBinding()
-    dispatch = _Dispatch(built=built, original=model.forward, binding=binding)
-    if spec.prefill_graph and not is_draft:
-        _install_prefill_body(model, spec=spec, dispatch=dispatch)
-    model.forward = dispatch.wrapped()
-    if _decode_graphs_enabled():
-        capture_tail_hooks.append(
-            _CaptureCheck(spec=spec, dispatch=dispatch, entries_only=entries_only)
+        spec, context, prefill_graph = _local_phase("model validation", preflight)
+
+        def bind(built):
+            entries_only = (
+                is_draft
+                and spec.max_rows > 0
+                and not built.widths
+                and bool(_offered_entries(built))
+            )
+            return _InstalledMegakernel(
+                built=built,
+                binding=_ForwardBatchView(),
+                prepare=None,
+                entries_only=entries_only,
+            )
+
+        def stage_dispatch(installed):
+            logger.info("Binding %s (%s)", spec.name, "draft" if is_draft else "target")
+            return _stage_forward(
+                model_runner,
+                spec=spec,
+                installed=installed,
+                prefill_graph=prefill_graph,
+                is_capturing=torch.cuda.is_current_stream_capturing,
+            )
+
+        return MegakernelBuild(
+            spec=spec, context=context, bind=bind, stage_dispatch=stage_dispatch
         )
-    model.__dict__["_megakernel"] = _InstalledMegakernel(
-        built=built, binding=binding, prepare=None
-    )
-    model._derived_weight_cache_error = (
-        f"Online weight updates are unsupported by {spec.name}"
-    )
-    logger.info("Installed %s (%s)", spec.name, "draft" if is_draft else "target")
-
-
-def _on_every_rank(stage: Callable[[], Any]) -> Any:
-    """Run ``stage``, then raise on every TP rank if it failed on any."""
-    value = failure = None
-    try:
-        value = stage()
-    except Exception as exc:
-        failure = exc
-    errors = _gather_tp(None if failure is None else repr(failure))
-    if any(errors):
-        raise ValueError(f"model forward failed across TP ranks: {errors}") from failure
-    return value

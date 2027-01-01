@@ -104,6 +104,7 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
     """Default in-tree CUDA SRT platform."""
 
     capabilities = PlatformCapabilities(
+        supports_megakernel=True,
         supports_triton=True,
         graph_capture=True,
         supports_decode_context_parallel=True,
@@ -126,3 +127,32 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
             }
         ),
     )
+
+    def get_model_forward_target(self, device_id: int) -> str:
+        from sglang.srt.utils.device import _get_device_sm_via_nvml
+
+        if torch.cuda.is_initialized():
+            major, minor = torch.cuda.get_device_capability(device_id)
+            return f"sm_{major}{minor}"
+        sm = _get_device_sm_via_nvml(device_id)
+        if sm is None:
+            raise ValueError(
+                f"Cannot resolve CUDA target for device {device_id} via NVML"
+            )
+        return f"sm_{sm}"
+
+    def get_megakernel_binding(self, server_args):
+        from sglang.srt.arg_groups.model_override_base import (
+            model_config_of,
+            resolving_view,
+        )
+        from sglang.srt.kernel_plugins.amd.binding import msa_serves
+        from sglang.srt.kernel_plugins.nvidia.settings import load_binding
+
+        cfg = resolving_view(server_args)
+        if (
+            msa_serves(model_config_of(server_args).hf_config.architectures)
+            and not cfg.enable_amd_monokernel
+        ):
+            return None  # The monokernel pipeline owns this architecture.
+        return load_binding(cfg)

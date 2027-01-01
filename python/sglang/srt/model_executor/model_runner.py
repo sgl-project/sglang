@@ -113,8 +113,9 @@ from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
-from sglang.srt.kernel_plugins.nvidia.binding import (
+from sglang.srt.kernel_plugins.megakernel.lifecycle import (
     install_megakernel,
+    prepare_forward_provider,
 )
 from sglang.srt.kv_canary.api import install_canary
 from sglang.srt.kv_canary.gate import (
@@ -960,13 +961,7 @@ class ModelRunner:
             draft_hf_config=self.spec_aux_config.draft_hf_config,
         )
         # after every post-load change to the model, before the KV cache is sized
-        install_megakernel(
-            model=self.model,
-            hf_config=self.model_config.hf_config,
-            capture_tail_hooks=self.capture_tail_hooks,
-            is_draft=self.is_draft_worker,
-            server_args=self.server_args,
-        )
+        install_megakernel(self)
         allocate_mega_moe_buffers(self.model, forward_stream=self.forward_stream)
 
     def init_memory_saver_adapter(self):
@@ -1580,6 +1575,7 @@ class ModelRunner:
 
     @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
+        prepare_forward_provider(self)
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
         # if get_moe_runner_backend().is_flashinfer_megamoe():

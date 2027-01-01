@@ -973,6 +973,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.maybe_init_router_registration()
 
     def init_model_config(self):
+        from sglang.srt.kernel_plugins.megakernel.lifecycle import (
+            make_megakernel_request_validator,
+        )
+
         server_args = self.server_args
         model_config_class = getattr(self, "model_config_class", ModelConfig)
 
@@ -980,6 +984,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_path = get_model().model_path
         self.served_model_name = get_serving().served_model_name
         self.model_config = model_config_class.from_server_args(server_args)
+        self._megakernel_request_validator = make_megakernel_request_validator(
+            server_args
+        )
         self.is_generation = self.model_config.is_generation
         self.is_single_token_read = is_nemotron_decision(self.model_config.hf_config)
         self.decision_packing_error = (
@@ -2944,6 +2951,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 decision_layout=obj.decision_layout,
             )
 
+        validator = getattr(self, "_megakernel_request_validator", None)
+        if validator is not None:
+            validator(tokenized_obj)
+
         tokenized_obj.time_stats = self.rid_to_state[obj.rid].time_stats
         self.rid_to_state[obj.rid].time_stats.set_tokenize_finish_time()
 
@@ -4205,7 +4216,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Sequential tokenization and processing
                 use_colocated_blocker = envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
                 deferred_tokenized_objs = []
+                pending = []
                 try:
+                    if getattr(self, "_megakernel_request_validator", None) is not None:
+                        # Validate the entire batch before handing off any IPC features.
+                        for i in range(batch_size):
+                            tmp_obj = obj[i]
+                            pending.append(
+                                (tmp_obj, await self._tokenize_one_request(tmp_obj))
+                            )
+                        pending.reverse()
                     with (
                         input_blocker_guard_region(
                             dispatch_to_scheduler=self._dispatch_to_scheduler,
@@ -4214,8 +4234,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         else nullcontext()
                     ):
                         for i in range(batch_size):
-                            tmp_obj = obj[i]
-                            tokenized_obj = await self._tokenize_one_request(tmp_obj)
+                            if pending:
+                                tmp_obj, tokenized_obj = pending.pop()
+                            else:
+                                tmp_obj = obj[i]
+                                tokenized_obj = await self._tokenize_one_request(
+                                    tmp_obj
+                                )
                             try:
                                 state = self.rid_to_state[tmp_obj.rid]
                                 if tmp_obj.return_prompt_token_ids:
@@ -4249,6 +4274,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 )
                             rids.append(tmp_obj.rid)
                 except BaseException:
+                    self._cancel_cuda_ipc_features([tok for _, tok in pending])
                     self._cancel_cuda_ipc_features(deferred_tokenized_objs)
                     raise
         else:

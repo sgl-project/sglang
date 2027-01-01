@@ -280,6 +280,10 @@ class ExecKernel(msgspec.Struct):
         "select the kernel by workload. Pass --no-enable-lean-attention to "
         "always use standard Triton decode.",
     ] = None
+    model_forward_provider: A[
+        Optional[str],
+        "Select a registered target-model forward provider by name for this architecture and device. Mutually exclusive with megakernel and monokernel flags.",
+    ] = None
     model_forward_backend: A[
         Optional[Literal["mono"]],
         "Use mono for the ROCm model forward and its supported draft. "

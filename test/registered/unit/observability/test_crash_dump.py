@@ -432,7 +432,7 @@ class TestCrashDumpTriggers(CustomTestCase):
             process.return_value.parent.return_value = parent
             with self.assertRaises(SystemExit) as exited:
                 scheduler_module.run_scheduler_process(
-                    server_args=MagicMock(),
+                    server_args=ServerArgs(model_path="dummy"),
                     port_args=MagicMock(),
                     gpu_id=0,
                     tp_rank=0,

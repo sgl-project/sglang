@@ -18,7 +18,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import XPUGraphRunner
-from sglang.srt.kernel_plugins.megakernel import model_forward_enabled
+from sglang.srt.kernel_plugins.megakernel.lifecycle import model_forward_enabled
 from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
@@ -832,7 +832,10 @@ def capture_decode_graph(
     if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
         return None
 
-    if getattr(model_runner, "device", None) == "cpu":
+    graph_runner_cls = current_platform.get_graph_runner_cls()
+    # A platform can keep scheduler tensors on the CPU and run its graphs on
+    # an accelerator. The AMX requirements apply to the built-in CPU runner.
+    if getattr(model_runner, "device", None) == "cpu" and graph_runner_cls is None:
         if not get_flags().capture.enable_torch_compile:
             return None
         if (
@@ -879,8 +882,7 @@ def capture_decode_graph(
             f"avail mem={capture.before_mem_gb:.2f} GB"
         )
 
-        GraphRunnerCls = current_platform.get_graph_runner_cls()
-        if GraphRunnerCls is None:
+        if graph_runner_cls is None:
             require_out_of_tree_impl(
                 current_platform,
                 hook="get_graph_runner_cls()",
@@ -892,8 +894,8 @@ def capture_decode_graph(
                     "xpu": XPUGraphRunner,
                 },
             )
-            GraphRunnerCls = graph_runners[model_runner.device]
-        runner = GraphRunnerCls(model_runner)
+            graph_runner_cls = graph_runners[model_runner.device]
+        runner = graph_runner_cls(model_runner)
 
     runner.capture_usage = capture.usage
     # The runner owns the bucket list: a dp-local draft aligns by its local
