@@ -22,25 +22,6 @@ def is_zimage_transformer(current_model: Any, call_kwargs: dict) -> bool:
     )
 
 
-def _first_caption_tensor(encoder_hidden_states: Any) -> torch.Tensor | None:
-    tensor = bcg_utils.first_tensor(encoder_hidden_states)
-    if not torch.is_tensor(tensor):
-        return None
-    if tensor.dim() == 2:
-        return tensor
-    if tensor.dim() == 3:
-        return tensor[0]
-    return None
-
-
-def _caption_seq_len(tensor: torch.Tensor) -> int:
-    if tensor.dim() == 2:
-        return int(tensor.shape[0])
-    if tensor.dim() == 3:
-        return int(tensor.shape[1])
-    raise ValueError("Z-Image caption tensor must have rank 2 or 3")
-
-
 def _pad_caption(obj: Any, *, target: int) -> Any:
     if torch.is_tensor(obj):
         if obj.dim() == 2:
@@ -55,16 +36,8 @@ def _pad_caption(obj: Any, *, target: int) -> Any:
     return obj
 
 
-def _unwrap_model(current_model: Any) -> Any:
-    for attr in ("module", "_orig_mod"):
-        wrapped = getattr(current_model, attr, None)
-        if wrapped is not None:
-            current_model = wrapped
-    return current_model
-
-
 def _build_caption_freqs(current_model: Any, *, target: int, device: torch.device):
-    rotary_emb = getattr(_unwrap_model(current_model), "rotary_emb", None)
+    rotary_emb = getattr(bcg_utils.unwrap_model(current_model), "rotary_emb", None)
     if rotary_emb is None:
         return None
 
@@ -108,28 +81,37 @@ def _caption_mask(
             mask = mask[:, :seq]
         mask = mask.to(device=caption.device, dtype=torch.bool)
     else:
-        batch = int(caption.shape[0]) if caption.dim() == 3 else 1
-        mask = torch.ones((batch, seq), device=caption.device, dtype=torch.bool)
+        mask = torch.ones((1, seq), device=caption.device, dtype=torch.bool)
     return bcg_utils.pad_tensor_dim(mask, 1, bucket)
 
 
 def pad_zimage_prompt_kwargs(
     call_kwargs: dict, current_model: Any, buckets: tuple[int, ...]
 ) -> dict:
-    caption = _first_caption_tensor(call_kwargs.get("encoder_hidden_states"))
-    if caption is None:
+    caption = bcg_utils.first_tensor(call_kwargs.get("encoder_hidden_states"))
+    if caption is None or caption.ndim not in (2, 3):
         return call_kwargs
+    if caption.ndim == 3:
+        caption = caption[0]
 
-    seq = _caption_seq_len(caption)
+    seq = int(caption.shape[0])
     cap_freq = None
     freqs_cis = call_kwargs.get("freqs_cis")
     if isinstance(freqs_cis, (tuple, list)) and len(freqs_cis) == 2:
         cap_freq = bcg_utils.first_tensor(freqs_cis[0])
     cap_freq_len = int(cap_freq.shape[0]) if torch.is_tensor(cap_freq) else seq
 
-    bucket = bcg_utils.select_text_bucket(max(seq, cap_freq_len), buckets)
-    if bucket is None:
-        return call_kwargs
+    # Z-Image attends its caption slots UNMASKED: the pipeline pads captions
+    # to the native length (a multiple of 32) with learned pad-token
+    # embeddings that act as attended registers, and the DiT derives the
+    # attention length from the full padded tensor (`lens == target` ->
+    # mask=None). Padding further to a text bucket therefore changes how many
+    # registers every token attends -- a materially different (not bit-exact)
+    # forward, cascading over the few-step distilled sampler. Capture at the
+    # native length instead: signatures stay bounded because the pipeline
+    # already quantizes caption lengths, and unseen lengths fall back to
+    # eager at serving time.
+    bucket = max(seq, cap_freq_len)
 
     out = {
         key: value

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 
@@ -18,14 +18,21 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.codec import (
 logger = logging.getLogger(__name__)
 
 
+def tensor_payload_size(tensors: dict) -> int:
+    return sum(
+        (tensor.numel() * tensor.element_size() + 511) & ~511
+        for value in tensors.values()
+        if value is not None
+        for tensor in (value if isinstance(value, list) else [value])
+        if tensor is not None
+    )
+
+
 @dataclass
 class SlotHandle:
     request_id: str
     offset: int  # byte offset in the pool
     size: int  # allocated size in bytes
-    tensor_views: dict[str, torch.Tensor | list[torch.Tensor]] = field(
-        default_factory=dict
-    )
 
 
 class TransferTensorBuffer:
@@ -54,8 +61,7 @@ class TransferTensorBuffer:
 
         pool_location = "pinned CPU" if device == "cpu" else f"GPU ({device})"
         logger.info(
-            "TransferTensorBuffer[%s]: allocated %d MiB %s memory "
-            "(min_block=%d KiB)",
+            "TransferTensorBuffer[%s]: allocated %d MiB %s memory (min_block=%d KiB)",
             role_name,
             actual_size >> 20,
             pool_location,
@@ -101,7 +107,6 @@ class TransferTensorBuffer:
     def write_tensor(
         self,
         handle: SlotHandle,
-        name: str,
         tensor: torch.Tensor,
         byte_offset: int = 0,
         stream: torch.Stream | None = None,
@@ -119,7 +124,7 @@ class TransferTensorBuffer:
         dst = self._pool[
             handle.offset + byte_offset : handle.offset + byte_offset + nbytes
         ]
-        src_bytes = src_tensor.view(torch.uint8).reshape(-1)
+        src_bytes = src_tensor.reshape(-1).view(torch.uint8)
 
         if stream is not None:
             with torch.get_device_module().stream(stream):
@@ -186,7 +191,7 @@ class TransferTensorBuffer:
 
             entries = []
             if isinstance(value, torch.Tensor):
-                nbytes = self.write_tensor(handle, name, value, byte_offset, stream)
+                nbytes = self.write_tensor(handle, value, byte_offset, stream)
                 entries.append(
                     {
                         "offset": byte_offset,
@@ -201,9 +206,7 @@ class TransferTensorBuffer:
                 for i, t in enumerate(value):
                     if t is None:
                         continue
-                    nbytes = self.write_tensor(
-                        handle, f"{name}[{i}]", t, byte_offset, stream
-                    )
+                    nbytes = self.write_tensor(handle, t, byte_offset, stream)
                     entries.append(
                         {
                             "offset": byte_offset,
@@ -261,12 +264,3 @@ class TransferTensorBuffer:
                 )
 
         return result
-
-    def free_slots_count(self, typical_request_size: int) -> int:
-        """Estimate how many requests of typical size can still be buffered."""
-        return self._allocator.count_free_slots(typical_request_size)
-
-    def get_stats(self) -> dict:
-        alloc_stats = self._allocator.get_stats()
-        alloc_stats["role"] = self._role_name
-        return alloc_stats

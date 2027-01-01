@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Dict, List
 
-from sglang.kernels.spec import KernelBackend, KernelSpec
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 
 
 class KernelRegistry:
@@ -23,13 +23,20 @@ class KernelRegistry:
     def register(self, spec: KernelSpec) -> KernelSpec:
         """Register ``spec``.
 
-        Re-registering the same ``(op, backend)`` pair replaces the previous
-        entry so that module reloads during tests stay idempotent.
+        Re-registering an identical spec is idempotent so that module reloads
+        during tests remain safe. A different spec for the same ``(op,
+        backend)`` pair is rejected because silently replacing it makes the
+        selected implementation depend on import order.
         """
         existing = self._by_op[spec.op]
-        for i, other in enumerate(existing):
+        for other in existing:
             if other.backend == spec.backend:
-                existing[i] = spec
+                if other != spec:
+                    raise ValueError(
+                        f"Conflicting kernel registration for op {spec.op!r}, "
+                        f"backend {spec.backend.value!r}: "
+                        f"{other.target!r} != {spec.target!r}"
+                    )
                 return spec
         existing.append(spec)
         return spec
@@ -69,3 +76,26 @@ registry = KernelRegistry()
 def register_kernel(spec: KernelSpec) -> KernelSpec:
     """Register ``spec`` in the process-wide :data:`registry`."""
     return registry.register(spec)
+
+
+def register_op(
+    op: str,
+    backend: KernelBackend,
+    capabilities: frozenset[CapabilityRequirement] = frozenset(),
+    *,
+    module: str | None = None,
+    target: str | None = None,
+) -> KernelSpec:
+    """Register a function in its operator group, or an explicit import target.
+
+    For group.name, module defaults to name. Aliases, bound methods and
+    external implementations supply the full module:attribute as target.
+    """
+    if target is None:
+        group, name = op.split(".", 1)
+        target = f"sglang.kernels.ops.{group}.{module or name}:{name}"
+    elif module is not None:
+        raise ValueError("Specify either module or target")
+    return register_kernel(
+        KernelSpec(op=op, backend=backend, target=target, capabilities=capabilities)
+    )

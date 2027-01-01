@@ -1,0 +1,293 @@
+---
+title: "Operator Performance Optimization"
+description: "Profile a Triton kernel on Ascend NPUs, read msProf counters, and tune tiling, memory access, and host dispatch."
+---
+
+Use `msprof op` to measure a kernel on an Ascend NPU. This guide uses vector
+addition so you can check the result and predict how many bytes the kernel
+should transfer before interpreting the counters.
+
+## Prerequisites
+
+- Use a Linux host or container with access to an idle Ascend NPU and a
+  compatible driver, CANN Toolkit, PyTorch, `torch_npu`, and Triton-Ascend.
+  See the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation)
+  for matched versions.
+- Use a CANN installation that provides the [msProf operator profiler](https://www.hiascend.com/doc_center/source/en/mindstudio/830/optools/Operatordevelopmenttools/atlasopdev_16_00851.html).
+  You can read the CSV files directly. To inspect traces graphically, follow the
+  [MindStudio Insight installation guide](https://www.hiascend.com/en-sg/document/detail/en/mindstudio/2620/visualization_tool/MindStudioInsight/docs/en/install_guide/mindstudio_insight_install_guide.md).
+
+Replace each `/path/to/` prefix with the appropriate local directory.
+Activate your Python environment and source the toolkit's `set_env.sh` in
+the same shell you will use for profiling. The example uses the first
+visible NPU by default. Set `NPU_DEVICE` to select another logical device.
+
+```bash
+source /path/to/ascend-toolkit/set_env.sh
+npu-smi info
+command -v msprof
+msprof op --help
+python3 -c 'import torch, torch_npu, triton; assert torch.npu.is_available()'
+```
+
+## Profile a vector add
+
+Save the following script as `/path/to/test_add.py` in a writable directory.
+It runs one Triton kernel and checks every output element against a CPU
+reference. You do not need a model or a running SGLang server.
+
+```python
+import argparse
+import os
+
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def triton_add_demo_kernel(X, Y, Z, N: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + offsets, offsets < N, other=0)
+    y = tl.load(Y + offsets, offsets < N, other=0)
+    z = x + y
+    tl.store(Z + offsets, z, offsets < N)
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--n", type=int, default=16384)
+parser.add_argument("--block", type=int, default=2048)
+args = parser.parse_args()
+
+torch.npu.set_device(int(os.environ.get("NPU_DEVICE", "0")))
+cpu_x = (torch.arange(args.n) % 127).float() / 16
+cpu_y = (torch.arange(args.n) % 31).float() / 8
+x, y = cpu_x.npu(), cpu_y.npu()
+z = torch.empty_like(x)
+grid = (triton.cdiv(args.n, args.block),)
+triton_add_demo_kernel[grid](x, y, z, args.n, args.block)
+torch.npu.synchronize()
+torch.testing.assert_close(z.cpu(), cpu_x + cpu_y, rtol=0, atol=0)
+print(f"PASS n={args.n} block={args.block}")
+```
+
+Run the script first. Expect `PASS n=16384 block=2048`. Then collect one
+matching launch. The kernel name filter keeps setup operations out of the
+report.
+
+```bash
+python3 /path/to/test_add.py
+msprof op --kernel-name=triton_add_demo_kernel --launch-count=1 \
+  --aic-metrics=PipeUtilization,Memory --output=/path/to/add_profile \
+  python3 /path/to/test_add.py
+```
+
+Open the `OPPROF_*` directory that msProf prints under `/path/to/add_profile`. Verify
+the kernel name in `OpBasicInfo.csv`. If the filter matches nothing, remove
+`--kernel-name`, increase `--launch-count` to include setup kernels, and check
+the names in the report.
+
+To profile an SGLang operator, start from its test in
+`/path/to/sgl-kernel-npu/tests/python/sgl_kernel_npu/`. Keep one representative shape
+and its correctness check, then replace the script and kernel filter above.
+See [Operator Development](/docs/hardware-platforms/ascend-npus/development/operator_development)
+for the build and test instructions.
+
+## Read the device measurements
+
+The following measurements come from one on-device run of the same kernel.
+The inputs were two contiguous FP32 vectors of 16,384 elements each, with
+2,048 elements per program. File names and available counters can vary by toolkit version.
+
+| File | What to check | Measured value |
+| --- | --- | --- |
+| `OpBasicInfo.csv` | Device task duration and number of blocks | `Task Duration(us)` = 1.739965, `Block Dim` = 8 |
+| `PipeUtilization.csv` | Vector core time per block | `aiv_time(us)` ranges from 0.764 to 1.074 |
+| `Memory.csv` | Transfers per block | `GM_to_UB_datas(KB)` = 16, `UB_to_GM_datas(KB)` = 8 |
+
+In `PipeUtilization.csv`, the vector time
+is 0.061 µs on every block, while read time varies from 0.307 to 0.450 µs.
+Check the transfer volume before changing the code. Each block reads
+`2 × 2048 × 4 = 16384` bytes and writes `2048 × 4 = 8192` bytes.
+The measured volumes match those counts. A longer read time alone does
+not establish that the kernel reloads data.
+
+Blocks can run concurrently, and the scalar, vector, and transfer pipelines
+can overlap. Do not sum block times or pipeline times to reconstruct task
+duration. Measure host dispatch separately in an application trace.
+
+### Compare with a fused operator
+
+The following excerpt comes from a separate `DequantSwigluQuant` profile.
+Use the accelerator type to choose which counters to inspect.
+
+| Field | Recorded value | Interpretation |
+| --- | --- | --- |
+| `Accelerator Core`, `Block Dim` | `AI_VECTOR_CORE`, 36 | Inspect the vector core (`aiv_*`) counters. Zero Cube utilization is expected. |
+| `Input Shapes`, `Output Shapes` | Main input `[163840, 1024]` (INT32), outputs `[163840, 512]` (INT8) and `[163840]` (FP32) | Match shapes and data types when comparing implementations. |
+| `Duration(us)`, `aiv_time(us)` | 102.824, 59.128 | The task and vector core counters have different scopes. Their difference does not measure host overhead. |
+| `aiv_scalar_ratio`, `aiv_vec_ratio` | 0.700, 0.621 | Scalar control and vector arithmetic can run in parallel, so these ratios can sum to more than one. |
+| `aiv_mte2_ratio`, `aiv_mte3_ratio` | 0.203, 0.165 | Compare reads and writes with the expected tensor traffic. |
+
+## Follow the data path
+
+Global memory (GM) holds device tensors. A shared L2 cache can serve GM
+accesses. The Unified Buffer (UB), L1 and L0 buffers are explicitly managed
+on-chip storage. The kernel or compiler schedules copies using memory
+transfer engines (MTEs).
+
+- **Vector path** (`AI_VECTOR_CORE`): MTE2 loads a tile from GM into UB.
+  Vector instructions process the tile and MTE3 writes the result from UB
+  to GM. Both examples above use this path.
+- **Cube path**: For a typical matrix multiplication, MTE2 loads inputs into
+  L1 and MTE1 moves tiles from L1 to L0A and L0B. The Cube unit accumulates
+  results in L0C. Inspect `aic_*` counters for this work.
+
+The following per-core sizes are in KiB. UB belongs to the vector core and
+the matrix buffers belong to the Cube core. See the
+[CATLASS architecture definitions](https://gitcode.com/cann/catlass/blob/v1.6.1/include/catlass/arch/arch.hpp)
+and the [Triton-Ascend tuning guide](https://triton-ascend.readthedocs.io/en/latest/programming_guide/performance.html).
+
+| Product | UB (physical) | L1 | L0A | L0B | L0C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A2 / A3 | 192 | 512 | 64 | 64 | 128 |
+| A5 (Ascend 950) | 256 | 512 | 64 | 64 | 256 |
+
+On A5, the available UB budget is 248 KiB without mixed SIMD/SIMT execution
+and 216 KiB with mixed execution. Account for runtime reservations, padding,
+temporaries and all live buffer copies before choosing a tile. In Ascend C
+host tiling code, query the target with
+[`GetCoreMemSize`](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/850/API/ascendcopapi/atlasascendc_api_07_1034.html)
+instead of hard-coding the table.
+
+```cpp
+auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+uint64_t ubBytes = 0;
+platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
+```
+
+## Tune one change at a time
+
+Keep the device, software versions, shape, dtype and layout fixed. Check
+correctness after each change. For latency comparisons, warm up each variant,
+repeat the measurement and compare median task durations. One capture can suggest
+what to investigate. It cannot establish a speedup.
+
+### 1. Check the grid size
+
+If only a few blocks run, a large tile may leave vector cores idle. Smaller
+tiles expose more parallelism but can add scheduling overhead. Compare
+different block sizes on the same input. This sweep launches 16, 8 and 4
+programs respectively.
+
+```bash
+for block in 1024 2048 4096; do
+  msprof op --kernel-name=triton_add_demo_kernel --launch-count=1 \
+    --aic-metrics=PipeUtilization,Memory --output="/path/to/add_${block}" \
+    python3 /path/to/test_add.py --block "$block"
+done
+```
+
+Check `Block Dim`, the spread of `aiv_time(us)`, and task duration together.
+A grid larger than the physical core count can run in multiple waves.
+
+### 2. Check for redundant transfers
+
+If GM-to-UB bytes exceed the expected input volume, look for repeated
+loads of the same addresses. For example, when computing both a sum and
+a difference, reuse the input tiles while they are live.
+
+```python
+# Inside a Triton kernel with two output pointers.
+mask = offsets < N
+x = tl.load(X + offsets, mask, other=0)
+y = tl.load(Y + offsets, mask, other=0)
+tl.store(Sum + offsets, x + y, mask)
+tl.store(Diff + offsets, x - y, mask)
+```
+
+Check `Memory.csv` again. For FP32, expect two reads and two writes per
+element in this variant. If bytes already match, try larger contiguous
+tiles and check whether the transfer time falls.
+
+### 3. Check pointer offsets at boundaries
+
+If the boundary tile is slow or produces wrong values, inspect the
+**element offset** added to the base pointer in `tl.load`. For example,
+`X + offsets - 1` reads the left neighbor. Lane zero of the first tile
+would read before `X` without a mask.
+
+```python
+# Load the left neighbor, with zero padding at the left boundary.
+idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+prev = idx - 1
+left = tl.load(X + prev, mask=(idx > 0) & (idx < N), other=0)
+```
+
+Keep the interior accesses contiguous. Test the first element and a partial
+last tile. If performance drops, inspect the generated loads for gathers or
+extra copies before attributing the slowdown to the sign of an offset.
+
+### 4. Avoid padding every short row
+
+If a short last dimension inflates UB usage, check the alignment required by
+the copy instruction and layout. For a `[2048, 3]` FP16 tensor, each row
+contains 6 bytes. A layout that pads each row to 32 bytes uses 64 KiB for
+12 KiB of values.
+
+For contiguous elementwise work, flatten the tensor and tile across row
+boundaries. Use `flat = tensor.view(-1)` and launch the kernel with
+`N = flat.numel()`. Sixteen rows contain 48 FP16 values (96 bytes),
+which fit three 32-byte transfers without row padding.
+Mask the last tile as in `test_add.py`. Preserve row boundaries for reductions
+and include any layout conversion in the timing.
+
+### 5. Overlap copies with computation
+
+If a trace shows a load followed by idle vector cycles on every iteration,
+a single UB slot may force the next load to wait. In a multi-tile Ascend C
+loop, compare one and two input buffers. For an existing `TPipe` named
+`pipe` and an FP32 input, initialize the queue as follows.
+
+```cpp
+constexpr int slots = 2;
+AscendC::TQue<AscendC::QuePosition::VECIN, slots> inQueue;
+pipe.InitBuffer(inQueue, slots, tileElements * sizeof(float));
+```
+
+Use the queue's enqueue and dequeue operations to synchronize the stages.
+MTE2 can then load tile `i + 1` into the second UB slot while the vector
+unit computes tile `i`. Check the timeline for overlap and recheck the UB
+budget. The single-tile programs in `test_add.py` have no next tile to prefetch.
+
+### 6. Diagnose host-bound execution
+
+If device tasks are short but gaps between them are long, inspect the CPU
+and NPU lanes in an [application trace](/docs/hardware-platforms/ascend-npus/optimization/profiling).
+Execution is host-bound when the NPU waits for the CPU to submit the next
+task. Rule out device dependencies and explicit synchronizations first.
+
+For two consecutive tasks on the same stream, compare the end of the first
+task with the start of the next. Check when the CPU submitted the second
+task. If it was already queued, investigate stream dependencies. If the CPU
+submitted it late, look for blocking calls or CPU contention on the host.
+
+If the submitting thread is frequently descheduled, test CPU affinity on
+Linux. Choose idle CPUs allowed by your process and local to the NPU's NUMA
+node. For a repeatable test, run the same benchmark with and without
+`taskset`. Replace `8-11` with that CPU list and `python3 /path/to/bench.py` with
+your application benchmark command.
+
+```bash
+lscpu -e=CPU,NODE
+taskset -pc $$
+python3 /path/to/bench.py
+taskset -c 8-11 python3 /path/to/bench.py
+```
+
+Compare dispatch gaps and end-to-end latency. Binding all threads to too
+few CPUs can increase contention. CPU affinity only applies to the process
+launched by `taskset` and its descendants. For serving, apply the CPU mask
+to the worker launch command. Pinning a separate client leaves the worker
+affinity unchanged.

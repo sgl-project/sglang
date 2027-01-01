@@ -13,12 +13,12 @@ The primary axis is ``disable_overlap``:
 import contextlib
 import random
 import time
+from typing import Optional
 
 import requests
 
 from sglang.srt.environ import envs
-from sglang.srt.utils.common import kill_process_tree
-from sglang.srt.utils.hf_transformers_utils import get_tokenizer
+from sglang.srt.hf_transformers import get_tokenizer
 from sglang.test.test_utils import (
     DEFAULT_DRAFT_MODEL_EAGLE,
     DEFAULT_DRAFT_MODEL_EAGLE3,
@@ -28,6 +28,7 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 # Chat-style prompts shared by send_request / send_requests_abort.
@@ -58,17 +59,26 @@ class SpecEagleServerBase(CustomTestCase):
     attention_backend = "flashinfer"
     # Primary axis: False -> overlap scheduler; True -> synchronous (non-overlap).
     disable_overlap = False
-    mem_fraction_static = 0.85
-    max_running_requests = 8
+    # Leaves ~3.3GB on a 32GB card for the verify logits and activations at a
+    # cap of 64; higher OOMs, lower starves the KV pool into capping the batch.
+    mem_fraction_static = 0.80
+    # The eval kits drive 128 client threads, so a small cap just serializes them.
+    # Capture follows: capture_bs is clipped to req_to_token_pool.size (cap + 1).
+    max_running_requests = 64
     chunked_prefill_size = 128
     # bf16 rather than fp16: fp16 activations can overflow (-> Inf -> NaN) on
     # degenerate draft branches in verify and trip the CI NaN asserts.
     dtype = "bfloat16"
     cuda_graph_max_bs_decode = None
     trust_remote_code = True
+    # Seconds to wait for the spec server to report healthy. Overridable per
+    # subclass: EAGLE3 + full CUDA-graph decode capture on XPU can exceed the
+    # 600s default, so the XPU parity test bumps this.
+    server_launch_timeout = DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH
     # Launch with --enable-return-hidden-states so SpecHiddenStatesKit can probe
     # per-request hidden states; per-request gated, so other requests don't pay.
     enable_return_hidden_states = False
+    enable_deterministic_inference = False
 
     # -- extras --
     # env_overrides: (env_var_obj, value) pairs applied only around launch.
@@ -76,6 +86,10 @@ class SpecEagleServerBase(CustomTestCase):
     # MRO (base first), so never restate a base's. Derived wins on a repeated env.
     env_overrides = ()
     extra_args = ()
+    # Set to a path to tee the server's stdout and stderr there, for a test that
+    # asserts on a log line. Off by default: the server keeps inheriting this
+    # process's streams, so CI output is unchanged.
+    server_log_path: Optional[str] = None
 
     @classmethod
     def _launch_args(cls):
@@ -109,6 +123,8 @@ class SpecEagleServerBase(CustomTestCase):
             args.append("--trust-remote-code")
         if cls.enable_return_hidden_states:
             args.append("--enable-return-hidden-states")
+        if cls.enable_deterministic_inference:
+            args.append("--enable-deterministic-inference")
         if cls.cuda_graph_max_bs_decode is not None:
             args += ["--cuda-graph-max-bs-decode", str(cls.cuda_graph_max_bs_decode)]
         args += [str(a) for a in cls.extra_args]
@@ -134,16 +150,30 @@ class SpecEagleServerBase(CustomTestCase):
             )
             for env_var, value in cls._merged_env_overrides():
                 stack.enter_context(env_var.override(value))
+            # popen_launch_server tees the server's output through a writer
+            # thread, so this handle has to outlive setUpClass; tearDownClass
+            # closes it.
+            cls._server_log = (
+                open(cls.server_log_path, "w")
+                if cls.server_log_path is not None
+                else None
+            )
             cls.process = popen_launch_server(
                 cls.model,
                 cls.base_url,
-                timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+                timeout=cls.server_launch_timeout,
                 other_args=cls._launch_args(),
+                return_stdout_stderr=(
+                    (cls._server_log, cls._server_log) if cls._server_log else None
+                ),
             )
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid, wait_timeout=60)
+        terminate_and_kill_process_tree(cls.process, wait_timeout=60)
+        if getattr(cls, "_server_log", None) is not None:
+            cls._server_log.close()
+            cls._server_log = None
 
     @property
     def tokenizer(self):

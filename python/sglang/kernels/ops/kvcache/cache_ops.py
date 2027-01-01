@@ -1,83 +1,5 @@
-import torch
 import triton
 import triton.language as tl
-
-
-@triton.jit
-def concat_and_cast_mha_k_kernel(
-    k_ptr,
-    k_nope_ptr,
-    k_rope_ptr,
-    head_cnt: tl.constexpr,
-    k_stride0: tl.constexpr,
-    k_stride1: tl.constexpr,
-    nope_stride0: tl.constexpr,
-    nope_stride1: tl.constexpr,
-    rope_stride0: tl.constexpr,
-    nope_dim: tl.constexpr,
-    rope_dim: tl.constexpr,
-):
-    pid_loc = tl.program_id(0)
-    head_range = tl.arange(0, head_cnt)
-
-    k_head_ptr = k_ptr + pid_loc * k_stride0 + head_range[:, None] * k_stride1
-
-    nope_offs = tl.arange(0, nope_dim)
-
-    src_nope_ptr = (
-        k_nope_ptr
-        + pid_loc * nope_stride0
-        + head_range[:, None] * nope_stride1
-        + nope_offs[None, :]
-    )
-    dst_nope_ptr = k_head_ptr + nope_offs[None, :]
-
-    src_nope = tl.load(src_nope_ptr)
-    tl.store(dst_nope_ptr, src_nope)
-
-    rope_offs = tl.arange(0, rope_dim)
-    src_rope_ptr = k_rope_ptr + pid_loc * rope_stride0 + rope_offs[None, :]
-    dst_rope_ptr = k_head_ptr + nope_dim + rope_offs[None, :]
-    src_rope = tl.load(src_rope_ptr)
-    tl.store(dst_rope_ptr, src_rope)
-
-
-def concat_and_cast_mha_k_triton(
-    k: torch.Tensor,
-    k_nope: torch.Tensor,
-    k_rope: torch.Tensor,
-):
-    # The source data type will be implicitly converted to the target data type.
-    assert (
-        len(k.shape) == 3 and len(k_nope.shape) == 3 and len(k_rope.shape) == 3
-    ), f"shape should be 3d, but got {k.shape=}, {k_nope.shape=}, {k_rope.shape=}"
-    assert (
-        k.shape[0] == k_nope.shape[0] and k.shape[0] == k_rope.shape[0]
-    ), f"invalid shape, got {k.shape=}, {k_nope.shape=}, {k_rope.shape=}"
-    assert (
-        k.shape[1] == k_nope.shape[1] and 1 == k_rope.shape[1]
-    ), f"invalid shape, got {k.shape=}, {k_nope.shape=}, {k_rope.shape=}"
-    assert (
-        k.shape[-1] == k_nope.shape[-1] + k_rope.shape[-1]
-    ), f"invalid shape, got {k.shape=}, {k_nope.shape=}, {k_rope.shape=}"
-
-    nope_dim = k_nope.shape[-1]
-    rope_dim = k_rope.shape[-1]
-    grid = (k.shape[0],)
-
-    concat_and_cast_mha_k_kernel[grid](
-        k,
-        k_nope,
-        k_rope,
-        k.shape[1],
-        k.stride(0),
-        k.stride(1),
-        k_nope.stride(0),
-        k_nope.stride(1),
-        k_rope.stride(0),
-        nope_dim,
-        rope_dim,
-    )
 
 
 @triton.jit
@@ -91,6 +13,11 @@ def reshape_and_cache_flash(
     k_scale_ptr,
     v_scale_ptr,
     block_stride,
+    value_block_stride,
+    cache_token_stride: tl.constexpr,
+    cache_head_stride: tl.constexpr,
+    value_cache_token_stride: tl.constexpr,
+    value_cache_head_stride: tl.constexpr,
     key_stride,
     value_stride,
     num_heads,
@@ -109,6 +36,7 @@ def reshape_and_cache_flash(
 
     Target cache layout:
         cache: [num_blocks, block_size, num_heads, head_size]
+        Token and head strides may describe a view of physical HND storage.
 
     Each Triton program instance handles:
         - one token (program_id(0))
@@ -127,7 +55,12 @@ def reshape_and_cache_flash(
         swa_slot_mapping_ptr: Optional second-stage slot remap for SWA mode.
         k_scale_ptr: Optional key scaling factor pointer.
         v_scale_ptr: Optional value scaling factor pointer.
-        block_stride: Stride between cache blocks.
+        block_stride: Stride between key cache blocks.
+        value_block_stride: Stride between value cache blocks.
+        cache_token_stride: Stride between key cache tokens.
+        cache_head_stride: Stride between key cache heads.
+        value_cache_token_stride: Stride between value cache tokens.
+        value_cache_head_stride: Stride between value cache heads.
         key_stride: Stride between source key tokens.
         value_stride: Stride between source value tokens.
         num_heads: Number of attention heads.
@@ -198,10 +131,20 @@ def reshape_and_cache_flash(
     # target layout
     # [block_idx, block_offset, head, dim]
     # ----------------------------------
-    tgt = block_idx * block_stride + block_offset * num_heads * head_size + offs
-
-    tl.store(key_cache_ptr + tgt, k, mask=mask)
-    tl.store(value_cache_ptr + tgt, v, mask=mask)
+    tgt_k = (
+        block_idx * block_stride
+        + block_offset * cache_token_stride
+        + head_idx[:, None] * cache_head_stride
+        + dim_idx[None, :]
+    )
+    tgt_v = (
+        block_idx * value_block_stride
+        + block_offset * value_cache_token_stride
+        + head_idx[:, None] * value_cache_head_stride
+        + dim_idx[None, :]
+    )
+    tl.store(key_cache_ptr + tgt_k, k, mask=mask)
+    tl.store(value_cache_ptr + tgt_v, v, mask=mask)
 
 
 def launch_reshape_and_cache_flash(
@@ -254,6 +197,11 @@ def launch_reshape_and_cache_flash(
         k_scale if k_scale is not None else key,
         v_scale if v_scale is not None else key,
         key_cache.stride(0),
+        value_cache.stride(0),
+        key_cache.stride(1),
+        key_cache.stride(2),
+        value_cache.stride(1),
+        value_cache.stride(2),
         key.stride(0),
         value.stride(0),
         num_heads,

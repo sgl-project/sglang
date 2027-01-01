@@ -29,12 +29,23 @@ from sglang.srt.debug_utils.comparator.dims_spec import (
 from sglang.srt.debug_utils.comparator.utils import Pair
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu", nightly=True)
-register_cpu_ci(est_time=1, suite="base-c-test-cpu")
+register_cpu_ci(est_time=15, stage="weekly", runner_config="cpu")
 
 
 def _named(tensor: torch.Tensor, names: list[str]) -> torch.Tensor:
     return apply_dim_names(tensor, names)
+
+
+def _symmetric_plan(locator: TokenLocator, layout: TokenLayout) -> TokenAlignerPlan:
+    return TokenAlignerPlan(
+        locators=Pair(x=locator, y=locator), layouts=Pair(x=layout, y=layout)
+    )
+
+
+def _align_same_tensors(plan: TokenAlignerPlan, tensors):
+    return execute_token_aligner(
+        plan=plan, tensor_of_step_pair=Pair(x=tensors, y=tensors)
+    )
 
 
 class TestExecuteAlignment:
@@ -69,9 +80,7 @@ class TestExecuteAlignment:
         plan = compute_token_aligner_plan(seqs_info_pair=Pair(x=index, y=index))
 
         tensors = {0: hidden_step0, 1: hidden_step1}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan, tensor_of_step_pair=Pair(x=tensors, y=tensors)
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert torch.equal(aligned.x, aligned.y)
         assert aligned.x.shape[0] == len(plan.locators.x.steps)
@@ -89,9 +98,7 @@ class TestExecuteAlignment:
         )
 
         tensors = {0: apply_dim_names(torch.randn(5, 8), ["t", "h"])}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan, tensor_of_step_pair=Pair(x=tensors, y=tensors)
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape[0] == 0
         assert aligned.y.shape[0] == 0
@@ -107,10 +114,7 @@ class TestTokenDim:
             steps=[0] * num_tokens,
             token_index_in_step=list(range(num_tokens)),
         )
-        return TokenAlignerPlan(
-            locators=Pair(x=locator, y=locator),
-            layouts=Pair(x=TokenLayout.T, y=TokenLayout.T),
-        )
+        return _symmetric_plan(locator, TokenLayout.T)
 
     def test_token_dim_nonzero(self) -> None:
         """tensor shape [3, 5, 8], token_dim=1 -> token dim stays at dim 1."""
@@ -119,10 +123,7 @@ class TestTokenDim:
         plan: TokenAlignerPlan = self._make_simple_plan(num_tokens=5)
 
         tensors: dict[int, torch.Tensor] = {0: tensor}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (3, 5, 8)
         assert torch.equal(aligned.x, aligned.y)
@@ -139,10 +140,7 @@ class TestTokenDim:
         plan: TokenAlignerPlan = self._make_simple_plan(num_tokens=5)
 
         tensors: dict[int, torch.Tensor] = {0: tensor}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (3, 8, 5)
         plain: torch.Tensor = without_dim_names(tensor)
@@ -158,10 +156,7 @@ class TestTokenDim:
         plan: TokenAlignerPlan = self._make_simple_plan(num_tokens=5)
 
         tensors: dict[int, torch.Tensor] = {0: tensor}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (5, 8)
         plain: torch.Tensor = without_dim_names(tensor)
@@ -183,10 +178,7 @@ class TestTokenDim:
         tensors: dict[int, torch.Tensor] = {
             0: _named(torch.randn(3, 5, 8), ["a", "t", "h"])
         }
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         # token dim (dim 1) set to 0, other dims preserved -> [3, 0, 8]
         assert aligned.x.shape == (3, 0, 8)
@@ -201,10 +193,7 @@ class TestTokenDim:
         plan: TokenAlignerPlan = self._make_simple_plan(num_tokens=5)
 
         tensors: dict[int, torch.Tensor] = {0: tensor}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (2, 3, 5, 4, 8)
         plain: torch.Tensor = without_dim_names(tensor)
@@ -227,16 +216,10 @@ class TestBSHDExecutor:
             steps=[0, 0, 0],
             token_index_in_step=[0, 3, 5],
         )
-        plan = TokenAlignerPlan(
-            locators=Pair(x=locator, y=locator),
-            layouts=Pair(x=TokenLayout.BS, y=TokenLayout.BS),
-        )
+        plan = _symmetric_plan(locator, TokenLayout.BS)
 
         tensors: dict[int, torch.Tensor] = {0: tensor}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (3, 4, 5)
         assert torch.equal(aligned.x[0], flat[0])
@@ -253,16 +236,10 @@ class TestBSHDExecutor:
             steps=[0, 0, 0, 0],
             token_index_in_step=[0, 2, 3, 5],
         )
-        plan = TokenAlignerPlan(
-            locators=Pair(x=locator, y=locator),
-            layouts=Pair(x=TokenLayout.BS, y=TokenLayout.BS),
-        )
+        plan = _symmetric_plan(locator, TokenLayout.BS)
 
         tensors: dict[int, torch.Tensor] = {0: tensor}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (4, 4)
         assert torch.equal(aligned.x[0], flat[0])
@@ -280,16 +257,10 @@ class TestBSHDExecutor:
             steps=[0, 0, 0],
             token_index_in_step=[0, 3, 5],
         )
-        plan = TokenAlignerPlan(
-            locators=Pair(x=locator, y=locator),
-            layouts=Pair(x=TokenLayout.BS, y=TokenLayout.BS),
-        )
+        plan = _symmetric_plan(locator, TokenLayout.BS)
 
         tensors: dict[int, torch.Tensor] = {0: tensor}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (4, 3, 5)
         for idx, flat_idx in enumerate([0, 3, 5]):
@@ -310,16 +281,10 @@ class TestBSHDExecutor:
             steps=[0, 0, 0],
             token_index_in_step=[0, 5, 11],
         )
-        plan = TokenAlignerPlan(
-            locators=Pair(x=locator, y=locator),
-            layouts=Pair(x=TokenLayout.BS, y=TokenLayout.BS),
-        )
+        plan = _symmetric_plan(locator, TokenLayout.BS)
 
         tensors: dict[int, torch.Tensor] = {0: tensor}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (2, 3, 5, 6)
         for idx, flat_idx in enumerate([0, 5, 11]):
@@ -338,16 +303,10 @@ class TestBSHDExecutor:
             steps=[0, 0, 0],
             token_index_in_step=[1, 3, 5],
         )
-        plan = TokenAlignerPlan(
-            locators=Pair(x=locator, y=locator),
-            layouts=Pair(x=TokenLayout.BS, y=TokenLayout.BS),
-        )
+        plan = _symmetric_plan(locator, TokenLayout.BS)
 
         tensors: dict[int, torch.Tensor] = {0: tensor}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (4, 5, 3)
         for idx, flat_idx in enumerate([1, 3, 5]):
@@ -396,16 +355,10 @@ class TestBSHDExecutor:
             steps=[0, 0, 0],
             token_index_in_step=[0, 2, 5],
         )
-        plan = TokenAlignerPlan(
-            locators=Pair(x=locator, y=locator),
-            layouts=Pair(x=TokenLayout.BS, y=TokenLayout.BS),
-        )
+        plan = _symmetric_plan(locator, TokenLayout.BS)
 
         tensors: dict[int, torch.Tensor] = {0: tensor}
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (3, 4)
         assert torch.equal(aligned.x[0], flat[0])
@@ -425,10 +378,7 @@ class TestBSHDExecutor:
         tensors: dict[int, torch.Tensor] = {
             0: _named(torch.randn(4, 2, 3, 5), ["h", "b", "s", "d"])
         }
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (4, 0, 5)
         assert aligned.y.shape == (4, 0, 5)
@@ -446,10 +396,7 @@ class TestBSHDExecutor:
         tensors: dict[int, torch.Tensor] = {
             0: _named(torch.randn(2, 3, 4), ["b", "s", "h"])
         }
-        aligned: Pair[torch.Tensor] = execute_token_aligner(
-            plan=plan,
-            tensor_of_step_pair=Pair(x=tensors, y=tensors),
-        )
+        aligned: Pair[torch.Tensor] = _align_same_tensors(plan, tensors)
 
         assert aligned.x.shape == (0, 4)
         assert aligned.y.shape == (0, 4)

@@ -12,53 +12,69 @@
 # limitations under the License.
 # ==============================================================================
 
-# Define a enum class for FP4 formats, including MXFP4, NVFP4 and future formats
-from enum import Enum
-
 import torch
 
-
-class FP4KVCacheRecipe(Enum):
-    MXFP4 = 1  # KVFP4: block-wise scaling
-    NVFP4 = 2  # two-level scaling: global FP32 + block FP8 E4M3
-
+from sglang.srt.runtime_context import get_platform
 
 E2M1_MAX = 6.0
-MAX_BLOCK_SCALE_FP8 = 448.0  # Maximum FP8 E4M3 value
-# Put constants directly on CUDA if available
-_device = "cuda" if torch.cuda.is_available() else "cpu"
 # E2M1 format: 1 sign bit + 2 exponent bits + 1 mantissa bit = 4 bits
 # 16 possible values: 0x0-0xF
 # Negative values: 0x8-0xF (sign bit = 1)
 # Positive values: 0x0-0x7 (sign bit = 0)
-E2M1_VALUES = torch.tensor(
-    [
-        0,
-        0.5,
-        1,
-        1.5,
-        2,
-        3,
-        4,
-        6,  # 0x0-0x7: positive values
-        -0,
-        -0.5,
-        -1,
-        -1.5,
-        -2,
-        -3,
-        -4,
-        -6,
-    ],  # 0x8-0xF: negative values
-    dtype=torch.float32,
-    device=_device,
+# Keep constants as Python literals. Compiled helpers materialize them with
+# input.new_tensor(), so they follow the caller device without a global GPU tensor
+# or a CPU tensor .to(device) in the hot path.
+E2M1_VALUES = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
 )
-E2M1_BOUNDS = torch.tensor(
-    [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5], dtype=torch.float32, device=_device
-)
+E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+# Rounding to nearest with ties to the even code, as the hardware cvt.rn does:
+# a magnitude moves up a code past these midpoints, and at or past the others.
+_E2M1_UP_ABOVE = (0.25, 1.25, 2.5, 5.0)
+_E2M1_UP_AT_OR_ABOVE = (0.75, 1.75, 3.5)
+FLOAT8_E4M3_MAX = 448.0
 
 
-class BlockFP4KVQuantizeUtil:
+def _nvfp4_quantize_torch(
+    tensor_2d: torch.Tensor, global_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """NVFP4 quantize in PyTorch: ``[R, D]`` to (``[R, D/2]`` uint8 payload with
+    the even element in the low nibble, ``[R, D/16]`` uint8 E4M3 block scales)."""
+    rows, dim = tensor_2d.shape
+    gs = global_scale.float().reshape(())
+    blocks = tensor_2d.float().view(rows, dim // 16, 16)
+    amax = blocks.abs().amax(-1)
+    # Saturate at E4M3's max like the hardware conversion.
+    scale = (amax / (E2M1_MAX * gs)).clamp(max=FLOAT8_E4M3_MAX).to(torch.float8_e4m3fn)
+    # Guard on the decoded scale, as the native kernel does: a nonzero block whose
+    # scale underflows to E4M3 zero stores an all-zero payload.
+    denom = scale.float() * gs
+    inv = torch.where(denom != 0, 1.0 / denom, 0.0)
+    scaled = blocks * inv.unsqueeze(-1)
+    mag = scaled.abs()
+    codes = sum((mag > t).to(torch.uint8) for t in _E2M1_UP_ABOVE) + sum(
+        (mag >= t).to(torch.uint8) for t in _E2M1_UP_AT_OR_ABOVE
+    )
+    codes = (codes | ((scaled < 0).to(torch.uint8) << 3)).view(rows, dim // 2, 2)
+    return codes[..., 0] | (codes[..., 1] << 4), scale.view(torch.uint8)
+
+
+class FP4MXBlock16KVQuantizeUtil:
     """Block-wise FP4 (E2M1) quantization for KV cache.
 
     Similar to MXFP4 but uses block_size=16 (MXFP4 spec defines block_size=32).
@@ -69,6 +85,7 @@ class BlockFP4KVQuantizeUtil:
     @torch.compile
     def batched_quantize(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
+
         Quantize tensor to KVFP4 format
         Args:
             tensor: Input tensor of shape [B, M, N]
@@ -95,7 +112,8 @@ class BlockFP4KVQuantizeUtil:
         abs_vals = scaled.abs()
 
         # Pure tensor version (CUDA Graph safe)
-        magnitude_bits = torch.sum(abs_vals.unsqueeze(-1) >= E2M1_BOUNDS, dim=-1)
+        bounds = tensor.new_tensor(E2M1_BOUNDS, dtype=torch.float32)
+        magnitude_bits = torch.sum(abs_vals.unsqueeze(-1) >= bounds, dim=-1)
 
         # Combine sign and magnitude
         fp4_vals = sign_bits + magnitude_bits.to(torch.uint8)
@@ -136,7 +154,8 @@ class BlockFP4KVQuantizeUtil:
         magnitude_idx = fp4_vals & 0x07
 
         # Convert to float values
-        float_vals = E2M1_VALUES[magnitude_idx.long()]
+        values = quant_tensor.new_tensor(E2M1_VALUES[:8], dtype=torch.float32)
+        float_vals = values[magnitude_idx.long()]
         float_vals = torch.where(sign_mask, -float_vals, float_vals)
 
         # Reshape for block-wise scaling
@@ -154,8 +173,8 @@ class NVFP4KVQuantizeUtil:
     (global FP32 + block FP8 E4M3).
 
     Quantize formula:  x_fp4 * block_scale * global_scale = x_bf16
-    - Quantize: ``nvfp4_kv_quantize`` (SM100+), fallback ``fp4_quantize`` (SM90)
-    - Dequantize: ``nvfp4_kv_dequantize`` (SM100+)
+    - Quantize: ``nvfp4_kv_quantize`` (SM100+), PyTorch fallback (SM90)
+    - Dequantize: ``nvfp4_kv_dequantize`` (SM100+), PyTorch fallback (SM90)
     """
 
     @staticmethod
@@ -165,7 +184,8 @@ class NVFP4KVQuantizeUtil:
         """Quantize BF16/FP16 tensor to NVFP4 format.
 
         Requires SM90+.  Uses ``nvfp4_kv_quantize`` on SM100+ (native PTX),
-        falls back to ``fp4_quantize`` on SM90.
+        falls back to PyTorch on SM90, where FlashInfer's FP4 quantizers
+        refuse to run.
 
         Args:
             tensor: Input tensor of shape [B, M, N]
@@ -177,39 +197,35 @@ class NVFP4KVQuantizeUtil:
                 block_scales: shape [B, M, N/16], dtype float8_e4m3fn
                 global_scale: passthrough
         """
-        from sglang.srt.utils import is_sm90_supported, is_sm100_supported
 
-        assert is_sm90_supported(), "NVFP4 KV cache quantize requires SM90+ GPU"
+        assert (
+            get_platform().is_sm100 or get_platform().is_sm120 or get_platform().is_sm90
+        ), "NVFP4 KV cache quantize requires SM100/SM120 or SM90 fallback GPU"
 
         b, m, n = tensor.shape
         tensor_2d = tensor.reshape(b * m, n)
 
+        # The KV cache path passes preloaded per-layer scales already on device.
+        # Keep scalar/0-d support for tests and future fallback paths, but do not
+        # silently move tensor scales here.
         if isinstance(global_scale, (int, float)):
             global_scale = torch.tensor(
                 [global_scale], dtype=torch.float32, device=tensor.device
             )
         elif global_scale.dim() == 0:
             global_scale = global_scale.unsqueeze(0)
+        elif global_scale.device != tensor.device:
+            raise ValueError(
+                "NVFP4 global scale tensor must already be on the KV tensor device."
+            )
 
-        if is_sm100_supported():
+        if get_platform().is_sm100 or get_platform().is_sm120:
             from flashinfer import nvfp4_kv_quantize
 
             # nvfp4_kv_quantize takes global_scale directly (not inverted)
             fp4_2d, scales_2d = nvfp4_kv_quantize(tensor_2d, global_scale)
         else:
-            # SM90: fp4_quantize takes inverted global_scale
-            from flashinfer import fp4_quantize
-
-            global_scale_inv = 1.0 / global_scale
-            fp4_2d, scales_2d = fp4_quantize(
-                tensor_2d,
-                global_scale_inv,
-                sf_vec_size=16,
-                sf_use_ue8m0=False,
-                is_sf_swizzled_layout=False,
-                is_sf_8x4_layout=False,
-                enable_pdl=None,
-            )
+            fp4_2d, scales_2d = _nvfp4_quantize_torch(tensor_2d, global_scale)
 
         fp4_data = fp4_2d.view(b, m, fp4_2d.shape[-1])
         block_scales = scales_2d.view(b, m, scales_2d.shape[-1]).view(
@@ -238,18 +254,24 @@ class NVFP4KVQuantizeUtil:
         Returns:
             Dequantized tensor of shape [B, M, N]
         """
-        from sglang.srt.utils import is_sm100_supported
 
         b, m, n_half = quant_tensor.shape
 
+        # The KV cache path passes preloaded per-layer scales already on device.
+        # Keep scalar/0-d support for tests and future fallback paths, but do not
+        # silently move tensor scales here.
         if isinstance(global_scale, (int, float)):
             global_scale = torch.tensor(
                 [global_scale], dtype=torch.float32, device=quant_tensor.device
             )
         elif global_scale.dim() == 0:
             global_scale = global_scale.unsqueeze(0)
+        elif global_scale.device != quant_tensor.device:
+            raise ValueError(
+                "NVFP4 global scale tensor must already be on the KV tensor device."
+            )
 
-        if is_sm100_supported():
+        if get_platform().is_sm100 or get_platform().is_sm120:
             from flashinfer import nvfp4_kv_dequantize
 
             quant_2d = quant_tensor.view(torch.uint8).reshape(b * m, n_half)
@@ -259,6 +281,9 @@ class NVFP4KVQuantizeUtil:
             )
             return output_2d.reshape(b, m, -1)
         else:
+            assert get_platform().is_sm90, (
+                "NVFP4 KV cache dequantize requires SM100/SM120 or SM90 fallback GPU"
+            )
             # Pure PyTorch fallback for SM90
             n = n_half * 2
             fp4_vals = torch.empty(
@@ -266,8 +291,9 @@ class NVFP4KVQuantizeUtil:
             )
             fp4_vals[..., 0::2] = quant_tensor & 0x0F
             fp4_vals[..., 1::2] = (quant_tensor >> 4) & 0x0F
-            float_vals = E2M1_VALUES[fp4_vals.long()]
+            values = quant_tensor.new_tensor(E2M1_VALUES, dtype=torch.float32)
+            float_vals = values[fp4_vals.long()]
             reshaped = float_vals.view(b, m * n // 16, 16)
-            block_scales_float = block_scales.float().unsqueeze(-1)
+            block_scales_float = block_scales.float().reshape(b, m * n // 16, 1)
             scaled = reshaped * block_scales_float
             return (scaled.view(b, m, n) * global_scale).to(dtype)

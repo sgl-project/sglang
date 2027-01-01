@@ -16,6 +16,9 @@ import os
 import unittest
 from pathlib import Path
 
+import torch
+
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.test.test_utils import (
     DEFAULT_AR_MODEL_NAME_FOR_TEST,
     find_free_port,
@@ -48,22 +51,36 @@ class ARCluster(DisaggCluster):
 
     # -- internals -----------------------------------------------------------
 
-    def _launch_roles(self) -> None:
+    def _launch_servers(self) -> None:
+        self._launch_ar_encoder()
+        self._launch_diffusion_server()
+
+    def _launch_ar_encoder(self) -> None:
         gpus = self.gpu_layout["ar"]
         log = _LOG_DIR / "ar.log"
         self._logs["ar"] = log
+
+        # The AR sub-encoder and processor live in subfolders of the model repo
+        # (``vision_language_encoder/`` and ``processor/``).  A HuggingFace repo
+        # id cannot carry a subfolder, so passing e.g.
+        # ``zai-org/GLM-Image/vision_language_encoder/`` as --model-path fails
+        # with "Repo id must be in the form 'repo_name' or 'namespace/repo_name'".
+        # Resolve the repo to a local snapshot first and pass the local
+        # subfolder directories, which are valid filesystem paths.
+        local_model = maybe_download_model(self.model)
 
         cmd = [
             "sglang",
             "serve",
             "--model-path",
-            f"{self.model}/vision_language_encoder/",
+            os.path.join(local_model, "vision_language_encoder"),
             "--tokenizer-path",
-            f"{self.model}/processor/",
+            os.path.join(local_model, "processor"),
             "--enable-multimodal",
-            "--cuda-graph-bs",
+            "--cuda-graph-bs-decode",
             "1",
-            "--disable-fast-image-processor",
+            "--image-processor-backend",
+            "pil",
             "--tp-size",
             str(len(gpus)),
             "--port",
@@ -73,24 +90,24 @@ class ARCluster(DisaggCluster):
             "--mem-fraction-static",
             "0.4",
         ]
-        self._start_proc(cmd, log)
+        proc = self._start_proc(cmd, log)
 
         try:
             wait_for_server_health(
                 f"http://{HOST}:{self.ar_port}",
                 path="/v1/models",
                 timeout=self.startup_timeout,
+                process=proc,
             )
         except Exception as e:
             raise RuntimeError(
-                f"AR model failed to start for {self.name}. Log tail:\n"
-                f"{_tail_log(log)}"
+                f"AR model failed to start for {self.name}. Log tail:\n{_tail_log(log)}"
             ) from e
 
-    def _launch_server_head(self) -> None:
+    def _launch_diffusion_server(self) -> None:
         gpus = self.gpu_layout["ar"]
         num_gpus = str(len(gpus))
-        log = _LOG_DIR / f"diffusion_server.log"
+        log = _LOG_DIR / "diffusion_server.log"
         self._logs["server"] = log
 
         cmd = [
@@ -113,12 +130,16 @@ class ARCluster(DisaggCluster):
             "--warmup-mode",
             "off",
         ]
-        self._start_proc(cmd, log)
+        if torch.version.hip:
+            # A cold AITER prefill build can exceed the 100s encoder read timeout.
+            cmd.extend(["--srt-encoder-timeout", "300"])
+        proc = self._start_proc(cmd, log)
         try:
             wait_for_server_health(
                 f"http://{HOST}:{self.api_port}",
                 path="/v1/models",
                 timeout=self.startup_timeout,
+                process=proc,
             )
         except Exception as e:
             raise RuntimeError(
@@ -133,7 +154,6 @@ class ARCluster(DisaggCluster):
 
 
 class _ARTestBase(_DisaggTestBase):
-
     @classmethod
     def setUpClass(cls) -> None:
         super(CustomTestCase, cls).setUpClass()
