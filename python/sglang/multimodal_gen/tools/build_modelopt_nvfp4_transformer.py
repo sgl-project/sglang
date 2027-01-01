@@ -142,7 +142,12 @@ def build_modelopt_nvfp4_transformer(
     quant_config = output_config["quantization_config"]
     serialized_quant_config = json.dumps(quant_config, sort_keys=True)
 
-    output_path = prepare_output_dir(source_dir, output_dir, overwrite=overwrite)
+    output_path = prepare_output_dir(
+        source_dir,
+        output_dir,
+        overwrite=overwrite,
+        additional_input_paths=(base_dir,),
+    )
     _write_config(output_path, output_config)
 
     source_weight_map, index_filename = load_weight_map(source_dir)
