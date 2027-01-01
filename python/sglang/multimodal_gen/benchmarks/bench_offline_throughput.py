@@ -21,9 +21,11 @@ python -m sglang.multimodal_gen.benchmarks.bench_offline_throughput \\
     --num-prompts 100 \\
     --batch-size 1 \\
     --num-inference-steps 20 \\
-    --output-file results.json
+    --output-file results.jsonl
 
 ## Reproducible JSONL request manifest with durable output evidence
+# workload.jsonl may contain a single row such as
+# {"prompt":"Waves at dawn","width":512,"height":512,"num_frames":16}
 python -m sglang.multimodal_gen.benchmarks.bench_offline_throughput \\
     --model-path Wan-AI/Wan2.1-T2V-1.3B-Diffusers \\
     --request-manifest workload.jsonl \\
@@ -168,7 +170,7 @@ class BenchArgs:
             "--task-name",
             type=str,
             default="unknown",
-            help="Task name for benchmark identification",
+            help="Accepted for compatibility. Offline runs use the model's task type.",
         )
         parser.add_argument(
             "--num-prompts",
@@ -210,8 +212,10 @@ class BenchArgs:
             type=str,
             default="",
             help=(
-                "JSONL request manifest. When set, every non-empty line is run once "
-                "and --dataset/--dataset-path/--num-prompts are ignored."
+                "Measure each non-empty JSONL row once, ignoring --dataset, "
+                "--dataset-path and --num-prompts. The first group also runs "
+                "as warmup unless --skip-warmup is set. Top-level sampling "
+                "fields override sampling_params, which overrides CLI defaults."
             ),
         )
 
@@ -223,7 +227,7 @@ class BenchArgs:
             "--output-file",
             type=str,
             default="",
-            help="Output JSON file for results (append mode)",
+            help="Append one JSON object per run to a JSON Lines file",
         )
         parser.add_argument(
             "--save-output-dir",
@@ -231,7 +235,8 @@ class BenchArgs:
             default="",
             help=(
                 "Persist generated media in this directory and record a SHA256 "
-                "digest for each output."
+                "digest for each output. Request latency and throughput include "
+                "saving and hashing the files."
             ),
         )
         parser.add_argument(
@@ -613,12 +618,17 @@ def display_results(
         "\n{s:{c}^{n}}".format(s=" Offline Throughput Benchmark Result ", n=110, c="=")
     )
     print_value_formatted("Model:", model_path)
-    print_value_formatted("Dataset:", bench_args.dataset)
+    dataset = "request_manifest" if bench_args.request_manifest else bench_args.dataset
+    print_value_formatted("Dataset:", dataset)
+    varied = bench_args.request_manifest or bench_args.random_request_config
     print_value_formatted(
-        "Resolution:",
+        "Default Resolution:" if varied else "Resolution:",
         f"{bench_args.width}x{bench_args.height}x{bench_args.num_frames}",
     )
-    print_value_formatted("Num Inference Steps:", bench_args.num_inference_steps)
+    print_value_formatted(
+        "Default Num Inference Steps:" if varied else "Num Inference Steps:",
+        bench_args.num_inference_steps,
+    )
     print_divider(75)
     print_value_formatted("Total Requests:", metrics["num_requests"])
     print_value_formatted("Successful Requests:", metrics["successful_requests"])
@@ -638,13 +648,15 @@ def display_results(
     print_value_formatted("MP Throughput (MP/sec):", metrics["megapixels_per_second"])
     print_value_formatted("Requests Per Second:", metrics["requests_per_second"])
     print_value_formatted(
-        "Latency Per Request (sec):", metrics["latency_per_request_seconds"]
+        "Elapsed per Success (sec):", metrics["latency_per_request_seconds"]
     )
     print_value_formatted(
-        "Request Latency Mean (sec):", metrics["request_latency_mean_seconds"]
+        "Successful Request Latency Mean (sec):",
+        metrics["request_latency_mean_seconds"],
     )
     print_value_formatted(
-        "Request Latency Median (sec):", metrics["request_latency_median_seconds"]
+        "Successful Request Latency Median (sec):",
+        metrics["request_latency_median_seconds"],
     )
     print_value_formatted("Peak Memory (MB):", metrics["peak_memory_mb"])
     print_divider(110, "=")
@@ -656,7 +668,7 @@ def save_results(
     server_args: ServerArgs,
     manifest: Optional[LoadedRequestManifest] = None,
 ):
-    """Save benchmark results to JSON file."""
+    """Append one benchmark result in JSON Lines format."""
     result = {
         "metadata": {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
