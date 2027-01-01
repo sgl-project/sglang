@@ -293,5 +293,164 @@ class TestResolveCandidateSteps(CustomTestCase):
         self.assertEqual(steps, [1, 3, 5, 7])
 
 
+class TestZeroStepBackoff(CustomTestCase):
+    def _make_slot(self, initial_steps: int, **overrides):
+        cfg = {
+            "candidate_steps": [0, 1, 3],
+            "ema_alpha": 1.0,
+            "warmup_batches": 0,
+            "update_interval": 1,
+            "down_hysteresis": 0.0,
+            **overrides,
+        }
+        return AdaptiveStepSlot(initial_steps=initial_steps, cfg=cfg)
+
+    def test_consecutive_failed_probes_back_off_exponentially_and_cap(self):
+        slot = self._make_slot(
+            3,
+            zero_step_backoff_factor=2,
+            zero_step_max_backoff_intervals=4,
+        )
+
+        # Initial drop to step=0 waits 1 interval before first probe.
+        self.assertTrue(slot.update([0, 0]))
+        self.assertEqual(slot.current_steps, 0)
+        self.assertTrue(slot.update([0, 0]))
+        self.assertEqual(slot.current_steps, 1)
+
+        # First failed probe doubles wait to 2 intervals.
+        self.assertTrue(slot.update([0, 0]))
+        self.assertEqual(slot.current_steps, 0)
+        self.assertFalse(slot.update([0, 0]))
+        self.assertEqual(slot.current_steps, 0)
+        self.assertTrue(slot.update([0, 0]))
+        self.assertEqual(slot.current_steps, 1)
+
+        # Second failed probe doubles wait to 4 intervals (cap).
+        self.assertTrue(slot.update([0, 0]))
+        self.assertEqual(slot.current_steps, 0)
+        for _ in range(3):
+            self.assertFalse(slot.update([0, 0]))
+            self.assertEqual(slot.current_steps, 0)
+        self.assertTrue(slot.update([0, 0]))
+        self.assertEqual(slot.current_steps, 1)
+
+        # Third failed probe stays capped at 4 intervals.
+        self.assertTrue(slot.update([0, 0]))
+        self.assertEqual(slot.current_steps, 0)
+        for _ in range(3):
+            self.assertFalse(slot.update([0, 0]))
+            self.assertEqual(slot.current_steps, 0)
+        self.assertTrue(slot.update([0, 0]))
+        self.assertEqual(slot.current_steps, 1)
+
+    def test_successful_probe_resets_backoff(self):
+        slot = self._make_slot(
+            3,
+            zero_step_backoff_factor=2,
+            zero_step_max_backoff_intervals=4,
+        )
+
+        # Drive backoff up to the cap (4).
+        self.assertTrue(slot.update([0, 0]))  # 3 -> 0
+        self.assertTrue(slot.update([0, 0]))  # 0 -> 1 (wait 1)
+        self.assertTrue(slot.update([0, 0]))  # 1 -> 0 (backoff=2)
+        self.assertFalse(slot.update([0, 0]))
+        self.assertTrue(slot.update([0, 0]))  # 0 -> 1 (wait 2)
+        self.assertTrue(slot.update([0, 0]))  # 1 -> 0 (backoff=4)
+        for _ in range(3):
+            self.assertFalse(slot.update([0, 0]))
+        self.assertTrue(slot.update([0, 0]))  # 0 -> 1 (wait 4)
+
+        # Probe succeeds and stays above 0 -> backoff resets to 1.
+        self.assertTrue(slot.update([3, 3]))  # 1 -> 3
+        self.assertEqual(slot._zero_step_backoff_intervals, 1)
+
+        # Next drop to 0 probes immediately after 1 interval again.
+        self.assertTrue(slot.update([0, 0]))  # 3 -> 0
+        self.assertTrue(slot.update([0, 0]))  # 0 -> 1 (wait 1)
+        self.assertEqual(slot.current_steps, 1)
+
+    def test_backoff_factor_one_disables_backoff(self):
+        slot = self._make_slot(3, zero_step_backoff_factor=1)
+
+        self.assertTrue(slot.update([0, 0]))  # 3 -> 0
+        for _ in range(4):
+            self.assertTrue(slot.update([0, 0]))  # 0 -> 1
+            self.assertEqual(slot.current_steps, 1)
+            self.assertTrue(slot.update([0, 0]))  # 1 -> 0
+            self.assertEqual(slot.current_steps, 0)
+
+    def test_pure_zero_step_slot_never_probes(self):
+        slot = self._make_slot(0, candidate_steps=[0])
+
+        for _ in range(10):
+            self.assertFalse(slot.update([3, 3]))
+            self.assertEqual(slot.current_steps, 0)
+
+    def test_sustained_low_acceptance_reduces_wasted_probe_batches_and_recovers(self):
+        slot = self._make_slot(
+            3,
+            candidate_steps=[0, 1, 3],
+            ema_alpha=0.2,
+            warmup_batches=10,
+            update_interval=5,
+        )
+
+        # Warmup under low acceptance.
+        for _ in range(10):
+            slot.update([0, 0])
+
+        wasted_batches = 0
+        for _ in range(1000):
+            slot.update([0, 0])
+            if slot.current_steps > 0:
+                wasted_batches += 1
+
+        self.assertLess(wasted_batches, 100)
+
+        # Once acceptance recovers, slot returns to step=3 within <= 120 batches.
+        recovered_in = None
+        for idx in range(1, 121):
+            slot.update([3, 3])
+            if slot.current_steps == 3:
+                recovered_in = idx
+                break
+        self.assertIsNotNone(recovered_in)
+
+    def test_invalid_backoff_config_raises(self):
+        for bad_factor in (0.5, 0, True):
+            with self.subTest(zero_step_backoff_factor=bad_factor):
+                with self.assertRaises(ValueError):
+                    self._make_slot(3, zero_step_backoff_factor=bad_factor)
+
+        for bad_max in (0, -1, 1.5, False):
+            with self.subTest(zero_step_max_backoff_intervals=bad_max):
+                with self.assertRaises(ValueError):
+                    self._make_slot(3, zero_step_max_backoff_intervals=bad_max)
+
+    def test_global_and_slot_backoff_config_override(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(
+                {
+                    "zero_step_backoff_factor": 3,
+                    "zero_step_max_backoff_intervals": 9,
+                    "8": {
+                        "candidate_steps": [0, 1, 3],
+                        "zero_step_backoff_factor": 4,
+                    },
+                    "32": {"candidate_steps": [0, 1]},
+                },
+                f,
+            )
+            f.flush()
+            params = AdaptiveSpeculativeParams(initial_steps=1, cfg_path=f.name)
+
+        self.assertEqual(params._slots[8].zero_step_backoff_factor, 4)
+        self.assertEqual(params._slots[8].zero_step_max_backoff_intervals, 9)
+        self.assertEqual(params._slots[32].zero_step_backoff_factor, 3)
+        self.assertEqual(params._slots[32].zero_step_max_backoff_intervals, 9)
+
+
 if __name__ == "__main__":
     unittest.main()
