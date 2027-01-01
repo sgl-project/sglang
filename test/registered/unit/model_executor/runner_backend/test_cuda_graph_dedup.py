@@ -1,6 +1,7 @@
 """CUDA graph executable reuse across capture sizes and rejected updates."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -72,6 +73,44 @@ class TestCudaGraphDedup(CustomTestCase):
         graph.replay()
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(outputs, torch.full_like(outputs, 12)))
+
+
+class TestCudaGraphDedupClusterRule(CustomTestCase):
+    @staticmethod
+    def _opaque_node(*, attrs, capability):
+        params = SimpleNamespace(
+            kern=1,
+            func=2,
+            blockDimX=128,
+            blockDimY=1,
+            blockDimZ=1,
+            sharedMemBytes=0,
+        )
+        fake_drv = SimpleNamespace(
+            cuGraphKernelNodeGetParams=lambda _node: (0, params),
+        )
+        with (
+            patch.object(dedup, "cuda_drv", fake_drv),
+            patch.object(dedup, "checkCudaErrors", side_effect=lambda res: res[1]),
+            patch.object(dedup, "kernel_attrs", return_value=attrs),
+            patch.object(
+                dedup.torch.cuda, "get_device_capability", return_value=capability
+            ),
+        ):
+            return dedup.kernel_node_payload(42)[-1]
+
+    def test_unreadable_preferred_cluster_blocks_dedup_only_from_sm100(self):
+        """If the driver cannot report a clustered kernel node's preferredClusterDim,
+        the node still deduplicates before SM 10.0 and stays opaque from SM 10.0."""
+        unreadable = (("clusterDim", (2, 1, 1)),)
+        readable = (*unreadable, ("preferredClusterDim", (4, 1, 1)))
+        self.assertIsNone(self._opaque_node(attrs=unreadable, capability=(9, 0)))
+        for capability in ((10, 0), (12, 0)):
+            self.assertEqual(
+                self._opaque_node(attrs=unreadable, capability=capability), 42
+            )
+        for attrs in (readable, ()):
+            self.assertIsNone(self._opaque_node(attrs=attrs, capability=(10, 0)))
 
 
 if __name__ == "__main__":
