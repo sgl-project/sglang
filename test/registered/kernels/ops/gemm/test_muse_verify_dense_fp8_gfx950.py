@@ -3,9 +3,12 @@
 At each projection's verify widths and TP4 shape, the output matches an FP32 GEMM of the dequantized FP8
 operands (rel. L2 below 5e-3), is repeatable bit for bit, and replays bit for bit from a CUDA graph captured after
 ``warm``. aiter parses every unpooler launch name, and the stream-K QKV GEMM is also checked with program counts
-whose runs cross N tiles and at odd row counts.
+whose runs cross N tiles and at odd row counts. After a weight update that recaptures no graph (a reload whose
+post-processing remakes O's FP8 copy, or a direct tensor update of O or the unpooler), eager and replayed verify GEMMs
+agree bit for bit, and equal a freshly loaded copy's.
 """
 
+import functools
 import unittest
 
 import torch
@@ -14,7 +17,7 @@ from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=150, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 # FP8 operands are dequantized exactly in the reference: only FP32 summation order and BF16 output rounding differ.
 REL_L2_MAX = 5e-3
@@ -142,6 +145,142 @@ class TestMuseVerifyDenseFp8Gfx950(CustomTestCase):
                     torch.cuda.synchronize()
                     self.assertTrue(torch.equal(_bits(out), _bits(self._call(proj, x))))
                     self.assertFalse(torch.equal(_bits(out), _bits(eager)))
+
+
+def _graph(fn):
+    """(CUDA graph of ``fn()``, its output), captured on a side stream."""
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph):
+        out = fn()
+    torch.cuda.current_stream().wait_stream(stream)
+    return graph, out
+
+
+@unittest.skipUnless(is_gfx95_supported(), "gfx950 (MI35x) only")
+class TestMuseVerifyDenseFp8WeightUpdatesGfx950(CustomTestCase):
+    """Verify GEMMs captured at 56 rows before a weight update that recaptures no graph read the new weights."""
+
+    M = 56
+
+    @classmethod
+    def setUpClass(cls):
+        from sglang.kernels.ops.gemm import fp8w_verify_dense_gemm as dense
+
+        cls.dense = dense
+        cls.gen = torch.Generator(device="cuda").manual_seed(1)
+        dense.warm(torch.device("cuda"))
+
+    def _w(self, shape):
+        return (torch.randn(shape, device="cuda", generator=self.gen) * 0.02).to(
+            torch.bfloat16
+        )
+
+    def _x(self, k):
+        return torch.randn(self.M, k, device="cuda", generator=self.gen).to(
+            torch.bfloat16
+        )
+
+    def _o_layer(self):
+        """A TP4 O projection with the FP8 copy the loader keeps (its post-processing, the shape registered)."""
+        from sglang.srt.layers.quantization import unquant
+
+        # The process-wide registry, restored after the test.
+        registered = set(unquant._gfx950_fp8w_weight_shapes)
+        self.addCleanup(
+            unquant._gfx950_fp8w_weight_shapes.intersection_update, registered
+        )
+        unquant.register_gfx950_unquantized_gemm_shapes(
+            fp8_weights=(self.dense.O_SHAPE,)
+        )
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(
+            self._w(self.dense.O_SHAPE), requires_grad=False
+        )
+        method = unquant.UnquantizedLinearMethod()
+        method.process_weights_after_loading(layer)
+        self.assertIsNotNone(layer.small_m_fp8_weight)
+        return layer, method
+
+    def _assert_replay_is_eager(self, graph, out, fn, before):
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = fn()
+        self.assertTrue(torch.equal(_bits(out), _bits(eager)))
+        self.assertFalse(torch.equal(_bits(out), _bits(before)))
+
+    def test_o_reload_without_recapture(self):
+        """A reload changing only O: its post-processing remakes the FP8 copy; replay reads the new one."""
+        layer, method = self._o_layer()
+        x = self._x(self.dense.O_SHAPE[1])
+        fn = lambda: self.dense.verify_o(x, layer.small_m_fp8_weight)  # noqa: E731
+        before = fn()
+        graph, out = _graph(fn)
+        with torch.no_grad():
+            layer.weight.copy_(self._w(self.dense.O_SHAPE))
+        method.process_weights_after_loading(layer)
+        self._assert_replay_is_eager(graph, out, fn, before)
+
+    def test_o_direct_update(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _model_load_weights_direct,
+        )
+        from sglang.srt.rocm_muse_spark import model
+
+        layer, _ = self._o_layer()
+        # as the load step arms it for every attention layer's QKV and O projections
+        layer._refresh_after_direct_weight_update = functools.partial(
+            model._refresh_fp8_weight, layer
+        )
+        holder = torch.nn.Module()
+        holder.o = layer
+        x = self._x(self.dense.O_SHAPE[1])
+        fn = lambda: self.dense.verify_o(x, layer.small_m_fp8_weight)  # noqa: E731
+        before = fn()
+        graph, out = _graph(fn)
+        _model_load_weights_direct(holder, [("o.weight", self._w(self.dense.O_SHAPE))])
+        self._assert_replay_is_eager(graph, out, fn, before)
+
+    def test_unpooler_direct_update_matches_fresh_load(self):
+        """A direct update of the unpooler weight: eager and replayed verify unpooler outputs equal those of a
+        model loaded fresh with the new weight."""
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _model_load_weights_direct,
+        )
+        from sglang.srt.rocm_muse_spark import model
+
+        def unpooler(weight):
+            linear = torch.nn.Linear(
+                self.dense.UNPOOL_SHAPE[1],
+                self.dense.UNPOOL_SHAPE[0],
+                bias=False,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            linear.verify_dense_weight = None
+            with torch.no_grad():
+                linear.weight.copy_(weight)
+            model._prepare_verify_dense_unpool(linear)
+            return linear
+
+        served = unpooler(self._w(self.dense.UNPOOL_SHAPE))
+        holder = torch.nn.Module()
+        holder.unpool = served
+        x = self._x(self.dense.UNPOOL_SHAPE[1])
+        fn = lambda: self.dense.verify_unpool(x, served.verify_dense_weight)  # noqa: E731
+        before = fn()
+        graph, out = _graph(fn)
+        new = self._w(self.dense.UNPOOL_SHAPE)
+        _model_load_weights_direct(holder, [("unpool.weight", new)])
+        self._assert_replay_is_eager(graph, out, fn, before)
+        fresh = unpooler(new)
+        self.assertTrue(
+            torch.equal(
+                _bits(out),
+                _bits(self.dense.verify_unpool(x, fresh.verify_dense_weight)),
+            )
+        )
 
 
 if __name__ == "__main__":

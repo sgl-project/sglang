@@ -432,7 +432,7 @@ _VERIFY_DENSE_LORA_TARGETS = frozenset({"qkv_proj", "o_proj", "post_expert_proj"
 _FINALIZE_PUSH_MAX_BYTES = 1 << 20
 # Plain extend batches above _FP8_MAX_ROWS run the QKV / O projections and the pooler / unpooler on the FP8
 # weight copies through aiter's CK GEMM from each weight's own minimum width (kernels/ops/gemm/fp8_prefill_gemm);
-# the O projection's copy and the pooler / unpooler copies exist for this path only.
+# the pooler / unpooler copies exist for this path only (the O projection's also serves the verify O GEMM).
 _PREFILL_DENSE_FP8 = _DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get()
 _PREFILL_FP8_PRESHUFFLE = (
     _PREFILL_DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE.get()
@@ -557,6 +557,16 @@ def _aiter_tuned_moe_projections() -> frozenset:
             ):
                 shapes.add((n, k, int(row["M"])))
     return frozenset(shapes)
+
+
+def _dense_fp8_weight_shapes(*, prefill: bool, verify: bool) -> tuple:
+    """(N, K) of the linear layers that keep an FP8 weight copy: QKV always; O at TP4 / TP8 for the prefill GEMMs,
+    and O at TP4 for the verify O GEMM, which needs it with prefill FP8 off too."""
+    if prefill:
+        return _FP8W_LINEAR_SHAPES + _ROWMAJOR_LINEAR_SHAPES
+    if verify:
+        return _FP8W_LINEAR_SHAPES + (verify_dense.O_SHAPE,)
+    return _FP8W_LINEAR_SHAPES
 
 
 def _prefill_fp8_rows(forward_batch: ForwardBatch, rows: int) -> bool:
@@ -723,6 +733,8 @@ class MuseSpark1xAttention(nn.Module):
             prefix=add_prefix("o_proj", prefix),
             parallel_group="attn_tp",
         )
+        # (FP8 copy, channel scales) the loader's post-processing makes for the registered shapes.
+        self.qkv_proj.small_m_fp8_weight = self.o_proj.small_m_fp8_weight = None
         self.rotary_emb = (
             get_rope(
                 self.head_dim,
@@ -2291,19 +2303,37 @@ def _prepare_verify_dense_unpool(linear: nn.Module | None) -> int:
     previous = linear.verify_dense_weight
     if previous is None:
         linear.verify_dense_weight = (wsh, ws)
+        # Direct tensor updates skip post_load_weights; the weight updater calls this after writing.
+        linear._refresh_after_direct_weight_update = functools.partial(
+            _prepare_verify_dense_unpool, linear
+        )
         return wsh.numel() + ws.numel() * ws.element_size()
     previous[0].copy_(wsh)
     previous[1].copy_(ws)
     return 0
 
 
+@torch.no_grad()
+def _refresh_fp8_weight(linear: nn.Module) -> None:
+    """Rewrite the row-major (FP8 copy, channel scales) the verify QKV / O GEMMs read from ``linear``'s weight, in
+    place: online weight updates skip the loader's post-processing, and captured graphs hold these addresses."""
+    fp8 = linear.small_m_fp8_weight
+    if fp8 is not None and len(fp8) == 2:
+        for old, new in zip(fp8, quantize_fp8w_weight(linear.weight.data)):
+            old.copy_(new)
+
+
 def _verify_dense_lora_targets() -> set[str]:
-    """The verify-routed projections LoRA may target: none without LoRA, all of them when --lora-target-modules is
-    unset (the adapters' targets are not known at load) or 'all'."""
+    """The verify-routed projections LoRA may target: none without LoRA (or with --enable-lora false), all of them
+    when --lora-target-modules is unset (the adapters' targets are not known at load) or 'all'."""
     if not get_context().is_config_namespace_published("lora"):
         return set()
     lora = get_lora()
-    if not (lora.enable_lora or lora.lora_paths):
+    # --lora-paths enables LoRA only when --enable-lora is unset (check_lora_server_args).
+    enabled = (
+        lora.enable_lora if lora.enable_lora is not None else bool(lora.lora_paths)
+    )
+    if not enabled:
         return set()
     from sglang.srt.lora.lora_config import get_normalized_target_modules
 
@@ -2380,14 +2410,16 @@ class MuseSparkTextForCausalLM(nn.Module):
         # weights load: tiled small-M GEMMs for the attention O projection and the
         # DFlash draft's MLP (the draft loads after the target, in this process),
         # and the draft MLP's M = 24 GEMMs on the aiter Triton a16w16 kernel.
-        # The O projection's FP8 copy serves the prefill GEMMs only.
-        fp8_shapes = _FP8W_LINEAR_SHAPES + (
-            _ROWMAJOR_LINEAR_SHAPES if _PREFILL_DENSE_FP8 else ()
-        )
         register_gfx950_unquantized_gemm_shapes(
             tiled_weights=tuple(TILED_GEMM_LAYOUT),
             rowmajor_weights=_ROWMAJOR_LINEAR_SHAPES,
-            fp8_weights=fp8_shapes if _DENSE_FP8 else (),
+            fp8_weights=(
+                _dense_fp8_weight_shapes(
+                    prefill=_PREFILL_DENSE_FP8, verify=_VERIFY_DENSE_FP8
+                )
+                if _DENSE_FP8
+                else ()
+            ),
             triton_a16w16=_DRAFT_TRITON_A16W16_GEMMS,
         )
         if getattr(config, "inference_moe_w13_interleaved", False):
@@ -2783,8 +2815,8 @@ class MuseSparkTextForCausalLM(nn.Module):
     def _prepare_verify_dense_fp8(self, moe_layers: list) -> None:
         """SGLANG_ROCM_MUSE_VERIFY_DENSE_FP8 at load: refuse deterministic inference (verify numerics then depend on
         the padded batch size) and LoRA on the routed projections (their adapters would be skipped), keep the
-        unpoolers' preshuffled FP8 copies at TP4 only (the launches were tuned there), and compile every launch before
-        CUDA graph capture."""
+        unpoolers' preshuffled FP8 copies at TP4 only (the launches were tuned there), keep the FP8 copies the verify
+        GEMMs read current across online weight updates, and compile every launch before CUDA graph capture."""
         if (
             get_context().is_config_namespace_published("exec")
             and get_exec().deterministic.enable_deterministic_inference
@@ -2807,6 +2839,14 @@ class MuseSparkTextForCausalLM(nn.Module):
             if unpool
             else 0
         )
+        for layer in self.model.layers:
+            for linear in (layer.self_attn.qkv_proj, layer.self_attn.o_proj):
+                # Online updates through load_weights skip the loader's post-processing (None on the first load).
+                _refresh_fp8_weight(linear)
+                # Called by the weight updater after a direct tensor update.
+                linear._refresh_after_direct_weight_update = functools.partial(
+                    _refresh_fp8_weight, linear
+                )
         verify_dense.warm(torch.device("cuda", torch.cuda.current_device()))
         logger.info(
             "Muse verify dense FP8: qkv rows %s, o rows %s, unpool rows %s %s; %.2f GB of preshuffled unpooler copies",

@@ -182,6 +182,22 @@ def register_gfx950_unquantized_gemm_shapes(
     _gfx950_triton_a16w16_shapes.update(tuple(s) for s in triton_a16w16)
 
 
+def _copy_fp8_weight_in_place(layer: torch.nn.Module, fp8) -> bool:
+    """Write a reload's (FP8 copy, channel scales) into the previous load's row-major copy when shapes and dtypes
+    match, since CUDA graphs captured before the reload read its addresses; False when there is none to reuse."""
+    previous = getattr(layer, "small_m_fp8_weight", None)
+    if fp8 is None or previous is None or len(previous) != 2:
+        return False
+    if any(
+        old.shape != new.shape or old.dtype != new.dtype or not old.is_contiguous()
+        for old, new in zip(previous, fp8)
+    ):
+        return False
+    for old, new in zip(previous, fp8):
+        old.copy_(new)
+    return True
+
+
 def _prefer_triton_a16w16(x: torch.Tensor, weight: torch.Tensor) -> bool:
     """Return whether the Triton BF16 path supports this decode shape."""
     if x.dim() != 2 or weight.dim() != 2:
@@ -1166,7 +1182,7 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             and tuple(layer.weight.shape) in _gfx950_rowmajor_weight_shapes
         )
         # FP8 copy (+ per-channel scales) beside the BF16 weight; remade on every weight load.
-        layer.small_m_fp8_weight = (
+        fp8 = (
             quantize_fp8w_weight(layer.weight.data)
             if _is_gfx95
             and envs.SGLANG_ROCM_MUSE_DENSE_FP8.get()
@@ -1174,6 +1190,8 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             and tuple(layer.weight.shape) in _gfx950_fp8w_weight_shapes
             else None
         )
+        if not _copy_fp8_weight_in_place(layer, fp8):
+            layer.small_m_fp8_weight = fp8
 
     def apply(
         self,

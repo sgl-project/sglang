@@ -23,7 +23,12 @@ import functools
 import torch
 import triton
 import triton.language as tl
-from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
+
+try:
+    from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
+except ImportError:
+    # Lets installs without aiter (CPU tests) import this module; the kernels below still need aiter.
+    _mxfp4_quant_op = None
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.bf16_splitk_gemm import bf16_splitk_gemm_partials

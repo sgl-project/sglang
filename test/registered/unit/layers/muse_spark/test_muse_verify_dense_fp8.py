@@ -3,12 +3,14 @@
 With the switch, target-verify QKV / O / unpooler calls at each projection's rows run fp8w_verify_dense_gemm; other
 rows, modes and the switch off keep their routes, O's reductions are unchanged (also with the fused QKV cache and the
 verify reduce-norm-gate deferral on), the unpooler gets the verify flag only in target verify without sequence
-parallelism, the unpooler folded into the FFN boundary routes as the unpooler does, a weight reload rewrites the
-unpooler's preshuffled copy in place, the load step refuses LoRA on the routed projections, and an aiter that cannot
-parse the unpooler's launch names leaves the unpooler on its route.
+parallelism, the unpooler folded into the FFN boundary routes as the unpooler does, the O projection keeps its FP8
+copy whenever either switch that reads it is on, a weight reload or a direct tensor update rewrites the FP8 copies the
+verify GEMMs read in place, the load step refuses LoRA on the routed projections (unless LoRA is disabled), and an
+aiter that cannot parse the unpooler's launch names leaves the unpooler on its route.
 """
 
 import contextlib
+import itertools
 import sys
 import types
 import unittest
@@ -22,6 +24,11 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=25, stage="base-a", runner_config="cpu")
 
 F8 = torch.float8_e4m3fn
+
+
+def _raw(t: torch.Tensor) -> torch.Tensor:
+    """The bytes of ``t`` (bitwise comparison, also for FP8)."""
+    return t.contiguous().view(torch.uint8)
 
 
 # The real __init__ builds the TP4 layer (process groups, attention backend, weights) and needs GPUs.
@@ -482,6 +489,9 @@ class TestMuseVerifyDenseFp8UnpoolCopy(CustomTestCase):
     graphs captured before the reload keep reading these addresses)."""
 
     def test_copy_shape_gate_and_in_place_reload(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _model_load_weights_direct,
+        )
         from sglang.srt.rocm_muse_spark import model
 
         shuffle = types.ModuleType("aiter.ops.shuffle")
@@ -505,22 +515,91 @@ class TestMuseVerifyDenseFp8UnpoolCopy(CustomTestCase):
                 linear.weight.mul_(2)
             # a reload allocates nothing
             self.assertEqual(model._prepare_verify_dense_unpool(linear), 0)
+            self.assertIs(linear.verify_dense_weight[0], wsh)
+            self.assertIs(linear.verify_dense_weight[1], ws)
+            torch.testing.assert_close(ws, 2 * first)
+            # a direct tensor update (no post_load_weights) leaves the copy equal to a fresh load's, in place
+            holder = torch.nn.Module()
+            holder.unpool = linear
+            new = torch.randn(8192, 4096, dtype=torch.bfloat16)
+            _model_load_weights_direct(holder, [("unpool.weight", new)])
+            fresh = torch.nn.Linear(4096, 8192, bias=False, dtype=torch.bfloat16)
+            fresh.verify_dense_weight = None
+            with torch.no_grad():
+                fresh.weight.copy_(new)
+            model._prepare_verify_dense_unpool(fresh)
         self.assertIs(linear.verify_dense_weight[0], wsh)
         self.assertIs(linear.verify_dense_weight[1], ws)
-        torch.testing.assert_close(ws, 2 * first)
+        for copy, expected in zip(
+            linear.verify_dense_weight, fresh.verify_dense_weight
+        ):
+            self.assertTrue(torch.equal(_raw(copy), _raw(expected)))
+
+
+class TestMuseDenseFp8WeightCopies(CustomTestCase):
+    """Which linear layers keep an FP8 copy under each switch, and a reload rewriting a copy in place."""
+
+    def test_o_copy_whenever_prefill_or_verify_reads_it(self):
+        from sglang.kernels.ops.gemm import fp8w_verify_dense_gemm as dense
+        from sglang.srt.rocm_muse_spark import model
+
+        rows = torch.empty(56, dense.O_SHAPE[1], dtype=torch.bfloat16, device="meta")
+        o_copy = (
+            torch.empty(dense.O_SHAPE, dtype=F8, device="meta"),
+            torch.empty(dense.O_SHAPE[0], dtype=torch.float32, device="meta"),
+        )
+        for prefill, verify in itertools.product((False, True), repeat=2):
+            with self.subTest(prefill=prefill, verify=verify):
+                shapes = model._dense_fp8_weight_shapes(prefill=prefill, verify=verify)
+                self.assertIn(dense.QKV_SHAPE, shapes)
+                copy = o_copy if dense.O_SHAPE in shapes else None
+                # the verify O GEMM can serve 56 rows exactly when the TP4 O copy is made
+                self.assertEqual(dense.o_applies(rows, copy), prefill or verify)
+
+    def test_reload_writes_the_fp8_copy_in_place(self):
+        """A reload's post-processing writes the new (codes, scales) into the previous load's row-major buffers, so
+        CUDA graphs captured before it read the new values; any other previous copy is replaced."""
+        from sglang.kernels.ops.gemm.fp8w_small_m_gemm import quantize_weight
+        from sglang.srt.layers.quantization import unquant
+
+        weight = torch.randn(64, 32, dtype=torch.bfloat16)
+        layer = torch.nn.Module()
+        layer.small_m_fp8_weight = before = quantize_weight(weight)
+        new = quantize_weight(2 * weight + 1)
+        self.assertTrue(unquant._copy_fp8_weight_in_place(layer, new))
+        self.assertIs(layer.small_m_fp8_weight, before)
+        for copy, expected in zip(before, new):
+            self.assertTrue(torch.equal(_raw(copy), _raw(expected)))
+        replaced = {
+            "first_load": (torch.nn.Module(), new),
+            "no_copy_now": (layer, None),
+            "preshuffled": (_with_copy((*before, {})), new),
+            "other_shape": (_with_copy(quantize_weight(weight[:32])), new),
+        }
+        for label, (target, fp8) in replaced.items():
+            with self.subTest(replaced=label):
+                self.assertFalse(unquant._copy_fp8_weight_in_place(target, fp8))
+
+
+def _with_copy(fp8):
+    layer = torch.nn.Module()
+    layer.small_m_fp8_weight = fp8
+    return layer
 
 
 class TestMuseVerifyDenseFp8LoadStep(CustomTestCase):
     """The load step refuses deterministic inference and LoRA on the routed projections, keeps the unpooler copies at
     TP4 only, and loads with the unpooler on its route when aiter cannot run the tuned launches."""
 
-    def _run(self, *, deterministic=False, tp_size=4, flydsl=True, lora=None):
+    def _run(
+        self, *, deterministic=False, tp_size=4, flydsl=True, lora=None, layers=()
+    ):
         """(unpooler copies, warm calls); ``flydsl=None`` asks the installed (or patched) aiter."""
         from sglang.kernels.ops.gemm import fp8w_verify_dense_gemm as dense
         from sglang.srt.rocm_muse_spark import model
 
         lm = _bare(model.MuseSparkTextForCausalLM)
-        lm.model = types.SimpleNamespace(layers=[])
+        lm.model = types.SimpleNamespace(layers=layers)
         moe_layers = [
             types.SimpleNamespace(post_expert_proj=object()) for _ in range(3)
         ]
@@ -583,6 +662,8 @@ class TestMuseVerifyDenseFp8LoadStep(CustomTestCase):
         }
         allowed = {
             "lora_off": lora(None, enable=False),
+            # --enable-lora false wins over --lora-paths (the paths are ignored)
+            "lora_disabled_with_paths": lora(None, enable=False, paths=["adapter=/a"]),
             "other_modules": lora({"gate_up_proj", "down_proj"}),
         }
         for label, cfg in refused.items():
@@ -592,6 +673,47 @@ class TestMuseVerifyDenseFp8LoadStep(CustomTestCase):
         for label, cfg in allowed.items():
             with self.subTest(allowed=label):
                 self.assertEqual(self._run(lora=cfg), (3, 1))
+
+    def test_online_updates_refresh_qkv_and_o_copies(self):
+        """After an online update that skips the loader's post-processing (through load_weights, which runs the load
+        step, or a direct tensor update, which runs only the refresh hooks), the FP8 copies the verify QKV / O GEMMs
+        read equal a fresh quantization of the new weights, in the buffers they had (graphs hold them)."""
+        from sglang.kernels.ops.gemm.fp8w_small_m_gemm import quantize_weight
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _model_load_weights_direct,
+        )
+
+        attn = torch.nn.Module()
+        attn.qkv_proj = torch.nn.Linear(64, 96, bias=False, dtype=torch.bfloat16)
+        attn.o_proj = torch.nn.Linear(32, 64, bias=False, dtype=torch.bfloat16)
+        projs = (attn.qkv_proj, attn.o_proj)
+        for linear in projs:
+            linear.small_m_fp8_weight = quantize_weight(linear.weight.data)
+        layer = torch.nn.Module()
+        layer.self_attn = attn
+        layers = torch.nn.ModuleList([layer])
+        buffers = [linear.small_m_fp8_weight for linear in projs]
+
+        def load_weights():
+            with torch.no_grad():
+                for p in layers.parameters():
+                    p.copy_(torch.randn_like(p))
+            self._run(layers=layers)
+
+        def direct():
+            _model_load_weights_direct(
+                layers,
+                [(name, torch.randn_like(p)) for name, p in layers.named_parameters()],
+            )
+
+        self._run(layers=layers)
+        for route, update in (("load_weights", load_weights), ("direct", direct)):
+            update()
+            for linear, before in zip(projs, buffers):
+                with self.subTest(route=route, shape=tuple(linear.weight.shape)):
+                    self.assertIs(linear.small_m_fp8_weight, before)
+                    for copy, fresh in zip(before, quantize_weight(linear.weight.data)):
+                        self.assertTrue(torch.equal(_raw(copy), _raw(fresh)))
 
     def test_old_aiter_falls_back_at_load(self):
         """An aiter whose FlyDSL kernel-name parser raises, rejects a tuned name or is missing: the load finishes with
