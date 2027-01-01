@@ -1,5 +1,6 @@
 """DeepSeek-V4 and DSpark must restore runtime state without rewriting saved weights."""
 
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -18,13 +19,18 @@ from sglang.srt.arg_groups.engram_config import (
     EngramPlacement,
     EngramReplication,
 )
+from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers import engram
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
 from sglang.srt.layers.engram import EngramEmbedding
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
-from sglang.srt.layers.quantization.fp8_utils import Mxfp8DenseGemmBackend
+from sglang.srt.layers.quantization.fp8_utils import (
+    Fp8GemmRunnerBackend,
+    Mxfp8DenseGemmBackend,
+)
 from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.models import deepseek_v4
 from sglang.srt.models.deepseek_v4 import (
@@ -35,8 +41,14 @@ from sglang.srt.models.deepseek_v4 import (
 from sglang.srt.models.deepseek_v4_dspark import (
     DeepseekV4ForCausalLMDSpark,
 )
-from sglang.srt.runtime_context import get_context, get_exec, get_flags
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_flags,
+    override_platform,
+)
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.aiter import use_aiter_bpreshuffle_gfx95
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -368,6 +380,103 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
             stage._input_layernorm_weight_bf16,
             torch.tensor([1.0, 2.0], dtype=torch.bfloat16),
         )
+
+    def _v4_block128_cache(self):
+        loader = PreshardedModelLoader(LoadConfig())
+        config = SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v4"),
+            quantization="fp8",
+            dtype=torch.bfloat16,
+            is_draft_model=False,
+            model_path=self.enterContext(tempfile.TemporaryDirectory()),
+        )
+        self.enterContext(get_context().override_server_args(model_path="dummy"))
+        self.enterContext(
+            mock.patch.object(
+                loader, "_compute_structural_signature", return_value="same"
+            )
+        )
+        self.enterContext(
+            mock.patch("sglang.srt.layers.dp_attention.get_moe_cp_size", return_value=1)
+        )
+        self.enterContext(
+            get_flags().moe.override(runner_backend=MoeRunnerBackend.TRITON)
+        )
+        return loader, config
+
+    def test_v4_block128_cache_separates_preshuffled_projections(self):
+        """Plain and (16, 16)-shuffled weights have identical meta shapes and dtypes."""
+        loader, config = self._v4_block128_cache()
+
+        def directory(backend):
+            with mock.patch.object(fp8_utils, "FP8_GEMM_RUNNER_BACKEND", backend):
+                return loader._presharded_dir(config)
+
+        with (
+            override_platform(is_gfx95=True),
+            mock.patch.object(fp8_utils, "_use_aiter_ck", True),
+            mock.patch(
+                "sglang.srt.utils.aiter.use_aiter_bpreshuffle_gfx95", return_value=True
+            ) as enabled,
+        ):
+            plain = directory(Fp8GemmRunnerBackend.TRITON)
+            self.assertNotEqual(plain, directory(Fp8GemmRunnerBackend.AITER))
+            enabled.return_value = False
+            self.assertEqual(plain, directory(Fp8GemmRunnerBackend.AITER))
+
+    def test_v4_block128_warm_projection_matches_raw(self):
+        """Reload the same checkpoint with each backend's original projection layout."""
+        n, k = 4096, 1024
+        x = torch.randn(16, k, dtype=torch.bfloat16)
+        weight = torch.randn(n, k).to(torch.float8_e4m3fn)
+        scales = torch.rand(n // 128, k // 128, dtype=torch.float32) + 0.5
+        quant = Fp8Config(
+            is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+        )
+
+        def build(*args):
+            layer = nn.Module()
+            layer.weight = nn.Parameter(torch.empty_like(weight), requires_grad=False)
+            layer.weight_scale_inv = nn.Parameter(
+                torch.zeros_like(scales), requires_grad=False
+            )
+            layer.orig_dtype = torch.bfloat16
+            layer.quant_method = Fp8LinearMethod(quant)
+            return layer
+
+        backends = [Fp8GemmRunnerBackend.TRITON]
+        if use_aiter_bpreshuffle_gfx95():
+            backends.append(Fp8GemmRunnerBackend.AITER)
+        loader, config = self._v4_block128_cache()
+        with (
+            mock.patch.object(loader, "model_quant_config", return_value=quant),
+            mock.patch(
+                "sglang.srt.model_loader.loader._initialize_model", side_effect=build
+            ),
+        ):
+            expected = {}
+            for backend in backends:
+                with mock.patch.object(fp8_utils, "FP8_GEMM_RUNNER_BACKEND", backend):
+                    raw = build()
+                    raw.weight.copy_(weight)
+                    raw.weight_scale_inv.copy_(scales)
+                    raw.quant_method.process_weights_after_loading(raw)
+                    expected[backend] = raw.quant_method.apply(raw, x)
+                    shard = loader._collect_shard_config(config)
+                    path = loader._presharded_dir(config, shard)
+                    loader._ensure_presharded_dir_writable(path)
+                    loader._dump_state_to_disk(raw.state_dict(), {}, path, shard)
+            for backend in backends:
+                with mock.patch.object(fp8_utils, "FP8_GEMM_RUNNER_BACKEND", backend):
+                    warm = loader.load_model(
+                        model_config=config, device_config=DeviceConfig(device="cuda")
+                    )
+                    torch.testing.assert_close(
+                        warm.quant_method.apply(warm, x),
+                        expected[backend],
+                        rtol=0,
+                        atol=0,
+                    )
 
     def test_v41_layout_key_distinguishes_attention_quantization_and_group_slots(self):
         from sglang.kernels.ops.gemm import mxfp8_aiter_gfx95

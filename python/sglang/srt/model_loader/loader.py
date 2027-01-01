@@ -2331,6 +2331,23 @@ class PreshardedModelLoader(DefaultModelLoader):
                 get_exec().moe.init_expert_location
             ),
         }
+        if (
+            model_config.hf_config.model_type == "deepseek_v4"
+            and get_platform().is_gfx95
+        ):
+            from sglang.srt.layers.quantization.fp8_utils import (
+                aiter_w8a8_block_fp8_linear,
+                dispatch_w8a8_block_fp8_linear,
+            )
+            from sglang.srt.utils.aiter import use_aiter_bpreshuffle_gfx95
+
+            # V4 forces CK on gfx950. Its (16, 16) shuffle preserves the shape
+            # and dtype, and auto dispatch can select either AITER or Triton.
+            shard_config["dsv4_block128_bpreshuffle"] = (
+                use_aiter_bpreshuffle_gfx95()
+                and dispatch_w8a8_block_fp8_linear(weight_block_size=[128, 128])
+                is aiter_w8a8_block_fp8_linear
+            )
         if model_config.hf_config.model_type == "deepseek_v41":
             from sglang.srt.layers.quantization.fp8_utils import (
                 get_fp8_gemm_runner_backend,
