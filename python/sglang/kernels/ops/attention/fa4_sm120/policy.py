@@ -28,6 +28,27 @@ def low_hd_verify_split_batch_limit(
     return low_hd_verify_target_ctas(num_sms) // (2 * num_kv_heads * blocks_per_head)
 
 
+def use_direct_uniform_batch(
+    *,
+    batch_size: int,
+    paged_kv: bool,
+    has_cu_seqlens_q: bool,
+    has_seqused_q: bool,
+    total_q: int,
+    max_seqlen_q: int,
+    num_m_blocks: int,
+) -> bool:
+    return (
+        batch_size > 0
+        and paged_kv
+        and has_cu_seqlens_q
+        and not has_seqused_q
+        and 1 <= max_seqlen_q <= LOW_HD_VERIFY_MAX_SEQLEN_Q
+        and total_q == batch_size * max_seqlen_q
+        and num_m_blocks >= 1
+    )
+
+
 def is_low_hd_small_paged_query(
     *,
     head_dim: int,

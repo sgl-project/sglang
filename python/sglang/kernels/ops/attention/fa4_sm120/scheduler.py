@@ -17,13 +17,6 @@ from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
 
 
 class Sm120UniformBatchScheduler:
-    """Map uniform varlen batches without the generic prefix-sum walk.
-
-    SM120 paged decode uses one equally sized query segment per request. Its
-    compile-time dispatch proves that invariant before selecting this scheduler,
-    so each CTA can recover ``(block, head, batch)`` arithmetically.
-    """
-
     @dataclass
     class Params(ParamsBase):
         num_head: Int32

@@ -64,6 +64,7 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -420,6 +421,7 @@ class MuseGlimmerAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        gate = None
         if self.qkvg_proj is not None:
             qkvg, _ = self.qkvg_proj(hidden_states)
             q, k, v, gate = qkvg.split(
@@ -445,15 +447,23 @@ class MuseGlimmerAttention(nn.Module):
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
 
-        attn_out = self.attn(q, k, v, forward_batch)
+        if self.use_output_gate and gate is None:
+            gate, _ = self.output_gate_proj(hidden_states)
 
-        if self.use_output_gate:
-            if self.qkvg_proj is None:
-                gate, _ = self.output_gate_proj(hidden_states)
-            if _is_cuda or _is_cpu:
-                attn_out = fused_sigmoid_mul(attn_out, gate, inplace=True)
-            else:
-                attn_out = torch.sigmoid(gate) * attn_out
+        backend = get_attn_backend()
+        if (
+            gate is not None
+            and backend is not None
+            and backend.resolve(forward_batch.forward_mode).supports_output_gate
+        ):
+            attn_out = self.attn(q, k, v, forward_batch, output_gate=gate)
+        else:
+            attn_out = self.attn(q, k, v, forward_batch)
+            if gate is not None:
+                if _is_cuda or _is_cpu:
+                    attn_out = fused_sigmoid_mul(attn_out, gate, inplace=True)
+                else:
+                    attn_out = torch.sigmoid(gate) * attn_out
 
         out, _ = self.o_proj(attn_out)
         return out
