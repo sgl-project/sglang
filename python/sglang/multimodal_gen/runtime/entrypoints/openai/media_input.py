@@ -96,11 +96,19 @@ async def _save_upload_to_path(
     upload: Union[UploadFile, bytes], target_path: str
 ) -> str:
     if isinstance(upload, UploadFile):
-        content = bytearray()
-        while chunk := await upload.read(64 * 1024):
-            charge_media_bytes(len(chunk))
-            content.extend(chunk)
-        return save_image_bytes_to_path(content, target_path)
+        directory = os.path.dirname(target_path)
+        os.makedirs(directory, exist_ok=True)
+        fd, part_path = tempfile.mkstemp(dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                while chunk := await upload.read(64 * 1024):
+                    charge_media_bytes(len(chunk))
+                    f.write(chunk)
+            os.replace(part_path, target_path)
+        finally:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+        return target_path
     if isinstance(upload, bytes):
         content = upload
     elif isinstance(upload, (bytearray, memoryview)):

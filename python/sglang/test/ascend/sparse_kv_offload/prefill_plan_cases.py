@@ -309,6 +309,23 @@ def test_prepare_forward_kv_plan_capacity_boundaries():
             manager.budget.prefill_workspace_tokens = original
 
 
+def test_fp8_long_context_keeps_resident_table_compact():
+    """A 1M context plus decode headroom grows only the source table."""
+    if not is_npu_arch35():
+        pytest.skip("FP8 sparse KV requires arch35 (A5)")
+    budget = make_budget(
+        request_rows=3,
+        context_len=2**20 + 135,
+        cache_tokens=16000,
+        max_query_width=4,
+        kv_dtype=torch.float8_e4m3fn,
+        kv_bytes_per_token=656,
+        copy_sfa_query_heads=64,
+    )
+    assert budget.adapter_buffers["block_table"].shape == (3, 8194)
+    assert budget.manager_buffers["planner_hbm_block_table"].shape == (3, 125)
+
+
 def test_fp8_prefill_plan_page_table_and_valid_mask():
     if not is_npu_arch35():
         pytest.skip("FP8 prefill plan requires arch35 (A5)")
