@@ -11,6 +11,7 @@ long-lived helper process runs the same ``MultiProcessCollector`` on
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -30,18 +31,45 @@ _LOCK_TIMEOUT_S = 2 * _EXCHANGE_TIMEOUT_S
 # A header announcing more than this is a desynchronized pipe, not a page.
 _MAX_FRAME_BYTES = 256 << 20
 
+
+def _valid_multiprocess_db_files(path: str) -> List[str]:
+    """List ``*.db`` files in ``path`` that contain at least the 4-byte mmap header."""
+    files: List[str] = []
+    try:
+        entries = os.scandir(path)
+    except FileNotFoundError:
+        return files
+    with entries:
+        for entry in entries:
+            if not entry.name.endswith(".db"):
+                continue
+            try:
+                if entry.stat().st_size >= 4:
+                    files.append(entry.path)
+            except FileNotFoundError:
+                continue
+    return files
+
+
 # The helper imports only prometheus_client: importing sglang would pull in torch.
 # Replies go out on a dedicated pipe (fd in argv[1]); the helper's stdout and stderr
 # are the server's, so nothing it prints (even a sitecustomize at interpreter start)
 # can desynchronize the framing.
-_HELPER_SOURCE = """
+_HELPER_SOURCE = (
+    """
 import json, os, struct, sys
+from typing import List
 out = os.fdopen(int(sys.argv[1]), "wb")
 from prometheus_client import CollectorRegistry, multiprocess
 from prometheus_client.exposition import _bake_output
-
+"""
+    + inspect.getsource(_valid_multiprocess_db_files)
+    + """
 registry = CollectorRegistry()
-multiprocess.MultiProcessCollector(registry)
+collector = multiprocess.MultiProcessCollector(registry)
+collector.collect = lambda: collector.merge(
+    _valid_multiprocess_db_files(collector._path), accumulate=True
+)
 inp = sys.stdin.buffer
 while True:
     size = inp.read(4)
@@ -55,6 +83,7 @@ while True:
     out.write(struct.pack("<II", len(meta), len(body)) + meta + body)
     out.flush()
 """
+)
 
 Rendered = Tuple[str, List[Tuple[str, str]], bytes]
 

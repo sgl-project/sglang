@@ -408,6 +408,57 @@ class TestPrometheusExposition(CustomTestCase):
             with self.assertRaises(ValueError):
                 PrometheusExpositionProcess()
 
+    def test_ignores_empty_and_truncated_header_worker_files(self):
+        # A worker killed or scraped before writing the 4-byte mmap header leaves
+        # a 0..3-byte *.db file that causes upstream MultiProcessCollector to raise
+        # ValueError / struct.error on every scrape.
+        empty_db = os.path.join(self.dir, "counter_1234.db")
+        short_db = os.path.join(self.dir, "gauge_liveall_5678.db")
+        non_db = os.path.join(self.dir, "notes.txt")
+        with open(empty_db, "wb") as f:
+            f.write(b"")
+        with open(short_db, "wb") as f:
+            f.write(b"\x00\x00\x00")
+        with open(non_db, "wb") as f:
+            f.write(b"not-a-db")
+
+        valid_files = prometheus_exposition._valid_multiprocess_db_files(self.dir)
+        self.assertNotIn(empty_db, valid_files)
+        self.assertNotIn(short_db, valid_files)
+        self.assertNotIn(non_db, valid_files)
+        self.assertGreaterEqual(len(valid_files), 1)
+        self.assertEqual(
+            prometheus_exposition._valid_multiprocess_db_files(
+                os.path.join(self.dir, "missing")
+            ),
+            [],
+        )
+        vanished_entry = mock.MagicMock()
+        vanished_entry.name = "gauge_live_9999.db"
+        vanished_entry.stat.side_effect = FileNotFoundError
+        scandir_cm = mock.MagicMock()
+        scandir_cm.__enter__.return_value = [vanished_entry]
+        with mock.patch("os.scandir", return_value=scandir_cm):
+            self.assertEqual(
+                prometheus_exposition._valid_multiprocess_db_files(self.dir), []
+            )
+
+        app = FastAPI()
+        renderer = add_prometheus_middleware(app)
+        with TestClient(app) as client:
+            first = client.get("/metrics")
+            helper_pid = renderer._helper.proc.pid
+            second = client.get("/metrics")
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(second.status_code, 200)
+            self.assertEqual(renderer._helper.proc.pid, helper_pid)
+            self.assertIn(
+                'sglang:demo_requests_total{model="m",phase="decode"} 7.0',
+                first.text,
+            )
+            self.assertIn('sglang:demo_running{model="m"} 4.0', first.text)
+            client.portal.call(renderer.aclose)
+
 
 if __name__ == "__main__":
     unittest.main()
