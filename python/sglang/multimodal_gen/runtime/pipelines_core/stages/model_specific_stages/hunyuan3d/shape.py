@@ -16,6 +16,7 @@ import torch
 from sglang.multimodal_gen.configs.pipeline_configs.hunyuan3d import (
     Hunyuan3D2PipelineConfig,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.geometry.mesh import export_to_trimesh
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
@@ -383,8 +384,7 @@ class Hunyuan3DShapeDenoisingStage(DenoisingStage):
         timestep_expanded = timestep.expand(latent_input.shape[0]).to(latents.dtype)
 
         use_sm100_fast = (
-            batch.sampling_params.quality in ("lossless", "high")
-            and latent_input.is_cuda
+            quality_allows(batch.sampling_params.quality, "lossless")
             and is_sm100_or_sm103_device(latent_input.device)
             and not is_layerwise_offloaded_module(current_model)
         )
@@ -468,9 +468,8 @@ class Hunyuan3DShapeExportStage(PipelineStage):
 
         latents = batch.latents
         use_sm100_fast = (
-            batch.sampling_params.quality in ("lossless", "high")
+            quality_allows(batch.sampling_params.quality, "lossless")
             and isinstance(latents, torch.Tensor)
-            and latents.is_cuda
             and is_sm100_or_sm103_device(latents.device)
         )
         if self.config.shape_output_type != "latent":

@@ -249,8 +249,8 @@ def test_mc_surface_extractor_tight_bbox_parity(sign: float) -> None:
 def test_hunyuan3d_dit_monolithic_cuda_graph_replay_and_cleanup(
     single_process_model_parallel, monkeypatch
 ) -> None:
-    if torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("SM100+ monolithic DiT graph test")
+    if not is_sm100_or_sm103_device(torch.device("cuda")):
+        pytest.skip("monolithic DiT graph requires SM100 or SM103")
 
     torch.manual_seed(6)
     from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn

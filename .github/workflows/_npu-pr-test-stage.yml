@@ -95,7 +95,6 @@ env:
   # Some runners mount /root/.cache/huggingface read-only, so transformers cannot
   # write the trust-remote-code dynamic modules there and the server fails to start.
   HF_MODULES_CACHE: /tmp/hf_modules
-  NPU_EVALSCOPE_DATASET_DIR: /tmp/evalscope_datasets
   HF_DATASETS_CACHE: /tmp/hf_datasets
   TORCH_EXTENSIONS_DIR: /tmp/torch_extensions
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
@@ -264,7 +263,7 @@ jobs:
           name: ${{ inputs.sgl_router_artifact }}
           path: sgl-router-bin
 
-      - name: Build sgl-router if no artifact, and export its path
+      - name: "Build: sgl-router if no artifact, and export its path"
         if: inputs.sgl_router
         run: bash scripts/ci/utils/prepare_sgl_router.sh
 
@@ -403,7 +402,7 @@ jobs:
       # Second pass for the extra block: tests registered with nightly=True.
       # Runs in the same job/container as the key-path pass, so the extra block
       # costs no additional runner allocation.
-      - name: Run extra tests
+      - name: "Run test: extra tests"
         if: ${{ inputs.run_extra_tests }}
         timeout-minutes: ${{ fromJson(inputs.run_timeout_minutes) }}
         env:

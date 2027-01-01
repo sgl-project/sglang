@@ -8,6 +8,7 @@ from typing import Any, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from msgspec import Struct
 
 from sglang.kernels.ops.diffusion import (
     fused_linear_gelu_tanh,
@@ -26,6 +27,7 @@ from sglang.multimodal_gen.runtime.layers.layernorm import (
     apply_qk_norm,
 )
 from sglang.multimodal_gen.runtime.layers.linear import (
+    ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
@@ -211,6 +213,14 @@ class _FluxModulation(nn.Module):
         )
 
 
+def _has_forward_hooks(*modules: nn.Module) -> bool:
+    return bool(
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or any(m._forward_pre_hooks or m._forward_hooks for m in modules)
+    )
+
+
 def _run_flux_attn(
     local_attn: LocalAttention, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
 ) -> torch.Tensor:
@@ -220,6 +230,7 @@ def _run_flux_attn(
         and q.dtype in (torch.float16, torch.bfloat16)
         and q.shape[-1] == 64
         and get_tp_world_size() == 1
+        and not _has_forward_hooks(local_attn)
     ):
         with torch.nn.attention.sdpa_kernel(
             torch.nn.attention.SDPBackend.CUDNN_ATTENTION
@@ -236,7 +247,9 @@ def _run_flux_mlp(mlp: MLP, x: torch.Tensor) -> torch.Tensor:
         and x.is_cuda
         and x.dtype in (torch.float16, torch.bfloat16)
         and get_tp_world_size() == 1
+        and type(mlp.fc_in) is ColumnParallelLinear
         and mlp.fc_in.quant_config is None
+        and not _has_forward_hooks(mlp, mlp.fc_in, mlp.act)
     ):
         shape = x.shape
         h = fused_linear_gelu_tanh(
@@ -247,8 +260,7 @@ def _run_flux_mlp(mlp: MLP, x: torch.Tensor) -> torch.Tensor:
     return mlp(x)
 
 
-@dataclass
-class _Hunyuan3DDiTGraphEntry:
+class _Hunyuan3DDiTGraphEntry(Struct):
     x_in: torch.Tensor
     t_in: torch.Tensor
     cond_in: torch.Tensor
@@ -650,7 +662,6 @@ class Hunyuan3D2DiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         if (
             not is_hunyuan3d_sm100_fast_path_enabled()
             or self._monolithic_graph_failed
-            or not x.is_cuda
             or not is_sm100_or_sm103_device(x.device)
             or get_tp_world_size() != 1
             or torch.is_grad_enabled()
@@ -659,6 +670,7 @@ class Hunyuan3D2DiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         ):
             return None
         key = (
+            x.device,
             tuple(x.shape),
             x.dtype,
             tuple(t.shape),
@@ -669,6 +681,11 @@ class Hunyuan3D2DiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         entry = self._monolithic_graphs.get(key)
         if entry is None:
+            if _has_forward_hooks(*self.modules()):
+                return None
+            # Keep one shape per model so varying inputs do not retain graph pools.
+            if self._monolithic_graphs:
+                self.release_cuda_graphs("input shape or device changed")
             with torch.inference_mode(False), torch.no_grad():
                 entry = _Hunyuan3DDiTGraphEntry(
                     x_in=torch.empty(x.shape, device=x.device, dtype=x.dtype),
@@ -721,7 +738,7 @@ class Hunyuan3D2DiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 entry.graph = graph
             entry.graph.replay()
             return entry.out
-        except Exception as exc:
+        except RuntimeError as exc:
             self._monolithic_graph_failed = True
             self.release_cuda_graphs("capture failed")
             logger.warning("Disabling Hunyuan3D DiT monolithic CUDA graph: %s", exc)
