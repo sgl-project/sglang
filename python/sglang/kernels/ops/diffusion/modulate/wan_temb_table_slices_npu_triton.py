@@ -40,7 +40,7 @@ def _has_npu_triton_backend() -> bool:
         target = triton.runtime.driver.active.get_current_target()
     except Exception:
         return False
-    return getattr(target, "backend", None) == "npu"
+    return target.backend == "npu"
 
 
 @functools.lru_cache(maxsize=8)
