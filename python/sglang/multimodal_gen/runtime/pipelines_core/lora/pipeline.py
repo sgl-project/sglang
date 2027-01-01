@@ -10,6 +10,7 @@ from typing import Any, ClassVar
 import msgspec
 import torch
 import torch.distributed as dist
+from safetensors import safe_open
 from safetensors.torch import load_file
 from torch.distributed.tensor import DTensor
 
@@ -123,6 +124,16 @@ def _same_tensor_view(
         installed_data.stride() == expected_data.stride()
         and installed_data.data_ptr() == expected_data.data_ptr()
     )
+
+
+def _read_adapter_metadata(path: str) -> dict[str, str]:
+    """Short safetensors metadata entries (e.g. IC-LoRA `reference_downscale_factor`)."""
+    try:
+        with safe_open(path, framework="pt") as f:
+            metadata = f.metadata() or {}
+    except Exception:
+        return {}
+    return {k: v for k, v in metadata.items() if len(v) <= 256}  # drops license text
 
 
 def merge_rounding_loss(lora_layers: dict) -> float | None:
@@ -389,6 +400,9 @@ class LoRAPipeline(ComposedPipelineBase):
     lora_initialized: bool
     # Track merge status per module: {"transformer": True, "transformer_2": False}
     is_lora_merged: dict[str, bool]
+    # nickname -> short safetensors metadata (e.g. IC-LoRA reference_downscale_factor);
+    # replaced, never mutated in place, so the class default stays empty
+    loaded_adapter_metadata: dict[str, dict[str, str]] = {}
     # Valid target values for set_lora (class constant, immutable)
     VALID_TARGETS: list[str] = ["all", "transformer", "transformer_2", "critic"]
     # False for pipelines that switch adapters between their own stages.
@@ -396,6 +410,8 @@ class LoRAPipeline(ComposedPipelineBase):
     # Adapters the layers carry for the current batch; None is the server's own.
     _request_lora: tuple[LoRAAdapterRequest, ...] | None = None
     _request_nicknames: tuple[str, ...] = ()
+    # module -> the request adapters' nicknames; replaced, never mutated in place
+    _request_module_nicknames: dict[str, tuple[str, ...]] = {}
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -1337,6 +1353,10 @@ class LoRAPipeline(ComposedPipelineBase):
             new_adapter = transformer.prepare_lora_adapter(new_adapter)
         self.lora_adapters[lora_nickname] = new_adapter
 
+        self.loaded_adapter_metadata = {
+            **self.loaded_adapter_metadata,
+            lora_nickname: _read_adapter_metadata(lora_local_path),
+        }
         self.loaded_adapter_paths[lora_nickname] = lora_path
         self.loaded_adapter_files[lora_nickname] = lora_local_path
         self.loaded_adapter_configs[lora_nickname] = adapter_config
@@ -1395,6 +1415,19 @@ class LoRAPipeline(ComposedPipelineBase):
                 target,
                 ", ".join(unmatched[:8]),
             )
+
+    def get_active_adapter_metadata(
+        self, module_name: str = "transformer"
+    ) -> list[dict[str, str]]:
+        """Short safetensors metadata of each adapter active on `module_name`, in order.
+
+        Returns copies, so callers can modify them without touching the cache.
+        """
+        if self._request_lora is not None:
+            nicknames = self._request_module_nicknames.get(module_name, ())
+        else:
+            nicknames, _ = self.cur_adapter_config.get(module_name, ([], []))
+        return [dict(self.loaded_adapter_metadata.get(n, {})) for n in nicknames]
 
     def _invalidate_lora_conditioning(self):
         # LoRA targets DiTs; unrelated text and VAE weights remain unchanged
@@ -2077,6 +2110,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 for layer in layers.values()
             ]
         self._request_lora = _REQUEST_LORA_UNKNOWN
+        self._request_module_nicknames = {}
         set_request_lora_graph_key(_REQUEST_LORA_UNKNOWN)
         if plan is None:
             self._switch_lora_layers(self._restore_server_lora_state)
@@ -2086,6 +2120,9 @@ class LoRAPipeline(ComposedPipelineBase):
             self._request_nicknames = tuple(
                 {n: None for _, _, names, _, _ in plan for n in names}
             )
+            self._request_module_nicknames = {
+                module_name: tuple(names) for module_name, _, names, _, _ in plan
+            }
         self._request_lora = adapters
         set_request_lora_graph_key(adapters)
 
@@ -2297,6 +2334,11 @@ class LoRAPipeline(ComposedPipelineBase):
             self.loaded_adapter_alphas,
         ):
             cache.pop(nickname, None)
+        self.loaded_adapter_metadata = {
+            name: metadata
+            for name, metadata in self.loaded_adapter_metadata.items()
+            if name != nickname
+        }
         self._request_registry.forget(nickname)
 
     def get_lora_status(self) -> dict[str, Any]:
