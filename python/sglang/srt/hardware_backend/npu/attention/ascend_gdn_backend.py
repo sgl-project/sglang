@@ -1,4 +1,4 @@
-from typing import Optional, Tuple, Union
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 from sgl_kernel_npu.operators.attention.gdn import (
@@ -22,6 +22,30 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.attention.mamba.mamba import LoaderFunction
+
+
+@torch.inference_mode()
+def refresh_cached_conv_weights(layer: RadixLinearAttention) -> None:
+    # The first convolution creates this copy. Captured graphs keep its address.
+    cached = getattr(layer, "_conv_weights_t", None)
+    if cached is not None:
+        cached.copy_(layer.conv_weights.transpose(0, 1))
+
+
+def wrap_conv_loader(
+    gdn: torch.nn.Module, original_conv_loader: "LoaderFunction"
+) -> "LoaderFunction":
+    """Refresh the cached transpose after the loader writes this rank's weights."""
+
+    def wrapped_conv_loader(param, loaded_weight):
+        original_conv_loader(param, loaded_weight)
+        # Read gdn.attn here because subclasses like Clover may replace .attn.
+        refresh_cached_conv_weights(gdn.attn)
+
+    return wrapped_conv_loader
 
 
 class AscendGDNAttnBackend(AscendMambaAttnBackendBase):

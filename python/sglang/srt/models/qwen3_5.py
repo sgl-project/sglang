@@ -509,6 +509,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
         )
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend
+
+            conv_weight = self.conv1d.weight
+            self._override_weight_loader(
+                conv_weight,
+                ascend_gdn_backend.wrap_conv_loader(self, conv_weight.weight_loader),
+            )
 
         self.norm = RMSNormGated(
             self.head_v_dim,
@@ -555,6 +563,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     and all(d % 256 == 0 for d in proj.weight.shape)
                 ):
                     proj.quant_method = AiterMxfp4OnlineLinearMethod()
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        # Direct updates bypass the parameter's weight loader.
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend
+
+            ascend_gdn_backend.refresh_cached_conv_weights(self.attn)
 
     @staticmethod
     def _override_weight_loader(param, loader):
