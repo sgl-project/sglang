@@ -25,6 +25,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import AutoencoderKLWan
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -145,6 +146,7 @@ class TileEncodeGraphs:
 
 # Graphs of the video encoder kept per codec, and the free memory a capture needs.
 _ENCODE_GRAPHS = 4
+_FAST_ENCODE_GRAPHS = 16
 _ENCODE_GRAPH_MIN_FREE = 16 << 30
 
 
@@ -203,22 +205,29 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         if unused:
             raise ValueError(f"Unused Vidu S3 VAE weights: {sorted(unused)}")
         self.tile_graphs = TileEncodeGraphs()
+        self.fast_encoder = self._channels_last_model(self.encoder)
         self.fast_decoder = self._channels_last_decoder(self.decoder)
         self._encode_graphs = OrderedDict()
         self._encode_shapes = set()
         self._encode_graphs_failed = False
+        self._fast_encode_graphs = OrderedDict()
+        self._fast_encode_shapes = set()
+        self._fast_encode_pool = None
+        self._fast_encode_weights = None
+        self._fast_encode_graphs_failed = False
 
     @staticmethod
-    def _channels_last_decoder(decoder):
-        """A copy of the decoder for quality levels above "exact".
+    def _channels_last_model(model):
+        """A channels_last_3d + Wan fast-path copy for quality levels above "exact".
 
-        Its Conv3d weights are channels_last_3d, so cuDNN runs the same NDHWC
-        kernels without transposing every input and output, and the Wan
-        decoder's layout-preserving fast paths stay on. The math is unchanged
-        but rounding order differs (about 68 dB PSNR on the Editing example),
-        so quality="exact" keeps the original decoder.
+        Installs platform Wan VAE fusions (RMSNorm+SiLU and channels_last
+        upsamples) and converts Conv3d weights to channels_last_3d so cuDNN
+        runs NDHWC kernels without per-layer transposes. The math is unchanged
+        but rounding order differs (>60 dB PSNR), so quality="exact" keeps the
+        unmodified original encoder/decoder bit-for-bit.
         """
-        fast = copy.deepcopy(decoder)
+        fast = copy.deepcopy(model)
+        fast = current_platform.optimize_vae(fast)
         gate = VaeFastPathGate()
         gate.enabled = True
         for module in fast.modules():
@@ -228,6 +237,10 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
                 )
             module._sgl_gate = gate
         return fast
+
+    @classmethod
+    def _channels_last_decoder(cls, decoder):
+        return cls._channels_last_model(decoder)
 
     def reset_decode_state(self):
         self.decoder.reset_causal_decode_state()
@@ -316,6 +329,135 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             [self._encode_tile(tile) for tile in tiles], pixels.size(-1)
         )
 
+    def _fast_encode_batch_uncached(self, pixels):
+        posterior = type(self.fast_encoder).encode.__wrapped__(
+            self.fast_encoder, pixels
+        )
+        return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
+
+    def _fast_encode_graphs_usable(self) -> bool:
+        if (
+            self._fast_encode_graphs_failed
+            or self.layerwise_offload_managers
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        tensors = [
+            *self.fast_encoder.parameters(),
+            self.encoder_mean,
+            self.encoder_inv_std,
+        ]
+        if not all(t.is_cuda for t in tensors):
+            return False
+        weights = tuple(t.data_ptr() for t in tensors)
+        if weights != self._fast_encode_weights:
+            self._fast_encode_graphs.clear()
+            self._fast_encode_shapes.clear()
+            self._fast_encode_pool = None
+            self._fast_encode_weights = weights
+        return True
+
+    def _capture_fast_encode_batch(self, pixels):
+        static = pixels.contiguous(memory_format=torch.channels_last_3d).clone()
+        stream = torch.cuda.Stream(pixels.device)
+        stream.wait_stream(torch.cuda.current_stream(pixels.device))
+        with torch.cuda.stream(stream):
+            self._fast_encode_batch_uncached(static)
+        torch.cuda.current_stream(pixels.device).wait_stream(stream)
+        if self._fast_encode_pool is None:
+            self._fast_encode_pool = torch.cuda.graph_pool_handle()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self._fast_encode_pool, stream=stream):
+            out = self._fast_encode_batch_uncached(static)
+        return graph, static, out
+
+    def _encode_fast_tiles_chunk(self, chunk: list[torch.Tensor]) -> torch.Tensor:
+        sample = chunk[0]
+        batch = len(chunk)
+        frames = sample.size(2)
+        if sample.is_cuda and frames > 1 and self._fast_encode_graphs_usable():
+            key = (
+                batch,
+                sample.size(1),
+                frames,
+                sample.size(3),
+                sample.size(4),
+                sample.dtype,
+                sample.device,
+            )
+            entry = self._fast_encode_graphs.get(key)
+            if entry is None:
+                if key not in self._fast_encode_shapes:
+                    self._fast_encode_shapes.add(key)
+                elif (
+                    torch.cuda.mem_get_info(sample.device)[0] >= _ENCODE_GRAPH_MIN_FREE
+                ):
+                    inp = (
+                        sample.contiguous(memory_format=torch.channels_last_3d)
+                        if batch == 1
+                        else torch.cat(chunk, dim=0).contiguous(
+                            memory_format=torch.channels_last_3d
+                        )
+                    )
+                    try:
+                        entry = self._capture_fast_encode_batch(inp)
+                    except RuntimeError as exc:
+                        logger.warning(
+                            "Vidu S3 VAE fast encode graph capture failed: %s", exc
+                        )
+                        self._fast_encode_graphs_failed = True
+                    else:
+                        self._fast_encode_graphs[key] = entry
+                        while len(self._fast_encode_graphs) > _FAST_ENCODE_GRAPHS:
+                            self._fast_encode_graphs.popitem(last=False)
+            if entry is not None:
+                self._fast_encode_graphs.move_to_end(key)
+                graph, static, out = entry
+                for j, tile in enumerate(chunk):
+                    static[j : j + 1].copy_(tile)
+                graph.replay()
+                return out.clone()
+        inp = (
+            sample.contiguous(memory_format=torch.channels_last_3d)
+            if batch == 1
+            else torch.cat(chunk, dim=0).contiguous(
+                memory_format=torch.channels_last_3d
+            )
+        )
+        return self._fast_encode_batch_uncached(inp)
+
+    def _encode_tiles_fast_uncached(self, pixels):
+        tiles = [
+            pixels[..., y : y + 256, x : x + 256]
+            for y in range(0, pixels.size(-2), 192)
+            for x in range(0, pixels.size(-1), 192)
+        ]
+        frames = pixels.size(2)
+        # Keep stacked tile inputs under ~600 MB while saturating GPU SMs.
+        max_batch = 24 if frames == 1 else max(1, min(6, 1500 // max(1, frames)))
+        groups: dict[tuple[int, int], list[tuple[int, torch.Tensor]]] = {}
+        for idx, tile in enumerate(tiles):
+            groups.setdefault((tile.size(-2), tile.size(-1)), []).append((idx, tile))
+        outputs: list[torch.Tensor | None] = [None] * len(tiles)
+        for items in groups.values():
+            for off in range(0, len(items), max_batch):
+                chunk = items[off : off + max_batch]
+                z = self._encode_fast_tiles_chunk([tile for _, tile in chunk])
+                for j, (idx, _) in enumerate(chunk):
+                    outputs[idx] = z[j : j + 1]
+        return self._blend_tiles(outputs, pixels.size(-1))
+
+    def _encode_tiles_fast(self, pixels):
+        if pixels.size(2) == 1 and not self.layerwise_offload_managers:
+            return cached_vae_call(
+                self,
+                "encode_tiles_fast",
+                (pixels,),
+                lambda: self._encode_tiles_fast_uncached(pixels),
+            )
+        return self._encode_tiles_fast_uncached(pixels)
+
     @staticmethod
     def _blend_tiles(tiles, width):
         columns = len(range(0, width, 192))
@@ -345,7 +487,7 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             dim=-2,
         )
 
-    def encode(self, pixels, *, image=False):
+    def encode(self, pixels, *, image=False, fast=False):
         rank, size = dist.get_rank(self.group), dist.get_world_size(self.group)
         h, w = pixels.shape[-2:]
         pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
@@ -361,16 +503,34 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         local = pixels[..., slab] if axis == -1 else pixels[..., slab, :]
         missing = (end - left) * 16 - local.size(axis)
         if local.dtype == torch.uint8:
-            local = local.float().div_(127.5).sub_(1)
+            if fast:
+                # Transfer 1-byte uint8 to the encoder device before FP32 scaling.
+                local = (
+                    local.to(self.encoder_mean.device, non_blocking=True)
+                    .float()
+                    .div_(127.5)
+                    .sub_(1)
+                )
+            else:
+                local = local.float().div_(127.5).sub_(1)
         local = local.to(self.encoder_mean)
         if missing:
             local = F.pad(local, (0, missing) if axis == -1 else (0, 0, 0, missing))
+        use_fast = fast and local.is_cuda and not self.layerwise_offload_managers
         if not self.use_tiling or (
             image and local.size(-2) * local.size(-1) <= 1376 * 224
         ):
-            z = self._encode_tile(local)
+            z = (
+                self._encode_fast_tiles_chunk([local])
+                if use_fast
+                else self._encode_tile(local)
+            )
         else:
-            z = self._encode_tiles(local)
+            z = (
+                self._encode_tiles_fast(local)
+                if use_fast
+                else self._encode_tiles(local)
+            )
         z = z.narrow(axis, start - left, width).contiguous()
         if size == 1:
             return z.float()

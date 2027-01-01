@@ -16,7 +16,6 @@ export const config = (() => {
             "--num-gpus 8",
             "--ring-degree 2",
             "--ulysses-degree 4",
-            "--tp-size 1",
             "--enable-torch-compile",
             "--output-path ./outputs",
           ],
@@ -37,10 +36,9 @@ export const config = (() => {
     modelName: "MOVA",
     supportedHardware: ["b200", "h200", "h100", "a100", "xeon"],
     hardware: [
-      { id: "a100", label: "A100", vram: "", vendor: "nvidia" },
+      { id: "a100", label: "A100", vram: "", vendor: "ampere" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {

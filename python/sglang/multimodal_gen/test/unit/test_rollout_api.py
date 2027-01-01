@@ -233,6 +233,22 @@ class TestBuildResponse(unittest.TestCase):
     def _make_metrics(self, duration_s: float = 1.0):
         return types.SimpleNamespace(total_duration_s=duration_s)
 
+    def test_joint_video_audio_output(self):
+        frames = torch.zeros(6, 2, 2, 3, dtype=torch.uint8)
+        wave = torch.randn(2, 32)
+        batch = OutputBatch(
+            output=[(frames.numpy(), wave.numpy())],
+            rollout_trajectory_data=RolloutTrajectoryData(
+                rollout_log_probs=torch.zeros(1, 2)
+            ),
+        )
+        for rollout in (True, False):
+            (response,) = _build_response("av", "prompt", 42, rollout, batch)
+            torch.testing.assert_close(
+                _maybe_deserialize(response.generated_output), [frames, wave]
+            )
+            assert (response.rollout_log_probs is not None) == rollout
+
     def test_minimal_output(self):
         batch = OutputBatch(
             output=torch.randn(1, 3, 1, 64, 64),

@@ -115,6 +115,23 @@ def _run_workers(deterministic, numel=NUMEL, max_size=None):
     f"requires {WORLD_SIZE} GPUs",
 )
 class TestCustomAllreduceExpandableSegments(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        memory = torch.cuda.memory
+        previous = memory._snapshot()["allocator_settings"]
+        if previous["expandable_segments"]:
+            return
+
+        try:
+            memory._set_allocator_settings("expandable_segments:True")
+            if not memory._snapshot()["allocator_settings"]["expandable_segments"]:
+                raise unittest.SkipTest("PyTorch cannot enable expandable segments")
+        finally:
+            # The original config may omit expandable_segments, leaving it enabled.
+            memory._set_allocator_settings("expandable_segments:False")
+            memory._set_allocator_settings(previous["PYTORCH_CUDA_ALLOC_CONF"])
+
     def test_deterministic(self):
         _run_workers(deterministic=True)
 
