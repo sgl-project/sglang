@@ -500,19 +500,18 @@ def test_causal_conv1d_varlen_mixed_input_and_state_dtype():
     torch.testing.assert_close(conv_states, conv_states_ref, rtol=1e-2, atol=5e-2)
 
 
-def test_causal_conv1d_varlen_compiles_once_across_state_row_counts():
-    """A conv-state tensor staged per batch has a different row count on every
-    call; prefill must reuse one compiled kernel rather than compile per count."""
+def test_causal_conv1d_varlen_compiles_once_across_row_and_token_counts():
+    """The conv-state rows and the tokens differ from batch to batch; prefill must
+    reuse one compiled kernel rather than compile per count."""
     device = get_device()
     torch.manual_seed(0)
-    dim, width, seqlen = 64, 4, 2
-    # Token-major activations seen transposed, as the GDN prefill passes them.
-    x = torch.randn(seqlen, dim, device=device, dtype=torch.bfloat16).T
+    dim, width = 64, 4
     weight = torch.randn(dim, width, device=device, dtype=torch.bfloat16)
-    query_start_loc = torch.tensor([0, seqlen], dtype=torch.int32, device=device)
     has_initial_state = torch.ones(1, dtype=torch.bool, device=device)
 
-    def run(num_rows):
+    def run(num_rows, seqlen):
+        # Part of a wider token-major projection, as the GDN prefill passes it.
+        x = torch.randn(seqlen, dim + 8, device=device, dtype=torch.bfloat16)[:, :dim].T
         conv_states = torch.randn(
             num_rows, width - 1, dim, device=device, dtype=torch.bfloat16
         ).transpose(1, 2)
@@ -521,7 +520,7 @@ def test_causal_conv1d_varlen_compiles_once_across_state_row_counts():
             weight,
             bias=None,
             conv_states=conv_states,
-            query_start_loc=query_start_loc,
+            query_start_loc=torch.tensor([0, seqlen], dtype=torch.int32, device=device),
             seq_lens_cpu=[seqlen],
             cache_indices=torch.tensor(
                 [num_rows - 1], dtype=torch.int32, device=device
@@ -537,11 +536,13 @@ def test_causal_conv1d_varlen_compiles_once_across_state_row_counts():
             for caches in _causal_conv1d_fwd_kernel.device_caches.values()
         )
 
-    run(1)
+    run(1, 2)
     compiled = num_compiled()
     # 1 and 16 cross Triton's default ==1 and divisible-by-16 int specializations.
     for num_rows in range(2, 18):
-        run(num_rows)
+        run(num_rows, 2)
+    for seqlen in (1, 16, 17):
+        run(2, seqlen)
     assert num_compiled() == compiled
 
 
@@ -729,6 +730,144 @@ def test_causal_conv1d_update_window_in_request_entry(window_axis_first):
     assert torch.equal(after[dead], before[dead])
 
 
+def _poison_output_alloc(mp, shape, dtype):
+    for name in ("empty", "empty_like"):
+        orig = getattr(torch, name)
+
+        def wrapped(*args, _orig=orig, **kwargs):
+            t = _orig(*args, **kwargs)
+            if tuple(t.shape) == shape and t.dtype == dtype:
+                t.fill_(float("nan"))
+            return t
+
+        mp.setattr(torch, name, wrapped)
+
+
+@pytest.mark.parametrize("tree", [False, True])
+def test_causal_conv1d_update_zeroes_padded_rows(monkeypatch, tree):
+    dev, itype = get_device(), torch.bfloat16
+    torch.manual_seed(0)
+    bs, dim, width, num_slots, seqlen = 4, 320, 4, 8, (4 if tree else 1)
+    slots = torch.tensor(
+        [0, PAD_SLOT_ID, 2, PAD_SLOT_ID], dtype=torch.int32, device=dev
+    )
+    pad = slots == PAD_SLOT_ID
+    real = ~pad
+    unused = torch.ones(num_slots, dtype=torch.bool, device=dev)
+    unused[slots[real].long()] = False
+
+    if tree:
+        x = torch.randn(bs, seqlen, dim, device=dev, dtype=itype).transpose(1, 2)
+        x_ref = x.transpose(1, 2)[real].transpose(1, 2)
+        nt = torch.full((bs, seqlen), PAD_SLOT_ID, dtype=torch.int32, device=dev)
+        nt[:, :-1] = torch.arange(1, seqlen, dtype=torch.int32, device=dev)
+        ns = torch.full_like(nt, PAD_SLOT_ID)
+    else:
+        x = torch.randn(bs, dim, device=dev, dtype=itype)
+        x_ref, nt, ns = x[real], None, None
+
+    w = torch.randn(dim, width, device=dev, dtype=itype)
+    b = torch.randn(dim, device=dev, dtype=itype)
+    st0 = torch.randn(num_slots, dim, width - 1, device=dev, dtype=itype)
+    w_idx = torch.arange(bs, dtype=torch.int32, device=dev)
+    win0 = torch.randn(bs, seqlen, dim, width - 1, device=dev, dtype=itype)
+
+    def run(padded):
+        sel = slice(None) if padded else real
+        st, win = st0.clone(), win0.clone()
+        par = torch.full(
+            (bs if padded else int(real.sum()), seqlen),
+            123,
+            dtype=torch.int32,
+            device=dev,
+        )
+        kw = dict(
+            activation="silu",
+            conv_state_indices=slots[sel],
+            intermediate_conv_window=win,
+            intermediate_state_indices=w_idx[sel],
+            pad_slot_id=PAD_SLOT_ID,
+        )
+        if tree:
+            kw.update(
+                retrieve_next_token=nt[sel],
+                retrieve_next_sibling=ns[sel],
+                retrieve_parent_token=par,
+            )
+        out = causal_conv1d_update(x if padded else x_ref, st, w, b, **kw)
+        return out, st, win, par
+
+    out_r, st_r, win_r, par_r = run(False)
+    with monkeypatch.context() as mp:
+        _poison_output_alloc(mp, (bs, dim, seqlen), itype)
+        out, st, win, par = run(True)
+
+    assert torch.isfinite(out).all() and torch.all(out[pad] == 0)
+    assert torch.equal(out[real], out_r)
+    assert torch.equal(st[unused], st0[unused])
+    assert torch.equal(st[slots[real].long()], st_r[slots[real].long()])
+    assert torch.equal(win[w_idx[pad].long()], win0[w_idx[pad].long()])
+    assert torch.equal(win[w_idx[real].long()], win_r[w_idx[real].long()])
+    if tree:
+        assert torch.all(par[pad] == 0) and torch.equal(par[real], par_r)
+
+
+def test_causal_conv1d_fn_zeroes_padded_rows(monkeypatch):
+    dev, itype = get_device(), torch.bfloat16
+    torch.manual_seed(0)
+    hidden, width, num_slots, seq_lens = 64, 4, 4, [1, 3, 20, 2]
+    dim, total = 3 * hidden, sum(seq_lens)
+    cidx = torch.tensor([PAD_SLOT_ID, 0, PAD_SLOT_ID, 1], dtype=torch.int32, device=dev)
+    off = torch.tensor([0, 1, 4, 24, 26], dtype=torch.int32, device=dev)
+    r_off = torch.tensor([0, 3, 5], dtype=torch.int32, device=dev)
+    tids = torch.arange(total, device=dev)
+    pad_t = (tids < 1) | ((tids >= 4) & (tids < 24))
+    real_t, real_r = ~pad_t, cidx != PAD_SLOT_ID
+    r_slots = cidx[real_r].long()
+    unused = torch.ones(num_slots, dtype=torch.bool, device=dev)
+    unused[r_slots] = False
+
+    x = torch.randn(total, dim, device=dev, dtype=itype).T
+    w = torch.randn(dim, width, device=dev, dtype=itype)
+    b = torch.randn(dim, device=dev, dtype=itype)
+    st0 = torch.randn(num_slots, dim, width - 1, device=dev, dtype=itype)
+    h_init = torch.tensor([True, False, True, True], device=dev, dtype=torch.bool)
+
+    for split in (0, hidden):
+        kw = dict(activation="silu", pad_slot_id=PAD_SLOT_ID, output_split_size=split)
+        st_r, st = st0.clone(), st0.clone()
+        out_r = causal_conv1d_fn(
+            x[:, real_t],
+            w,
+            b,
+            st_r,
+            r_off,
+            [3, 2],
+            cache_indices=cidx[real_r],
+            has_initial_state=h_init[real_r],
+            **kw,
+        )
+        shape = (dim // split, total, split) if split else (dim, total)
+        with monkeypatch.context() as mp:
+            _poison_output_alloc(mp, shape, itype)
+            out = causal_conv1d_fn(
+                x,
+                w,
+                b,
+                st,
+                off,
+                seq_lens,
+                cache_indices=cidx,
+                has_initial_state=h_init,
+                **kw,
+            )
+        assert torch.isfinite(out).all()
+        assert torch.all((out[:, pad_t, :] if split else out[:, pad_t]) == 0)
+        assert torch.equal(out[:, real_t, :] if split else out[:, real_t], out_r)
+        assert torch.equal(st[unused], st0[unused])
+        assert torch.equal(st[r_slots], st_r[r_slots])
+
+
 def test_causal_conv1d_oot_dispatch(monkeypatch):
     from sglang.kernels import fused_op
 
@@ -788,6 +927,37 @@ def test_causal_conv1d_flydsl_dispatch(monkeypatch):
     monkeypatch.setattr(_CAUSAL_CONV1D_OP, "_forward_method", None)
     assert conv() is triton_out
     assert _CAUSAL_CONV1D_OP._forward_method == _CAUSAL_CONV1D_OP.forward_triton
+
+
+def test_causal_conv1d_flydsl_off_in_batch_invariant_mode(monkeypatch):
+    """The FlyDSL switch depends on the batch's total size, so in batch-invariant mode
+    a prefill that would take FlyDSL stays on Triton."""
+    from sglang.kernels import fused_op
+
+    flydsl_out, triton_out = torch.empty(1), torch.empty(2)
+    monkeypatch.setattr(fused_op, "_oot_dispatch_key", lambda: None)
+    monkeypatch.setattr(fused_op, "_platform", lambda: PlatformInfo(device_type="hip"))
+    monkeypatch.setattr(fused_op, "_forced_backend", None)
+    monkeypatch.setattr(
+        causal_conv1d_triton,
+        "_flydsl_causal_conv1d",
+        lambda: Mock(return_value=flydsl_out),
+    )
+    monkeypatch.setattr(
+        causal_conv1d_triton, "_causal_conv1d_fn_triton", Mock(return_value=triton_out)
+    )
+    monkeypatch.setattr(_CAUSAL_CONV1D_OP, "_forward_method", None)
+    state = torch.zeros(1, 4, 3)
+    x = torch.empty(1024, 4096, dtype=torch.bfloat16).T
+
+    def conv():
+        return causal_conv1d_fn(x, state, None, state, state, [1])
+
+    assert conv() is flydsl_out
+    monkeypatch.setattr(
+        causal_conv1d_triton, "is_batch_invariant_mode_enabled", lambda: True
+    )
+    assert conv() is triton_out
 
 
 @pytest.mark.parametrize("seq_lens", [[1024], [5, 300, 1, 64, 2048]])

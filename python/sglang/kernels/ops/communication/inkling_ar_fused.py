@@ -175,9 +175,12 @@ def inkling_ar_sconv_norm_verify(
     use_residual: bool = True,
     enable_pdl: bool = True,
     shared: torch.Tensor | None = None,
+    inter_rows: torch.Tensor | None = None,
 ) -> None:
     """Target-verify fused {AR -> causal_conv1d -> save_intermediate_conv_windows
-    -> add+RMSNorm} over ``[B*draft_token_num, D]`` rows.
+    -> add+RMSNorm} over ``[B*draft_token_num, D]`` rows. ``inter_rows``: the
+    ``inter_out`` row (int32 ``[B]``) of each sequence's windows, its batch
+    position when None.
 
     ``cache_indices``/``cache_mask`` are per-SEQUENCE (``[B]``); the working
     conv cache is read-only (the per-position windows go to ``inter_out``,
@@ -219,4 +222,9 @@ def inkling_ar_sconv_norm_verify(
         rank,
         int(enable_pdl),
         sh,
+        (
+            inter_rows.to(torch.int32)
+            if inter_rows is not None
+            else empty_sentinel(in_partial.device, torch.int32)
+        ),
     )

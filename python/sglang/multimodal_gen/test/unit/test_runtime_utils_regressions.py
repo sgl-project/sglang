@@ -1,6 +1,9 @@
 import base64
 import io
+import os
+import threading
 import traceback
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,7 +12,10 @@ import requests
 from PIL import Image, UnidentifiedImageError
 
 from sglang.multimodal_gen.runtime.utils import common, vision
-from sglang.multimodal_gen.runtime.utils.image_io import save_base64_image_to_path
+from sglang.multimodal_gen.runtime.utils.image_io import (
+    save_base64_image_to_path,
+    save_image_bytes_to_path,
+)
 from sglang.srt.multimodal.media_io import get_mm_http_session
 
 # A public literal avoids DNS; the tests mock the HTTP transfer.
@@ -148,6 +154,23 @@ def test_media_type_with_newline_is_rejected(tmp_path):
     assert not any("\n" in p.name for p in tmp_path.rglob("*"))
 
 
+def test_save_base64_image_preserves_budget_error_and_relative_path(
+    tmp_path, monkeypatch
+):
+    """Image uploads must report budget exhaustion and accept bare filenames."""
+    from sglang.srt.multimodal.media_budget import MediaBudgetExceeded, media_budget
+
+    encoded = base64.b64encode(b"1234567890").decode()
+    with media_budget(4):
+        with pytest.raises(MediaBudgetExceeded):
+            save_base64_image_to_path(
+                f"data:image/png;base64,{encoded}", str(tmp_path / "upload")
+            )
+    monkeypatch.chdir(tmp_path)
+    assert save_image_bytes_to_path(b"abc", "upload.png") == "upload.png"
+    assert (tmp_path / "upload.png").read_bytes() == b"abc"
+
+
 def test_bool_env_var_warning_is_deduplicated_per_variable(monkeypatch):
     """Each env var with a bad bool value must be warned about once."""
     monkeypatch.setattr(common, "_warned_bool_env_var_keys", set())
@@ -214,3 +237,42 @@ def test_ffmpeg_budget_applies_to_materialized_frames(tmp_path, monkeypatch):
     monkeypatch.setattr(media_budget, "MAX_DECODED_BYTES", limit - 1)
     with pytest.raises(media_budget.MediaBudgetExceeded):
         next(vision.iter_video_frames(path))
+
+
+def test_ffmpeg_starts_without_running_python_in_the_forked_child(tmp_path):
+    """Starting ffmpeg from a thread must not hang on a lock another thread held at fork.
+
+    A forked child keeps such a lock held forever, so no Python may run in it before exec.
+    """
+    import imageio.v2 as imageio
+    import numpy as np
+
+    path = str(tmp_path / "two_frames.mp4")
+    release_read, release_write = os.pipe()
+    released = threading.Event()
+
+    def wait_like_a_held_lock():
+        if not released.is_set():
+            os.close(release_write)
+            os.read(release_read, 1)
+
+    os.register_at_fork(after_in_child=wait_like_a_held_lock)
+    decoded = Future()
+
+    def write_and_decode():
+        try:
+            imageio.mimwrite(path, np.zeros((2, 16, 16, 3), dtype=np.uint8), fps=5)
+            decoded.set_result(list(vision.iter_video_frames(path)))
+        except BaseException as error:
+            decoded.set_exception(error)
+
+    try:
+        threading.Thread(target=write_and_decode, daemon=True).start()
+        frames = decoded.result(timeout=30)
+    except TimeoutError:
+        pytest.fail("ffmpeg's forked child ran Python before exec")
+    finally:
+        released.set()
+        os.close(release_write)
+        os.close(release_read)
+    assert len(frames) == 2

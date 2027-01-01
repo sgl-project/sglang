@@ -34,7 +34,7 @@ export const config = {
   overlayDims: [
     {
       id: "spec",
-      title: "Speculative Decoding",
+      title: "Speculative",
       default: "none",
       options: [
         { id: "none", label: "Off" },
