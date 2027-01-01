@@ -19,7 +19,6 @@ from typing import Iterable, List, Optional, Set, Tuple
 
 import einops
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import (
     ROPE_INIT_FUNCTIONS,
@@ -39,7 +38,12 @@ from sglang.srt.layers.linear import (
     _resolve_linear_group,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
+from sglang.srt.layers.pooler import (
+    EmbeddingPoolerOutput,
+    Pooler,
+    PoolingType,
+    pool_hidden_states,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     can_run_geglu_fp4_quant_fusion,
@@ -869,10 +873,6 @@ class EmbeddingGemmaModel(Gemma3ForCausalLM):
         self.model = Gemma3TextModel(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
-        # SentenceTransformers applies mean pooling, then its optional Dense
-        # projector modules, then L2 normalization. Keep normalization outside
-        # Pooler so this ordering is preserved.
-        self.pooler = Pooler(pooling_type=PoolingType.MEAN, normalize=False)
         self.projector = self._build_sentence_transformer_projector(config)
         self.capture_aux_hidden_states = False
 
@@ -927,10 +927,12 @@ class EmbeddingGemmaModel(Gemma3ForCausalLM):
         hidden_states = self.model(
             input_ids, positions, forward_batch, input_embeds, **kwargs
         )
-        pooled = self.pooler(hidden_states, forward_batch).embeddings
+        # Dense layers need the full hidden width. Matryoshka dimensions
+        # select a prefix of the projected embedding, per request.
+        pooled = pool_hidden_states(PoolingType.MEAN, hidden_states, forward_batch)
         if self.projector is not None:
             pooled = self.projector(pooled)
-        return EmbeddingPoolerOutput(embeddings=F.normalize(pooled, p=2, dim=-1))
+        return Pooler.postprocess(pooled, forward_batch, normalize=True)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         """Load both native Gemma3 and Sentence Transformers checkpoints.

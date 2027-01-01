@@ -15,6 +15,7 @@ from sglang.srt.layers.pooler import (
     PoolingType,
     score_and_pool,
 )
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -87,6 +88,35 @@ class TestScoreAndPool(CustomTestCase):
         pooled = self.pooler(hidden, fb).embeddings
         expected = self.score_head(pooled)
         torch.testing.assert_close(out.embeddings, expected)
+
+    def test_mixed_dimensions_keep_full_projected_width(self):
+        """An explicit prefix on one row must not truncate a neighboring embedding."""
+        batch = SimpleNamespace(
+            model_config=SimpleNamespace(is_matryoshka=True, hidden_size=3),
+            reqs=[
+                SimpleNamespace(
+                    dimensions=dim,
+                    return_pooled_hidden_states=False,
+                    multi_item_delimiter_indices=None,
+                    token_indices_to_pool=None,
+                    decision_layout=None,
+                    token_type_ids=None,
+                )
+                for dim in (None, 3)
+            ],
+        )
+        fb = _make_forward_batch([1, 1])
+        with get_context().override_server_args():
+            ForwardBatch._maybe_init_non_generation_fields(fb, batch)
+            pooler = Pooler(PoolingType.LAST, normalize=True)
+
+        for width in (3, 4):
+            with self.subTest(width=width):
+                projected = torch.arange(1.0, 2 * width + 1).view(2, -1)
+                out = pooler(projected, fb).embeddings
+                self.assertIsInstance(out, torch.Tensor if width == 3 else list)
+                for row, ref in zip(out, (projected[0], projected[1, :3])):
+                    torch.testing.assert_close(row, nn.functional.normalize(ref, dim=0))
 
     def test_mean_pooling_respects_packed_sequence_boundaries(self):
         hidden = torch.tensor([[1.0], [3.0], [7.0], [9.0], [11.0]])
