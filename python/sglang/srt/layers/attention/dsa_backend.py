@@ -84,6 +84,7 @@ from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
     compute_cu_seqlens,
 )
 from sglang.srt.layers.attention.dsa.dsa_dcp import (
+    TRTLLM_MAX_BATCH_ROWS,
     DcpPageTableCache,
     dcp_gathered_page_table,
     dcp_gathered_prefill_crossover,
@@ -393,6 +394,53 @@ def _in_place_attn_out(
     ):
         return None
     return attn_output.view(rows, heads, head_dim)
+
+
+def _trtllm_sparse_mla(
+    *,
+    query: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    sparse_mla_top_k_lens: Optional[torch.Tensor],
+    kv_lora_rank: int,
+    out: Optional[torch.Tensor] = None,
+    **kwargs,
+) -> torch.Tensor:
+    """trtllm-gen sparse MLA with one row per query token, split at the kernel's row limit:
+    a larger launch fails without raising and leaves the output unwritten."""
+    import flashinfer.decode
+
+    kernel = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla
+    rows, _, heads, _ = query.shape
+    if rows <= TRTLLM_MAX_BATCH_ROWS:
+        return kernel(
+            query=query,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+            kv_lora_rank=kv_lora_rank,
+            out=out,
+            **kwargs,
+        )
+
+    if out is None:
+        out = query.new_empty((rows, 1, heads, kv_lora_rank), dtype=torch.bfloat16)
+    for start in range(0, rows, TRTLLM_MAX_BATCH_ROWS):
+        chunk = slice(start, start + TRTLLM_MAX_BATCH_ROWS)
+        kernel(
+            query=query[chunk],
+            block_tables=block_tables[chunk],
+            seq_lens=seq_lens[chunk],
+            sparse_mla_top_k_lens=(
+                None if sparse_mla_top_k_lens is None else sparse_mla_top_k_lens[chunk]
+            ),
+            kv_lora_rank=kv_lora_rank,
+            out=out[chunk],
+            # The launches share the workspace and the KV counter, so they must not overlap.
+            enable_pdl=False,
+            **kwargs,
+        )
+    return out
 
 
 def _adjacent_absorbed_q(
@@ -5148,8 +5196,6 @@ class DeepseekSparseAttnBackend(
     ) -> torch.Tensor:
         """Forward using TRT-LLM sparse MLA kernel, or Prims-TS with use_prims_ts."""
         cp_store_cache_loc = None
-        import flashinfer.decode
-
         metadata = self.forward_metadata
 
         # The BF16 no-RoPE path passes a zero-width q_rope tensor.
@@ -5520,7 +5566,7 @@ class DeepseekSparseAttnBackend(
                 heads=kernel_heads,
                 head_dim=self.kv_lora_rank,
             )
-        out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+        out = _trtllm_sparse_mla(
             query=q,
             block_tables=block_tables,
             seq_lens=seq_lens,
@@ -5746,10 +5792,9 @@ class DeepseekSparseAttnBackend(
                 batch_size=count,
             )
             self._shard_q_multi_ctas_kv_counter_buffer = counter
-            import flashinfer
 
             kv = kv_cache.view(-1, 1, self.physical_page_size, self.kv_cache_dim)
-            out_local = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+            out_local = _trtllm_sparse_mla(
                 query=q_in,
                 block_tables=page_table_1[lo:hi].unsqueeze(1),
                 seq_lens=seq_lens[lo:hi],
