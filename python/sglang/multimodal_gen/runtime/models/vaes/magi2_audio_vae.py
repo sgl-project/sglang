@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from sglang.multimodal_gen.configs.models.vaes.magi2 import Magi2AudioVAEConfig
-from sglang.multimodal_gen.runtime.models.vaes.cosmos3_avae import OobleckDecoder
+from sglang.multimodal_gen.runtime.models.vaes.oobleck import OobleckDecoder
 
 # Module order matches sglang's OobleckDecoder, so this is an index -> name relabel.
 _CHECKPOINT_PREFIX = "pretransform.model."
