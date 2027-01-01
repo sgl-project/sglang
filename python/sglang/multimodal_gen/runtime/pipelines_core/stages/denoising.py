@@ -113,6 +113,9 @@ from sglang.multimodal_gen.runtime.layers.attention.layer import (
     prepare_attention_backend_override,
     supports_skip_softmax,
 )
+from sglang.multimodal_gen.runtime.layers.attention.parallel.ulysses_fp8_exchange import (
+    set_high_precision_comm,
+)
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
 from sglang.multimodal_gen.runtime.layers.attention.STA_configuration import (
     configure_sta,
@@ -809,7 +812,7 @@ class DenoisingStage(PipelineStage):
         self._step_precision = (spec, targets, layers)
 
     def _apply_step_precision(self, step_index: int, num_steps: int) -> None:
-        """Switch attention and FP8 linears to this step's precision."""
+        """Switch attention, FP8 linears, and Ulysses comm to this step's precision."""
         if self._step_precision is None:
             return
         spec, targets, layers = self._step_precision
@@ -822,6 +825,7 @@ class DenoisingStage(PipelineStage):
             apply_attention_backend_override(layer, target)
         self.attn_backend = stage_backend or self._request_attn_backend
         set_high_precision_linear(high and spec.high_precision_linear)
+        set_high_precision_comm(high)
 
     @contextmanager
     def _step_precision_scope(self):
@@ -839,6 +843,7 @@ class DenoisingStage(PipelineStage):
                 )
             self.attn_backend = self._request_attn_backend
             set_high_precision_linear(False)
+            set_high_precision_comm(False)
 
     def _parse_attention_backend_override(
         self, name: str | None
