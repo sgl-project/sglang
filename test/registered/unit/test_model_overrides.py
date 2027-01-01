@@ -1594,6 +1594,8 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 prefill_attention_backend=None,
                 decode_attention_backend=None,
                 speculative_algorithm=None,
+                speculative_draft_attention_backend=None,
+                speculative_draft_kv_cache_dtype=None,
             )
             with (
                 self.subTest(quant_method=config["quant_method"]),
@@ -1609,9 +1611,14 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     declared["attention_backend"] == "fa4", kv_dtype == torch.bfloat16
                 )
 
-    def test_gpt_oss_sm120_tree_drafts_stay_on_triton(self):
-        """A tree draft with page_size > 1 fails to start on FA4."""
-        for topk, expected in ((1, "fa4"), (4, "triton")):
+    def test_gpt_oss_sm120_drafts_fa4_cannot_serve_stay_on_triton(self):
+        """FA4 fails to start with a tree draft at page_size > 1 and with an FP8
+        draft KV cache. Only the tree draft moves the target to Triton too."""
+        for topk, draft_kv, expected in (
+            (1, None, ("fa4", None)),
+            (4, None, ("triton", None)),
+            (1, "fp8_e4m3", ("fa4", "triton")),
+        ):
             args = SimpleNamespace(
                 dtype="auto",
                 kv_cache_dtype="bf16",
@@ -1621,16 +1628,24 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 decode_attention_backend=None,
                 speculative_algorithm="EAGLE3",
                 speculative_eagle_topk=topk,
+                speculative_draft_attention_backend=None,
+                speculative_draft_kv_cache_dtype=draft_kv,
             )
             with (
-                self.subTest(topk=topk),
+                self.subTest(topk=topk, draft_kv=draft_kv),
                 override_platform(is_sm100=False, is_sm90=False, is_sm120=True),
             ):
                 declarations = collect_model_override_declarations(
                     "GptOssForCausalLM", args, hf_config=None
                 )
                 declared = {k: v for _, d in declarations for k, v in d.items()}
-                self.assertEqual(declared["attention_backend"], expected)
+                self.assertEqual(
+                    (
+                        declared["attention_backend"],
+                        declared.get("speculative_draft_attention_backend"),
+                    ),
+                    expected,
+                )
 
     def test_backend_page_size_preserves_dsa_target_with_trtllm_mha_draft(self):
         from sglang.srt.arg_groups import overrides as overrides_module

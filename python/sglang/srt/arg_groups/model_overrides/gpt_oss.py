@@ -44,6 +44,12 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
             and (cfg.speculative_algorithm is None or cfg.speculative_eagle_topk == 1)
         ):
             overrides["attention_backend"] = "fa4"
+            # The draft inherits FA4, which can't read its own FP8 KV cache either.
+            if (
+                cfg.speculative_draft_attention_backend is None
+                and cfg.speculative_draft_kv_cache_dtype in ("fp8_e4m3", "fp8_e5m2")
+            ):
+                overrides["speculative_draft_attention_backend"] = "triton"
         elif is_cpu() and get_platform().has_amx:
             overrides["attention_backend"] = "intel_amx"
         elif get_platform().is_xpu:
