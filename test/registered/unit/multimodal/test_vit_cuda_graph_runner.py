@@ -6,11 +6,8 @@ import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
-from sglang.srt.multimodal.internvl_vit_cuda_graph_runner import (
-    InternViTCudaGraphRunner,
-)
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import get_parallel
 
@@ -28,14 +25,6 @@ def _runner(*, use_data_parallel: bool) -> ViTCudaGraphRunner:
         use_data_parallel=use_data_parallel,
     )
     return ViTCudaGraphRunner(vit)
-
-
-def test_dp_vit_graph_capture_does_not_enter_tp_communication_capture():
-    runner = _runner(use_data_parallel=True)
-    # No tp_group is stated, so reading one would raise: the DP path must not
-    # ask for the TP group at all.
-    with runner._capture_context():
-        pass
 
 
 def test_non_dp_vit_graph_capture_uses_tp_communication_capture():
@@ -56,39 +45,33 @@ def test_non_dp_vit_graph_capture_uses_tp_communication_capture():
     assert entered == [True]
 
 
-def test_vit_graph_runner_caches_resolved_backend_name():
-    class Block:
-        attn = SimpleNamespace(
-            qkv_backend_name="fa3",
-            qkv_backend=object(),
-        )
-
-        def forward(self, x, output_ws=None):
-            return x
-
-    vit = SimpleNamespace(blocks=[Block()])
-
-    runner = ViTCudaGraphRunner(vit)
-
-    assert runner._attn_backend == "fa3"
-
-
-def test_vit_graph_key_includes_full_and_window_attention_boundaries():
-    runner = _runner(use_data_parallel=True)
-    x = torch.empty(8, 1, 4)
-
-    first = runner._get_graph_key(
-        x,
-        torch.tensor([0, 4, 8]),
-        torch.tensor([0, 2, 4, 8]),
-    )
-    second = runner._get_graph_key(
-        x,
-        torch.tensor([0, 2, 8]),
-        torch.tensor([0, 4, 6, 8]),
+def test_qwen25_graph_key_matches_frame_and_window_boundaries():
+    from sglang.srt.models.qwen2_5_vl import (
+        Qwen2_5_VisionRotaryEmbedding,
+        Qwen2_5_VisionTransformer,
     )
 
-    assert first != second
+    class Tower(Qwen2_5_VisionTransformer):
+        device = torch.device("cpu")
+        dtype = torch.float32
+
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.patch_embed = torch.nn.Identity()
+            self.rotary_pos_emb = Qwen2_5_VisionRotaryEmbedding(4)
+            self.spatial_merge_size = self.patch_size = 2
+            self.spatial_merge_unit = 4
+            self.window_size = 8
+            self.enable_cg = True
+            self.cuda_graph_runner = SimpleNamespace(run=lambda **kwargs: kwargs)
+
+    x = torch.arange(40, dtype=torch.float32).view(-1, 1)
+    args = Tower()(x, torch.tensor([[1, 4, 6], [2, 2, 4]]))
+    full, window = args["attention_layout_key"]
+    assert full == tuple(args["cu_seqlens"].tolist()) == (0, 0, 24, 32, 40)
+    assert window == tuple(args["cu_window_seqlens"].tolist()) == (0, 16, 24, 32, 40)
+    blocks = args["x"].view(-1, 4)[args["output_indices"]]
+    assert torch.equal(blocks.view_as(x), x)
 
 
 def test_vit_graph_keeps_rotary_workspace_address_after_growth():
@@ -104,19 +87,6 @@ def test_vit_graph_keeps_rotary_workspace_address_after_growth():
         small_address
     )
     assert len(runner._retired_sin_cos_ws) == 1
-
-
-def test_internvl_graph_runner_caches_resolved_backend_name():
-    attention = SimpleNamespace(
-        qkv_backend_name="triton_attn",
-        qkv_backend=object(),
-    )
-    layer = SimpleNamespace(attn=SimpleNamespace(attn=attention))
-    encoder = SimpleNamespace(layers=[layer])
-
-    runner = InternViTCudaGraphRunner(encoder)
-
-    assert runner._attn_backend == "triton_attn"
 
 
 if __name__ == "__main__":

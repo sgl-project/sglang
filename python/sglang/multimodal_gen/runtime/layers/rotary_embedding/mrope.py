@@ -1,10 +1,11 @@
-"""MRotaryEmbedding, YaRNScalingMRotaryEmbedding, NDRotaryEmbedding, OneDRotaryEmbedding."""
+"""Multi-axis RoPE: Qwen3VLTextRotaryEmbedding, OneDRotaryEmbedding, NDRotaryEmbedding, FluxPosEmbed."""
 
 import functools
 
 import torch
 
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 def _to_tuple(x: int | tuple[int, ...], dim: int = 2) -> tuple[int, ...]:
@@ -203,9 +204,9 @@ class OneDRotaryEmbedding(torch.nn.Module):
         self.use_real = use_real
         self.repeat_interleave_real = repeat_interleave_real
 
-    def build_freqs(self, device):
+    def build_freqs(self, device, theta: float):
         freqs = 1.0 / (
-            self.theta
+            theta
             ** (
                 torch.arange(0, self.dim, 2, dtype=self.dtype, device=device)[
                     : (self.dim // 2)
@@ -222,7 +223,7 @@ class OneDRotaryEmbedding(torch.nn.Module):
         if self.theta_rescale_factor != 1.0:
             theta *= self.theta_rescale_factor ** (self.dim / (self.dim - 2))
 
-        freqs = self.build_freqs(device)
+        freqs = self.build_freqs(device, theta)
 
         freqs = torch.outer(pos * self.interpolation_factor, freqs)
         freqs_cos = freqs.cos()
@@ -247,28 +248,12 @@ class OneDRotaryEmbedding(torch.nn.Module):
         return freqs_cos, freqs_sin
 
     def forward(self, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Calculates 1D rotary embeddings for the given positions.
+        """Calculates 1D rotary embeddings for the given positions.
 
-        This method converts the input tensor to a hashable representation
-        and calls a cached helper method to perform the computation.
+        Not cached by value: building the key reads the positions back to the
+        host, which waits for the device.
         """
-        pos_tuple = tuple(pos.tolist())
-        device_str = str(pos.device)
-        return self._forward_cached(pos_tuple, device_str)
-
-    @functools.lru_cache(maxsize=16)
-    def _forward_cached(
-        self, pos_tuple: tuple, device_str: str
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        The core implementation that computes 1D rotary embeddings.
-        This method is wrapped by an LRU cache.
-        """
-        device = torch.device(device_str)
-        pos = torch.as_tensor(pos_tuple, dtype=self.dtype, device=device)
-        freqs_cos, freqs_sin = self.build_freqs_outer(pos, device)
-        return freqs_cos, freqs_sin
+        return self.build_freqs_outer(pos.to(self.dtype), pos.device)
 
 
 class NDRotaryEmbedding(torch.nn.Module):
@@ -366,6 +351,26 @@ class NDRotaryEmbedding(torch.nn.Module):
         positions = torch.tensor(pos_tuple, dtype=torch.long, device=device)
         return self.forward_uncached(pos=positions)
 
+    def forward_3d_sequence_shard(
+        self,
+        local_len: int,
+        rank: int,
+        frame_stride_local: int,
+        width_local: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Embed a contiguous shard of a flattened (time, height, width) grid."""
+        token_start = rank * local_len
+        token_indices = torch.arange(
+            token_start, token_start + local_len, device=device, dtype=torch.long
+        )
+        t_idx = token_indices // frame_stride_local
+        rem = token_indices % frame_stride_local
+        h_idx = rem // width_local
+        w_idx = rem % width_local
+        positions = torch.stack((t_idx, h_idx, w_idx), dim=1)
+        return self.forward_uncached(positions)
+
     def forward_uncached(self, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
         The core implementation that computes embeddings from a position tensor.
@@ -457,15 +462,17 @@ class NDRotaryEmbedding(torch.nn.Module):
         num_tokens = 1
         for s in shard_sizes:
             num_tokens *= int(s)
-        head_dim_half = sum(self.rope_dim_list) // 2
-        cos = torch.empty((num_tokens, head_dim_half), device=device, dtype=self.dtype)
-        sin = torch.empty((num_tokens, head_dim_half), device=device, dtype=self.dtype)
+        first_generator = self.rope_generators[0]
+        if first_generator.use_real and first_generator.repeat_interleave_real:
+            head_dim = sum(self.rope_dim_list)
+        else:
+            head_dim = sum(self.rope_dim_list) // 2
+        cos = torch.empty((num_tokens, head_dim), device=device, dtype=self.dtype)
+        sin = torch.empty((num_tokens, head_dim), device=device, dtype=self.dtype)
 
         # Compute per-axis 1D embeddings once and expand via repeats to [N, d_i/2]
         col_offset = 0
         for i in range(self.ndim):
-            dim_i = self.rope_dim_list[i]
-            dim_i_half = dim_i // 2
             size_i = int(shard_sizes[i])
 
             # Starting position for this axis, with optional frame offset for time axis (i==0)
@@ -495,8 +502,33 @@ class NDRotaryEmbedding(torch.nn.Module):
                 cos_expanded = cos_expanded.repeat(tile_count, 1)
                 sin_expanded = sin_expanded.repeat(tile_count, 1)
 
-            cos[:, col_offset : col_offset + dim_i_half] = cos_expanded
-            sin[:, col_offset : col_offset + dim_i_half] = sin_expanded
-            col_offset += dim_i_half
+            slice_width = cos_1d.shape[1]
+            cos[:, col_offset : col_offset + slice_width] = cos_expanded
+            sin[:, col_offset : col_offset + slice_width] = sin_expanded
+            col_offset += slice_width
 
         return cos.float(), sin.float()
+
+
+class FluxPosEmbed(torch.nn.Module):
+    """uncached FLUX-family RoPE with contiguous float32 outputs"""
+
+    # modified from https://github.com/black-forest-labs/flux/blob/c00d7c60b085fce8058b9df845e036090873f2ce/src/flux/modules/layers.py#L11
+    def __init__(self, theta: int, axes_dim: list[int]):
+        super().__init__()
+        self.rope = NDRotaryEmbedding(
+            rope_dim_list=axes_dim,
+            rope_theta=theta,
+            use_real=False,
+            repeat_interleave_real=False,
+            dtype=(
+                torch.float64
+                if current_platform.is_float64_supported()
+                else torch.float32
+            ),
+        )
+
+    def forward(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        pos = ids.float()
+        freqs_cos, freqs_sin = self.rope.forward_uncached(pos=pos)
+        return freqs_cos.contiguous().float(), freqs_sin.contiguous().float()

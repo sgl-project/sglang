@@ -57,7 +57,7 @@ def _effective_kv_from_selection(ti, seq_lens, block):
         (16, 8000),
         (2, 40000),  # num_blocks=313 -> medium radix path
         (1, 90000),  # num_blocks=704 -> large compaction path
-        (1, 480000),  # num_blocks=3750 -> large path near kMaxNumBlocks
+        (1, 480000),  # num_blocks=3750 -> large path near the 4096 bucket
     ],
 )
 @pytest.mark.parametrize("nqh", [8, 16])
@@ -119,7 +119,16 @@ def test_fused_page_table_matches_custom(bs, seq_len, nqh):
     assert cos > 0.999, f"cos={cos}"
 
 
-@pytest.mark.parametrize("seq_len", [300, 5000, 90000])
+@pytest.mark.parametrize(
+    "seq_len",
+    [
+        300,
+        5000,
+        90000,
+        600000,  # num_blocks=4688 -> 8192 bucket
+        1048577,  # num_blocks=8193 -> 16384 bucket
+    ],
+)
 @pytest.mark.parametrize("bs", [1, 3])
 @pytest.mark.parametrize("nkv", [2, 4])
 def test_dp_flattened_page_table(nkv, bs, seq_len):
@@ -128,7 +137,7 @@ def test_dp_flattened_page_table(nkv, bs, seq_len):
     + effective KV length against the per-head block-id selection, including the
     head-minor head-encoded page index (base_page*nkv + h, the index into an HND
     cache [num_pages, nkv, ps, D] reshaped to [num_pages*nkv, 1, ps, D])."""
-    D, block, topk, ps = 128, 128, 16, 64
+    block, topk, ps = 128, 16, 64
     ppb = block // ps
     torch.manual_seed(nkv * 131 + bs * 31 + seq_len)
     ppr = (seq_len + ps - 1) // ps

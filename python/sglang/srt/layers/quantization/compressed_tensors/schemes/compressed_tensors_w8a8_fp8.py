@@ -21,28 +21,25 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
 from sglang.srt.layers.quantization.fp8_utils import (
     apply_fp8_linear,
     apply_fp8_ptpc_linear,
+    check_deterministic_block_fp8_backend,
     deepgemm_w8a8_block_fp8_linear_with_fallback,
     dispatch_w8a8_block_fp8_linear,
     normalize_e4m3fn_to_e4m3fnuz,
+    prepare_xpu_block_scale_for_scaled_mm,
     requant_block_scale_ue8m0_for_deepgemm,
     validate_fp8_block_shape,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
-from sglang.srt.utils import get_bool_env_var, is_hip
+from sglang.srt.utils import is_cpu, is_xpu
+from sglang.srt.utils.aiter import use_aiter
 
 __all__ = ["CompressedTensorsW8A8Fp8"]
 
-_is_hip = is_hip()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_is_xpu = is_xpu()
+_is_cpu = is_cpu()
+_use_aiter = use_aiter()
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
-
-
-strategy_to_parameter_type = {
-    QuantizationStrategy.BLOCK: BlockQuantScaleParameter,
-    QuantizationStrategy.CHANNEL: ChannelQuantScaleParameter,
-    QuantizationStrategy.TENSOR: PerTensorScaleParameter,
-}
 
 
 class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
@@ -52,10 +49,14 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
         self.is_static_input_scheme = is_static_input_scheme
         self.weight_block_size = self.weight_quant.block_structure
         if self.weight_block_size is not None:
+            check_deterministic_block_fp8_backend()
             self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear()
 
     @classmethod
     def get_min_capability(cls) -> int:
+        # TODO: torch.xpu.get_device_capability
+        if _is_xpu:
+            return 20
         # lovelace and up
         return 89
 
@@ -143,6 +144,11 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             layer.register_parameter("input_scale", input_scale)
 
     def process_weights_after_loading(self, layer) -> None:
+        if _is_cpu:
+            raise NotImplementedError(
+                "CPU compressed-tensors W8A8 FP8 linear is not supported; CPU FP8 kernels are W8A16."
+            )
+
         if self.strategy == QuantizationStrategy.TENSOR:
             max_w_scale, weight = requantize_with_max_scale(
                 weight=layer.weight,
@@ -215,6 +221,15 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 output_dtype=getattr(layer, "orig_dtype", None),
                 weight_shape=layer.weight.shape,
             )
+            if _is_xpu:
+                scale_reordered = prepare_xpu_block_scale_for_scaled_mm(
+                    layer.weight_scale.data,
+                    self.weight_block_size,
+                    self.w8a8_block_fp8_linear,
+                )
+                if scale_reordered is not layer.weight_scale.data:
+                    with torch.no_grad():
+                        layer.weight_scale.set_(scale_reordered)
 
         else:
             raise ValueError(f"Unknown quantization strategy {self.strategy}")
@@ -231,6 +246,57 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        return self._apply_weights(layer, x, bias)
+
+    def apply_weights_into(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        output: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """``apply_weights`` into the caller-owned ``output`` (RowParallelLinear's
+        ``output_tensor``). The DeepGEMM block-FP8 linear writes it directly;
+        every other path computes normally and copies."""
+        return self._apply_weights(layer, x, bias, output)
+
+    def _block_fp8_linear_into(self, output: Optional[torch.Tensor], **kwargs):
+        if output is None:
+            return self.w8a8_block_fp8_linear(**kwargs)
+        fn = self.w8a8_block_fp8_linear
+        # only the DeepGEMM linear takes the storage (and copies when its own
+        # fallbacks run); the dispatcher may hand it back as a partial
+        if getattr(fn, "func", fn) is deepgemm_w8a8_block_fp8_linear_with_fallback:
+            return fn(**kwargs, output=output)
+        return output.copy_(fn(**kwargs))
+
+    def _apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        output: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if _is_cpu:
+            raise NotImplementedError(
+                "CPU compressed-tensors W8A8 FP8 linear is not supported; CPU FP8 kernels are W8A16."
+            )
+
+        if self.weight_block_size is None and output is not None:
+            return output.copy_(self._apply_weights(layer, x, bias))
+        if isinstance(x, tuple) and self.weight_block_size is not None:
+            # Pre-quantized per-token-group activation (fp8 [M, K], fp32 scales
+            # [M, K / block_k]) from the fused all-reduce epilogue
+            # (layers/communication/gemma4_ar_fusion.py).
+            return self._block_fp8_linear_into(
+                output,
+                input=x[0],
+                weight=layer.weight,
+                block_size=self.weight_block_size,
+                weight_scale=layer.weight_scale,
+                input_scale=x[1],
+                bias=bias,
+            )
         if isinstance(x, tuple):
             # Pre-quantized activation from a fused RMSNorm+FP8 quant kernel:
             # x = (fp8_input, per_tensor_input_scale[, orig_dtype]).
@@ -249,7 +315,8 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 pre_quant_output_dtype=out_dtype,
             )
         if self.weight_block_size is not None:
-            return self.w8a8_block_fp8_linear(
+            return self._block_fp8_linear_into(
+                output,
                 input=x,
                 weight=layer.weight,
                 block_size=self.weight_block_size,

@@ -17,52 +17,73 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
+import time
 from abc import ABC, abstractmethod
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 
+from sglang.srt.arg_groups.cuda_graph_hook import (
+    generate_prefill_cuda_graph_batch_sizes,
+)
 from sglang.srt.batch_overlap.two_batch_overlap import TboCudaGraphRunnerPlugin
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
+from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.cp.padding import get_cp_padding_align_size
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
+    dp_capacity_for,
+    require_attn_tp_gather,
+    require_gathered_buffer,
+    require_mlp_sync,
+    require_mlp_tp_gather,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
-    CaptureHiddenMode,
     ForwardBatch,
-    ForwardMode,
     NgramEmbeddingInfo,
     PPProxyTensors,
     enable_num_token_non_padded,
     get_server_return_hidden_states_mode,
 )
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
-from sglang.srt.model_executor.runner.flashinfer_autotune import (
-    maybe_flashinfer_autotune_extend,
-    run_flashinfer_autotune_forward,
-    should_run_flashinfer_autotune,
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.model_runner_components.capture_state import (
+    prepare_capture_state,
 )
+from sglang.srt.model_executor.runner.flashinfer_autotune import (
+    attach_flashinfer_managed_autotune_cache,
+    autotune_dummy_run_ctx,
+    is_solo_elastic_ep_joiner_warmup,
+    maybe_flashinfer_autotune_extend,
+    maybe_load_flashinfer_autotune_cache,
+    run_flashinfer_autotune_forward,
+    should_run_flashinfer_tuning_pass,
+)
+from sglang.srt.multimodal.vision_warmup import warmup_vision_encoder
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_flags,
+    get_forward,
     get_parallel,
+    get_schedule,
+    max_prefill_buffer_tokens,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import create_dummy_verify_input
-from sglang.srt.utils import (
-    empty_context,
-    log_info_on_rank0,
-    require_attn_tp_gather,
-    require_gathered_buffer,
-    require_mlp_tp_gather,
-)
+from sglang.srt.utils import ceil_align, empty_context, log_info_on_rank0
 
 if TYPE_CHECKING:
+    from sglang.srt.model_executor.graph_memory_usage import GraphCaptureUsage
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
@@ -88,12 +109,19 @@ def _allocate_decode_buffers(
     pp_proxy_topk_size: Optional[int] = None,
     pp_proxy_residual_num_blocks: Optional[int] = None,
     allocate_logits_buffer: bool = True,
+    allocate_custom_mask: bool = True,
+    allocate_input_embeds: bool = True,
+    allocate_pp_proxy_tensors: bool = True,
 ) -> SimpleNamespace:
     """Allocate the FB-shared decode buffers."""
     parallel = get_parallel()
     with torch.device(device):
         input_ids = torch.zeros((max_num_token,), dtype=torch.int64)
-        input_embeds = torch.zeros((max_num_token, hidden_size), dtype=dtype)
+        input_embeds = (
+            torch.zeros((max_num_token, hidden_size), dtype=dtype)
+            if allocate_input_embeds
+            else None
+        )
         req_pool_indices = torch.zeros((max_bs,), dtype=torch.int64)
         seq_lens = torch.full((max_bs,), seq_len_fill_value, dtype=torch.int64)
         out_cache_loc = torch.zeros((max_num_token,), dtype=cache_loc_dtype)
@@ -105,9 +133,13 @@ def _allocate_decode_buffers(
             if enable_num_token_non_padded()
             else None
         )
-        custom_mask = torch.ones(
-            (max_bs * seq_len_fill_value + max_num_token) * num_tokens_per_req,
-            dtype=torch.bool,
+        custom_mask = (
+            torch.ones(
+                (max_bs * seq_len_fill_value + max_num_token) * num_tokens_per_req,
+                dtype=torch.bool,
+            )
+            if allocate_custom_mask
+            else None
         )
         # (max_num_token, vocab) fp32 is large (>10GB at 16k tokens); callers
         # whose dummy runs never touch logits (run_lm_head=False autotune) opt out.
@@ -126,7 +158,7 @@ def _allocate_decode_buffers(
             torch.zeros((max_bs,), dtype=torch.bool) if enable_mamba_track else None
         )
 
-        if parallel.pp_size > 1:
+        if parallel.pp_size > 1 and allocate_pp_proxy_tensors:
             # mHC (e.g. DSV4) flattens residual into hidden_states (size = hc_hidden_size).
             is_mhc = hc_hidden_size is not None
             hs = hc_hidden_size if is_mhc else hidden_size
@@ -138,15 +170,17 @@ def _allocate_decode_buffers(
             pp_proxy_tensors = {
                 "hidden_states": torch.zeros((max_num_token, hs), dtype=dtype),
             }
-            if not is_mhc:
-                # Only Kimi K3 supplies num_blocks: its PP bank is token-major
-                # [T, blocks, H]. Other models use [T, H].
-                residual_shape = (
-                    (max_num_token, pp_proxy_residual_num_blocks, hidden_size)
-                    if pp_proxy_residual_num_blocks is not None
-                    else (max_num_token, hidden_size)
+            if pp_proxy_residual_num_blocks is not None:
+                # Only Kimi K3 supplies num_blocks: its attention-residual bank
+                # is token-major [T, blocks, H] and takes the residual's place.
+                pp_proxy_tensors["attn_res_bank"] = torch.zeros(
+                    (max_num_token, pp_proxy_residual_num_blocks, hidden_size),
+                    dtype=dtype,
                 )
-                pp_proxy_tensors["residual"] = torch.zeros(residual_shape, dtype=dtype)
+            elif not is_mhc:
+                pp_proxy_tensors["residual"] = torch.zeros(
+                    (max_num_token, hidden_size), dtype=dtype
+                )
             if pp_proxy_topk_size is not None:
                 pp_proxy_tensors["topk_indices"] = torch.zeros(
                     (max_num_token, pp_proxy_topk_size), dtype=torch.int32
@@ -162,9 +196,11 @@ def _allocate_decode_buffers(
             encoder_lens = None
 
         if require_mlp_tp_gather:
-            global_num_tokens_gpu = torch.zeros((parallel.dp_size,), dtype=torch.int32)
+            global_num_tokens_gpu = torch.zeros(
+                (dp_capacity_for(parallel.num_dp_ranks),), dtype=torch.int32
+            )
             global_num_tokens_for_logprob_gpu = torch.zeros(
-                (parallel.dp_size,), dtype=torch.int32
+                (dp_capacity_for(parallel.num_dp_ranks),), dtype=torch.int32
             )
         else:
             global_num_tokens_gpu = torch.zeros((1,), dtype=torch.int32)
@@ -200,6 +236,7 @@ def _allocate_decode_buffers(
     return SimpleNamespace(
         input_ids=input_ids,
         input_embeds=input_embeds,
+        ragged_verify_layout=None,
         req_pool_indices=req_pool_indices,
         seq_lens=seq_lens,
         seq_lens_cpu=seq_lens_cpu,
@@ -222,26 +259,33 @@ def _allocate_decode_buffers(
 
 
 class BaseRunner(ABC):
+    capture_usage: Optional[GraphCaptureUsage] = None
+
     def __init__(self, model_runner: ModelRunner) -> None:
         self.model_runner = model_runner
         self.device = model_runner.device
         self.device_module = torch.get_device_module(self.device)
-        self.tp_size = get_parallel().tp_size
-        # elastic-EP scale-up rewrites dp_size on the published config
-        self.dp_size = get_parallel().dp_size
+        # elastic-EP scale-up widens num_dp_ranks on the published config
+        self.num_dp_ranks = get_parallel().num_dp_ranks
         self.pp_size = get_parallel().pp_size
-        self.enable_pdmux = get_disagg().enable_pdmux
         self.return_hidden_states_mode = (
             CaptureHiddenMode.NULL
             if model_runner.is_draft_worker
             else get_server_return_hidden_states_mode()
         )
-        self.enable_return_hidden_states = self.return_hidden_states_mode.need_capture()
         self.attn_tp_size = get_parallel().attn_tp_size
-        self.attn_tp_rank = get_parallel().attn_tp_rank
         self.tbo_plugin = TboCudaGraphRunnerPlugin()
 
+    def model_context(self):
+        """Select the per-model values of the model this runner executes."""
+        return self.model_runner.model_context()
+
     def warmup(self) -> None:
+        with self.model_context():
+            self._warmup()
+
+    @mark_stage(Stage.WORKER_STATE)
+    def _warmup(self) -> None:
         """Run kernel warmup + autotune once, gated by mr._kernel_warmed_up."""
         mr = self.model_runner
         if getattr(mr, "_kernel_warmed_up", False):
@@ -251,9 +295,14 @@ class BaseRunner(ABC):
         if mr.device != "cuda":
             return
 
+        # First, so that everything below tunes into the store serving reads.
+        attach_flashinfer_managed_autotune_cache(mr)
+
         self._pre_initialize_flashinfer_allreduce_workspace()
         self._pre_initialize_fi_a2a_workspace()
+        self._pre_initialize_dcp_push_combine()
         self._pre_initialize_pcie_ipc_workspace()
+        self._prepare_capture_state()
 
         # Model-owned communication resources may depend on the resolved
         # request pool and must be compiled/allocated before graph capture.
@@ -262,26 +311,127 @@ class BaseRunner(ABC):
         )
         if prepare_model_resources is not None:
             prepare_model_resources(mr)
+        prepare_megakernel(mr)
+        self._finalize_symm_workspaces()
 
-        if should_run_flashinfer_autotune(self.model_runner):
+        if hybrid_gdn_config(mr.model_config) is not None:
+            from sglang.srt.layers.attention.linear.gdn_backend import (
+                prewarm_gdn_prefill_kernels,
+            )
+
+            prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
+
+        if should_run_flashinfer_tuning_pass(self.model_runner):
             buffers, batch_size = self._autotune_buffers()
             assert buffers is not None, (
                 "_autotune_buffers() must return a reusable buffer set for autotune"
             )
             self._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
-            maybe_flashinfer_autotune_extend(self, decode_num_tokens=batch_size)
+            del buffers
+            maybe_flashinfer_autotune_extend(
+                self, decode_num_tokens=self._decode_autotune_num_tokens(batch_size)
+            )
+        elif is_solo_elastic_ep_joiner_warmup(self.model_runner):
+            maybe_load_flashinfer_autotune_cache(self.model_runner)
 
-        if (
+        if self.pp_size > 1:
+            self._warmup_pp_kernels()
+        self._warmup_vision_encoder()
+
+    def _warmup_pp_kernels(self) -> None:
+        from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
+
+        mr = self.model_runner
+        disagg = get_disagg().disaggregation_mode
+        align = get_cp_padding_align_size()
+        if require_mlp_sync():
+            align = math.lcm(align, self.attn_tp_size)
+
+        runs = []
+        warmup_deep_gemm = (
             envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()
             and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and get_parallel().pp_size > 1
             and not mr.spec_algorithm.is_speculative()
-        ):
-            from sglang.srt.layers.deep_gemm_wrapper.compile_utils import (
-                pp_parallel_deep_gemm_warmup,
-            )
+        )
+        if warmup_deep_gemm:
+            # Cover DeepGEMM split counts down to one split at 64 rows per SM.
+            sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+            sizes = (1, 128, max(sms // 8, 2) * 64, max(sms // 4, 4) * 64, sms * 64)
+            for bs in sorted({ceil_align(n, align) for n in sizes}):
+                if mr.is_generation and disagg != "prefill":
+                    runs.append((ForwardMode.DECODE, bs, None))
+                if disagg != "decode":
+                    runs.append((ForwardMode.EXTEND, bs, None))
 
-            pp_parallel_deep_gemm_warmup(self)
+        # Dummies have no CP metadata, sharded KV allocation or active canary.
+        if (
+            disagg != "decode"
+            and mr.is_generation
+            and not mr.is_draft_worker
+            and get_exec().graph.cuda_graph_config.prefill.backend == Backend.DISABLED
+            and get_parallel().attn_cp_size == 1
+            and not get_parallel().enable_kv_cache_sharding
+            and mr.canary_manager is None
+        ):
+            schedule = get_schedule()
+            limit = min(
+                2048,
+                mr.model_config.context_len,
+                schedule.max_total_tokens or 2048,
+                max_prefill_buffer_tokens() or schedule.max_prefill_tokens,
+            )
+            # dual_gemm compiles per token count up to 16. Larger GEMMs change kernel at
+            # counts between the capture sizes, such as 33. Qwen4 has other kernels
+            # above 1024 tokens, which one long run compiles.
+            sizes = [
+                *range(1, 65),
+                *generate_prefill_cuda_graph_batch_sizes(min(limit, 512)),
+                limit,
+            ]
+            for n in sorted({ceil_align(n, align) for n in sizes}):
+                if n <= limit:
+                    runs.append((ForwardMode.EXTEND, 1, n))
+
+        if not runs:
+            return
+        counts = {n or bs for _, bs, n in runs}
+        largest = max(counts)
+        start = time.perf_counter()
+        mr.forward_stream.wait_stream(torch.cuda.current_stream())
+        with torch.inference_mode(), torch.cuda.stream(mr.forward_stream):
+            if warmup_deep_gemm:
+                buffers = self._alloc_dummy_decode_buffers(largest)
+            else:
+                buffers = self._alloc_dummy_decode_buffers(
+                    1, num_tokens_per_req=largest, allocate_logits_buffer=False
+                )
+            for mode, bs, n in runs:
+                # The DP logits gather expects N rows but one request emits only one.
+                skip_head = autotune_dummy_run_mode(run_lm_head=False) if n else None
+                with skip_head or empty_context():
+                    self._dummy_run(
+                        batch_size=bs,
+                        forward_mode_override=mode,
+                        extend_num_tokens_per_req=n,
+                        buffers=buffers,
+                        run_ctx=get_forward().scoped(is_extend_in_batch=n is not None),
+                    )
+            torch.cuda.synchronize()
+        del buffers
+        torch.cuda.empty_cache()
+        logger.info(
+            "PP kernel warmup: %d sizes up to %d tokens in %.2f s",
+            len(counts),
+            largest,
+            time.perf_counter() - start,
+        )
+
+    def _warmup_vision_encoder(self) -> None:
+        mr = self.model_runner
+        # A decode node never runs the vision tower.
+        if mr.is_draft_worker or get_disagg().disaggregation_mode == "decode":
+            return
+        warmup_vision_encoder(mr.model)
 
     def _pre_initialize_flashinfer_allreduce_workspace(self):
         """Allocate flashinfer allreduce workspaces; must run before CG capture
@@ -334,6 +484,32 @@ class BaseRunner(ABC):
 
         init_fi_a2a_workspace(get_parallel().dcp_group)
 
+    def _pre_initialize_dcp_push_combine(self):
+        """Declare and bind the DCP push-combine reduce's workspace; must run
+        before CG capture (the symmetric allocation is a DCP-group collective)."""
+        parallel = get_parallel()
+        if (
+            not parallel.dcp_enabled
+            or parallel.dcp_comm_backend not in ("a2a", "fi_a2a")
+            or not parallel.dcp_replicate_q_proj
+        ):
+            return
+
+        from sglang.srt.layers.dcp import init_dcp_push_combine
+
+        init_dcp_push_combine(
+            parallel.dcp_group, self.model_runner.model_config.num_attention_heads
+        )
+
+    def _finalize_symm_workspaces(self):
+        """Allocate the symmetric workspaces every consumer has requested by now;
+        must run before CG capture, which forbids the multicast mapping."""
+        from sglang.srt.distributed.device_communicators.symm_workspace import (
+            finalize_symm_workspaces,
+        )
+
+        finalize_symm_workspaces()
+
     def _pre_initialize_pcie_ipc_workspace(self):
         """Build the PCIe-IPC all-reduce workspace before graph capture.
 
@@ -349,6 +525,16 @@ class BaseRunner(ABC):
         pcie_ipc_comm.prepare(
             hidden=mr.model_config.hidden_size,
             max_rows=self._widest_decode_rows(),
+        )
+
+    def _prepare_capture_state(self):
+        """With CUDA graph persistence, build the lazy comm state before CG capture."""
+        mr = self.model_runner
+        prepare_capture_state(
+            model=mr.model,
+            dtype=mr.dtype,
+            is_draft_worker=mr.is_draft_worker,
+            is_ep_scale_joiner=get_exec().moe.is_ep_scale_joiner,
         )
 
     def _widest_decode_rows(self) -> Optional[int]:
@@ -367,10 +553,25 @@ class BaseRunner(ABC):
 
         mr = self.model_runner
         tokens_per_req = mr.decode_num_tokens_per_req()
-        capture_bs, _ = get_batch_sizes_to_capture(mr, tokens_per_req)
+        capture_bs, _ = get_batch_sizes_to_capture(
+            mr,
+            tokens_per_req,
+            gathered_buffer_required=any(mr.decode_graph_gather_requirements()),
+        )
         if not capture_bs:
             return None
         return max(capture_bs) * tokens_per_req
+
+    def _decode_autotune_num_tokens(self, batch_size: int) -> int:
+        mr = self.model_runner
+        is_pd_prefill_target = (
+            get_disagg().disaggregation_mode == "prefill" and not mr.is_draft_worker
+        )
+        if mr.spec_algorithm.is_speculative() and not is_pd_prefill_target:
+            return batch_size * mr.decode_num_tokens_per_req(
+                num_draft_tokens=max_speculative_num_draft_tokens()
+            )
+        return batch_size
 
     def _flashinfer_autotune(self, *, buffers, batch_size):
         """Run flashinfer autotune.
@@ -381,17 +582,12 @@ class BaseRunner(ABC):
         runner exists; a freshly-allocated dummy set in the eager path).
         """
         mr = self.model_runner
-        canary_run_ctx = (
-            c.with_active_single_forward_manager(0)
-            if (c := mr.canary_manager) is not None
-            else empty_context()
-        )
 
         def forward_fn():
             self._dummy_run(
                 batch_size=batch_size,
                 buffers=buffers,
-                run_ctx=canary_run_ctx,
+                run_ctx=autotune_dummy_run_ctx(mr, buffers),
             )
 
         run_flashinfer_autotune_forward(
@@ -404,6 +600,9 @@ class BaseRunner(ABC):
         *,
         num_tokens_per_req: int = 1,
         allocate_logits_buffer: bool = True,
+        allocate_custom_mask: bool = True,
+        allocate_input_embeds: bool = True,
+        allocate_pp_proxy_tensors: bool = True,
     ):
         """Allocate one static decode-buffer set for a dummy forward, sized to
         (max_bs, max_bs * num_tokens_per_req).
@@ -443,8 +642,12 @@ class BaseRunner(ABC):
             pp_proxy_topk_size=mr.get_pp_proxy_topk_size(),
             pp_proxy_residual_num_blocks=mr.get_pp_proxy_residual_num_blocks(),
             allocate_logits_buffer=allocate_logits_buffer,
+            allocate_custom_mask=allocate_custom_mask,
+            allocate_input_embeds=allocate_input_embeds,
+            allocate_pp_proxy_tensors=allocate_pp_proxy_tensors,
         )
 
+    @mark_stage(Stage.GRAPHS)
     def _dummy_run(
         self,
         batch_size: int,
@@ -453,6 +656,7 @@ class BaseRunner(ABC):
         *,
         buffers,
         extend_num_tokens_per_req: Optional[int] = None,
+        clone_pp_proxy_tensors: bool = True,
     ):
         """Run a dummy forward pass for warmup/profiling.
 
@@ -490,7 +694,16 @@ class BaseRunner(ABC):
         _is_pd_prefill_target = (
             get_disagg().disaggregation_mode == "prefill" and not mr.is_draft_worker
         )
-        if mr.spec_algorithm.is_speculative() and not _is_pd_prefill_target:
+        # A speculative target prefills with plain EXTEND forwards, so an EXTEND
+        # dummy keeps its mode; its other dummies take the verify shape.
+        _is_target_extend = (
+            forward_mode_override == ForwardMode.EXTEND and not mr.is_draft_worker
+        )
+        if (
+            mr.spec_algorithm.is_speculative()
+            and not _is_pd_prefill_target
+            and not _is_target_extend
+        ):
             if mr.is_draft_worker:
                 assert mr.spec_algorithm.supports_target_verify_for_draft(), (
                     "This should not happen"
@@ -498,11 +711,8 @@ class BaseRunner(ABC):
             capture_forward_mode = ForwardMode.TARGET_VERIFY
             num_tokens_per_req = mr.decode_num_tokens_per_req()
         if extend_num_tokens_per_req is not None:
-            assert capture_forward_mode == ForwardMode.EXTEND and (
-                not mr.spec_algorithm.is_speculative() or _is_pd_prefill_target
-            ), (
-                "extend_num_tokens_per_req requires an ordinary or PD-prefill "
-                "target EXTEND dummy"
+            assert capture_forward_mode == ForwardMode.EXTEND, (
+                "extend_num_tokens_per_req requires an EXTEND dummy"
             )
             num_tokens_per_req = extend_num_tokens_per_req
 
@@ -538,8 +748,8 @@ class BaseRunner(ABC):
                 )
                 get_flags().capture.enable_torch_compile = False
 
-        # NOTE: aux hidden state capture (eagle3/dflash) is already
-        # configured by init_aux_hidden_state_capture() in initialize().
+        # NOTE: aux hidden state capture (eagle3/dflash) is already configured
+        # by configure_aux_hidden_state_capture() in init_attention_backends().
 
         # Token-axis buffer views and counters.
         input_ids = buffers.input_ids[:num_tokens]
@@ -595,15 +805,16 @@ class BaseRunner(ABC):
             extend_prefix_lens = None
             extend_start_loc = None
 
-        if get_parallel().pp_size > 1:
+        pp_proxy_tensors = None
+        if get_parallel().pp_size > 1 and buffers.pp_proxy_tensors is not None:
             # PP0 already cp-split hidden_states before send.
             pp_hidden_tokens = num_tokens
             if (
                 capture_forward_mode == ForwardMode.EXTEND
                 and get_parallel().pp_rank != 0
-                and mr.attn_cp_size > 1
+                and get_parallel().attn_cp_size > 1
             ):
-                pp_hidden_tokens = num_tokens // mr.attn_cp_size
+                pp_hidden_tokens = num_tokens // get_parallel().attn_cp_size
             pp_proxy_tensors = PPProxyTensors(
                 {k: v[:pp_hidden_tokens] for k, v in buffers.pp_proxy_tensors.items()}
             )
@@ -615,7 +826,10 @@ class BaseRunner(ABC):
             assert require_mlp_tp_gather_ or require_attn_tp_gather_
 
         if require_mlp_tp_gather_:
-            global_num_tokens_cpu = [num_tokens] * get_parallel().dp_size
+            # Capture at the ceiling; slots with no live rank replay as zero.
+            global_num_tokens_cpu = [num_tokens] * dp_capacity_for(
+                get_parallel().num_dp_ranks
+            )
         elif require_attn_tp_gather_:
             global_num_tokens_cpu = [num_tokens]
         else:
@@ -660,6 +874,17 @@ class BaseRunner(ABC):
         else:
             lora_ids = None
 
+        # kv-canary token-oracle request ids; the buffers hold them only when
+        # the oracle is enabled.
+        rids_int = (
+            buffers.rids_int[:batch_size] if buffers.rids_int is not None else None
+        )
+        bootstrap_room_ids_int = (
+            buffers.bootstrap_room_ids_int[:batch_size]
+            if buffers.bootstrap_room_ids_int is not None
+            else None
+        )
+
         forward_batch = ForwardBatch(
             forward_mode=capture_forward_mode,
             batch_size=batch_size,
@@ -675,6 +900,8 @@ class BaseRunner(ABC):
             return_logprob=False,
             positions=positions,
             extend_num_tokens=extend_num_tokens,
+            # Dummy EXTEND runs bypass ForwardBatch.init_new and have no token padding.
+            global_num_token_non_padded_cpu=extend_num_tokens,
             extend_seq_lens=extend_seq_lens,
             extend_prefix_lens=extend_prefix_lens,
             extend_start_loc=extend_start_loc,
@@ -696,7 +923,10 @@ class BaseRunner(ABC):
             ),
             global_forward_mode=capture_forward_mode,
             lora_ids=lora_ids,
+            rids_int=rids_int,
+            bootstrap_room_ids_int=bootstrap_room_ids_int,
         )
+        mr.runner_ids.bind_runner_slots(forward_batch)
 
         if buffers.ngram_embedding_info is not None:
             forward_batch.ngram_embedding_info = buffers.ngram_embedding_info.slice(
@@ -721,16 +951,20 @@ class BaseRunner(ABC):
                 forward_batch.dp_padding_mode.is_max_len(),
                 global_num_tokens_cpu,
             )
-            set_is_extend_in_batch(False)
 
             kwargs = {}
             if (
                 get_parallel().pp_size > 1
                 and "pp_proxy_tensors" in inspect.signature(mr.model.forward).parameters
             ):
-                kwargs["pp_proxy_tensors"] = PPProxyTensors(
-                    {k: v.clone() for k, v in pp_proxy_tensors.tensors.items()}
-                )
+                if pp_proxy_tensors is None:
+                    kwargs["pp_proxy_tensors"] = None
+                elif clone_pp_proxy_tensors:
+                    kwargs["pp_proxy_tensors"] = PPProxyTensors(
+                        {k: v.clone() for k, v in pp_proxy_tensors.tensors.items()}
+                    )
+                else:
+                    kwargs["pp_proxy_tensors"] = pp_proxy_tensors
             if not mr.is_generation:
                 kwargs["get_embedding"] = True
 
@@ -743,8 +977,11 @@ class BaseRunner(ABC):
             return logits_output_or_pp_proxy_tensors
 
         torch.get_device_module(mr.device).synchronize()
-        mr.tp_group.barrier()
-        with forward_context(ForwardContext(attn_backend=mr.attn_backend)):
+        get_parallel().tp_group.barrier()
+        set_is_extend_in_batch(False)
+        with forward_context(
+            ForwardContext(attn_backend=mr.attn_backend), forward_batch=forward_batch
+        ):
             with run_ctx or empty_context():
                 run_once()
 

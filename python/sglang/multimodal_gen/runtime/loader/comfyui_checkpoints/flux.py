@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 import torch
+from safetensors import safe_open
 
 from sglang.multimodal_gen.configs.models.dits.flux import FluxConfig
 from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.spec import (
@@ -24,9 +25,24 @@ def _build_dit_config(server_args: ServerArgs) -> FluxConfig:
         dit_config = FluxConfig()
         server_args.pipeline_config.dit_config = dit_config
 
-    # ComfyUI Flux checkpoints always carry guidance_in weights.
-    dit_config.arch_config.guidance_embeds = True
+    # ComfyUI decides guidance_embeds the same way: whether the checkpoint
+    # actually carries guidance_in weights. FLUX.1-dev has them; FLUX.1-schnell
+    # does not.
+    dit_config.arch_config.guidance_embeds = _checkpoint_has_guidance_embeds(
+        server_args.model_path
+    )
     return dit_config
+
+
+def _checkpoint_has_guidance_embeds(model_path: str) -> bool:
+    if model_path.endswith(".gguf"):
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            read_gguf_tensor_meta,
+        )
+
+        return "guidance_in.in_layer.weight" in read_gguf_tensor_meta(model_path)
+    with safe_open(model_path, framework="pt", device="cpu") as checkpoint:
+        return "guidance_in.in_layer.weight" in checkpoint.keys()
 
 
 def _split_sizes(dit_config: FluxConfig) -> tuple[int, int]:
@@ -251,6 +267,9 @@ register_comfyui_checkpoint(
         build_dit_config=_build_dit_config,
         param_names_mapping=_PARAM_NAMES_MAPPING,
         convert_weights=_convert_weights,
+        # Only splits and swaps whole rows, so packed GGUF tensors take it too.
+        gguf_convert_weights=_convert_weights,
+        gguf_name_pattern=r"^double_blocks\.\d+\.img_attn\.qkv\.weight$",
         # ComfyUI Flux checkpoints ship without the optional attention biases.
         strict=False,
         # FluxConfig's own mapping reads the same BFL names this spec does, but

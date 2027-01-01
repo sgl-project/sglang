@@ -32,10 +32,26 @@ if _is_cuda:
     from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
         get_scalar_type,
     )
-    from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+    from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
         moe_align_block_size,
     )
     from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+
+
+def check_lora_fits_marlin_width(
+    quant_info: MarlinMoeQuantInfo, *, intermediate_size: int, is_gated: bool
+) -> None:
+    """Refuse a gated layer whose Marlin prep padded each half: the Marlin LoRA
+    runners add the up delta at the unpadded offset, inside gate's padding."""
+    padded_size = quant_info.w2_qweight.shape[1] * 16
+    if is_gated and padded_size != intermediate_size:
+        raise ValueError(
+            "MoE LoRA on Marlin experts padded from an intermediate size of "
+            f"{intermediate_size} to {padded_size} per partition needs a MoE TP "
+            "size that leaves a multiple of 64 per partition, or, for a ModelOpt "
+            "NVFP4 checkpoint on SM90 or SM100, --lora-backend triton_v2 with "
+            "--moe-runner-backend lora_marlin, which unpads each half."
+        )
 
 
 class MarlinLoraRunnerCore(DispatchMoeRunnerCore):
@@ -71,8 +87,8 @@ class MarlinLoraRunnerCore(DispatchMoeRunnerCore):
 
         hidden_states = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
-        topk_weights = topk_output.topk_weights
         topk_ids = topk_output.topk_ids
+        topk_weights = topk_output.topk_weights
 
         assert runner_config.activation == "silu", "Only SiLU activation is supported."
         assert torch.cuda.get_device_capability(hidden_states.device)[0] >= 9, (
@@ -96,7 +112,10 @@ class MarlinLoraRunnerCore(DispatchMoeRunnerCore):
             quant_info.global_num_experts if quant_info.expert_map is not None else E
         )
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-            topk_ids, block_size_m, align_num_experts
+            topk_ids,
+            block_size_m,
+            align_num_experts,
+            return_inactive_prefix_count=quant_info.expert_map is None,
         )
 
         # Per-call workspace like fused_experts_none_to_marlin: a shared buffer aliases
@@ -141,6 +160,8 @@ class MarlinLoraRunnerCore(DispatchMoeRunnerCore):
             top_k=topk,
             mul_topk_weights=False,
             is_ep=quant_info.expert_map is not None,
+            expert_ids_are_sorted=quant_info.expert_map is None,
+            has_inactive_prefix_count=quant_info.expert_map is None,
             b_q_type=scalar_type1,
             size_m=M,
             size_n=2 * N,
@@ -168,8 +189,6 @@ class MarlinLoraRunnerCore(DispatchMoeRunnerCore):
         intermediate_cache3 = torch.empty(
             (M * topk, K), device=hidden_states.device, dtype=hidden_states.dtype
         )
-        if quant_info.expert_map is not None:
-            intermediate_cache3.zero_()
 
         intermediate_cache3 = moe_wna16_marlin_gemm(
             intermediate_cache2,
@@ -189,7 +208,10 @@ class MarlinLoraRunnerCore(DispatchMoeRunnerCore):
             moe_block_size=block_size_m,
             top_k=1,
             mul_topk_weights=True,
+            zero_inactive_output=True,
             is_ep=quant_info.expert_map is not None,
+            expert_ids_are_sorted=quant_info.expert_map is None,
+            has_inactive_prefix_count=quant_info.expert_map is None,
             b_q_type=scalar_type2,
             size_m=M * topk,
             size_n=K,

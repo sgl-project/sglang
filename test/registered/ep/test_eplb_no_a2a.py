@@ -9,10 +9,9 @@ degrades output instead of failing.
 """
 
 import unittest
-from types import SimpleNamespace
 
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST_MLA,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -75,15 +74,7 @@ class TestEPLBNoA2A(CustomTestCase):
             terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(metrics)
 
@@ -99,8 +90,7 @@ class TestEPLBNoA2ADPAttention(TestEPLBNoA2A):
     the expert-weight migration."""
 
     extra_args = [
-        "--enable-dp-attention",
-        "--dp",
+        "--attn-dp-size",
         "2",
     ]
     rebalance_num_iterations = "50"
