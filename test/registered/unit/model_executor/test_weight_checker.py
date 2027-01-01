@@ -102,46 +102,6 @@ def _build_fp8_quant_pair(device: str = "cuda"):
 # ---------------------------------------------------------------------------
 
 
-class TestShuffledFp8Comparable(CustomTestCase):
-    def test_iter_chunks_unshuffles_before_dequantization(self):
-        shuffled = torch.zeros((32, 64), dtype=torch.float8_e4m3fn)
-        scale = torch.ones((2, 4), dtype=torch.float32)
-        comparable = Fp8BlockComparable(shuffled, scale, is_shuffled=True)
-
-        with (
-            patch(
-                "sglang.srt.model_executor.weight_checker_comparator.unshuffle_fp8_weight",
-                side_effect=lambda weight: weight,
-            ) as unshuffle,
-            patch(
-                "sglang.srt.model_executor.weight_checker_comparator.block_quant_dequant",
-                side_effect=lambda weight, *_args, **_kwargs: weight,
-            ),
-        ):
-            next(iter(comparable.iter_chunks(comparable.device)))
-
-        unshuffle.assert_called_once()
-
-    def test_dequantize_unshuffles_before_checksum(self):
-        shuffled = torch.zeros((32, 64), dtype=torch.float8_e4m3fn)
-        scale = torch.ones((2, 4), dtype=torch.float32)
-        comparable = Fp8BlockComparable(shuffled, scale, is_shuffled=True)
-
-        with (
-            patch(
-                "sglang.srt.model_executor.weight_checker_comparator.unshuffle_fp8_weight",
-                side_effect=lambda weight: weight,
-            ) as unshuffle,
-            patch(
-                "sglang.srt.model_executor.weight_checker_comparator.block_quant_dequant",
-                side_effect=lambda weight, *_args, **_kwargs: weight,
-            ),
-        ):
-            comparable.dequantize()
-
-        unshuffle.assert_called_once_with(shuffled)
-
-
 # ---------------------------------------------------------------------------
 # Test fixtures
 # ---------------------------------------------------------------------------

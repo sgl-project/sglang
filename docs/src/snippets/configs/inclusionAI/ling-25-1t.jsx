@@ -66,7 +66,7 @@ export const config = (() => {
     const needMemFrac = hardware === 'h200' || (isGB && parallelism !== 'tp8');
 
     const generateNodeCmd = (rank) => {
-      let cmd = `${envPrefix}python3 -m sglang.launch_server \\\n`;
+      let cmd = `${envPrefix}sglang serve \\\n`;
       cmd += `  --model-path inclusionAI/Ling-2.5-1T \\\n`;
       cmd += `  --trust-remote-code \\\n`;
       cmd += `  --tp-size ${tp} \\\n`;

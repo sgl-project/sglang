@@ -18,11 +18,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, List, Literal, Optional, Union, get_args, get_type_hints
 
+import msgspec
 import torch
 import torch.distributed as dist
 import zmq
 
-from sglang.srt.managers.io_struct import sock_recv, sock_send, wrap_as_pickle
 from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
@@ -148,6 +148,8 @@ class DumperConfig(_BaseConfig):
     cleanup_previous: bool = False
     collective_timeout: int = 60
     server_port: str = "-1"
+    # The standalone control server has no auth; set DUMPER_SERVER_HOST=0.0.0.0 to expose it.
+    server_host: str = "127.0.0.1"
     non_intrusive_mode: str = "core"
     source_patcher_config: Optional[str] = None
     grafter_enable: bool = False
@@ -678,7 +680,7 @@ class _NonIntrusiveDumper:
             pre_hook = self._make_forward_pre_hook(
                 module_name=module_name, is_root=is_root
             )
-            hook = self._make_forward_hook(module_name=module_name, is_root=is_root)
+            hook = self._make_forward_hook(module_name=module_name)
             self._handles += _register_forward_hook_or_replace_fn(
                 module,
                 pre_hook=pre_hook,
@@ -735,7 +737,7 @@ class _NonIntrusiveDumper:
 
         return _hook
 
-    def _make_forward_hook(self, *, module_name: str, is_root: bool):
+    def _make_forward_hook(self, *, module_name: str):
         def _hook(_module, input, output):
             if output is not None:
                 self._dump_value(module_name, output, sub_name="output", is_root=False)
@@ -1370,13 +1372,19 @@ class _DumperHttpManager:
             if http_port == "reuse":
                 _log("Standalone HTTP server disabled, reusing existing ports")
             else:
-                _start_http_server(prefix="/dumper/", target=self, http_port=http_port)
-                _log(f"HTTP server started on port {http_port}")
+                http_host = self._dumper._config.server_host
+                _start_http_server(
+                    prefix="/dumper/",
+                    target=self,
+                    http_host=http_host,
+                    http_port=http_port,
+                )
+                _log(f"HTTP server started on {http_host}:{http_port}")
 
     # ------------------------------- public ---------------------------------
 
     def handle_request(self, *, method: str, body: dict[str, Any]) -> list[dict]:
-        return self._rpc_broadcast._handle_request_inner(method=method, body=body)
+        return self._rpc_broadcast.call(method=method, body=body)
 
     # ------------------------------- private ---------------------------------
 
@@ -1396,9 +1404,9 @@ class _DumperHttpManager:
 # -------------------------------------- http control server ------------------------------------------
 
 
-def _start_http_server(*, prefix: str, target: object, http_port: int):
+def _start_http_server(*, prefix: str, target: object, http_host: str, http_port: int):
     handler_class = _make_http_handler(prefix=prefix, target=target)
-    server = HTTPServer(("0.0.0.0", http_port), handler_class)
+    server = HTTPServer((http_host, http_port), handler_class)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
@@ -1435,10 +1443,20 @@ def _make_http_handler(*, prefix: str, target):
 # -------------------------------------- zmq rpc ------------------------------------------
 
 
+class _DumperRequest(msgspec.Struct, forbid_unknown_fields=True):
+    method: Literal["get_state", "configure", "reset"]
+    body: dict[str, Any]
+
+
+class _DumperReply(msgspec.Struct, forbid_unknown_fields=True):
+    result: dict[str, Any]
+    error: Optional[str] = None
+
+
 def _create_zmq_rpc_broadcast(
     handler, timeout_seconds: int = 60
 ) -> Optional["_ZmqRpcBroadcast"]:
-    """A general-purpose minimal RPC to support broadcasting executions to multi processes"""
+    """Broadcast dumper control requests to all ranks."""
     rank = _get_rank()
     world_size = dist.get_world_size() if dist.is_initialized() else 1
 
@@ -1451,13 +1469,13 @@ def _create_zmq_rpc_broadcast(
     def serve_loop():
         while True:
             try:
-                req = sock_recv(sock)
-                result = getattr(handler, req["method"])(*req["args"], **req["kwargs"])
-                resp = {"result": result, "error": None}
+                req = msgspec.msgpack.decode(sock.recv(), type=_DumperRequest)
+                result = handler._handle_request_inner(method=req.method, body=req.body)
+                resp = _DumperReply(result)
             except Exception as e:
                 _log(f"[ZmqRpc] error inside handler: {e}")
-                resp = {"result": None, "error": str(e)}
-            sock_send(sock, wrap_as_pickle(resp))
+                resp = _DumperReply({}, error=str(e))
+            sock.send(msgspec.msgpack.encode(resp))
 
     thread = threading.Thread(target=serve_loop, daemon=True)
     thread.start()
@@ -1492,55 +1510,23 @@ class _ZmqRpcHandle:
         self._socket = socket
         self._debug_name = debug_name
 
-    def __getattr__(self, method_name: str):
-        def call(*args, **kwargs):
-            sock_send(
-                self._socket,
-                wrap_as_pickle(
-                    {
-                        "method": method_name,
-                        "args": args,
-                        "kwargs": kwargs,
-                    }
-                ),
-            )
-            response = sock_recv(self._socket)
-            if response["error"]:
-                raise RuntimeError(
-                    f"RPC error on {self._debug_name}: {response['error']}"
-                )
-            return response["result"]
-
-        return call
+    def call(self, payload: bytes) -> dict:
+        self._socket.send(payload)
+        response = msgspec.msgpack.decode(self._socket.recv(), type=_DumperReply)
+        if response.error is not None:
+            raise RuntimeError(f"RPC error on {self._debug_name}: {response.error}")
+        return response.result
 
 
-class _RpcBroadcastBase:
-    """Base for broadcasting method calls to dumper instance(s)."""
-
-    def __getattr__(self, method_name: str):
-        raise NotImplementedError
+class _ZmqRpcBroadcast:
+    """Return one response per rank, in rank order."""
 
     def __init__(self, handles: List[_ZmqRpcHandle]):
         self._handles = handles
 
-
-class _ZmqRpcBroadcast(_RpcBroadcastBase):
-    """Broadcasts method calls to all ZMQ RPC handles.
-
-    Returns a list of results, one per rank (ordered by rank).
-    """
-
-    def __init__(self, handles: List[_ZmqRpcHandle]):
-        self._handles = handles
-
-    def __getattr__(self, method_name: str):
-        def call(*args, **kwargs):
-            return [
-                getattr(handle, method_name)(*args, **kwargs)
-                for handle in self._handles
-            ]
-
-        return call
+    def call(self, *, method: str, body: dict) -> list[dict]:
+        payload = msgspec.msgpack.encode(_DumperRequest(method, body))
+        return [handle.call(payload) for handle in self._handles]
 
 
 # --------------------------------- copied code (avoid dependency) --------------------------------------
