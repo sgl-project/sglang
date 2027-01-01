@@ -121,6 +121,15 @@ class QuarkW4A16Int4(QuarkLinearScheme):
             packed_factor=self.pack_factor,
             weight_loader=weight_loader,
         )
+
+        def scale_weight_loader(param, loaded_weight, *args, **kwargs):
+            # Quark's GPTQ export writes weight_scale in FP32 while the runtime
+            # scale parameter is created in params_dtype (bf16/fp16); cast the
+            # scale here so the generic loader does not reject the downcast.
+            if loaded_weight.dtype == torch.float32 and param.dtype != torch.float32:
+                loaded_weight = loaded_weight.to(param.dtype)
+            return weight_loader(param, loaded_weight, *args, **kwargs)
+
         weight_scale = GroupQuantScaleParameter(
             data=torch.empty(
                 input_size_per_partition // self.group_size,
@@ -129,7 +138,7 @@ class QuarkW4A16Int4(QuarkLinearScheme):
             ),
             input_dim=0,
             output_dim=1,
-            weight_loader=weight_loader,
+            weight_loader=scale_weight_loader,
         )
 
         layer.register_parameter("weight", weight)
